@@ -823,7 +823,7 @@ existing file `DST` fails.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--follow-symlinks` | `false` | Resolve symlink targets (embedded local runtime only) |
-| `--no-overwrite` | `false` | Refuse to overwrite destination files (embedded local runtime only) |
+| `--no-overwrite` | `false` | Refuse to overwrite destination files (host-to-box over REST requires server chunked-upload support; box-to-host is embedded local runtime only) |
 
 If a stopped box is safe to resume, it is started temporarily and restored to
 stopped state after the copy succeeds or fails. A job box whose start would run
@@ -851,7 +851,7 @@ owned by the box's exec user.
 ```bash
 boxlite cp ./script.py mybox:/work/script.py        # host -> box
 boxlite cp mybox:/var/log/app.log ./app.log         # box -> host
-boxlite cp --no-overwrite ./data/ mybox:/data/      # local runtime only
+boxlite cp --no-overwrite ./data/ mybox:/data/      # requires local runtime or chunked-upload REST server
 boxlite cp ./dist/. mybox:/srv/www                  # the contents of ./dist
 ```
 

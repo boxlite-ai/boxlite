@@ -25,6 +25,7 @@ pub(in crate::commands::serve) async fn get_config(
             typed_mounts_enabled: true,
             runtime_mounts_enabled: features
                 .is_some_and(|features| super::mounts::enabled(&features.0)),
+            file_upload_chunks_enabled: false,
         },
     })
 }
@@ -52,5 +53,12 @@ mod tests {
         let capabilities = get_config(None).await.0.capabilities;
         assert!(capabilities.volume_read_only_enabled);
         assert!(capabilities.typed_mounts_enabled);
+        assert!(!capabilities.file_upload_chunks_enabled);
+    }
+
+    #[tokio::test]
+    async fn config_serializes_file_upload_chunks_flag() {
+        let json = serde_json::to_value(&get_config(None).await.0).unwrap();
+        assert_eq!(json["capabilities"]["file_upload_chunks_enabled"], false);
     }
 }
