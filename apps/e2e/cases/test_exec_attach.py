@@ -4,14 +4,15 @@ The Python SDK's `box.attach(execution_id)` rewires a fresh WebSocket
 to an existing execution session. Regressions here are silent —
 streams iterate against the *wrong* exec, returning empty or stale data.
 
-Runner-side handler tests (`apps/runner/pkg/api/controllers/boxlite_exec_attach_test.go`)
-cover the framing; nothing covers the SDK ↔ API client side end-to-end.
+Runner-side handler tests cover the framing. These cases exercise
+the SDK against the hosted WebSocket upgrade and the runner.
 
 Concurrent attach to the same execution is intentionally rejected by
 the runner ("session has another client attached"). We don't test that
 shape — covered by handler-level tests.
 
 Cases:
+  - reconnect during a live execution and verify new output and exit status
   - reattach after the original session closes returns a usable handle
     with consistent execution id
   - attach with a bogus execution_id surfaces a typed client error
@@ -21,11 +22,42 @@ Cases:
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
+import os
 import uuid
 
 import pytest
-
 from conftest import collect_stream
+from preview import Wire, api
+
+
+async def test_reattach_live_execution(box, e2e_auth):
+    # Use a disposable socket so the first client can disconnect without killing the command.
+    path = f"boxes/{box.id}"
+    started = await api(e2e_auth, "POST", f"{path}/exec", {
+        "command": "sh", "args": ["-c", "while [ ! -f /tmp/resume ]; do sleep 0.1; done; echo resumed; exit 7"],
+    })
+    assert started.status == 201
+    exec_id = json.loads(started.body)["execution_id"]
+    url = e2e_auth.url_for(e2e_auth.v1(f"{path}/executions/{exec_id}/attach"))
+    wire = await asyncio.to_thread(Wire, url)
+    try:
+        reply = await asyncio.to_thread(wire.request, "GET", wire.target.path, {
+            **e2e_auth.auth_headers(),
+            "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(),
+        })
+        assert reply.status == 101
+    finally:
+        wire.close()
+
+    resumed = await box.attach(exec_id, stdin=False)
+    release = await box.exec("touch", ["/tmp/resume"])
+    assert (await asyncio.wait_for(release.wait(), 10)).exit_code == 0
+    async with asyncio.timeout(15):
+        assert (await collect_stream(resumed.stdout())).strip() == "resumed"
+        assert (await resumed.wait()).exit_code == 7
 
 
 @pytest.mark.asyncio

@@ -354,3 +354,21 @@ async def test_agent_box_migration(rt, kind):
         assert after["volumes"] == before["volumes"]
         assert (await shell(moved, f"cat {probe}")).strip() == marker
         await shell(moved, f"rm {probe} && sync")
+
+
+@pytest.mark.e2e
+async def test_checkpoint_inventory_tracks_archive(rt, image, checkpoint_resources):
+    names, owned = checkpoint_resources
+    owned.update(names.values())
+    source = await rt.create(boxlite.BoxOptions(image=image, auto_remove=False), name=names["source"])
+    await shell(source, "sync")
+    await source.stop()
+    await wait_stopped(rt, source.id)
+    checkpoint = await rt.checkpoints.create(source.id, names["archive"])
+    await ready_checkpoint(rt.checkpoints, checkpoint.id)
+    listed = [item for item in await rt.checkpoints.list() if item.id == checkpoint.id]
+    assert len(listed) == 1
+    assert listed[0].name == names["archive"]
+    assert listed[0].source_box_id == source.id
+    await rt.checkpoints.remove(checkpoint.id)
+    assert all(item.id != checkpoint.id for item in await rt.checkpoints.list())

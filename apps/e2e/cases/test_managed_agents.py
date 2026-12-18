@@ -4,12 +4,13 @@ import asyncio
 import json
 import os
 import secrets
+from contextlib import asynccontextmanager
 
-import boxlite
 import pytest
-
 from conftest import drain, wait_for_box_state
 from e2e_auth import auth_context
+
+import boxlite
 
 ROOT = "/opt/boxlite/agents"
 SECRET = os.getenv("BOXLITE_E2E_AGENT_SECRET")
@@ -54,9 +55,8 @@ async def completed_turn(agent, prompt):
         await events.aclose()
 
 
-@pytest.mark.parametrize("adapter", ["opencode", "codex"])
-async def test_managed_agent_tools(rt, adapter):
-    codex = adapter == "codex"
+@asynccontextmanager
+async def managed_box(rt):
     box = await rt.create(boxlite.BoxOptions(
         image="ghcr.io/boxlite-ai/boxlite-agent-python:v0.1.0",
         memory_mib=2048, auto_delete=0,
@@ -65,6 +65,59 @@ async def test_managed_agent_tools(rt, adapter):
     ))
     try:
         await box.start()
+        yield box
+    finally:
+        await rt.remove(box.id, force=True)
+
+
+async def wait_for_turn(agent, turn_id, expected):
+    async with asyncio.timeout(90):
+        while True:
+            state = (await agent.get_turn(turn_id)).state
+            if state["status"] == expected:
+                return state
+            assert state["status"] not in ("completed", "failed", "cancelled"), state["status"]
+            await asyncio.sleep(1)
+
+
+async def test_managed_agent_controls(rt):
+    async with managed_box(rt) as box:
+        await exercise_controls(box)
+
+
+async def exercise_controls(agent_box):
+    model = os.getenv("BOXLITE_E2E_AGENT_MODEL", "gpt-5.4-mini")
+    agent = await agent_box.agents.create("opencode", boxlite.AgentCreateOptions(
+        cwd="/workspace", config={"model": "openai/" + model}
+    ))
+    question = (
+        "Use the question tool to ask for a verification word in one free-text field. "
+        "Wait for the answer, then write just that word to /workspace/answer.txt."
+    )
+    pending = await agent.send(question)
+    state = await wait_for_turn(agent, pending.state["id"], "waiting_input")
+    (request,) = state["requests"]
+    assert request["kind"]["type"] == "question"
+    word = secrets.token_hex(12)
+    resumed = await agent.respond(request["id"], {"type": "answer", "text": word})
+    assert resumed.state["id"] == state["id"]
+    assert (await resumed.wait(boxlite.AgentWaitOptions(timeout=90)))["status"] == "completed"
+    assert await execute(agent_box, "cat /workspace/answer.txt") == word
+
+    active = await agent.send("Run the shell command 'sleep 90' in the foreground and wait for it.")
+    turn_id = active.state["id"]
+    await wait_for_turn(agent, turn_id, "running")
+    receipt = await active.steer("After waiting, reply with the word finished.")
+    assert receipt["turn_id"] == turn_id and receipt["status"] == "accepted"
+    await active.interrupt()
+    await wait_for_turn(agent, turn_id, "cancelled")
+    await completed_turn(agent, "Confirm that you can accept another request.")
+
+
+@pytest.mark.parametrize("adapter", ["opencode", "codex"])
+async def test_managed_agent_tools(rt, adapter):
+    codex = adapter == "codex"
+    async with managed_box(rt) as box:
         await execute(box, """
             grep -q ' /opt/boxlite/agents .* ro,' /proc/mounts
             test -x "$1/opencode/opencode"
@@ -138,5 +191,3 @@ CHECK""")
         await completed_turn(recovered, "Read result.txt and confirm its first line.")
         if "agent.close" in recovered.capabilities["operations"]:
             await recovered.close()
-    finally:
-        await rt.remove(box.id, force=True)

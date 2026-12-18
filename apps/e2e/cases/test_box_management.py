@@ -7,9 +7,14 @@ controller surfaces.
 """
 from __future__ import annotations
 
-import boxlite
+import json
+from urllib.parse import urlencode
+
 import pytest
 from network_fixtures import eventually_status, prepare, ready, service_box
+from preview import api
+
+import boxlite
 
 
 @pytest.mark.smoke
@@ -32,14 +37,31 @@ async def test_create_named_box(rt, image):
 
 
 @pytest.mark.asyncio
-async def test_list_info_includes_created_box(rt, image):
-    box = await rt.create(boxlite.BoxOptions(image=image, auto_remove=True))
+async def test_list_info_includes_created_box(rt, image, box, e2e_auth):
+    second = await rt.create(boxlite.BoxOptions(image=image, auto_remove=True))
     try:
         infos = await rt.list_info()
         ids = {info.id for info in infos}
-        assert box.id in ids, f"created box not in list: {ids}"
+        assert len(ids) == len(infos), "box inventory returned duplicate IDs"
+        expected = {box.id, second.id}
+        assert expected <= ids
+        # Force a page boundary even when the test organization starts empty.
+        query = {"pageSize": 1}
+        seen = set()
+        while True:
+            reply = await api(e2e_auth, "GET", "boxes?" + urlencode(query))
+            assert reply.status == 200
+            page = json.loads(reply.body)
+            assert 0 < len(page["boxes"]) <= query["pageSize"]
+            for item in page["boxes"]:
+                assert item["box_id"] not in seen, "repeated Box across inventory pages"
+                seen.add(item["box_id"])
+            if expected <= seen:
+                break
+            assert page.get("next_page_token"), "inventory ended before both Boxes appeared"
+            query = {"pageSize": 100, "pageToken": page["next_page_token"]}
     finally:
-        await rt.remove(box.id, force=True)
+        await rt.remove(second.id, force=True)
 
 
 @pytest.mark.asyncio
