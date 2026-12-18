@@ -19,7 +19,8 @@ use chrono::Utc;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
-use tokio::sync::OnceCell;
+use std::time::Duration;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 fn litebox_from_impl(box_impl: SharedBoxImpl) -> BoxliteResult<LiteBox> {
@@ -167,6 +168,12 @@ pub struct RuntimeImpl {
     /// no call site names a concrete backend — see [`crate::net::NetworkBackendFactory`].
     pub(crate) network_factory: Arc<dyn crate::net::NetworkBackendFactory>,
 
+    /// Admission semaphore bounding concurrent VM spawns + guest-ready handshakes
+    /// within this runtime.
+    pub(crate) startup_semaphore: Arc<Semaphore>,
+    /// Timeout waiting for a newly spawned guest VM to signal readiness.
+    pub(crate) guest_ready_timeout: Duration,
+
     /// Runtime filesystem lock (held for lifetime). Prevent from multiple process run on same
     /// BOXLITE_HOME directory
     pub(crate) _runtime_lock: RuntimeLock,
@@ -287,6 +294,8 @@ impl RuntimeImpl {
         if let Some(proxy) = &options.image_registry_proxy {
             crate::images::image_registry_proxy::validate(proxy)?;
         }
+        let max_concurrent_starts = options.resolve_max_concurrent_starts()?;
+        let guest_ready_timeout = options.resolve_guest_ready_timeout()?;
 
         // Configure bind mount support based on platform
         #[cfg(target_os = "linux")]
@@ -424,6 +433,8 @@ impl RuntimeImpl {
             disk_lock_manager,
             sync_cleanup_pending: AtomicBool::new(false),
             network_factory: crate::net::default_factory(),
+            startup_semaphore: Arc::new(Semaphore::new(max_concurrent_starts)),
+            guest_ready_timeout,
             _runtime_lock: runtime_lock,
             shutdown_token: CancellationToken::new(),
         });

@@ -493,6 +493,36 @@ Proxy for image pulls, with `http_proxy`, `https_proxy`, and `no_proxy` fields. 
 
 See [Pull proxy](../guides/image-registry-configuration.md#pull-proxy) for the full behavior.
 
+### `max_concurrent_starts`
+
+Maximum number of boxes in a runtime that may concurrently execute the VM spawn and guest-readiness critical section (`VmmSpawnTask` through `GuestConnectTask`). Available in Rust `BoxliteOptions` and the CLI `--config` file.
+
+**Default:** `std::thread::available_parallelism().clamp(1, 32)` (falls back to `4` if host parallelism cannot be queried).
+
+**Validation & semantics:**
+- Setting `Some(0)` or a value greater than `tokio::sync::Semaphore::MAX_PERMITS` fails runtime initialization with `BoxliteError::Config`.
+- Non-detached box starts waiting in the startup queue abort promptly with `BoxliteError::Stopped` if runtime shutdown is signaled.
+- Detached box starts (`detach: true`) ignore runtime shutdown while queued so they can finish booting and persist `Running` for later `runtime.get()` adoption.
+- On pre-readiness startup failure or cancellation, the startup permit is held until the VM handler finishes stopping (once the guest signals READY, `GuestConnectTask` releases the permit immediately).
+
+### `guest_ready_timeout`
+
+Timeout waiting for a newly spawned guest VM to signal readiness after spawn. Available in Rust `BoxliteOptions` and the CLI `--config` file.
+
+**Default:** `30s` (`DEFAULT_GUEST_READY_TIMEOUT`).
+
+**Validation & semantics:**
+- Setting `Some(Duration::ZERO)` fails runtime initialization with `BoxliteError::Config`.
+- Time spent queued behind `max_concurrent_starts` is not counted toward this timeout; the timer starts after the startup permit is acquired and the VM spawns.
+
+**Example (CLI `--config` JSON):**
+```json
+{
+  "guest_ready_timeout": {"secs": 45, "nanos": 0}
+}
+```
+Note: `guest_ready_timeout` uses serde's `Duration` object format (`{"secs": ..., "nanos": ...}`), not duration strings like `"30s"`.
+
 ## Environment variables
 
 ### `BOXLITE_HOME`

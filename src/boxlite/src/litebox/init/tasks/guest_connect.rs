@@ -31,6 +31,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             transport,
             ready_transport,
             skip_guest_wait,
+            guest_ready_timeout,
             shim_pid,
             exit_file,
             console_log,
@@ -62,6 +63,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
                 ctx.config.transport(),
                 ctx.config.ready_transport(),
                 ctx.skip_guest_wait,
+                ctx.runtime.guest_ready_timeout,
                 ctx.guard.handler_pid(),
                 exit_file,
                 console_log,
@@ -82,7 +84,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
                 &console_log,
                 &stderr_file,
                 box_id.as_str(),
-                GUEST_READY_TIMEOUT,
+                guest_ready_timeout,
             )
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
@@ -91,8 +93,11 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
         tracing::debug!(box_id = %box_id, "Guest is ready, creating session");
         let guest_session = GuestSession::new(transport);
 
-        let mut ctx = ctx.lock().await;
-        ctx.guest_session = Some(guest_session);
+        let _released_permit = {
+            let mut ctx = ctx.lock().await;
+            ctx.guest_session = Some(guest_session);
+            ctx.guard.take_startup_permit()
+        };
 
         Ok(())
     }
@@ -102,12 +107,17 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
     }
 }
 
-/// Production timeout for the guest-ready handshake.
-///
-/// Exposed as a constant so tests can call `wait_for_guest_ready` with a
-/// short timeout and exercise the real timeout branch (including its
-/// diagnostic-collection logic) without waiting 30s.
-const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Format a timeout duration for error messages without rounding sub-second
+/// timeouts down to `0s`.
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else if timeout.as_secs() == 0 {
+        format!("{}ms", timeout.as_millis().max(1))
+    } else {
+        format!("{:.2}s", timeout.as_secs_f64())
+    }
+}
 
 /// Wait for guest to signal readiness, racing against shim process death.
 ///
@@ -190,14 +200,15 @@ async fn wait_for_guest_ready(
                         (true, true) => "guest booted but agent did not connect to vsock READY port",
                         (false, _) => "shim died silently (see stderr / exit file)",
                     };
+                    let timeout_display = format_timeout(timeout);
                     let diagnostic = HostDiagnostic::new(
                         format!(
-                            "The VM failed to start: timed out after {}s waiting for it to become ready.",
-                            timeout.as_secs()
+                            "The VM failed to start: timed out after {} waiting for it to become ready.",
+                            timeout_display
                         ),
                         format!(
-                        "Box {box_id} failed to start: timeout after {}s\n\n\
-                         Evidence at T+{}s:\n\
+                        "Box {box_id} failed to start: timeout after {}\n\n\
+                         Evidence at T+{}:\n\
                          • shim_alive          = {}\n\
                          • console_bytes       = {}\n\
                          • ready_socket_exists = {}\n\
@@ -210,8 +221,8 @@ async fn wait_for_guest_ready(
                          • Console: {}\n\
                          {}\n\
                          Tip: Run with RUST_LOG=debug for more details",
-                        timeout.as_secs(),
-                        timeout.as_secs(),
+                        timeout_display,
+                        timeout_display,
                         shim_alive,
                         console_bytes,
                         ready_socket_present,
@@ -646,5 +657,347 @@ mod tests {
         );
         // 100 bytes plus the leading '…' char (3 bytes UTF-8).
         assert!(tail.len() <= 1024);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // startup admission semaphore & guest_ready_timeout tests
+    // ─────────────────────────────────────────────────────────────────────
+
+    fn make_test_init_ctx(
+        runtime: crate::runtime::rt_impl::SharedRuntimeImpl,
+        boxes_root: &std::path::Path,
+        skip_guest_wait: bool,
+    ) -> (InitCtx, std::path::PathBuf) {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::init::types::InitPipelineContext;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::options::BoxOptions;
+        use crate::runtime::types::ContainerID;
+        use crate::vmm::VmmKind;
+        use chrono::Utc;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let id = BoxIDMint::mint();
+        let box_home = boxes_root.join(id.as_str());
+        let layout = BoxFilesystemLayout::new(
+            box_home.clone(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let ready_socket_path = layout.ready_socket_path();
+
+        let config = BoxConfig {
+            id,
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home,
+        };
+        let mut ctx = InitPipelineContext::new(config, runtime, false, skip_guest_wait, None);
+        ctx.layout = Some(layout);
+        (Arc::new(Mutex::new(ctx)), ready_socket_path)
+    }
+
+    #[test]
+    fn test_format_timeout() {
+        assert_eq!(format_timeout(Duration::from_secs(30)), "30s");
+        assert_eq!(format_timeout(Duration::from_secs(1)), "1s");
+        assert_eq!(format_timeout(Duration::from_millis(200)), "200ms");
+        assert_eq!(format_timeout(Duration::from_millis(1500)), "1.50s");
+        assert_eq!(format_timeout(Duration::from_nanos(100)), "1ms");
+    }
+
+    /// Startup semaphore strictly bounds concurrent tasks in the spawn->ready
+    /// critical section, and GuestConnectTask releases the permit on ready.
+    #[tokio::test]
+    async fn test_startup_semaphore_bounds_concurrency_and_releases_on_ready() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let limit = 2usize;
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: dir.path().join("home"),
+                max_concurrent_starts: Some(limit),
+                guest_ready_timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..6 {
+            let rt = runtime.clone();
+            let boxes_root = dir.path().to_path_buf();
+            let active = active.clone();
+            let max_active = max_active.clone();
+
+            handles.push(tokio::spawn(async move {
+                let (ctx, ready_socket_path) = make_test_init_ctx(rt.clone(), &boxes_root, false);
+
+                // Simulate VmmSpawnTask acquiring permit before spawn.
+                let permit = rt.startup_semaphore.clone().acquire_owned().await.unwrap();
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                ctx.lock().await.guard.set_startup_permit(permit);
+
+                // Simulate guest connecting after a short boot delay.
+                let connect_path = ready_socket_path.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let _ = tokio::net::UnixStream::connect(&connect_path).await;
+                });
+
+                let res = Box::new(GuestConnectTask).run(ctx.clone()).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                res.expect("GuestConnectTask should succeed");
+
+                let guard = ctx.lock().await;
+                assert!(
+                    !guard.guard.has_startup_permit(),
+                    "GuestConnectTask must release startup_permit on ready"
+                );
+                assert!(guard.guest_session.is_some());
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        assert!(
+            max_active.load(Ordering::SeqCst) <= limit,
+            "max concurrent starts exceeded limit {limit}: {}",
+            max_active.load(Ordering::SeqCst)
+        );
+        assert_eq!(runtime.startup_semaphore.available_permits(), limit);
+    }
+
+    /// Time spent queued waiting for a startup permit is not counted against
+    /// `guest_ready_timeout`.
+    #[tokio::test]
+    async fn test_queue_wait_time_not_counted_toward_guest_ready_timeout() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let ready_timeout = Duration::from_millis(250);
+        let queue_hold = Duration::from_millis(400);
+
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: dir.path().join("home"),
+                max_concurrent_starts: Some(1),
+                guest_ready_timeout: Some(ready_timeout),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Occupy the only startup slot longer than guest_ready_timeout.
+        let holder_permit = runtime
+            .startup_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(queue_hold).await;
+            drop(holder_permit);
+        });
+
+        let start = std::time::Instant::now();
+        let (ctx, ready_socket_path) = make_test_init_ctx(runtime.clone(), dir.path(), false);
+
+        // Wait for permit (queued > guest_ready_timeout).
+        let permit = runtime
+            .startup_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        ctx.lock().await.guard.set_startup_permit(permit);
+
+        // Guest becomes ready well within guest_ready_timeout once admitted.
+        let connect_path = ready_socket_path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tokio::net::UnixStream::connect(&connect_path).await;
+        });
+
+        Box::new(GuestConnectTask)
+            .run(ctx.clone())
+            .await
+            .expect("queued box must succeed when ready within timeout after admission");
+
+        releaser.await.unwrap();
+        assert!(
+            start.elapsed() >= queue_hold,
+            "test must actually wait in queue longer than guest_ready_timeout"
+        );
+        assert!(!ctx.lock().await.guard.has_startup_permit());
+        assert_eq!(runtime.startup_semaphore.available_permits(), 1);
+    }
+
+    /// On GuestConnectTask timeout failure or task cancellation, dropping
+    /// `InitPipelineContext` releases the startup permit so queued waiters
+    /// never deadlock.
+    #[tokio::test]
+    async fn test_startup_permit_released_on_failure_and_cancellation() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: dir.path().join("home"),
+                max_concurrent_starts: Some(1),
+                guest_ready_timeout: Some(Duration::from_millis(120)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Timeout failure path: permit released when ctx drops after error.
+        {
+            let (ctx, _ready_socket_path) = make_test_init_ctx(runtime.clone(), dir.path(), false);
+            let permit = runtime
+                .startup_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap();
+            ctx.lock().await.guard.set_startup_permit(permit);
+            assert_eq!(runtime.startup_semaphore.available_permits(), 0);
+
+            let err = Box::new(GuestConnectTask)
+                .run(ctx)
+                .await
+                .expect_err("expected guest ready timeout");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("timed out after 120ms"),
+                "expected sub-second timeout formatting, got: {msg}"
+            );
+        }
+        // Dropping ctx released the permit; next waiter acquires immediately.
+        let next_permit = tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.startup_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .expect("permit must be released after failure")
+        .unwrap();
+        drop(next_permit);
+        assert_eq!(runtime.startup_semaphore.available_permits(), 1);
+
+        // 2. Cancellation path with a delayed-stop handler: aborting
+        //    GuestConnectTask must hold startup_permit until the handler
+        //    actually finishes stopping, then release the slot.
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct DelayedStopHandler {
+            stop_delay: Duration,
+            stop_started: Arc<AtomicBool>,
+            stop_finished: Arc<AtomicBool>,
+            semaphore: Arc<tokio::sync::Semaphore>,
+            permits_during_stop: Arc<AtomicUsize>,
+        }
+
+        impl crate::vmm::controller::VmmHandler for DelayedStopHandler {
+            fn stop(&mut self) -> BoxliteResult<()> {
+                self.stop_started.store(true, Ordering::SeqCst);
+                let available = self.semaphore.available_permits();
+                self.permits_during_stop.store(available, Ordering::SeqCst);
+                assert_eq!(
+                    available, 0,
+                    "startup_permit must still be held while handler::stop() is running"
+                );
+                std::thread::sleep(self.stop_delay);
+                assert_eq!(
+                    self.semaphore.available_permits(),
+                    0,
+                    "startup_permit must remain held until handler::stop() completes"
+                );
+                self.stop_finished.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+                Ok(Default::default())
+            }
+            fn is_running(&self) -> bool {
+                !self.stop_finished.load(Ordering::SeqCst)
+            }
+            fn pid(&self) -> u32 {
+                // Current process PID keeps wait_for_process_exit pending while testing cancellation.
+                std::process::id()
+            }
+        }
+
+        let runtime_cancel = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: dir.path().join("home-cancel"),
+                max_concurrent_starts: Some(1),
+                guest_ready_timeout: Some(Duration::from_secs(30)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (ctx, _ready_socket_path) =
+            make_test_init_ctx(runtime_cancel.clone(), dir.path(), false);
+        let stop_started = Arc::new(AtomicBool::new(false));
+        let stop_finished = Arc::new(AtomicBool::new(false));
+        let permits_during_stop = Arc::new(AtomicUsize::new(usize::MAX));
+        let permit = runtime_cancel
+            .startup_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        {
+            let mut locked = ctx.lock().await;
+            locked.guard.set_handler(Box::new(DelayedStopHandler {
+                stop_delay: Duration::from_millis(200),
+                stop_started: Arc::clone(&stop_started),
+                stop_finished: Arc::clone(&stop_finished),
+                semaphore: Arc::clone(&runtime_cancel.startup_semaphore),
+                permits_during_stop: Arc::clone(&permits_during_stop),
+            }));
+            locked.guard.set_startup_permit(permit);
+        }
+        assert_eq!(runtime_cancel.startup_semaphore.available_permits(), 0);
+
+        let handle = tokio::spawn(async move {
+            let _ = Box::new(GuestConnectTask).run(ctx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.abort();
+        let _ = handle.await;
+
+        // Permit must NOT be released before the handler finishes stopping.
+        let waiter = runtime_cancel.startup_semaphore.clone().acquire_owned();
+        let acquired = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("permit must be released after delayed handler stops")
+            .unwrap();
+        assert!(
+            stop_started.load(Ordering::SeqCst) && stop_finished.load(Ordering::SeqCst),
+            "startup_permit was released before handler finished stopping"
+        );
+        assert_eq!(
+            permits_during_stop.load(Ordering::SeqCst),
+            0,
+            "expected 0 available permits during handler::stop()"
+        );
+        drop(acquired);
+        assert_eq!(runtime_cancel.startup_semaphore.available_permits(), 1);
     }
 }
