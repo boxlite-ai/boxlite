@@ -6,7 +6,7 @@ import { toast } from 'sonner'
 import { handleApiError } from '@/lib/error-handling'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { AsciiButton } from '@/components/ascii'
-import { WelcomeAnalyticsConsent } from '@/components/ProductAnalyticsPreferences'
+import { WelcomeAnalyticsNotice } from '@/components/ProductAnalyticsPreferences'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
 import { Bot, Check, Code2, Container, CreditCardIcon, Globe, SparklesIcon, Terminal } from '@/components/ui/icon'
 import { RoutePath } from '@/enums/RoutePath'
@@ -291,8 +291,7 @@ export function WelcomeDialog() {
                 </a>
                 .
               </p>
-              {/* Product analytics stays opt-in: unchecked until the owner grants it. */}
-              <WelcomeAnalyticsConsent />
+              <WelcomeAnalyticsNotice />
             </div>
           ) : (
             <span aria-hidden="true" />

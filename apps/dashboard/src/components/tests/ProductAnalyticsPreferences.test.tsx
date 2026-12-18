@@ -9,7 +9,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   ProductAnalyticsProvider,
   ProductAnalyticsSettings,
-  WelcomeAnalyticsConsent,
+  WelcomeAnalyticsNotice,
 } from '../ProductAnalyticsPreferences'
 import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
 import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
@@ -35,7 +35,7 @@ let root: Root
 let host: HTMLDivElement
 let client: QueryClient
 let organizationId: string
-let allowed: boolean | null
+let allowed: boolean
 const pause = () => new Promise<void>((r) => setTimeout(r, 5))
 
 async function mount(path = '/dashboard/boxes?secret=raw-query') {
@@ -45,7 +45,7 @@ async function mount(path = '/dashboard/boxes?secret=raw-query') {
         <MemoryRouter initialEntries={[path]}>
           <ProductAnalyticsProvider>
             <ProductAnalyticsSettings />
-            <WelcomeAnalyticsConsent />
+            <WelcomeAnalyticsNotice />
             <button data-console-action="new_box">Private project name</button>
             <button data-console-action="quickstart_template_selected" data-console-selection="pgvector">
               Select pgvector
@@ -76,7 +76,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.resetAllMocks()
   organizationId = 'organization'
-  allowed = null
+  allowed = true
   http.get.mockImplementation(async () => ({
     data: { allowed, enabledFrom: allowed ? new Date(0).toISOString() : null },
   }))
@@ -97,7 +97,8 @@ afterEach(async () => {
   localStorage.clear()
   clearSignupSource()
 })
-it('starts off, ignores the old browser choice, and sends only subsequent sanitized activity', async () => {
+it('starts off after a saved refusal, ignores the old browser choice, and sends only subsequent sanitized activity', async () => {
+  allowed = false
   localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: true }))
   await mount()
   const grant = Promise.withResolvers<{ data: AnalyticsPreference }>()
@@ -137,6 +138,7 @@ it('starts off, ignores the old browser choice, and sends only subsequent saniti
   expect(http.post).toHaveBeenCalledTimes(4)
 })
 it('stops reporting when scoped consent is denied despite a personal grant', async () => {
+  allowed = false
   await mount()
   await click('Product analytics', 'switch')
   await click('Private project name')
@@ -154,6 +156,7 @@ it('stops reporting when scoped consent is denied despite a personal grant', asy
   expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
 })
 it('keeps reporting off when a fresh denial arrives during a failed withdrawal', async () => {
+  allowed = false
   await mount()
   await click('Product analytics', 'switch')
   await click('Private project name')
@@ -173,30 +176,15 @@ it('keeps reporting off when a fresh denial arrives during a failed withdrawal',
 
   expect(http.post).toHaveBeenCalledTimes(1)
 })
-it('keeps analytics off if a user continues without granting consent', async () => {
+it('reports by default and says in the welcome notice where to turn it off', async () => {
   await mount()
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
-  await click('Open private box', 'link')
+  expect(queryByRole(host, 'checkbox')).toBeNull()
+  expect(host.textContent).toContain(
+    'We share usage data with PostHog to improve BoxLite. You can turn this off in Settings.',
+  )
+  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('true')
   expect(http.put).not.toHaveBeenCalled()
-  expect(http.post).not.toHaveBeenCalled()
-})
-it('lets the welcome checkbox withdraw the grant it just saved', async () => {
-  await mount()
-  const welcome = () => getByRole<HTMLInputElement>(host, 'checkbox', { name: /Share Console\/Feature usage/ })
-  const toggle = async () => {
-    await act(async () => {
-      welcome().click()
-      await pause()
-    })
-    await act(pause)
-  }
-  await toggle()
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: true, version: analyticsNoticeVersion })
-  expect(welcome().checked).toBe(true)
-  await toggle()
-  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: false, version: analyticsNoticeVersion })
-  expect(welcome().checked).toBe(false)
-  expect(getByRole(host, 'switch', { name: 'Product analytics' }).getAttribute('aria-checked')).toBe('false')
+  expect(http.post.mock.calls.map(([, event]) => event.event)).toEqual(['$pageview'])
 })
 it('honors an existing grant on the first admitted view and skips failed preference reads', async () => {
   allowed = true
@@ -341,19 +329,23 @@ it.each(['withdrawal', 'organization switch'])('discards queued interactions on 
   expect(http.post).toHaveBeenCalledTimes(beforeDrain)
 })
 
-it('sends a pending signup source only after the Settings grant is saved', async () => {
+it('sends a pending signup source on load when analytics is on by default', async () => {
   window.history.replaceState(null, '', '/#bl_referrer=t.co')
   captureSignupEntry()
   await mount()
-  const claims = () => http.post.mock.calls.filter(([route]) => route === '/analytics/signup-source')
-  expect(claims()).toHaveLength(0)
-  http.put.mockRejectedValueOnce(new Error('offline'))
+  const claims = http.post.mock.calls.filter(([route]) => route === '/analytics/signup-source')
+  expect(claims).toHaveLength(1)
+  expect(claims[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
+})
+
+it('discards a pending signup source after a saved refusal, even if Settings turns analytics back on', async () => {
+  allowed = false
+  window.history.replaceState(null, '', '/#bl_referrer=t.co')
+  captureSignupEntry()
+  await mount()
   await click('Product analytics', 'switch')
-  expect(claims()).toHaveLength(0)
-  await click('Refresh')
-  await click('Product analytics', 'switch')
-  expect(claims()).toHaveLength(1)
-  expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
+  expect(http.put).toHaveBeenLastCalledWith('/analytics/consent', { allowed: true, version: analyticsNoticeVersion })
+  expect(http.post.mock.calls.filter(([route]) => route === '/analytics/signup-source')).toHaveLength(0)
 })
 
 it('sends one onboarding event per tagged Quickstart interaction', async () => {

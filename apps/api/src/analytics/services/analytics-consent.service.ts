@@ -18,12 +18,13 @@ const ttlMs = 30_000
 export const analyticsConsentCacheKey = (kind: Subject, id: string) =>
   `analytics:consent:v${analyticsNoticeVersion}:${kind}:${id}`
 
+/** Product analytics is on unless the person saved off. */
 function preference(row?: Decision) {
-  const current = row?.allowed === false || (row?.allowed === true && row.notice_version === analyticsNoticeVersion)
+  const decided = typeof row?.allowed === 'boolean'
   return {
-    allowed: current ? row.allowed : null,
+    allowed: row?.allowed !== false,
     version: analyticsNoticeVersion,
-    decidedAt: current ? row.decided_at!.toISOString() : null,
+    decidedAt: (decided && row.decided_at?.toISOString()) || null,
   }
 }
 
@@ -86,17 +87,21 @@ export class AnalyticsConsentService {
 
   async claimSignupOrganization(userId: string, enteredAt: Date): Promise<string | undefined> {
     const [row]: { id: string }[] = await this.db.query(
-      `WITH claimed AS (
-         UPDATE product_analytics_consent c SET signup_claimed = true
+      `WITH eligible AS (
+         SELECT u.id AS user_id, o.id
          FROM "user" u
          JOIN organization_user m ON m."userId" = u.id AND m."isDefaultForUser"
          JOIN organization o ON o.id = m."organizationId" AND o."createdBy" = u.id
-         WHERE u.id = $1 AND c.user_id = u.id AND c.allowed AND c.notice_version = $3 AND NOT c.signup_claimed
-           AND u."createdAt" BETWEEN $2 AND CURRENT_TIMESTAMP
+         WHERE u.id = $1 AND u."createdAt" BETWEEN $2 AND CURRENT_TIMESTAMP
            AND $2::timestamptz > CURRENT_TIMESTAMP - INTERVAL '24 hours'
-         RETURNING o.id
-       ) SELECT id FROM claimed`,
-      [userId, enteredAt, analyticsNoticeVersion],
+       ), claimed AS (
+         INSERT INTO product_analytics_consent AS existing (user_id, signup_claimed)
+         SELECT user_id, true FROM eligible
+         ON CONFLICT (user_id) DO UPDATE SET signup_claimed = true
+         WHERE NOT existing.signup_claimed AND existing.allowed IS DISTINCT FROM false
+         RETURNING user_id
+       ) SELECT eligible.id FROM eligible JOIN claimed USING (user_id)`,
+      [userId, enteredAt],
     )
     return row?.id
   }
@@ -112,13 +117,16 @@ export class AnalyticsConsentService {
   async consolePreference(userId: string, organizationId: string) {
     const [row]: (Decision & { since: Date | null })[] = await this.db.query(
       `SELECT person.allowed, person.notice_version, person.decided_at,
-         CASE WHEN person.allowed AND creator.allowed AND person.notice_version = $3 AND creator.notice_version = $3
-              THEN greatest(person.decided_at, creator.decided_at) END AS since
+         CASE WHEN person.allowed IS DISTINCT FROM false AND creator.allowed IS DISTINCT FROM false
+              THEN coalesce(
+                greatest(CASE WHEN person.allowed THEN person.decided_at END,
+                         CASE WHEN creator.allowed THEN creator.decided_at END),
+                to_timestamp(0)) END AS since
        FROM organization_user member JOIN organization o ON o.id = member."organizationId"
        LEFT JOIN product_analytics_consent person ON person.user_id = member."userId"
        LEFT JOIN product_analytics_consent creator ON creator.user_id = o."createdBy"
        WHERE member."userId" = $1 AND member."organizationId" = $2`,
-      [userId, organizationId, analyticsNoticeVersion],
+      [userId, organizationId],
     )
     if (!row) throw new ForbiddenException('Organization membership required')
     return { ...preference(row), enabledFrom: row.since?.toISOString() ?? null }
@@ -138,15 +146,16 @@ export class AnalyticsConsentService {
     const expiresAt = Date.now() + ttlMs
     let value: string
     try {
+      // A user's value is the time from which events may be sent: the epoch by default,
+      // the latest decision after turning analytics back on, and empty when saved off.
       const sql =
         kind === 'creator'
           ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
-          : `SELECT ceil(extract(epoch FROM decided_at) * 1000)::bigint::text AS value
-           FROM product_analytics_consent WHERE user_id = $1 AND allowed AND notice_version = $2`
-      const [row]: { value: string }[] = await this.db.query(
-        sql,
-        kind === 'creator' ? [id] : [id, analyticsNoticeVersion],
-      )
+          : `SELECT CASE WHEN c.allowed IS NULL THEN '0'
+                         WHEN c.allowed THEN ceil(extract(epoch FROM c.decided_at) * 1000)::bigint::text
+                         ELSE '' END AS value
+             FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
+      const [row]: { value: string }[] = await this.db.query(sql, [id])
       value = row?.value ?? ''
     } finally {
       // Hand this slot to the next reader before doing any cache write or HTTP work.

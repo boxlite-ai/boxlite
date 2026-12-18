@@ -20,8 +20,8 @@ use cases as optional single-choice tiles.
   primary button or when the dialog closes. The save keeps any note already stored.
 - **Terms:** a notice links the Terms of Service and Privacy Policy. It records no
   consent; registration owns that record.
-- **Analytics:** the unchecked PostHog opt-in saves the account's grant when checked and
-  withdraws it when unchecked, as Privacy Preferences does.
+- **Analytics:** a notice says product analytics is on and can be turned off in Settings.
+  The dialog has no checkbox.
 
 Closing records completion under `boxlite:welcome:<user>:<organization>` in local
 storage, so the welcome does not return in that browser. With a use case picked, completion
