@@ -392,6 +392,18 @@ impl BoxliteRuntime {
         self.backend.remove(id_or_name, force).await
     }
 
+    /// Remove the allocation whose retirement receipt matches this local Box ID.
+    #[doc(hidden)]
+    pub async fn remove_retired_protected(
+        &self,
+        selector: &str,
+        request: &crate::litebox::protected_boot::ProtectedRemoveRequest,
+    ) -> BoxliteResult<crate::litebox::protected_boot::ProtectedBootReceipt> {
+        let id = crate::BoxID::parse(selector)
+            .ok_or_else(|| BoxliteError::InvalidArgument("Invalid Box ID".into()))?;
+        self.backend.remove_retired_protected(&id, request).await
+    }
+
     /// Import a box from a `.boxlite` archive.
     ///
     /// Creates a new box with a new ID from archived disk images and configuration.

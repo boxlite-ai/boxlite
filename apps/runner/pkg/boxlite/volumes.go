@@ -156,8 +156,13 @@ func getVolumeMountBasePath() string {
 }
 
 func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dto.VolumeDTO) ([]volumeMount, error) {
-	volumeMounts := make([]volumeMount, 0, len(volumes))
+	if err := normalizeAndValidateVolumes(volumes); err != nil {
+		return nil, err
+	}
+	return c.mountValidatedVolumes(ctx, boxID, volumes)
+}
 
+func normalizeAndValidateVolumes(volumes []dto.VolumeDTO) error {
 	// Validate syntax for every volume before mounting any backend. A bad
 	// trailing volume must not leave backend roots or records from earlier
 	// volumes in the same Box request. Normalize first because one trailing
@@ -166,10 +171,14 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 		volume.Subpath = normalizeLegacySubPath(volume.Subpath)
 		volumes[i] = volume
 		if err := validateVolumeDTOShape(volume); err != nil {
-			return nil, err
+			return err
 		}
 	}
+	return nil
+}
 
+func (c *Client) mountValidatedVolumes(ctx context.Context, boxID string, volumes []dto.VolumeDTO) ([]volumeMount, error) {
+	volumeMounts := make([]volumeMount, 0, len(volumes))
 	fuseMountedVolumes := make(map[string]bool)
 	// Per-call dedup remembers the verified target so two volumes on one
 	// Filestore instance cannot silently select different shares.
@@ -704,6 +713,10 @@ func (c *Client) rejectRecordedFilestoreFallback(boxID string) error {
 	return nil
 }
 
+func volumeRootPath(volumeID string) string {
+	return filepath.Join(getVolumeMountBasePath(), volumeMountPrefix+volumeID)
+}
+
 func (c *Client) ensureVolumeMountsFromMetadata(ctx context.Context, boxID string, metadata map[string]string) error {
 	if metadata == nil {
 		return nil
@@ -721,24 +734,76 @@ func (c *Client) ensureVolumeMountsFromMetadata(ctx context.Context, boxID strin
 			return err
 		}
 	}
+	_, err := c.prepareBoxVolumeMounts(ctx, boxID, volumes, false)
+	return err
+}
+
+func (c *Client) prepareBoxVolumeMounts(ctx context.Context, boxID string, volumes []dto.VolumeDTO, protectedAllocation bool) ([]volumeMount, error) {
 	if len(volumes) == 0 {
-		return nil
+		return nil, nil
 	}
 
+	if protectedAllocation {
+		if err := normalizeAndValidateVolumes(volumes); err != nil {
+			return nil, err
+		}
+		// Register ownership before mounting so orphan cleanup preserves
+		// partial preparation. Unrelated mounts can then proceed independently.
+		references := make([]volumeMount, 0, len(volumes))
+		for _, volume := range volumes {
+			if volume.Filestore != nil {
+				continue
+			}
+			references = append(references, volumeMount{rootPath: volumeRootPath(volume.VolumeId)})
+		}
+		if err := lockVolumeMount(ctx, &c.volumeCleanupMutex); err != nil {
+			return nil, err
+		}
+		err := c.mergeBoxVolumeMountRecord(ctx, boxID, references)
+		c.volumeCleanupMutex.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return c.mountValidatedVolumes(ctx, boxID, volumes)
+	}
+	// Orphan cleanup must wait until the ordinary mount has an ownership record.
+	c.volumeCleanupMutex.Lock()
+	defer c.volumeCleanupMutex.Unlock()
 	volumeMounts, err := c.getVolumeMounts(ctx, boxID, volumes)
 	if err != nil {
-		return classifyVolumeMetadataError(volumes, err)
+		return nil, classifyVolumeMetadataError(volumes, err)
 	}
 
 	if err := c.recordBoxVolumeMounts(ctx, boxID, volumeMounts); err != nil {
-		return classifyVolumeMetadataError(volumes, err)
+		return nil, classifyVolumeMetadataError(volumes, err)
+	}
+	return volumeMounts, nil
+}
+
+func lockVolumeMount(ctx context.Context, mutex *sync.Mutex) error {
+	if !mutex.TryLock() {
+		retry := time.NewTicker(10 * time.Millisecond)
+		defer retry.Stop()
+		for !mutex.TryLock() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-retry.C:
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		mutex.Unlock()
+		return err
 	}
 	return nil
 }
 
 func (c *Client) ensureVolumeFuseMounted(ctx context.Context, volumeId string, mountPath string) error {
 	volumeMutex := c.volumeMutexFor(volumeId)
-	volumeMutex.Lock()
+	if err := lockVolumeMount(ctx, volumeMutex); err != nil {
+		return err
+	}
 	defer volumeMutex.Unlock()
 
 	// Check the mountpoint itself before probing or mounting through it. A

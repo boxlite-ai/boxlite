@@ -12,6 +12,11 @@ func (c *Client) SetOutboundNetwork(ctx context.Context, boxID string, policy bo
 	if err := (dto.OutboundNetworkPolicy{Mode: policy.Mode, AllowNet: policy.AllowNet}).Validate(); err != nil {
 		return err
 	}
+	lease, err := c.lockCheckpointTarget(ctx, boxID)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
 	info, err := c.nativeBoxInfo(ctx, boxID)
 	if err != nil {
 		return err

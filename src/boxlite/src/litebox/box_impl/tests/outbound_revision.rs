@@ -214,7 +214,7 @@ async fn fixture(reply: Reply) -> (StartFixture, RevisionBackend) {
     let fixture = running_box_for_start_test_with_runtime(
         Arc::new(StartGate::default()),
         |runtime| runtime.network_factory = Arc::new(RevisionBackendFactory(backend.clone())),
-        |live| live.network = Some(Arc::new(backend.clone())),
+        |_, live| live.network = Some(Arc::new(backend.clone())),
     )
     .await;
     *backend.probe.lock().unwrap() = Some((

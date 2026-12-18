@@ -1,8 +1,10 @@
 //! Subprocess spawning for boxlite-shim binary.
 
 use std::{
+    io,
     path::{Path, PathBuf},
     process::{Child, Stdio},
+    time::Duration,
 };
 
 use crate::jailer::{Jail, JailerBuilder, PathAccess, StagedShim};
@@ -11,6 +13,7 @@ use crate::runtime::options::{BoxOptions, NetworkSpec};
 use crate::util::HostDiagnostic;
 use crate::util::configure_library_env;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+use tokio::io::AsyncWriteExt;
 
 use super::watchdog;
 
@@ -213,6 +216,16 @@ impl std::io::Write for ChildStdinHandle {
         }
     }
 }
+const PROTECTED_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) enum ProtectedSpawnEvent {
+    PreparingChild,
+    NoChild,
+    ChildStarted(u32),
+}
+
+pub(super) type ProtectedSpawnRecorder =
+    Box<dyn Fn(ProtectedSpawnEvent) -> BoxliteResult<()> + Send>;
 
 /// A shim that was spawned, with its child process handle and optional keepalive.
 ///
@@ -511,6 +524,39 @@ impl<'a> ShimSpawner<'a> {
             .await
     }
 
+    pub(super) async fn spawn_protected(
+        &self,
+        config_json: &str,
+        detach: bool,
+        record_spawn: ProtectedSpawnRecorder,
+    ) -> BoxliteResult<SpawnedShim> {
+        let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
+        jail.prepare_async().await?;
+        record_spawn(ProtectedSpawnEvent::PreparingChild)?;
+        let (guard, stdin) = match self.spawn_child(&jail) {
+            Ok(child) => child,
+            Err(error) => {
+                record_spawn(ProtectedSpawnEvent::NoChild)?;
+                return Err(error);
+            }
+        };
+        drop(child_setup);
+        record_spawn(ProtectedSpawnEvent::ChildStarted(
+            guard.0.as_ref().expect("new child guard is armed").id(),
+        ))?;
+        let stdin = stdin
+            .ok_or_else(|| BoxliteError::Engine("Missing protected shim launch pipe".into()))?;
+        write_protected_config(stdin, config_json.as_bytes(), PROTECTED_LAUNCH_TIMEOUT)
+            .await
+            .map_err(|e| {
+                BoxliteError::Engine(format!("Failed to write protected shim config: {e}"))
+            })?;
+        Ok(SpawnedShim {
+            child: guard.disarm(),
+            keepalive,
+        })
+    }
+
     #[cfg(target_os = "linux")]
     fn try_spawn_no_fork_child(
         &self,
@@ -713,6 +759,37 @@ impl<'a> ShimSpawner<'a> {
     }
 }
 
+async fn write_protected_config(
+    stdin: ChildStdinHandle,
+    config: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let write = async move {
+        match stdin {
+            ChildStdinHandle::Std(pipe) => {
+                tokio::process::ChildStdin::from_std(pipe)?
+                    .write_all(config)
+                    .await
+            }
+            #[cfg(target_os = "linux")]
+            ChildStdinHandle::File(pipe) => {
+                tokio::net::unix::pipe::Sender::from_file(pipe)?
+                    .write_all(config)
+                    .await
+            }
+        }
+    };
+    tokio::time::timeout_at(deadline, write)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    // Closing the writer lets the shim decode the one complete record.
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/fractional_cpus_membership.rs"]
 mod fractional_cpus_membership_tests;
@@ -726,6 +803,74 @@ mod tests {
     use super::*;
     use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
     use std::ffi::OsStr;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn outbound_bootstrap_stalled_pipe_yields_and_times_out() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "head -c 1; exec sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let stdin = child.stdin.take().unwrap();
+        let completed = std::cell::Cell::new(false);
+        let (result, writer_completed_before_sibling) = tokio::join!(
+            biased;
+            async {
+                let result = write_protected_config(ChildStdinHandle::Std(stdin), &vec![b'x'; 2 << 20], Duration::from_secs(1)).await;
+                completed.set(true);
+                result
+            },
+            async {
+                tokio::task::yield_now().await;
+                completed.get()
+            },
+        );
+        let _ = child.kill();
+        child.wait().unwrap();
+        let mut observed = Vec::new();
+        std::io::Read::read_to_end(&mut child.stdout.take().unwrap(), &mut observed).unwrap();
+        assert_eq!(observed, b"x");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            !writer_completed_before_sibling,
+            "stalled shim starved the current-thread Runtime"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn outbound_bootstrap_pipe_cancellation_reaps_the_pending_child() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stdin = child.stdin.take().unwrap();
+        let launch = async move {
+            let _pending = ChildGuard::new(SpawnedChild::Std(child));
+            write_protected_config(
+                ChildStdinHandle::Std(stdin),
+                &vec![b'x'; 2 << 20],
+                Duration::from_secs(5),
+            )
+            .await
+        };
+        tokio::select! {
+            biased;
+            result = launch => panic!("pipe unexpectedly completed before cancellation: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while crate::util::is_process_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pending protected child should exit after cancellation");
+    }
 
     fn test_layout() -> BoxFilesystemLayout {
         BoxFilesystemLayout::new(

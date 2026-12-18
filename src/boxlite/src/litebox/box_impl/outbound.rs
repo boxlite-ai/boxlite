@@ -116,11 +116,12 @@ impl PendingOutbound {
 
 impl BoxImpl {
     pub(super) async fn persisted_outbound(&self) -> BoxliteResult<OutboundSnapshot> {
-        let (state, control) = self.read_committed_outbound().await?;
+        let crate::db::StoredOutbound { state, control, .. } =
+            self.read_committed_outbound().await?;
         Ok(self.snapshot_from_state(&state, control.as_ref()))
     }
 
-    async fn read_committed_outbound(&self) -> BoxliteResult<(BoxState, Option<OutboundControl>)> {
+    async fn read_committed_outbound(&self) -> BoxliteResult<crate::db::StoredOutbound> {
         let runtime = self.runtime.clone();
         let id = self.config.id.clone();
         tokio::task::spawn_blocking(move || runtime.box_manager.outbound_state(&id))
@@ -142,7 +143,8 @@ impl BoxImpl {
                     return Ok(false);
                 }
                 match runtime.box_manager.outbound_state(&id) {
-                    Ok((current, _)) => Ok(current.status == BoxStatus::Running
+                    Ok(crate::db::StoredOutbound { state: current, .. }) => Ok(current.status
+                        == BoxStatus::Running
                         && current.pid == pid
                         && current.started_at == started_at),
                     Err(BoxliteError::NotFound(_)) => Ok(false),
@@ -176,7 +178,8 @@ impl BoxImpl {
     pub(super) async fn read_outbound_status(&self) -> BoxliteResult<OutboundStatus> {
         // GET must remain readable while an updater owns the operation lock.
         // Policy/control come from one SQLite row version; no reconciliation occurs here.
-        let (state, control) = self.read_committed_outbound().await?;
+        let crate::db::StoredOutbound { state, control, .. } =
+            self.read_committed_outbound().await?;
         let mut status = OutboundStatus {
             persisted: self.snapshot_from_state(&state, control.as_ref()),
             pending_revision: control
@@ -279,7 +282,16 @@ impl BoxImpl {
         candidate: OutboundSnapshot,
         expected: Option<OutboundRevision>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
-        let (state, mut stored) = self.read_committed_outbound().await?;
+        let crate::db::StoredOutbound {
+            state,
+            control: mut stored,
+            protected_boot,
+        } = self.read_committed_outbound().await?;
+        if protected_boot.is_some_and(|record| record.requires_complete_route()) {
+            return Err(BoxliteError::InvalidState(
+                "Protected Box requires a complete authorized route".into(),
+            ));
+        }
         self.refresh_cached_state(&state)?;
         if self.shutdown_token.is_cancelled()
             || state.status != BoxStatus::Running

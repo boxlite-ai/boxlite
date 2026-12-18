@@ -7,9 +7,10 @@ use std::ffi::{CStr, CString};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-use super::config::GvproxyConfig;
+use super::{ManagedProxyRoute, ManagedRecoveryGateId, config::GvproxyConfig};
 use libgvproxy_sys::{
-    gvproxy_create, gvproxy_destroy, gvproxy_free_string, gvproxy_get_stats, gvproxy_get_version,
+    gvproxy_create, gvproxy_create_managed, gvproxy_destroy, gvproxy_free_string,
+    gvproxy_get_stats, gvproxy_get_version,
 };
 
 /// Create a new gvproxy instance with full configuration
@@ -23,7 +24,32 @@ pub fn create_instance(
     config: &GvproxyConfig,
     revision: Option<&crate::net::OutboundRevision>,
 ) -> BoxliteResult<i64> {
-    let json = serialize_config(config, revision)?;
+    create(config, revision, None)
+}
+
+pub(super) fn create_managed_instance(
+    config: &GvproxyConfig,
+    revision: &crate::net::OutboundRevision,
+    route: Option<&ManagedProxyRoute>,
+    recovery_gate: Option<&ManagedRecoveryGateId>,
+) -> BoxliteResult<i64> {
+    let route_json = serde_json::to_vec(&route)
+        .ok()
+        .and_then(|bytes| CString::new(bytes).ok())
+        .ok_or_else(|| BoxliteError::Network("Invalid managed proxy route".into()))?;
+    create(config, Some(revision), Some((route_json, recovery_gate)))
+}
+
+fn create(
+    config: &GvproxyConfig,
+    revision: Option<&crate::net::OutboundRevision>,
+    managed: Option<(CString, Option<&ManagedRecoveryGateId>)>,
+) -> BoxliteResult<i64> {
+    let json = serialize_config(
+        config,
+        revision,
+        managed.as_ref().and_then(|(_, gate)| *gate),
+    )?;
 
     let c_json = CString::new(json)
         .map_err(|e| BoxliteError::Network(format!("Invalid JSON string: {}", e)))?;
@@ -33,7 +59,13 @@ pub fn create_instance(
     // message (e.g. "listen tcp 0.0.0.0:27380: bind: address already in use"
     // instead of an opaque "gvproxy_create failed").
     let mut err_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
-    let id = unsafe { gvproxy_create(c_json.as_ptr(), &mut err_ptr) };
+    let id = if let Some((route_json, _)) = &managed {
+        // SAFETY: Both strings live through the synchronous FFI call, which copies them.
+        unsafe { gvproxy_create_managed(c_json.as_ptr(), route_json.as_ptr(), &mut err_ptr) }
+    } else {
+        // SAFETY: c_json lives through the synchronous FFI call, which copies it.
+        unsafe { gvproxy_create(c_json.as_ptr(), &mut err_ptr) }
+    };
 
     if id < 0 {
         let detail = if err_ptr.is_null() {
@@ -47,10 +79,11 @@ pub fn create_instance(
             unsafe { gvproxy_free_string(err_ptr) };
             s
         };
-        return Err(BoxliteError::Network(format!(
-            "gvproxy_create failed: {}",
-            detail
-        )));
+        return Err(BoxliteError::Network(if managed.is_some() {
+            "Managed gvproxy startup failed".into()
+        } else {
+            format!("gvproxy_create failed: {detail}")
+        }));
     }
 
     tracing::info!(id, "Created gvproxy instance via FFI");
@@ -61,6 +94,7 @@ pub fn create_instance(
 fn serialize_config(
     config: &GvproxyConfig,
     revision: Option<&crate::net::OutboundRevision>,
+    recovery_gate: Option<&ManagedRecoveryGateId>,
 ) -> BoxliteResult<String> {
     #[derive(serde::Serialize)]
     struct Startup<'a> {
@@ -68,10 +102,13 @@ fn serialize_config(
         config: &'a GvproxyConfig,
         #[serde(skip_serializing_if = "Option::is_none")]
         outbound_revision: Option<&'a crate::net::OutboundRevision>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recovery_gate: Option<&'a ManagedRecoveryGateId>,
     }
     serde_json::to_string(&Startup {
         config,
         outbound_revision: revision,
+        recovery_gate,
     })
     .map_err(|e| BoxliteError::Network(format!("Failed to serialize config: {e}")))
 }

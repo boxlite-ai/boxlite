@@ -21,6 +21,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::BaseDiskID;
 use crate::litebox::box_impl::outbound::{MAX_OUTBOUND_RECORDS, OutboundControl};
 use crate::litebox::config::BoxConfig;
+use crate::litebox::protected_boot::{ProtectedBootReceipt, ProtectedBootState};
 use crate::runtime::id::BoxID;
 use crate::runtime::types::BoxState;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -29,6 +30,17 @@ use super::{Database, db_err};
 
 const OUTBOUND_WRITE_BUDGET: Duration = Duration::from_millis(100);
 const OUTBOUND_WRITE_BACKOFF: Duration = Duration::from_millis(5);
+
+/// The policy and its owner must come from the same SQLite row version.
+#[derive(serde::Deserialize)]
+pub(crate) struct StoredOutbound {
+    #[serde(flatten)]
+    pub(crate) state: BoxState,
+    #[serde(rename = "outbound_control", default)]
+    pub(crate) control: Option<OutboundControl>,
+    #[serde(default)]
+    pub(crate) protected_boot: Option<ProtectedBootState>,
+}
 
 /// Box storage wrapping Database.
 ///
@@ -116,6 +128,52 @@ impl BoxStore {
         Ok(rows_affected > 0)
     }
 
+    pub(crate) fn protected_retirements(
+        &self,
+        selector: &str,
+        runner_box_name: Option<&str>,
+        exact_native_id: bool,
+    ) -> BoxliteResult<Vec<ProtectedBootReceipt>> {
+        let conn = self.db.conn();
+        let mut query = db_err!(conn.prepare(
+            "SELECT receipts FROM protected_boot_retirement
+             WHERE box_id = ?1 OR (NOT ?3 AND (box_name = ?1 OR box_name = ?2))",
+        ))?;
+        let rows = db_err!(
+            query.query_map(params![selector, runner_box_name, exact_native_id], |row| {
+                row.get::<_, String>(0)
+            })
+        )?;
+        let mut receipts = Vec::new();
+        for row in rows {
+            receipts.extend(decode_protected_retirements(&db_err!(row)?)?);
+        }
+        Ok(receipts)
+    }
+
+    pub(crate) fn delete_protected(
+        &self,
+        box_id: &str,
+        boot: &ProtectedBootState,
+        runner_box_name: Option<&str>,
+    ) -> BoxliteResult<()> {
+        let receipts = serde_json::to_string(&boot.retired).map_err(|_| {
+            BoxliteError::Database("Cannot encode retired protected attempts".into())
+        })?;
+        let mut conn = self.db.conn();
+        let tx = db_err!(conn.transaction())?;
+        db_err!(tx.execute(
+            "INSERT INTO protected_boot_retirement (box_id, box_name, receipts)
+             SELECT id, COALESCE(?3, name), ?2 FROM box_config WHERE id = ?1
+             ON CONFLICT(box_id) DO UPDATE SET box_name = excluded.box_name, receipts = excluded.receipts",
+            params![box_id, receipts, runner_box_name],
+        ))?;
+        if db_err!(tx.execute("DELETE FROM box_config WHERE id = ?1", params![box_id]))? != 1 {
+            return Err(BoxliteError::NotFound(box_id.into()));
+        }
+        db_err!(tx.commit())
+    }
+
     // ========================================================================
     // BoxState operations (mutable)
     // ========================================================================
@@ -188,6 +246,7 @@ impl BoxStore {
              json = json_set(?3, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.outbound_control', json_extract(json, '$.outbound_control'), \
+                 '$.protected_boot', json_extract(json, '$.protected_boot'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
              WHERE id = ?4",
@@ -257,17 +316,7 @@ impl BoxStore {
     }
 
     /// Read policy, lifecycle identity and control metadata from one row version.
-    pub(crate) fn outbound_state(
-        &self,
-        box_id: &str,
-    ) -> BoxliteResult<(BoxState, Option<OutboundControl>)> {
-        #[derive(serde::Deserialize)]
-        struct Stored {
-            #[serde(flatten)]
-            state: BoxState,
-            #[serde(default)]
-            outbound_control: Option<OutboundControl>,
-        }
+    pub(crate) fn outbound_state(&self, box_id: &str) -> BoxliteResult<StoredOutbound> {
         let conn = db_err!(
             self.db
                 .open_separate(OpenFlags::SQLITE_OPEN_READ_ONLY, Duration::from_millis(100))
@@ -281,14 +330,14 @@ impl BoxStore {
             .optional()
         )?
         .ok_or_else(|| BoxliteError::NotFound(box_id.into()))?;
-        let stored: Stored = serde_json::from_str(&body).map_err(|e| {
+        let mut stored: StoredOutbound = serde_json::from_str(&body).map_err(|e| {
             BoxliteError::Database(format!("invalid outbound state for {box_id}: {e}"))
         })?;
-        let control = stored
-            .outbound_control
+        stored.control = stored
+            .control
             .map(|value| validate_outbound_control(box_id, value))
             .transpose()?;
-        Ok((stored.state, control))
+        Ok(stored)
     }
 
     pub(crate) async fn save_outbound_control(
@@ -342,6 +391,79 @@ impl BoxStore {
         Ok(conn)
     }
 
+    pub(crate) fn protected_boot(&self, box_id: &str) -> BoxliteResult<Option<ProtectedBootState>> {
+        let body: Option<String> =
+            db_err!(self.db.conn().query_row(
+            "SELECT json_extract(json, '$.protected_boot') FROM box_state WHERE id = ?1",
+            params![box_id], |row| row.get(0),
+        ).optional())?
+            .ok_or_else(|| BoxliteError::NotFound(box_id.into()))?;
+        body.map(|body| {
+            serde_json::from_str(&body)
+                .map_err(|_| BoxliteError::Database("Invalid protected bootstrap state".into()))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn save_protected_boot(
+        &self,
+        box_id: &str,
+        boot: &ProtectedBootState,
+    ) -> BoxliteResult<()> {
+        if boot.outbound.committed.is_some() {
+            return self.save_protected_outbound(box_id, boot, None);
+        }
+        let record = serde_json::to_string(boot).map_err(|_| {
+            BoxliteError::Database("Failed to encode protected bootstrap state".into())
+        })?;
+        let changed = db_err!(self.db.conn().execute(
+            "UPDATE box_state SET json = json_set(json, '$.protected_boot', json(?1), \
+             '$.outbound_policy', json('{\"mode\":\"disabled\"}')) WHERE id = ?2",
+            params![record, box_id],
+        ))?;
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_protected_outbound(
+        &self,
+        box_id: &str,
+        boot: &ProtectedBootState,
+        snapshot: Option<&crate::net::OutboundSnapshot>,
+    ) -> BoxliteResult<()> {
+        let record = serde_json::to_string(boot).map_err(|_| {
+            BoxliteError::Database("Failed to encode protected outbound state".into())
+        })?;
+        let policy = snapshot
+            .map(|snapshot| serde_json::to_string(&snapshot.policy))
+            .transpose()
+            .map_err(|_| {
+                BoxliteError::Database("Failed to encode protected outbound policy".into())
+            })?;
+        let control = snapshot
+            .map(|snapshot| {
+                serde_json::to_string(&OutboundControl::settled(snapshot.revision.clone()))
+            })
+            .transpose()
+            .map_err(|_| {
+                BoxliteError::Database("Failed to encode protected outbound revision".into())
+            })?;
+        let changed = db_err!(self.db.conn().execute(
+            "UPDATE box_state SET json = json_set(
+                CASE WHEN ?1 IS NULL THEN json ELSE json_set(
+                    json, '$.outbound_policy', json(?1), '$.outbound_control', json(?2)
+                ) END, '$.protected_boot', json(?3)
+             ) WHERE id = ?4",
+            params![policy, control, record, box_id],
+        ))?;
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.into()));
+        }
+        Ok(())
+    }
+
     /// Save both config and initial state atomically.
     ///
     /// Uses a transaction to ensure both inserts succeed or neither does.
@@ -375,6 +497,20 @@ impl BoxStore {
         // Serialize state
         let state_json = serde_json::to_string(state)
             .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))?;
+        let retired = load_protected_retirements(&tx, config.id.as_str())?;
+        let protection = if retired.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&ProtectedBootState {
+                    retired,
+                    ..Default::default()
+                })
+                .map_err(|_| {
+                    BoxliteError::Database("Cannot restore retired protected attempts".into())
+                })?,
+            )
+        };
 
         // Insert config (name has UNIQUE constraint, will fail on duplicate)
         db_err!(tx.execute(
@@ -389,8 +525,9 @@ impl BoxStore {
 
         // Insert state
         db_err!(tx.execute(
-            "INSERT INTO box_state (id, status, pid, json) VALUES (?1, ?2, ?3, ?4)",
-            params![config.id, state.status.as_str(), state.pid, state_json],
+            "INSERT INTO box_state (id, status, pid, json) VALUES
+             (?1, ?2, ?3, CASE WHEN ?5 IS NULL THEN ?4 ELSE json_set(?4, '$.protected_boot', json(?5)) END)",
+            params![config.id, state.status.as_str(), state.pid, state_json, protection],
         ))?;
 
         // A clone and its backing-disk dependency become visible together.
@@ -433,6 +570,20 @@ impl BoxStore {
             configs.push(config);
         }
         Ok(configs)
+    }
+
+    pub(crate) fn lookup_exact_id(&self, selector: &str) -> BoxliteResult<Option<BoxID>> {
+        let stored: Option<String> = db_err!(self.db.conn().query_row(
+            "SELECT id FROM box_config WHERE id = ?1 OR name = ?1 ORDER BY (id = ?1) DESC LIMIT 1",
+            params![selector],
+            |row| row.get(0),
+        ).optional())?;
+        stored
+            .map(|id| {
+                BoxID::parse(&id)
+                    .ok_or_else(|| BoxliteError::Database("Invalid persisted Box ID".into()))
+            })
+            .transpose()
     }
 
     /// List all boxes as (config, state) pairs.
@@ -564,6 +715,30 @@ impl BoxStore {
 
         Ok(reset_ids)
     }
+}
+
+fn load_protected_retirements(
+    conn: &rusqlite::Connection,
+    box_id: &str,
+) -> BoxliteResult<Vec<ProtectedBootReceipt>> {
+    let saved: Option<String> = db_err!(
+        conn.query_row(
+            "SELECT receipts FROM protected_boot_retirement WHERE box_id = ?1",
+            params![box_id],
+            |row| row.get(0),
+        )
+        .optional()
+    )?;
+    saved
+        .as_deref()
+        .map(decode_protected_retirements)
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn decode_protected_retirements(receipts: &str) -> BoxliteResult<Vec<ProtectedBootReceipt>> {
+    serde_json::from_str(receipts)
+        .map_err(|_| BoxliteError::Database("Cannot read retired protected attempts".into()))
 }
 
 fn validate_outbound_control(
