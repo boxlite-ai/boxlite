@@ -28,6 +28,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { JobType } from '../enums/job-type.enum'
+import { expireMigrationProbes } from '../utils/runner-migration'
 import { BoxMigrationManager } from './box-migration.manager'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -341,14 +342,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const service = drainService()
     await service.markBoxesOnDrainingRunners()
     expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
-    await jobs.update(
-      { resourceId: box.id },
-      {
-        status: JobStatus.COMPLETED,
-        completedAt: new Date(),
-        resultMetadata: JSON.stringify({ pinnedImage: 'app@sha256:' + 'b'.repeat(64) }),
-      },
-    )
+    await confirmImage(box, 'none')
     await boxes.update(box.id, { labels: { updated: 'yes' } })
     await service.markBoxesOnDrainingRunners()
     expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
@@ -903,6 +897,106 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect((await migrations.findOneByOrFail({ boxId: box.id })).blockReason).toBe('Invalid migration import receipt')
   })
 
+  it.each(['pending', 'claimed'])('cancels drain with a %s export on a downgraded source', async (state) => {
+    const box = await parked()
+    const manager = makeManager()
+    await manager.submitMigrationJobs()
+    const job = await jobs.findOneByOrFail({ resourceId: box.id, type: JobType.EXPORT_BOX })
+    if (state === 'claimed') await jobs.update(job.id, { status: JobStatus.IN_PROGRESS, startedAt: new Date() })
+    await dataSource.getRepository(Runner).update(drainingRunnerId, { capabilities: [], draining: false })
+    await manager.submitMigrationJobs()
+    await manager.submitRollbackJobs()
+    if (state === 'claimed') {
+      expect((await jobs.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.IN_PROGRESS)
+      expect((await migrations.findOneByOrFail({ boxId: box.id })).activeJobId).toBe(job.id)
+      return
+    }
+    expect(await jobs.findOneByOrFail({ id: job.id })).toMatchObject({ status: JobStatus.FAILED, startedAt: null })
+    expect(await migrations.countBy({ boxId: box.id })).toBe(0)
+    expect(await jobs.countBy({ type: JobType.ROLLBACK_EXPORT_BOX })).toBe(0)
+    expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBe(drainingRunnerId)
+  })
+
+  it('does not pin an Agent target whose approval expired while acquiring the Runner row', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box, true)
+    await manager.submitMigrationJobs()
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    await jobs.update(probe.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ agentsReady: true }),
+    })
+    const afterExpiry = Date.now() + 181_000
+    const clock = jest.spyOn(Date, 'now')
+    const listener = {
+      listenTo: () => Runner,
+      afterLoad: (runner: Runner, event: { queryRunner: { isTransactionActive: boolean } }) => {
+        if (runner.id === targetRunnerId && event.queryRunner.isTransactionActive) clock.mockReturnValue(afterExpiry)
+      },
+    }
+    dataSource.subscribers.push(listener)
+    try {
+      await manager.submitMigrationJobs()
+      expect(Date.now()).toBe(afterExpiry)
+    } finally {
+      clock.mockRestore()
+      dataSource.subscribers.splice(dataSource.subscribers.indexOf(listener), 1)
+    }
+    expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+      runnerId: null,
+      targetSequence: 0,
+      activeJobId: null,
+    })
+    expect(await jobs.countBy({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })).toBe(0)
+  })
+
+  it.each(['source', 'target', 'claimed'])(
+    'expires only unclaimed probes after capability loss on %s',
+    async (kind) => {
+      const box = await running()
+      await recordRun(box, 90)
+      const service = drainService()
+      await service.markBoxesOnDrainingRunners()
+      if (kind !== 'source') {
+        await confirmImage(box, 'required')
+        await service.markBoxesOnDrainingRunners()
+      }
+      const probe = await jobs.findOneByOrFail({ resourceId: box.id, status: JobStatus.PENDING })
+      expect(probe.type).toBe(kind === 'source' ? JobType.EXPORT_BOX : JobType.IMPORT_BOX)
+      if (kind === 'claimed') await jobs.update(probe.id, { status: JobStatus.IN_PROGRESS, startedAt: new Date() })
+      await dataSource.getRepository(Runner).update(probe.runnerId, { capabilities: [] })
+      await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+      await expireMigrationProbes(dataSource)
+      const updated = await jobs.findOneByOrFail({ id: probe.id })
+      expect(updated.status).toBe(kind === 'claimed' ? JobStatus.IN_PROGRESS : JobStatus.FAILED)
+      if (kind !== 'claimed') expect(updated.completedAt).toBeInstanceOf(Date)
+    },
+  )
+
+  it('skips a busy Box during receipt replay and retries it on the next sweep', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await manager.submitMigrationJobs()
+    const job = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, resourceId: box.id })
+    await jobs.update(job.id, { status: JobStatus.FAILED, completedAt: new Date() })
+    const handle = BoxMigrationJobReceiver.prototype.handleJobCompletion
+    const replay = jest.spyOn(BoxMigrationJobReceiver.prototype, 'handleJobCompletion')
+    replay.mockImplementationOnce(async function (this: BoxMigrationJobReceiver, ...args) {
+      await whileBoxBusy(box.id, () => handle.apply(this, args))
+    })
+    try {
+      await manager.submitMigrationJobs()
+      expect(replay).toHaveBeenCalledTimes(1)
+      expect((await migrations.findOneByOrFail({ boxId: box.id })).activeJobId).toBe(job.id)
+    } finally {
+      replay.mockRestore()
+    }
+    await manager.submitMigrationJobs()
+    expect((await migrations.findOneByOrFail({ boxId: box.id })).state).toBe(BoxMigrationState.PENDING_ROLLBACK)
+  })
+
   it('releases an unclaimed first import after the target loses migration capability', async () => {
     const box = await parked()
     const manager = makeManager()
@@ -977,6 +1071,65 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     })
   })
 
+  function decommissionService() {
+    return Object.assign(drainService().runnerService, {
+      redisLockProvider: { lock: async () => true, unlock: jest.fn() },
+      redis: { get: async () => '2', del: jest.fn(), set: jest.fn() },
+      logger: { log: jest.fn(), debug: jest.fn(), error: jest.fn(), warn: jest.fn() },
+      invalidateRunnerCache: jest.fn(),
+      boxRepository: boxes,
+    })
+  }
+
+  it.each(['retired', 'missing'])('expires an image probe on a %s source after its last Box leaves', async (kind) => {
+    const box = await running()
+    await recordRun(box, 90)
+    await drainService().markBoxesOnDrainingRunners()
+    const probe = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, resourceId: box.id })
+    expect(probe.getPayload()?.checkImageAt).toBeTruthy()
+    await boxes.update(box.id, { state: BoxState.DESTROYED, runnerId: null })
+    const runners = dataSource.getRepository(Runner)
+    if (kind === 'missing') await runners.delete(drainingRunnerId)
+    const service = decommissionService()
+    await service.handleCheckDecommissionRunners()
+    if (kind === 'retired')
+      expect((await runners.findOneByOrFail({ id: drainingRunnerId })).state).toBe(RunnerState.DECOMMISSIONED)
+    await service.handleCheckDecommissionRunners()
+    expect(await migrations.count()).toBe(0)
+    expect(await jobs.findOneByOrFail({ id: probe.id })).toMatchObject({
+      status: JobStatus.FAILED,
+      startedAt: null,
+      completedAt: expect.any(Date),
+    })
+  })
+
+  it('keeps an actual capture out of probe expiry', async () => {
+    const box = await parked()
+    await makeManager().submitMigrationJobs()
+    await dataSource.getRepository(Runner).update(drainingRunnerId, { capabilities: [] })
+    await expireMigrationProbes(dataSource)
+    expect(await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, resourceId: box.id })).toMatchObject({
+      status: JobStatus.PENDING,
+      startedAt: null,
+    })
+  })
+
+  it.each(['source', 'target', 'completed'])('rechecks a %s migration before decommissioning', async (kind) => {
+    const box = await parked()
+    await boxes.update(box.id, { runnerId: null })
+    await migrations.update(box.id, {
+      runnerId: targetRunnerId,
+      state: kind === 'completed' ? BoxMigrationState.COMPLETED : BoxMigrationState.PENDING_DISCARD_EXPORTED,
+    })
+    const runners = dataSource.getRepository(Runner)
+    const id = kind === 'target' ? targetRunnerId : drainingRunnerId
+    await runners.update(id, { draining: true })
+    await decommissionService().handleCheckDecommissionRunners()
+    expect((await runners.findOneByOrFail({ id })).state).toBe(
+      kind === 'completed' ? RunnerState.DECOMMISSIONED : RunnerState.READY,
+    )
+  })
+
   it.each(['before', 'after'])('expires an unclaimed Agent probe queued %s retirement', async (when) => {
     const box = await parked()
     const manager = makeManager()
@@ -987,13 +1140,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     if (when === 'after') await jobs.delete(probe.id)
     await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
     await dataSource.getRepository(Runner).update(targetRunnerId, { draining: true })
-    const service = Object.assign(drainService().runnerService, {
-      redisLockProvider: { lock: async () => true, unlock: jest.fn() },
-      redis: { get: async () => '2', del: jest.fn(), set: jest.fn() },
-      logger: { log: jest.fn(), debug: jest.fn(), error: jest.fn(), warn: jest.fn() },
-      invalidateRunnerCache: jest.fn(),
-      boxRepository: boxes,
-    })
+    const service = decommissionService()
     await service.handleCheckDecommissionRunners()
     expect((await dataSource.getRepository(Runner).findOneByOrFail({ id: targetRunnerId })).state).toBe(
       RunnerState.DECOMMISSIONED,
@@ -1005,14 +1152,10 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await jobs.findOneByOrFail({ id: probe.id })).toMatchObject({ status: JobStatus.FAILED, startedAt: null })
   })
 
-  it('skips a busy Box and retries it on the next sweep', async () => {
-    const first = await parked('busy')
-    const second = await parked('available')
-    await migrations.update(first.id, { checkedAt: new Date(0) })
-    const manager = makeManager()
+  async function whileBoxBusy(id: string, check: () => Promise<void>) {
     const busy = observer.query(
       `UPDATE box SET "updatedAt" = "updatedAt" WHERE id = $1 RETURNING pg_sleep(2) /* hold-busy-box */`,
-      [first.id],
+      [id],
     )
     try {
       const until = Date.now() + 1500
@@ -1024,12 +1167,22 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
         if (Date.now() >= until) throw new Error('Box update never reached the hold point')
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
-      await manager.submitMigrationJobs()
-      expect(await jobs.countBy({ resourceId: second.id })).toBe(1)
-      expect(await jobs.countBy({ resourceId: first.id })).toBe(0)
+      await check()
     } finally {
       await busy
     }
+  }
+
+  it('skips a busy Box and retries it on the next sweep', async () => {
+    const first = await parked('busy')
+    const second = await parked('available')
+    await migrations.update(first.id, { checkedAt: new Date(0) })
+    const manager = makeManager()
+    await whileBoxBusy(first.id, async () => {
+      await manager.submitMigrationJobs()
+      expect(await jobs.countBy({ resourceId: second.id })).toBe(1)
+      expect(await jobs.countBy({ resourceId: first.id })).toBe(0)
+    })
     await manager.submitMigrationJobs()
     expect(await jobs.countBy({ resourceId: first.id })).toBe(1)
   })

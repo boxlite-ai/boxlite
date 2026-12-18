@@ -1661,7 +1661,10 @@ Zero HTTP traffic does not stop background timers on a live instance.
 Keep the deployment stable until cleanup finishes.
 
 A system administrator can call `PATCH /api/admin/runners/{id}/draining` with
-`{"draining": true}`. Scheduling stops assigning new Boxes to that Runner.
+`{"draining": true}`. New scheduling queries exclude the draining Runner. Ordinary placement on
+another API replica can use its cached candidates for up to two seconds.
+An assignment selected before drain may still finish. Wait for those
+writes to settle before deleting the Runner.
 
 `GET /api/admin/runners/{id}/draining` returns its drain flag and the state or
 blocking reason for each assigned Box and outstanding migration. This read
@@ -1691,7 +1694,8 @@ Claim       Reads eligible ────────────┼─▶ Transfe
 New claim                              └─▶ Reads draining → skip A
 ```
 
-Drain requests deletion of unassigned stock. A Box still being created is
+Drain requests deletion of unassigned stock even when the Redis counter
+reset fails. The caller still receives the reset error. A Box still being created is
 checked when its state changes, and the minute sweep catches late arrivals
 while the Runner remains draining.
 A Box claimed during the transition follows the tenant's ordinary 72-hour
@@ -1754,6 +1758,8 @@ the same region verifies the archive and restores it under that ID.
 For a stopped Box with Agent mounts, the API checks the destination against
 the actual export job before assigning a restore sequence. While tools are
 unavailable, the source keeps the archive and the API retries preparation.
+Before the first assignment, the API checks that the probe is still valid
+after reading the locked Runner. Retries stay on the same Runner.
 The import checks the tools again before writing the candidate.
 
 A stopped source with an unsupported mount or missing digest reports a
@@ -1792,16 +1798,22 @@ this Box version. If B is the only candidate, it can be selected again.
 
 The migration worker checks pending exports and imports every ten seconds.
 A busy Box is skipped for this pass so other transfers can advance.
-The next scan retries it. Completion handlers wait for the current writer.
+The next scan retries it. The same rule applies when a scan replays a
+completion receipt. Direct completion callbacks wait for the current writer.
 Before deleting a Runner, the API checks scheduling, assignments and pending
 migration work while holding the existing Runner lock.
+If drain is canceled before A claims the export, the worker fails the
+pending job and releases the migration. No archive needs cleanup. If a
+poll wins, the worker waits for the result and cleans up as usual.
+
 If B loses eligibility before claiming the first import, the worker fails
 that pending job and releases B for source cleanup. If a poll wins the
 race or a previous attempt could have run, B stays assigned for reconciliation.
 
-The decommission scan expires unclaimed Agent checks for retired or removed
-Runners, including checks queued after retirement. Claimed checks and restores
-follow the normal completion and timeout rules.
+The decommission scan expires unclaimed source image and destination Agent
+checks on retired or missing Runners and on Runners that have lost the
+required capability. This includes checks queued after retirement. Real
+captures, restores and claimed checks are excluded from probe expiry.
 
 The transfer works with the tenant checkpoint endpoint disabled and consumes
 no checkpoint quota.

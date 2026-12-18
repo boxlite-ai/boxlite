@@ -61,11 +61,16 @@ type AgentTarget =
 export async function expireMigrationProbes(dataSource: DataSource) {
   await dataSource.query(
     `UPDATE job j SET status = 'FAILED', "completedAt" = now(), "updatedAt" = now(),
-       version = version + 1, "errorMessage" = 'Runner retired before the Agent check'
+       version = version + 1, "errorMessage" = 'Runner can no longer claim the migration check'
      WHERE j.status = 'PENDING' AND j."startedAt" IS NULL
-       AND j.type = $1 AND j."resourceType" = $2 AND j.payload::jsonb ? 'checkAgentsFor'
-       AND NOT EXISTS (SELECT 1 FROM runner r WHERE r.id::text = j."runnerId" AND r.state <> $3)`,
-    [JobType.IMPORT_BOX, ResourceType.BACKUP, RunnerState.DECOMMISSIONED],
+       AND j."resourceType" = $1
+       AND ((j.type = $2 AND j.payload::jsonb ? 'checkAgentsFor')
+         OR (j.type = $3 AND j.payload::jsonb ? 'checkImageAt'))
+       AND NOT EXISTS (
+         SELECT 1 FROM runner r WHERE r.id::text = j."runnerId" AND r.state <> $4
+           AND r."apiVersion" = '2' AND r.capabilities ? $5
+       )`,
+    [ResourceType.BACKUP, JobType.IMPORT_BOX, JobType.EXPORT_BOX, RunnerState.DECOMMISSIONED, MIGRATION_CAPABILITY],
   )
 }
 

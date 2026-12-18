@@ -666,6 +666,76 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 
 // Migration jobs see two independent BOXLITE_HOME directories, the shared
 // archive transport and the same public Box name on both sides of cutover.
+type interruptedKeylessRecovery struct{ nativeCheckpointRecovery }
+
+func (r interruptedKeylessRecovery) Import(ctx context.Context, archive *checkpoint.DownloadedArchive, _ map[string]string, name string) (string, error) {
+	bx, err := r.client.runtime.Import(ctx, archive.Path, name)
+	if err != nil {
+		return "", err
+	}
+	bx.Close()
+	return "", fmt.Errorf("lost keyless import result")
+}
+
+func TestMigrationDiscardWithKeylessRecovery(t *testing.T) {
+	ctx := t.Context()
+	a := migrationRunner(t)
+	target := uuid.NewString()
+	fixture := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64))
+	source, err := a.runtime.Import(ctx, fixture.Path, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := source.ID()
+	source.Close()
+	artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+	store := &migrationArchiveStore{}
+	capture := func() checkpoint.Artifact {
+		ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
+		archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+			return a.ExportMigration(ctx, target, dir)
+		})
+		if err != nil || archive.SourceNativeID != native {
+			t.Fatalf("expected original disk: %+v %v", archive, err)
+		}
+		if _, err := artifacts.Upload(ctx, archive, store); err != nil {
+			t.Fatal(err)
+		}
+		return archive
+	}
+	request := checkpoint.RestoreRequest{
+		OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover",
+		PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}, Archive: capture(),
+	}
+	r := checkpoint.Restorer{
+		Operations: a.checkpointOperations(), Artifacts: artifacts, Store: store,
+		Backend: interruptedKeylessRecovery{nativeCheckpointRecovery{client: a, target: target}},
+	}
+	if _, err := r.Restore(ctx, request, uuid.NewString()); err == nil || !strings.Contains(err.Error(), "lost keyless import result") {
+		t.Fatalf("expected interrupted recovery: %v", err)
+	}
+	unverified, err := a.runtime.GetInfo(ctx, request.CandidateName())
+	if err != nil {
+		t.Fatal(err)
+	}
+	migration := capture()
+	for range 2 {
+		id, err := artifacts.RetireMigration(ctx, migration.Reference, store, true)
+		if err != nil || id != native {
+			t.Fatalf("discard identity: %q %v", id, err)
+		}
+		if err := a.DiscardMigrationSource(ctx, target, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.runtime.GetInfo(ctx, native); !sdk.IsNotFound(err) || store.data != nil {
+		t.Fatalf("source or archive survived discard: %v", err)
+	}
+	if other, err := a.runtime.GetInfo(ctx, unverified.ID); err != nil || other.ID != unverified.ID {
+		t.Fatalf("discard removed the unverified disk: %v", err)
+	}
+}
+
 func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	t.Setenv("ENVIRONMENT", "development")
 	t.Setenv("BOXLITE_API_URL", "http://127.0.0.1:1")

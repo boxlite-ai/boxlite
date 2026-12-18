@@ -1096,9 +1096,12 @@ export class RunnerService {
       return entityManager.save(Runner, current)
     })
 
-    await this.redis.del(`runner:draining-check:${id}`)
-    this.invalidateRunnerCache(id, false, true)
-    if (draining) this.eventEmitter.emit(RunnerEvents.DRAINING_STARTED, id)
+    try {
+      await this.redis.del(`runner:draining-check:${id}`)
+    } finally {
+      this.invalidateRunnerCache(id, false, true)
+      if (draining) this.eventEmitter.emit(RunnerEvents.DRAINING_STARTED, id)
+    }
     return runner
   }
 

@@ -76,7 +76,7 @@ it('replays the existing job on a second tick and retains its export identity', 
   expect(jobs.createJob).toHaveBeenCalledTimes(1)
   expect(m.arcPath).toBe('gs://test-bucket/captures/migrations/org/round/archive.boxlite')
   expect(m.exportJobId).toBe('export')
-  expect(receiver.handleJobCompletion).toHaveBeenCalledWith({ id: 'export' })
+  expect(receiver.handleJobCompletion).toHaveBeenCalledWith({ id: 'export' }, 'skip_locked')
 })
 
 it('skips a migration that disappears between the sweep and the row lock', async () => {

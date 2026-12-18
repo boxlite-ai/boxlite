@@ -223,6 +223,16 @@ describe('RunnerService decommission verification', () => {
     expect(eventEmitter.emit).not.toHaveBeenCalled()
   })
 
+  it.each([true, false])('publishes committed drain=%s even when the counter reset fails', async (draining) => {
+    const { service, eventEmitter, redis } = createService(0)
+    const invalidate = jest.spyOn(service, 'invalidateRunnerCache')
+    redis.del.mockRejectedValueOnce(new Error('reset failed'))
+    await expect(service.updateDrainingStatus('runner-1', draining)).rejects.toThrow('reset failed')
+    expect(invalidate).toHaveBeenCalledWith('runner-1', false, true)
+    const events = eventEmitter.emit.mock.calls.filter(([name]) => name === 'runner.draining.started')
+    expect(events).toEqual(draining ? [['runner.draining.started', 'runner-1']] : [])
+  })
+
   it('starts reclaiming pool stock immediately after drain commits, never on cancellation', async () => {
     const { service, eventEmitter } = createService(0)
     await service.updateDrainingStatus('runner-1', true)
