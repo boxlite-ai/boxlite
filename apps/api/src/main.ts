@@ -40,6 +40,7 @@ import { Logger as PinoLogger, LoggerErrorInterceptor } from 'nestjs-pino'
 import { BoxliteWsProxyService } from './boxlite-rest/boxlite-ws-proxy.service'
 import { parse as parseYaml } from 'yaml'
 import { MCP_ROOT_ROUTES } from './mcp/mcp-auth-metadata'
+import { POSTHOG_PROXY_ROUTES } from './analytics/posthog-proxy.controller'
 import { mcpStrategy } from './mcp/mcp.controller'
 import { useApiBodyParsers } from './mcp/mcp-body'
 import { McpTools } from './mcp/mcp-tools'
@@ -179,7 +180,7 @@ async function bootstrap() {
   }
 
   const globalPrefix = 'api'
-  app.setGlobalPrefix(globalPrefix, { exclude: [...MCP_ROOT_ROUTES, SECRET_CREDENTIAL_PATH] })
+  app.setGlobalPrefix(globalPrefix, { exclude: [...MCP_ROOT_ROUTES, SECRET_CREDENTIAL_PATH, ...POSTHOG_PROXY_ROUTES] })
 
   // MCP uses the scanned controller routes; Swagger also documents the Applet contract.
   const document = SwaggerModule.createDocument(app, getOpenApiConfig(configService.get('oidc.issuer')))

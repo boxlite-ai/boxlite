@@ -3,7 +3,7 @@ import type { CaptureResult, PostHog, PostHogConfig } from 'posthog-js'
 import { consolePage } from '@/hooks/useConsoleAnalytics'
 
 const forwardedEvents = new Set(['$snapshot', '$exception'])
-const identityEvents = new Set(['$identify', '$groupidentify'])
+const identityEvents = new Set(['$identify', '$create_alias', '$groupidentify'])
 const droppedProperties = [
   '$referrer',
   '$referring_domain',
@@ -18,9 +18,14 @@ let granted = false
 // True while the account's usage analytics is on; `beforeSend` drops identity events otherwise.
 let identityAllowed = false
 
-/** Lets `$identify` and `$groupidentify` through while usage analytics is on. */
+/** Lets `$identify`, `$create_alias` and `$groupidentify` through while usage analytics is on. */
 export function allowIdentity(allowed: boolean) {
   identityAllowed = allowed
+}
+
+/** The first-party `/ph-proxy` on the API's origin, which forwards posthog-js to PostHog. */
+export function posthogProxy(apiUrl: string): string {
+  return new URL(apiUrl, globalThis.location?.href).origin + '/ph-proxy'
 }
 
 /** A page URL reduced to its origin and Console route template, such as `/dashboard/boxes/:boxId`. */

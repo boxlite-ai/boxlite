@@ -213,14 +213,20 @@ A member's "off" or the organization creator's "off" stops collection (see the [
 
 #### Joining boxlite.ai visits
 
-The Console uses the website's PostHog project key and cookie persistence with `cross_subdomain_cookie`. It therefore reads the anonymous ID that boxlite.ai stored in `ph_<key>_posthog` on `.boxlite.ai`. posthog-js stays opted out until the account's choice loads.
+boxlite.ai links into the Console with `#bl_ph=<anonymous ID>` once a visitor accepts statistics. Before sign-in, the Console keeps a valid ID for the tab and strips it from the URL, leaving any `bl_referrer` for signup attribution.
+
+The Console's posthog-js uses the website's project key and `localStorage` persistence. It sets no cookie, because tenant previews on other boxlite.ai subdomains could read a shared one. It stays opted out until the account's choice loads.
 
 | Choice | Console behavior |
 | --- | --- |
-| None or granted | Opts in and calls `identify(sub, {email})`, which merges the website visits into the person |
-| "Off" | Opts out and never identifies; website visits stay anonymous |
+| None or granted | Opts in, calls `identify(sub, {email})`, then `alias(<website ID>)`, merging the website visits into the person |
+| "Off" | Opts out, never identifies and drops the website ID; website visits stay anonymous |
 
-Server events use the same OIDC subject as their distinct ID, so they join that person. Logout calls `posthog.reset()`, so the next sign-in starts from a new anonymous ID. Only `$identify` and `$groupidentify` pass `before_send`, with route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
+Server events use the same OIDC subject as their distinct ID, so they join that person. Logout calls `posthog.reset()`, so the next sign-in starts from a new anonymous ID.
+
+Only `$identify`, `$create_alias` and `$groupidentify` pass `before_send`. They keep route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
+
+Requests go through the API's first-party `/ph-proxy` (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
 
 The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 

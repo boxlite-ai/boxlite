@@ -1900,6 +1900,20 @@ Saving the selection updates the personal preference without an additional GET.
 A fresh scoped consent response takes precedence once the opt-in write has settled.
 The API checks the saved user and creator grants against each event's original timestamp before delivery.
 
+### First-party PostHog proxy
+
+`/ph-proxy/*` on the API origin, outside the `/api` prefix, carries the Console's posthog-js traffic to PostHog. It mirrors a reverse proxy, so ad blockers that drop the PostHog host don't drop `$identify`.
+
+| Path | Upstream |
+| --- | --- |
+| `POST /ph-proxy/e`, `/i/v0/e`, `/batch`, `/flags` | The regional ingestion host for `POSTHOG_HOST` |
+| `GET /ph-proxy/array/<project key>/config` | The regional asset host, for the configured key only |
+| Anything else, including recordings (`/s`) | 404, nothing forwarded |
+
+The proxy needs no credentials. Browsers whose account saved "off" opt out before sending.
+
+It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation.
+
 ### Console recordings relay
 
 The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT. The relay calls `AnalyticsConsentService.dispatch` with the member and organization, so the member and creator grants must both predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
