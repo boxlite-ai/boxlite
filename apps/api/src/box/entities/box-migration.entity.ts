@@ -21,7 +21,9 @@ export class BoxMigration {
   @Column({ type: 'uuid', nullable: true }) exportJobId: string | null
   @Column({ type: 'uuid', nullable: true }) activeJobId: string | null
   @Column({ type: 'int', default: 0 }) targetSequence = 0
-  @Column({ type: 'jsonb', nullable: true }) archive: (CheckpointArchive & { sourceNativeId: string }) | null
+  @Column({ type: 'jsonb', nullable: true }) archive:
+    | (CheckpointArchive & { sourceNativeId: string; requiresAgents?: boolean })
+    | null
   @Column({ type: 'varchar', nullable: true }) blockReason: string | null
   @Column({ type: 'timestamptz', default: () => 'now()' }) checkedAt: Date
   @Column({ type: 'timestamp with time zone' }) updatedAt: Date

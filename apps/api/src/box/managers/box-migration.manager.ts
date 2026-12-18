@@ -27,6 +27,7 @@ import {
   lockMigration,
   exportBlockReason,
   migrationTargets,
+  migrationAgentTarget,
   restoreRequest,
 } from '../utils/runner-migration'
 
@@ -113,10 +114,11 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
   private async advance(row: BoxMigration) {
     // Scheduling uses its own repository connection. Resolve candidates before
     // opening the transaction, then recheck the chosen runner under its lock.
-    let targetId = row.runnerId
-    if (!row.activeJobId && !targetId && row.state === State.PENDING_IMPORT && row.box) {
+    let candidates: string[] = []
+    if (!row.activeJobId && !row.runnerId && row.state === State.PENDING_IMPORT && row.box) {
       const runners = await this.runnerService.findAvailableRunners(migrationTargets(row.box))
-      targetId = await this.chooseTarget(row, runners)
+      const preferred = await this.chooseTarget(row, runners)
+      if (preferred) candidates = [preferred, ...runners.map((r) => r.id).filter((id) => id !== preferred)]
     }
     const next = await this.dataSource.transaction(async (em) => {
       const locked = await lockMigration(em, row.boxId)
@@ -127,7 +129,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         await em.update(BoxMigration, m.boxId, { checkedAt: m.checkedAt })
         return { receipt: await em.findOneByOrFail(Job, { id: m.activeJobId }) }
       }
-      const action = await this.nextAction(em, m, box, undisturbed, targetId)
+      const action = await this.nextAction(em, m, box, undisturbed, candidates)
       if (!action && m.state === State.PENDING_ROLLBACK && !m.arcPath && !m.runnerId) {
         await em.delete(BoxMigration, m.boxId)
         return
@@ -142,9 +144,12 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
           box.id,
           action.payload,
         )
-        m.activeJobId = job.id
-        if (action.type === JobType.EXPORT_BOX) m.exportJobId = job.id
-        if (m.state !== State.PENDING_ROLLBACK) m.blockReason = null
+        // A probe cannot publish a candidate. Only a restore owns a target sequence.
+        if (!action.payload.checkAgentsFor) {
+          m.activeJobId = job.id
+          if (action.type === JobType.EXPORT_BOX) m.exportJobId = job.id
+          if (m.state !== State.PENDING_ROLLBACK) m.blockReason = null
+        }
       }
       await em.save(BoxMigration, m)
       return { job }
@@ -158,7 +163,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     m: BoxMigration,
     box: Box,
     undisturbed: boolean,
-    targetId: string | null,
+    candidates: string[],
   ): Promise<Dispatch | null> {
     const ref = {
       checkpointId: m.operationId,
@@ -184,6 +189,9 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       return null
     }
     if (m.state === State.PENDING_EXPORT) {
+      // A rejected source retains the failed capture ID after cleanup.
+      // Only a source change or cancellation releases this operation.
+      if (m.exportJobId && !m.arcPath) return null
       const prefix = this.config.get('checkpoint.archivePrefix')
       m.blockReason = exportBlockReason(box, source, prefix)
       if (!m.blockReason) {
@@ -197,12 +205,23 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       m.state = State.PENDING_ROLLBACK
       return null
     }
-    const pinned = m.runnerId ?? targetId
+    let pinned = m.runnerId ?? candidates[0]
+    let probe = false
+    if (!m.runnerId && m.archive.requiresAgents && candidates.length) {
+      const check = await migrationAgentTarget(em, box.id, candidates, m.archive.exportJobId)
+      m.blockReason = check.reason
+      if (check.state === 'wait') return null
+      pinned = check.id
+      probe = check.state === 'probe'
+    }
     const target = pinned && (await em.findOne(Runner, { where: { id: pinned }, lock: { mode: 'pessimistic_read' } }))
     if (!canReceive(box, target || null)) {
       if (m.runnerId) m.state = State.PENDING_ROLLBACK
       m.blockReason = 'No compatible target runner'
       return null
+    }
+    if (probe) {
+      return { type: JobType.IMPORT_BOX, runnerId: pinned, payload: { checkAgentsFor: m.archive.exportJobId } }
     }
     if (!m.runnerId) {
       const checkpoint =

@@ -35,7 +35,10 @@ func (c *Client) RestoreCheckpoint(ctx context.Context, request checkpoint.Resto
 		Operations: c.checkpointOperations(),
 		Artifacts:  artifacts,
 		Store:      store,
-		Backend:    nativeCheckpointRecovery{client: c, target: request.Target, migration: request.Archive.SourceNativeID != ""},
+		Backend: nativeCheckpointRecovery{
+			client: c, target: request.Target, migration: request.Archive.SourceNativeID != "",
+			requiresAgents: request.Archive.RequiresAgents,
+		},
 	}
 	return restorer.Restore(ctx, request, attemptID)
 }
@@ -83,7 +86,7 @@ func (c *Client) CancelMigration(ctx context.Context, req checkpoint.RestoreRequ
 			return err
 		}
 	}
-	if err := c.reclaimMigrationCandidate(ctx, id); err != nil {
+	if err := c.reclaimMigrationDirectory(ctx, id); err != nil {
 		return err
 	}
 	if err := c.removeMigrationReceipt(id); err != nil {
@@ -94,7 +97,7 @@ func (c *Client) CancelMigration(ctx context.Context, req checkpoint.RestoreRequ
 
 // Runtime deletion can commit before unlinking the disk. Recheck the exact
 // native ID before reclaiming an orphan, never the logical Box or its name.
-func (c *Client) reclaimMigrationCandidate(ctx context.Context, id string) error {
+func (c *Client) reclaimMigrationDirectory(ctx context.Context, id string) error {
 	directory := filepath.Join(c.homeDir, "boxes", id)
 	if _, err := os.Lstat(directory); errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -106,7 +109,7 @@ func (c *Client) reclaimMigrationCandidate(ctx context.Context, id string) error
 		return err
 	}
 	if err == nil && info.ID == id {
-		return fmt.Errorf("migration candidate %s still exists in the runtime", id)
+		return fmt.Errorf("migration disk %s still exists in the runtime", id)
 	}
 	root, err := os.OpenRoot(filepath.Join(c.homeDir, "boxes"))
 	if err != nil {
@@ -117,7 +120,7 @@ func (c *Client) reclaimMigrationCandidate(ctx context.Context, id string) error
 		return err
 	}
 	if _, err := root.Lstat(id); !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cannot confirm removal of migration candidate %s", id)
+		return fmt.Errorf("cannot confirm removal of migration disk %s", id)
 	}
 	return nil
 }
@@ -143,16 +146,10 @@ func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID st
 		}
 	}
 
-	// Runtime deletion drops the database row before reclaiming the directory.
-	// A missing row alone cannot release the source Runner for retirement.
-	_, err = os.Lstat(filepath.Join(c.homeDir, "boxes", id))
-	if errors.Is(err, os.ErrNotExist) {
-		return c.removeMigrationReceipt(id)
+	if err := c.reclaimMigrationDirectory(ctx, id); err != nil {
+		return err
 	}
-	if err != nil {
-		return fmt.Errorf("verify migration source %s: %w", id, err)
-	}
-	return fmt.Errorf("migration source directory for %s still exists", id)
+	return c.removeMigrationReceipt(id)
 }
 
 func (c *Client) removeMigrationReceipt(id string) error {
@@ -182,9 +179,10 @@ func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.Targ
 // This adapter is invoked with the logical target lease already held. Calling
 // public Client lifecycle methods here would acquire that lease recursively.
 type nativeCheckpointRecovery struct {
-	client    *Client
-	target    string
-	migration bool
+	client         *Client
+	target         string
+	migration      bool
+	requiresAgents bool
 }
 
 func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string) (*checkpoint.NativeBox, error) {

@@ -321,41 +321,61 @@ func hasMountDigest(path, prefix string) bool {
 	return ok && len(hash) == 64 && strings.Trim(hash, "0123456789abcdef") == ""
 }
 
-func (p *checkpointImport) rebindMigrationAgents(options map[string]json.RawMessage) error {
+func (c *Client) checkMigrationMounts(options map[string]json.RawMessage) (bool, error) {
 	if raw, ok := options["mounts"]; ok {
 		var mounts []json.RawMessage
 		if err := json.Unmarshal(raw, &mounts); err != nil || mounts == nil || len(mounts) != 0 {
-			return fmt.Errorf("migration does not support typed mounts")
+			return false, checkpoint.ErrMigrationMounts
 		}
 	}
 	raw, ok := options["volumes"]
 	if !ok {
-		return nil
+		return false, nil
 	}
 	var volumes []migrationBind
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&volumes); err != nil || volumes == nil {
-		return fmt.Errorf("unsupported migration volumes")
+		return false, checkpoint.ErrMigrationMounts
 	}
 	if len(volumes) == 0 {
-		return nil
+		return false, nil
 	}
-	root, _ := p.client.agentRoot()
+	root, _ := c.agentRoot()
 	if !migrationAgentBinds(root, volumes) {
-		return fmt.Errorf("migration requires read-only platform agent mounts")
+		return false, checkpoint.ErrMigrationMounts
 	}
-	plan, err := p.client.planAgentMounts(nil)
+	return true, nil
+}
+
+func (c *Client) CheckMigrationAgents() error {
+	_, err := c.prepareMigrationAgents()
+	return err
+}
+
+func (c *Client) prepareMigrationAgents() (agentMounts, error) {
+	plan, err := c.planAgentMounts(nil)
 	if err != nil {
-		return fmt.Errorf("prepare migration agent bundle: %w", err)
+		return agentMounts{}, fmt.Errorf("prepare migration agent bundle: %w", err)
 	}
-	// The source hash does not identify which tools were installed. Require
-	// both before retiring a source that carried a platform bundle.
+	// A source bundle hash does not identify which tools it contained.
 	if plan.openCode == "" || plan.codex == "" {
-		return fmt.Errorf("migration requires a destination bundle with OpenCode and Codex")
+		return agentMounts{}, fmt.Errorf("migration requires a destination bundle with OpenCode and Codex")
 	}
 	if err := plan.preflightCodexReceipt(); err != nil {
-		return fmt.Errorf("prepare migration Codex receipt: %w", err)
+		return agentMounts{}, fmt.Errorf("prepare migration Codex receipt: %w", err)
+	}
+	return plan, nil
+}
+
+func (p *checkpointImport) rebindMigrationAgents(options map[string]json.RawMessage) error {
+	required, err := p.client.checkMigrationMounts(options)
+	if err != nil || !required {
+		return err
+	}
+	plan, err := p.client.prepareMigrationAgents()
+	if err != nil {
+		return err
 	}
 	p.agents = plan
 	options["volumes"], err = json.Marshal([]migrationBind{{

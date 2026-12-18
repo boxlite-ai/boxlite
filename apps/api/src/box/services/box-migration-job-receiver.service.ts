@@ -13,7 +13,7 @@ import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { validateArchive } from '../utils/checkpoint-archive'
-import { canReceive, lockMigration, migrationJobs } from '../utils/runner-migration'
+import { canReceive, lockMigration, migrationJobs, IMAGE_BLOCK, MOUNT_BLOCK } from '../utils/runner-migration'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 
 const MAX_CONSECUTIVE_IMPORT_FAILURES = 3
@@ -57,6 +57,7 @@ export class BoxMigrationJobReceiver {
 
   async handleJobCompletion(job: Job): Promise<void> {
     if (job.type === JobType.EXPORT_BOX && job.getPayload()?.checkImageAt) return
+    if (job.type === JobType.IMPORT_BOX && job.getPayload()?.checkAgentsFor) return
     if (
       job.resourceType !== ResourceType.BACKUP ||
       (job.status !== JobStatus.COMPLETED && job.status !== JobStatus.FAILED)
@@ -85,7 +86,11 @@ export class BoxMigrationJobReceiver {
             kind: 'disk',
           })
           if (success && archive && typeof result?.sourceNativeId === 'string' && result.sourceNativeId.length > 0) {
-            m.archive = { ...archive, sourceNativeId: result.sourceNativeId }
+            m.archive = {
+              ...archive,
+              sourceNativeId: result.sourceNativeId,
+              requiresAgents: result.requiresAgents === true,
+            }
           } else if (success) {
             reason = 'Invalid migration export receipt'
           }
@@ -127,7 +132,20 @@ export class BoxMigrationJobReceiver {
           break
         case JobType.ROLLBACK_EXPORT_BOX:
           if (m.state !== State.PENDING_ROLLBACK) return
-          if (success) m.arcPath = ''
+          if (success) {
+            m.arcPath = ''
+            // Cleanup errors may have replaced blockReason. Only a structured
+            // receipt from this capture can stop retries for the same source.
+            if (undisturbed && !m.archive && m.exportJobId) {
+              const capture = await em.findOneBy(Job, { id: m.exportJobId, status: JobStatus.FAILED })
+              const refusal = capture?.getResultMetadata()
+              if (refusal?.operationId === m.operationId) {
+                if (refusal.sourceBlock === 'mounts') reason = MOUNT_BLOCK
+                if (refusal.sourceBlock === 'image') reason = IMAGE_BLOCK
+                if (reason) m.state = State.PENDING_EXPORT
+              }
+            }
+          }
           break
         case JobType.DISCARD_EXPORTED_BOX:
           if (m.state !== State.PENDING_DISCARD_EXPORTED) return

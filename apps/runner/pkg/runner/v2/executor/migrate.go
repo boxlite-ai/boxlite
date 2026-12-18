@@ -38,16 +38,16 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 	}
 	if check.CheckImageAt != "" {
 		source, ok := e.backend.(interface {
-			MigrationImage(context.Context, string) (string, error)
+			MigrationSource(context.Context, string) (string, string, error)
 		})
 		if !ok || job.ResourceType != "BACKUP" || job.ResourceId == "" {
 			return nil, fmt.Errorf("invalid migration image check")
 		}
-		pin, err := source.MigrationImage(ctx, job.ResourceId)
+		pin, mounts, err := source.MigrationSource(ctx, job.ResourceId)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]string{"pinnedImage": pin}, nil
+		return map[string]string{"pinnedImage": pin, "agentMounts": mounts}, nil
 	}
 	ref, err := e.migrationReference(job)
 	if err != nil {
@@ -57,19 +57,30 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	exporter, ok := e.backend.(backend.CheckpointExporter)
+	exporter, ok := e.backend.(interface {
+		ExportMigration(context.Context, string, string) (checkpoint.CaptureResult, error)
+	})
 	if !ok {
 		return nil, fmt.Errorf("backend cannot capture a migration")
 	}
 	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, directory string) (checkpoint.CaptureResult, error) {
-		capture, err := exporter.ExportCheckpoint(ctx, ref.SourceBoxID, directory, checkpoint.KindDisk)
+		capture, err := exporter.ExportMigration(ctx, ref.SourceBoxID, directory)
 		if err == nil && capture.SourceNativeID == "" {
 			return capture, fmt.Errorf("migration requires the captured native box ID")
 		}
 		return capture, err
 	})
 	if err != nil {
-		return nil, err
+		block := ""
+		switch {
+		case errors.Is(err, checkpoint.ErrImageDigest):
+			block = "image"
+		case errors.Is(err, checkpoint.ErrMigrationMounts):
+			block = "mounts"
+		default:
+			return nil, err
+		}
+		return map[string]string{"operationId": ref.CheckpointID, "sourceBlock": block}, err
 	}
 	return artifacts.Upload(ctx, archive, e.archiveStore)
 }
@@ -99,6 +110,23 @@ func (e *Executor) migrationRestore(job *apiclient.Job) (checkpoint.RestoreReque
 }
 
 func (e *Executor) importBox(ctx context.Context, job *apiclient.Job) (any, error) {
+	var probe struct {
+		CheckAgentsFor string `json:"checkAgentsFor"`
+	}
+	if err := e.parsePayload(job.Payload, &probe); err != nil {
+		return nil, err
+	}
+	if probe.CheckAgentsFor != "" {
+		target, ok := e.backend.(interface{ CheckMigrationAgents() error })
+		if !ok || job.ResourceType != "BACKUP" || job.ResourceId == "" {
+			return nil, fmt.Errorf("invalid migration target check")
+		}
+		err := target.CheckMigrationAgents()
+		if err != nil {
+			e.log.WarnContext(ctx, "destination agents unavailable for migration", "job_id", job.Id, "error", err)
+		}
+		return map[string]bool{"agentsReady": err == nil}, nil
+	}
 	req, err := e.migrationRestore(job)
 	if err != nil {
 		return nil, err
