@@ -29,12 +29,17 @@ is community-maintained, and is verified on x86_64 NixOS only.
 
 ```bash
 # Initialize this checkout's missing submodules, including new worktrees.
-nix develop -c boxlite-fhs make setup:submodules
-nix develop -c boxlite-fhs make cli
+nix develop -c make setup:submodules
+nix develop -c make cli
+nix develop -c make test:unit:vmm
 nix develop -c boxlite-fhs make test:unit:scripts test:vmm:boot test:apps:infra
 nix develop -c boxlite-fhs make test:unit:guest
 nix develop -c boxlite-fhs make test:unit:rust FILTER=jailer
 ```
+
+Use the ordinary shell for builds, managed E2E and VMM tests. When `/bin/bash`
+is absent, the shell directs Make to the flake's Bash. VMM ACL tests need more
+than one user ID, and managed services need the host's mounts and FUSE helper.
 
 `boxlite-fhs` runs a command in a private mount namespace on Linux hosts that
 allow unprivileged user namespaces. It supplies `/bin` and `/usr/bin` for
@@ -48,8 +53,8 @@ a parent process without inherited seccomp filters.
 
 For automatic loading with nix-direnv, put `use flake` in a local `.envrc` and
 run `direnv allow` in each trusted worktree. Then omit `nix develop -c` above.
-Keep `boxlite-fhs` for tests that need the mount namespace. To run hooks in
-that environment, use `boxlite-fhs git commit` or `boxlite-fhs git push`.
+Use `boxlite-fhs` only for commands that need the fixture paths above. It maps
+one UID, so wrapping the entire `make test:all` matrix breaks multi-user tests.
 
 - `flake.lock` pins nixpkgs (`nixos-26.05`), so every host gets the same gcc,
   musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin. Go is `go_1_25`,

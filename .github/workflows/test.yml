@@ -210,8 +210,9 @@ jobs:
               - '.github/ci-config.json'
               - '.github/actions/ci-config/**/!(*.md)'
               - '.github/workflows/test.yml'
-            # nix matches what `make cli` reads inside the flake dev shell.
+            # The Nix job also compares the shell's Go minor with apps/go.work.
             nix:
+              - 'apps/go.work'
               - 'flake.nix'
               - 'flake.lock'
               - 'src/deps/**/!(*.md)'
@@ -1182,11 +1183,6 @@ jobs:
       - name: Check the flake
         run: nix flake check
 
-      - name: Check development gates in the dev shell
-        run: |
-          nix develop --ignore-environment --keep HOME --keep USER \
-            -c make lint:c fmt:check:c
-
       # Drop the runner's environment so preinstalled compilers cannot mask a
       # tool missing from flake.nix. The flake puts $CARGO_HOME/bin first on
       # PATH, where the runner preinstalls rustup, so both Rust homes start
@@ -1203,6 +1199,24 @@ jobs:
             --keep CARGO_HOME --keep RUSTUP_HOME --keep RUSTC_WRAPPER \
             --keep CARGO_INCREMENTAL --keep SCCACHE_IGNORE_SERVER_IO_ERROR \
             -c make cli
+
+      - name: Enable KVM and verify unprivileged user namespaces
+        run: |
+          sudo chmod a+rw /dev/kvm
+          if [ "$(id -u)" -eq 0 ]; then
+            sudo -u nobody unshare --user --map-root-user --mount --propagation private true
+          else
+            unshare --user --map-root-user --mount --propagation private true
+          fi
+
+      - name: Boot a box
+        timeout-minutes: 10
+        run: ./target/debug/boxlite run --rm alpine:latest echo ok
+
+      - name: Check development gates in the dev shell
+        run: |
+          nix develop --ignore-environment --keep HOME --keep USER \
+            -c make lint:c fmt:check:c
 
       - name: Check CI tools in the dev shell
         run: |
@@ -1223,25 +1237,12 @@ jobs:
               gh --version
             '
 
-      - name: Enable KVM and verify unprivileged user namespaces
-        run: |
-          sudo chmod a+rw /dev/kvm
-          if [ "$(id -u)" -eq 0 ]; then
-            sudo -u nobody unshare --user --map-root-user --mount --propagation private true
-          else
-            unshare --user --map-root-user --mount --propagation private true
-          fi
-
       - name: Exercise test paths in the Nix mount namespace
         run: |
           export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup"
           nix develop --ignore-environment --keep HOME --keep USER \
             --keep CARGO_HOME --keep RUSTUP_HOME -c boxlite-fhs make \
             test:unit:scripts test:vmm:boot test:apps:infra test:unit:guest
-
-      - name: Boot a box
-        timeout-minutes: 10
-        run: ./target/debug/boxlite run --rm alpine:latest echo ok
 
   # API tests need real Redis and Postgres services for integration coverage.
   api:

@@ -25,10 +25,12 @@
         done
         ln -s ${muslCC}/bin/x86_64-unknown-linux-musl-gcc $out/bin/musl-gcc
       '';
-      # Nixpkgs Make searches PATH for sh. Some fixtures deliberately expose
-      # only bash, relying on GNU Make's upstream /bin/sh default.
-      testMake = pkgs.writeShellScriptBin "make" ''
-        if ! command -v sh >/dev/null; then
+      # Native builds need the Bash named by make/vars.mk. Inside boxlite-fhs,
+      # fixtures with a restricted PATH expect GNU Make's /bin/sh default.
+      shellMake = pkgs.writeShellScriptBin "make" ''
+        if [[ ! -x /bin/bash ]]; then
+          set -- SHELL=${pkgs.runtimeShell} "$@"
+        elif ! command -v sh >/dev/null; then
           set -- SHELL=/bin/sh "$@"
         fi
         exec ${pkgs.gnumake}/bin/make "$@"
@@ -38,7 +40,7 @@
       testBin = pkgs.runCommand "boxlite-test-bin" { } ''
         mkdir -p "$out"
         for pkg in ${pkgs.lib.concatStringsSep " " (with pkgs; [
-          bash coreutils diffutils findutils gawk gnugrep gnused jq openssh testMake
+          bash coreutils diffutils findutils gawk gnugrep gnused jq openssh shellMake
         ])}; do
           ln -s "$pkg"/bin/* "$out/"
         done
@@ -68,6 +70,11 @@
           mount -n --bind -o ro ${pkgs.emptyDirectory} /run/nscd
         fi
         mount -n --bind -o ro "$scratch/passwd" /etc/passwd
+        # Root's SSH test runner unshares mounts in this user namespace.
+        # Ordinary callers create a nested user namespace of their own.
+        if (( UID == 0 )); then
+          exec "$@"
+        fi
         exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- "$@"
       '';
       testEnv = pkgs.writeShellScriptBin "boxlite-fhs" ''
@@ -83,7 +90,7 @@
         ' /etc/passwd > "$scratch/passwd"
         # Let Make use cc from PATH, including a fixture's own compiler.
         unset CC
-        export PATH="${testMake}/bin:$PATH" TMPDIR="$scratch/tmp"
+        export PATH="${shellMake}/bin:$PATH" TMPDIR="$scratch/tmp"
         unshare --user --map-current-user --mount --propagation private --keep-caps \
           ${mountTestTools} "$scratch" "$@"
       '';
@@ -122,6 +129,9 @@
           export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # musl only via PATH aliases; as a package it would leak into host gcc links.
           export PATH="''${CARGO_HOME:-$HOME/.cargo}/bin:${muslAlias}/bin:$PATH"
+          if [[ ! -x /bin/bash ]]; then
+            export PATH="${shellMake}/bin:$PATH"
+          fi
         '';
       };
     };
