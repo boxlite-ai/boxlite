@@ -1,12 +1,12 @@
 import { ExecutionContext, INestApplication, UnauthorizedException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
-import { getRepositoryToken } from '@nestjs/typeorm'
 import { AddressInfo } from 'node:net'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { OtelCollectorGuard } from '../../auth/otel-collector.guard'
 import { SystemActionGuard } from '../../auth/system-action.guard'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { Box } from '../entities/box.entity'
+import { BoxRepository } from '../repositories/box.repository'
 import { RunnerService } from '../services/runner.service'
 import { InternalRuntimeLogsController } from './internal-runtime-logs.controller'
 
@@ -16,7 +16,7 @@ describe('InternalRuntimeLogsController', () => {
 
   const runnerA = { id: 'runner-a' }
   const runnerB = { id: 'runner-b' }
-  let boxRecord: Partial<Box> | null = null
+  let boxRecord: Partial<Box> = {}
   let orgPolicy = { mainLogsEnabled: true, execLogsEnabled: false }
   let orgOtel: { endpoint: string; headers?: Record<string, string> } | null = null
 
@@ -29,7 +29,7 @@ describe('InternalRuntimeLogsController', () => {
   }
 
   const boxRepo = {
-    findOne: jest.fn(async ({ where: { id } }) => (boxRecord && boxRecord.id === id ? boxRecord : null)),
+    findOne: jest.fn(async ({ where: { id } }) => (boxRecord.id === id ? boxRecord : null)),
   }
 
   const orgService = {
@@ -44,7 +44,7 @@ describe('InternalRuntimeLogsController', () => {
         OtelCollectorGuard,
         SystemActionGuard,
         { provide: RunnerService, useValue: runnerService },
-        { provide: getRepositoryToken(Box), useValue: boxRepo },
+        { provide: BoxRepository, useValue: boxRepo },
         { provide: OrganizationService, useValue: orgService },
       ],
     })
@@ -109,7 +109,7 @@ describe('InternalRuntimeLogsController', () => {
     const staleRes = await post({ runnerToken: 'token-a', boxId: 'box-1', epoch: 1 })
     expect(staleRes.status).toBe(409)
 
-    boxRecord!.updatedAt = new Date(Date.now() - 120_000)
+    boxRecord.updatedAt = new Date(Date.now() - 120_000)
     const expiredGrace = await post({ runnerToken: 'token-a', boxId: 'box-1', epoch: 2 })
     expect(expiredGrace.status).toBe(409)
 
@@ -127,12 +127,12 @@ describe('InternalRuntimeLogsController', () => {
   })
 
   it('allows post-destroy tail flush within 5m grace when lastLogRunnerId matches', async () => {
-    boxRecord!.runnerId = undefined
-    boxRecord!.lastLogRunnerId = 'runner-a'
-    boxRecord!.updatedAt = new Date(Date.now() - 30_000)
+    boxRecord.runnerId = undefined
+    boxRecord.lastLogRunnerId = 'runner-a'
+    boxRecord.updatedAt = new Date(Date.now() - 30_000)
     expect((await post({ runnerToken: 'token-a', boxId: 'box-1', epoch: 3 })).status).toBe(200)
 
-    boxRecord!.updatedAt = new Date(Date.now() - 10 * 60_000)
+    boxRecord.updatedAt = new Date(Date.now() - 10 * 60_000)
     expect((await post({ runnerToken: 'token-a', boxId: 'box-1', epoch: 3 })).status).toBe(403)
   })
 })

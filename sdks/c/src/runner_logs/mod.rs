@@ -63,12 +63,11 @@ fn spawn_consumer(
                     match item {
                         Some(ev) => {
                             processor.handle_item(ev, now, now_ms);
-                            if processor.should_flush_batch(now) {
-                                if let Some(batch) = processor.take_batch() {
-                                    if tx.send(batch).await.is_err() {
-                                        return;
-                                    }
-                                }
+                            if processor.should_flush_batch(now)
+                                && let Some(batch) = processor.take_batch()
+                                && tx.send(batch).await.is_err()
+                            {
+                                return;
                             }
                             since_yield += 1;
                             if since_yield >= FRAMES_PER_YIELD {
@@ -88,12 +87,11 @@ fn spawn_consumer(
                 _ = ticker.tick() => {
                     let now = Instant::now();
                     processor.tick(now, now_unix_ms());
-                    if processor.should_flush_batch(now) {
-                        if let Some(batch) = processor.take_batch() {
-                            if tx.send(batch).await.is_err() {
-                                return;
-                            }
-                        }
+                    if processor.should_flush_batch(now)
+                        && let Some(batch) = processor.take_batch()
+                        && tx.send(batch).await.is_err()
+                    {
+                        return;
                     }
                 }
             }

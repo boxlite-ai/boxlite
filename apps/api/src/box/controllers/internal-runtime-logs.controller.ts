@@ -12,9 +12,7 @@ import {
   ValidationPipe,
 } from '@nestjs/common'
 import { ApiBearerAuth, ApiOkResponse, ApiOperation, ApiProperty, ApiSchema, ApiTags } from '@nestjs/swagger'
-import { InjectRepository } from '@nestjs/typeorm'
 import { IsInt, IsNotEmpty, IsString, Min } from 'class-validator'
-import { Repository } from 'typeorm'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { OrGuard } from '../../auth/or.guard'
 import { OtelCollectorGuard } from '../../auth/otel-collector.guard'
@@ -23,7 +21,7 @@ import { RequiredApiRole } from '../../common/decorators/required-role.decorator
 import { OtelConfigDto } from '../../organization/dto/otel-config.dto'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { SystemRole } from '../../user/enums/system-role.enum'
-import { Box } from '../entities/box.entity'
+import { BoxRepository } from '../repositories/box.repository'
 import { RunnerService } from '../services/runner.service'
 
 const PREVIOUS_EPOCH_GRACE_MS = 60_000
@@ -80,8 +78,7 @@ export class InternalRuntimeLogsAuthorizeResponseDto {
 export class InternalRuntimeLogsController {
   constructor(
     private readonly runnerService: RunnerService,
-    @InjectRepository(Box)
-    private readonly boxRepository: Repository<Box>,
+    private readonly boxRepository: BoxRepository,
     private readonly organizationService: OrganizationService,
   ) {}
 

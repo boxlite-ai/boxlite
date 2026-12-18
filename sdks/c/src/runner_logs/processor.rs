@@ -480,10 +480,9 @@ impl LogProcessor {
             .iter()
             .min_by_key(|(_, st)| st.last_activity)
             .map(|(k, _)| k.clone())
+            && let Some(mut evicted) = self.streams.remove(&evict_key)
         {
-            if let Some(mut evicted) = self.streams.remove(&evict_key) {
-                self.flush_stream_partial(&evict_key, &mut evicted, now, now_ms);
-            }
+            self.flush_stream_partial(&evict_key, &mut evicted, now, now_ms);
         }
     }
 
@@ -791,11 +790,11 @@ impl LogProcessor {
     }
 
     fn record_gap(&mut self, gap: PendingGap, now: Instant) {
-        if let Some(existing) = self.pending_gap.as_mut() {
-            if existing.matches(&gap) {
-                existing.merge(gap);
-                return;
-            }
+        if let Some(existing) = self.pending_gap.as_mut()
+            && existing.matches(&gap)
+        {
+            existing.merge(gap);
+            return;
         }
         if let Some(prev) = self.pending_gap.replace(gap) {
             self.push_entry(prev.into_entry(), now);
