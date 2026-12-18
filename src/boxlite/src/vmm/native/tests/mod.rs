@@ -6,7 +6,8 @@ use std::{fs, io, path::PathBuf, time::Duration};
 use boxlite_shared::{BoxTransport, errors::BoxliteError};
 
 use super::engine::{
-    build_cmdline, build_config, map_vmm_error, needs_vsock_bridge, unsupported_requests,
+    ResolvedInitramfs, build_cmdline, build_config, build_config_with, map_vmm_error,
+    needs_vsock_bridge, resolve_initramfs_with, unsupported_requests,
 };
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::jailer::SecurityOptions;
@@ -97,7 +98,7 @@ impl TestBox {
             },
             transport: BoxTransport::unix(self.layout.socket_path()),
             ready_transport: BoxTransport::unix(self.layout.ready_socket_path()),
-            guest_rootfs: GuestRootfs {
+            guest_rootfs: Some(GuestRootfs {
                 path: PathBuf::new(),
                 strategy: Strategy::Disk {
                     disk_path: PathBuf::new(),
@@ -106,7 +107,7 @@ impl TestBox {
                 kernel: None,
                 initrd: None,
                 env: Vec::new(),
-            },
+            }),
             network_backend_spec: None,
             network_backend_endpoint: None,
             disable_network: true,
@@ -160,7 +161,7 @@ fn runtime_like_spec(test_box: &TestBox, kernel: Option<PreparedKernel>) -> Inst
         read_only: true,
         format: DiskFormat::Raw,
     });
-    spec.guest_rootfs.strategy = Strategy::Disk {
+    spec.guest_rootfs.as_mut().unwrap().strategy = Strategy::Disk {
         disk_path: PathBuf::from("/bases/guest.ext4"),
         device_path: Some("/dev/vdb".to_string()),
     };
@@ -186,7 +187,7 @@ fn fake_kernel() -> Vec<u8> {
 fn a_missing_kernel_and_a_virtiofs_root_are_unsupported() {
     let test_box = TestBox::new();
     let mut spec = test_box.spec(None);
-    spec.guest_rootfs.strategy = Strategy::Direct;
+    spec.guest_rootfs.as_mut().unwrap().strategy = Strategy::Direct;
 
     let requests = unsupported_requests(&spec);
 
@@ -458,6 +459,258 @@ fn the_vm_config_keeps_disk_ids_and_attach_order() {
         ]
     );
     assert!(config.cmdline.starts_with(CONSOLE_CMDLINE));
+}
+
+#[test]
+fn resolve_initramfs_precedence_and_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe_dir = dir.path().join("exe");
+    let fallback_dir = dir.path().join("fallback");
+    fs::create_dir_all(&exe_dir).unwrap();
+    fs::create_dir_all(&fallback_dir).unwrap();
+
+    let exe_archive = exe_dir.join(crate::GUEST_INITRAMFS_FILENAME);
+    let fallback_archive = fallback_dir.join(crate::GUEST_INITRAMFS_FILENAME);
+    let explicit_archive = dir.path().join("custom.cpio");
+    fs::write(&exe_archive, b"070701").unwrap();
+    fs::write(&fallback_archive, b"070701").unwrap();
+    fs::write(&explicit_archive, b"070701").unwrap();
+
+    // 1. Explicit kernel.initramfs wins and marks builtin = false.
+    let explicit = resolve_initramfs_with(Some(&explicit_archive), Some(&exe_dir), |_| {
+        panic!("fallback must not be called when explicit initramfs is set")
+    })
+    .unwrap();
+    assert_eq!(
+        explicit,
+        ResolvedInitramfs {
+            path: explicit_archive,
+            builtin: false,
+        }
+    );
+
+    // 2. exe_dir match wins over fallback and marks builtin = true.
+    let from_exe = resolve_initramfs_with(None, Some(&exe_dir), |_| {
+        panic!("fallback must not be called when exe_dir contains guest-initramfs.cpio")
+    })
+    .unwrap();
+    assert_eq!(
+        from_exe,
+        ResolvedInitramfs {
+            path: exe_archive,
+            builtin: true,
+        }
+    );
+
+    // 3. Fallback lookup is used when exe_dir has no guest-initramfs.cpio.
+    let empty_exe_dir = dir.path().join("empty-exe");
+    fs::create_dir_all(&empty_exe_dir).unwrap();
+    let from_fallback = resolve_initramfs_with(None, Some(&empty_exe_dir), |name| {
+        assert_eq!(name, crate::GUEST_INITRAMFS_FILENAME);
+        Ok(fallback_archive.clone())
+    })
+    .unwrap();
+    assert_eq!(
+        from_fallback,
+        ResolvedInitramfs {
+            path: fallback_archive,
+            builtin: true,
+        }
+    );
+
+    // 4. Missing everywhere returns a clear Engine error naming guest-initramfs.cpio.
+    let err = resolve_initramfs_with(None, Some(&empty_exe_dir), |_| {
+        Err(BoxliteError::Internal("not found".into()))
+    })
+    .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            BoxliteError::Engine(msg)
+                if msg.contains(crate::GUEST_INITRAMFS_FILENAME)
+                    && msg.contains("BOXLITE_RUNTIME_DIR")
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn diskless_builtin_initramfs_builds_config_and_rdinit_cmdline() {
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let builtin_archive = test_box.home.path().join(crate::GUEST_INITRAMFS_FILENAME);
+    fs::write(&builtin_archive, b"070701").unwrap();
+
+    let mut spec = test_box.spec(Some(kernel));
+    spec.fs_shares
+        .add("BoxLiteShared", PathBuf::from("/shared"), false);
+    spec.block_devices.add(BlockDevice {
+        block_id: "vda".to_string(),
+        disk_path: PathBuf::from("/disks/disk.qcow2"),
+        read_only: false,
+        format: DiskFormat::Qcow2,
+    });
+    spec.guest_rootfs = None;
+    spec.guest_entrypoint = Entrypoint {
+        executable: "/boxlite/bin/boxlite-guest".to_string(),
+        args: vec![
+            "--listen".to_string(),
+            "unix:///tmp/bl/box.sock".to_string(),
+            "--notify".to_string(),
+            "unix:///tmp/bl/ready.sock".to_string(),
+        ],
+        env: vec![("RUST_LOG".to_string(), "info".to_string())],
+    };
+
+    assert!(unsupported_requests(&spec).is_empty());
+
+    // Without custom kernel.initramfs, build_config_with resolves the built-in archive and attaches only vda.
+    let config = build_config_with(&spec, |explicit| {
+        resolve_initramfs_with(explicit, Some(test_box.home.path()), |_| {
+            Err(BoxliteError::Internal("unused".into()))
+        })
+    })
+    .unwrap();
+    assert_eq!(config.initramfs, Some(builtin_archive));
+    assert_eq!(config.disks.len(), 1);
+    assert_eq!(config.disks[0].block_id, "vda");
+
+    // Default cmdline omits root= and uses rdinit= for built-in initramfs.
+    let cmdline = build_cmdline(&spec, None);
+    assert!(!cmdline.contains("root="), "{cmdline}");
+    assert_eq!(
+        cmdline,
+        "console=hvc0 panic=-1 reboot=k rdinit=/boxlite/bin/boxlite-guest \
+         \"RUST_LOG=info\" -- --listen vsock://2695 --notify vsock://2696"
+    );
+
+    // Custom cmdline rdinit= overrides the default rdinit parameter.
+    let custom_rdinit = build_cmdline(&spec, Some("console=hvc0 rdinit=/custom/init"));
+    assert!(!custom_rdinit.contains("root="), "{custom_rdinit}");
+    assert!(
+        !custom_rdinit.contains("rdinit=/boxlite/bin/boxlite-guest"),
+        "{custom_rdinit}"
+    );
+    assert!(
+        custom_rdinit.contains("rdinit=/custom/init"),
+        "{custom_rdinit}"
+    );
+
+    // Explicit kernel.initramfs takes precedence over built-in initramfs and
+    // does not force a default rdinit=, letting the archive's /init run unless
+    // the custom cmdline explicitly declares rdinit=.
+    let kernel_with_custom_initramfs = test_box.stage_kernel(&fake_kernel(), Some(b"070701"));
+    let expected_custom = kernel_with_custom_initramfs.initramfs.clone();
+    spec.kernel = Some(kernel_with_custom_initramfs);
+    let config_with_override = build_config_with(&spec, |explicit| {
+        resolve_initramfs_with(explicit, Some(test_box.home.path()), |_| {
+            Err(BoxliteError::Internal("unused".into()))
+        })
+    })
+    .unwrap();
+    assert_eq!(config_with_override.initramfs, expected_custom);
+    assert!(
+        !config_with_override.cmdline.contains("root="),
+        "{}",
+        config_with_override.cmdline
+    );
+    assert!(
+        !config_with_override.cmdline.contains("rdinit="),
+        "custom kernel.initramfs should not force default rdinit=: {}",
+        config_with_override.cmdline
+    );
+    let custom_initramfs_with_rdinit = build_cmdline(&spec, Some("console=hvc0 rdinit=/custom"));
+    assert!(
+        !custom_initramfs_with_rdinit.contains("root="),
+        "{custom_initramfs_with_rdinit}"
+    );
+    assert!(
+        custom_initramfs_with_rdinit.contains("rdinit=/custom"),
+        "{custom_initramfs_with_rdinit}"
+    );
+    assert!(
+        !custom_initramfs_with_rdinit.contains("rdinit=/boxlite/bin/boxlite-guest"),
+        "{custom_initramfs_with_rdinit}"
+    );
+}
+
+#[test]
+fn diskless_initramfs_filters_rdinit_env_and_splits_custom_init_args() {
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let mut spec = test_box.spec(Some(kernel));
+    spec.guest_rootfs = None;
+    spec.guest_entrypoint = Entrypoint {
+        executable: "/boxlite/bin/boxlite-guest".to_string(),
+        args: vec![
+            "--listen".to_string(),
+            "unix:///tmp/bl/box.sock".to_string(),
+            "--notify".to_string(),
+            "unix:///tmp/bl/ready.sock".to_string(),
+        ],
+        env: vec![
+            ("rdinit".to_string(), "/evil".to_string()),
+            ("RUST_LOG".to_string(), "info".to_string()),
+        ],
+    };
+
+    // Env key `rdinit` is stripped so it cannot override PID 1 via rdinit_setup.
+    let cmdline = build_cmdline(&spec, None);
+    assert!(
+        !cmdline.contains("rdinit=/evil"),
+        "env rdinit must be filtered out: {cmdline}"
+    );
+    assert_eq!(
+        cmdline,
+        "console=hvc0 panic=-1 reboot=k rdinit=/boxlite/bin/boxlite-guest \
+         \"RUST_LOG=info\" -- --listen vsock://2695 --notify vsock://2696"
+    );
+
+    // Custom cmdline `-- --extra` keeps kernel params and env before `--`,
+    // and places `--extra` and guest args together after a single `--`.
+    let split = build_cmdline(&spec, Some("console=hvc0 panic=-1 -- --extra"));
+    assert_eq!(
+        split,
+        "console=hvc0 panic=-1 rdinit=/boxlite/bin/boxlite-guest \
+         \"RUST_LOG=info\" -- --extra --listen vsock://2695 --notify vsock://2696"
+    );
+}
+
+#[test]
+fn malformed_env_keys_are_skipped_from_cmdline() {
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let mut spec = test_box.spec(Some(kernel));
+    spec.guest_rootfs = None;
+    spec.guest_entrypoint = Entrypoint {
+        executable: "/boxlite/bin/boxlite-guest".to_string(),
+        args: vec![
+            "--listen".to_string(),
+            "unix:///tmp/bl/box.sock".to_string(),
+            "--notify".to_string(),
+            "unix:///tmp/bl/ready.sock".to_string(),
+        ],
+        env: vec![
+            ("rdinit=/missing".to_string(), "x".to_string()),
+            ("".to_string(), "v".to_string()),
+            ("RUST_LOG".to_string(), "info".to_string()),
+        ],
+    };
+
+    let cmdline = build_cmdline(&spec, None);
+    assert!(
+        !cmdline.contains("rdinit=/missing"),
+        "env key containing '=' must be skipped: {cmdline}"
+    );
+    assert!(
+        !cmdline.contains("\"=v\""),
+        "empty env key must be skipped: {cmdline}"
+    );
+    assert_eq!(
+        cmdline,
+        "console=hvc0 panic=-1 reboot=k rdinit=/boxlite/bin/boxlite-guest \
+         \"RUST_LOG=info\" -- --listen vsock://2695 --notify vsock://2696"
+    );
 }
 
 #[test]

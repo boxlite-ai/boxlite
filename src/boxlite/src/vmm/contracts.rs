@@ -28,11 +28,13 @@ impl InstanceSpec {
         if self.nested_virtualization && !caps.nested_virtualization {
             return Err(VmmError::Unsupported("nested virtualization"));
         }
-        match self.guest_rootfs.strategy {
-            Strategy::Disk { .. } if caps.disk_rootfs => Ok(()),
-            Strategy::Disk { .. } => Err(VmmError::Unsupported("disk rootfs")),
-            _ if caps.shared_rootfs => Ok(()),
-            _ => Err(VmmError::Unsupported("shared rootfs")),
+        match self.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
+            Some(Strategy::Disk { .. }) if caps.disk_rootfs => Ok(()),
+            Some(Strategy::Disk { .. }) => Err(VmmError::Unsupported("disk rootfs")),
+            Some(_) if caps.shared_rootfs => Ok(()),
+            Some(_) => Err(VmmError::Unsupported("shared rootfs")),
+            None if caps.builtin_initramfs => Ok(()),
+            None => Err(VmmError::Unsupported("builtin initramfs")),
         }
     }
 
@@ -50,6 +52,7 @@ impl InstanceSpec {
 pub struct EngineCapabilities {
     pub builtin_kernel: bool,
     pub disk_rootfs: bool,
+    pub builtin_initramfs: bool,
     pub shared_rootfs: bool,
     pub clock_sync: bool,
     pub nested_virtualization: bool,
@@ -81,6 +84,7 @@ impl EngineCapabilities {
             },
             VmmKind::Native => Self {
                 disk_rootfs: linux_x86,
+                builtin_initramfs: linux_x86,
                 clock_sync: linux_x86,
                 aggregate_mounts: linux_x86,
                 persisted_mounts: linux_x86,

@@ -1,4 +1,4 @@
-//! Native KVM first-box acceptance: ext4 PID 1 boot, ready notification and exec.
+//! Native KVM first-box acceptance: initramfs PID 1 boot, ready notification and exec.
 //! Run with `make test:integration:vmm:native` on Linux x86_64 with /dev/kvm.
 
 mod common;
@@ -16,12 +16,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-/// Console lines the boot must reach, in order.
+/// Console lines the diskless initramfs boot must reach, in order.
 const PROGRESS: &[&str] = &[
     "virtio_blk virtio0: [vda]",
-    "virtio_blk virtio1: [vdb]",
-    "Mounted root (ext4 filesystem) readonly",
-    "devtmpfs: mounted",
     "Run /boxlite/bin/boxlite-guest as init process",
     "[guest] T+0ms: agent starting",
     "tracing initialized",
@@ -58,7 +55,7 @@ fn assert_in_order(log: &str, steps: &[&str]) {
 
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
-async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
+async fn first_box_runs_boxlite_guest_as_pid_1_on_initramfs() {
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
     let home = PerTestBoxHome::new();
     let runtime = native_runtime(&home);
@@ -104,6 +101,14 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
     println!("--- console.log ---\n{console}");
 
     assert_in_order(&console, PROGRESS);
+    assert!(
+        !console.contains("virtio_blk virtio1: [vdb]"),
+        "native initramfs boot must not attach a vdb guest rootfs disk; console:\n{console}"
+    );
+    assert!(
+        !console.contains("Mounted root (ext4 filesystem)"),
+        "native initramfs boot must not mount an ext4 guest root; console:\n{console}"
+    );
     assert!(
         !console.contains("Unable to mount root fs"),
         "the kernel did not mount the guest root"

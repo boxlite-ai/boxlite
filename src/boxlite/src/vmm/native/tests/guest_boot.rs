@@ -48,11 +48,16 @@ async fn boot(scenario: &str, memory_mib: u32) -> String {
             read_only: true,
         });
     }
-    spec.guest_rootfs.path = test_box.home.path().join("guest-root");
-    spec.guest_rootfs.strategy = Strategy::Disk {
-        disk_path: root_disk.path().to_path_buf(),
-        device_path: Some("/dev/vdb".to_string()),
-    };
+    spec.guest_rootfs = Some(GuestRootfs {
+        path: test_box.home.path().join("guest-root"),
+        strategy: Strategy::Disk {
+            disk_path: root_disk.path().to_path_buf(),
+            device_path: Some("/dev/vdb".to_string()),
+        },
+        kernel: None,
+        initrd: None,
+        env: Vec::new(),
+    });
     spec.memory_mib = Some(memory_mib);
     spec.guest_entrypoint
         .env

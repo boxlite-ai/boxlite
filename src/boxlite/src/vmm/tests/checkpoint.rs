@@ -6,7 +6,7 @@ use crate::vmm::{BlockDevice, BlockDevices, DiskFormat, Entrypoint, VmmKind};
 fn make_spec(
     box_dir: &std::path::Path,
     block_devices: BlockDevices,
-    guest_rootfs: GuestRootfs,
+    guest_rootfs: Option<GuestRootfs>,
 ) -> InstanceSpec {
     InstanceSpec {
         engine: VmmKind::Libkrun,
@@ -91,7 +91,7 @@ fn resolve_vmm_paths_derives_socket_tmp_and_disks() {
         Vec::new(),
     )
     .unwrap();
-    let spec = make_spec(&box_dir, block_devices, guest_rootfs);
+    let spec = make_spec(&box_dir, block_devices, Some(guest_rootfs));
 
     let paths = resolve_vmm_paths(&spec).unwrap();
     assert_eq!(
@@ -130,7 +130,7 @@ fn resolve_vmm_paths_prefers_vdb_and_errors_without_exit_parent() {
         Vec::new(),
     )
     .unwrap();
-    let mut spec = make_spec(&box_dir, block_devices, guest_rootfs);
+    let mut spec = make_spec(&box_dir, block_devices, Some(guest_rootfs));
 
     let paths = resolve_vmm_paths(&spec).unwrap();
     assert_eq!(paths.container_disk_path, None);
@@ -166,12 +166,15 @@ fn instance_spec_checkpoint_restore_defaults_to_none_on_deserialize() {
         initrd: None,
         env: Vec::new(),
     };
-    let spec = make_spec(&box_dir, BlockDevices::new(), guest_rootfs);
+    let spec = make_spec(&box_dir, BlockDevices::new(), Some(guest_rootfs));
     let paths = resolve_vmm_paths(&spec).unwrap();
     assert_eq!(paths.guest_rootfs_path, None);
 
     let mut value = serde_json::to_value(&spec).unwrap();
     value.as_object_mut().unwrap().remove("checkpoint_restore");
+    value.as_object_mut().unwrap().remove("guest_rootfs");
     let decoded: InstanceSpec = serde_json::from_value(value).unwrap();
     assert_eq!(decoded.checkpoint_restore, None);
+    assert!(decoded.guest_rootfs.is_none());
+    assert_eq!(resolve_vmm_paths(&decoded).unwrap().guest_rootfs_path, None);
 }

@@ -834,7 +834,13 @@ exercise the same restore paths under coverage.
   non-ELF kernel, a virtio-fs root). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
   configuration. It takes its kernel from `InstanceSpec.kernel`, preserves disk
-  attach order (`vda` container, `vdb` guest root), and defaults to `console=hvc0`.
+  attach order (`vda` container, plus `vdb` read-only guest root only when
+  `InstanceSpec.guest_rootfs` is disk-backed), and defaults to `console=hvc0`.
+  For diskless native boots (`InstanceSpec.guest_rootfs` is `None`), the native
+  engine self-discovers the build-time `guest-initramfs.cpio` asset (packaged
+  with the runtime binaries, staged alongside `boxlite-shim` via `shim_cache`,
+  and overridable by `kernel.initramfs`) and boots via `rdinit=`; the runtime
+  init pipeline skips guest rootfs preparation for native boxes.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
@@ -937,9 +943,9 @@ from the new VMM.
 | --- | --- | --- | --- |
 | Kernel | libkrunfw: Linux 6.12 with 32 patches, loaded as a shared library | a pinned LTS kernel file with BoxLite's config: `Image` on arm64; `bzImage` or ELF `vmlinux` on x86_64; the native engine takes it from `advanced.kernel` until the runtime bundles it | M1 |
 | PID 1 | `init.krun`, which starts the agent as its child | `boxlite-guest` | M2 |
-| Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | the kernel mounts `/dev/vdb` (ext4) read-only, and the disk reports itself read-only | M2 |
-| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 root=/dev/vdb ro panic=-1 reboot=k init=/boxlite/bin/boxlite-guest`, then the agent's environment as quoted `"KEY=value"` parameters (an entry holding `"` is skipped), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
-| Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | unchanged | M2 |
+| Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | built-in `guest-initramfs.cpio` (`InstanceSpec.guest_rootfs` is `None`, produced at build time with runtime assets, staged through `shim_cache`, and loaded by the native engine; promoted from initial rootfs and remounted read-only by `boxlite-guest`) or `/dev/vdb` ext4 read-only (`Strategy::Disk`) | M2 |
+| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 panic=-1 reboot=k` with `rdinit=/boxlite/bin/boxlite-guest` (omitted when a custom `kernel.initramfs` is supplied or custom cmdline sets `rdinit=`) for initramfs roots, or `root=/dev/vdb rootfstype=ext4 ro init=/boxlite/bin/boxlite-guest` for disk roots, then the agent's environment as quoted `"KEY=value"` parameters (entries with an empty key, `=` in the key, or `"` are skipped, and `rdinit` is filtered for initramfs roots), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
+| Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | `vda` container disk (qcow2, read-write); `vdb` guest root (raw, read-only) attached only for disk-backed guest roots | M2 |
 | virtio-fs | one device per share: `BoxLiteShared` (read-write) and one per volume | one device, with each share as an export under it | M2 (SHARED), M3 (volumes) |
 | vsock | guest CID 3; host `box.sock` to guest port 2695 for gRPC, guest to host port 2696 as the ready signal (`src/shared/src/constants.rs:20-26`) | unchanged | M2 |
 | Network | virtio-net to gvproxy in the shim (a stream socket with 4-byte length prefixes on Linux, datagrams with the `VFKT` handshake on macOS), with 192.168.127.2/24 set by the agent | unchanged; no TSI | M2 |
@@ -1049,9 +1055,13 @@ The kernel then boots itself (Linux v6.12):
    `:1580`). The virtio-mmio probe reads each device's magic value and ID
    (`drivers/virtio/virtio_mmio.c:640`, `:656`), and each read is an MMIO exit
    to the VMM's device.
-4. **Root and init.** `prepare_namespace` mounts `/dev/vdb` read-only as `/`
-   (`init/main.c:1593`, `init/do_mounts.c:60-69`), and `kernel_init` executes
-   the `init=` program as PID 1 (`init/main.c:594-605`, `:1509`).
+4. **Root and init.** For diskless initramfs roots, the kernel unpacks the
+   initramfs into rootfs and `kernel_init` executes the `rdinit=` program as
+   PID 1 (`init/main.c:594-605`, `:1509`), which promotes `/` and remounts both
+   the initial and promoted rootfs mounts read-only. For disk-backed roots,
+   `prepare_namespace` mounts `/dev/vdb` read-only as `/` (`init/main.c:1593`,
+   `init/do_mounts.c:60-69`), and `kernel_init` executes the `init=` program as
+   PID 1.
 5. **Agent.** `boxlite-guest` applies its sysctl hardening and forks its zygote
    before any thread (`src/guest/src/main.rs:106-120`). It then serves gRPC on
    vsock port 2695, connects to port 2696 to report ready, and waits for

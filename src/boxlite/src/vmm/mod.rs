@@ -319,8 +319,9 @@ pub struct InstanceSpec {
     pub transport: boxlite_shared::BoxTransport,
     /// Host-side transport for ready notification (host listens, guest connects when ready)
     pub ready_transport: boxlite_shared::BoxTransport,
-    /// Resolved guest rootfs path and assembly strategy
-    pub guest_rootfs: GuestRootfs,
+    /// Resolved guest rootfs path and assembly strategy (`None` when the engine boots from its built-in initramfs)
+    #[serde(default)]
+    pub guest_rootfs: Option<GuestRootfs>,
     /// Network provisioning spec passed to the shim subprocess. The shim stands
     /// up the network backend (gvproxy) from this spec, ensuring networking
     /// survives detach operations.
@@ -381,13 +382,13 @@ mod tests {
             },
             transport: boxlite_shared::BoxTransport::unix(home_dir.join("guest.sock")),
             ready_transport: boxlite_shared::BoxTransport::unix(home_dir.join("ready.sock")),
-            guest_rootfs: GuestRootfs {
+            guest_rootfs: Some(GuestRootfs {
                 path: home_dir.join("rootfs"),
                 strategy: crate::rootfs::guest::Strategy::Direct,
                 kernel: None,
                 initrd: None,
                 env: Vec::new(),
-            },
+            }),
             network_backend_spec: None,
             network_backend_endpoint: None,
             disable_network: true,

@@ -15,8 +15,9 @@
 #   - boxlite-shim      VM subprocess runner (statically links libkrun + libgvproxy)
 #   - boxlite-guest     Guest agent (Linux binary)
 #   - guest-mke2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
-#   - guest-resize2fs   Guest e2fsprogs tool (static musl, embedded under a distinct name)
-#   - libkrunfw.*       libkrunfw library (dlopen'd at runtime)
+#   - guest-resize2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
+#   - guest-initramfs.cpio Pre-built guest initramfs archive (uncompressed newc cpio)
+#   - libkrunfw.*          libkrunfw library (dlopen'd at runtime)
 
 set -e
 
@@ -41,8 +42,9 @@ The runtime directory will contain:
   - boxlite-shim      VM subprocess runner (statically links libkrun + libgvproxy)
   - boxlite-guest     Guest agent (Linux binary)
   - guest-mke2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
-  - guest-resize2fs   Guest e2fsprogs tool (static musl, embedded under a distinct name)
-  - libkrunfw.*       libkrunfw library (dlopen'd at runtime)
+  - guest-resize2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
+  - guest-initramfs.cpio Pre-built guest initramfs archive (uncompressed newc cpio)
+  - libkrunfw.*          libkrunfw library (dlopen'd at runtime)
 
 Examples:
   # Build release runtime in default location
@@ -259,6 +261,16 @@ assemble_runtime() {
 
     print_step "Copying guest-resize2fs... "
     cp "$PROJECT_ROOT/target/$GUEST_TARGET/$PROFILE/resize2fs" "$RUNTIME_LIBS_DIR/guest-resize2fs"
+    echo "✓"
+
+    print_step "Verifying guest-initramfs.cpio... "
+    local initramfs_path="$RUNTIME_LIBS_DIR/guest-initramfs.cpio"
+    if [ ! -f "$initramfs_path" ] || [ ! -s "$initramfs_path" ]; then
+        echo "✗"
+        print_error "Missing or empty guest initramfs archive: $initramfs_path"
+        print_error "Expected boxlite build.rs to generate it from target/$GUEST_TARGET/$PROFILE/{boxlite-guest,mke2fs,resize2fs}"
+        exit 1
+    fi
     echo "✓"
 
     # Sign shim on macOS (always, to ensure proper entitlements)

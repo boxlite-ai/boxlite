@@ -1,4 +1,4 @@
-//! Content-addressed shim and firmware shared by jailed boxes in one runtime home.
+//! Content-addressed shim and read-only runtime assets shared by jailed boxes in one runtime home.
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use filetime::FileTime;
@@ -45,7 +45,7 @@ const HASH_BUFFER_BYTES: usize = 64 * 1024;
 /// Let everyone traverse staged directories and execute shims, with writes limited to the owner.
 #[cfg(unix)]
 const EXECUTABLE_MODE: u32 = 0o755;
-/// Let everyone read firmware, with writes limited to the owner and no execute bits.
+/// Let everyone read firmware and initramfs assets, with writes limited to the owner and no execute bits.
 #[cfg(unix)]
 const FIRMWARE_MODE: u32 = 0o644;
 /// Synthetic read-only directory inside Bubblewrap for symlinked runtime layouts.
@@ -118,14 +118,17 @@ fn shim_parent_dir(shim: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn is_firmware_filename(filename: &OsStr, binary_name: &OsStr) -> bool {
-    filename != binary_name && filename.as_encoded_bytes().starts_with(b"libkrunfw.")
+fn is_adjacent_runtime_asset(filename: &OsStr, binary_name: &OsStr) -> bool {
+    filename != binary_name
+        && (filename.as_encoded_bytes().starts_with(b"libkrunfw.")
+            || filename == OsStr::new(crate::GUEST_INITRAMFS_FILENAME))
 }
 
-/// Resolve `binary` and adjacent `libkrunfw.*` files in its directory.
+/// Resolve `binary` and adjacent read-only runtime assets (`libkrunfw.*` and
+/// `guest-initramfs.cpio`) in its directory.
 ///
 /// Tracks each entry's canonical file path alongside its logical filename in
-/// `binary`'s directory, plus whether `binary` or any `libkrunfw.*` entry is a
+/// `binary`'s directory, plus whether `binary` or any adjacent asset entry is a
 /// symlink. Non-existent or non-file binaries return an empty result.
 pub(crate) fn resolve_runtime_files(binary: &Path) -> ResolvedRuntimeFiles {
     let Some(binary_name) = binary.file_name().filter(|name| !name.is_empty()) else {
@@ -155,7 +158,7 @@ pub(crate) fn resolve_runtime_files(binary: &Path) -> ResolvedRuntimeFiles {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let filename = entry.file_name();
-            if !is_firmware_filename(&filename, binary_name) {
+            if !is_adjacent_runtime_asset(&filename, binary_name) {
                 continue;
             }
             let entry_path = entry.path();
@@ -178,11 +181,12 @@ pub(crate) fn resolve_runtime_files(binary: &Path) -> ResolvedRuntimeFiles {
 
 /// Plan Bubblewrap read-only mounts, executable path, and `LD_LIBRARY_PATH` for `binary`.
 ///
-/// When `binary` or any adjacent `libkrunfw.*` entry is a symlink (e.g., an
-/// unstaged `target/<profile>/runtime/` fallback), resolved targets are mapped
-/// into [`BWRAP_SANDBOX_SHIM_DIR`] so relative symlinks do not dangle or
-/// collide with directory mounts inside the mount namespace. Normal staged
-/// directories keep their direct paths with no extra mounts.
+/// When `binary` or any adjacent read-only asset (`libkrunfw.*`,
+/// `guest-initramfs.cpio`) is a symlink (e.g., an unstaged
+/// `target/<profile>/runtime/` fallback), resolved targets are mapped into
+/// [`BWRAP_SANDBOX_SHIM_DIR`] so relative symlinks do not dangle or collide
+/// with directory mounts inside the mount namespace. Normal staged directories
+/// keep their direct paths with no extra mounts.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn plan_bwrap_shim_mounts(binary: &Path) -> BwrapShimMountPlan {
     let shim_dir = binary
@@ -279,7 +283,7 @@ fn collect_sources(shim: &Path, dir: &Path, name: &OsStr) -> io::Result<Vec<File
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let filename = entry.file_name();
-        if !is_firmware_filename(&filename, name) {
+        if !is_adjacent_runtime_asset(&filename, name) {
             continue;
         }
         match fs::metadata(entry.path()) {
@@ -1746,5 +1750,92 @@ mod tests {
         let old_path = leader.await.unwrap().unwrap();
         assert_ne!(old_path, new_path);
         assert!(!old_path.with_file_name("libkrunfw.so.5").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stage_shim_copies_guest_initramfs_with_readonly_mode_and_rehashes_on_change() {
+        let (_root, shim, cache) = fixture();
+        let initramfs = shim.with_file_name(crate::GUEST_INITRAMFS_FILENAME);
+        fs::write(&initramfs, b"070701-v1").unwrap();
+        fs::set_permissions(&initramfs, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let resolved = resolve_runtime_files(&shim);
+        assert!(!resolved.has_symlink);
+        assert_eq!(
+            resolved
+                .files
+                .iter()
+                .map(|f| f.logical_name.as_os_str())
+                .collect::<Vec<_>>(),
+            vec![
+                OsStr::new("boxlite-shim"),
+                OsStr::new(crate::GUEST_INITRAMFS_FILENAME),
+            ]
+        );
+
+        let first = stage_shim(&shim, &cache).unwrap();
+        let staged_initramfs = first.with_file_name(crate::GUEST_INITRAMFS_FILENAME);
+        assert_eq!(fs::read(&staged_initramfs).unwrap(), b"070701-v1");
+        assert_eq!(
+            fs::metadata(&staged_initramfs).unwrap().mode() & 0o777,
+            0o644
+        );
+        assert!(plan_bwrap_shim_mounts(&first).ro_binds.is_empty());
+
+        let mtime = FileTime::from_last_modification_time(&fs::metadata(&initramfs).unwrap());
+        fs::write(&initramfs, b"070701-v2").unwrap();
+        set_file_mtime(&initramfs, mtime).unwrap();
+
+        let second = stage_shim(&shim, &cache).unwrap();
+        assert_ne!(first.parent(), second.parent());
+        assert_eq!(
+            fs::read(second.with_file_name(crate::GUEST_INITRAMFS_FILENAME)).unwrap(),
+            b"070701-v2"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn plan_bwrap_shim_mounts_remaps_symlinked_guest_initramfs_and_stage_follows_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let (root, shim, cache) = fixture();
+        let real_initramfs = root.path().join("real-guest-initramfs.cpio");
+        fs::write(&real_initramfs, b"070701-linked").unwrap();
+        let runtime_initramfs = shim.with_file_name(crate::GUEST_INITRAMFS_FILENAME);
+        symlink(&real_initramfs, &runtime_initramfs).unwrap();
+
+        // Even when only guest-initramfs.cpio is a symlink, bwrap must remap
+        // the runtime dir entries into BWRAP_SANDBOX_SHIM_DIR.
+        let resolved = resolve_runtime_files(&shim);
+        assert!(resolved.has_symlink);
+        let plan = plan_bwrap_shim_mounts(&shim);
+        assert_eq!(
+            plan.executable,
+            Path::new(BWRAP_SANDBOX_SHIM_DIR).join("boxlite-shim")
+        );
+        assert_eq!(
+            plan.ro_binds,
+            vec![
+                (
+                    shim.canonicalize().unwrap(),
+                    Path::new(BWRAP_SANDBOX_SHIM_DIR).join("boxlite-shim"),
+                ),
+                (
+                    real_initramfs.canonicalize().unwrap(),
+                    Path::new(BWRAP_SANDBOX_SHIM_DIR).join(crate::GUEST_INITRAMFS_FILENAME),
+                ),
+            ]
+        );
+
+        let staged = stage_shim(&shim, &cache).unwrap();
+        let staged_initramfs = staged.with_file_name(crate::GUEST_INITRAMFS_FILENAME);
+        assert!(fs::symlink_metadata(&staged_initramfs).unwrap().is_file());
+        assert_eq!(fs::read(&staged_initramfs).unwrap(), b"070701-linked");
+        assert_eq!(
+            fs::metadata(&staged_initramfs).unwrap().mode() & 0o777,
+            0o644
+        );
     }
 }

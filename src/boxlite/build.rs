@@ -854,7 +854,12 @@ impl EmbeddedManifest {
     /// Debug builds skip embedding unless `BOXLITE_EMBED_RUNTIME=1`, so local
     /// CLI/SDK binaries do not absorb a 100MB+ `include_bytes!` payload.
     /// Release and `make dist:*` still embed. Feature-off and Stub stay empty.
-    fn generate(&self, mode: &DepsMode, cargo: &CargoBuildContext) {
+    fn generate(
+        &self,
+        mode: &DepsMode,
+        cargo: &CargoBuildContext,
+        guest_inputs: Option<&build_initramfs::ResolvedGuestInputs>,
+    ) {
         let manifest_path = cargo.out_dir().join("embedded_manifest.rs");
 
         if !embed_runtime_binaries() {
@@ -894,33 +899,50 @@ impl EmbeddedManifest {
             .unwrap_or_else(|e| panic!("Failed to create runtime directory: {}", e));
 
         let profile = env::var("PROFILE").unwrap();
+        let target_dir = CargoBuildContext::target_dir_for_workspace(Some(workspace_root))
+            .unwrap_or_else(|| workspace_root.join("target"));
 
         self.copy_prebuilt_binary(
-            workspace_root,
             "boxlite-shim",
-            &profile,
-            Self::find_prebuilt_shim,
+            Self::find_prebuilt_shim(&target_dir, &profile).as_deref(),
         );
-        self.copy_prebuilt_binary(
-            workspace_root,
-            "boxlite-guest",
-            &profile,
-            Self::find_prebuilt_guest,
-        );
-        // Guest e2fsprogs tools, embedded under distinct names so they never
-        // shadow the host mke2fs bundled by bundle_boxlite_deps (disk/ext4.rs).
-        self.copy_prebuilt_binary(
-            workspace_root,
-            "guest-mke2fs",
-            &profile,
-            Self::find_prebuilt_guest_mke2fs,
-        );
-        self.copy_prebuilt_binary(
-            workspace_root,
-            "guest-resize2fs",
-            &profile,
-            Self::find_prebuilt_guest_resize2fs,
-        );
+
+        let fallback_guest_inputs;
+        let guest_inputs = match guest_inputs {
+            Some(inputs) => inputs,
+            None => {
+                let preferred_arches = Self::preferred_arches();
+                fallback_guest_inputs =
+                    build_initramfs::resolve_guest_inputs(&target_dir, &profile, &preferred_arches);
+                &fallback_guest_inputs
+            }
+        };
+
+        // Sync standalone guest binaries (and guest e2fsprogs tools under
+        // distinct names so they never shadow the host mke2fs bundled by
+        // bundle_boxlite_deps), removing any stale copies for missing entries
+        // so incremental rebuilds never mix binaries across architectures.
+        let synced_guests = build_initramfs::sync_guest_binaries(guest_inputs, &self.runtime_dir)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "Failed to sync guest binaries into {}: {}",
+                    self.runtime_dir.display(),
+                    e
+                )
+            });
+        for entry in synced_guests {
+            if let Some((source, bytes)) = entry.copied {
+                println!("cargo:rerun-if-changed={}", source.display());
+                println!(
+                    "cargo:warning=Embedded {}: {} ({:.1} MB)",
+                    entry.name,
+                    source.display(),
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+            } else {
+                println!("cargo:warning={} not found, skipping embed", entry.name);
+            }
+        }
 
         let entries = self.scan_entries();
         Self::emit_manifest(&manifest_path, &entries);
@@ -932,17 +954,11 @@ impl EmbeddedManifest {
     /// is rebuilt. Emits `cargo:rerun-if-changed` for the source path so cargo
     /// re-runs build.rs when the binary changes.
     ///
-    /// Uses the provided `finder` function to locate the binary. If not found,
-    /// warns and skips — this happens when building boxlite-shim itself (the
-    /// binary doesn't exist yet). The embedded manifest will simply omit it.
-    fn copy_prebuilt_binary(
-        &self,
-        workspace_root: &Path,
-        name: &str,
-        profile: &str,
-        finder: fn(&Path, &str) -> Option<PathBuf>,
-    ) {
-        let Some(source) = finder(workspace_root, profile) else {
+    /// If `source` is `None`, warns and skips — this happens when building
+    /// boxlite-shim itself (the binary doesn't exist yet). The embedded manifest
+    /// will simply omit it.
+    fn copy_prebuilt_binary(&self, name: &str, source: Option<&Path>) {
+        let Some(source) = source else {
             println!("cargo:warning={} not found, skipping embed", name);
             return;
         };
@@ -951,7 +967,7 @@ impl EmbeddedManifest {
         println!("cargo:rerun-if-changed={}", source.display());
 
         let dest = self.runtime_dir.join(name);
-        fs::copy(&source, &dest).unwrap_or_else(|e| {
+        fs::copy(source, &dest).unwrap_or_else(|e| {
             panic!(
                 "Failed to copy {} -> {}: {}",
                 source.display(),
@@ -982,9 +998,7 @@ impl EmbeddedManifest {
     /// Search order:
     /// 1. Native: `target/{profile}/boxlite-shim` (macOS)
     /// 2. Linux gnu: `target/{arch}-unknown-linux-gnu/{profile}/boxlite-shim` (static glibc)
-    fn find_prebuilt_shim(workspace_root: &Path, profile: &str) -> Option<PathBuf> {
-        let target_dir = workspace_root.join("target");
-
+    fn find_prebuilt_shim(target_dir: &Path, profile: &str) -> Option<PathBuf> {
         // Native path (macOS)
         let native = target_dir.join(profile).join("boxlite-shim");
         if native.is_file() {
@@ -1001,59 +1015,6 @@ impl EmbeddedManifest {
                 .join("boxlite-shim");
             if gnu.is_file() {
                 return Some(gnu);
-            }
-        }
-
-        None
-    }
-
-    /// Find pre-built boxlite-guest binary for the given build profile.
-    ///
-    /// Checks matching architecture first to avoid picking wrong binary on
-    /// multi-arch machines (e.g., x86_64 guest embedded into aarch64 build).
-    fn find_prebuilt_guest(workspace_root: &Path, profile: &str) -> Option<PathBuf> {
-        let target_dir = workspace_root.join("target");
-
-        // Check matching architecture first, then fall back to others
-        for arch in Self::preferred_arches() {
-            let path = target_dir
-                .join(format!("{}-unknown-linux-musl", arch))
-                .join(profile)
-                .join("boxlite-guest");
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-
-        None
-    }
-
-    /// Find a pre-built guest e2fsprogs tool for the given build profile.
-    ///
-    /// Same musl-triple + arch-preference logic as `find_prebuilt_guest`, but for
-    /// the standalone `mke2fs`/`resize2fs` emitted by build-guest-deps.sh.
-    fn find_prebuilt_guest_mke2fs(workspace_root: &Path, profile: &str) -> Option<PathBuf> {
-        Self::find_prebuilt_guest_tool(workspace_root, profile, "mke2fs")
-    }
-
-    fn find_prebuilt_guest_resize2fs(workspace_root: &Path, profile: &str) -> Option<PathBuf> {
-        Self::find_prebuilt_guest_tool(workspace_root, profile, "resize2fs")
-    }
-
-    fn find_prebuilt_guest_tool(
-        workspace_root: &Path,
-        profile: &str,
-        name: &str,
-    ) -> Option<PathBuf> {
-        let target_dir = workspace_root.join("target");
-
-        for arch in Self::preferred_arches() {
-            let path = target_dir
-                .join(format!("{}-unknown-linux-musl", arch))
-                .join(profile)
-                .join(name);
-            if path.is_file() {
-                return Some(path);
             }
         }
 
@@ -1152,9 +1113,70 @@ fn sign_shim_with_entitlements(binary: &Path) {
     }
 }
 
+#[path = "build_initramfs.rs"]
+mod build_initramfs;
 #[path = "src/default_runtime_dir.rs"]
 mod default_runtime_dir;
 use default_runtime_dir::default_runtime_dir;
+
+/// Generate `guest-initramfs.cpio` in `runtime_dir` when all three musl guest
+/// inputs (`boxlite-guest`, `mke2fs`, `resize2fs`) are present for the resolved
+/// architecture, or remove any stale archive otherwise.
+///
+/// Emits `cargo:rerun-if-changed` for the checked candidate paths in
+/// `inputs.watched_paths` so Cargo re-runs `build.rs` when inputs appear or
+/// change without watching permanently missing secondary-arch files once the
+/// preferred architecture is matched.
+fn generate_guest_initramfs(
+    inputs: &build_initramfs::ResolvedGuestInputs,
+    target_dir: &Path,
+    profile: &str,
+    runtime_dir: &Path,
+) {
+    for path in &inputs.watched_paths {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+
+    match build_initramfs::sync_guest_initramfs(inputs, runtime_dir) {
+        Ok(Some(output_path)) => {
+            let arch = inputs.arch.as_deref().unwrap_or("unknown");
+            println!(
+                "cargo:warning=Generated {} ({arch}): {} ({:.1} MB)",
+                build_initramfs::GUEST_INITRAMFS_FILENAME,
+                output_path.display(),
+                fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Ok(None) => {
+            if let Some(arch) = inputs.arch.as_deref() {
+                println!(
+                    "cargo:warning=Guest initramfs inputs incomplete for locked arch '{arch}' \
+                     and profile '{profile}' (expected boxlite-guest, mke2fs, resize2fs under \
+                     {}/{arch}-unknown-linux-musl/{profile}); skipping {} generation",
+                    target_dir.display(),
+                    build_initramfs::GUEST_INITRAMFS_FILENAME,
+                );
+            } else {
+                println!(
+                    "cargo:warning=Guest initramfs inputs not all present for profile '{profile}' \
+                     (expected boxlite-guest, mke2fs, resize2fs under {}/<arch>-unknown-linux-musl/{profile}); \
+                     skipping {} generation",
+                    target_dir.display(),
+                    build_initramfs::GUEST_INITRAMFS_FILENAME,
+                );
+            }
+        }
+        Err(e) => {
+            let output_path = runtime_dir.join(build_initramfs::GUEST_INITRAMFS_FILENAME);
+            let arch = inputs.arch.as_deref().unwrap_or("<none>");
+            panic!(
+                "Failed to sync {} at {} from {arch}-unknown-linux-musl/{profile}: {e}",
+                build_initramfs::GUEST_INITRAMFS_FILENAME,
+                output_path.display()
+            );
+        }
+    }
+}
 
 /// Whether to `include_bytes!` shim/guest into the crate.
 ///
@@ -1176,6 +1198,7 @@ fn embed_runtime_binaries() -> bool {
 /// bundle all required libraries and binaries together.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_initramfs.rs");
     println!("cargo:rerun-if-changed=src/default_runtime_dir.rs");
     println!("cargo:rerun-if-env-changed=BOXLITE_DEPS_STUB");
     println!("cargo:rerun-if-env-changed=BOXLITE_EMBED_RUNTIME");
@@ -1203,13 +1226,15 @@ fn main() {
     let runtime_dir = cargo.out_dir().join("runtime");
     let prebuilt_runtime = PrebuiltRuntime::new(&runtime_dir);
 
+    let mut resolved_guest_inputs = None;
+
     match &mode {
         DepsMode::Stub => {
             // Check-only mode: skip dependency bundling but still generate
             // the embedded manifest (needed for env!() macros in embedded.rs)
             println!("cargo:warning=BOXLITE_DEPS_STUB=1: skipping dependency bundling");
             println!("cargo:runtime_dir=/nonexistent");
-            EmbeddedManifest::new(&runtime_dir).generate(&mode, &cargo);
+            EmbeddedManifest::new(&runtime_dir).generate(&mode, &cargo, None);
             return;
         }
         DepsMode::Prebuilt => {
@@ -1255,6 +1280,17 @@ fn main() {
                         runtime_dir.display()
                     );
                 }
+            } else if let Some(workspace_root) = cargo.workspace_root()
+                && !(cargo.is_dependency_build() && prebuilt_runtime.is_complete())
+            {
+                let target_dir = CargoBuildContext::target_dir_for_workspace(Some(workspace_root))
+                    .unwrap_or_else(|| workspace_root.join("target"));
+                let profile = env::var("PROFILE").unwrap();
+                let preferred_arches = EmbeddedManifest::preferred_arches();
+                let inputs =
+                    build_initramfs::resolve_guest_inputs(&target_dir, &profile, &preferred_arches);
+                generate_guest_initramfs(&inputs, &target_dir, &profile, &runtime_dir);
+                resolved_guest_inputs = Some(inputs);
             }
         }
     };
@@ -1273,7 +1309,7 @@ fn main() {
     println!("cargo:runtime_dir={}", runtime_dir.display());
 
     // Generate embedded runtime manifest (include_bytes! for self-contained SDKs)
-    EmbeddedManifest::new(&runtime_dir).generate(&mode, &cargo);
+    EmbeddedManifest::new(&runtime_dir).generate(&mode, &cargo, resolved_guest_inputs.as_ref());
 
     // Debug non-embed: bake a directory so the binary finds shim/guest without
     // BOXLITE_RUNTIME_DIR. In-tree uses the stable symlink dir (guest rebuilds

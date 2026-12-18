@@ -286,21 +286,25 @@ async fn build_config(
         .map(|declared| declared.record(&mut container_mounts, &options.advanced))
         .unwrap_or_default();
 
-    // Get guest rootfs from runtime cache and configure with disk
-    let guest_rootfs = runtime
-        .guest_rootfs
-        .get()
-        .ok_or_else(|| BoxliteError::Internal("guest_rootfs not initialized".into()))?
-        .clone();
-
-    let guest_rootfs = configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?;
+    // Native boots from its built-in (or custom kernel) initramfs without a guest rootfs disk.
+    let guest_rootfs = match engine_kind {
+        VmmKind::Native => None,
+        _ => {
+            let guest_rootfs = runtime
+                .guest_rootfs
+                .get()
+                .ok_or_else(|| BoxliteError::Internal("guest_rootfs not initialized".into()))?
+                .clone();
+            Some(configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?)
+        }
+    };
 
     // Build VMM config from volume manager
     let vmm_config = volume_mgr.build_vmm_config();
 
     // Guest entrypoint
     let guest_entrypoint =
-        build_guest_entrypoint(&transport, &ready_transport, &guest_rootfs, options)?;
+        build_guest_entrypoint(&transport, &ready_transport, guest_rootfs.as_ref(), options)?;
 
     // The box's one network backend: it produces the wire spec now, and is
     // threaded on to LiveState (via the init ctx) for runtime control.
@@ -427,7 +431,7 @@ fn configure_guest_rootfs(
 fn build_guest_entrypoint(
     transport: &BoxTransport,
     ready_transport: &BoxTransport,
-    guest_rootfs: &GuestRootfs,
+    guest_rootfs: Option<&GuestRootfs>,
     options: &crate::runtime::options::BoxOptions,
 ) -> BoxliteResult<Entrypoint> {
     let listen_uri = transport.to_uri();
@@ -449,8 +453,10 @@ fn build_guest_entrypoint(
     }
 
     // FILO order: image → user (later overrides earlier)
-    for (key, value) in &guest_rootfs.env {
-        builder.with_env(key, value);
+    if let Some(guest_rootfs) = guest_rootfs {
+        for (key, value) in &guest_rootfs.env {
+            builder.with_env(key, value);
+        }
     }
     for (key, value) in &options.env {
         builder.with_env(key, value);
@@ -710,6 +716,87 @@ mod tests {
             devices[0].read_only,
             "guest rootfs must attach read-only (is_disk_read_only)"
         );
+    }
+
+    #[tokio::test]
+    async fn native_vmm_spawn_omits_guest_rootfs_and_attaches_only_vda() {
+        use crate::litebox::{config::*, init::types::*};
+        use crate::runtime::{
+            id::BoxIDMint, layout::FsLayoutConfig, options::*, rt_impl::RuntimeImpl,
+        };
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("rt"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(runtime.guest_rootfs.get().is_none());
+
+        let id = BoxIDMint::mint();
+        let box_home = dir.path().join(id.as_str());
+        let layout = BoxFilesystemLayout::new(
+            box_home.clone(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+
+        let config = BoxConfig {
+            id,
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: crate::ContainerID::new(),
+            },
+            options: BoxOptions {
+                network: NetworkSpec::Disabled,
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Native,
+            box_home,
+        };
+        let mut ctx = InitPipelineContext::new(config, runtime, false, false, None);
+        ctx.guard.disarm();
+        ctx.layout = Some(layout.clone());
+        ctx.boot_assets = Some(PreparedBootAssets::default());
+        ctx.container_image_config = Some(Default::default());
+        ctx.container_disk = Some(crate::disk::Disk::new(
+            layout.disk_path(),
+            crate::disk::DiskFormat::Qcow2,
+            true,
+        ));
+        let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(ctx));
+
+        let result = START_VM
+            .scope(
+                |id, spec| {
+                    assert!(
+                        spec.guest_rootfs.is_none(),
+                        "native InstanceSpec must omit guest_rootfs"
+                    );
+                    let block_ids: Vec<&str> = spec
+                        .block_devices
+                        .devices()
+                        .iter()
+                        .map(|d| d.block_id.as_str())
+                        .collect();
+                    assert_eq!(block_ids, vec!["vda"]);
+                    assert_eq!(
+                        spec.guest_entrypoint.executable,
+                        format!("{}/boxlite-guest", guest_paths::BIN_DIR)
+                    );
+                    Ok(Box::new(crate::vmm::controller::ShimHandler::from_pid(
+                        std::process::id(),
+                        id.clone(),
+                    )))
+                },
+                Box::new(VmmSpawnTask).run(ctx),
+            )
+            .await;
+
+        layout.sockets().remove();
+        result.expect("native VmmSpawnTask must succeed without runtime.guest_rootfs");
     }
 
     #[tokio::test]
