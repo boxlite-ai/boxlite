@@ -65,15 +65,6 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target string) (*c
 	return &checkpoint.NativeBox{ID: info.ID, State: string(info.State), PID: info.PID}, nil
 }
 
-func (n nativeCheckpointRecovery) ValidateCandidate(ctx context.Context, id string) error {
-	bx, err := n.client.runtime.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	defer bx.Close()
-	return n.client.validateAgentMount(bx)
-}
-
 func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) error {
 	n.client.mu.Lock()
 	if active := n.client.uploadCancels[n.target]; active != nil && (active.nativeID == "" || active.nativeID == nativeID) {
@@ -97,7 +88,7 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 	if err != nil {
 		return "", err
 	}
-	bx, err := n.client.runtime.ImportRunnerArchive(ctx, path, name)
+	bx, err := n.client.runtime.Import(ctx, path, name)
 	if err != nil {
 		return "", err
 	}

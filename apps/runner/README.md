@@ -120,22 +120,22 @@ adapter checks the service and starts it as needed.
 Runner deployments in every GCP stage prepare the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
 archive, package tree, executable, scripts and notices before publishing the release. The Runner allows only the paths in `pkg/boxlite/codex-package.txt` and its launch files and notices. Regenerate the package list from regular members of the verified archive on upgrades.
-A managed Box records that it needs the mount. On every boot the runtime
-exports the local installation, and the guest verifies the source, target
-and read-only flag before starting the workload. This check applies to
-ordinary and privileged Boxes. A privileged user can subsequently change
-mounts inside the guest. The runtime rejects overlapping mount operations.
+
+The Runner adds a normal read-only directory bind with the same source and
+target path. The saved volume configuration supplies that path on restart and
+disk import. Both ordinary and privileged Boxes use the standard mount
+lifecycle. A privileged process can change its own mount view after startup.
 
 A trusted disk restore or migration can assign a new Box ID. The destination
 must provide a valid installation. Authorize the caller against the destination
 Box, then look up the copied thread there. Each boot has its own service
-token under `/dev/shm/boxlite-codex`. Disk copies include conversation history
+token under `/dev/shm/boxlite-codex`. The SDK follows a link from `$CODEX_HOME/boxlite.token`. Disk copies include conversation history
 and any other data stored in the home directory.
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 
 ```text
-SDK → API → Runner (authorized Box lookup and boot verification)
+SDK → API → Runner (authorized Box lookup)
              ├─ Box.Exec → setup.sh → start.sh only if stopped
              └─ Rust adapter → authenticated Box tunnel → Codex thread/start
 SDK ← API ← Runner ← thread ID exposed as codex_<uuid>
@@ -527,7 +527,7 @@ success-path logs or per-output-frame telemetry:
 | `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
 | `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
 | `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
-| `box.plan_agent_mounts` | Child of `box.create_prepare` covering release checks and shared directory publication or reuse. Recovery reuses its preflight plan and skips this step. | `box_id` |
+| `box.plan_agent_mounts` | Child of `box.create_prepare` covering installation and volume conflict checks. Recovery reuses its preflight plan and skips this step. | `box_id` |
 | `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
 | `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
 | `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |

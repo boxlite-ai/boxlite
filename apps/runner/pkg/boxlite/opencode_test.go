@@ -16,7 +16,7 @@ func TestOpenCodeMount(t *testing.T) {
 	client := &Client{testAgentRoot: t.TempDir()}
 	dir := installOpenCodeFixture(t, client.testAgentRoot)
 	m, err := client.planAgentMounts([]dto.VolumeDTO{{MountPath: agentTarget + "-data"}})
-	if err != nil || !m.managed || !m.openCode {
+	if err != nil || m.source != filepath.Join(client.testAgentRoot, agentTarget) || !m.openCode {
 		t.Fatalf("missing direct mount: %v", err)
 	}
 	for _, path := range []string{"/", "/opt", "/opt/boxlite/tmp/../agents", openCodeTarget, openCodeTarget + "/setup.sh", agentTarget + "/other"} {

@@ -148,7 +148,6 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
                 result: Some(container_init_response::Result::Success(
                     ContainerInitSuccess {
                         container_id: "c1".to_string(),
-                        ..Default::default()
                     },
                 )),
             }),
@@ -228,10 +227,7 @@ impl ContainerService for BootstrapRegressionGuest {
         let container_id = request.into_inner().container_id;
         Ok(Response::new(ContainerInitResponse {
             result: Some(container_init_response::Result::Success(
-                ContainerInitSuccess {
-                    container_id,
-                    ..Default::default()
-                },
+                ContainerInitSuccess { container_id },
             )),
         }))
     }

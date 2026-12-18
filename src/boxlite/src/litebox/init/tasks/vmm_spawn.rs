@@ -280,30 +280,6 @@ async fn build_config(
             payload,
         );
     }
-    if options.advanced.managed_agents {
-        use boxlite_shared::constants::{AGENT_SHARE_PREFIX, AGENT_TARGET, paths_overlap};
-        if user_volumes
-            .iter()
-            .any(|vol| paths_overlap(&vol.guest_path, AGENT_TARGET))
-        {
-            return Err(BoxliteError::InvalidArgument(
-                "volume overlaps managed Agent mount".into(),
-            ));
-        }
-        // This share belongs to this boot only. It never enters the user volume store.
-        let tag = format!("{AGENT_SHARE_PREFIX}{}", uuid::Uuid::new_v4().simple());
-        container_mgr.add_volume(
-            container_id.as_str(),
-            &tag,
-            &tag,
-            AGENT_TARGET.into(),
-            AGENT_TARGET,
-            true,
-            0,
-            0,
-            crate::volumes::ContainerMountPayload::WholeDirectory,
-        );
-    }
     let mut container_mounts = container_mgr.build_container_mounts();
     let confirmed = declared
         .as_ref()

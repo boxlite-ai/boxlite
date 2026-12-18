@@ -509,10 +509,7 @@ mod tests {
             }
             Ok(Response::new(ContainerInitResponse {
                 result: Some(container_init_response::Result::Success(
-                    ContainerInitSuccess {
-                        container_id,
-                        ..Default::default()
-                    },
+                    ContainerInitSuccess { container_id },
                 )),
             }))
         }

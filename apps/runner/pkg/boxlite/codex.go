@@ -5,6 +5,7 @@ package boxlite
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -25,24 +26,19 @@ func IsCodexAgent(id string) bool {
 	return err == nil && native.String() == suffix
 }
 
-type managedGuest interface {
-	serviceGuest
-	RunnerAgentMount() (managed, verified bool)
-}
-
 func PrepareCodex(ctx context.Context, box *boxlite.Box) error {
-	return prepareCodex(ctx, box)
+	return prepareCodex(ctx, box, codexTarget)
 }
 
-func prepareCodex(ctx context.Context, box managedGuest) error {
-	if managed, verified := box.RunnerAgentMount(); !managed || !verified {
+func prepareCodex(ctx context.Context, box serviceGuest, installation string) error {
+	if info, err := os.Lstat(installation); err != nil || !info.IsDir() {
 		return codexUnavailable()
 	}
 	return prepareService(ctx, box, "codex", ensureCodexService)
 }
 
 func codexUnavailable() error {
-	return &boxlite.Error{Code: boxlite.ErrInvalidState, Message: "managed Codex requires a verified read-only Agent mount on this boot"}
+	return &boxlite.Error{Code: boxlite.ErrInvalidState, Message: "managed Codex requires a provisioned Runner"}
 }
 
 func ensureCodexService(ctx context.Context, box serviceGuest) error {

@@ -27,7 +27,7 @@ func TestDirectInstallationRejectsUnsafeTrees(t *testing.T) {
 			c := &Client{testAgentRoot: t.TempDir()}
 			dir := filepath.Join(c.testAgentRoot, codexTarget)
 			writeAgentFixture(t, dir, codexFiles...)
-			if m, err := c.planAgentMounts(nil); err != nil || !m.managed {
+			if m, err := c.planAgentMounts(nil); err != nil || m.source != filepath.Join(c.testAgentRoot, agentTarget) {
 				t.Fatalf("valid installation: %v", err)
 			}
 			if err := damage(dir); err != nil {

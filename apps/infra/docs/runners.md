@@ -41,7 +41,7 @@ The deployment also stages the [guest dependencies](../mdeploy/stack/guest-tools
 under `runner/guest/`. These include OpenCode for musl, the Alpine C++ and GCC
 runtime libraries, and static BusyBox for the Codex readiness check. When
 updating a dependency, verify both the archive digest and the extracted
-file digest. Recreate Boxes to pick up the new read-only snapshot.
+file digest. Drain running Boxes before replacing the installation.
 
 The stage deployment identity writes the objects and each Runner reads them
 with its existing service account. OS Config checks the archive and executable
@@ -56,18 +56,18 @@ installation errors. OS Config retries on a later policy check.
 
 The Runner exports the entire root-owned directory at `/opt/boxlite/agents`.
 Keep staging files, old releases and administrative data outside that directory.
+Retire Boxes tied to versioned bundles before moving the old `.bundles` directory out of the export.
 Only the approved files under `opencode/` and `codex/` may be present.
 The mount is independent of user volume accounting.
 
 ```text
 Runner OS policy → verified CLI, license and scripts
-Go Runner → managed mount request → guest boot verification
+Go Runner → WithBindMountReadOnly → normal Box volume setup
 Hosted Create/Get → Go Runner → SDK → OpenCode adapter → service check and session
 ```
 
-A cold start reuses the saved versioned directory, even if `current` changes.
-Keep that directory on the original and replacement Runners while Boxes
-reference it. Boxes created without this bind
+A cold start resolves the saved bind path on the current Runner.
+Provision the same path on every migration target. Boxes created without this bind
 need to be recreated to receive it. An invalid bind fails like other volumes.
 Privileged processes can change the mount view in their own Box. The host
 export remains read-only. Configuration, session data and credentials stay
@@ -98,7 +98,7 @@ Never infer a mount from a file in the guest. The Runner invokes setup
 and conditional startup over Box.Exec. The Rust adapter connects over
 the private tunnel without publishing port 47098.
 
-Run `make test:apps:mdeploy` with GNU coreutils and
+Run `make test:apps:infra:mdeploy` with GNU coreutils and
 `BOXLITE_TEST_CODEX_ARCHIVE` set to the pinned archive to test publication
 and offline reuse. Run `make test:integration:codex` with
 `BOXLITE_TEST_CODEX_BINARY` pointing at the corresponding Linux executable
@@ -136,8 +136,9 @@ Pause placement and drain Boxes using the package before downgrading. Restore th
 installation layout and policy together with the older Runner before resuming placement.
 
 Release selection uses infrastructure from the workflow commit. Restore approved pins, scripts and policy renderers through main, then run the approved Runner rollout.
-Verify policy revisions and selector targets before reopening placement. On first-rollout withdrawal, pause placement and drain before removing selectors.
-Removing policies alone leaves installed files. Retain releases and snapshots referenced by older Boxes.
+Verify policy revisions and the installed files before reopening placement.
+Removing policies alone leaves installed files. Keep older installations on
+separate, drained hosts until the Boxes using those layouts are retired.
 
 ## Build and promote
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -60,6 +60,8 @@ test('mounted scripts use only the adjacent CLI and keep state in the Box', (t) 
   for (const name of ['setup.sh', 'common.sh', 'start.sh']) {
     writeFileSync(join(f.destination, name), guestFile('opencode', name))
   }
+  // Model a guest account present in /etc/passwd even on directory-service hosts.
+  writeFileSync(join(f.bin, 'id'), '#!/bin/sh\n[ "$1" = -u ] && echo 0\n', { mode: 0o755 })
   const imageCli = join(f.bin, 'opencode')
   const cli = join(f.destination, 'opencode')
   writeFileSync(imageCli, '#!/bin/sh\necho image-cli\n', { mode: 0o755 })
@@ -156,8 +158,11 @@ cp -- "$ARCHIVE_FIXTURE" "$4"
   assert.throws(() => statSync(f.executable), { code: 'ENOENT' })
   assert.equal(runPolicy('validate').status, 101)
 
+  mkdirSync(join(f.destination, 'previous'), { recursive: true })
+  symlinkSync('previous', join(f.destination, 'current'))
   const installed = runPolicy('enforce')
   assert.equal(installed.status, 100, installed.stderr)
+  assert.deepEqual(readdirSync(f.destination).filter(name => name === 'previous' || name === 'current'), [])
   assert.match(installed.stdout, /Installed managed OpenCode/, installed.stderr)
   for (const name of ['setup.sh', 'common.sh', 'start.sh', 'launch.sh']) {
     const file = join(f.destination, name === 'launch.sh' ? 'opencode' : name)

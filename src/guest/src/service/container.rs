@@ -637,7 +637,6 @@ impl ContainerService for GuestServer {
         let mut resolved_mounts = Vec::new();
         let mut recorded = Vec::new();
         let mut unrecorded = Vec::new();
-        let mut agent_share = None;
         let mut user_mounts = Vec::with_capacity(init_req.mounts.len());
         let mut earlier: Vec<(String, PathBuf)> = Vec::new();
         for (position, m) in init_req.mounts.iter().enumerate() {
@@ -681,18 +680,6 @@ impl ContainerService for GuestServer {
                     }
                 }
             };
-            if m.volume_name
-                .starts_with(boxlite_shared::constants::AGENT_SHARE_PREFIX)
-            {
-                if agent_share.is_some()
-                    || !m.read_only
-                    || !m.subpath.is_empty()
-                    || m.destination != boxlite_shared::constants::AGENT_TARGET
-                {
-                    return Err(Status::invalid_argument("invalid managed Agent mount"));
-                }
-                agent_share = Some((m.volume_name.clone(), source.clone()));
-            }
             if !m.record_key.is_empty() {
                 recorded.push(RecordedMount {
                     key: m.record_key.clone(),
@@ -815,16 +802,6 @@ impl ContainerService for GuestServer {
                             &error,
                         ))),
                     }));
-                }
-
-                let mut verified_agent_share = String::new();
-                if let Some((tag, source)) = agent_share {
-                    let pid = container
-                        .init_pid()
-                        .ok_or_else(|| Status::failed_precondition("missing init process"))?;
-                    crate::storage::attach::verify_agent_mount(pid, &source)
-                        .map_err(|error| Status::failed_precondition(error.to_string()))?;
-                    verified_agent_share = tag;
                 }
 
                 // Expose init as an attachable exec session under the
@@ -1043,10 +1020,7 @@ impl ContainerService for GuestServer {
                 // after attaching if it wants to.
                 Ok(Response::new(ContainerInitResponse {
                     result: Some(container_init_response::Result::Success(
-                        ContainerInitSuccess {
-                            container_id,
-                            verified_agent_share,
-                        },
+                        ContainerInitSuccess { container_id },
                     )),
                 }))
             }

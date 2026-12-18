@@ -13,7 +13,6 @@ import (
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
-	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/boxlite-ai/runner/pkg/validutil"
 )
@@ -55,17 +54,13 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 	}
 	defer e.removeLocalArchive(ctx, archivePath)
 
-	digest, err := checkpoint.ArchiveChecksum(archivePath)
-	if err != nil {
-		return nil, fmt.Errorf("checksum migration archive: %w", err)
-	}
 	if err := store.Upload(ctx, payload.ArcPath, archivePath); err != nil {
 		return nil, err
 	}
 
 	// The control plane records the key it gets back — on its rollback branch
 	// too, because the object exists either way and reclaiming it needs the key.
-	return MigrateArchiveResult{ArcPath: payload.ArcPath, SHA256: digest}, nil
+	return MigrateArchiveResult{ArcPath: payload.ArcPath}, nil
 }
 
 func (e *Executor) importBox(ctx context.Context, job *apiclient.Job) (any, error) {
@@ -92,13 +87,6 @@ func (e *Executor) importBox(ctx context.Context, job *apiclient.Job) (any, erro
 	}
 	defer e.removeLocalArchive(ctx, archivePath)
 
-	digest, err := checkpoint.ArchiveChecksum(archivePath)
-	if err != nil {
-		return nil, fmt.Errorf("checksum downloaded migration archive: %w", err)
-	}
-	if digest != payload.SHA256 {
-		return nil, fmt.Errorf("missing or mismatched migration archive checksum")
-	}
 	if err := e.backend.ImportBox(ctx, job.ResourceId, archivePath); err != nil {
 		return nil, err
 	}

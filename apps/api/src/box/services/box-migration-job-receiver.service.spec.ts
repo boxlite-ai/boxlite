@@ -168,14 +168,14 @@ describe('BoxMigrationJobReceiver EXPORT_BOX', () => {
   it('records the archive and moves an undisturbed migration on to the import', async () => {
     const h = makeHarness()
     const job = makeExportJob()
-    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH, sha256: 'a'.repeat(64) })
+    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH })
 
     await h.receiver.handleJobCompletion(job)
 
     expect(h.writes).toEqual([
       {
         table: 'migrate',
-        values: { state: BoxMigrationState.PENDING_IMPORT, arcPath: ARC_PATH, archiveSha256: 'a'.repeat(64) },
+        values: { state: BoxMigrationState.PENDING_IMPORT, arcPath: ARC_PATH },
         params: { boxId: BOX_ID, expected: BoxMigrationState.PENDING_EXPORT },
       },
     ])
@@ -190,14 +190,14 @@ describe('BoxMigrationJobReceiver EXPORT_BOX', () => {
       box: makeBox({ desiredState: BoxDesiredState.STARTED, updatedAt: new Date('2026-01-01T00:05:00.000Z') }),
     })
     const job = makeExportJob()
-    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH, sha256: 'a'.repeat(64) })
+    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH })
 
     await h.receiver.handleJobCompletion(job)
 
     expect(h.writes).toEqual([
       {
         table: 'migrate',
-        values: { state: BoxMigrationState.PENDING_ROLLBACK, arcPath: ARC_PATH, archiveSha256: 'a'.repeat(64) },
+        values: { state: BoxMigrationState.PENDING_ROLLBACK, arcPath: ARC_PATH },
         params: { boxId: BOX_ID, expected: BoxMigrationState.PENDING_EXPORT },
       },
     ])
@@ -209,14 +209,14 @@ describe('BoxMigrationJobReceiver EXPORT_BOX', () => {
   it('records the archive and turns the migration around when the runner stopped draining', async () => {
     const h = makeHarness({ sourceDraining: false })
     const job = makeExportJob()
-    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH, sha256: 'a'.repeat(64) })
+    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH })
 
     await h.receiver.handleJobCompletion(job)
 
     expect(h.writes).toEqual([
       {
         table: 'migrate',
-        values: { state: BoxMigrationState.PENDING_ROLLBACK, arcPath: ARC_PATH, archiveSha256: 'a'.repeat(64) },
+        values: { state: BoxMigrationState.PENDING_ROLLBACK, arcPath: ARC_PATH },
         params: { boxId: BOX_ID, expected: BoxMigrationState.PENDING_EXPORT },
       },
     ])
@@ -231,17 +231,17 @@ describe('BoxMigrationJobReceiver EXPORT_BOX', () => {
 
     await h.receiver.handleJobCompletion(job)
 
-    expect(h.writes[0].values).toEqual({ state: BoxMigrationState.PENDING_ROLLBACK, arcPath: ARC_PATH, archiveSha256: null })
+    expect(h.writes[0].values).toEqual({ state: BoxMigrationState.PENDING_IMPORT, arcPath: ARC_PATH })
   })
 
   it('records an empty key when the job carries none, so the import leg rolls back', async () => {
     const h = makeHarness()
     const job = makeExportJob({ payload: undefined })
-    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH, sha256: 'a'.repeat(64) })
+    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH })
 
     await h.receiver.handleJobCompletion(job)
 
-    expect(h.writes[0].values).toEqual({ state: BoxMigrationState.PENDING_ROLLBACK, arcPath: '', archiveSha256: null })
+    expect(h.writes[0].values).toEqual({ state: BoxMigrationState.PENDING_IMPORT, arcPath: '' })
   })
 
   // A migration still in PENDING_EXPORT owns no artifact, so there is nothing to
@@ -265,7 +265,7 @@ describe('BoxMigrationJobReceiver EXPORT_BOX', () => {
   it('ignores a status that does not match the state the job was submitted from', async () => {
     const h = makeHarness({ migration: makeMigration(BoxMigrationState.PENDING_IMPORT) })
     const job = makeExportJob()
-    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH, sha256: 'a'.repeat(64) })
+    job.resultMetadata = JSON.stringify({ arcPath: ARC_PATH })
 
     await h.receiver.handleJobCompletion(job)
 

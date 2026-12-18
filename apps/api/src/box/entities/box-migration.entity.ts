@@ -38,9 +38,6 @@ export class BoxMigration {
   @Column({ type: 'character varying', default: '' })
   arcPath = ''
 
-  @Column({ type: 'varchar', length: 64, nullable: true })
-  archiveSha256?: string | null
-
   //  The second runner a migration involves: before the commit point the runner
   //  the box was imported onto, after it the runner still holding the original
   //  box to discard. Null means no such box exists.

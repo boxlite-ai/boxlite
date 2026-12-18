@@ -67,32 +67,9 @@ impl GuestInterface {
             .as_ref()
             .map(|init| init.container_id.clone())
             .unwrap_or_default();
-        let expected = request
-            .container_init
-            .as_ref()
-            .and_then(|init| {
-                init.mounts.iter().find(|mount| {
-                    mount
-                        .volume_name
-                        .starts_with(boxlite_shared::constants::AGENT_SHARE_PREFIX)
-                })
-            })
-            .map(|mount| mount.volume_name.clone());
         match self.client.bootstrap(request).await {
             Ok(response) => {
                 let response = response.into_inner();
-                if let Some(expected) = expected.as_ref()
-                    && let Some(boxlite_shared::container_init_response::Result::Success(success)) =
-                        response
-                            .container_init
-                            .as_ref()
-                            .and_then(|init| init.result.as_ref())
-                    && &success.verified_agent_share != expected
-                {
-                    return Err(BoxliteError::InvalidState(
-                        "guest did not verify the managed Agent mount for this boot".into(),
-                    ));
-                }
                 let records_boot_mounts = self
                     .bootstrap_info
                     .as_ref()
@@ -104,9 +81,7 @@ impl GuestInterface {
                 });
                 Self::decode_bootstrap_response(&container_id, response).map(Some)
             }
-            Err(status) if status.code() == tonic::Code::Unimplemented && expected.is_none() => {
-                Ok(None)
-            }
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
             Err(status) => Err(map_container_init_status(status)),
         }
     }

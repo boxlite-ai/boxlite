@@ -29,7 +29,7 @@ func TestCodexRouting(t *testing.T) {
 func TestUnprovisionedCodexAllowsOptVolume(t *testing.T) {
 	client := &Client{testAgentRoot: t.TempDir()}
 	mount, err := client.planAgentMounts([]dto.VolumeDTO{{MountPath: "/opt"}})
-	if err != nil || mount.managed {
+	if err != nil || mount.source != "" {
 		t.Fatalf("unprovisioned Runner reserved /opt: %v", err)
 	}
 }

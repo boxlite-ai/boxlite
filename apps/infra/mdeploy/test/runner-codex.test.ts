@@ -98,16 +98,19 @@ test('guest setup isolates Box tokens, reuses them and rejects foreign listeners
   assert.equal(statSync(token('first')).mode & 0o777, 0o600)
   assert.equal(setup('first').status, 0)
   assert.equal(readFileSync(token('first'), 'utf8'), first)
-  assert.throws(() => statSync(join(work, 'first', 'boxlite.token')), { code: 'ENOENT' })
+  const sdkToken = join(work, 'first', 'boxlite.token')
+  assert.equal(readFileSync(sdkToken, 'utf8'), first)
   rmSync(join(work, 'run-first'), { recursive: true })
+  assert.throws(() => readFileSync(sdkToken), { code: 'ENOENT' })
   assert.equal(setup('first').status, 0)
+  assert.equal(readFileSync(sdkToken, 'utf8'), readFileSync(token('first'), 'utf8'))
   assert.notEqual(readFileSync(token('first'), 'utf8'), first)
   assert.equal(setup('second').status, 0)
   assert.notEqual(readFileSync(token('second'), 'utf8'), first)
   assert.notEqual(setup('foreign', '0').status, 0)
   // Slim images supply the shell utilities but no HTTP client.
   rmSync(join(bin, 'curl'))
-  for (const tool of ['cat', 'chmod', 'mkdir', 'nohup', 'od', 'readlink', 'sleep', 'tr']) {
+  for (const tool of ['cat', 'chmod', 'mkdir', 'ln', 'nohup', 'od', 'readlink', 'sleep', 'tr']) {
     symlinkSync(execFileSync('sh', ['-c', 'command -v "$1"', 'sh', tool], { encoding: 'utf8' }).trim(), join(bin, tool))
   }
   writeFileSync(join(root, 'busybox'), '#!/bin/sh\n[ "$*" = "nc -n -w 1 127.0.0.1 47098" ] || exit 2\necho checked > "$CODEX_HOME/check"\necho "HTTP/1.1 $HEALTH result"\n', { mode: 0o755 })

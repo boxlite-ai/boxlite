@@ -67,7 +67,6 @@ type NativeBox struct {
 }
 
 type RecoveryBackend interface {
-	ValidateCandidate(context.Context, string) error
 	Lookup(context.Context, string) (*NativeBox, error)
 	Remove(context.Context, string) error
 	Import(context.Context, *DownloadedArchive, map[string]string, string) (string, error)
@@ -223,9 +222,6 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 	if candidate.ID == "" || candidate.ID == record.PredecessorID || candidate.PID != 0 || candidate.State != "stopped" {
 		return RestoreResult{}, fmt.Errorf("checkpoint import returned an invalid native identity")
 	}
-	if err := r.Backend.ValidateCandidate(ctx, candidate.ID); err != nil {
-		return RestoreResult{}, fmt.Errorf("checkpoint candidate unavailable; original box retained: %w", err)
-	}
 	// Publish only a completed import. If synchronization fails after rename,
 	// retries read the actual record; no error path here removes the predecessor.
 	record.AcceptedID, record.PublishedID, record.Stage = candidate.ID, candidate.ID, "removing"
@@ -239,9 +235,6 @@ func (r Restorer) finish(ctx context.Context, lease *TargetLease, record *restor
 	current, err := r.Backend.Lookup(ctx, record.Request.Target)
 	if err != nil || current == nil || current.ID != record.AcceptedID {
 		return RestoreResult{}, fmt.Errorf("published checkpoint target is unavailable: %w", err)
-	}
-	if err := r.Backend.ValidateCandidate(ctx, current.ID); err != nil {
-		return RestoreResult{}, fmt.Errorf("checkpoint candidate unavailable before cleanup: %w", err)
 	}
 	if record.PredecessorID != "" {
 		previous, err := r.Backend.Lookup(ctx, record.PredecessorID)

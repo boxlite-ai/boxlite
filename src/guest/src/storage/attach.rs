@@ -303,48 +303,6 @@ fn open_mounted(root: &File, relative: &Path) -> BoxliteResult<File> {
     .map_err(|error| BoxliteError::Storage(format!("open boot mount {relative:?}: {error}")))
 }
 
-/// Inspect the created init namespace before the workload can run. The bind and
-/// the guest virtiofs export must identify the same directory on the same device.
-pub(crate) fn verify_agent_mount(pid: Pid, source: &Path) -> BoxliteResult<()> {
-    use boxlite_shared::constants::AGENT_TARGET;
-    let root = File::open(format!("/proc/{pid}/root"))?;
-    let target = open_mounted(&root, Path::new(&AGENT_TARGET[1..]))?;
-    let actual = target.metadata()?;
-    let expected = std::fs::metadata(source)?;
-    let mounts = std::fs::read_to_string(format!("/proc/{pid}/mountinfo"))?;
-    if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino())
-        || !one_read_only_agent_mount(&mounts)
-    {
-        return Err(BoxliteError::InvalidState(
-            "managed Agent bind does not match its read-only export".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn one_read_only_agent_mount(mounts: &str) -> bool {
-    use boxlite_shared::constants::AGENT_TARGET;
-    let mut found = false;
-    for line in mounts.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let Some(path) = fields.nth(4) else {
-            return false;
-        };
-        if Path::new(path).starts_with(AGENT_TARGET) {
-            if found
-                || path != AGENT_TARGET
-                || !fields
-                    .next()
-                    .is_some_and(|flags| flags.split(',').any(|f| f == "ro"))
-            {
-                return false;
-            }
-            found = true;
-        }
-    }
-    found
-}
-
 impl Attacher {
     pub(crate) fn runtime_attached(&self, key: &str) -> bool {
         self.runtime
@@ -1333,21 +1291,6 @@ fn has_entries(directory: RawFd) -> Result<bool, i32> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn agent_mount_requires_one_exact_read_only_target() {
-        let entry = "23 1 0:12 / /opt/boxlite/agents ro,nosuid - virtiofs ag-test rw";
-        assert!(super::one_read_only_agent_mount(entry));
-        for invalid in [
-            String::new(),
-            entry.replace("ro,nosuid", "rw,nosuid"),
-            format!("{entry}\n{entry}"),
-            format!("{entry}\n{}", entry.replace("agents ", "agents/bin ")),
-            entry.replace("agents ", "agents-other "),
-        ] {
-            assert!(!super::one_read_only_agent_mount(&invalid));
-        }
-    }
-
     use super::*;
     use nix::errno::Errno;
     use nix::sys::wait::{waitpid, WaitPidFlag};

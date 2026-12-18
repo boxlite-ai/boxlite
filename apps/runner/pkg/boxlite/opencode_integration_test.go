@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
 
-// Exercise the same fixed installation and verified boot path as the Runner.
+// Check the read-only bind and writable volume on restart and after disk transfer.
 func TestManagedAgentMountsVM(t *testing.T) {
 	must := func(err error) {
 		t.Helper()
@@ -23,9 +24,10 @@ func TestManagedAgentMountsVM(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if os.Getenv("BOXLITE_TEST_RUNNER_OPENCODE") != "1" {
-		t.Skip("requires the managed Runner installation")
-	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	must(err)
+	installOpenCodeFixture(t, root)
+	writeAgentFixture(t, filepath.Join(root, codexTarget), codexFiles...)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cfg := ClientConfig{HomeDir: t.TempDir()}
@@ -37,23 +39,49 @@ func TestManagedAgentMountsVM(t *testing.T) {
 	client, err := NewClient(ctx, cfg)
 	must(err)
 	defer client.Close()
+	client.testAgentRoot = root
+	mounts, err := client.planAgentMounts(nil)
+	must(err)
 	box, err := client.runtime.Create(ctx, image, boxlite.WithAutoRemove(false),
-		boxlite.WithRunnerAgents(),
+		mounts.bind(),
 		boxlite.WithBindMount(t.TempDir(), "/data"),
 		boxlite.WithEntrypoint("sleep"), boxlite.WithCmd("infinity"))
 	must(err)
 	defer box.Close()
 	id := box.ID()
-	defer func() { must(client.runtime.ForceRemove(ctx, id)) }()
-	for boot := range 2 {
+	defer func() {
+		if id != "" {
+			must(client.runtime.ForceRemove(ctx, id))
+		}
+	}()
+	for boot := range 3 {
 		if boot == 1 {
 			must(box.Stop(ctx))
 			box, err = client.runtime.Get(ctx, id)
 			must(err)
 			defer box.Close()
 		}
+		if boot == 2 {
+			must(box.Stop(ctx))
+			archive, err := box.Export(ctx, t.TempDir())
+			must(err)
+			must(client.runtime.ForceRemove(ctx, id))
+			id = ""
+			must(os.RemoveAll(mounts.source))
+			installOpenCodeFixture(t, root)
+			writeAgentFixture(t, filepath.Join(root, codexTarget), codexFiles...)
+			must(os.WriteFile(filepath.Join(root, codexTarget, "NOTICE"), []byte("destination"), 0644))
+			box, err = client.runtime.Import(ctx, archive, "restored-agents")
+			must(err)
+			defer box.Close()
+			id = box.ID()
+		}
 		must(box.Start(ctx))
 		result, err := box.Exec(ctx, "sh", "-ec", `awk '$5 ~ /^\/opt\/boxlite\/agents(\/|$)/ { n++; if ($5 == "/opt/boxlite/agents" && $6 ~ /^ro,/) ok=1 } END { exit !(n == 1 && ok) }' /proc/self/mountinfo || { echo "expected one read-only agents mount" >&2; exit 3; }
+if [ "$1" = 2 ]; then
+  test "$(cat /opt/boxlite/agents/codex/NOTICE)" = destination
+  test "$(cat /data/probe)" = writable
+fi
 echo writable > /data/probe
 test "$(cat /data/probe)" = writable
 for agent in codex opencode; do
@@ -62,7 +90,7 @@ for agent in codex opencode; do
   if [ "$agent" = codex ]; then cli=bin/codex; fi
   test -x "$dir/$cli" || exit 1
   if touch "$dir/write-test"; then exit 2; fi
-done`)
+done`, "sh", fmt.Sprint(boot))
 		must(err)
 		if result.ExitCode != 0 {
 			t.Fatalf("boot %d: managed mount check failed: %s", boot, result.Stderr)

@@ -24,7 +24,7 @@ var codexPackage string
 var codexFiles = append(strings.Fields(codexPackage), "busybox", "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh")
 
 type agentMounts struct {
-	managed  bool
+	source   string
 	openCode bool
 }
 
@@ -65,9 +65,9 @@ func (c *Client) planAgentMounts(volumes []dto.VolumeDTO) (agentMounts, error) {
 		if err := verifyAgentTree(filepath.Join(dir, entry.Name()), owner, files); err != nil {
 			return agentMounts{}, err
 		}
-		m.managed = true
+		m.source = dir
 	}
-	if !m.managed {
+	if m.source == "" {
 		return m, fmt.Errorf("empty managed Agent directory %s", dir)
 	}
 	for _, volume := range volumes {
@@ -101,8 +101,13 @@ func verifyAgentTree(dir string, owner uint32, names []string) error {
 			return err
 		}
 		delete(expected, path)
+		if kind == os.ModeDir {
+			return nil
+		}
 		name := entry.Name()
-		if kind == 0 && (strings.HasPrefix(name, "opencode") || strings.HasPrefix(name, "codex-") && !strings.HasSuffix(name, ".json") || name == "codex" || name == "busybox" || name == "rg" || name == "bwrap") {
+		switch name {
+		case "opencode", "opencode-glibc", "opencode-musl", "codex", "codex-exec-server",
+			"codex-code-mode-host", "codex-voice-host", "busybox", "rg", "bwrap":
 			info, err := entry.Info()
 			if err != nil {
 				return err
@@ -122,17 +127,6 @@ func verifyAgentTree(dir string, owner uint32, names []string) error {
 	return nil
 }
 
-func (c *Client) validateAgentMount(box *sdk.Box) error {
-	managed, _ := box.RunnerAgentMount()
-	if !managed {
-		return nil
-	}
-	plan, err := c.planAgentMounts(nil)
-	if err != nil {
-		return err
-	}
-	if !plan.managed {
-		return fmt.Errorf("required managed Agent directory %s is missing", agentTarget)
-	}
-	return nil
+func (m agentMounts) bind() sdk.BoxOption {
+	return sdk.WithBindMountReadOnly(m.source, agentTarget)
 }

@@ -25,7 +25,6 @@ export function renderStagedCodexPolicy(bucket: string) {
   const sums = [{ name: 'bin/codex', hash: codex.executableSha256 }, ...files,
     ...tools.assets.map(({ manifest }) => ({ name: manifest.file, hash: manifest.sha256 }))]
     .map(({ name, hash }) => `${hash}  ${name}`).join('\n')
-  const release = root
   const unpack = files.map(({ name, bytes }) =>
     `printf '%s' '${bytes}' | base64 -d | gzip -d > "$work/bundle/${name}"`).join('\n')
   const verify = `verify() (
@@ -50,7 +49,7 @@ export function renderStagedCodexPolicy(bucket: string) {
   printf '%s\\n' '${sums}' | sha256sum --check --status
 )
 ready() {
-  [ ! -L '${release}' ] && verify '${release}'
+  [ ! -L '${root}' ] && verify '${root}'
 }`
   return {
     validate: `#!/bin/bash
@@ -81,7 +80,7 @@ trap 'rm -rf -- "$work"' EXIT
   # Drain this Runner before replacing files used by running Boxes.
   if [[ -e '${root}' ]]; then mv -T -- '${root}' "$work/previous"; fi
   if ! mv -T -- "$work/bundle" '${root}'; then
-    if [[ -d "$work/previous" ]]; then mv -T -- "$work/previous" '${root}'; fi
+    if [[ -d "$work/previous" ]]; then mv -T -- "$work/previous" '${root}' || trap - EXIT; fi
     exit 1
   fi
 )

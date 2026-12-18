@@ -555,7 +555,6 @@ impl BoxImpl {
                 .await
                 .map_err(|error| BoxliteError::Internal(format!("open source task: {error}")))??;
         self.mount_change(
-            &request.target,
             |lifecycle| self.add_while_stopped(lifecycle, &request, &root),
             |run| Self::add_while_running(run, request.clone(), directory, root.clone()),
         )
@@ -569,7 +568,6 @@ impl BoxImpl {
         self.require_aggregate_mounts()?;
         let target = target_key(target)?;
         self.mount_change(
-            &target,
             |lifecycle| self.remove_while_stopped(lifecycle, &target),
             |run| Self::remove_while_running(run, target.clone()),
         )
@@ -606,7 +604,6 @@ impl BoxImpl {
     /// flight, and a running one keeps its VM for the whole change.
     async fn mount_change<T, S, F, R>(
         &self,
-        target: &str,
         stopped: S,
         running: impl FnOnce(Running) -> R,
     ) -> BoxliteResult<T>
@@ -622,16 +619,6 @@ impl BoxImpl {
         let lifecycle =
             OwnedLockGuard::new_async(self.runtime.lock_manager.retrieve(lock_id)?).await;
         let current = self.refresh_state()?;
-        if self.config.options.advanced.managed_agents
-            && boxlite_shared::constants::paths_overlap(
-                target,
-                boxlite_shared::constants::AGENT_TARGET,
-            )
-        {
-            return Err(BoxliteError::InvalidArgument(
-                "reserved managed Agent mount".into(),
-            ));
-        }
         match current.status {
             BoxStatus::Paused => Err(BoxliteError::InvalidState(format!(
                 "Box {} is paused; its mounts stay in place until it resumes or stops",

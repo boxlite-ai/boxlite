@@ -82,23 +82,6 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
-    /// A managed VM can reach Running only after guest mount confirmation.
-    #[doc(hidden)]
-    pub fn runner_agent_mount(&self) -> (bool, bool) {
-        let Ok(local) = self
-            .box_backend
-            .clone()
-            .as_any_arc()
-            .downcast::<box_impl::BoxImpl>()
-        else {
-            return (false, false);
-        };
-        let managed = local.config.options.advanced.managed_agents;
-        let running =
-            local.state.read().status.is_running() && !local.shutdown_token.is_cancelled();
-        (managed, managed && running)
-    }
-
     /// Create a LiteBox from backend implementations.
     pub(crate) fn new(
         box_backend: Arc<dyn BoxBackend>,

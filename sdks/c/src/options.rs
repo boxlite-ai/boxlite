@@ -8,28 +8,6 @@ use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
 use crate::util::c_str_to_string;
 use crate::{CBoxliteError, CBoxliteOptions};
 
-/// # Safety
-/// The Runner owns the options handle for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_internal_runner_agents(opts: *mut CBoxliteOptions) {
-    if let Some(opts) = unsafe { opts.as_mut() } {
-        opts.options.advanced.enable_runner_agents();
-    }
-}
-
-/// # Safety
-/// The handle must stay live for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_internal_runner_agent_mount(
-    handle: *const crate::CBoxHandle,
-) -> c_int {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return 0;
-    };
-    let (managed, verified) = handle.handle.runner_agent_mount();
-    if verified { 2 } else { managed.into() }
-}
-
 pub struct OptionsHandle {
     pub options: boxlite::CreateBoxOptions,
     pub name: Option<String>,

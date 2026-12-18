@@ -16,11 +16,9 @@ type StartBoxPayload struct {
 // recorded in box.migrate.arcPath is the key the runner acted on.
 type MigrateArchivePayload struct {
 	ArcPath string `json:"arcPath"`
-	SHA256  string `json:"sha256,omitempty"`
 }
 
 // MigrateArchiveResult reports the archive the job left in the object store.
 type MigrateArchiveResult struct {
 	ArcPath string `json:"arcPath"`
-	SHA256  string `json:"sha256,omitempty"`
 }

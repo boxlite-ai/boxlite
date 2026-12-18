@@ -97,10 +97,6 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
     /// `await`.
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 
-    fn runner_agents(&self) -> bool {
-        false
-    }
-
     fn id(&self) -> &BoxID;
 
     fn name(&self) -> Option<&str>;

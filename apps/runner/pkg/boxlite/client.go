@@ -563,8 +563,8 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		opts = append(opts, boxlite.WithDiskSize(int(boxDto.StorageQuota)))
 	}
 
-	if mounts.managed {
-		opts = append(opts, boxlite.WithRunnerAgents())
+	if mounts.source != "" {
+		opts = append(opts, mounts.bind())
 	}
 	env := boxDto.Env
 	if mounts.openCode {
@@ -741,11 +741,6 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", fmt.Errorf("failed to create box: %w", err)
 	}
 
-	if err := c.validateAgentMount(bx); err != nil {
-		bx.Close()
-		return "", "", err
-	}
-
 	c.mu.Lock()
 	c.boxes[boxDto.Id] = bx
 	c.mu.Unlock()
@@ -860,9 +855,6 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	if err != nil {
 		return "", err
 	}
-	if err := c.validateAgentMount(bx); err != nil {
-		return "", err
-	}
 	if err := bx.Start(ctx); err != nil {
 		return "", err
 	}
@@ -923,7 +915,6 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 		if err := c.runtime.ForceRemove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
 			return err
 		}
-
 	}
 
 	// The record deletion takes each referenced instance's mutex so it cannot

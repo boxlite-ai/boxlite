@@ -58,24 +58,3 @@ func TestCodexRecoveryConflictKeepsOriginalBox(t *testing.T) {
 		t.Fatalf("recovery discarded original Box: %v", err)
 	}
 }
-
-func TestManagedIntentDoesNotAuthorizeStoppedOrUserMount(t *testing.T) {
-	client, _ := provisionedClient(t)
-	for _, managed := range []bool{false, true} {
-		opt := sdk.WithBindMountReadOnly(t.TempDir(), agentTarget)
-		if managed {
-			opt = sdk.WithRunnerAgents()
-		}
-		box, err := client.runtime.Create(t.Context(), "alpine:latest", opt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer box.Close()
-		if intent, verified := box.RunnerAgentMount(); intent != managed || verified {
-			t.Fatalf("managed=%t: intent=%t verified=%t", managed, intent, verified)
-		}
-		if err := PrepareCodex(t.Context(), box); !sdk.IsInvalidState(err) {
-			t.Fatalf("stopped box authorized: %v", err)
-		}
-	}
-}

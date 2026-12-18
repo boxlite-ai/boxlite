@@ -738,9 +738,6 @@ impl NetworkRateLimit {
 /// Only modify these if you understand the security implications.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AdvancedBoxOptions {
-    /// The local Runner resolves this mount at boot.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) managed_agents: bool,
     /// Linux capability policy for the container process.
     ///
     /// `None` means the caller left it unspecified. That's a distinct state
@@ -874,7 +871,6 @@ pub struct AdvancedBoxOptions {
 impl Clone for AdvancedBoxOptions {
     fn clone(&self) -> Self {
         Self {
-            managed_agents: self.managed_agents,
             capabilities: self.capabilities.clone(),
             security: self.security.clone(),
             isolate_mounts: self.isolate_mounts,
@@ -890,11 +886,6 @@ impl Clone for AdvancedBoxOptions {
 }
 
 impl AdvancedBoxOptions {
-    #[doc(hidden)]
-    pub fn enable_runner_agents(&mut self) {
-        self.managed_agents = true;
-    }
-
     /// The caller's capability policy, if one was configured. `None` means
     /// unspecified — see the field's own doc comment for why that's not the
     /// same as an explicit empty policy.

@@ -35,8 +35,6 @@ type recoveryNative struct {
 	env           map[string]string
 }
 
-func (n *recoveryNative) ValidateCandidate(context.Context, string) error { return nil }
-
 func (n *recoveryNative) Lookup(_ context.Context, target string) (*NativeBox, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

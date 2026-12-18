@@ -116,7 +116,6 @@ pub unsafe extern "C" fn boxlite_runtime_import(
     unsafe {
         import_box(
             runtime,
-            false,
             archive_path,
             name_or_null,
             cb,
@@ -179,23 +178,8 @@ unsafe fn export_box(
     }
 }
 
-/// # Safety
-/// Requires the same live pointers as boxlite_runtime_import and a verified platform transfer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_internal_runner_import(
-    runtime: *mut CBoxliteRuntime,
-    path: *const c_char,
-    name: *const c_char,
-    cb: CRuntimeImportCb,
-    data: *mut c_void,
-    error: *mut CBoxliteError,
-) -> BoxliteErrorCode {
-    unsafe { import_box(runtime, true, path, name, cb, data, error) }
-}
-
 unsafe fn import_box(
     runtime: *mut RuntimeHandle,
-    runner: bool,
     archive_path: *const c_char,
     name_or_null: *const c_char,
     cb: CRuntimeImportCb,
@@ -240,11 +224,7 @@ unsafe fn import_box(
             let _runtime_drop_guard = TokioRuntimeDropGuard::new(task_tokio_rt);
             // Local runtimes intentionally trust caller-managed archives. A
             // REST server applies its own untrusted-upload policy server-side.
-            let archive = if runner {
-                BoxArchive::from_runner(archive_path)
-            } else {
-                BoxArchive::new(archive_path)
-            };
+            let archive = BoxArchive::new(archive_path);
             let result = runtime.import_box(archive, name).await.map(|handle| {
                 let box_id = handle.id().clone();
                 OwnedFfiPtr::new(Box::new(BoxHandle {

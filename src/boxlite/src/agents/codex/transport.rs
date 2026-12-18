@@ -81,16 +81,14 @@ impl Client {
     ) -> BoxliteResult<Self> {
         let lease = super::permit()?;
         timeout(TIMEOUT, async {
-            let token_command = if backend.runner_agents() {
-                "cat /dev/shm/boxlite-codex/boxlite.token"
-            } else {
+            let command = BoxCommand::new("sh").args([
+                "-c",
                 concat!(
                     include_str!("../home.sh"),
                     "\n",
                     r#"cat "${CODEX_HOME:-${HOME:?missing HOME}/.codex}/boxlite.token""#
-                )
-            };
-            let command = BoxCommand::new("sh").args(["-c", token_command]);
+                ),
+            ]);
             let mut execution = backend.exec(command).await?;
             let mut output = execution
                 .stdout()

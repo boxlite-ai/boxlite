@@ -8,7 +8,6 @@ package executor
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -289,7 +288,7 @@ func migrateJob(jobType apiclient.JobType, payload string) *apiclient.Job {
 }
 
 func arcPathPayload() string {
-	return fmt.Sprintf(`{"arcPath":%q,"sha256":"%x"}`, testArcPath, sha256.Sum256([]byte("archive")))
+	return fmt.Sprintf(`{"arcPath":%q}`, testArcPath)
 }
 
 func assertCompleted(t *testing.T, report reportedStatus) {
@@ -509,17 +508,6 @@ func TestImportBoxRestoresBoxFromDownloadedArchive(t *testing.T) {
 		t.Fatalf("IMPORT_BOX reported resultMetadata %q, want none", *report.body.ResultMetadata)
 	}
 
-	assertWorkDirEmpty(t, h.workDir)
-}
-
-func TestMigrationRejectsSwappedArchive(t *testing.T) {
-	h := newHarness(t, nil)
-	payload := strings.Replace(arcPathPayload(), fmt.Sprintf("%x", sha256.Sum256([]byte("archive"))), strings.Repeat("a", 64), 1)
-	h.executor.Execute(context.Background(), migrateJob(apiclient.JOBTYPE_IMPORT_BOX, payload))
-	assertFailedWith(t, h.lastReport(t), "mismatched migration archive checksum")
-	if h.backend.archivePresentOnImport {
-		t.Fatal("mismatched archive reached native import")
-	}
 	assertWorkDirEmpty(t, h.workDir)
 }
 

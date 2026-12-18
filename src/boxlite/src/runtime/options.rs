@@ -1842,7 +1842,6 @@ pub(crate) fn normalize_legacy_ports(ports: &mut Vec<PortSpec>) -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArchiveImportPolicy {
-    Runner,
     Trusted,
     UntrustedRemote,
 }
@@ -1858,15 +1857,6 @@ pub struct BoxArchive {
 }
 
 impl BoxArchive {
-    /// A platform transfer authenticated by the receiving Runner.
-    #[doc(hidden)]
-    pub fn from_runner(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            import_policy: ArchiveImportPolicy::Runner,
-        }
-    }
-
     /// Create a trusted `BoxArchive` handle from an archive file path.
     ///
     /// This preserves all v3 archive configuration and is intended for local

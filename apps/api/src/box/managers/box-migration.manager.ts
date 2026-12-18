@@ -43,7 +43,6 @@ const MIGRATIONS_PER_TICK = 100
 
 /** Mirrors the runner's MigrateArchivePayload (executor/types.go). */
 interface MigrateArchivePayload {
-  sha256?: string
   arcPath: string
 }
 
@@ -260,7 +259,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       })
       return {
         runnerId: target.id,
-        payload: { arcPath: validated.arcPath, sha256: validated.archiveSha256 ?? undefined },
+        payload: { arcPath: validated.arcPath },
       }
     })
   }
