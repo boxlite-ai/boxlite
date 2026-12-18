@@ -1313,7 +1313,8 @@ async fn runtime_ssh_control_and_recovered_handle() {
 #[tokio::test]
 async fn guest_ssh_disk_copies_keep_switch_and_identity() {
     use boxlite::{CloneOptions, ExportOptions, SnapshotOptions};
-    let home = common::home::PerTestBoxHome::new();
+    // The clone base references a snapshot that disappears when this home is dropped.
+    let home = common::home::PerTestBoxHome::isolated();
     let keys = tempfile::TempDir::new_in("/tmp").unwrap();
     let host_key = keys.path().join("host-copy");
     let user_key = keys.path().join("user-copy");
