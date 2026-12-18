@@ -191,7 +191,7 @@ test('B2000 stage provisions one nested 96-vCPU runner with benchmark limits', a
     dataDiskGb: 200,
   })
   const host = resources.get('Runner')!
-  assert.equal(host.args.machineType, 'n4d-highcpu-96')
+  assert.equal(host.args.machineType, 'n4d-standard-96')
   assert.equal(host.args.advancedMachineFeatures.enableNestedVirtualization, true)
   const disk = resources.get('RunnerData')!
   assert.equal(disk.args.type, 'hyperdisk-balanced')

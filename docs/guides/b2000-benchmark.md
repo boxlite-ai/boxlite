@@ -5,9 +5,9 @@ none of it is product behavior: it exists so one stage can measure 2000 concurre
 pieces below disappear with the branch.**
 
 The benchmark drives 2000 boxes against one GCP stage host, and every box probes the host it runs
-on while the control plane absorbs the churn of 2000 box lifecycles. Three pieces carry that load:
-a probe sink in the runner, the probe contract each box follows, and a Cloud Run sizing for the
-stage's control plane.
+on while the control plane absorbs the churn of 2000 box lifecycles. Four pieces carry that load:
+a probe sink in the runner, the probe contract each box follows, the pinned benchmark host, and a
+Cloud Run sizing for the stage's control plane.
 
 ## The runner's probe sink
 
@@ -37,6 +37,19 @@ that name to the host's loopback, which is why the sink binds there and why it m
 anything advertises the runner as ready. The full workload description — what a box does between
 probes, and how the benchmark consumes the results — lives in the benchmark tool repository and is
 not repeated here.
+
+## The benchmark host
+
+The single runner is pinned to `n4d-standard-96` — 96 vCPU with 384 GiB, so the resident memory
+budget for 2000 boxes is measured against real headroom instead of the 192 GiB of the
+`n4d-highcpu` shape — via `B2000_MACHINE` in
+[`apps/infra/mdeploy/stack/providers/gcp/runner-zones.ts`](../../apps/infra/mdeploy/stack/providers/gcp/runner-zones.ts).
+GCE ignores `machineType` on an already-created runner, so a recorded runner with a different type
+stops the deploy instead of silently benchmarking stale hardware; the old host has to leave the
+state first. The type is pinned by
+[`apps/infra/mdeploy/test/runner-sizing.test.ts`](../../apps/infra/mdeploy/test/runner-sizing.test.ts)
+and
+[`apps/infra/mdeploy/test/components.test.ts`](../../apps/infra/mdeploy/test/components.test.ts).
 
 ## The stage API sizing
 
