@@ -145,7 +145,7 @@ fn present_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<St
     Vec::<String>::deserialize(d).map(Some)
 }
 
-/// Aligned field-for-field with [`OutboundNetworkSpec`]: `mode="enabled"`
+/// For inbound traffic, `mode="enabled"`
 /// means services the box exposes are reachable under each tunnel's access
 /// policy (public: no sign-in; private: tunnel token or membership),
 /// `mode="disabled"` keeps them unreachable from outside. `allow_net` exists

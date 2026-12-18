@@ -271,9 +271,12 @@ describeIfDatabase('BoxService runner assignment under concurrency (integration,
     runner.draining = true
     await runners.insert(runner)
 
-    // No contention here — the runner is simply unschedulable, so the 400 that
+    // No contention here — the runner is simply unschedulable, so the 503 that
     // says "nowhere to put this" is the honest answer.
-    await expect(assignBox('draining-target')).rejects.toMatchObject({ status: 400 })
+    await expect(assignBox('draining-target')).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+    })
     expect(await boxes.countBy({ runnerId: runner.id })).toBe(0)
   })
 })

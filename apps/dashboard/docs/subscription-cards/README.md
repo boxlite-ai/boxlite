@@ -14,21 +14,43 @@ plan column has a subtle background. The subscription documentation link follows
 The authoritative benefits are from Notion `11·16 新的订阅计划`
 (41a8d8d971798052930bfdcdb28e3877), with the product definitions: Free is
 presented as Pay as you go and creation concurrency means total Boxes held.
-Catalogue names identify the documented tiers: NoSubscription → Pay as you go,
-Go → Starter, Team → Team. Replacement names are also accepted. Order changes
-and missing tiers do not change the mapping; unknown names receive no inferred benefits. Missing facts show a dash,
-accessible as unspecified, never unsupported. Custom terms are negotiated.
 
-Plans displays the documented names and bonuses with the approved $5 Starter
-price, without adding a monthly cycle or grant cadence. Overview retains real account data. While conversion is
-`not_attempted`, Active Plan shows the remaining trial days and This Cycle uses Commerce's trial timestamps for its
-date range and countdown. A `pending` response keeps the expired trial window in `cycleFrom`/`cycleTo`; a `succeeded`
-response reanchors them to the paid cycle. A self-serve action
-is available only when its catalogue price matches the displayed price; otherwise
-the user can contact support. A Go or Starter catalogue price of 500 cents matches the $5 display and uses
-the existing confirmation route. Any differing price retains the contact
-fallback; the UI does not round or rewrite a server charge. Existing plan IDs
-remain unchanged.
+The Plans page preserves the order of self-serve catalog entries and appends Custom.
+When the catalog includes Starter (legacy), all members see it after Custom.
+Its header shows the name and price without a purchase button.
+
+Owners still
+see the current plan or scheduled start date when applicable.
+
+The retired name matches regardless of case or whitespace. A $5 Starter
+still uses the regular Starter price check. Unrecognized names such as Go
+keep their catalog labels and receive no Starter benefits in the table.
+
+Owners can manage existing subscriptions
+and move to a current plan. The retired plan cannot be purchased, selected for
+a new downgrade, recommended in Create Box or used to start a trial.
+A downgrade scheduled before retirement still appears with its original start date.
+
+For Starter, Team and Starter (legacy), Usage funding shows the catalog
+allowance followed by “included quota, then wallet”. Included usage value
+uses the same amount. The preview uses $100 for Starter, $1,000 for Team
+and $20 for Starter (legacy).
+
+The Starter trial offer shows the duration returned by Commerce
+(default three days) and requires card verification. The comparison lists 80
+Boxes, concurrency of 80 and a Box size of 2 vCPU, 4 GiB memory and 20 GiB disk.
+These display values do not set the resource limits enforced at creation.
+
+Starter (legacy) displays its fee and included usage from the catalog.
+Its comparison column shows 40 Boxes and concurrency of four.
+
+The price check uses the catalog's actual monthly fee. A mismatched price
+sends the owner to support.
+
+Overview retains the current account's actual
+quota and timestamps. A pending conversion keeps the trial window until
+Commerce returns the paid cycle.
+
 Hosted secrets and key management are the same capability per product clarification,
 shown once as Hosted secrets. Undefined
 Funder support and Region support are omitted pending product clarification.

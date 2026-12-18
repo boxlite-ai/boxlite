@@ -65,10 +65,10 @@ func checkDiskPolicy(data []byte, expected *dto.OutboundNetworkPolicy) error {
 		}
 		return nil
 	}
-	if expected.Validate() != nil || expected.DenyNet == nil {
+	if expected.Validate() != nil || !expected.Complete() {
 		return fmt.Errorf("incomplete outbound policy")
 	}
-	extended := len(expected.DenyNet) > 0 || slices.ContainsFunc(expected.AllowNet, func(rule string) bool { return strings.Contains(rule, ":") })
+	extended := !expected.Unmarked && (len(expected.DenyNet) > 0 || slices.ContainsFunc(expected.AllowNet, func(rule string) bool { return strings.Contains(rule, ":") }))
 	if tagged != extended || tagged != (m.Options.Deny != nil) {
 		return fmt.Errorf("outbound disk encoding mismatch")
 	}

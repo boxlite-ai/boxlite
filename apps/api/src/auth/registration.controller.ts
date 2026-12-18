@@ -8,7 +8,6 @@ import { ApiExcludeController } from '@nestjs/swagger'
 import { Response } from 'express'
 import { CustomHeaders } from '../common/constants/header.constants'
 import { RegistrationJwtGuard, RegistrationRequest } from './registration-jwt.guard'
-import { registrationToken } from './registration-request'
 import { RegistrationService } from './registration.service'
 
 @ApiExcludeController()
@@ -25,7 +24,7 @@ export class RegistrationController {
   ) {
     const result = await this.registration.register(
       request.registrationIdentity,
-      registrationToken(body),
+      body,
       request.get(CustomHeaders.REFERRAL_CODE.name),
     )
     response.status(result.created ? 201 : 200)

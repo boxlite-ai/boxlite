@@ -58,7 +58,7 @@ func newTunnelProxy(t *testing.T, accessStatus int) *Proxy {
 		apiclient:                  apiclient.NewAPIClient(clientConfig),
 		config:                     &config.Config{ProxyDomain: "proxy.test"},
 		boxInboundCache:            publicCache,
-		boxAuthKeyValidCache:       common_cache.NewMapCache[bool](ctx),
+		credentialRefusalCache:     common_cache.NewMapCache[int](ctx),
 		boxRunnerCache:             runnerCache,
 		boxLastActivityUpdateCache: activityCache,
 	}
@@ -299,7 +299,7 @@ func TestProxyDoesNotCacheTunnelAccess(t *testing.T) {
 	}
 	status.Store(http.StatusNotFound)
 	allowed, err = proxy.tunnelAccess(context.Background(), "AbCdEf123456", 3000, nil)
-	if err == nil || err.status != http.StatusNotFound || allowed != nil {
+	if err == nil || err.StatusCode != http.StatusNotFound || allowed != nil {
 		t.Fatalf("revoked port remained authorized: allowed=%v err=%v", allowed, err)
 	}
 }
@@ -323,10 +323,10 @@ func TestPreviewTokenIsNotValidatedWithTheAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy := &Proxy{
-		apiclient:            apiclient.NewAPIClient(clientConfig),
-		config:               &config.Config{ProxyDomain: "proxy.test"},
-		boxInboundCache:      inboundCache,
-		boxAuthKeyValidCache: common_cache.NewMapCache[bool](ctx),
+		apiclient:              apiclient.NewAPIClient(clientConfig),
+		config:                 &config.Config{ProxyDomain: "proxy.test"},
+		boxInboundCache:        inboundCache,
+		credentialRefusalCache: common_cache.NewMapCache[int](ctx),
 	}
 	request := httptest.NewRequest(http.MethodGet, "http://3000-d-416243644566313233343536.proxy.test/?BOXLITE_BOX_AUTH_KEY=owner-key", nil)
 	request.Header.Set("X-BoxLite-Preview-Token", "owner-key")

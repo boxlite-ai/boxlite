@@ -92,6 +92,56 @@ func TestOutboundStartupAndReplacement(t *testing.T) {
 	}
 }
 
+func TestOutboundInternalAddressesAcrossReplacements(t *testing.T) {
+	cfg := testGvproxyConfig()
+	tap := startNetwork(t, []string{"a.example"})
+	check := func(gateway, guest, host bool) {
+		t.Helper()
+		filter := tap.policy.active.Load().filter
+		for ip, want := range map[string]bool{cfg.GatewayIP: gateway, cfg.GuestIP: guest, cfg.HostIP: host} {
+			route := decideTCPRoute(net.ParseIP(ip), 8080, filter, nil)
+			udp := udpDestinationAllowed(ipv4Addr(t, ip), 8080, filter)
+			if (route == tcpRouteStandardForward) != want || udp != want {
+				t.Errorf("%s:8080 TCP route %v UDP %v, want allowed=%v", ip, route, udp, want)
+			}
+		}
+	}
+	check(true, true, false)
+	replacePolicy(t, tap, `{"mode":"enabled","allow_net":["b.example"]}`, http.StatusOK)
+	check(true, true, false)
+	replacePolicy(t, tap, fmt.Sprintf(`{"mode":"enabled","allow_net":["%s:8080"]}`, cfg.HostIP), http.StatusOK)
+	check(false, false, true)
+	replacePolicy(t, tap, fmt.Sprintf(`{"mode":"enabled","allow_net":["%s:8080"],"deny_net":["%s:8080"]}`, cfg.Subnet, cfg.GuestIP), http.StatusOK)
+	check(true, false, true)
+}
+
+func TestOutboundRestorationAtWireLimit(t *testing.T) {
+	tap := startNetwork(t, nil)
+	const prior = `{"mode":"enabled","allow_net":["a.example%s"]}`
+	const clear = `,"deny_net":[]}`
+	padding := strings.Repeat(" ", (64<<10)-len(fmt.Sprintf(prior, ""))-len(clear)+1)
+	ordinary := fmt.Sprintf(prior, padding)
+	restore := strings.TrimSuffix(ordinary, "}") + clear
+	replacePolicy(t, tap, ordinary, http.StatusOK)
+	replacePolicy(t, tap, `{"mode":"enabled","deny_net":["a.example:443"]}`, http.StatusOK)
+	before := tap.policy.active.Load()
+	replacePolicy(t, tap, strings.Replace(restore, "a.example", "a.example ", 1), http.StatusBadRequest)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/network/outbound", strings.NewReader(restore))
+	w := httptest.NewRecorder()
+	tap.policy.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable || tap.policy.active.Load() != before {
+		t.Fatalf("failed rollback changed policy or returned %d", w.Code)
+	}
+	replacePolicy(t, tap, restore, http.StatusOK)
+	w = httptest.NewRecorder()
+	tap.policy.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/network/outbound", nil))
+	if w.Code != http.StatusOK || strings.TrimSuffix(w.Body.String(), "\n") != restore {
+		t.Fatal("readback lost padding or the explicit clear")
+	}
+}
+
 func TestOutboundDelayedOmission(t *testing.T) {
 	tap := startNetwork(t, nil)
 	reader, writer := io.Pipe()
@@ -146,6 +196,11 @@ func TestOutboundUDPPortAndNameDenies(t *testing.T) {
 }
 
 func TestOutboundHTTPAuthority(t *testing.T) {
+	for _, raw := range []string{"", "\x16", "\x16\x03\x01\x00\x00", "\x16\x03\x01\x00\x02x", "GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n"} {
+		if n := inspectName(bufio.NewReader(strings.NewReader(raw))); n.name != "" {
+			t.Errorf("unexpected authority %q for %q", n.name, raw)
+		}
+	}
 	const req = "GET / HTTP/1.1\r\nHost: Api.Example.com:443\r\n"
 	for _, raw := range []string{req, req + "Host: api.example.com\r\n\r\n", req + "Host: other.example\r\n\r\n", strings.Replace(req, "/", "http://other.example/", 1) + "\r\n", strings.Replace(req, "443", "bad", 1) + "\r\n", req + "X: " + strings.Repeat("a", 4096) + "\r\n\r\n", req + "\r\nbody"} {
 		br := bufio.NewReader(strings.NewReader(raw))
@@ -171,6 +226,16 @@ func TestOutboundNameAndSecretRoutes(t *testing.T) {
 	const name = "api.example.com"
 	ip := net.ParseIP("198.51.100.7")
 	matcher := NewSecretHostMatcher([]SecretConfig{{Name: "key", Hosts: []string{name}, Placeholder: "<S>", Headers: map[string]string{"Authorization": "Bearer {value}"}, Value: "v"}})
+	blocked := outboundPolicy{Mode: "enabled", AllowNet: ruleList{name}, DenyNet: ruleList{"*.example.com:443"}}
+	filter, err := blocked.filter(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []observedName{{name, true}, {name, false}, {}} {
+		if route, _ := decideTCPInspectRoute(n, ip, 443, filter, matcher); route != tcpInspectBlock {
+			t.Fatalf("expected denial before secret injection for %+v, got %d", n, route)
+		}
+	}
 	for _, allow := range []string{name, "*.example.com", name + ":8443"} {
 		p := outboundPolicy{Mode: "enabled", AllowNet: ruleList{allow}, DenyNet: ruleList{"other.example"}}
 		f, err := p.filter(true)

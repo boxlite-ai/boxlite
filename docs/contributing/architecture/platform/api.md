@@ -145,6 +145,11 @@ under `apps/infra/mdeploy/`) forward the host to the process unchanged, so a
 stage they serve is called at `https://api.<domain>/api`. Local stacks have no
 load balancer either: see [Local development stack](#local-development-stack).
 
+A Cloud Run request limit (3600 s), a CloudFront origin idle for 60 s between packets,
+or an idle ALB target can produce a gateway `504` without an API error code. An upgraded
+WebSocket closes when it reaches its limit. See [Cloud request failures](../../../reference/errors.md#cloud-request-failures)
+for API responses and the fallback when a Box has no recorded failure code.
+
 ## Admin organization metadata
 
 These read-only views require system administrator authorization. Registration filters,
@@ -375,6 +380,11 @@ await usersApi.getAuthenticatedUser({
   failure returns 503 `referral_unavailable`. Neither creates the account.
 - Existing accounts ignore the header. Attribution requires both `BILLING_API_URL`
   and `USAGE_EXPORT_TOKEN`.
+
+Organization owners can check the referral total in the Dashboard. The API
+counts the organizations attributed to the selected organization and returns
+only the total. Creating additional organizations or inviting team members
+does not increase it.
 
 </details>
 
@@ -744,7 +754,7 @@ as audience. `SECRET_SERVER_DEV_TOKEN` selects a static bearer for local/dev onl
 A six-second deadline covers identity acquisition, POST, and response parsing.
 There are no automatic transfer retries or redirects. Transfer, authentication,
 timeout, and invalid-response failures return HTTP 503 with
-`code: secret_store_unavailable` before any box insertion; plaintext fallback is
+`code: upstream_unavailable` before any box insertion; plaintext fallback is
 never attempted. Logs contain box ID, count, result, and latency, without bodies
 or upstream errors.
 
@@ -1004,7 +1014,7 @@ and are excluded from the delegated business request.
 | Original success recorded | Replays original status, bytes, Content-Type and Location, including empty 204 responses |
 | Original execution active | `409 idempotency_in_progress`; no second dispatch |
 | Business input changed | `409 idempotency_request_mismatch` |
-| Outcome cannot be confirmed | `422 idempotency_outcome_unknown`; never automatically bypass with a new key |
+| Outcome cannot be confirmed | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
 | Proven rejection before effects | Allows another attempt with the same key and input |
 
 Every attempt checks current authentication and permissions. Keys are scoped to
@@ -1114,17 +1124,33 @@ separate managed and custom names without inferring ownership from hostname suff
 The collection includes both kinds; only platform entries consume its allowance.
 Claim and bind responses keep their hostname, URL and target fields.
 
+Managed domain claims and listings use the organization plan cached in Redis
+for up to 60 seconds, bounded by cycle end. Missing subscriptions and failed
+lookups retry after 30 seconds. Only active entitlements grant new names.
+
+Rank below 1000 or missing grants zero, 1000–1999 grants one and 2000 or above
+grants five. Existing names survive a downgrade. Remaining slots never go negative.
+
+Dashboard uses `DELETE /organizations/{organizationId}/managed-domains/{hostname}`
+to release a platform name. The service checks the locked binding against the
+caller's App or Box write permission and protects default App addresses.
+
+Success returns 204 and releases ownership. Unbinding alone retains the name.
+
 Custom-domain bind checks persisted readiness and refreshes subscription eligibility through Redis and, when needed, Commerce;
 it performs no DNS challenge. Its fields are unchanged, with new failures `403 subscription_required`,
-`409 subscription_not_ready` and `409 domain_not_ready`. Unbind keeps ownership
-and remains available after subscription expiry; only platform names occupy quota.
+`409 subscription_not_ready` and `409 domain_not_ready`.
 
-Dashboard setup is separate from the portable API and requires organization membership plus Box write permission.
+Unbind keeps ownership
+and remains available after subscription expiry. Custom and managed names use separate quotas.
+
+Dashboard setup is separate from the portable API and requires App or Box write permission in the organization.
+Deletion checks write permission for the locked target when a binding exists.
 
 | Method | Path | Result |
 | --- | --- | --- |
-| GET | `/organizations/{organizationId}/custom-domains` | Read-only saved configurations and cached subscription status |
-| POST | same collection | Creates/reuses one live draft, checks subscription, and prepares all three records |
+| GET | `/organizations/{organizationId}/custom-domains` | Saved configurations, effective `subscription`, `used`, `limit` and `remaining` |
+| POST | same collection | Checks eligibility, creates or resumes a draft by hostname and prepares all three records |
 | GET | `…/custom-domains/{id}` | Read-only progress, DNS records and observations |
 | POST | `…/custom-domains/{id}/prepare` | One bounded authorization preparation round; no DNS check or certificate request |
 | POST | `…/custom-domains/{id}/verify` | Checks all records, claims ownership and attempts certificate submission; returns progress with 202 |
@@ -1132,7 +1158,18 @@ Dashboard setup is separate from the portable API and requires organization memb
 | DELETE | `…/custom-domains/{id}` | Revokes routing immediately, then attempts a bounded cleanup round |
 | POST | `/admin/custom-domains/maintain` | Admin-only awaited maintenance round for one due tombstone or ready observation; also expires abandoned drafts |
 
-Each organization can retain one live configuration; a different hostname returns `400 custom_domain_count_limit_reached` until it is deleted.
+An active grant with Commerce `plan.rank >= 2000` allows ten live custom configurations per organization.
+An absent or lower rank gives zero and follows the same `subscription_required` path as subscription expiry.
+The [subscription transitions](../../../concepts/networking.md#bring-your-own-domain) preserve configurations and targets while verification, new bindings and traffic pause.
+
+Both domain lists report `remaining` as `max(0, limit - used)`. Custom-domain `used` includes live drafts and excludes superseded and deleted configurations.
+
+The creation response contains the configuration. Read the list after creation or deletion for updated counters, as in the [Dashboard sequence](../../../../apps/dashboard/README.md#domains).
+
+With the organization locked, a new hostname at capacity returns
+`400 custom_domain_count_limit_reached`. Resuming an existing live hostname uses no extra slot.
+The separate creation throttle returns `429 domain_creation_limited` after ten creations in an hour or with five pending cleanups.
+
 Responses expose setup `phase`, `progress`, `ready`, `errorCode`, `confirmed`, `submissionStatus`, `retryAfter`, DNS records/checks and certificate/TLS observation times.
 `challengeExpiresAt` is null; the ownership challenge remains stable, and `dnsRecords` is empty until all three records are available.
 A 202 response does not establish certificate submission: `accepted` confirms it, while `unknown` requires recovery of the existing operation.
@@ -1140,7 +1177,9 @@ A 202 response does not establish certificate submission: `accepted` confirms it
 External work has a 25-second budget, SQL statements have two-second timeouts, and execution leases last 45 seconds.
 The API task runs at startup and every minute, advancing up to three due confirmed setups alongside one maintenance round.
 Hostname leases coordinate requests and replicas; incomplete unconfirmed drafts require explicit verification.
-Dashboard status reads do not advance setup or refresh Commerce; explicit HTTPS Retry invokes advance.
+
+The collection reads the same Redis grant as managed domains and refreshes it on a miss.
+Status reads do not advance setup. Explicit HTTPS Retry invokes advance.
 
 Successful verification transfers ownership, clears the old target and supersedes other live applications; the winner's repeated verification preserves its target.
 Superseded configurations remain viewable until explicitly deleted and cannot be verified or advanced again.

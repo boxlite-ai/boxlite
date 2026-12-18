@@ -42,7 +42,9 @@ function lifecycle() {
   } as never)
   jest.spyOn(repo as any, 'updateWithLastActivity').mockResolvedValue(undefined)
   jest.spyOn(repo as any, 'withCreationAdmission').mockResolvedValue(undefined)
-  jest.spyOn(repo, 'updateWhere').mockImplementation(async (_, { updateData }) => Object.assign(box, updateData))
+  jest
+    .spyOn(repo, 'updateWhere')
+    .mockImplementation(async (id, { updateData, cause }) => repo.update(id, { entity: box, updateData, cause }))
   jest.spyOn(repo, 'requestDestroy').mockImplementation(async () => Object.assign(box, Box.getSoftDeleteUpdate(box)))
   jest
     .spyOn(repo, 'conditionalStartForProxy')
@@ -67,7 +69,12 @@ function lifecycle() {
     findOneOrFail: async () => ({ state: RunnerState.READY, apiVersion: '2' }),
     getRunnerApiVersion: async () => '2',
   } as never
-  const locks = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn(), getCode: jest.fn() }
+  const locks = {
+    lock: jest.fn().mockResolvedValue(true),
+    unlock: jest.fn(),
+    releaseLease: jest.fn(),
+    getCode: jest.fn(),
+  }
   locks.getCode.mockImplementation(() => locks.lock.mock.calls[0][2])
   const activity = { getLastActivityAt: async () => new Date(0) } as never
   const unused = {} as never

@@ -56,6 +56,10 @@ CLI matrix and both authentication modes, is in
 two invalid volume subpaths. Each case remounts the volume root after
 rejection to check the stored data.
 
+A read-only mount requires an existing directory. The guest classifies a
+missing subpath as `invalid_argument` and keeps the specific diagnostic in
+the error message.
+
 | Subpath | Required diagnostic | Check after remount |
 | --- | --- | --- |
 | Missing directory on a read-only mount | `VOLUME_SUBPATH_NOT_FOUND` | The missing path and its parent remain absent. |
@@ -505,6 +509,10 @@ one particular instance name.
 
 `.github/workflows/e2e-cloud.yml` runs this suite against a deployed stage
 on dispatch or when called by a deployment workflow.
+
+Manual runs fail on test errors and still upload available JUnit reports.
+Only a `dev` release call with `allow_e2e_override` set to `true` and both
+`candidate_id` and `deployment_attempt` set can continue to classify a failure.
 
 | Stage | Target | Selection | Sweep |
 | --- | --- | --- | --- |

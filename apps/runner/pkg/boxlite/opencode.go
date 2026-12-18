@@ -3,6 +3,7 @@
 package boxlite
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -15,27 +16,11 @@ import (
 
 const openCodeTarget = "/opt/boxlite/agents/opencode"
 
-// The SDK opens a new shell after preparation. Both shells must resolve
-// the same CLI and service registration. Only supply image defaults we know.
+// The guest resolves its effective user and home at exec time. Never infer
+// either from a tag, which may point to a different image after a pull.
 func openCodeEnv(box dto.CreateBoxDTO) map[string]string {
 	env := make(map[string]string)
 	maps.Copy(env, box.Env)
-	image, _, _ := strings.Cut(box.Image, "@")
-	image, _, _ = strings.Cut(image, ":")
-	switch image {
-	case "ghcr.io/boxlite-ai/boxlite-agent-base", "ghcr.io/boxlite-ai/boxlite-agent-python", "ghcr.io/boxlite-ai/boxlite-agent-node":
-		if _, supplied := env["PATH"]; !supplied {
-			env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-		}
-		if _, supplied := env["HOME"]; !supplied {
-			switch box.RunAsUser {
-			case "", "boxlite":
-				env["HOME"] = "/home/boxlite"
-			case "root", "0":
-				env["HOME"] = "/root"
-			}
-		}
-	}
 	if path, supplied := env["PATH"]; supplied && !strings.HasPrefix(path+":", openCodeTarget+":") {
 		env["PATH"] = openCodeTarget
 		if path != "" {
@@ -58,6 +43,9 @@ func openCodeRelease(root string, owner uint32) (string, error) {
 	}
 	current := filepath.Join(dir, "current")
 	if err := checkAgentPath(current, owner, os.ModeSymlink); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil // Installation publishes current only after all files are ready.
+		}
 		return "", err
 	}
 	release, err := os.Readlink(current)

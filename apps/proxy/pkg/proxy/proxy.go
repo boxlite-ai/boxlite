@@ -6,7 +6,6 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -67,7 +66,7 @@ type Proxy struct {
 	runnerCache                common_cache.ICache[RunnerInfo]
 	boxRunnerCache             common_cache.ICache[RunnerInfo]
 	boxInboundCache            common_cache.ICache[bool]
-	boxAuthKeyValidCache       common_cache.ICache[bool]
+	credentialRefusalCache     common_cache.ICache[int]
 	boxLastActivityUpdateCache common_cache.ICache[bool]
 	previewOpenCache           common_cache.ICache[bool]
 	previewOpenOnce            sync.Once
@@ -106,7 +105,7 @@ func StartProxy(ctx context.Context, config *config.Config) error {
 		if err != nil {
 			return err
 		}
-		proxy.boxAuthKeyValidCache, err = common_cache.NewRedisCache[bool](config.Redis, "proxy:box-auth-key-valid:")
+		proxy.credentialRefusalCache, err = common_cache.NewRedisCache[int](config.Redis, "proxy:credential-refusal:")
 		if err != nil {
 			return err
 		}
@@ -118,7 +117,7 @@ func StartProxy(ctx context.Context, config *config.Config) error {
 		proxy.boxRunnerCache = common_cache.NewMapCache[RunnerInfo](ctx)
 		proxy.runnerCache = common_cache.NewMapCache[RunnerInfo](ctx)
 		proxy.boxInboundCache = common_cache.NewMapCache[bool](ctx)
-		proxy.boxAuthKeyValidCache = common_cache.NewMapCache[bool](ctx)
+		proxy.credentialRefusalCache = common_cache.NewMapCache[int](ctx)
 		proxy.boxLastActivityUpdateCache = common_cache.NewMapCache[bool](ctx)
 	}
 
@@ -157,6 +156,7 @@ func StartProxy(ctx context.Context, config *config.Config) error {
 		return common_errors.ErrorResponse{
 			StatusCode: http.StatusInternalServerError,
 			Message:    err.Error(),
+			Code:       "internal",
 		}
 	}))
 
@@ -261,7 +261,11 @@ func (p *Proxy) handleHTTP(ctx *gin.Context) {
 			hostname := bareHost(ctx.Request.Host)
 			healthProbe := ctx.Request.Method == http.MethodGet && ctx.Request.URL.Path == "/health" && net.ParseIP(hostname) != nil
 			if hostname != bareHost(p.config.ProxyDomain) && !healthProbe {
-				ctx.Error(common_errors.NewNotFoundError(errors.New("not found")))
+				if hostname == p.appDomain() || net.ParseIP(hostname) != nil {
+					ctx.Error(proxyFailure(http.StatusNotFound, "not found"))
+					return
+				}
+				ctx.Error(proxyFailure(http.StatusBadRequest, err.Error()))
 				return
 			}
 			switch ctx.Request.Method {
@@ -281,7 +285,7 @@ func (p *Proxy) handleHTTP(ctx *gin.Context) {
 				}
 			}
 
-			ctx.Error(common_errors.NewNotFoundError(errors.New("not found")))
+			ctx.Error(proxyFailure(http.StatusNotFound, "not found"))
 			return
 		}
 		if ctx.Request.Method == http.MethodGet && ctx.Request.URL.Path == loginCallbackPath {

@@ -529,13 +529,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         headers: secret.headers,
       })),
       ...(extended
-        ? {
-            outbound: {
-              mode: box.outboundEnabled ? 'enabled' : 'disabled',
-              allow_net: box.outboundAllowNet ?? [],
-              deny_net: box.outboundDenyNet ?? [],
-            },
-          }
+        ? outboundJobFields(box)
         : { outboundEnabled: box.outboundEnabled, outboundAllowNet: box.outboundAllowNet ?? undefined }),
       metadata,
       authToken: box.authToken,
@@ -576,19 +570,18 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   async startBox(
     boxId: string,
     authToken: string,
-    metadata?: { [key: string]: string },
-    _skipStart?: boolean,
-    policyBox?: Box,
+    metadata: Record<string, string>,
+    boxSnapshot: Box,
   ): Promise<StartBoxResponse | undefined> {
-    await this.jobService.createJob(null, JobType.START_BOX, this.runner.id, ResourceType.BOX, boxId, {
-      authToken,
-      metadata,
-      ...(policyBox && outboundJobFields(policyBox)),
-    })
-
-    this.logger.debug(`Created START_BOX job for box ${boxId} on runner ${this.runner.id}`)
-
-    // Daemon version will be set in the job result metadata
+    await this.jobService.createJob(
+      null,
+      JobType.START_BOX,
+      this.runner.id,
+      ResourceType.BOX,
+      boxId,
+      { authToken, metadata, ...outboundJobFields(boxSnapshot) },
+      { boxSnapshot },
+    )
     return undefined
   }
 

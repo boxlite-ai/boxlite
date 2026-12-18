@@ -13,7 +13,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
-import { BoxConflictError } from '../errors/box-conflict.error'
+import { BoxConflictError, BoxJobSnapshotConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, EntityManager, Raw } from 'typeorm'
 import { EXTENDED_OUTBOUND, extendedOutboundSql, hasExtendedOutbound } from '../utils/extended-outbound'
@@ -31,14 +31,13 @@ import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
+import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { jobStatusFlushConfig } from '../../config/configuration'
 import { isUUID } from 'class-validator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
-
-const DEFAULT_STALE_TIMEOUT_MINUTES = 10
 
 function canExpire(job: Job, threshold: Date): boolean {
   if (job.updatedAt >= threshold) return false
@@ -259,7 +258,7 @@ export class JobService implements OnModuleDestroy {
         snapshot.updatedAt,
       ],
     )) as Job[]
-    if (rows.length !== 1) throw new BoxConflictError()
+    if (rows.length !== 1) throw new BoxJobSnapshotConflictError()
     // PostgreSQL stores microseconds while Date carries milliseconds. Monotonic
     // Box writes advance by at least 1ms, so the half-open range above identifies
     // the committed snapshot without losing versions to timestamp truncation.
@@ -786,8 +785,10 @@ export class JobService implements OnModuleDestroy {
            SELECT j.id, j.status
            FROM job AS j
            JOIN input AS v ON j.id=v."jobId" AND j."runnerId"=v."runnerId"
-           WHERE CASE WHEN j.status = 'IN_PROGRESS' AND j.type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('j.payload')}
-             THEN EXISTS (SELECT 1 FROM box AS b WHERE b.id=j."resourceId" AND b."runnerId"=j."runnerId"
+           WHERE CASE WHEN j.type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('j.payload')}
+             THEN v.status='IN_PROGRESS' AND j.status='IN_PROGRESS'
+               AND (NOT j."directDispatching" OR j."updatedAt" > v.now - make_interval(mins => ${DEFAULT_STALE_TIMEOUT_MINUTES}))
+               AND EXISTS (SELECT 1 FROM box AS b WHERE b.id=j."resourceId" AND b."runnerId"::text=j."runnerId"
                AND b."desiredState"='started' FOR SHARE)
              ELSE true END
            ORDER BY j.id
@@ -926,10 +927,30 @@ export class JobService implements OnModuleDestroy {
       for (const waiter of unmatched) waiter.reject(error)
       return
     }
+    // Each job contributes only one payload to this batch. Joined callbacks
+    // share the commit result, including a rollback after an in-memory update.
+    const startups = new Map<string, Promise<Job>>()
     for (const waiter of unmatched) {
       const job = storedById.get(waiter.jobId)
       if (!job || job.runnerId !== waiter.runnerId) {
         waiter.reject(new NotFoundException(`Job with ID ${waiter.jobId} not found`))
+        continue
+      }
+      if (
+        (waiter.status === JobStatus.COMPLETED || waiter.status === JobStatus.FAILED) &&
+        (job.type === JobType.CREATE_BOX || job.type === JobType.START_BOX) &&
+        hasExtendedOutbound(job)
+      ) {
+        try {
+          let settlement = startups.get(job.id)
+          if (!settlement) {
+            settlement = this.settleRunnerStartup(job, waiter)
+            startups.set(job.id, settlement)
+          }
+          waiter.resolve(await settlement)
+        } catch (error) {
+          waiter.reject(error)
+        }
         continue
       }
       waiter.reject(
@@ -938,6 +959,47 @@ export class JobService implements OnModuleDestroy {
         ),
       )
     }
+  }
+
+  private async settleRunnerStartup(job: Job, reply: RunnerStatusUpdate): Promise<Job> {
+    const matches = (row: Job) =>
+      row.runnerId === reply.runnerId &&
+      row.status === reply.status &&
+      row.errorMessage === (reply.errorMessage || null) &&
+      row.resultMetadata === (reply.resultMetadata || null)
+    if (matches(job)) return job
+    if (job.status !== JobStatus.IN_PROGRESS || job.directDispatching || job.resourceType !== ResourceType.BOX) {
+      throw new ConflictException('Startup attempt is not active')
+    }
+    job.status = reply.status
+    job.errorMessage = reply.errorMessage || null
+    job.resultMetadata = reply.resultMetadata || null
+    job.completedAt = new Date(Math.max(Date.now(), job.startedAt?.getTime() ?? 0))
+    const payload = job.getPayload()
+    if (job.type === JobType.CREATE_BOX && payload?.secretCredential) {
+      delete payload.secretCredential
+      job.payload = JSON.stringify(payload)
+    }
+    try {
+      await this.jobStateHandlerService.settleStartup(job, async (manager) => {
+        // Lock order is Box then job, the same as creating a successor.
+        const current = await manager.findOne(Job, {
+          where: { id: job.id, runnerId: job.runnerId, resourceId: job.resourceId, type: job.type },
+          lock: { mode: 'pessimistic_write' },
+        })
+        if (!current || current.status !== JobStatus.IN_PROGRESS || current.directDispatching || current.completedAt) {
+          throw new BoxConflictError()
+        }
+        job.version = current.version
+        await manager.save(Job, job)
+      })
+    } catch (error) {
+      if (!(error instanceof BoxConflictError)) throw error
+      const current = await this.jobRepository.findOneBy({ id: job.id })
+      if (current && matches(current)) return current
+      throw new ConflictException('Startup attempt has changed')
+    }
+    return job
   }
 
   async findPendingJobsForRunner(runnerId: string, limit = 10): Promise<Job[]> {
@@ -1115,13 +1177,7 @@ export class JobService implements OnModuleDestroy {
 
       for (const job of staleJobs) {
         try {
-          await this.updateJobStatus(
-            job.id,
-            JobStatus.FAILED,
-            `Job timed out - no update received for ${DEFAULT_STALE_TIMEOUT_MINUTES} minutes`,
-            undefined,
-            threshold,
-          )
+          await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
 
           this.logger.warn(
             `Marked job ${job.id} (type: ${job.type}, resource: ${job.resourceType} ${job.resourceId}) as failed due to timeout`,
@@ -1202,6 +1258,9 @@ export class JobService implements OnModuleDestroy {
         status: JobStatus.IN_PROGRESS,
         startedAt: now,
         updatedAt: now,
+        // A lost poll reply must expire just like a lost direct dispatch.
+        directDispatching: () =>
+          `CASE WHEN type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('payload')} THEN true ELSE false END`,
       },
       { returning: ['id'] },
     )

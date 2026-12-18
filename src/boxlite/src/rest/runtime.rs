@@ -2506,6 +2506,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_or_create_propagates_a_failed_deletion_without_creating() {
+        let (port, server) = http_server(vec![(
+            503,
+            r#"{"code":"engine_unavailable","message":"Box deletion failed","jobStatus":"FAILED"}"#,
+        )])
+        .await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+        let result = RuntimeBackend::get_or_create(
+            &runtime,
+            BoxOptions::default().into_entries(),
+            Some("named".into()),
+        )
+        .await;
+        assert!(matches!(result, Err(BoxliteError::Engine(_))));
+        assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
+    }
+
+    #[tokio::test]
     async fn privileged_reuse_creates_when_the_name_is_absent() {
         let (port, server) = http_server(vec![
             (

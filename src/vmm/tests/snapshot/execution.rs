@@ -149,6 +149,10 @@ impl Vcpu for Cpu {
     }
 }
 impl X86Vcpu for Cpu {
+    fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        panic!("unexpected vCPU detach")
+    }
+
     fn set_cpu_features(
         &mut self,
         cpuid: &[boxlite_hypervisor::X86CpuidEntry],
@@ -190,6 +194,7 @@ fn config() -> crate::VmConfig {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     }
 }
@@ -773,6 +778,77 @@ fn file_export_refuses_existing_target_and_unstarted_or_terminal_vm() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+fn kvm_export_requires_all_possible_vcpus_in_the_current_pause() {
+    const PROGRAM: [u8; 2] = [0xeb, 0xfe];
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
+    let partial_state = dir.path().join("partial-state");
+    let partial_memory = dir.path().join("partial-memory");
+    let vm = Vm::with_backend(
+        crate::VmConfig {
+            vcpu_count: 4,
+            ..config()
+        },
+        boxlite_hypervisor::KvmVm::new,
+        |ram, _| Ok(crate::flat_guest::load(ram.boot_memory(), &PROGRAM)),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    with_paused(vm, |control, _, _| {
+        let export = |state: &Path, memory: &Path| {
+            thread::scope(|scope| {
+                let (reply, result) = mpsc::channel();
+                scope.spawn(move || reply.send(control.export(state, memory)).unwrap());
+                result.recv_timeout(WAIT).unwrap_or_else(|error| {
+                    control.stop();
+                    panic!("export did not reply: {error}");
+                })
+            })
+        };
+
+        control.resume().unwrap();
+        assert_eq!(control.set_online_vcpus(4).unwrap(), 4);
+        assert_eq!(control.set_online_vcpus(2).unwrap(), 2);
+        control.request_pause().unwrap();
+        control.wait_paused(WAIT).unwrap();
+        expect_export_error(
+            export(&partial_state, &partial_memory),
+            ControlReason::InvalidState,
+        );
+        assert!(!partial_state.exists() && !partial_memory.exists());
+
+        control.resume().unwrap();
+        assert_eq!(control.set_online_vcpus(4).unwrap(), 4);
+        control.request_pause().unwrap();
+        control.wait_paused(WAIT).unwrap();
+        export(&state_path, &memory_path).unwrap();
+        let (header, state) = decode(
+            &fs::read(&state_path).unwrap(),
+            &fs::read(&memory_path).unwrap(),
+        );
+        assert_eq!(header.vcpus, 4);
+        assert_eq!(
+            state
+                .vcpus
+                .iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+    });
+
+    let restored = Vm::from_state_device_less(&state_path, &memory_path).unwrap();
+    with_paused(restored, |control, _, _| {
+        control.resume().unwrap();
+        assert_eq!(control.set_online_vcpus(1).unwrap(), 1);
+    });
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires Linux x86_64 with access to /dev/kvm"]
 fn kvm_export_of_parked_device_less_guest() {
     const PROGRAM: [u8; 2] = [0xeb, 0xfe];
     let dir = tempfile::tempdir().unwrap();
@@ -1099,6 +1175,10 @@ fn kvm_export_after_split_mmio_pause() {
     }
 
     impl X86Vcpu for SplitMmioVcpu {
+        fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+            panic!("unexpected vCPU detach")
+        }
+
         fn set_cpu_features(
             &mut self,
             cpuid: &[boxlite_hypervisor::X86CpuidEntry],
@@ -1126,8 +1206,10 @@ fn kvm_export_after_split_mmio_pause() {
         let (gate, ready, release) = ExitGate::new();
         let completed_fragments = Arc::new(AtomicUsize::new(0));
         let mut guest_memory = None;
-        let mut cfg = config();
-        cfg.vcpu_count = 1;
+        let cfg = crate::VmConfig {
+            vcpu_count: 1,
+            ..config()
+        };
         let mut vm = Vm::with_backend(
             cfg,
             || {

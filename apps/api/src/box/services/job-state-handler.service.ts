@@ -5,6 +5,8 @@
  */
 
 import { Injectable, Logger, Optional } from '@nestjs/common'
+import { EntityManager, In, IsNull, MoreThanOrEqual, Not } from 'typeorm'
+import { hasExtendedOutbound } from '../utils/extended-outbound'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationCompensationService } from './box-creation-compensation.service'
@@ -12,7 +14,7 @@ import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { Job } from '../entities/job.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
-import { sanitizeBoxError } from '../utils/sanitize-error.util'
+import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
@@ -45,6 +47,43 @@ export class JobStateHandlerService {
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
   ) {}
 
+  // Keep the incomplete job slot until its Box transition commits. A late
+  // result cannot cross another claim or release its state-change lock.
+  async settleStartup(job: Job, onPersist: (manager: EntityManager) => Promise<void>): Promise<void> {
+    const create = job.type === JobType.CREATE_BOX
+    const updateData: Partial<Box> = { pending: false }
+    if (job.status === JobStatus.COMPLETED) {
+      Object.assign(updateData, { state: BoxState.STARTED, errorReason: null, failureCode: null })
+      const version = job.getResultMetadata()?.daemonVersion
+      if (typeof version === 'string' && version) updateData.daemonVersion = version
+    } else {
+      const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
+      Object.assign(updateData, {
+        state: BoxState.ERROR,
+        recoverable,
+        errorReason: errorReason || 'Extended startup failed',
+        failureCode: failureCodeOf({ code, recoverable }, false) ?? null,
+        runnerReported,
+      })
+    }
+    const box = await this.boxRepository.updateWhere(job.resourceId, {
+      whereCondition: {
+        runnerId: job.runnerId,
+        desiredState: BoxDesiredState.STARTED,
+        pending: true,
+        state: create ? In([BoxState.UNKNOWN, BoxState.CREATING]) : In([BoxState.STARTING, BoxState.STOPPED]),
+      },
+      updateData,
+      onPersist,
+    })
+    if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+      recordBoxJobOutcome(create ? 'box.create' : 'box.start', job.status, box, job)
+    }
+    if (create && box.creationAdmission !== BoxCreationAdmission.ADMITTED) {
+      await this.creationCompensation?.onCreateSettled(box.id)
+    }
+  }
+
   /**
    * Handle job completion and update entity state accordingly.
    * Called when a job status is updated to COMPLETED or FAILED.
@@ -55,6 +94,25 @@ export class JobStateHandlerService {
     }
 
     if (!job.resourceId) {
+      return
+    }
+
+    if ((job.type === JobType.START_BOX || job.type === JobType.CREATE_BOX) && hasExtendedOutbound(job)) {
+      // The timeout sweep commits failure before invoking this handler.
+      // Runner replies settle synchronously and never need a second write.
+      if (job.status !== JobStatus.FAILED || !job.completedAt) return
+      try {
+        await this.settleStartup(job, async (manager) => {
+          const sameBox = { resourceType: ResourceType.BOX, resourceId: job.resourceId, id: Not(job.id) }
+          const displaced = await manager.existsBy(Job, [
+            { ...sameBox, completedAt: IsNull() },
+            { ...sameBox, createdAt: MoreThanOrEqual(job.createdAt) },
+          ])
+          if (displaced) throw new BoxConflictError()
+        })
+      } catch (error) {
+        if (!(error instanceof BoxConflictError)) throw error
+      }
       return
     }
 
@@ -124,7 +182,7 @@ export class JobStateHandlerService {
     let applied = false
     try {
       if (job.status === JobStatus.COMPLETED) {
-        const updateData: Partial<Box> = { state: BoxState.STARTED, errorReason: null }
+        const updateData: Partial<Box> = { state: BoxState.STARTED, errorReason: null, failureCode: null }
         const metadata = job.getResultMetadata()
         if (metadata?.daemonVersion && typeof metadata.daemonVersion === 'string') {
           updateData.daemonVersion = metadata.daemonVersion
@@ -172,11 +230,14 @@ export class JobStateHandlerService {
       }
 
       this.logger.error(`CREATE_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
-      const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
+      const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
+      // Creating is where a box first pulls its image.
+      const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
       const updateData: Partial<Box> = {
         state: BoxState.ERROR,
-        errorReason: (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to create box',
+        errorReason: reason || 'Failed to create box',
         recoverable,
+        failureCode: failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ?? null,
         // The row says whose words these are, so the completion cold path can
         // tell a runner-reported failure from a sync error of this control
         // plane — only the latter ever recovers.
@@ -360,6 +421,7 @@ export class JobStateHandlerService {
         this.logger.debug(`START_BOX job ${job.id} completed successfully, marking box ${boxId} as STARTED`)
         updateData.state = BoxState.STARTED
         updateData.errorReason = null
+        updateData.failureCode = null
         const metadata = job.getResultMetadata()
         if (metadata?.daemonVersion && typeof metadata.daemonVersion === 'string') {
           updateData.daemonVersion = metadata.daemonVersion
@@ -367,11 +429,12 @@ export class JobStateHandlerService {
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`START_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
         // A box created without starting pulls nothing until it starts.
-        updateData.errorReason =
-          (await this.imagePullFailureService.reasonFor(box, errorReason)) || 'Failed to start box'
+        const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
+        updateData.errorReason = reason || 'Failed to start box'
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ?? null
         updateData.runnerReported = runnerReported
       }
 
@@ -406,12 +469,14 @@ export class JobStateHandlerService {
         this.logger.debug(`STOP_BOX job ${job.id} completed successfully, marking box ${boxId} as STOPPED`)
         updateData.state = BoxState.STOPPED
         updateData.errorReason = null
+        updateData.failureCode = null
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`STOP_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
         updateData.errorReason = errorReason || 'Failed to stop box'
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ code, recoverable }) ?? null
         updateData.runnerReported = runnerReported
       }
 
@@ -439,13 +504,15 @@ export class JobStateHandlerService {
         this.logger.debug(`DESTROY_BOX job ${job.id} completed successfully, marking box ${boxId} as DESTROYED`)
         updateData.state = BoxState.DESTROYED
         updateData.errorReason = null
+        updateData.failureCode = null
       } else {
         if (box.state === BoxState.DESTROYED) return false
         this.logger.error(`DESTROY_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
-        const { recoverable, errorReason, runnerReported } = sanitizeBoxError(job.errorMessage)
+        const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
         updateData.errorReason = errorReason || 'Failed to destroy box'
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ code, recoverable }) ?? null
         updateData.runnerReported = runnerReported
       }
 

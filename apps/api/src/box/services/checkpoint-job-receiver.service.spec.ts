@@ -6,6 +6,7 @@
 import { CheckpointJobReceiver } from './checkpoint-job-receiver.service'
 import { Box } from '../entities/box.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
+import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Job } from '../entities/job.entity'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -23,7 +24,7 @@ const archiveMetadata = (checkpoint: Record<string, unknown>) =>
     pinnedImage: `image@sha256:${'b'.repeat(64)}`,
   })
 
-function makeHarness() {
+function makeHarness(arms: unknown[][] = []) {
   const manager = {
     findOneBy: jest.fn(),
     findOne: jest.fn(),
@@ -43,13 +44,32 @@ function makeHarness() {
   }
   const cache = { invalidateAndWait: jest.fn().mockResolvedValue(undefined) }
   const redis = { lpush: jest.fn().mockResolvedValue(1) }
+  const builders: Array<Record<string, any>> = []
   const service = new CheckpointJobReceiver(
-    { transaction: async (callback: (manager: never) => Promise<unknown>) => callback(manager as never) } as any,
+    {
+      transaction: async (callback: (manager: never) => Promise<unknown>) => callback(manager as never),
+      getRepository: () => ({
+        createQueryBuilder: () => {
+          const arm = arms[builders.length] ?? []
+          const builder = {
+            innerJoin: jest.fn().mockReturnThis(),
+            leftJoin: jest.fn().mockReturnThis(),
+            where: jest.fn().mockReturnThis(),
+            andWhere: jest.fn().mockReturnThis(),
+            orderBy: jest.fn().mockReturnThis(),
+            limit: jest.fn().mockReturnThis(),
+            getMany: jest.fn().mockResolvedValue(arm),
+          }
+          builders.push(builder)
+          return builder
+        },
+      }),
+    } as any,
     cache as any,
     undefined as any,
     redis as any,
   )
-  return { manager, cache, redis, service }
+  return { manager, cache, redis, service, builders }
 }
 
 function completedExportJob(checkpoint: Record<string, unknown>): Job {
@@ -164,5 +184,73 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     await service.handleJobCompletion(job)
 
     expect(cache.invalidateAndWait).not.toHaveBeenCalled()
+  })
+})
+
+function terminalJob(id: string, completedAt: string | null): Job {
+  const job = new Job({
+    type: JobType.EXPORT_CHECKPOINT,
+    runnerId: 'runner-1',
+    resourceType: ResourceType.BOX,
+    resourceId: 'box-1',
+    status: JobStatus.COMPLETED,
+  })
+  job.id = id
+  job.completedAt = completedAt === null ? null : new Date(completedAt)
+  return job
+}
+
+describe('CheckpointJobReceiver reconcile sweep', () => {
+  it('drives each arm from its own pending side and replays the merge in completedAt order', async () => {
+    const oldest = terminalJob('job-old', '2026-12-14T00:00:00Z')
+    const middle = terminalJob('job-mid', '2026-12-14T01:00:00Z')
+    const newest = terminalJob('job-new', '2026-12-14T02:00:00Z')
+    const undated = terminalJob('job-undated', null)
+    const { service, builders } = makeHarness([[oldest, newest, undated], [middle]])
+
+    const replay = jest.spyOn(service as any, 'handleJobCompletion').mockResolvedValue(undefined)
+    await service.reconcile()
+
+    expect(builders).toHaveLength(2)
+    // The capture arm probes checkpoints by their active job; the use arm
+    // probes operations by their job. Both cap the scan at the batch size.
+    expect(builders[0].innerJoin).toHaveBeenCalledWith(Checkpoint, 'checkpoint', 'checkpoint."activeJobId" = job.id')
+    expect(builders[0].where).toHaveBeenCalledWith('checkpoint.state = :captureState', { captureState: 'creating' })
+    expect(builders[0].andWhere).toHaveBeenCalledWith('job.status IN (:...statuses)', {
+      statuses: ['COMPLETED', 'FAILED'],
+    })
+    expect(builders[0].limit).toHaveBeenCalledWith(100)
+    expect(builders[1].innerJoin).toHaveBeenCalledWith(CheckpointOperation, 'operation', 'operation."jobId" = job.id')
+    expect(builders[1].where).toHaveBeenCalledWith('operation.state = :useState', { useState: 'pending' })
+    expect(builders[1].andWhere).toHaveBeenCalledWith('job.status IN (:...statuses)', {
+      statuses: ['COMPLETED', 'FAILED'],
+    })
+    expect(builders[1].limit).toHaveBeenCalledWith(100)
+    expect(builders[0].orderBy).toHaveBeenCalledWith('job.completedAt', 'ASC')
+    expect(builders[1].orderBy).toHaveBeenCalledWith('job.completedAt', 'ASC')
+    // Match PostgreSQL's completedAt ASC NULLS LAST across both arms.
+    expect(replay.mock.calls.map(([job]) => (job as Job).id)).toEqual(['job-old', 'job-mid', 'job-new', 'job-undated'])
+  })
+
+  it('dedupes a job that both arms return and caps the replay at the batch size', async () => {
+    const shared = terminalJob('job-shared', '2026-12-14T00:00:00Z')
+    const older = terminalJob('job-old', '2026-12-13T00:00:00Z')
+    const { service } = makeHarness([[shared], [shared, older]])
+
+    const replay = jest.spyOn(service as any, 'handleJobCompletion').mockResolvedValue(undefined)
+    await service.reconcile()
+
+    // completedAt ASC puts the 2026-12-13 job before the 2026-12-14 one.
+    expect(replay.mock.calls.map(([job]) => (job as Job).id)).toEqual(['job-old', 'job-shared'])
+  })
+
+  it('replays nothing when both pending sides are empty', async () => {
+    const { service, builders } = makeHarness([[], []])
+
+    const replay = jest.spyOn(service as any, 'handleJobCompletion').mockResolvedValue(undefined)
+    await service.reconcile()
+
+    expect(builders).toHaveLength(2)
+    expect(replay).not.toHaveBeenCalled()
   })
 })

@@ -93,7 +93,6 @@ pub struct CNetworkInfo {
     /// Owned outbound exclusions. A present empty list marks extended allows.
     pub deny_net: *mut *mut c_char,
     pub deny_net_count: c_int,
-    pub deny_net_present: bool,
 }
 
 #[repr(C)]
@@ -251,15 +250,13 @@ impl CNetworkInfo {
             .unwrap_or(ptr::null_mut());
 
         let outbound = COutboundNetworkInfo::from_outbound(&network.outbound);
-        let (deny_net, deny_net_count) = into_raw_slice(
-            network
-                .outbound
-                .deny_net
-                .iter()
-                .flatten()
-                .map(|h| to_c_str(h))
-                .collect(),
-        );
+        // A real allocation keeps an explicit empty list distinguishable from
+        // absence across cgo. Its single slot is never read by consumers.
+        let (deny_net, deny_net_count) = match network.outbound.deny_net.as_deref() {
+            None => (ptr::null_mut(), 0),
+            Some([]) => (Box::into_raw(Box::new(ptr::null_mut())), 0),
+            Some(rules) => into_raw_slice(rules.iter().map(|h| to_c_str(h)).collect()),
+        };
         Self {
             // Aliases of `outbound`, kept for pre-split callers. Ownership
             // stays with `outbound`.
@@ -271,7 +268,6 @@ impl CNetworkInfo {
             inbound: CInboundNetworkInfo::from_inbound(&network.inbound),
             deny_net,
             deny_net_count,
-            deny_net_present: network.outbound.deny_net.is_some(),
         }
     }
 }
@@ -318,7 +314,11 @@ pub(crate) unsafe fn free_network_info(network: *mut CNetworkInfo) {
     unsafe {
         let network = Box::from_raw(network);
         free_allow_net(network.outbound.allow_net, network.outbound.allow_net_count);
-        free_allow_net(network.deny_net, network.deny_net_count);
+        if !network.deny_net.is_null() && network.deny_net_count == 0 {
+            drop(Box::from_raw(network.deny_net));
+        } else {
+            free_allow_net(network.deny_net, network.deny_net_count);
+        }
         free_allow_net(network.inbound.allow_net, network.inbound.allow_net_count);
         free_published_port_list(network.published_ports);
     }
@@ -715,6 +715,33 @@ mod tests {
         // The legacy prefix must sit ahead of the nested view, otherwise the
         // offsets above would only hold by accident.
         assert!(offset_of!(CNetworkInfo, outbound) > offset_of!(CNetworkInfo, published_ports));
+    }
+
+    #[test]
+    fn deny_net_pointer_preserves_presence() {
+        let _guard = FREE_STR_LOCK.lock().unwrap();
+        for deny_net in [None, Some(vec![]), Some(vec!["example.org".to_owned()])] {
+            let network = NetworkInfo::new(
+                OutboundNetworkInfo {
+                    mode: NetworkMode::Enabled,
+                    allow_net: vec![],
+                    deny_net: deny_net.clone(),
+                },
+                InboundNetworkInfo {
+                    mode: NetworkMode::Disabled,
+                    allow_net: Vec::new(),
+                },
+                None,
+            );
+            let raw = network_to_c_ptr(&Some(network));
+            unsafe {
+                let present = !(*raw).deny_net.is_null();
+                let count = (*raw).deny_net_count;
+                free_network_info(raw);
+                assert_eq!(present, deny_net.is_some());
+                assert_eq!(count as usize, deny_net.as_ref().map_or(0, Vec::len));
+            }
+        }
     }
 
     /// The legacy scalar fields alias `outbound`'s allocations, so they must

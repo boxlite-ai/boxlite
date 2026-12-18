@@ -9,8 +9,8 @@
 //!
 //! ```text
 //! Jail (trait — public contract, what callers see)
-//! │   prepare()  → pre-spawn setup
-//! │   command()  → confined command, ready to spawn
+//! │   prepare()      → pre-spawn setup
+//! │   try_command()  → confined command, ready to spawn
 //! │
 //! └── Jailer<S: Sandbox> (struct — implements Jail)
 //!     │   translates SecurityOptions → SandboxContext
@@ -45,7 +45,7 @@
 //!     .build()?;
 //!
 //! jail.prepare()?;
-//! let cmd = jail.command(&binary, &args);
+//! let mut cmd = jail.try_command(&binary, &args)?;
 //! cmd.spawn()?;
 //! ```
 
@@ -149,7 +149,7 @@ use std::process::Command;
 /// ```ignore
 /// let jail: &impl Jail = &jailer;
 /// jail.prepare()?;
-/// let cmd = jail.command(&binary, &args);
+/// let mut cmd = jail.try_command(&binary, &args)?;
 /// cmd.spawn()?;
 /// ```
 pub trait Jail: Send + Sync {
@@ -161,9 +161,19 @@ pub trait Jail: Send + Sync {
 
     /// Build a confined command, ready to spawn.
     ///
-    /// Returns a `Command` with sandbox wrapping and pre_exec hook
-    /// (PID file, FD cleanup, rlimits, cgroup join).
+    /// Returns a `Command` with sandbox wrapping and `pre_exec` hook
+    /// (PID file, FD cleanup, rlimits, cgroup join). If [`Jail::try_command`]
+    /// returns an error, this logs the full `BoxliteError` and returns a
+    /// fail-closed `Command` whose `spawn()` fails with `EIO` without
+    /// executing the target binary. Callers that need the detailed
+    /// `BoxliteError` or inspect the `Command` without calling `spawn()`
+    /// should use [`Jail::try_command`] instead.
     fn command(&self, binary: &Path, args: &[String]) -> Command;
+
+    /// Build a confined command, propagating backing-chain or path-access I/O errors.
+    fn try_command(&self, binary: &Path, args: &[String]) -> BoxliteResult<Command> {
+        Ok(self.command(binary, args))
+    }
 }
 
 // ============================================================================
@@ -216,7 +226,7 @@ fn build_path_access(
     layout: &BoxFilesystemLayout,
     volumes: &[VolumeSpec],
     mounts: &[MountSpec],
-) -> Vec<PathAccess> {
+) -> BoxliteResult<Vec<PathAccess>> {
     let mut paths = Vec::new();
     // Runtime-owned directories granted read-only below. A user volume or
     // bind mount naming one of these must not strip its read-only sandbox
@@ -268,10 +278,16 @@ fn build_path_access(
     // Cloned boxes have multi-level backing chains (clone → source → base image),
     // so we traverse the full chain to grant access to every backing file.
     for qcow2 in [layout.disk_path(), layout.guest_rootfs_disk_path()] {
-        if !qcow2.exists() {
+        if !qcow2.try_exists().map_err(|e| {
+            boxlite_shared::errors::BoxliteError::Storage(format!(
+                "Failed to inspect qcow2 disk {}: {}",
+                qcow2.display(),
+                e
+            ))
+        })? {
             continue;
         }
-        for backing_path in read_backing_chain(&qcow2) {
+        for backing_path in read_backing_chain(&qcow2)? {
             if let Some(parent) = backing_path.parent().filter(|p| p.exists()) {
                 paths.push(PathAccess {
                     path: parent.to_path_buf(),
@@ -342,10 +358,8 @@ fn build_path_access(
     }
 
     // User volumes. Directories are shared directly, so grant the VMM access.
-    // Single files are staged under shared_dir (granted above), so they need no
-    // grant here — this also keeps the file's host siblings out of the sandbox.
-    // A managed volume names no host path, so there is nothing to grant; the
-    // local runtime rejects one before boot anyway (`resolve_user_volumes`).
+    // Single files use the system share or a separate staging grant. Never
+    // grant their source directory. Managed grants also come from volume_access.
     for vol in volumes {
         if vol.managed_volume.is_some() && !vol.has_cloud_compat_marker() {
             continue;
@@ -369,11 +383,7 @@ fn build_path_access(
         }
     }
 
-    // Bind mounts from `BoxOptions::mounts`, by the same rules as the user
-    // volumes above: a directory is shared directly(TODO), so the VMM needs
-    // access to it; a single file is staged under shared_dir(TODO), which is
-    // already granted, so its host siblings stay out of the sandbox. A volume
-    // mount names no host path, and the local runtime refuses one before boot.
+    // Typed binds follow the same directory-only rule as user volumes.
     for mount in mounts {
         if mount.mount_type != MountType::Bind {
             continue;
@@ -405,7 +415,7 @@ fn build_path_access(
         !runtime_ro.iter().any(|runtime| runtime == &canonical)
     });
 
-    paths
+    Ok(paths)
 }
 
 fn system_ca_paths() -> [PathBuf; 5] {
@@ -450,7 +460,7 @@ pub(crate) enum StagedShim {
 ///     .build()?;
 ///
 /// jail.prepare()?;
-/// let cmd = jail.command(&binary, &args);
+/// let mut cmd = jail.try_command(&binary, &args)?;
 /// cmd.spawn()?;
 /// ```
 #[derive(Debug)]
@@ -495,8 +505,36 @@ impl<S: Sandbox> Jail for Jailer<S> {
         self.sandbox.setup(&self.setup_context())
     }
 
+    /// Build a confined command, returning a fail-closed `Command` on error.
+    ///
+    /// On error, logs the full `BoxliteError` and returns an empty `Command`
+    /// whose `spawn()` fails with `EIO` without executing `binary`. Callers
+    /// that need the detailed `BoxliteError` or inspect the `Command` without
+    /// spawning should call [`Jail::try_command`] instead.
     fn command(&self, binary: &Path, args: &[String]) -> Command {
-        let (ctx, mut cmd) = self.prepare_base_command(binary, args);
+        use std::os::unix::process::CommandExt;
+
+        match self.try_command(binary, args) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                tracing::error!(
+                    binary = %binary.display(),
+                    error = %err,
+                    "Failed to build confined command; returning fail-closed command"
+                );
+                let mut cmd = Command::new("");
+                // SAFETY: Closure performs no allocations, locks, or non-async-signal-safe calls;
+                // it only returns a static raw OS error so spawn() fails closed without execing.
+                unsafe {
+                    cmd.pre_exec(|| Err(std::io::Error::from_raw_os_error(libc::EIO)));
+                }
+                cmd
+            }
+        }
+    }
+
+    fn try_command(&self, binary: &Path, args: &[String]) -> BoxliteResult<Command> {
+        let (ctx, mut cmd) = self.prepare_base_command(binary, args)?;
 
         if self.security.jailer_enabled && self.sandbox.is_available() {
             tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
@@ -520,7 +558,7 @@ impl<S: Sandbox> Jail for Jailer<S> {
             self.preserved_fds.clone(),
             self.detach,
         );
-        cmd
+        Ok(cmd)
     }
 }
 
@@ -529,7 +567,7 @@ impl<S: Sandbox> Jailer<S> {
         &self,
         binary: &Path,
         args: &[String],
-    ) -> (SandboxContext<'_>, Command) {
+    ) -> BoxliteResult<(SandboxContext<'_>, Command)> {
         // Pre-create writable files + dirs for sandbox bind-mounting
         if self.security.jailer_enabled {
             let _ = std::fs::create_dir_all(self.layout.logs_dir());
@@ -544,7 +582,7 @@ impl<S: Sandbox> Jailer<S> {
         }
 
         let mut ctx = if self.security.jailer_enabled {
-            self.context()
+            self.context()?
         } else {
             self.setup_context()
         };
@@ -635,7 +673,7 @@ impl<S: Sandbox> Jailer<S> {
         // Start with a bare command. Sandbox.apply() modifies it in-place.
         let mut cmd = Command::new(&effective_binary);
         cmd.args(args);
-        (ctx, cmd)
+        Ok((ctx, cmd))
     }
 }
 
@@ -670,12 +708,12 @@ impl Jailer<PlatformSandbox> {
         &self,
         binary: &Path,
         args: &[String],
-    ) -> Option<LinuxSpawnPlan> {
+    ) -> BoxliteResult<Option<LinuxSpawnPlan>> {
         if !self.sandbox.is_bwrap_only() {
-            return None;
+            return Ok(None);
         }
 
-        let (ctx, mut cmd) = self.prepare_base_command(binary, args);
+        let (ctx, mut cmd) = self.prepare_base_command(binary, args)?;
 
         let cgroup_dir = if self.security.jailer_enabled {
             if self.sandbox.is_available() {
@@ -691,14 +729,14 @@ impl Jailer<PlatformSandbox> {
             None
         };
 
-        Some(LinuxSpawnPlan {
+        Ok(Some(LinuxSpawnPlan {
             cmd,
             resource_limits: self.security.resource_limits.clone(),
             pid_file_path: self.layout.pid_file_path(),
             preserved_fds: self.preserved_fds.clone(),
             detach: self.detach,
             cgroup_dir,
-        })
+        }))
     }
 }
 
@@ -775,8 +813,8 @@ impl<S: Sandbox> Jailer<S> {
     /// Translate SecurityOptions → SandboxContext.
     ///
     /// Delegates to [`build_path_access`] for granular filesystem rules.
-    fn context(&self) -> SandboxContext<'_> {
-        let mut paths = build_path_access(&self.layout, &self.volumes, &self.mounts);
+    fn context(&self) -> BoxliteResult<SandboxContext<'_>> {
+        let mut paths = build_path_access(&self.layout, &self.volumes, &self.mounts)?;
         paths.extend_from_slice(&self.additional_path_access);
         let unix_sockets = if self.layout.sockets_dir().exists() {
             let sockets = self.layout.sockets();
@@ -818,11 +856,11 @@ impl<S: Sandbox> Jailer<S> {
             eprintln!("BOXLITE_DEBUG paths for {}: {:#?}", self.box_id, paths);
         }
 
-        SandboxContext {
+        Ok(SandboxContext {
             paths,
             unix_sockets,
             ..self.setup_context()
-        }
+        })
     }
 
     fn setup_context(&self) -> SandboxContext<'_> {
@@ -864,7 +902,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let layout = test_layout(dir.path().to_path_buf());
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         let existing_ca_paths: Vec<_> = system_ca_paths()
             .into_iter()
@@ -902,7 +940,7 @@ mod tests {
         let sockets = layout.sockets();
         sockets.ensure().unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         let find = |p: &std::path::Path| paths.iter().find(|pa| pa.path == p);
         let real = find(&layout.sockets_dir()).expect("real sockets dir entry");
@@ -927,7 +965,7 @@ mod tests {
         std::fs::create_dir_all(layout.tmp_dir()).unwrap();
         std::fs::create_dir_all(layout.logs_dir()).unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         let writable_dirs: Vec<_> = paths
             .iter()
@@ -959,7 +997,7 @@ mod tests {
         // Note: console_output_path() is inside logs/ [RW subpath], not a standalone file grant
         std::fs::File::create(layout.exit_file_path()).unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         let writable_files: Vec<_> = paths
             .iter()
@@ -983,7 +1021,7 @@ mod tests {
         std::fs::create_dir_all(layout.boot_dir()).unwrap();
         std::fs::create_dir_all(layout.shared_dir()).unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         assert!(paths.iter().all(|p| p.path != layout.bin_dir()));
 
@@ -1011,7 +1049,7 @@ mod tests {
 
         let layout = test_layout(box_dir);
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         // bases/ is granted by its canonical path; compare canonical forms so the
         // assertion holds even when $TMPDIR itself contains a symlink.
@@ -1047,7 +1085,7 @@ mod tests {
         std::fs::create_dir_all(&real_bases).unwrap();
 
         let layout = test_layout(box_dir);
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         let expected = real_bases.canonicalize().unwrap();
         assert!(
@@ -1070,7 +1108,7 @@ mod tests {
             return;
         }
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         for ca_path in existing_ca_paths {
             let entry = paths
@@ -1212,7 +1250,7 @@ mod tests {
         )
         .unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         let expected_backing = base_disk.canonicalize().unwrap_or(base_disk);
         let backing_paths: Vec<_> = paths
@@ -1229,6 +1267,66 @@ mod tests {
         assert!(!backing_paths[0].writable, "Backing file must be read-only");
 
         // Keep child disk alive until after assertions.
+        let _ = child_disk.path();
+    }
+
+    #[test]
+    fn test_build_path_access_errors_on_truncated_qcow2() {
+        let dir = tempdir().unwrap();
+        let box_dir = dir.path().join("boxes").join("test-box");
+        std::fs::create_dir_all(&box_dir).unwrap();
+
+        let layout = test_layout(box_dir);
+        std::fs::create_dir_all(layout.disks_dir()).unwrap();
+        std::fs::write(layout.disk_path(), b"QFI\xfb").unwrap();
+
+        let result = build_path_access(&layout, &[], &[]);
+        assert!(
+            result.is_err(),
+            "build_path_access must propagate error on truncated qcow2 header"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_build_path_access_errors_on_unreadable_qcow2() {
+        use crate::disk::{BackingFormat, Qcow2Helper};
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let home_dir = dir.path().to_path_buf();
+        let box_dir = home_dir.join("boxes").join("test-box");
+        std::fs::create_dir_all(&box_dir).unwrap();
+
+        let disk_images_dir = home_dir.join("images").join("disk-images");
+        std::fs::create_dir_all(&disk_images_dir).unwrap();
+        let base_disk = disk_images_dir.join("sha256-test.ext4");
+        std::fs::write(&base_disk, vec![0u8; 1024 * 1024]).unwrap();
+
+        let layout = test_layout(box_dir);
+        let child_disk = Qcow2Helper::create_cow_child_disk(
+            &base_disk,
+            BackingFormat::Raw,
+            &layout.disk_path(),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+
+        std::fs::set_permissions(layout.disk_path(), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let result = build_path_access(&layout, &[], &[]);
+        std::fs::set_permissions(layout.disk_path(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+
+        assert!(
+            result.is_err(),
+            "build_path_access must propagate error instead of launching sandbox without backing file"
+        );
+
         let _ = child_disk.path();
     }
 
@@ -1261,7 +1359,7 @@ mod tests {
             },
         ];
 
-        let paths = build_path_access(&layout, &volumes, &[]);
+        let paths = build_path_access(&layout, &volumes, &[]).unwrap();
 
         let vol_paths: Vec<_> = paths
             .iter()
@@ -1297,7 +1395,7 @@ mod tests {
                 true,
             ),
         ];
-        let paths = build_path_access(&layout, &volumes, &[]);
+        let paths = build_path_access(&layout, &volumes, &[]).unwrap();
 
         let rw = paths
             .iter()
@@ -1327,7 +1425,7 @@ mod tests {
             bases_dir.to_string_lossy().to_string(),
             "/data",
         )];
-        let paths = build_path_access(&layout, &volumes, &[]);
+        let paths = build_path_access(&layout, &volumes, &[]).unwrap();
 
         // The runtime read-only grant survives; no writable twin leaks for it.
         // The pushed grant is the canonicalized bases path, so compare through
@@ -1361,7 +1459,7 @@ mod tests {
             ..Default::default()
         }];
 
-        let paths = build_path_access(&layout, &volumes, &[]);
+        let paths = build_path_access(&layout, &volumes, &[]).unwrap();
 
         assert!(
             paths.iter().all(|p| p.path != Path::new("/does/not/exist")),
@@ -1387,10 +1485,9 @@ mod tests {
             ..Default::default()
         }];
 
-        let paths = build_path_access(&layout, &volumes, &[]);
+        let paths = build_path_access(&layout, &volumes, &[]).unwrap();
 
-        // A single file is staged under shared_dir, so it must not widen path
-        // access to the file or its parent (which would expose host siblings).
+        // Granting the source parent would expose host siblings.
         assert!(
             paths.iter().all(|p| p.path != file && p.path != parent),
             "single-file volume must not grant its host file or parent dir"
@@ -1429,7 +1526,7 @@ mod tests {
             MountSpec::volume_mount(parent.to_string_lossy(), "/workspace"),
         ];
 
-        let paths = build_path_access(&layout, &[], &mounts);
+        let paths = build_path_access(&layout, &[], &mounts).unwrap();
 
         let grant = |path: &Path| {
             paths
@@ -1465,7 +1562,8 @@ mod tests {
             &layout,
             &[VolumeSpec::bind_mount(volume_dir.to_string_lossy(), "/vol")],
             &[MountSpec::bind_mount(mount_dir.to_string_lossy(), "/mnt")],
-        );
+        )
+        .unwrap();
 
         for shared in [&volume_dir, &mount_dir] {
             assert!(
@@ -1499,7 +1597,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let ctx = jail.context();
+        let ctx = jail.context().unwrap();
         let grant = ctx
             .paths
             .iter()
@@ -1523,7 +1621,7 @@ mod tests {
         std::fs::create_dir_all(layout.logs_dir()).unwrap();
         std::fs::create_dir_all(layout.boot_dir()).unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         // The box_dir itself should NOT appear as a path — only its children
         assert!(
@@ -1545,7 +1643,7 @@ mod tests {
         std::fs::create_dir_all(layout.sockets_dir()).unwrap();
         std::fs::create_dir_all(layout.logs_dir()).unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         // mounts_dir must be absent
         assert!(
@@ -1568,7 +1666,7 @@ mod tests {
 
         std::fs::create_dir_all(layout.shared_dir()).unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         let shared = paths.iter().find(|p| p.path == layout.shared_dir());
         assert!(shared.is_some(), "shared_dir should be in path access");
@@ -1587,7 +1685,7 @@ mod tests {
         std::fs::File::create(layout.exit_file_path()).unwrap();
         std::fs::File::create(layout.console_output_path()).unwrap();
 
-        let paths = build_path_access(&layout, &[], &[]);
+        let paths = build_path_access(&layout, &[], &[]).unwrap();
 
         // logs_dir covers both shim logs and console.log
         let logs = paths.iter().find(|p| p.path == layout.logs_dir());
@@ -1648,7 +1746,7 @@ mod tests {
 
         // AF_UNIX permissions are exact endpoints, not socket directories.
         // Each endpoint has a short binding path and a resolved inode path.
-        let ctx = jail.context();
+        let ctx = jail.context().unwrap();
         let socket_names = |paths: &[PathBuf]| {
             let mut names = paths
                 .iter()
@@ -1737,7 +1835,7 @@ mod tests {
             .unwrap();
 
         jail.prepare().unwrap();
-        let ctx = jail.context();
+        let ctx = jail.context().unwrap();
         let socket_names = |paths: &[PathBuf]| {
             paths
                 .iter()
@@ -1848,6 +1946,92 @@ mod tests {
         assert!(
             error.contains("failed to create sockets dir") || error.contains("Not a directory"),
             "socket setup failure should be reported before command construction: {error}"
+        );
+    }
+
+    #[test]
+    fn test_try_command_returns_err_for_missing_backing_file() {
+        use crate::disk::Qcow2Helper;
+        use crate::jailer::builder::JailerBuilder;
+        use crate::runtime::advanced_options::SecurityOptions;
+
+        let dir = tempdir().unwrap();
+        let layout = test_layout(dir.path().to_path_buf());
+        std::fs::create_dir_all(layout.disks_dir()).unwrap();
+
+        let missing_backing = dir.path().join("missing-backing.qcow2");
+        Qcow2Helper::create_disk(&missing_backing, true).unwrap();
+        let disk = Qcow2Helper::create_cow_child_disk(
+            &missing_backing,
+            crate::disk::BackingFormat::Qcow2,
+            &layout.disk_path(),
+            1024 * 1024,
+        )
+        .unwrap();
+        disk.leak();
+        std::fs::remove_file(&missing_backing).unwrap();
+
+        let jail = JailerBuilder::new()
+            .with_box_id("missing-backing-box")
+            .with_layout(layout)
+            .with_security(SecurityOptions::enabled())
+            .build()
+            .unwrap();
+
+        let err = jail
+            .try_command(Path::new("/usr/bin/boxlite-shim"), &[])
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Missing backing file") || msg.contains("missing-backing.qcow2"),
+            "try_command() should fail closed on missing backing file: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_command_returns_fail_closed_command_for_missing_backing_file() {
+        use crate::disk::Qcow2Helper;
+        use crate::jailer::builder::JailerBuilder;
+        use crate::runtime::advanced_options::SecurityOptions;
+
+        let dir = tempdir().unwrap();
+        let layout = test_layout(dir.path().to_path_buf());
+        std::fs::create_dir_all(layout.disks_dir()).unwrap();
+
+        let missing_backing = dir.path().join("missing-backing.qcow2");
+        Qcow2Helper::create_disk(&missing_backing, true).unwrap();
+        let disk = Qcow2Helper::create_cow_child_disk(
+            &missing_backing,
+            crate::disk::BackingFormat::Qcow2,
+            &layout.disk_path(),
+            1024 * 1024,
+        )
+        .unwrap();
+        disk.leak();
+        std::fs::remove_file(&missing_backing).unwrap();
+
+        let jail = JailerBuilder::new()
+            .with_box_id("missing-backing-command-box")
+            .with_layout(layout)
+            .with_security(SecurityOptions::enabled())
+            .build()
+            .unwrap();
+
+        let marker = dir.path().join("should-not-run");
+        let args = vec!["-c".to_string(), format!("touch {}", marker.display())];
+        let mut cmd = jail.command(Path::new("/bin/sh"), &args);
+
+        let err = cmd
+            .spawn()
+            .expect_err("fail-closed command must fail on spawn()");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EIO),
+            "fail-closed command must fail with EIO, got: {err:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "fail-closed command must not execute the target binary"
         );
     }
 }

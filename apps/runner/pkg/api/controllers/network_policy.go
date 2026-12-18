@@ -39,6 +39,9 @@ func decodeOutboundReplacement(body io.Reader) (dto.OutboundNetworkPolicy, error
 	if err := json.Unmarshal(data, &policy); err != nil {
 		return policy, err
 	}
+	if policy.Unmarked {
+		return policy, errors.New("historical encoding is reserved for jobs")
+	}
 	return policy, policy.Validate()
 }
 

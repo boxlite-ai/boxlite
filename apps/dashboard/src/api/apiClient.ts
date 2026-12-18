@@ -116,6 +116,15 @@ const activityHeaders = { 'X-BoxLite-Source': 'dashboard' }
 class ReauthenticationStartError extends BoxliteError {}
 
 export class ApiClient {
+  public async getOrganizationReferralCount(organizationId: string, signal?: AbortSignal): Promise<number> {
+    const { data } = await this.http.get<{ count: number }>(
+      `/organizations/${encodeURIComponent(organizationId)}/referrals/count`,
+      { ...this.v1Config(), signal },
+    )
+    if (!Number.isSafeInteger(data?.count) || data.count < 0) throw new BoxliteError('Invalid referral count')
+    return data.count
+  }
+
   public async claimCoupon(
     organizationId: string,
     claim: { eventId: string; couponCode: string },
@@ -153,12 +162,16 @@ export class ApiClient {
     if (response.status !== 204) throw new BoxliteError('Feature request was not confirmed')
   }
 
-  public async register(turnstileToken: string, referralCode?: string): Promise<User> {
+  public async register(
+    turnstileToken: string | undefined,
+    referralCode?: string,
+    consent?: { accepted: true; tosVersion: string; privacyVersion: string },
+  ): Promise<User> {
     const config = this.v1Config()
     return (
       await this.http.post<User>(
         '/auth/register',
-        { turnstileToken },
+        { turnstileToken, ...consent },
         {
           ...config,
           headers: { ...config.headers, ...(referralCode && { [REFERRAL_CODE_HEADER]: referralCode }) },
@@ -598,6 +611,14 @@ export class ApiClient {
 
   public async claimDomain(organizationId: string, name: string): Promise<HeldDomain> {
     return (await this.http.post(`/v1/${encodeURIComponent(organizationId)}/domains`, { name }, this.v1Config())).data
+  }
+
+  public async deleteManagedDomain(org: string, hostname: string): Promise<void> {
+    const response = await this.http.delete(
+      `/organizations/${encodeURIComponent(org)}/managed-domains/${encodeURIComponent(hostname)}`,
+      this.v1Config(),
+    )
+    if (response.status !== 204) throw new Error('Domain deletion was not confirmed')
   }
 
   public async listCustomDomains(org: string): Promise<CustomDomainList> {

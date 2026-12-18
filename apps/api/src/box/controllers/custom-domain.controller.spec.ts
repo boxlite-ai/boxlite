@@ -1,99 +1,129 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { INestApplication } from '@nestjs/common'
-import { Reflector } from '@nestjs/core'
 import { Test } from '@nestjs/testing'
-import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
+import { randomUUID } from 'node:crypto'
+import passport from 'passport'
+import { McpDelegation, MCP_DELEGATION_HEADER } from '../../auth/mcp-delegation'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
-import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
-import { CustomDomainController } from './custom-domain.controller'
+import { OrganizationService } from '../../organization/services/organization.service'
+import { OrganizationUserService } from '../../organization/services/organization-user.service'
+import { SystemRole } from '../../user/enums/system-role.enum'
 import { CustomDomainService } from '../services/custom-domain.service'
+import { CustomDomainController } from './custom-domain.controller'
 
-const org = '00000000-0000-4000-8000-000000000001'
-const id = '00000000-0000-4000-8000-000000000002'
-
-describe('custom domain HTTP authorization', () => {
+describe('Custom domain HTTP permissions', () => {
+  const org = randomUUID()
+  const id = randomUUID()
+  const delegation = new McpDelegation()
   let app: INestApplication
-  let base: string
-  let permissions: string[] = []
-  let member = true
-  const service = {
-    list: jest.fn().mockResolvedValue({ domains: [] }),
-    get: jest.fn().mockResolvedValue({ id }),
-    create: jest.fn().mockResolvedValue({ id }),
-    verify: jest.fn().mockResolvedValue({ id }),
+  let url: string
+  let appEnabled = true
+  const domains = {
+    list: jest.fn(),
+    create: jest.fn(),
+    get: jest.fn(),
+    verify: jest.fn(),
+    prepare: jest.fn(),
+    advance: jest.fn(),
     delete: jest.fn(),
-    prepare: jest.fn().mockResolvedValue({ id }),
-    advance: jest.fn().mockResolvedValue({ id }),
   }
   beforeAll(async () => {
-    const guard = new OrganizationResourceActionGuard(
-      { findOne: async () => ({ id: org }) } as never,
-      { findOneCached: async () => (member ? { role: 'member', assignedRoles: [{ permissions }] } : null) } as never,
-      new Reflector(),
-    )
-    Object.assign(guard, { redis: { get: async () => null, set: async () => undefined } })
-    const module = await Test.createTestingModule({
-      controllers: [CustomDomainController],
-      providers: [{ provide: CustomDomainService, useValue: service }],
-    })
-      .overrideGuard(CombinedAuthGuard)
-      .useValue({
-        canActivate: (context) => {
-          const req = context.switchToHttp().getRequest()
-          if (req.headers.authorization !== 'Bearer test') return false
-          req.user = req.headers['x-machine']
-            ? { role: 'proxy' }
-            : { role: 'user', userId: 'member', organizationId: org }
-          return true
+    // Exercise CombinedAuthGuard's real delegation strategy. No fallback credentials are configured.
+    for (const strategy of ['api-key', 'jwt']) {
+      passport.use(strategy, {
+        authenticate() {
+          this.fail()
         },
-      })
-      .overrideGuard(OrganizationResourceActionGuard)
-      .useValue(guard)
+      } as passport.Strategy)
+    }
+    const mod = await Test.createTestingModule({
+      controllers: [CustomDomainController],
+      providers: [
+        { provide: CustomDomainService, useValue: domains },
+        {
+          provide: OrganizationService,
+          useValue: {
+            findOne: async () => ({ id: org, appHostingPermissions: appEnabled ? ['write:apps', 'read:apps'] : [] }),
+          },
+        },
+        {
+          provide: OrganizationUserService,
+          useValue: {
+            findOneCached: async (_org: string, user: string) =>
+              user === 'outsider'
+                ? null
+                : {
+                    role: 'member',
+                    assignedRoles: [{ permissions: [user] }],
+                  },
+          },
+        },
+        { provide: getRedisConnectionToken(), useValue: {} },
+      ],
+    })
       .overrideGuard(AuthenticatedRateLimitGuard)
       .useValue({ canActivate: () => true })
       .compile()
-    app = module.createNestApplication()
+    app = mod.createNestApplication()
     await app.listen(0, '127.0.0.1')
-    base = await app.getUrl()
+    url = (await app.getUrl()) + '/organizations/' + org + '/custom-domains'
   })
   afterAll(async () => {
     await app?.close()
+    passport.unuse('api-key')
+    passport.unuse('jwt')
   })
   beforeEach(() => {
     jest.clearAllMocks()
-    permissions = ['write:boxes']
-    member = true
   })
-  async function call(method = 'GET', path = '', headers = {}) {
-    return fetch(`${base}/organizations/${org}/custom-domains${path}`, {
-      method,
-      headers: { authorization: 'Bearer test', ...headers },
-    })
+
+  async function request(permission: string, method: string, path: string) {
+    const nonce = delegation.issue({ userId: permission, role: SystemRole.USER, email: 'member@example.test' })
+    const res = await fetch(url + path, { method, headers: { [MCP_DELEGATION_HEADER]: nonce } })
+    await res.text()
+    return res.status
   }
-  it('denies absent credentials, membership, write permission and machine identities', async () => {
-    expect((await call('GET', '', { authorization: '' })).status).toBe(403)
-    member = false
-    expect((await call()).status).toBe(403)
-    member = true
-    permissions = ['read:boxes']
-    expect((await call()).status).toBe(403)
-    permissions = ['write:boxes']
-    expect((await call('GET', '', { 'x-machine': 'proxy' })).status).toBe(403)
-    expect(service.list).not.toHaveBeenCalled()
+
+  it('rejects missing credentials, nonmembers, readers and machine identities before dispatch', async () => {
+    expect((await fetch(url)).status).toBe(401)
+    expect(await request('outsider', 'GET', '')).toBe(403)
+    expect(await request('read:boxes', 'GET', '')).toBe(403)
+    const nonce = delegation.issue({ role: 'proxy' })
+    expect((await fetch(url, { headers: { [MCP_DELEGATION_HEADER]: nonce } })).status).toBe(403)
+    expect(domains.list).not.toHaveBeenCalled()
   })
-  it('permits each management operation with Box write permission and uses async verification status', async () => {
-    expect((await call()).status).toBe(200)
-    expect((await call('GET', `/${id}`)).status).toBe(200)
-    expect((await call('POST')).status).toBe(201)
-    expect((await call('POST', `/${id}/verify`)).status).toBe(202)
-    expect((await call('POST', `/${id}/prepare`)).status).toBe(202)
-    expect((await call('POST', `/${id}/advance`)).status).toBe(202)
-    expect((await call('DELETE', `/${id}`)).status).toBe(204)
-    expect(service.verify).toHaveBeenCalledWith(org, id)
-    expect(service.delete).toHaveBeenCalledWith(org, id)
-  })
+
   it('rejects malformed configuration IDs before service dispatch', async () => {
-    expect((await call('GET', '/not-a-uuid')).status).toBe(400)
-    expect(service.get).not.toHaveBeenCalled()
+    expect(await request('write:apps', 'GET', '/not-a-uuid')).toBe(400)
+    expect(domains.get).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['GET', '', 200],
+    ['POST', '', 201],
+    ['GET', '/' + id, 200],
+    ['POST', '/' + id + '/verify', 202],
+    ['POST', '/' + id + '/prepare', 202],
+    ['POST', '/' + id + '/advance', 202],
+    ['DELETE', '/' + id, 204],
+  ] as const)('%s %s accepts either writer and denies read-only access', async (method, path, success) => {
+    expect(await request('read:apps', method, path)).toBe(403)
+    expect(await request('write:boxes', method, path)).toBe(success)
+    expect(await request('write:apps', method, path)).toBe(success)
+    if (path.endsWith('/verify')) expect(domains.verify).toHaveBeenCalledWith(org, id)
+    if (method === 'DELETE') {
+      expect(domains.delete).toHaveBeenCalledWith(org, id, { app: false, box: true })
+      expect(domains.delete).toHaveBeenCalledWith(org, id, { app: true, box: false })
+    }
+  })
+  it('honors organization restrictions on App writes', async () => {
+    appEnabled = false
+    try {
+      expect(await request('write:apps', 'POST', '')).toBe(403)
+      expect(await request('write:boxes', 'POST', '')).toBe(201)
+    } finally {
+      appEnabled = true
+    }
   })
 })

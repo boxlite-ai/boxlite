@@ -2,6 +2,9 @@ import { assertProvisioningAllowed } from './engine/billing'
 import { Injectable, NotFoundException } from '@nestjs/common'
 import { DataSource } from 'typeorm'
 import { BoxService } from '../box/services/box.service'
+import type { BoxDto } from '../box/dto/box.dto'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxState } from '../box/enums/box-state.enum'
 import { VolumeService } from '../box/services/volume.service'
 import { TunnelService } from '../box/services/tunnel.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
@@ -33,9 +36,8 @@ export class CloudAppResources {
       this.organizations.assertOrganizationIsNotSuspended(value)
       return value
     }
-    const info = async (id: string): Promise<BoxInfo> => {
-      const box = await this.boxes.findOneByIdOrName(id, organizationId)
-      const response = boxToBoxResponse(await this.boxes.toBoxDto(box))
+    const info = (box: BoxDto): BoxInfo => {
+      const response = boxToBoxResponse(box)
       return { id: response.box_id, name: response.name, status: response.status }
     }
     return {
@@ -51,12 +53,14 @@ export class CloudAppResources {
           appEnvironmentId: environmentId,
           checkBillingAdmission: () => assertProvisioningAllowed(organizationId, environmentId),
         })
-        await this.waiter.waitForStarted(box.id, organizationId, 120)
-        return info(box.id)
+        return info(await this.waiter.waitForStarted(box.id, organizationId, 120))
       },
       getBox: async (id) => {
         try {
-          return await info(id)
+          const box = await this.boxes.findOneByIdOrName(id, organizationId, true)
+          if (box.state === BoxState.DESTROYED) return null
+          if (box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED) return null
+          return info(await this.boxes.toBoxDto(box))
         } catch (error) {
           if (error instanceof NotFoundException) return null
           throw error

@@ -101,6 +101,13 @@ pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
 
 /// Boot configuration and paused-state transfer for an x86 vCPU.
 pub trait X86Vcpu: Vcpu {
+    /// Releases the worker binding after the caller completes pending device I/O.
+    /// Every x86 backend must allow the detached vCPU to bind to another thread.
+    /// A rejection returns the still-bound vCPU to the caller.
+    fn detach(self) -> VcpuDetach<Self>
+    where
+        Self: Sized;
+
     /// Captures a stopped CPU without entering the guest. Complete I/O first.
     /// Start each snapshot round with [`X86Vm::save_state`]. KVM rejects saves
     /// before that call and permits one successful save per vCPU in the round.
@@ -705,3 +712,20 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/snapshot/mod.rs"]
 mod codec_tests;
+
+/// A detach result returning the worker-bound vCPU on rejection.
+pub type VcpuDetach<V> =
+    std::result::Result<Box<dyn X86DetachedVcpu<Vcpu = V>>, (Box<V>, crate::Error)>;
+
+/// An x86 vCPU with no worker binding. The guest can still send it INIT and SIPI.
+pub trait X86DetachedVcpu: Send {
+    /// The thread-bound vCPU that [`bind`](Self::bind) returns.
+    type Vcpu;
+
+    /// Whether the backend reports a halt or a state waiting for startup.
+    /// Use the guest CPU operation to confirm the CPU's online state.
+    fn is_quiescent(&self) -> Result<bool>;
+
+    /// Binds the vCPU to the calling thread, preserving pending startup events.
+    fn bind(self: Box<Self>) -> Result<Self::Vcpu>;
+}

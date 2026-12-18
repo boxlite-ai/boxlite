@@ -507,7 +507,7 @@ mod tests {
             .build()
             .expect("Should build successfully");
 
-        let context = jailer.context();
+        let context = jailer.context().unwrap();
         let propagated = context
             .paths
             .iter()

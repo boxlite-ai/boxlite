@@ -6,7 +6,7 @@
 
 import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not, IsNull, Raw } from 'typeorm'
+import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not, Raw } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -22,6 +22,7 @@ import { InjectDataSource } from '@nestjs/typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BaseRepository } from '../../common/repositories/base.repository'
 import { BoxEvents } from '../constants/box-events.constants'
+import { CHECKPOINT_CANCELLED_FOR_DELETION } from '../constants/checkpoint-deletion'
 import { BoxStateCause, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import type { ActorKind } from '../../common/context/actor-kind.enum'
 import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated.event'
@@ -645,8 +646,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       entity?: Box
       cause?: BoxStateCause
       maxCreatedBoxes?: number
-      /** Apply a reserved warm Box's policy after quota admission and before ownership transfer. */
-      applyWarmPolicy?: () => Promise<void>
       whereOrganizationId?: string
       /** Overrides the lifecycle columns the optimistic guard pins. The warm-
        * pool claim needs this because the fallback re-reads the row per
@@ -658,7 +657,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         desiredState: BoxDesiredState
         pending: boolean
         runnerId?: string
-        policyStamp?: Date
       }
     },
     raw?: false,
@@ -670,7 +668,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       entity?: Box
       cause?: BoxStateCause
       maxCreatedBoxes?: number
-      applyWarmPolicy?: () => Promise<void>
       /** Claims must only take a Box that is still pool stock: the optimistic
        * guard pins the row to the unassigned organization instead of whatever
        * the (possibly re-read) row currently says. */
@@ -680,7 +677,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         desiredState: BoxDesiredState
         pending: boolean
         runnerId?: string
-        policyStamp?: Date
       }
     },
     raw = false,
@@ -703,7 +699,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
     const box = entity ?? (await this.findOneBy({ id }))
     if (!box) {
-      throw new NotFoundException('Box not found')
+      throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
     }
 
     const previousBox = { ...box }
@@ -723,7 +719,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       await this.updateWithLastActivity(previousBox, { ...updateData, ...invariantChanges }, box)
     } else {
       await this.withCreationAdmission(box.organizationId, box.id, maxCreatedBoxes, async (entityManager) => {
-        await params.applyWarmPolicy?.()
         const setValues: Record<string, unknown> = { ...updateData, ...invariantChanges }
         for (const key of Object.keys(setValues)) {
           if (setValues[key] === undefined) delete setValues[key]
@@ -738,13 +733,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
             desiredState: whereLifecycle?.desiredState ?? previousBox.desiredState,
             pending: whereLifecycle?.pending ?? previousBox.pending,
             organizationId: whereOrganizationId ?? previousBox.organizationId,
-            ...(whereLifecycle && {
-              ...(whereLifecycle.runnerId && { runnerId: whereLifecycle.runnerId }),
-              warmPolicyClaimedAt: whereLifecycle.policyStamp
-                ? Raw((alias) => `${alias} = :stamp AND ${alias} > clock_timestamp() - interval '1 minute'`, {
-                    stamp: whereLifecycle.policyStamp,
-                  })
-                : IsNull(),
+            ...(whereLifecycle?.runnerId && {
+              runnerId: whereLifecycle.runnerId,
+              inboundEnabled: false,
+              id: Raw(
+                (alias) => `${alias} = :poolId AND NOT EXISTS
+                (SELECT 1 FROM tunnel WHERE box_id = :poolId AND revoked_at IS NULL)`,
+                { poolId: previousBox.id },
+              ),
             }),
           })
           .returning(EXEC_SNAPSHOT_PROJECTION)
@@ -921,7 +917,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       Object.assign(box, softDelete, {
         state: BoxState.ERROR,
         recoverable: false,
-        errorReason: 'Checkpoint operation cancelled for Box deletion',
+        failureCode: null,
+        errorReason: CHECKPOINT_CANCELLED_FOR_DELETION,
       })
       box.assertValid()
       const invariantChanges = box.enforceInvariants()
@@ -935,7 +932,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         ...softDelete,
         state: BoxState.ERROR,
         recoverable: false,
-        errorReason: 'Checkpoint operation cancelled for Box deletion',
+        failureCode: null,
+        errorReason: CHECKPOINT_CANCELLED_FOR_DELETION,
         ...invariantChanges,
       }
       for (const key of Object.keys(setValues)) {
@@ -1048,6 +1046,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       updateData: Partial<Box>
       whereCondition: FindOptionsWhere<Box>
       lockTimeoutMs?: number
+      ownsLock?: () => Promise<boolean>
+      warmAdmission?: { organizationId: string; limit: number }
+      onPersist?: (manager: EntityManager) => Promise<void>
       cause?: BoxStateCause
     },
   ): Promise<Box> {
@@ -1056,6 +1057,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const [updatedBox, previousBox] = await this.manager.transaction(async (entityManager) => {
       if (lockTimeoutMs !== undefined) {
         await entityManager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
+      }
+      if (params.warmAdmission) {
+        const { organizationId, limit } = params.warmAdmission
+        await this.acquireCreationAdmissionLock(entityManager, organizationId, {
+          remainingMs: CREATION_ADMISSION_LOCK_TIMEOUT_MS,
+        })
+        const count = await this.countForCreationAdmission(entityManager, organizationId)
+        if (count >= limit) throw new BoxCreationLimitExceededError(count, limit)
       }
       const whereClause = {
         ...whereCondition,
@@ -1069,10 +1078,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         loadEagerRelations: false,
       })
 
-      if (!box) {
+      // Waiting for this row can outlive the Redis owner without changing any Box fields.
+      if (!box || (params.ownsLock && !(await params.ownsLock()))) {
         throw new BoxConflictError()
       }
 
+      await params.onPersist?.(entityManager)
       const previousBox = { ...box }
 
       Object.assign(box, updateData)
@@ -1466,6 +1477,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .set({
         state: BoxState.STARTED,
         errorReason: null,
+        failureCode: null,
         pending: false,
         // The rescue retires the error markers with the reason: a STARTED row
         // carries neither a stale recoverability claim nor the control-plane

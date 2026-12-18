@@ -23,6 +23,7 @@ import { AddBoxMemoryMib1794484800000 } from '../../migrations/pre-deploy/179448
 import { AddAppBoxOwnership1794500000000 } from '../../migrations/pre-deploy/1794500000000-add-app-box-ownership-migration'
 import { AddBoxCreationAdmission1796083200000 } from '../../migrations/pre-deploy/1796083200000-add-box-creation-admission-migration'
 import { AddBoxRunnerReported1796688000000 } from '../../migrations/pre-deploy/1796688000000-add-box-runner-reported-migration'
+import { AddBoxFailureCode1796860800000 } from '../../migrations/pre-deploy/1796860800000-add-box-failure-code-migration'
 import { AddBoxExtendedOutbound1797426000000 } from '../../migrations/pre-deploy/1797426000000-add-box-extended-outbound-migration'
 
 describe('BoxRepository creation admission', () => {
@@ -300,6 +301,7 @@ describeIfDatabase('BoxRepository findRejectedForCompensation (real PostgreSQL)'
       // Its CONCURRENTLY index build cannot run inside the transaction above.
       await new AddBoxCreationAdmission1796083200000().up(queryRunner)
       await new AddBoxRunnerReported1796688000000().up(queryRunner)
+      await new AddBoxFailureCode1796860800000().up(queryRunner)
       await queryRunner.startTransaction()
       await new AddBoxExtendedOutbound1797426000000().up(queryRunner)
       await queryRunner.commitTransaction()

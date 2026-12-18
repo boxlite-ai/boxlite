@@ -71,6 +71,16 @@ The Runtime checks under the Box lock. The controller checks again under its own
 
 Only an explicit empty deny list clears exclusions.
 
+The Runtime validates both lists and gvproxy publishes one compiled policy.
+Each new flow uses the filter and dialer from the same snapshot.
+
+```text
+Guest → TCP or UDP handler → check original address and port
+           ├─ denied → stop
+           ├─ TCP → inspect name if required → check each address → selected connector
+           └─ UDP → permitted datagram → upstream forwarder
+```
+
 ### Local storage and compatibility
 
 The SQLite options and latest replacement use the existing JSON columns.
@@ -106,45 +116,49 @@ existing installer and scheduler.
 The API checks `extended-outbound` at
 placement and job delivery. A v0 Runner handles ordinary traffic only.
 
-A warm candidate stays unassigned while the API records a timestamp and
-sends one outbound PUT after quota admission. The ownership update matches
-that timestamp and Runner and clears the reservation together with the policy write.
-The sweeper retires abandoned reservations after one minute.
-
-With a Box limit, the ownership transaction checks quota and waits up to ten
-seconds for the Runner response.
-The PostgreSQL quota path holds the organization's admission lock during this wait.
-Retrying a generated name after a collision reuses the acknowledged policy.
-
-For extended create and start jobs, the Runner saves the outcome under
-its home directory before reporting it. On restart it can finish a
-recorded handoff or retry a verified terminal report. Investigate missing
-or interrupted execution evidence before retrying, since starting again
-could duplicate work.
-
-The reservation timestamp identifies the only warm Box the claim can transfer.
-The startup record distinguishes a lost report from an interrupted execution.
+An extended warm claim assigns the tenant and name with admission pending
+and inbound access off. The API sends one policy PUT outside the transaction.
+It checks the owner, Runner, timestamp, quota and lifecycle again before
+committing both lists and admitting the Box. The rules govern new connections.
+Connections established during warmup may continue.
 
 | Starting state | Event | Result |
 | --- | --- | --- |
-| Warm Box, unassigned | API reserves the row | Commit the timestamp before the policy PUT. Exclude the Box from other claims. |
-| Reserved | Quota refused before dispatch | Clear the matching reservation. Leave the running Box available for another claim. |
-| Reserved | Runner acknowledges the PUT | Recheck the Runner, timestamp and lifecycle. Transfer ownership and policy together before returning access. |
-| Reserved | PUT fails or reservation expires | Retire only the matching unassigned row. A completed transfer survives cleanup. |
-| Extended direct create | Runner accepts the request | Save an unexecuted record before acknowledging the job. An unacknowledged dispatch can expire after ten minutes. |
+| Unassigned | Quota refused | Leave the Box available. |
+| Pending admission | Policy confirmed | Save policy and enable tenant access together. |
+| Pending admission | PUT fails or its result is unknown | Reject this claim and retire the Box without returning it to the pool. |
+| Pending admission | API stops | Existing compensation rejects claims older than five minutes. |
+| Extended direct or polled startup | Runner accepts the request | Save an unexecuted record before acknowledging the job. An unacknowledged dispatch can expire after ten minutes. |
 | Recorded handoff | Worker restarts | Verify assignment and policy, then persist the executing state before starting. |
-| Executing or missing evidence | Worker restarts | Stop for investigation without repeating startup. |
+| Interrupted execution | No active executor and same job confirmed | Report failure without repeating startup. Inspect the Box before issuing a fresh request. |
+| Missing evidence or uncertain ownership | Worker restarts | Do not execute or infer success. |
 | Saved success or failure | Report is lost | Recheck ownership and the successful guest identity, then resend the saved result. |
+
+The Runner compares the native ID and start time across startup under its target lease.
+A confirmed new start can finish before the first report.
+The API commits the job result and Box transition together, then accepts matching retries without changing a successor.
+
+A timed-out policy update can still arrive after a later update.
+Check actual new connections before resubmitting the intended policy.
+A successful API read alone cannot prove enforcement.
 
 PostgreSQL stores denials in `outboundDenyNet`. Null preserves historical
 allow semantics and an empty list marks port or IPv6 allows without denials.
 
+Eleven plain hostnames without denials use null on both new and historical
+rows. Both require a capable v2 Runner by count. Restart and disk transfer
+preserve the unmarked interpretation. Unmarked historical ports retain
+their original meaning.
+
 Disk checkpoints use tagged version 8 for extended rules. Restore and drain
-verify the policy before publishing the target.
+verify the policy before publishing the target. Checkpoint publication also
+checks the operation ID and sequence under a lease. Drain checks policy,
+which cannot distinguish two disks with identical rules. Reusing checkpoint
+publication would require a transfer record, target binding and cleanup.
 
 Before rolling back, stop Cloud writers and drain jobs. Inspect Box rows,
-warm reservations, checkpoint environments, disks and Runner homes for
-extended policies. Keep compatible readers and the new columns until those
+pending admissions, checkpoint environments, disks and Runner homes for
+extended policies. Keep compatible readers and the deny column until those
 dependencies are gone.
 
 ## Ordinary replacement
@@ -158,8 +172,35 @@ idempotency key matches an earlier request. Runner, Serve, the reference server
 and gvproxy also reject those conditions with HTTP 400.
 
 When Cloud submits a replacement, the Runner invokes the same Runtime code as
-Serve and embedded callers. The Runtime owns the local write even if its caller
-disconnects.
+Serve and embedded callers. Before sending the PUT, the Runtime transfers the
+lifecycle lock and a strong Runtime reference to the writer. On a detached
+Box, cancellation during PUT, save or rollback must leave the home locked
+until the writer finishes. Process termination can interrupt the operation.
+
+| Decision | Alternative | Reason |
+| --- | --- | --- |
+| Keep the Runtime alive through the finite write | Keep just the Box lock | Another Runtime could reopen the home with new lock files. Idle watchers retain weak references so shutdown remains possible. |
+| Size the largest required representation before writing | Check only the initial PUT | Restoring a policy with omitted denies after a first denial adds 14 bytes for `,"deny_net":[]`. This must fit even when storage omits the field. |
+
+Handles recovered from a running Box retain the original PID, Box start time
+and any process fingerprint in the shim PID file. Before contacting the proxy,
+the Runtime compares the Box run with SQLite and checks the live process.
+
+A missing or mismatched original PID cannot be repaired by refreshing a handle.
+Release stale handles before looking up a restarted Box again.
+
+The [PID decoder](https://github.com/boxlite-ai/boxlite/pull/590) treats a
+missing, blank or nonnumeric fingerprint as absent, including a blank line
+before a capability. Without an original fingerprint, a live matching PID
+and unchanged Box start time cannot exclude PID reuse.
+
+As in [exit observation](https://github.com/boxlite-ai/boxlite/pull/3314),
+an original fingerprint must still match the OS even if the PID file changes.
+The watcher can recognize an exit while a replacement lives. Outbound updates
+reject a changed process before reading or writing its policy.
+
+Updating a recovered Box uses its network socket directly. It preserves
+the guest's health status and consecutive failure count.
 
 ```mermaid
 sequenceDiagram
@@ -175,7 +216,12 @@ sequenceDiagram
     B->>B: Lock lifecycle and check running Box
     B->>G: Read installed policy
     B->>G: Apply replacement
-    G-->>B: Applied
+    alt Applied
+        G-->>B: Success
+    else Missing reply after dispatch
+        B->>G: Read installed policy once
+        G-->>B: Matching mode and both ordered lists
+    end
     B->>S: One autocommit UPDATE
     alt Save confirmed
         S-->>B: Saved
@@ -198,15 +244,32 @@ sequenceDiagram
     end
 ```
 
-A definite failure before local statement execution permits one attempt to
-restore a representable live predecessor. Restoring a previous allow list after the first denial sends explicit empty denies.
+An explicit proxy rejection ends the update. After a lost PUT reply, the client
+checks the installed mode and both ordered lists once. A mismatch,
+unavailable response or failed read stops the update before persistence.
 
-The predecessor may exceed the 64 KiB
-write limit or use a startup spelling outside the write grammar.
-Reading installed rules uses a bound derived from trusted startup configuration.
+Confirmation requires an explicit allow list. For port or IPv6 rules,
+gvproxy reports an empty deny list even if omitted on input. For ordinary
+rules, omission and an explicit clear remain distinct on the live connection.
 
-A lost reply or an ambiguous execution result can leave live and saved rules
-different. A late request or compensation can overwrite another update.
+Outbound update preflight and persistence run on blocking workers. Box details
+still refresh the saved policy synchronously. After SQLite reports a busy
+writer, the Runtime closes that connection.
+
+It reads the committed row independently only with a known PID and a prior
+saved override distinct from the request. The run, control evidence and prior
+override must all match to confirm that the write did not take effect.
+
+Confirmed non-application or a failure before statement execution permits one
+attempt to restore the previous live policy. Startup rules may exceed the
+64 KiB write limit or use a spelling outside the write grammar. Reading
+installed rules uses a bound derived from trusted startup configuration.
+
+Restoring the prior allow list after a first denial requires explicit empty
+denies. Do not replay historical spellings that would grant new permissions.
+
+A failed confirmation or ambiguous execution result can leave live and saved
+rules different. A late request or compensation can overwrite another update.
 Do not infer rollback from a timeout or replay a pending write on restart.
 
 Cloud invalidates lookup keys after success or an unknown commit. Only confirmed
@@ -236,12 +299,43 @@ Use the ordinary gvproxy constructors without a revision seed. Replace
 `OutboundRevision`, `OutboundSnapshot`, `OutboundReplacement` and their status
 and outcome types with policy configuration and ordinary operation results.
 
-Drain older writers before changing binaries. Settled SQLite metadata is
-retired with the next successful save. A reattached Box with pending attempts
-allows inspection and stop but blocks replacement.
+Pause updates before upgrading. Use the revision-aware Runtime to reconcile
+pending attempts against the intended policy. Confirm an installed candidate
+only if recognized and no successor can still take effect.
 
-A cold start may clear pending evidence only when all attempts identify
-the same valid process and that PID is absent. Unknown or conflicting
-identities, damaged records and live or reused PIDs block the operation.
-Preserve the database and journal files and restore only a verified matching
-backup offline if the record cannot be reconciled.
+Verify the saved policy and absence of pending attempts, then drain old
+writers before changing binaries. The next successful save retires settled
+metadata. A reattached Box with pending attempts allows inspection and stop
+but blocks replacement.
+
+If reconciliation fails, keep the evidence intact. Only proceed with a cold
+start if the last saved policy is acceptable and the old writer has exited.
+The worker can retire pending attempts only when they all identify the same
+valid process and that PID is absent.
+
+Unknown or conflicting identities, damaged records and live or reused PIDs
+block the operation. Preserve the database and journal files and restore
+only a verified matching backup offline if the record cannot be reconciled.
+
+```mermaid
+sequenceDiagram
+    participant S as Startup task
+    participant W as Blocking worker
+    participant R as Retry
+    S->>W: Hand off armed context and share of lifecycle lock
+    W->>W: Check pending evidence in SQLite
+    alt Preflight failed
+        W->>W: Record cause and clean up before releasing worker share
+        W-->>S: Return original error
+    else Caller receives ready result
+        W-->>S: Take context while still holding caller share
+        S->>S: Initialize VM and persist state
+        S->>S: Disarm guard only after success
+    else Caller cancels before receipt
+        W-->>S: Ready result retains context and worker share
+        S->>W: Queue discarded result for blocking cleanup
+        Note over W,R: Worker share prevents retry during cleanup
+        W->>W: Save Failed and refresh cache only on success
+        W-->>R: Release last share after cleanup
+    end
+```

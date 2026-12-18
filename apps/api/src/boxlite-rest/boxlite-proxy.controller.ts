@@ -22,9 +22,10 @@ import {
   Next,
   UseGuards,
   Logger,
-  BadRequestException,
-  NotFoundException,
   ConflictException,
+  InternalServerErrorException,
+  NotFoundException,
+  NotImplementedException,
   HttpCode,
   HttpStatus,
   Post,
@@ -33,9 +34,9 @@ import {
   Header,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
-import { createProxyMiddleware, errorResponsePlugin, fixRequestBody } from 'http-proxy-middleware'
+import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
 import { Request, Response, NextFunction } from 'express'
-import type { IncomingMessage } from 'node:http'
+import { STATUS_CODES, type IncomingMessage } from 'node:http'
 import { context, propagation, type Context as TelemetryContext } from '@opentelemetry/api'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
@@ -56,6 +57,8 @@ import { OrganizationService } from '../organization/services/organization.servi
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { RunnerProxyAgents } from './runner-proxy-agents'
+import type { AutoResumeEntry } from '../box/services/box-auto-resume.service'
+import { captureRequestExecMode, getRequestExecMode } from '../common/utils/http-telemetry.util'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
@@ -66,8 +69,16 @@ import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-valid
 import { trackReplayUpstream } from './request-replay-response'
 import { AgentRoute, createAgentProxy } from './agent-proxy'
 import { startTimedOperation, TimedOperation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
+import { BoxReadinessError } from '../box/errors/box-readiness.error'
+import { RunnerErrorBody } from './runner-error-body'
+import {
+  runnerResponseError,
+  runnerTransportError,
+  transientRetryAfterSeconds,
+} from '../exceptions/dependency-outage.exception'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
+const EXECUTION_RUNNER_PATH = /^\/v1\/boxes\/[^/]+\/(?:exec|executions)(?:\/|$)/
 type RunnerProxyRequest = Request & {
   [RUNNER_ROUTE]: {
     target: string
@@ -77,6 +88,7 @@ type RunnerProxyRequest = Request & {
     timeout: number
     boxId: string
     context: TelemetryContext
+    metricAttributes?: Record<string, string>
   }
 }
 
@@ -88,16 +100,9 @@ const OBSERVATION_ONLY: ProxyActivityPolicy = { activity: false, autoResume: fal
 const EXEC_PROXY_TIMEOUT_MS = 6 * 60 * 1000
 const SYNC_EXEC_CAPABILITY = 'sync-exec'
 
-function isSyncExecRequest(body: unknown): boolean {
-  return typeof body === 'object' && body !== null && (body as { sync?: unknown }).sync === true
-}
-
 function requireSyncExecCapability(runner: Runner, boxId: string): void {
   if (!runner.capabilities?.includes(SYNC_EXEC_CAPABILITY)) {
-    throw new BadRequestException({
-      message: `Runner for box ${boxId} does not support synchronous exec`,
-      code: 'unsupported',
-    })
+    throw new NotImplementedException(`Runner for box ${boxId} does not support synchronous exec`)
   }
 }
 
@@ -105,8 +110,85 @@ function requireSyncExecCapability(runner: Runner, boxId: string): void {
 // auto-resume must be enforced before forwarding the request.
 function requireExecReady(box: Box, boxId: string): void {
   if (!box.autoResume && (reportedBoxState(box) !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED)) {
+    if (box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
     throw new ConflictException(`Box ${boxId} is not running and auto-resume is disabled; start it first`)
   }
+}
+
+const RUNNER_ERROR_BODY_TIMEOUT_MS = 2_000
+
+async function respondToRunnerError(
+  upstream: IncomingMessage,
+  response: Response,
+  syncExec: boolean,
+  keepRunnerEnvelope: boolean,
+): Promise<void> {
+  const body = new RunnerErrorBody()
+  const abortUpstream = () => {
+    if (!upstream.destroyed) upstream.destroy()
+  }
+  response.once('close', abortUpstream)
+  const deadline = setTimeout(() => {
+    // httpxy closes the client if an incomplete upstream closes first.
+    // Flush the status fallback before the response close handler cancels the read.
+    if (!response.headersSent && !response.destroyed) sendRunnerError(upstream, response, syncExec, keepRunnerEnvelope)
+  }, RUNNER_ERROR_BODY_TIMEOUT_MS)
+  try {
+    // An early break must leave cancellation to the downstream close handler.
+    for await (const chunk of upstream.iterator({ destroyOnReturn: false })) {
+      if (!body.append(chunk)) break
+    }
+  } catch (error) {
+    if (response.headersSent || response.destroyed) return
+    const { status, code, message } = runnerTransportError(error)
+    response.status(status).json({ error: STATUS_CODES[status], message, code })
+    return
+  } finally {
+    clearTimeout(deadline)
+    if (upstream.readableEnded || upstream.destroyed) response.off('close', abortUpstream)
+  }
+  if (response.headersSent || response.destroyed) return
+  sendRunnerError(upstream, response, syncExec, keepRunnerEnvelope, body)
+}
+
+function sendRunnerError(
+  upstream: IncomingMessage,
+  response: Response,
+  syncExec: boolean,
+  keepRunnerEnvelope: boolean,
+  body = new RunnerErrorBody(),
+): void {
+  const { payload, envelope, detail, message, legacy } = body.parse()
+  const failure = runnerResponseError(upstream.statusCode ?? 502, detail.code)
+  const { code } = failure
+  const status = syncExec && failure.status === 400 && code === 'unsupported' ? 501 : failure.status
+  const fallback = STATUS_CODES[status] ?? 'Runner request failed'
+  for (const [name, value] of Object.entries(upstream.headers)) {
+    if (value !== undefined && (name.startsWith('x-') || name === 'allow' || name === 'retry-after')) {
+      response.setHeader(name, value)
+    }
+  }
+  if (upstream.headers['retry-after'] === undefined) {
+    const retryAfter = transientRetryAfterSeconds(status, code)
+    if (retryAfter !== undefined) response.setHeader('Retry-After', retryAfter.toString())
+  }
+  // A rejection of the platform credential is a gateway failure; its reason stays with the platform.
+  if (upstream.statusCode === 401) {
+    response.status(status).json({ error: fallback, message: fallback, code })
+    return
+  }
+  // File, metrics and SSH routes declare the Runner's envelope, which names the class where clients
+  // read it. A valid one is answered as given; exec routes and every other answer take the hosted shape.
+  if (keepRunnerEnvelope && envelope && code === detail.code && typeof detail.message === 'string') {
+    response.status(status).json(payload)
+    return
+  }
+  response.status(status).json({
+    error: fallback,
+    message: message ?? legacy ?? fallback,
+    code,
+    ...(typeof detail.boxId === 'string' ? { boxId: detail.boxId } : {}),
+  })
 }
 
 // SSH configure may wake a box only the way auto-resume would, and only onto
@@ -168,7 +250,6 @@ export class BoxliteProxyController {
   private readonly proxyCloseHandlers = new WeakMap<Request, () => void>()
 
   private readonly runnerProxy = createProxyMiddleware<RunnerProxyRequest, Response>({
-    plugins: [errorResponsePlugin],
     secure: false,
     changeOrigin: true,
     autoRewrite: true,
@@ -180,7 +261,7 @@ export class BoxliteProxyController {
     },
     pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
     on: {
-      proxyReq: (outgoing, req, res) => {
+      proxyReq: (outgoing, req, res, options) => {
         const target = req[RUNNER_ROUTE].target
         const protocol = target.toLowerCase().startsWith('https:') ? 'https' : 'http'
         const attributes = {
@@ -195,6 +276,7 @@ export class BoxliteProxyController {
           method: 'proxyToRunner',
           protocol,
           reused_socket: 'unknown',
+          ...req[RUNNER_ROUTE].metricAttributes,
         }
         const parent = req[RUNNER_ROUTE].context
         const upstream = startTimedOperation('box.runner_proxy_upstream', attributes, metricAttributes, parent)
@@ -232,6 +314,32 @@ export class BoxliteProxyController {
         outgoing.once('socket', recordSocket)
         if (outgoing.socket) recordSocket()
         outgoing.setHeader('Authorization', `Bearer ${req[RUNNER_ROUTE].apiKey}`)
+        outgoing.prependOnceListener('response', (upstream: IncomingMessage) => {
+          if ((upstream.statusCode ?? 502) < 400) return
+          // Detach the pre-response close handler before self-handling the error body so
+          // writing our own error response does not look like an early client/lease abort.
+          res.off('close', onClientClose)
+          this.proxyCloseHandlers.delete(req)
+          const timing = this.proxyTimings.get(req)
+          this.proxyTimings.delete(req)
+          const responseAttributes = { 'http.status_code': upstream.statusCode ?? 502 }
+          timing?.ttfb.finish('error', undefined, responseAttributes)
+          upstream.once('end', () => timing?.upstream.finish('error', undefined, responseAttributes))
+          upstream.once('error', (error) => timing?.upstream.finish('error', error))
+          upstream.once('close', () => {
+            if (!upstream.readableEnded) {
+              timing?.upstream.finish('error', new Error('upstream response closed early'))
+            }
+          })
+          // httpxy uses these per-request options after emitting the response event.
+          options.selfHandleResponse = true
+          void respondToRunnerError(
+            upstream,
+            res,
+            req[RUNNER_ROUTE].path.endsWith('/exec') && getRequestExecMode(req) === 'sync',
+            !EXECUTION_RUNNER_PATH.test(req[RUNNER_ROUTE].path),
+          )
+        })
         propagation.inject(upstream.ctx, {}, { set: (_carrier, key, value) => outgoing.setHeader(key, value) })
         outgoing.once('timeout', () => {
           const error = new Error('upstream request timed out')
@@ -239,6 +347,9 @@ export class BoxliteProxyController {
           timing?.connection.finish('timeout', error)
           timing?.ttfb.finish('timeout', error)
           timing?.upstream.finish('timeout', error)
+          if (!res.headersSent && !res.destroyed) {
+            res.status(504).json({ error: STATUS_CODES[504], message: 'Runner request timed out', code: 'timeout' })
+          }
         })
         outgoing.once('error', (error) => {
           res.off('close', onClientClose)
@@ -277,13 +388,17 @@ export class BoxliteProxyController {
           }
         })
       },
-      error: (error: Error & { code?: string }, req) => {
+      error: (error: Error & { code?: string }, req, res) => {
         const timing = this.proxyTimings.get(req)
         this.proxyTimings.delete(req)
-        const status = error.code === 'ETIMEDOUT' ? 'timeout' : 'error'
-        timing?.connection.finish(status, error)
-        timing?.ttfb.finish(status, error)
-        timing?.upstream.finish(status, error)
+        const { status, message, code } = runnerTransportError(error)
+        const outcome = status === 504 ? 'timeout' : 'error'
+        timing?.connection.finish(outcome, error)
+        timing?.ttfb.finish(outcome, error)
+        timing?.upstream.finish(outcome, error)
+        if (res && 'status' in res && !res.headersSent && !res.destroyed) {
+          res.status(status).json({ error: STATUS_CODES[status], message, code })
+        }
       },
     },
   })
@@ -386,6 +501,9 @@ export class BoxliteProxyController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
+    const isPost = req.method === 'POST'
+    const execMode = isPost ? (getRequestExecMode(req) ?? captureRequestExecMode(req)) : undefined
+    const modeAttributes = isPost ? { 'boxlite.exec.mode': execMode ?? 'unknown' } : undefined
     const proxy = () =>
       this.proxyToRunner(
         authContext,
@@ -396,16 +514,19 @@ export class BoxliteProxyController {
         next,
         GUEST_WORK,
         {
-          operation: req.method === 'POST' ? 'box.exec' : undefined,
-          admit: req.method === 'POST' ? requireExecReady : undefined,
-          admitRunner: req.method === 'POST' && isSyncExecRequest(req.body) ? requireSyncExecCapability : undefined,
+          operation: isPost ? 'box.exec' : undefined,
+          admit: isPost ? requireExecReady : undefined,
+          admitRunner: execMode === 'sync' ? requireSyncExecCapability : undefined,
           proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
+          autoResumeEntry: isPost ? 'exec' : undefined,
+          metricAttributes: modeAttributes,
         },
       )
-    return req.method === 'POST'
+    return isPost
       ? withResponseInstrumentation('box.exec.http', res, proxy, {
           component: BoxliteProxyController.name,
           method: 'proxyExec',
+          ...modeAttributes,
         })
       : proxy()
   }
@@ -790,6 +911,8 @@ export class BoxliteProxyController {
       admitRunner?: (runner: Runner, boxId: string) => void
       operation?: ProxiedOperation
       transfer?: boolean
+      autoResumeEntry?: AutoResumeEntry
+      metricAttributes?: Record<string, string>
     },
   ) {
     if (res.destroyed || res.writableEnded) return
@@ -838,10 +961,12 @@ export class BoxliteProxyController {
       operation?: ProxiedOperation
       transfer?: boolean
       agent?: boolean
+      autoResumeEntry?: AutoResumeEntry
+      metricAttributes?: Record<string, string>
     },
   ) {
     let fromExecSnapshot = false
-    const box = await (async (): Promise<Box | null> => {
+    const box = await (async (): Promise<Box> => {
       if (opts?.operation !== 'box.exec') return this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
       // Admission hot path: a validated STARTED snapshot answers with one Redis
       // GET; a miss or an invalid snapshot falls back to the full lookup.
@@ -927,7 +1052,10 @@ export class BoxliteProxyController {
         // applies; the admission check already ran above.
         this.organizationService.assertOrganizationIsNotSuspended(authContext.organization)
       } else {
-        resume = this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+        const timing = requestTiming(req)
+        resume = opts?.autoResumeEntry
+          ? this.autoResume.ensureReady(box, authContext.organization, opts.admit, timing, false, opts.autoResumeEntry)
+          : this.autoResume.ensureReady(box, authContext.organization, opts?.admit, timing)
       }
     }
 
@@ -942,14 +1070,14 @@ export class BoxliteProxyController {
     const runner = await runnerLookup
     if (opts?.agent && res.destroyed) return
     if (!runner) {
-      throw new NotFoundException(`Runner for box ${boxId} not found`)
+      throw new InternalServerErrorException(`Runner for box ${boxId} not found`)
     }
 
     opts?.admitRunner?.(runner, boxId)
 
     const targetUrl = runner.apiUrl || runner.proxyUrl
     if (!targetUrl) {
-      throw new NotFoundException(`Runner endpoint for box ${boxId} not found`)
+      throw new InternalServerErrorException(`Runner endpoint for box ${boxId} not found`)
     }
 
     const request = Object.assign(req, {
@@ -962,6 +1090,7 @@ export class BoxliteProxyController {
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
         boxId: box.id,
         context: parentContext,
+        metricAttributes: opts?.metricAttributes,
       },
     })
     return request

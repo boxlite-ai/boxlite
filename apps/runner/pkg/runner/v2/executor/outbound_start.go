@@ -55,7 +55,7 @@ func (e *Executor) startupFile(id string) (string, error) {
 	if err != nil || parsed.String() != id || e.checkpointWorkDir == "" {
 		return "", fmt.Errorf("invalid startup path or job ID")
 	}
-	return filepath.Join(filepath.Dir(e.checkpointWorkDir), "outbound-starts", id+".json"), nil
+	return filepath.Join(filepath.Dir(e.checkpointWorkDir), "outbound-starts", parsed.String()+".json"), nil
 }
 
 func (r startupRecord) save(path string, first bool) error {
@@ -140,7 +140,7 @@ func (e *Executor) currentStartup(ctx context.Context, id string, r startupRecor
 		return nil, nil
 	}
 	p := startupPolicy(job)
-	if job.Status != api.JOBSTATUS_IN_PROGRESS || p == nil || p.DenyNet == nil || p.Validate() != nil || newRecord(job, p).Policy != r.Policy {
+	if job.Status != api.JOBSTATUS_IN_PROGRESS || p == nil || !p.Complete() || p.Validate() != nil || newRecord(job, p).Policy != r.Policy {
 		return nil, fmt.Errorf("startup job no longer matches")
 	}
 	return job, nil
@@ -163,20 +163,24 @@ func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.Outbound
 		if err = e.HandoffStartup(job); err != nil {
 			return err
 		}
-		if entry != nil {
-			if err = e.updateJobStatus(e.reportCtx, job.Id, api.JOBSTATUS_IN_PROGRESS, nil, nil); err != nil {
-				return err
-			}
+		if err = e.updateJobStatus(ctx, job, api.JOBSTATUS_IN_PROGRESS, nil, nil); err != nil {
+			return err
 		}
 	}
 	r, err := readStartupRecord(path)
 	if err != nil {
 		return err
 	}
+	return e.resumeStartup(ctx, path, job, p, r)
+}
+
+// Caller holds the Box lock. An executing receipt left by a previous
+// executor cannot prove whether the native operation took effect.
+func (e *Executor) resumeStartup(ctx context.Context, path string, job *api.Job, p *dto.OutboundNetworkPolicy, r startupRecord) error {
 	if r.Box != job.ResourceId || r.Type != job.Type || r.Policy != newRecord(job, p).Policy {
 		return fmt.Errorf("startup receipt mismatch")
 	}
-	if r.Phase != "unexecuted" {
+	if r.Phase != "unexecuted" && r.Phase != "executing" {
 		return e.reportStartup(ctx, path, job.Id, r)
 	}
 	current, err := e.currentStartup(ctx, job.Id, r)
@@ -186,13 +190,25 @@ func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.Outbound
 	if current == nil {
 		return os.Remove(path)
 	}
+	if r.Phase == "executing" {
+		r.Phase = "failed"
+		if err = r.save(path, false); err != nil {
+			return err
+		}
+		return e.reportStartup(ctx, path, job.Id, r)
+	}
 	r.Phase = "executing"
 	if err = r.save(path, false); err != nil {
 		return err
 	}
 	var result any
+	ctx, observation := dto.ObserveStartup(ctx, p)
 	if job.Type == api.JOBTYPE_START_BOX {
-		_, err = e.savedStartup(ctx, r.Box, p)
+		var before *sdk.BoxInfo
+		before, err = e.savedStartup(ctx, r.Box, p)
+		if err == nil && before.State == sdk.StateRunning {
+			err = fmt.Errorf("startup target already running")
+		}
 	}
 	if err == nil {
 		result, err = e.dispatchJob(ctx, current)
@@ -201,12 +217,13 @@ func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.Outbound
 		r.Phase = "failed"
 	} else {
 		info, lookupErr := e.savedStartup(ctx, r.Box, p)
-		if lookupErr != nil || info.ID == "" || info.StartedAt.IsZero() || info.State != sdk.StateRunning {
-			return fmt.Errorf("cannot confirm native startup")
+		if lookupErr != nil || !observation.Confirms(info) {
+			r.Phase = "failed"
+		} else {
+			r.Phase = "started"
+			r.NativeID, r.StartedAt = info.ID, info.StartedAt
+			r.Version = result.(dto.StartBoxResponse).DaemonVersion
 		}
-		r.Phase = "started"
-		r.NativeID, r.StartedAt = info.ID, info.StartedAt
-		r.Version = result.(dto.StartBoxResponse).DaemonVersion
 	}
 	if err = r.save(path, false); err != nil {
 		return err
@@ -227,13 +244,13 @@ func (e *Executor) reportStartup(ctx context.Context, path, id string, r startup
 	}
 	if r.Phase == "failed" {
 		reason := "extended startup failed"
-		err = e.updateJobStatus(ctx, id, api.JOBSTATUS_FAILED, nil, &reason)
+		err = e.updateJobStatus(ctx, job, api.JOBSTATUS_FAILED, nil, &reason)
 	} else {
 		info, lookupErr := e.savedStartup(ctx, r.Box, startupPolicy(job))
-		if lookupErr != nil || info.ID != r.NativeID || !info.StartedAt.Equal(r.StartedAt) || info.State != sdk.StateRunning {
+		if lookupErr != nil || info.ID != r.NativeID || !info.StartedAt.Equal(r.StartedAt) || (info.State != sdk.StateRunning && info.State != sdk.StateStopped) {
 			return fmt.Errorf("startup instance changed")
 		}
-		err = e.updateJobStatus(ctx, id, api.JOBSTATUS_COMPLETED, dto.StartBoxResponse{DaemonVersion: r.Version}, nil)
+		err = e.updateJobStatus(ctx, job, api.JOBSTATUS_COMPLETED, dto.StartBoxResponse{DaemonVersion: r.Version}, nil)
 	}
 	if err != nil {
 		return err
@@ -260,15 +277,34 @@ func (e *Executor) RetryStartupReports(ctx context.Context) {
 			continue
 		}
 		r, err := readStartupRecord(path)
-		if err != nil || (r.Phase != "failed" && r.Phase != "started") {
+		if err != nil {
 			continue
 		}
 		unlock := e.lockBox(r.Box)
 		if saved, readErr := readStartupRecord(path); readErr == nil && saved == r {
-			if err = e.reportStartup(ctx, path, id, r); err != nil {
+			if err = e.retryStartup(ctx, path, id, r); err != nil {
 				e.log.WarnContext(ctx, "Startup callback pending", "job_id", id, "error", err)
 			}
 		}
 		unlock()
 	}
+}
+
+func (e *Executor) retryStartup(ctx context.Context, path, id string, r startupRecord) error {
+	if r.Phase != "unexecuted" && r.Phase != "executing" {
+		return e.reportStartup(ctx, path, id, r)
+	}
+	job, err := e.currentStartup(ctx, id, r)
+	if err != nil {
+		return err
+	}
+	if job == nil {
+		return os.Remove(path)
+	}
+	if r.Phase == "unexecuted" {
+		if err := e.updateJobStatus(ctx, job, api.JOBSTATUS_IN_PROGRESS, nil, nil); err != nil {
+			return err
+		}
+	}
+	return e.resumeStartup(context.WithValue(ctx, startupRecoveryKey{}, true), path, job, startupPolicy(job), r)
 }

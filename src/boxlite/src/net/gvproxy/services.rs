@@ -125,6 +125,16 @@ impl GvproxyBackend {
         path: &str,
         body: Option<String>,
     ) -> BoxliteResult<(u16, String)> {
+        self.exchange(method, path, body, &mut false).await
+    }
+
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+        unconfirmed: &mut bool,
+    ) -> BoxliteResult<(u16, String)> {
         let exchange = async move {
             let stream = UnixStream::connect(&self.control_socket_path)
                 .await
@@ -154,11 +164,14 @@ impl GvproxyBackend {
                     BoxliteError::Network(format!("gvproxy services request build failed: {e}"))
                 })?;
 
+            *unconfirmed = true;
             let resp = sender.send_request(req).await.map_err(|e| {
                 BoxliteError::Network(format!("gvproxy services request to {path} failed: {e}"))
             })?;
 
             let status = resp.status().as_u16();
+            // A rejection is definitive even if reading its error body fails.
+            *unconfirmed = resp.status().is_success();
             let body = resp.into_body();
             let collected = if path == "/network/outbound" {
                 Limited::new(body, self.outbound_read_limit).collect().await
@@ -353,14 +366,39 @@ impl NetworkBackend for GvproxyBackend {
         config.validate()?;
         let body =
             serde_json::to_string(config).map_err(|e| BoxliteError::Internal(e.to_string()))?;
-        if body.len() > 64 * 1024 {
+        if body.len() > crate::runtime::options::OutboundNetworkConfig::WIRE_LIMIT {
             return Err(BoxliteError::InvalidArgument(
                 "outbound policy exceeds 64 KiB".into(),
             ));
         }
-        let (status, body) = self
-            .request(Method::PUT, "/network/outbound", Some(body))
-            .await?;
+        let mut unconfirmed = false;
+        let result = self
+            .exchange(
+                Method::PUT,
+                "/network/outbound",
+                Some(body),
+                &mut unconfirmed,
+            )
+            .await;
+        if result.is_err() && unconfirmed {
+            // A missing list is not proof of an empty one. Do not use the SDK defaults.
+            #[derive(serde::Deserialize)]
+            struct Installed {
+                mode: crate::runtime::options::NetworkMode,
+                allow_net: Vec<String>,
+                #[serde(default, deserialize_with = "crate::runtime::options::present_rules")]
+                deny_net: Option<Vec<String>>,
+            }
+            if let Ok((200, body)) = self.request(Method::GET, "/network/outbound", None).await
+                && let Ok(installed) = serde_json::from_str::<Installed>(&body)
+                && installed.mode == config.mode
+                && installed.allow_net == config.allow_net
+                && installed.deny_net.as_deref() == config.installed_denies()
+            {
+                return Ok(());
+            }
+        }
+        let (status, body) = result?;
         match status {
             200..=299 => Ok(()),
             404 | 405 => Err(BoxliteError::Unsupported(
@@ -1421,6 +1459,188 @@ mod tests {
         assert_eq!(stats.tcp_retransmits(), 23);
         assert_eq!(stats.tcp_timeouts(), 29);
         assert_eq!(stats.tcp_forward_max_inflight_drop(), 13);
+    }
+
+    #[tokio::test]
+    async fn outbound_lost_put_reply_requires_one_matching_read() {
+        use crate::runtime::options::OutboundNetworkConfig;
+        let empty = OutboundNetworkConfig::default();
+        let denied = OutboundNetworkConfig {
+            deny_net: Some(vec!["a.test:80".into(), "b.test".into()]),
+            ..Default::default()
+        };
+        let clear = OutboundNetworkConfig {
+            deny_net: Some(vec![]),
+            ..Default::default()
+        };
+        let port = OutboundNetworkConfig {
+            allow_net: vec!["a.test:80".into()],
+            ..Default::default()
+        };
+        let ordered = OutboundNetworkConfig {
+            allow_net: vec!["a.example.com".into(), "b.example.com".into()],
+            ..Default::default()
+        };
+        for (policy, reject, status, body, confirmed) in [
+            (
+                &denied,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":["a.test:80","b.test"]}"#,
+                true,
+            ),
+            (
+                &denied,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":["b.test","a.test:80"]}"#,
+                false,
+            ),
+            (
+                &denied,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                false,
+            ),
+            (
+                &empty,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":null}"#,
+                false,
+            ),
+            (
+                &empty,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":[]}"#,
+                false,
+            ),
+            (
+                &clear,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                false,
+            ),
+            (
+                &clear,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":[]}"#,
+                true,
+            ),
+            (
+                &port,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":["a.test:80"]}"#,
+                false,
+            ),
+            (
+                &port,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":["a.test:80"],"deny_net":[]}"#,
+                true,
+            ),
+            (
+                &ordered,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":["a.example.com","b.example.com"]}"#,
+                true,
+            ),
+            (
+                &ordered,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":["b.example.com","a.example.com"]}"#,
+                false,
+            ),
+            (
+                &ordered,
+                false,
+                200,
+                r#"{"mode":"disabled","allow_net":["a.example.com","b.example.com"]}"#,
+                false,
+            ),
+            (
+                &ordered,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                false,
+            ),
+            (
+                &empty,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                true,
+            ),
+            (
+                &empty,
+                false,
+                200,
+                r#"{"mode":"disabled","allow_net":[]}"#,
+                false,
+            ),
+            (&empty, false, 200, r#"{"mode":"enabled"}"#, false),
+            (&empty, false, 200, "invalid", false),
+            (
+                &empty,
+                false,
+                503,
+                "outbound policy application is uncertain\n",
+                false,
+            ),
+            (
+                &empty,
+                false,
+                503,
+                "outbound policy application is pending\n",
+                false,
+            ),
+            (
+                &empty,
+                true,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let (backend, ctl, _) = test_backend(&dir);
+            let listener = tokio::net::UnixListener::bind(ctl).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut put, _) = listener.accept().await.unwrap();
+                assert_eq!(
+                    read_captured_request(&mut put).await.request_line,
+                    "PUT /network/outbound HTTP/1.1"
+                );
+                if reject {
+                    write_services_response(&mut put, 400, "invalid").await;
+                }
+                drop(put);
+                if let Ok(Ok((mut get, _))) =
+                    tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
+                {
+                    assert!(!reject, "explicit rejection must not trigger a read");
+                    assert_eq!(
+                        read_captured_request(&mut get).await.request_line,
+                        "GET /network/outbound HTTP/1.1"
+                    );
+                    write_services_response(&mut get, status, body).await;
+                } else {
+                    assert!(reject, "lost response was never checked");
+                }
+            });
+            let result = backend.set_outbound(policy).await;
+            assert_eq!(result.is_ok(), confirmed, "{body}: {result:?}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

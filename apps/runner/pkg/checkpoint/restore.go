@@ -38,7 +38,7 @@ func (r RestoreRequest) withNormalizedKinds() RestoreRequest {
 }
 
 func (r RestoreRequest) validate() error {
-	if r.Outbound != nil && (r.Archive.NormalizedKind() != KindDisk || r.Outbound.DenyNet == nil || r.Outbound.Validate() != nil) {
+	if r.Outbound != nil && (r.Archive.NormalizedKind() != KindDisk || !r.Outbound.Complete() || r.Outbound.Validate() != nil) {
 		return fmt.Errorf("invalid extended checkpoint policy")
 	}
 	id, err := uuid.Parse(r.OperationID)

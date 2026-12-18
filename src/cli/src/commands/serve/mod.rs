@@ -3481,7 +3481,7 @@ mod tests {
     }
 
     #[test]
-    fn build_box_options_preserves_outbound_exclusions() {
+    fn outbound_creation_preserves_deny_list_presence() {
         let request = |value: &str| {
             serde_json::from_str::<super::types::CreateBoxRequest>(&format!(
                 r#"{{"image":"alpine","network":{{"outbound":{{"mode":"enabled"{value}}}}}}}"#
@@ -3495,6 +3495,29 @@ mod tests {
             Some(vec!["[2001:db8::1]:443".to_string()])
         );
         assert!(request(r#","deny_net":null"#).is_err());
+        assert!(
+            serde_json::from_str::<super::types::CreateBoxRequest>(
+                r#"{"image":"alpine","network":{"inbound":{"mode":"enabled","deny_net":[]}}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn outbound_response_retains_disabled_denies_and_empty_markers() {
+        for denies in [serde_json::json!([]), serde_json::json!(["a.test"])] {
+            let mut info = info_as_the_runtime_reports_it("running");
+            info.network = Some(
+                serde_json::from_value(serde_json::json!({
+                    "outbound":{"mode":"disabled","allow_net":[],"deny_net":denies},
+                    "inbound":{"mode":"disabled"}
+                }))
+                .unwrap(),
+            );
+            let value = serde_json::to_value(box_info_to_response(&info)).unwrap();
+            assert_eq!(value["network"]["outbound"]["deny_net"], denies);
+            assert!(value["network"]["inbound"].get("deny_net").is_none());
+        }
     }
 
     #[test]

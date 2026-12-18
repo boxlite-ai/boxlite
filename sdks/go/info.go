@@ -337,7 +337,7 @@ func cNetworkInfoToGo(network *C.CNetworkInfo) *NetworkInfo {
 	}
 
 	outbound := cOutboundNetworkInfoToGo(network.outbound)
-	if bool(network.deny_net_present) {
+	if network.deny_net != nil {
 		outbound.DenyNet = make([]string, 0, int(network.deny_net_count))
 		for _, host := range unsafe.Slice(network.deny_net, int(network.deny_net_count)) {
 			outbound.DenyNet = append(outbound.DenyNet, cString(host))

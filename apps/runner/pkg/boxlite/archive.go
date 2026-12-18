@@ -134,6 +134,7 @@ func (c *Client) ImportWithPolicy(ctx context.Context, boxId, archivePath string
 	}
 
 	c.mu.Lock()
+	c.cancelFileUploadsLocked(boxId)
 	c.boxes[boxId] = bx
 	c.mu.Unlock()
 

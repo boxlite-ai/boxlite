@@ -654,7 +654,6 @@ typedef struct CNetworkInfo {
   // Owned outbound exclusions. A present empty list marks extended allows.
   char **deny_net;
   int deny_net_count;
-  bool deny_net_present;
 } CNetworkInfo;
 
 typedef struct CBoxInfo {

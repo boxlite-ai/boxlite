@@ -7200,6 +7200,27 @@ components:
       - action
       - sitekey
       type: object
+    LegalConfig:
+      example:
+        tosVersion: tosVersion
+        privacyVersion: privacyVersion
+        tosUrl: tosUrl
+        privacyUrl: privacyUrl
+      properties:
+        tosVersion:
+          type: string
+        privacyVersion:
+          type: string
+        tosUrl:
+          type: string
+        privacyUrl:
+          type: string
+      required:
+      - privacyUrl
+      - privacyVersion
+      - tosUrl
+      - tosVersion
+      type: object
     PosthogConfig:
       properties:
         apiKey:
@@ -7273,6 +7294,11 @@ components:
         turnstile:
           sitekey: sitekey
           action: signup
+        legal:
+          tosVersion: tosVersion
+          privacyVersion: privacyVersion
+          tosUrl: tosUrl
+          privacyUrl: privacyUrl
         version: 0.0.1
         posthog: ""
         oidc: ""
@@ -7293,6 +7319,8 @@ components:
       properties:
         turnstile:
           $ref: "#/components/schemas/TurnstileConfig"
+        legal:
+          $ref: "#/components/schemas/LegalConfig"
         version:
           description: BoxLite version
           example: 0.0.1
@@ -7651,6 +7679,7 @@ components:
         total: 6.027456183070403
         page: 1.4658129805029452
         totalPages: 5.962133916683182
+        hasMore: true
         nextToken: nextToken
       properties:
         items:
@@ -7663,6 +7692,10 @@ components:
           type: number
         totalPages:
           type: number
+        hasMore:
+          description: True when more matching rows exist than the capped total reports;
+            total is exact when this is false or absent
+          type: boolean
         nextToken:
           description: Token for next page in cursor-based pagination
           type: string

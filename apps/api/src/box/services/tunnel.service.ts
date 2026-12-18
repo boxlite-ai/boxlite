@@ -10,6 +10,8 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { Repository } from 'typeorm'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { Tunnel } from '../entities/tunnel.entity'
 
 // The proxy asks on every request. prepare and revoke evict the entry, so the
@@ -17,7 +19,8 @@ import { Tunnel } from '../entities/tunnel.entity'
 const ACCESS_CACHE_TTL_SECONDS = 3
 
 type TunnelOwner = { organizationId: string; activityExtendsLifetime: boolean }
-type ActiveTunnel = Pick<Tunnel, 'id' | 'accessMode' | 'tokenHash' | 'authGeneration'> & TunnelOwner
+type ActiveTunnel = { admitted: true } & Pick<Tunnel, 'id' | 'accessMode' | 'tokenHash' | 'authGeneration'> &
+  TunnelOwner
 
 @Injectable()
 export class TunnelService {
@@ -107,7 +110,9 @@ export class TunnelService {
 
   async consumeHandoff(ticket: string): Promise<string> {
     const grant = await this.redis.getdel(`tunnel-handoff:${this.hash(ticket)}`)
-    if (!grant) throw new ForbiddenException('Invalid or expired login handoff')
+    if (!grant) {
+      throw new ForbiddenException({ message: 'Invalid or expired login handoff', code: 'unauthenticated' })
+    }
     return grant
   }
 
@@ -127,7 +132,7 @@ export class TunnelService {
     const cached = await this.redis.get(cacheKey)
     if (cached) {
       const tunnel = JSON.parse(cached) as ActiveTunnel | null
-      if (!tunnel || tunnel.organizationId) return tunnel
+      if (!tunnel || (tunnel.admitted && tunnel.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION)) return tunnel
     }
     const tunnel = await this.tunnels
       .createQueryBuilder('tunnel')
@@ -137,10 +142,13 @@ export class TunnelService {
       .andWhere('tunnel.port = :port', { port })
       .andWhere('tunnel.revoked_at IS NULL')
       .andWhere('box.inboundEnabled = true')
+      .andWhere('box.creationAdmission = :admitted', { admitted: BoxCreationAdmission.ADMITTED })
+      .andWhere('box.organizationId <> :pool', { pool: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION })
       .andWhere('box.state NOT IN (:...excluded)', { excluded: ['destroyed', 'destroying', 'archived', 'archiving'] })
       .getOne()
     const active = tunnel
       ? {
+          admitted: true as const,
           id: tunnel.id,
           organizationId: tunnel.box!.organizationId,
           activityExtendsLifetime: tunnel.box!.autoStop > 0 || tunnel.box!.autoDelete > 0,

@@ -102,13 +102,13 @@ func testRunnerRouteContracts(t *testing.T, client *http.Client, baseURL string)
 		code                            string
 		agent                           bool
 	}{
-		{"box info", "GET", "/boxes/box", "", "", 401, "UNAUTHORIZED", false},
-		{"escaped box name", "GET", "/boxes/a+b%2Cc", "", "", 401, "UNAUTHORIZED", false},
-		{"exec", "POST", "/v1/boxes/box/exec", "", "", 401, "UNAUTHORIZED", false},
-		{"encoded static segment", "GET", "/v1/boxes/box/%65xecutions", "", "", 401, "UNAUTHORIZED", false},
+		{"box info", "GET", "/boxes/box", "", "", 401, "unauthenticated", false},
+		{"escaped box name", "GET", "/boxes/a+b%2Cc", "", "", 401, "unauthenticated", false},
+		{"exec", "POST", "/v1/boxes/box/exec", "", "", 401, "unauthenticated", false},
+		{"encoded static segment", "GET", "/v1/boxes/box/%65xecutions", "", "", 401, "unauthenticated", false},
 		{"encoded slash in legacy route", "GET", "/v1/boxes/box%2Fother/executions", "", "", 404, "", false},
 		{"encoded slash across route boundary", "GET", "/v1/boxes/box%2Fagents/session", "", "", 404, "", false},
-		{"files", "GET", "/v1/boxes/box/files?path=%2Ftmp%2Ffile", "", "", 401, "UNAUTHORIZED", false},
+		{"files", "GET", "/v1/boxes/box/files?path=%2Ftmp%2Ffile", "", "", 401, "unauthenticated", false},
 		{"agent events", "GET", "/v1/boxes/box/agents/a%2Fb/events", "", "", 401, "unauthenticated", true},
 		{"agent turn", "GET", "/v1/boxes/box/agents/agent/turns/turn", "wrong", "", 401, "unauthenticated", true},
 		{"agent close", "POST", "/v1/boxes/box/agents/agent/close", "listener-test", "{} {}", 400, "invalid_argument", true},

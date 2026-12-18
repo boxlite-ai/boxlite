@@ -51,6 +51,23 @@ describe('TypedConfigService', () => {
     expect(options.maxRetriesPerRequest).toBe(8)
   })
 
+  it('leaves command deadlines to callers of the shared Redis client', () => {
+    const service = buildService({ 'redis.host': 'redis.test', 'redis.port': 6379 })
+    const redisConfig = service.getRedisConfig()
+
+    expect(redisConfig.commandTimeout).toBeUndefined()
+    expect(redisConfig).not.toHaveProperty('connectTimeout')
+  })
+
+  it('keeps explicit Redis timeout overrides for dedicated clients', () => {
+    const service = buildService({ 'redis.host': 'redis.test', 'redis.port': 6379 })
+
+    expect(service.getRedisConfig({ commandTimeout: 8_000, connectTimeout: 1_000 })).toMatchObject({
+      commandTimeout: 8_000,
+      connectTimeout: 1_000,
+    })
+  })
+
   it('returns null when ClickHouse is not configured', () => {
     const service = buildService({
       'clickhouse.url': undefined,

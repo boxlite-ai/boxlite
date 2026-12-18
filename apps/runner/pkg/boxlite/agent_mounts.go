@@ -4,9 +4,11 @@ package boxlite
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -18,7 +20,15 @@ import (
 const agentTarget = "/opt/boxlite/agents"
 
 var openCodeFiles = []string{"opencode", "LICENSE", "common.sh", "setup.sh", "start.sh"}
-var codexFiles = []string{"codex", "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh"}
+
+var openCodeRuntime = []string{"launch.sh", "opencode-musl", "libstdc++.so.6", "libgcc_s.so.1"}
+
+// Only export files from the pinned upstream package, even if the host directory contains more.
+//
+//go:embed codex-package.txt
+var codexPackage string
+
+var codexFiles = append(strings.Fields(codexPackage), "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh")
 
 type agentMounts struct {
 	root     string
@@ -84,14 +94,36 @@ func (m agentMounts) publishBundle() (string, error) {
 		if release.path == "" {
 			continue
 		}
+		// A rolling upgrade can still encounter an earlier release. Publish
+		// the launcher as opencode only with its complete private runtime.
+		guestNames := map[string]string{}
+		if release.name == "opencode" {
+			if _, err := os.Lstat(filepath.Join(release.path, "launch.sh")); err == nil {
+				release.files = slices.Concat(release.files, openCodeRuntime)
+				guestNames["opencode"] = "opencode-glibc"
+				guestNames["launch.sh"] = "opencode"
+			} else if !os.IsNotExist(err) {
+				return "", err
+			}
+		} else if _, err := os.Lstat(filepath.Join(release.path, "busybox")); err == nil {
+			release.files = slices.Concat(release.files, []string{"busybox"})
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
 		for _, name := range release.files {
 			src := filepath.Join(release.path, name)
+			if err := checkAgentPath(src, m.owner, 0); err != nil {
+				return "", err
+			}
 			info, err := os.Lstat(src)
 			if err != nil {
 				return "", err
 			}
 			stat := info.Sys().(*syscall.Stat_t)
 			fmt.Fprintf(hash, "%s\x00%d:%d\n", src, stat.Dev, stat.Ino)
+			if guestName, ok := guestNames[name]; ok {
+				name = guestName
+			}
 			files = append(files, agentFile{src, filepath.Join(release.name, name), info})
 		}
 	}
@@ -126,10 +158,15 @@ func (m agentMounts) verifyBundle(dir string, files []agentFile) error {
 	counts := map[string]int{dir: 0}
 	for _, file := range files {
 		parent := filepath.Dir(filepath.Join(dir, file.name))
-		if counts[parent] == 0 {
-			counts[dir]++
+		// Count each intermediate directory once, even when many files share it.
+		for {
+			_, seen := counts[parent]
+			counts[parent]++
+			if seen {
+				break
+			}
+			parent = filepath.Dir(parent)
 		}
-		counts[parent]++
 	}
 	for path, count := range counts {
 		if err := checkAgentPath(path, m.owner, os.ModeDir); err != nil {

@@ -1,3 +1,4 @@
+import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 /*
  * The GCP settings that are wrong silently, or wrong only once a deploy runs.
  *
@@ -29,7 +30,7 @@ import {
   MACHINE as CLICKHOUSE_MACHINE,
   clickHouseStartupScript,
 } from '../stack/providers/gcp/clickhouse.ts'
-import { MACHINE as DATABASE_MACHINE } from '../stack/providers/gcp/database.ts'
+import { cloudSqlMachine, MACHINE as DATABASE_MACHINE } from '../stack/providers/gcp/database.ts'
 import { gcpStackProviders } from '../stack/providers/gcp/index.ts'
 import {
   GKE_POD_CIDR,
@@ -913,7 +914,7 @@ test('no password reaches a statement, because the console now reads every faile
   assert.equal(/^[^#\n]*--password/m.test(script), false, 'argv is readable by every process on the host')
 })
 
-test('the hosts may read the staged binary, and only while one is being installed', () => {
+test('a GCS boot depends on its prefix-scoped artifact grant', (t) => {
   /*
    * A release comes over public HTTPS and needs no grant; a staged object is
    * read with the host's own service account, so a deploy that installs one has
@@ -930,9 +931,13 @@ test('the hosts may read the staged binary, and only while one is being installe
   assert.match(source, /request\.binary\.transport === 'gcs'/)
   assert.match(source, /role: 'roles\/storage\.objectViewer'/)
   assert.match(source, /resource\.name\.startsWith\("projects\/_\/buckets\/\$\{artifactsBucket\}\/objects\/runner\/"\)/)
-  // And the host waits for it: a boot script that fetched before the binding
-  // existed would download nothing, and nothing retries it until the host restarts.
-  assert.match(source, /dependsOn: \[\.\.\.dependsOn, \.\.\.staged\]/)
+  const { resources, provider, requestFor } = mockRunnerStack(t)
+  const request = requestFor(1)
+  provider({ ...request, binary: { ...request.binary, transport: 'gcs', source: 'build', release: undefined } })
+  const vm = resources.get('Runner')
+  const grant = resources.get('RunnerArtifactsRead')
+  assert.ok(vm && grant)
+  assert.ok(vm.options.dependsOn.includes(grant.resource))
 })
 
 test('the upgrade policy selects hosts by the label those hosts actually carry', () => {
@@ -978,12 +983,8 @@ test('the upgrade policy selects hosts by the label those hosts actually carry',
 
 test('a host that cannot be told the new control-plane name is converged to it', () => {
   /*
-   * `BOXLITE_API_URL` is written by the boot script, which never changes. `metadataStartupScript`
-   * is in `ignoreChanges` and the instance is protected, so a stage that
-   * changes its domain strands every host it already has: the public record is
-   * renamed, the private zone is rebuilt under the new name, and the old one
-   * resolves nowhere. Without this policy the fleet is recovered by hand or
-   * recreated, and recreating one loses `/var/lib/boxlite`.
+   * The boot script runs when the instance boots. A running host needs
+   * the policy to converge its service configuration after a domain change.
    */
   const source = sourceOf('runners')
   assert.match(source, /id: 'runner-unit-env'/, 'nothing converges the unit environment')
@@ -1056,22 +1057,22 @@ test('a Pod outlives the window its endpoint is drained for', () => {
 
 // ── the database's machine ──────────────────────────────────────────────────
 
-test('every Cloud SQL size names its edition beside its tier', () => {
-  /*
-   * `Invalid Tier (db-f1-micro) for (ENTERPRISE_PLUS) Edition`. A PostgreSQL 16
-   * instance defaults to ENTERPRISE_PLUS, which takes only the predefined
-   * `db-perf-optimized-N-*` machines — so a shared-core or custom tier with the
-   * edition left unset is refused at create time, every time.
-   */
-  for (const [size, machine] of Object.entries(DATABASE_MACHINE)) {
-    assert.ok(machine.edition, `${size} leaves the edition to the API`)
-    const predefined = machine.tier.startsWith('db-perf-optimized-')
-    assert.equal(
-      machine.edition,
-      predefined ? 'ENTERPRISE_PLUS' : 'ENTERPRISE',
-      `${size} pairs ${machine.tier} with ${machine.edition}`,
-    )
+test('direct Cloud SQL tiers and aliases default to Enterprise', () => {
+  for (const tier of ['db-f1-micro', 'db-g1-small', 'db-custom-4-15360', 'db-custom-8-32768'] as const) {
+    assert.deepEqual(cloudSqlMachine(tier), { tier, edition: 'ENTERPRISE' })
   }
+  assert.deepEqual(cloudSqlMachine('small'), cloudSqlMachine('db-f1-micro'))
+  assert.deepEqual(cloudSqlMachine('standard'), cloudSqlMachine('db-g1-small'))
+  assert.deepEqual(cloudSqlMachine('medium'), cloudSqlMachine('db-custom-2-7680'))
+})
+
+test('an explicit Cloud SQL edition preserves the selected tier', () => {
+  const tier = 'db-perf-optimized-N-4'
+  assert.deepEqual(cloudSqlMachine(tier, 'ENTERPRISE_PLUS'), { tier, edition: 'ENTERPRISE_PLUS' })
+  assert.deepEqual(cloudSqlMachine('medium', 'ENTERPRISE_PLUS'), {
+    tier: 'db-custom-2-7680',
+    edition: 'ENTERPRISE_PLUS',
+  })
 })
 
 test('each database size still names the tier its stages were sized against', () => {
@@ -1079,21 +1080,17 @@ test('each database size still names the tier its stages were sized against', ()
    * A size is a name a stage declares, and the name lives outside this
    * repository — in each stage's GitHub Environment. So a respelt tier here is
    * not a compile error anywhere: the stage keeps declaring what it declared,
-   * and the next apply moves its database. The edition check above passes any
-   * spelling that pairs correctly, which is every spelling.
+   * and the next apply moves its database.
    *
    * `standard` was added rather than `small` being redefined, precisely so no
    * existing declaration changed meaning. Pinning the pairs is what keeps that
    * true.
    */
-  assert.deepEqual(
-    Object.fromEntries(Object.entries(DATABASE_MACHINE).map(([size, machine]) => [size, machine.tier])),
-    {
-      small: 'db-f1-micro',
-      standard: 'db-g1-small',
-      medium: 'db-custom-2-7680',
-    },
-  )
+  assert.deepEqual(DATABASE_MACHINE, {
+    small: 'db-f1-micro',
+    standard: 'db-g1-small',
+    medium: 'db-custom-2-7680',
+  })
 })
 
 test('the instance is told to log connections, so a silent Postgres means something', () => {
@@ -1224,7 +1221,7 @@ test('every runner size states a data disk GCP will create and its machine can u
   }
 })
 
-test('a runner keeps box state on a disk no deploy shrinks, replaces or detaches', () => {
+test('a runner keeps box state on a disk no deploy shrinks, replaces or detaches', (t) => {
   /*
    * A disk grown online reads back larger than the size the code states: the
    * provider replaces a disk whose size went down, and `protect` turns that into
@@ -1239,11 +1236,12 @@ test('a runner keeps box state on a disk no deploy shrinks, replaces or detaches
   assert.match(disk, /protect: true/)
   assert.match(disk, /type: DISK_TYPE/)
   assert.match(disk, /name: runnerDataDiskNameFor\(/)
-  const instances = blocksOpenedBy(source, /new gcp\.compute\.Instance\(/g).map(withoutComments)
-  assert.equal(instances.length, 1, `expected one host constructor, found ${instances.length}`)
-  const instance = instances[0] as string
-  assert.match(instance, /attachedDisks: \[\{ source: dataDisk\.id, deviceName: DATA_DISK_DEVICE \}\]/)
-  assert.match(instance, /ignoreChanges: \[[^\]]*'attachedDisks'[^\]]*\]/)
+  const { provider, resources, requestFor } = mockRunnerStack(t)
+  provider(requestFor(1))
+  const vm = resources.get('Runner')
+  assert.ok(vm)
+  assert.equal(vm.args.attachedDisks[0].source.value, 'RunnerData')
+  assert.ok(vm.options.ignoreChanges.includes('attachedDisks'))
 })
 
 test('a host mounts the disk it was given, at the home the runner reads', () => {

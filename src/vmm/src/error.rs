@@ -18,6 +18,8 @@ pub enum ControlReason {
     InvalidState,
     /// The VM includes a device that does not support pause or snapshot.
     UnsupportedDevice,
+    /// Memory export cannot capture nested CPU state.
+    NestedVirtualization,
     /// The operation did not complete before its deadline.
     DeadlineTimeout,
     /// A terminal event interrupted the operation.
@@ -29,6 +31,7 @@ impl fmt::Display for ControlReason {
         f.write_str(match self {
             Self::Unsupported => "operation is unsupported on this host platform",
             Self::InvalidState => "invalid state",
+            Self::NestedVirtualization => "cannot export nested CPU state",
             Self::UnsupportedDevice => "the VM includes a device that does not support snapshots",
             Self::DeadlineTimeout => "vCPU acknowledgements are still incomplete",
             Self::TerminalOutcome => "the VM is stopping",
@@ -52,6 +55,16 @@ pub enum Error {
     Snapshot(io::Error),
     /// The vCPU count is outside `1..=config::MAX_VCPUS`.
     InvalidVcpuCount(u8),
+    /// A grant found vCPU `vcpu` not parked.
+    VcpuNotParked { vcpu: u32 },
+    /// A revoke found vCPU `vcpu` not running.
+    VcpuNotRunning { vcpu: u32 },
+    /// A vCPU control request requires a running VM.
+    VmNotRunning,
+    /// CPU resize admission is temporarily busy.
+    VcpuResizeBusy,
+    /// The last transition may have changed grants and CPU resize is closed.
+    VcpuResizeUnsettled(Box<Error>),
     /// Opening or configuring filesystem exports failed.
     Filesystem(io::Error),
     /// Binding or configuring the host bridges failed.
@@ -67,6 +80,8 @@ pub enum Error {
     },
     /// The host's guest-memory capabilities are invalid or insufficient.
     HostMemoryCapability(io::Error),
+    /// Nested KVM was requested but the host cannot provide it.
+    NestedVirtualization(io::Error),
     /// A hotplug capacity or target in MiB is not a multiple of 128 MiB, or
     /// does not fit the configured capacity.
     InvalidHotplugSize(u32),
@@ -144,6 +159,14 @@ impl fmt::Display for Error {
             Self::Vsock(_) => f.write_str("failed to configure vsock bridges"),
             Self::Filesystem(_) => f.write_str("failed to configure virtio-fs exports"),
             Self::InvalidVcpuCount(count) => write!(f, "invalid vCPU count: {count}"),
+            Self::VcpuNotParked { vcpu } => write!(f, "vCPU {vcpu} is not parked"),
+            Self::VcpuNotRunning { vcpu } => write!(f, "vCPU {vcpu} is not running"),
+            Self::VmNotRunning => f.write_str("the VM is not running"),
+            Self::VcpuResizeBusy => f.write_str("the VM cannot accept a vCPU resize yet"),
+            Self::VcpuResizeUnsettled(error) => write!(
+                f,
+                "vCPU resize closed after an unsettled transition: {error}"
+            ),
             Self::InvalidMemorySize(mib) => write!(f, "invalid memory size: {mib} MiB"),
             Self::GuestMemoryAddressLimit {
                 memory_mib,
@@ -154,6 +177,7 @@ impl fmt::Display for Error {
                 f,
                 "guest RAM request of {memory_mib} MiB ends at GPA {end:#x}, beyond {limit} exclusive limit {limit_end:#x}"
             ),
+            Self::NestedVirtualization(source) => write!(f, "nested virtualization: {source}"),
             Self::HostMemoryCapability(source) => {
                 write!(f, "guest memory capability check failed: {source}")
             }
@@ -225,8 +249,13 @@ impl fmt::Display for Error {
 impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::VcpuResizeUnsettled(error) => Some(error.as_ref()),
             Self::Control { .. }
             | Self::InvalidVcpuCount(_)
+            | Self::VcpuNotParked { .. }
+            | Self::VcpuNotRunning { .. }
+            | Self::VmNotRunning
+            | Self::VcpuResizeBusy
             | Self::InvalidMemorySize(_)
             | Self::GuestMemoryAddressLimit { .. }
             | Self::InvalidHotplugSize(_)
@@ -243,6 +272,7 @@ impl error::Error for Error {
             Self::Vsock(source)
             | Self::Snapshot(source)
             | Self::Filesystem(source)
+            | Self::NestedVirtualization(source)
             | Self::HostMemoryCapability(source)
             | Self::PlanHotplugMemory { source, .. }
             | Self::AllocateMemory { source, .. }

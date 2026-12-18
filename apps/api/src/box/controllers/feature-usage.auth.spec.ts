@@ -1,5 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import { INestApplication, Logger } from '@nestjs/common'
+import { INestApplication, Logger, NotFoundException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { getRepositoryToken } from '@nestjs/typeorm'
 import passport from 'passport'
@@ -23,7 +23,7 @@ describe('Cloud feature ingestion credential boundary', () => {
       {
         getApiKeyByValue: async (token) => {
           if (token === 'customer-fixture') return { userId: 'customer', organizationId: 'org-1', name: 'customer' }
-          throw new Error('unknown key')
+          throw new NotFoundException('API key not found')
         },
         updateLastUsedAt: async () => {},
       } as any,

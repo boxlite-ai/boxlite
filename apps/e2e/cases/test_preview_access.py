@@ -126,7 +126,7 @@ async def test_preview_private_identity_permissions(rt, image, e2e_auth, identit
         assert before.status == 200
         for transport in TRANSPORTS:
             reply = await access(tunnel.uri(), transport, {"X-BoxLite-Authorization": f"Bearer {token}"})
-            assert reply.status == (401 if identity == "foreign" else (101 if transport == "ws" else 200))
+            assert reply.status == (404 if identity == "foreign" else (101 if transport == "ws" else 200))
             if identity == "readonly":
                 assert reply.body == (marker + b":preview-e2e" if transport == "ws" else marker)
         for method, suffix, body in [

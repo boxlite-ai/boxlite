@@ -96,7 +96,7 @@ export class Job {
    * the executor acknowledgement for extended jobs, or the fallback requeue
    * in the same UPDATE as PENDING. A row that leaves IN_PROGRESS another way
    * keeps the flag, which is harmless because the listing only filters
-   * IN_PROGRESS rows. Polled jobs never set it.
+   * IN_PROGRESS rows. Polled extended starts use the same receipt handshake.
    */
   @Column({ type: 'boolean', default: false })
   directDispatching = false

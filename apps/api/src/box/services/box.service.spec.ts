@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { boxApiFailure } from '../../../test/http-failure'
 import * as networkPolicy from '../runner-adapter/network-policy'
 import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { plainToInstance } from 'class-transformer'
@@ -10,6 +11,7 @@ import { BoxService } from './box.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
+import { JobStatus } from '../enums/job-status.enum'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
@@ -17,8 +19,8 @@ import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constant
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { Box } from '../entities/box.entity'
 import { hasNoEffect } from '../../common/replay-no-effect'
-import { PerBoxResourceLimitExceededError } from './per-box-limits'
 import { BoxEvents } from '../constants/box-events.constants'
+import { CHECKPOINT_CANCELLED_FOR_DELETION } from '../constants/checkpoint-deletion'
 import Redis from 'ioredis'
 import { Repository } from 'typeorm'
 import { Image } from '../../image/entities/image.entity'
@@ -36,6 +38,7 @@ import { Organization } from '../../organization/entities/organization.entity'
 import { SecretServerClient } from './secret-server-client'
 import { billingAdmission } from './billing-admission'
 import { InsufficientBalanceError } from '../errors/insufficient-balance.error'
+import { NO_AVAILABLE_RUNNERS, RunnerService } from './runner.service'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { Volume } from '../entities/volume.entity'
@@ -253,6 +256,20 @@ function makeNetworkTunnelService() {
 }
 
 describe('BoxService uncached runner ownership lookup', () => {
+  it.each([false, true])('denies tenant detail during pending ownership (name=%s)', async (byName) => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const findOne = jest.fn()
+    if (byName) findOne.mockResolvedValueOnce(null)
+    findOne.mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'tenant',
+      state: BoxState.STARTED,
+      creationAdmission: BoxCreationAdmission.PENDING,
+    })
+    Object.assign(service, { boxRepository: { findOne } })
+    await expect(service.findOneByIdOrName(byName ? 'named' : 'box-1', 'tenant')).rejects.toThrow()
+  })
+
   it('bypasses the lookup cache while preserving id-first resolution', async () => {
     const service = Object.create(BoxService.prototype) as BoxService
     const box = { id: 'box-1', runnerId: 'runner-new', state: BoxState.STARTED }
@@ -463,7 +480,8 @@ describe('BoxService image reporting', () => {
 })
 
 describe('BoxService stale runner state reports', () => {
-  function makeLifecycleService(box: { id: string; state: BoxState; desiredState: BoxDesiredState; pending: boolean }) {
+  function makeLifecycleService(previousFailure?: Pick<Box, 'failureCode' | 'errorReason'>) {
+    const box = { ...stoppedBox, state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, ...previousFailure }
     const service = Object.create(BoxService.prototype) as BoxService
     const updateWhere = jest.fn()
     Object.assign(service as any, {
@@ -484,12 +502,7 @@ describe('BoxService stale runner state reports', () => {
    * write, so an older runner gains nothing from retrying.
    */
   it('ignores a stale creating report for a started box without writing', async () => {
-    const { service, updateWhere, box } = makeLifecycleService({
-      id: 'box-1',
-      state: BoxState.STARTED,
-      desiredState: BoxDesiredState.STARTED,
-      pending: false,
-    })
+    const { service, updateWhere, box } = makeLifecycleService()
 
     await expect(service.updateState('box-1', BoxState.CREATING)).resolves.toBeUndefined()
 
@@ -504,12 +517,7 @@ describe('BoxService stale runner state reports', () => {
    * runner is news the control plane must record.
    */
   it('still records a stopped report for a started box', async () => {
-    const { service, updateWhere } = makeLifecycleService({
-      id: 'box-1',
-      state: BoxState.STARTED,
-      desiredState: BoxDesiredState.STARTED,
-      pending: false,
-    })
+    const { service, updateWhere } = makeLifecycleService()
 
     await service.updateState('box-1', BoxState.STOPPED)
 
@@ -530,12 +538,7 @@ describe('BoxService stale runner state reports', () => {
    * box is up.
    */
   it('still records an error report for a started box', async () => {
-    const { service, updateWhere } = makeLifecycleService({
-      id: 'box-1',
-      state: BoxState.STARTED,
-      desiredState: BoxDesiredState.STARTED,
-      pending: false,
-    })
+    const { service, updateWhere } = makeLifecycleService()
 
     await service.updateState('box-1', BoxState.ERROR, true, 'runtime failed')
 
@@ -546,12 +549,30 @@ describe('BoxService stale runner state reports', () => {
           state: BoxState.ERROR,
           recoverable: true,
           errorReason: 'runtime failed',
+          failureCode: 'resource_exhausted',
           // The runner's words are the origin of this failure, so the same
           // write marks the row: the create recovery keys on the marker's
           // false side, and a box that crashed right after start must not be
           // resurrected by a CREATE_BOX completion arriving late.
           runnerReported: true,
         }),
+      }),
+    )
+  })
+
+  it('clears the classification without rewriting the reason when the report omits it', async () => {
+    const { service, updateWhere } = makeLifecycleService({
+      failureCode: 'image_pull_failed',
+      errorReason:
+        "Failed to pull image 'docker.io/library/alpine:latest': registry-1.docker.io has no such image (MANIFEST_UNKNOWN).",
+    })
+
+    await service.updateState('box-1', BoxState.ERROR)
+
+    expect(updateWhere).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({
+        updateData: { state: BoxState.ERROR, failureCode: null, runnerReported: true, recoverable: false },
       }),
     )
   })
@@ -614,15 +635,37 @@ describe('BoxService inbound defaults', () => {
     return { service, boxRepository, runnerService, warmPoolService }
   }
 
-  it('defers commercial reads and persists speculative creation as pending admission', async () => {
+  it.each([
+    ['a requested name', 'duplicate', 409, 'already_exists'],
+    ['an exhausted generated name', undefined, 503, 'upstream_unavailable'],
+  ])('classifies a unique-name collision for %s', async (_reason, name, status, code) => {
     const { service, boxRepository } = makeCreateService()
-    const organizationBoxLimits = (service as any).organizationBoxLimits
-    const work = {
-      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
-      resourceLimits: new Promise<any>(() => undefined),
+    boxRepository.insert.mockRejectedValue(
+      Object.assign(new Error('duplicate box name'), {
+        code: '23505',
+        constraint: 'box_organizationId_name_unique',
+      }),
+    )
+
+    expect(await boxApiFailure(service.create({ name, image: 'alpine' }, activeOrg, Context.user()))).toMatchObject({
+      status,
+      response: { code },
+    })
+  })
+
+  function pendingAdmission() {
+    return {
+      maxCreatedBoxes: new Promise<never>(() => undefined),
+      resourceLimits: new Promise<never>(() => undefined),
       persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn(),
     }
+  }
+
+  it('defers commercial reads and persists speculative creation as pending admission', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const organizationBoxLimits = service['organizationBoxLimits']
+    const work = pendingAdmission()
 
     await service.create(
       { name: 'speculative-box', image: 'quay.io/acme/app:v1' } as any,
@@ -639,52 +682,18 @@ describe('BoxService inbound defaults', () => {
     )
   })
 
-  it('rejects a speculative create past the kernel cpu limit before persisting', async () => {
-    const { service, boxRepository } = makeCreateService()
-    const work = {
-      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
-      resourceLimits: new Promise<any>(() => undefined),
-      persistedAdmission: BoxCreationAdmission.PENDING,
-      done: jest.fn(),
-    }
-
-    // The Commerce-resolved ceilings stay in finalize, but the guest kernel
-    // limit is a constant: it must deny the request before anything persists.
-    await expect(
-      service.create(
-        { name: 'speculative-box', cpu: 999, image: 'quay.io/acme/app:v1' } as any,
-        { id: 'org-1' } as any,
-        Context.user(),
-        { speculativeAdmission: work },
-      ),
-    ).rejects.toBeInstanceOf(PerBoxResourceLimitExceededError)
-    expect(boxRepository.insert).not.toHaveBeenCalled()
-  })
-
-  it('rejects a speculative create past the platform memory and disk limits before persisting', async () => {
-    const { service, boxRepository } = makeCreateService()
-    const work = {
-      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
-      resourceLimits: new Promise<any>(() => undefined),
-      persistedAdmission: BoxCreationAdmission.PENDING,
-      done: jest.fn(),
-    }
-
-    for (const absurd of [
-      { name: 'speculative-mem', memory: 999999, disk: undefined },
-      { name: 'speculative-disk', memory: undefined, disk: 999999 },
-    ]) {
+  it.each([{ cpu: 999 }, { memory: 999999 }, { disk: 999999 }])(
+    'rejects speculative creation above the platform limit %p before persisting',
+    async (size) => {
+      const { service, boxRepository } = makeCreateService()
       await expect(
-        service.create(
-          { name: absurd.name, memory: absurd.memory, disk: absurd.disk, image: 'quay.io/acme/app:v1' } as any,
-          { id: 'org-1' } as any,
-          Context.user(),
-          { speculativeAdmission: work },
-        ),
-      ).rejects.toBeInstanceOf(PerBoxResourceLimitExceededError)
+        service.create({ name: 'speculative-box', image: 'quay.io/acme/app:v1', ...size }, activeOrg, Context.user(), {
+          speculativeAdmission: pendingAdmission(),
+        }),
+      ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
       expect(boxRepository.insert).not.toHaveBeenCalled()
-    }
-  })
+    },
+  )
 
   it('rejects a speculative warm-pool claim past quota before mutating the shared box', async () => {
     const poolBox = {
@@ -733,7 +742,7 @@ describe('BoxService inbound defaults', () => {
     expect(boxRepository.update).not.toHaveBeenCalled()
   })
 
-  it.each([true, false])('waits for a warm policy before claiming the Box (ack=%s)', async (ack) => {
+  it.each([true, false])('claims pending ownership before applying the warm policy (ack=%s)', async (ack) => {
     const runner = { id: 'runner-1', apiVersion: '2', capabilities: ['extended-outbound'] }
     const { service, warmPoolService, boxRepository } = makeCreateService({
       runnerService: { findOne: jest.fn().mockResolvedValue(runner) },
@@ -743,9 +752,6 @@ describe('BoxService inbound defaults', () => {
       redis: { exists: jest.fn().mockResolvedValue(0) },
       boxLookupCacheInvalidationService: { invalidate: jest.fn(), invalidateOrgId: jest.fn() },
     })
-    const stamp = new Date()
-    const retirePolicy = jest.fn().mockResolvedValue(undefined)
-    Object.assign(warmPoolService, { reservePolicy: jest.fn().mockResolvedValue(stamp), retirePolicy })
     warmPoolService.fetchWarmPoolBox.mockResolvedValue({
       id: 'pool-1',
       runnerId: runner.id,
@@ -779,19 +785,23 @@ describe('BoxService inbound defaults', () => {
         allow_net: [],
         deny_net: ['example.org:443'],
       })
-      expect(boxRepository.update).not.toHaveBeenCalled()
+      expect(boxRepository.update.mock.calls[0][1]).toMatchObject({
+        updateData: { organizationId: 'org-1', inboundEnabled: false, creationAdmission: BoxCreationAdmission.PENDING },
+        whereLifecycle: { runnerId: runner.id },
+      })
+      expect(boxRepository.updateWhere).not.toHaveBeenCalled()
       release()
       if (ack) {
         await create
-        expect(boxRepository.update.mock.calls[0][1]).toMatchObject({
-          updateData: { outboundDenyNet: ['example.org:443'], warmPolicyClaimedAt: null },
-          whereLifecycle: { runnerId: runner.id, policyStamp: stamp },
+        expect(boxRepository.updateWhere.mock.calls[0][1].updateData).toMatchObject({
+          outboundDenyNet: ['example.org:443'],
+          creationAdmission: BoxCreationAdmission.ADMITTED,
         })
-        expect(retirePolicy).not.toHaveBeenCalled()
       } else {
         await expect(create).rejects.toThrow('missing acknowledgment')
-        expect(boxRepository.update).not.toHaveBeenCalled()
-        expect(retirePolicy).toHaveBeenCalledWith('pool-1', runner.id, stamp)
+        expect(boxRepository.updateWhere.mock.calls[0][1].updateData.creationAdmission).toBe(
+          BoxCreationAdmission.REJECTED,
+        )
       }
       expect(put).toHaveBeenCalledTimes(1)
     } finally {
@@ -1083,7 +1093,7 @@ describe('BoxService inbound defaults', () => {
         try {
           await expect(
             f.service.create({ name: 'refused', secrets }, activeOrg, Context.user(), { createdBy: 'user' }),
-          ).rejects.toMatchObject({ status: 503, response: { code: 'secret_store_unavailable' } })
+          ).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
           expect(f.persist).not.toHaveBeenCalled()
           expect(f.events.emitAsync).not.toHaveBeenCalled()
         } finally {
@@ -1384,9 +1394,13 @@ describe('BoxService inbound defaults', () => {
           nestedVirtualizationSingleflight: new Singleflight(),
         })
         const { service, boxRepository } = makeCreateService({ organizationService })
-        await expect(
-          service.create({ name: 'missing-policy', image: 'alpine' } as any, { id: 'org-1' } as any, Context.user()),
-        ).rejects.toThrow(failure instanceof Error ? failure : /Organization.*not found/)
+        const creating = service.create(
+          { name: 'missing-policy', image: 'alpine' },
+          { id: 'org-1' } as Organization,
+          Context.user(),
+        )
+        if (failure) await expect(creating).rejects.toBe(failure)
+        else await expect(creating).rejects.toMatchObject({ status: 500, response: { code: 'internal' } })
         expect(boxRepository.insert).not.toHaveBeenCalled()
       },
     )
@@ -1972,9 +1986,10 @@ describe('BoxService inbound defaults', () => {
       const { service, boxRepository } = makeCreateService()
       const input = { image: 'base', secrets: [{ name: 'key', value: 'token', hosts: ['api.example.com'], headers }] }
       const dto = path === 'rest' ? createBoxToCreateBox(plainToInstance(RestCreateBoxDto, input) as any) : input
-      await expect(service.create(dto as any, { id: 'org-1' } as any, Context.user())).rejects.toBeInstanceOf(
-        BadRequestError,
-      )
+      await expect(service.create(dto as CreateBoxDto, activeOrg, Context.user())).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'invalid_argument' },
+      })
       expect(boxRepository.insert).not.toHaveBeenCalled()
     })
 
@@ -1992,9 +2007,10 @@ describe('BoxService inbound defaults', () => {
         ],
       }
       const dto = path === 'rest' ? createBoxToCreateBox(plainToInstance(RestCreateBoxDto, input) as any) : input
-      await expect(service.create(dto as any, { id: 'org-1' } as any, Context.user())).rejects.toBeInstanceOf(
-        BadRequestError,
-      )
+      await expect(service.create(dto as CreateBoxDto, activeOrg, Context.user())).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'invalid_argument' },
+      })
       expect(boxRepository.insert).not.toHaveBeenCalled()
     })
 
@@ -2032,7 +2048,7 @@ describe('BoxService inbound defaults', () => {
     } catch (caught) {
       error = caught
     }
-    expect(error).toBeInstanceOf(BadRequestError)
+    expect(error).toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
     expect(String(error)).not.toContain('test-value')
     expect(boxRepository.insert).not.toHaveBeenCalled()
   })
@@ -2060,7 +2076,7 @@ describe('BoxService inbound defaults', () => {
         { id: 'org-1' } as any,
         Context.user(),
       ),
-    ).rejects.toBeInstanceOf(BadRequestError)
+    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
   })
 
   it.each([
@@ -2099,7 +2115,7 @@ describe('BoxService inbound defaults', () => {
     const { service } = makeCreateService()
     await expect(
       service.create({ name: 'secret-box', image: 'base', secrets } as any, { id: 'org-1' } as any, Context.user()),
-    ).rejects.toBeInstanceOf(BadRequestError)
+    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
   })
 
   it.each([
@@ -2499,7 +2515,10 @@ describe('BoxService runner assignment', () => {
   function makeAssignment() {
     const runner = { id: 'runner-1', draining: false, state: RunnerState.READY }
     const boxRepository = { insert: jest.fn(async (box: any) => box) } as any
-    const runnerService = { getRandomAvailableRunner: jest.fn().mockResolvedValue(runner) }
+    // The real selection over the candidate query: an empty answer carries the
+    // refusal the Runner service gives it, not one the test names.
+    const candidates = jest.fn().mockResolvedValue([runner])
+    const runnerService = Object.assign(Object.create(RunnerService.prototype), { findAvailableRunners: candidates })
     // Wired even though assignment no longer reaches for it: a fixture that
     // omits a collaborator the code under test could use cannot tell an
     // unlocked assignment from a mis-assembled one.
@@ -2518,18 +2537,15 @@ describe('BoxService runner assignment', () => {
       const box = { id: name, runnerId: undefined as string | undefined, privileged }
       return (service as any).persistOnAvailableRunner(box, { regions: ['us'] }, () => boxRepository.insert(box))
     }
-    return { assign, boxRepository, runnerService, dataSource }
+    return { assign, boxRepository, runnerService, candidates, dataSource }
   }
 
   it('requires runner privilege support when assigning a privileged Box', async () => {
-    const { assign, runnerService } = makeAssignment()
+    const { assign, candidates } = makeAssignment()
 
     await assign('docker-box', true)
 
-    expect(runnerService.getRandomAvailableRunner).toHaveBeenCalledWith({
-      regions: ['us'],
-      requiresPrivileged: true,
-    })
+    expect(candidates).toHaveBeenCalledWith({ regions: ['us'], requiresPrivileged: true })
   })
 
   it('commits the box on the chosen runner without locking its row', async () => {
@@ -2546,13 +2562,14 @@ describe('BoxService runner assignment', () => {
     expect(dataSource.transaction).not.toHaveBeenCalled()
   })
 
-  it('leaves an empty candidate set as the 400 it already is', async () => {
-    const { assign, boxRepository, runnerService } = makeAssignment()
-    runnerService.getRandomAvailableRunner.mockRejectedValue(new BadRequestError('No available runners'))
+  it('inserts no Box and answers 503 when no runner can take it', async () => {
+    const { assign, boxRepository, candidates } = makeAssignment()
+    candidates.mockResolvedValue([])
 
-    // Nothing in that region and class can take this box. With no contention
-    // left to mistake it for, there is no retryable reading of this failure.
-    await expect(assign()).rejects.toMatchObject({ status: 400, message: 'No available runners' })
+    await expect(assign()).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable', message: NO_AVAILABLE_RUNNERS },
+    })
     expect(boxRepository.insert).not.toHaveBeenCalled()
   })
 })
@@ -2754,6 +2771,83 @@ describe('BoxService started exec admission snapshot', () => {
 
     await expect(service.findStartedExecAdmissionById('box-1', 'org-1')).resolves.toBeNull()
     expect(create).not.toHaveBeenCalled()
+  })
+})
+
+describe('BoxService lifecycle errors', () => {
+  const box = { ...stoppedBox, organizationId: activeOrg.id, region: 'us' }
+  const failedDeletion = { ...box, state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED }
+  const ctx = Context.user()
+
+  function serviceFor(selected: object, deletionJob: { status: JobStatus; errorMessage?: string } | null = null) {
+    const { service, boxRepository } = makeService()
+    boxRepository.findOne = jest.fn().mockResolvedValue(selected)
+    boxRepository.findWithCheckpointState = jest.fn().mockResolvedValue({ box: selected })
+    Object.assign(service, {
+      regionService: { findOne: async () => ({ id: box.region }) },
+      jobRepository: { findOne: async () => deletionJob },
+    })
+    return service
+  }
+
+  // `requestDestroy` keeps the cause of the earlier failure on the row, so a
+  // deletion still in progress carries e.g. a start error: only the latest
+  // deletion job tells it from a failed one.
+  it.each([
+    [
+      'a start error and no deletion job',
+      { failureCode: 'engine_unavailable', errorReason: 'Runner never answered' },
+      null,
+    ],
+    [
+      'a cancelled checkpoint and a running deletion job',
+      { failureCode: null, errorReason: CHECKPOINT_CANCELLED_FOR_DELETION },
+      { status: JobStatus.IN_PROGRESS },
+    ],
+  ])('reports a Box still being deleted after %s as in progress', async (_earlier, failure, deletionJob) => {
+    const service = serviceFor({ ...failedDeletion, ...failure }, deletionJob)
+    await expect(service.findOneByIdOrName(box.id, activeOrg.id)).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'invalid_state', boxId: box.id },
+    })
+  })
+
+  it.each([true, false])('reports a failed deletion with its job and cause when pending=%s', async (pending) => {
+    const errorMessage = JSON.stringify({
+      errorReason: 'Runner closed',
+      code: 'engine_unavailable',
+      recoverable: true,
+    })
+    const service = serviceFor(
+      {
+        ...failedDeletion,
+        pending,
+        recoverable: !pending,
+        failureCode: pending ? 'image_pull_failed' : 'engine_unavailable',
+      },
+      { status: JobStatus.FAILED, errorMessage },
+    )
+    const request = pending
+      ? service.destroy(box.id, activeOrg.id, ctx, 'id')
+      : service.findOneByIdOrName(box.id, activeOrg.id)
+    await expect(request).rejects.toMatchObject({
+      status: 503,
+      response: {
+        code: 'engine_unavailable',
+        boxId: box.id,
+        jobStatus: 'FAILED',
+        recoverable: true,
+        message: expect.stringContaining('deletion failed'),
+      },
+    })
+  })
+
+  it('answers a destroyed Box as not found, whatever its deletion job says', async () => {
+    const service = serviceFor({ ...box, state: BoxState.DESTROYED }, { status: JobStatus.FAILED })
+    expect(await boxApiFailure(service.destroy(box.id, activeOrg.id, ctx, 'id'))).toMatchObject({
+      status: 404,
+      response: { code: 'not_found' },
+    })
   })
 })
 

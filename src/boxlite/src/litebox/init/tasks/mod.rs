@@ -37,6 +37,7 @@ mod guest_rootfs;
 mod port_publish;
 mod vmm_attach;
 mod vmm_spawn;
+pub(in crate::litebox) use vmm_spawn::build_network_backend;
 
 use super::types::InitPipelineContext;
 use crate::runtime::id::BoxID;

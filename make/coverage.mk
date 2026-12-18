@@ -100,7 +100,9 @@ GO_SDK_COVERAGE_TAGS ?= boxlite_runner
 
 # These tests need a real local runtime. CI defers them until KVM is available.
 GO_SDK_KVM_TESTS := ^Test(NestedVirtualizationCreate(Authorization|PersistsAcrossRuntimeReopen)|SSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot)$$
-GO_RUNNER_KVM_TESTS := ^Test(Codex(RecoveryConflictKeepsOriginalBox|RecoveryPreservesBoxOnReceiptFailure|DestroyRemovesNativeReceipt|ReceiptFailureRollsBackBeforeReplay|ReceiptFailedRemovalBlocksReplay)|NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM)$$
+GO_RUNNER_RUNTIME_TESTS := EmptyInventoryClearsPreviousAllocation|CollectorKeepsLastAllocationWhenRuntimeCloses|InspectRunnerServicesTracksRuntimeHealth|Heartbeat(IncludesMetricsForHealthyRuntime|ReportsRuntimeFailureWithoutMetricsAndRetries)|GetBoxInfoDistinguishesMissingBoxFromUnavailableRuntime
+GO_RUNNER_LIFECYCLE_TESTS := Integration(BoxLifecycle|UploadOverwrite)HTTP|RunnerClientAdapterLifecycle|RunnerStartupWithEmptyRuntime
+GO_RUNNER_KVM_TESTS := ^Test(Codex(RecoveryConflictKeepsOriginalBox|RecoveryPreservesBoxOnReceiptFailure|DestroyRemovesNativeReceipt|ReceiptFailureRollsBackBeforeReplay|ReceiptFailedRemovalBlocksReplay)|NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM|$(GO_RUNNER_RUNTIME_TESTS)|$(GO_RUNNER_LIFECYCLE_TESTS))$$
 # Go's reports include every package, including packages with no tests.
 coverage\:go:
 ifeq ($(GO_TEST_ARCHIVE_READY),1)
@@ -128,7 +130,9 @@ _coverage-go-kvm:
 	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test,boxlite_runner,boxlite_ssh_usage_test -covermode=atomic -coverpkg=./... \
 		-coverprofile="$(PROJECT_ROOT)/target/coverage/go-sdk-kvm.out" -run '$(GO_SDK_KVM_TESTS)' .
 	@cd apps/runner && $(GO_DEV_ENV) GOFLAGS=-tags=$(GO_DEV_TAGS),boxlite_runner go test -count=1 -covermode=atomic -coverpkg=./... \
-		-coverprofile="$(PROJECT_ROOT)/target/coverage/runner-kvm.out" -run '$(GO_RUNNER_KVM_TESTS)' ./cmd/runner ./pkg/boxlite
+		-coverprofile="$(PROJECT_ROOT)/target/coverage/runner-kvm.out" -run '$(GO_RUNNER_KVM_TESTS)' \
+		./cmd/runner ./pkg/boxlite ./internal/metrics ./pkg/runner ./pkg/runner/v2/healthcheck ./pkg/services \
+		./pkg/api/controllers ./pkg/backend
 	@set -e; for module in go-sdk runner; do \
 		full="$(PROJECT_ROOT)/target/coverage/$$module.out"; focused="$(PROJECT_ROOT)/target/coverage/$$module-kvm.out"; \
 		test "$$(head -n 1 "$$full")" = 'mode: atomic' && test "$$(head -n 1 "$$focused")" = 'mode: atomic' || exit 1; \

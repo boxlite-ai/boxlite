@@ -220,7 +220,7 @@ describe('audit refinement contracts', () => {
       Object.assign(domains, {
         dataSource: { transaction: (work: (manager: unknown) => Promise<unknown>) => work({ query }) },
         fullHostname: (DomainService.prototype as any).fullHostname,
-        assertManagedDomain: (DomainService.prototype as any).assertManagedDomain,
+        lockMovableDomain: DomainService.prototype['lockMovableDomain'],
       })
       domains.unbind = DomainService.prototype.unbind
       const res = await fetch(base + path + '/HELLO.example.test./target', { method: 'DELETE' })

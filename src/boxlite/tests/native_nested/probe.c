@@ -1,0 +1,50 @@
+// Run the same KVM smoke probe as the host, this time inside the OCI workload.
+#include <cpuid.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <termios.h>
+
+int boxlite_kvm_smoke_test(int kvm_fd);
+
+int main(int argc, char **argv) {
+    if (getpid() == 1 && argc == 1) {
+        mkdir("/sys", 0755);
+        if (mount("sysfs", "/sys", "sysfs", 0, NULL)) return 4;
+        FILE *online = fopen("/sys/devices/system/cpu/online", "r");
+        char cpus[32];
+        if (!online || !fgets(cpus, sizeof(cpus), online) || strcmp(cpus, "0-1\n")) return 5;
+        puts("BOXLITE_L2_LINUX_READY cpus=2");
+        fflush(stdout);
+        tcdrain(1);
+        reboot(RB_AUTOBOOT);
+        return 6;
+    }
+    if (argc != 2) return 2;
+    if (!strcmp(argv[1], "idle")) {
+        sleep(120);
+        return 0;
+    }
+    unsigned a, b, c, d;
+    int vmx = __get_cpuid(1, &a, &b, &c, &d) && (c & (1u << 5));
+    int svm = __get_cpuid(0x80000001, &a, &b, &c, &d) && (c & (1u << 2));
+    int fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    int err = errno;
+    printf("vmx=%d svm=%d kvm=%s\n", vmx, svm, fd >= 0 ? "open" : strerror(err));
+    if (!strcmp(argv[1], "off"))
+        return vmx || svm || fd >= 0 || err != ENOENT;
+    if (fd < 0 || !(vmx || svm) || ioctl(fd, KVM_GET_API_VERSION, 0) != 12)
+        return 3;
+    alarm(10);
+    int reason = boxlite_kvm_smoke_test(fd);
+    printf("KVM_RUN exit=%d\n", reason);
+    close(fd);
+    return reason != KVM_EXIT_HLT;
+}

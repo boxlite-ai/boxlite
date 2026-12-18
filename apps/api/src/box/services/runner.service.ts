@@ -14,6 +14,7 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common'
 import { supportsExtendedOutbound } from '../utils/extended-outbound'
 import { InjectRepository } from '@nestjs/typeorm'
@@ -26,7 +27,6 @@ import { Runner } from '../entities/runner.entity'
 import { CreateRunnerInternalDto } from '../dto/create-runner-internal.dto'
 import { BoxClass } from '../enums/box-class.enum'
 import { RunnerState } from '../enums/runner-state.enum'
-import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
@@ -987,7 +987,7 @@ export class RunnerService {
     const availableRunners = await this.findAvailableRunners(params)
 
     if (availableRunners.length === 0) {
-      throw new BadRequestError(NO_AVAILABLE_RUNNERS)
+      throw new ServiceUnavailableException({ message: NO_AVAILABLE_RUNNERS, code: 'upstream_unavailable' })
     }
 
     const candidates = availableRunners.sort((a, b) => (a.id < b.id ? -1 : 1))

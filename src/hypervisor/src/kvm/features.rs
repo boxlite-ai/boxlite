@@ -246,7 +246,7 @@ impl KvmVcpu {
     /// leave partial state, so the caller must discard this vCPU on error.
     pub fn set_cpu_features(&mut self, cpuid: &[X86CpuidEntry], msrs: &[X86Msr]) -> Result<()> {
         let failure = |operation, source| Error::ConfigureVcpu {
-            id: self.id,
+            id: self.fd.id,
             operation,
             source,
         };

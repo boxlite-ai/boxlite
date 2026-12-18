@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"sync"
 	"time"
@@ -22,7 +21,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
-	"github.com/boxlite-ai/common-go/pkg/utils"
 	"github.com/boxlite-ai/runner/internal/metrics"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/backend"
@@ -154,7 +152,7 @@ func (e *Executor) retryDirectReport(ctx context.Context, job *apiclient.Job, en
 	// callback: an HTTP request that already returned, or a startup sequence
 	// that has moved on, must not own the retry's lifetime.
 	ctx = trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(e.extractTraceContext(ctx, job)))
-	if err := e.updateJobStatus(ctx, job.GetId(), result.status, result.resultMetadata, result.errorMessage); err != nil {
+	if err := e.updateJobStatus(ctx, job, result.status, result.resultMetadata, result.errorMessage); err != nil {
 		e.log.ErrorContext(ctx, "Failed to retry direct job status", "job_id", job.GetId(), "error", err)
 		e.directJobCache().abandonReport(entry)
 		return
@@ -292,8 +290,7 @@ func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry 
 		return
 	}
 	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
-	// Report status to API
-	reportErr := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage)
+	reportErr := e.updateJobStatus(reportCtx, job, status, resultMetadata, errorMessage)
 	if reportErr != nil {
 		if directEntry != nil {
 			e.directJobCache().abandonReport(directEntry)
@@ -380,13 +377,13 @@ func (e *Executor) dispatchJob(ctx context.Context, job *apiclient.Job) (any, er
 }
 
 // updateJobStatus reports job completion status to the API
-func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status apiclient.JobStatus, resultMetadata any, errorMessage *string) error {
+func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, status apiclient.JobStatus, resultMetadata any, errorMessage *string) error {
 	// Create a span for the API call - otelhttp will create a child span for the HTTP request
 	tracer := otel.Tracer("runner")
 	ctx, span := tracer.Start(ctx, "update_job_status",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
-			attribute.String("job.id", jobID),
+			attribute.String("job.id", job.GetId()),
 			attribute.String("job.status", string(status)),
 		),
 	)
@@ -405,21 +402,7 @@ func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status api
 		updateStatus.SetResultMetadata(string(resultMetadataJSON))
 	}
 
-	err := utils.RetryWithExponentialBackoff(
-		ctx,
-		fmt.Sprintf("update job %s status to %s", jobID, status),
-		utils.DEFAULT_MAX_RETRIES,
-		utils.DEFAULT_BASE_DELAY,
-		utils.DEFAULT_MAX_DELAY,
-		func() error {
-			req := e.client.JobsAPI.UpdateJobStatus(ctx, jobID).UpdateJobStatus(*updateStatus)
-			_, httpResp, err := req.Execute()
-			if err != nil && httpResp != nil && httpResp.StatusCode >= http.StatusBadRequest && httpResp.StatusCode < http.StatusInternalServerError {
-				return &utils.NonRetryableError{Err: fmt.Errorf("HTTP %d: %w", httpResp.StatusCode, err)}
-			}
-			return err
-		},
-	)
+	err := e.reportJobStatus(ctx, job, updateStatus)
 
 	if err != nil {
 		span.RecordError(err)

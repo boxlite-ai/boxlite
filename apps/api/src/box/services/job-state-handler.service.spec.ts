@@ -128,7 +128,7 @@ describe('JobStateHandlerService failed pulls', () => {
     return { service, boxRepository, imagePullFailureService }
   }
 
-  const failed = (type: JobType) =>
+  const failed = (type: JobType, errorMessage = 'failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown') =>
     new Job({
       id: 'job-1',
       type,
@@ -136,7 +136,7 @@ describe('JobStateHandlerService failed pulls', () => {
       runnerId: 'runner-1',
       resourceType: ResourceType.BOX,
       resourceId: BOX.id,
-      errorMessage: 'failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown',
+      errorMessage,
     })
 
   /**
@@ -186,6 +186,7 @@ describe('JobStateHandlerService failed pulls', () => {
       expect.objectContaining({
         updateData: expect.objectContaining({
           errorReason: 'explained: failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown',
+          failureCode: 'image_pull_failed',
         }),
       }),
     )
@@ -226,6 +227,17 @@ describe('JobStateHandlerService failed pulls', () => {
 
     expect(h.imagePullFailureService.isImageRelatedFailure).toHaveBeenCalled()
     expect(imageResolver.invalidateOrganization).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [JobType.START_BOX, 'started', { recoverable: false, code: 'invalid_state' }, 'invalid_state'],
+    [JobType.STOP_BOX, 'stopped', { recoverable: true }, 'resource_exhausted'],
+    [JobType.DESTROY_BOX, 'destroyed', { recoverable: false }, null],
+  ] as const)('replaces a stale cause on failed %s', async (type, desiredState, report, failureCode) => {
+    const h = makeService()
+    h.boxRepository.findOne.mockResolvedValue({ ...BOX, desiredState, failureCode: 'image_pull_failed' })
+    await h.service.handleJobCompletion(failed(type, JSON.stringify({ errorReason: 'failed', ...report })))
+    expect(h.boxRepository.update.mock.calls[0][1].updateData.failureCode).toBe(failureCode)
   })
 
   it('leaves a failed stop alone, since stopping pulls nothing', async () => {

@@ -1,10 +1,10 @@
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 /*
  * Copyright 2026 BoxLite AI
  * SPDX-License-Identifier: AGPL-3.0
  */
 
 import { randomUUID } from 'node:crypto'
-import { setTimeout as delay } from 'node:timers/promises'
 import { DataSource, Repository } from 'typeorm'
 import { Context } from '../../common/context/context'
 import { Organization } from '../../organization/entities/organization.entity'
@@ -15,6 +15,10 @@ import { BoxService } from './box.service'
 import { AddBoxExtendedOutbound1797426000000 } from '../../migrations/pre-deploy/1797426000000-add-box-extended-outbound-migration'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { Job } from '../entities/job.entity'
+import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
+import { JobService } from './job.service'
+import { JobStateHandlerService } from './job-state-handler.service'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { Runner } from '../entities/runner.entity'
@@ -66,7 +70,7 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema: schemaName,
-      entities: [Box, BoxLastActivity, Runner, WarmPool],
+      entities: [Box, BoxLastActivity, Runner, WarmPool, Job],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,
@@ -76,11 +80,10 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
-    // Exercise the production constraint, including older claim writers
-    // that know only about the organization column.
+    await dataSource.query('CREATE TABLE tunnel (box_id varchar, revoked_at timestamptz)')
     await dataSource.transaction(async (manager) => {
       const migration = new AddBoxExtendedOutbound1797426000000()
-      await manager.query('ALTER TABLE "box" DROP COLUMN "warmPolicyClaimedAt", DROP COLUMN "outboundDenyNet"')
+      await manager.query('ALTER TABLE "box" DROP COLUMN "outboundDenyNet"')
       const runner = manager.queryRunner
       if (!runner) throw new Error('Missing transaction runner')
       await migration.up(runner)
@@ -157,6 +160,103 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     return (await boxes.save(box)).id
   }
 
+  it.each([JobType.CREATE_BOX, JobType.START_BOX])(
+    'settles %s once and rejects a conflicting reply after a new claim',
+    async (type) => {
+      const id = await insertWarmBox(0)
+      const jobs = dataSource.getRepository(Job)
+      const handler = new JobStateHandlerService(
+        repository,
+        { unlock: jest.fn().mockResolvedValue(true) } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      )
+      const callbacks = new JobService(jobs, {} as never, {} as never, handler)
+      const payload = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
+      const state = type === JobType.CREATE_BOX ? BoxState.CREATING : BoxState.STARTING
+      await boxes.update(id, { organizationId: randomUUID(), pending: true, state, outboundDenyNet: ['example.com'] })
+      const makeJob = () =>
+        new Job({
+          type,
+          status: JobStatus.IN_PROGRESS,
+          payload,
+          resourceType: ResourceType.BOX,
+          resourceId: id,
+          runnerId,
+        })
+      const job = makeJob()
+      await jobs.insert(job)
+      const done = (v: string) =>
+        callbacks.updateRunnerJobStatus(
+          job.id,
+          runnerId,
+          JobStatus.COMPLETED,
+          undefined,
+          JSON.stringify({ daemonVersion: v }),
+        )
+      // Reject the Box write after the job save. Both joined requests must see the rollback.
+      await dataSource.query(`ALTER TABLE "box" ADD CONSTRAINT reject_start CHECK (state <> 'started')`)
+      try {
+        const replies = await Promise.allSettled([done('first'), done('first')])
+        expect((await jobs.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.IN_PROGRESS)
+        expect(await boxes.findOneByOrFail({ id })).toMatchObject({ state, pending: true })
+        expect(replies).toMatchObject([
+          { status: 'rejected', reason: { constraint: 'reject_start' } },
+          { status: 'rejected', reason: { constraint: 'reject_start' } },
+        ])
+      } finally {
+        await dataSource.query('ALTER TABLE "box" DROP CONSTRAINT reject_start')
+      }
+      await done('first')
+      expect(await boxes.findOneByOrFail({ id })).toMatchObject({
+        state: BoxState.STARTED,
+        pending: false,
+        daemonVersion: 'first',
+      })
+      await boxes.update(id, { state, pending: true })
+      const next = makeJob()
+      await jobs.insert(next)
+      await done('first')
+      await expect(done('different')).rejects.toThrow()
+      expect(await boxes.findOneByOrFail({ id })).toMatchObject({ state, pending: true })
+      expect((await jobs.findOneByOrFail({ id: next.id })).status).toBe(JobStatus.IN_PROGRESS)
+      expect((await jobs.findOneByOrFail({ id: job.id })).getResultMetadata()).toEqual({ daemonVersion: 'first' })
+    },
+  )
+
+  it('cannot apply a delayed startup timeout or unlock a successor on the same Runner', async () => {
+    const id = await insertWarmBox(0)
+    const jobs = dataSource.getRepository(Job)
+    const unlock = jest.fn().mockResolvedValue(true)
+    const handler = new JobStateHandlerService(
+      repository,
+      { unlock } as never,
+      {} as never,
+      { reasonFor: async (_box: Box, reason: string) => reason } as never,
+      {} as never,
+    )
+    const input = {
+      type: JobType.START_BOX,
+      resourceType: ResourceType.BOX,
+      resourceId: id,
+      runnerId,
+      payload: JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } }),
+    }
+    const old = new Job({ ...input, status: JobStatus.FAILED, errorMessage: 'timeout', completedAt: new Date() })
+    await jobs.insert(old)
+    await boxes.update(id, {
+      organizationId: randomUUID(),
+      pending: true,
+      state: BoxState.STARTING,
+      outboundDenyNet: ['example.com'],
+    })
+    await jobs.insert(new Job({ ...input, status: JobStatus.IN_PROGRESS }))
+    await handler.handleJobCompletion(await jobs.findOneByOrFail({ id: old.id }))
+    expect(await boxes.findOneByOrFail({ id })).toMatchObject({ state: BoxState.STARTING, pending: true })
+    expect(unlock).not.toHaveBeenCalled()
+  })
+
   function fetchFor(gpu: number) {
     return service.fetchWarmPoolBox({
       ...spec,
@@ -217,11 +317,15 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
       const candidate = await boxes.findOneByOrFail({ id })
       return claims['assignWarmPoolBox'](candidate, request, owner, Context.user(), { maxCreatedBoxes }, runner)
     }
-    const put = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
+    const put = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockImplementation(async () => {
+      const row = await boxes.findOneByOrFail({ id })
+      expect(row).toMatchObject({ organizationId: owner.id, creationAdmission: 'pending', inboundEnabled: false })
+      await expect(fetchFor(0)).resolves.toBeNull()
+    })
     try {
       await expect(claim(0)).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
       expect(put).not.toHaveBeenCalled()
-      await expect(fetchFor(0)).resolves.toMatchObject({ id, warmPolicyClaimedAt: null, pending: false })
+      await expect(fetchFor(0)).resolves.toMatchObject({ id, pending: false })
       await expect(claim(1)).resolves.toMatchObject({ id, organizationId: owner.id })
       expect(put).toHaveBeenCalledTimes(1)
     } finally {
@@ -229,79 +333,33 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     }
   })
 
-  it('reserves a single policy writer and excludes the box until retirement', async () => {
-    await insertPool(0)
+  it('allows only one tenant to take pending ownership and fences later claims', async () => {
     const id = await insertWarmBox(0)
-    const results = await Promise.allSettled([service.reservePolicy(id, runnerId), service.reservePolicy(id, runnerId)])
-    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
-    const stamp = (await boxes.findOneByOrFail({ id })).warmPolicyClaimedAt
-    if (!stamp) throw new Error('Missing policy reservation')
-    await expect(fetchFor(0)).resolves.toBeNull()
-    await service.retirePolicy(id, runnerId, new Date(stamp.getTime() + 1))
-    expect((await boxes.findOneByOrFail({ id })).pending).toBe(false)
-    await service.retirePolicy(id, runnerId, stamp)
-    expect((await boxes.findOneByOrFail({ id })).desiredState).toBe(BoxDesiredState.DESTROYED)
-  })
-
-  it.each(['reserve', 'retire'])('advances updatedAt when %s waits behind a Box writer', async (operation) => {
-    const id = await insertWarmBox(0)
-    const stamp = operation === 'retire' ? await service.reservePolicy(id, runnerId) : null
-    const { write, prior } = await dataSource.transaction(async (writer) => {
-      // Force the timestamp floor even if the waiting connection runs slowly.
-      const [[row]] = await writer.query(
-        `UPDATE "${schemaName}"."box" SET "updatedAt" = clock_timestamp() + interval '1 minute'
-         WHERE id = $1 RETURNING "updatedAt"::text AS stamp`,
-        [id],
-      )
-      const write = stamp ? service.retirePolicy(id, runnerId, stamp) : service.reservePolicy(id, runnerId)
-      const deadline = Date.now() + 3000
-      while (Date.now() < deadline) {
-        const [waiter] = await writer.query(
-          'SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))',
-        )
-        if (waiter) return { write, prior: row.stamp }
-        if (await Promise.race([write.then(() => true), delay(10, false)])) break
-      }
-      throw new Error('Policy write did not wait for the Box row lock')
-    })
-    await write
-    const [result] = await dataSource.query(
-      `SELECT "updatedAt" >= $2::timestamptz + interval '1 millisecond' AS advanced
-       FROM "${schemaName}"."box" WHERE id = $1`,
-      [id, prior],
-    )
-    expect(result.advanced).toBe(true)
-  })
-
-  it('transfers the policy with ownership only once and only for the reserved runner', async () => {
-    const id = await insertWarmBox(0)
-    const policyStamp = await service.reservePolicy(id, runnerId)
-    const whereLifecycle = { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false }
-    const updateData = { organizationId: randomUUID(), outboundDenyNet: ['example.org:443'], warmPolicyClaimedAt: null }
-    const claim = (runnerId: string, stamp?: Date) =>
+    const whereLifecycle = { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false, runnerId }
+    const claim = () =>
       repository.update(id, {
         whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
-        whereLifecycle: { ...whereLifecycle, runnerId, policyStamp: stamp },
-        updateData,
+        whereLifecycle,
+        updateData: {
+          organizationId: randomUUID(),
+          creationAdmission: BoxCreationAdmission.PENDING,
+          creationAdmissionUpdatedAt: new Date(),
+        },
       })
-    await expect(boxes.update(id, { organizationId: randomUUID() })).rejects.toThrow('warm_policy_unassigned')
-    await expect(claim(runnerId)).rejects.toThrow()
-    await expect(claim(randomUUID(), policyStamp)).rejects.toThrow()
-    await expect(claim(runnerId, policyStamp)).resolves.toMatchObject(updateData)
-    await service.retirePolicy(id, runnerId, policyStamp)
-    expect(await boxes.findOneByOrFail({ id })).toMatchObject({ ...updateData, ...whereLifecycle })
-  })
-
-  it('retires an abandoned handoff after one minute without assigning the machine', async () => {
-    const id = await insertWarmBox(0)
-    await service.reservePolicy(id, runnerId)
-    await boxes.update(id, { warmPolicyClaimedAt: new Date(Date.now() - 65_000) })
-    await service.warmPoolCheck()
-    expect(await boxes.findOneByOrFail({ id })).toMatchObject({
-      desiredState: BoxDesiredState.DESTROYED,
-      pending: true,
-      organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
-    })
+    await dataSource.query('INSERT INTO tunnel VALUES ($1, NULL)', [id])
+    await expect(claim()).rejects.toThrow()
+    await dataSource.query('UPDATE tunnel SET revoked_at = now() WHERE box_id = $1', [id])
+    const results = await Promise.allSettled([claim(), claim()])
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+    const pending = await boxes.findOneByOrFail({ id })
+    expect(pending.creationAdmission).toBe(BoxCreationAdmission.PENDING)
+    await expect(
+      repository.updateWhere(id, {
+        whereCondition: { creationAdmission: BoxCreationAdmission.PENDING, creationAdmissionUpdatedAt: new Date(0) },
+        updateData: { creationAdmission: BoxCreationAdmission.ADMITTED },
+      }),
+    ).rejects.toThrow()
+    expect((await boxes.findOneByOrFail({ id })).creationAdmission).toBe(BoxCreationAdmission.PENDING)
   })
 
   it('hands over the box whose gpu count the request asked for', async () => {

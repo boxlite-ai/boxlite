@@ -3,6 +3,9 @@ use super::*;
 use crate::runtime::options::OutboundNetworkConfig;
 use serde::Deserialize;
 
+#[cfg(test)]
+pub(crate) type ReadProbe = Box<dyn FnOnce() + Send>;
+
 #[derive(Debug)]
 pub(crate) enum SaveError {
     NotApplied(BoxliteError),
@@ -122,25 +125,36 @@ impl BoxStore {
         &self,
         id: &str,
         cold_start: bool,
-    ) -> BoxliteResult<Option<String>> {
+    ) -> BoxliteResult<(BoxState, Option<String>)> {
         let conn = db_err!(self.outbound_connection())?;
-        let raw: Option<String> = db_err!(
+        #[cfg(test)]
+        if let Some(probe) = self.before_outbound_read.lock().take() {
+            probe();
+        }
+        // The saved override and run must describe the same row as the write condition.
+        let (state, raw): (String, Option<String>) = db_err!(
             conn.query_row(
-                "SELECT json -> '$.outbound_control' FROM box_state WHERE id=?1",
+                "SELECT json, json -> '$.outbound_control' FROM box_state WHERE id=?1",
                 [id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
         )?
         .ok_or_else(|| BoxliteError::NotFound(id.into()))?;
-        let Some(ref json) = raw else { return Ok(None) };
+        let state = serde_json::from_str(&state)
+            .map_err(|e| BoxliteError::Database(format!("invalid box state for {id}: {e}")))?;
+        let Some(ref json) = raw else {
+            return Ok((state, None));
+        };
         let value: Option<Control> = serde_json::from_str(json).map_err(|e| {
             BoxliteError::Database(format!("invalid outbound control for {id}: {e}"))
         })?;
-        let Some(control) = value else { return Ok(raw) };
+        let Some(control) = value else {
+            return Ok((state, raw));
+        };
         control.validate(id)?;
         if control.pending.is_none() {
-            return Ok(raw);
+            return Ok((state, raw));
         }
         if !cold_start || !control.writer_exited() {
             return Err(BoxliteError::InvalidState(format!(
@@ -157,7 +171,38 @@ impl BoxStore {
                 "outbound state changed for {id}"
             )));
         }
-        Ok(None)
+        Ok((state, None))
+    }
+
+    pub(crate) fn persist_outbound(
+        &self,
+        id: &str,
+        policy: &OutboundNetworkConfig,
+        before: &BoxState,
+        control: Option<&str>,
+    ) -> Result<(), SaveError> {
+        // save_policy drops the statement and writer before this independent read.
+        match self.save_policy(id, policy, control) {
+            Err(SaveError::Unknown(error))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && before.pid.is_some()
+                    && before.outbound_policy.as_ref() != Some(policy)
+                    && self
+                        .prepare_outbound(id, false)
+                        .is_ok_and(|(after, evidence)| {
+                            after.status == crate::runtime::types::BoxStatus::Running
+                                && after.pid == before.pid
+                                && after.started_at == before.started_at
+                                && after.outbound_policy == before.outbound_policy
+                                && evidence.as_deref() == control
+                        }) =>
+            {
+                Err(SaveError::NotApplied(BoxliteError::Database(
+                    error.to_string(),
+                )))
+            }
+            result => result,
+        }
     }
 
     pub(crate) fn save_policy(

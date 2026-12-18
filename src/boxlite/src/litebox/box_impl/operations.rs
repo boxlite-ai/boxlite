@@ -46,13 +46,18 @@ impl BoxImpl {
     where
         F: Future<Output = BoxliteResult<R>>,
     {
+        let _guard = self.enter_operation().await?;
+        operation.await
+    }
+
+    pub(super) async fn enter_operation(&self) -> BoxliteResult<OwnedLockGuard> {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
         let locker = self.runtime.lock_manager.retrieve(lock_id)?;
-        let _guard = LockGuard::new_async(locker.as_ref()).await;
+        let guard = OwnedLockGuard::new_async(locker).await;
         self.refresh_state()?;
-        operation.await
+        Ok(guard)
     }
 
     /// Bring this handle's state in line with the persisted one. The caller

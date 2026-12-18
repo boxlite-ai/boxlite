@@ -29,3 +29,7 @@ pub(crate) fn check_status(label: &str, status: i32) -> BoxliteResult<()> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/krun.rs"]
+mod tests;

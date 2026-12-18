@@ -153,7 +153,9 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
     let advanced = ctx.config.options.advanced.resolve_container_security()?;
     Ok(GuestBootstrapConfig {
         guest: GuestInitConfig {
-            volumes: if ctx.config.engine_kind == crate::vmm::VmmKind::Native {
+            volumes: if crate::vmm::VmHandle::engine_capabilities(ctx.config.engine_kind)
+                .aggregate_mounts
+            {
                 volume_mgr
                     .build_aggregate_mounts(boxlite_shared::constants::mount_tags::AGGREGATE)?
                     .guest_mounts

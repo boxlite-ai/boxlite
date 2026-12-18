@@ -20,5 +20,6 @@ pub(crate) use local_store::{
     LocalVolumeStore, ResolvedLocalMount, ResolvedLocalMountPayload, VolumeReferenceMode,
 };
 pub use share::{VolumeShare, classify_volume_share};
+pub(crate) use staging::clear_shared_staging;
 pub use staging::stage_single_file;
 pub use store::VolumeInfo;

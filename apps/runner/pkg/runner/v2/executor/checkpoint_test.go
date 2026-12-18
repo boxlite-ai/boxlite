@@ -25,9 +25,10 @@ import (
 
 type checkpointBackend struct {
 	*fakeBackend
-	capture func(context.Context, string, string, string) (checkpoint.CaptureResult, error)
-	restore func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error)
-	start   func()
+	retireErr error
+	capture   func(context.Context, string, string, string) (checkpoint.CaptureResult, error)
+	restore   func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error)
+	start     func()
 }
 
 func (b *checkpointBackend) RestoreCheckpoint(ctx context.Context, request checkpoint.RestoreRequest, attemptID string, artifacts checkpoint.Artifacts, store storage.ArchiveStore) (checkpoint.RestoreResult, error) {
@@ -39,7 +40,16 @@ func (b *checkpointBackend) RestoreCheckpoint(ctx context.Context, request check
 
 func (b *checkpointBackend) RetireCheckpointTarget(_ context.Context, target string) error {
 	b.calls.record("retire:%s", target)
-	return nil
+	return b.retireErr
+}
+
+func TestCheckpointRetirementFailurePreventsDestroy(t *testing.T) {
+	h, backend, _ := checkpointHarness(t)
+	backend.retireErr = errors.New("target retirement failed")
+	_, err := h.executor.executeJob(t.Context(), migrateJob(apiclient.JOBTYPE_DESTROY_BOX, ""))
+	if got := h.calls.snapshot(); !errors.Is(err, backend.retireErr) || !equalCalls(got, []string{"retire:" + testBoxId}) {
+		t.Fatalf("destroy calls=%v err=%v", got, err)
+	}
 }
 
 func TestCheckpointDeleteRetiresTargetBeforeNativeDestroy(t *testing.T) {

@@ -6,16 +6,51 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/cmd/runner/config"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/pkg/models/enums"
 )
+
+func TestSyncStateConversions(t *testing.T) {
+	s := &BoxSyncService{}
+	for _, tc := range []struct {
+		local  enums.BoxState
+		remote apiclient.BoxState
+	}{
+		{enums.BoxStateCreating, apiclient.BOXSTATE_CREATING},
+		{enums.BoxStateRestoring, apiclient.BOXSTATE_RESTORING},
+		{enums.BoxStateDestroyed, apiclient.BOXSTATE_DESTROYED},
+		{enums.BoxStateDestroying, apiclient.BOXSTATE_DESTROYING},
+		{enums.BoxStateStarted, apiclient.BOXSTATE_STARTED},
+		{enums.BoxStateStopped, apiclient.BOXSTATE_STOPPED},
+		{enums.BoxStateStarting, apiclient.BOXSTATE_STARTING},
+		{enums.BoxStateStopping, apiclient.BOXSTATE_STOPPING},
+		{enums.BoxStateError, apiclient.BOXSTATE_ERROR},
+		{enums.BoxStateUnknown, apiclient.BOXSTATE_UNKNOWN},
+	} {
+		if got := s.convertToApiState(tc.local); got != tc.remote {
+			t.Errorf("local %v maps to %v, want %v", tc.local, got, tc.remote)
+		}
+		if got := s.convertFromApiState(tc.remote); got != tc.local {
+			t.Errorf("remote %v maps to %v, want %v", tc.remote, got, tc.local)
+		}
+	}
+	if !s.canReport(localContainerState{state: enums.BoxStateError}, apiclient.BOXSTATE_STOPPING) {
+		t.Fatal("local failure should be reportable while stopping")
+	}
+}
 
 // boxStartedAt only converts BoxInfo's zero-value convention. The sync decision
 // interprets the result together with State from the same BoxInfo snapshot.
@@ -75,6 +110,7 @@ func TestSSHUsageReceivesOnlySuccessfulBoxSyncInventory(t *testing.T) {
 }
 
 type stubBoxReader struct {
+	lists   int
 	listErr error
 	infos   []sdkboxlite.BoxInfo
 	pending map[string]blclient.PulledImage
@@ -82,6 +118,7 @@ type stubBoxReader struct {
 }
 
 func (r *stubBoxReader) ListInfo(context.Context) ([]sdkboxlite.BoxInfo, error) {
+	r.lists++
 	return r.infos, r.listErr
 }
 
@@ -182,6 +219,108 @@ func newSyncServiceForTest(
 		log:     slog.Default(),
 		boxlite: reader,
 		client:  apiclient.NewAPIClient(config),
+	}
+}
+
+func TestSyncLoopRetriesInventoryFailuresUntilCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		reader := &stubBoxReader{listErr: errors.New("inventory unavailable")}
+		s := NewBoxSyncService(BoxSyncServiceConfig{Logger: slog.Default(), Interval: time.Minute})
+		s.boxlite = reader
+		s.StartSyncProcess(ctx)
+		synctest.Wait()
+		if reader.lists != 1 {
+			t.Fatalf("initial inventory reads = %d", reader.lists)
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		if reader.lists != 2 {
+			t.Fatalf("inventory reads after one tick and shutdown = %d, want 2", reader.lists)
+		}
+	})
+}
+
+func TestSyncInitializesAndReusesConfiguredAPIClient(t *testing.T) {
+	api := &runnerAPIStub{startedBoxes: []map[string]any{remoteBox("box", apiclient.BOXSTATE_STARTED)}}
+	server := httptest.NewServer(api.handler(t))
+	defer server.Close()
+	t.Setenv("BOXLITE_API_URL", server.URL)
+	t.Setenv("BOXLITE_RUNNER_TOKEN", "test-token")
+	t.Setenv("RUNNER_DOMAIN", "runner.test")
+	// GetConfig caches the first URL across repeated test runs.
+	cfg, err := config.GetConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := cfg.BoxliteApiUrl
+	cfg.BoxliteApiUrl = server.URL
+	t.Cleanup(func() { cfg.BoxliteApiUrl = previous })
+	s := NewBoxSyncService(BoxSyncServiceConfig{Logger: slog.Default()})
+	states, err := s.GetRemoteBoxStates(t.Context())
+	if err != nil || states["box"] != apiclient.BOXSTATE_STARTED || s.client == nil {
+		t.Fatalf("initial read: states=%v err=%v", states, err)
+	}
+	client := s.client
+	if _, err := s.GetRemoteBoxStates(t.Context()); err != nil || client != s.client {
+		t.Fatalf("client not reused: %v", err)
+	}
+}
+
+func TestPerformSyncReturnsInventoryErrors(t *testing.T) {
+	reader := &stubBoxReader{listErr: errors.New("inventory unavailable")}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	s := newSyncServiceForTest(server, reader)
+	if err := s.PerformSync(t.Context()); !errors.Is(err, reader.listErr) {
+		t.Fatalf("local inventory failure = %v", err)
+	}
+	reader.listErr = nil
+	if err := s.PerformSync(t.Context()); err == nil || !strings.Contains(err.Error(), "failed to get remote box states") {
+		t.Fatalf("remote inventory failure = %v", err)
+	}
+}
+
+func TestPerformSyncRetriesOnlyUnacknowledgedImageReports(t *testing.T) {
+	api := &runnerAPIStub{startedBoxes: []map[string]any{
+		remoteBox("retry", apiclient.BOXSTATE_STARTED), remoteBox("accepted", apiclient.BOXSTATE_STARTED),
+	}}
+	reader := &stubBoxReader{pending: make(map[string]blclient.PulledImage)}
+	for _, id := range []string{"retry", "accepted", "local-only"} {
+		reader.infos = append(reader.infos, sdkboxlite.BoxInfo{ID: id, State: sdkboxlite.StateRunning})
+		reader.pending[id] = blclient.PulledImage{Digest: id, SizeBytes: 123}
+	}
+	handler := api.handler(t)
+	puts := make(map[string]int)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			puts[r.URL.Path]++
+			if r.URL.Path == "/box/retry/state" && puts[r.URL.Path] == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	s := newSyncServiceForTest(server, reader)
+	if err := s.PerformSync(t.Context()); err != nil || !slices.Equal(reader.cleared, []string{"accepted"}) {
+		t.Fatalf("first sync: cleared=%v err=%v", reader.cleared, err)
+	}
+	if err := s.PerformSync(t.Context()); err != nil || !slices.Equal(reader.cleared, []string{"accepted", "retry"}) {
+		t.Fatalf("second sync: cleared=%v err=%v", reader.cleared, err)
+	}
+	if len(puts) != 2 || puts["/box/retry/state"] != 2 || puts["/box/accepted/state"] != 1 {
+		t.Fatalf("unexpected state updates: %v", puts)
+	}
+	if got := api.updateBodies["/box/retry/state"]["imageDigest"]; got != "retry" {
+		t.Fatalf("retried image digest = %v", got)
 	}
 }
 

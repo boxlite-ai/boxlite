@@ -11,14 +11,58 @@ import { Box } from '../../entities/box.entity'
 import { BoxRepository } from '../../repositories/box.repository'
 import { BoxState } from '../../enums/box-state.enum'
 import { getStateChangeLockKey } from '../../utils/lock-key.util'
-import { LockCode, RedisLockProvider } from '../../common/redis-lock.provider'
-import type { BoxStateRequest } from '../../events/box-state-updated.event'
+import { LockCode, RedisLockProvider, withRedisTimeout } from '../../common/redis-lock.provider'
+import type { BoxStateCause, BoxStateRequest } from '../../events/box-state-updated.event'
 
 export const SYNC_AGAIN = 'sync-again'
 export const DONT_SYNC_AGAIN = 'dont-sync-again'
 export type SyncState = typeof SYNC_AGAIN | typeof DONT_SYNC_AGAIN
 export type BoxActionResult = { syncState: SyncState; runnerApiVersion?: string }
-export type BoxActionContext = { lockCode: LockCode; request?: BoxStateRequest }
+export const SYNC_BUDGET_MS = 10_000
+export type BoxActionContext = {
+  lockCode: LockCode
+  request?: BoxStateRequest
+  leaseSignal?: AbortSignal
+  deadline?: number
+}
+
+// A paused process can lose either kind of lock before the renewal timer runs.
+export async function ownsBoxLock(
+  locks: RedisLockProvider,
+  boxId: string,
+  { lockCode, leaseSignal, deadline: dispatchDeadline }: BoxActionContext,
+  nextState?: BoxState,
+): Promise<boolean> {
+  if (leaseSignal?.aborted) return false
+  const key = getStateChangeLockKey(boxId)
+  let owner: LockCode | null
+  if (!leaseSignal && nextState && nextState !== BoxState.ERROR) {
+    owner = await locks.getCode(key)
+  } else {
+    // An in-flight runner call can fail after dispatch closes while we still own the Box.
+    const deadline = nextState === BoxState.ERROR ? undefined : dispatchDeadline
+    try {
+      const timeout = deadline === undefined ? 1_000 : Math.min(1_000, deadline - Date.now())
+      if (timeout <= 0) return false
+      owner = await withRedisTimeout(locks.getCode(key), timeout, 'Box ownership read timed out', leaseSignal)
+    } catch {
+      if (!leaseSignal?.aborted) Logger.warn(`Cannot verify lock for Box ${boxId}, skipping sync`, BoxAction.name)
+      return false
+    }
+    if (leaseSignal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return false
+  }
+  if (owner?.getCode() === lockCode.getCode()) return true
+  Logger.warn(`Box ${boxId} lock expired or changed owners, skipping sync`, BoxAction.name)
+  return false
+}
+
+export function syncErrorGuard(locks: RedisLockProvider, box: Box, context: BoxActionContext) {
+  const { id, organizationId, state, desiredState, pending } = box
+  return {
+    whereCondition: { organizationId, state, desiredState, pending },
+    ownsLock: () => ownsBoxLock(locks, id, context, BoxState.ERROR),
+  }
+}
 
 @Injectable()
 export abstract class BoxAction {
@@ -36,29 +80,10 @@ export abstract class BoxAction {
   protected async updateBoxState(
     box: Box,
     state: BoxState,
-    { lockCode, request }: BoxActionContext,
-    runnerId?: string | null | undefined,
-    errorReason?: string,
-    daemonVersion?: string,
-    recoverable?: boolean,
+    context: BoxActionContext,
+    options: { errorReason?: string; daemonVersion?: string; failureCode?: string; cause?: BoxStateCause } = {},
   ) {
-    //  check if the lock code is still valid
-    const lockKey = getStateChangeLockKey(box.id)
-    const currentLockCode = await this.redisLockProvider.getCode(lockKey)
-
-    if (currentLockCode === null) {
-      this.logger.warn(
-        `no lock code found - state update action expired - skipping - boxId: ${box.id} - state: ${state}`,
-      )
-      return
-    }
-
-    if (lockCode.getCode() !== currentLockCode.getCode()) {
-      this.logger.warn(
-        `lock code mismatch - state update action expired - skipping - boxId: ${box.id} - state: ${state}`,
-      )
-      return
-    }
+    if (!(await ownsBoxLock(this.redisLockProvider, box.id, context, state))) return
 
     if (!box.pending) {
       const err = new Error(`box ${box.id} is not in a pending state`)
@@ -66,34 +91,28 @@ export abstract class BoxAction {
       return
     }
 
-    const updateData: Partial<Box> = {
-      state,
+    const updateData: Partial<Box> = { state }
+    if (state === BoxState.ERROR) {
+      updateData.recoverable = false
+      updateData.failureCode = options.failureCode ?? null
     }
-
-    if (runnerId !== undefined) {
-      updateData.runnerId = runnerId
-    }
-
-    if (errorReason !== undefined) {
-      updateData.errorReason = errorReason
-      if (state === BoxState.ERROR) {
-        updateData.recoverable = recoverable ?? false
-      }
-    }
-
+    if (options.errorReason !== undefined) updateData.errorReason = options.errorReason
     if (box.state === BoxState.ERROR && !box.errorReason) {
       updateData.errorReason = 'Box is in error state during update'
       updateData.recoverable = false
     }
+    if (options.daemonVersion !== undefined) updateData.daemonVersion = options.daemonVersion
 
-    if (daemonVersion !== undefined) {
-      updateData.daemonVersion = daemonVersion
+    const cause = options.cause ?? context.request?.causeFor(box)
+    if (state === BoxState.ERROR) {
+      const updated = await this.boxRepository.updateWhere(box.id, {
+        ...syncErrorGuard(this.redisLockProvider, box, context),
+        updateData,
+        cause,
+      })
+      Object.assign(box, updated)
+      return
     }
-
-    if (recoverable !== undefined) {
-      updateData.recoverable = recoverable
-    }
-
-    await this.boxRepository.update(box.id, { updateData, entity: box, cause: request?.causeFor(box) })
+    await this.boxRepository.update(box.id, { updateData, entity: box, cause })
   }
 }

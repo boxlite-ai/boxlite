@@ -19,7 +19,16 @@ import {
   UseGuards,
 } from '@nestjs/common'
 import { AuthGuard } from '@nestjs/passport'
-import { ApiOAuth2, ApiTags, ApiOperation, ApiResponse, ApiParam, ApiBody, ApiBearerAuth } from '@nestjs/swagger'
+import {
+  ApiOAuth2,
+  ApiTags,
+  ApiOperation,
+  ApiResponse,
+  ApiParam,
+  ApiBody,
+  ApiBearerAuth,
+  ApiExcludeEndpoint,
+} from '@nestjs/swagger'
 import { RequiredOrganizationMemberRole } from '../decorators/required-organization-member-role.decorator'
 import { CreateOrganizationDto } from '../dto/create-organization.dto'
 import { OrganizationDto } from '../dto/organization.dto'
@@ -30,7 +39,7 @@ import { OrganizationService } from '../services/organization.service'
 import { OrganizationUserService } from '../services/organization-user.service'
 import { OrganizationInvitationService } from '../services/organization-invitation.service'
 import { AuthContext } from '../../common/decorators/auth-context.decorator'
-import { AuthContext as IAuthContext } from '../../common/interfaces/auth-context.interface'
+import { AuthContext as IAuthContext, OrganizationAuthContext } from '../../common/interfaces/auth-context.interface'
 import { SystemActionGuard } from '../../auth/system-action.guard'
 import { RequiredApiRole, RequiredSystemRole } from '../../common/decorators/required-role.decorator'
 import { SystemRole } from '../../user/enums/system-role.enum'
@@ -335,6 +344,18 @@ export class OrganizationController {
     }
 
     return this.toOrganizationDto(organization)
+  }
+
+  @Get('/:organizationId/referrals/count')
+  @ApiExcludeEndpoint()
+  @UseGuards(AuthGuard('jwt'), AuthenticatedRateLimitGuard, OrganizationActionGuard)
+  @RequiredOrganizationMemberRole(OrganizationMemberRole.OWNER)
+  async getReferralCount(@AuthContext() actor: OrganizationAuthContext): Promise<{ count: number }> {
+    const organizationId = actor.organization.id
+    // The guard caches memberships and exempts system administrators.
+    const member = await this.organizationUserService.findOne(organizationId, actor.userId)
+    if (member?.role !== OrganizationMemberRole.OWNER) throw new ForbiddenException('Organization owner required')
+    return { count: await this.organizationService.countReferredOrganizations(organizationId) }
   }
 
   @Delete('/:organizationId')

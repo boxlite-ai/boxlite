@@ -150,7 +150,7 @@ function Billing() {
               <PlanSection onViewPlans={() => setTab('plans')} />
             </div>
           </TabsContent>
-          <TabsContent value="plans">
+          <TabsContent value="plans" className="focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
             <div className={TAB_PANE}>
               <PlansSection />
             </div>

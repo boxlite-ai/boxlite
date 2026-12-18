@@ -54,8 +54,19 @@ Structured network configuration for outbound connectivity.
 **Notes:**
 - `"enabled"` gives the guest outbound connectivity.
 - `"disabled"` removes the guest network interface entirely.
-- Empty or omitted `allow_net` permits destinations outside `deny_net`.
-- An explicit denial takes precedence over an allow or a secret grant. Each list accepts up to 64 entries.
+- For local Rust, Serve and Cloud, an empty or omitted `allow_net` permits destinations
+  subject to the existing network restrictions and `deny_net`. Denials take
+  precedence, including on TLS connections eligible for secret injection.
+- Each list accepts up to 64 rules. Addresses, prefixes, ASCII hostnames and
+  subdomain wildcards can specify a port from 1 to 65535, for example
+  `example.org:8443` or `[2001:db8::1]:443`. IPv6 syntax alone does not
+  enable IPv6 networking.
+- A bare hostname allows HTTP on port 80 and TLS on 443. A name denial
+  applies to all ports unless qualified. UDP has no name evidence and is
+  blocked where a name denial applies.
+- Restart and import retain the meaning of historical rules. Deliberately
+  resubmitting an old hostname with a port makes the port effective.
+  See [local replacement and inspection](../guides/networking.md#local-rust-destination-rules).
 
 **Traffic matching**
 
@@ -85,8 +96,8 @@ Structured network configuration for outbound connectivity.
   **connects**, not when it looks the name up. A denied name previously
   resolved to `0.0.0.0`, so code that detected the block by inspecting a
   lookup result must check for a failed connection instead.
-- A host named by `secrets` below is reachable on port 443 without an
-  `allow_net` rule of its own. Injection runs in front of the allowlist, and
+- A host named by `secrets` below is eligible for TLS on port 443 without an
+  `allow_net` rule of its own unless denied. Injection is restricted to TLS, and
   the connection is dialed by name like any hostname rule, so the guest cannot
   steer it elsewhere by choosing an address. Under a non-empty `allow_net` that
   dial also refuses an answer in a private, loopback or CGNAT range unless an

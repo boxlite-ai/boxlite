@@ -8,6 +8,10 @@ import { billingAdmission } from './billing-admission'
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
 import {
+  BadGatewayException,
+  BadRequestException,
+  HttpException,
+  InternalServerErrorException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -32,7 +36,7 @@ import { BoxPublicStatus, publicBoxStatus } from '../utils/box-public-status'
 import { reportedBoxState } from '../utils/box-state.util'
 import { boxExecSnapshotConfig } from '../../config/configuration'
 import { Box } from '../entities/box.entity'
-import { persistWithGeneratedBoxName } from '../utils/box-name-generator'
+import { isBoxNameConflict, persistWithGeneratedBoxName } from '../utils/box-name-generator'
 import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { boxVolumeForDispatch } from '../utils/box-volume.util'
 import { isFilestoreVolume } from '../entities/volume.entity'
@@ -50,6 +54,7 @@ import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/chec
 import { GetRunnerParams, RunnerService } from './runner.service'
 import { BoxExitCodeService } from './box-exit-code.service'
 import { BoxError } from '../../exceptions/box-error.exception'
+import { BoxReadinessError, type BoxFailure } from '../errors/box-readiness.error'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
@@ -144,6 +149,7 @@ import {
 } from '../utils/extended-outbound'
 import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
+import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 import {
   AUTO_DELETE_DISABLED,
   AUTO_STOP_DISABLED,
@@ -193,6 +199,12 @@ export type BoxCreationOptions = {
 
 export type ProxyAdmission = (box: Box, boxId: string) => void
 
+function invalidSecretConfig(secret: BoxSecret, message: string) {
+  return secret.secretId
+    ? new BadGatewayException({ message, code: 'upstream_unavailable' })
+    : new BadRequestException({ message, code: 'invalid_argument' })
+}
+
 export function validateSecrets(secrets: BoxSecret[] | undefined): void {
   const forbidden = new Set([
     'host',
@@ -217,32 +229,38 @@ export function validateSecrets(secrets: BoxSecret[] | undefined): void {
 
   for (const secret of secrets ?? []) {
     if (!secret.hosts?.length || secret.hosts.some((host) => !host)) {
-      throw new BadRequestError(`Secret ${secret.name} must list non-empty hosts`)
+      throw invalidSecretConfig(secret, `Secret ${secret.name} must list non-empty hosts`)
     }
     const headers = secret.headers
     if (!headers || typeof headers !== 'object' || Array.isArray(headers) || Object.keys(headers).length === 0) {
-      throw new BadRequestError(`secret ${JSON.stringify(secret.name)} has no headers; recreate the box with headers`)
+      throw invalidSecretConfig(
+        secret,
+        `secret ${JSON.stringify(secret.name)} has no headers; recreate the box with headers`,
+      )
     }
     if (!secret.secretId && (typeof secret.value !== 'string' || controls.test(secret.value))) {
-      throw new BadRequestError(`Secret ${secret.name} has an invalid header value`)
+      throw invalidSecretConfig(secret, `Secret ${secret.name} has an invalid header value`)
     }
     const ownHeaders = new Set<string>()
     const hosts = new Set(secret.hosts.map((value) => value.toLowerCase()))
     for (const [header, template] of Object.entries(headers)) {
       const normalizedHeader = header.toLowerCase()
       if (!token.test(header) || forbidden.has(normalizedHeader) || ownHeaders.has(normalizedHeader)) {
-        throw new BadRequestError(`Secret ${secret.name} has an invalid or duplicate header name`)
+        throw invalidSecretConfig(secret, `Secret ${secret.name} has an invalid or duplicate header name`)
       }
       ownHeaders.add(normalizedHeader)
       // Check template and value separately: braces in the value are literal,
       // and rendering cannot introduce a control byte absent from both inputs.
       if (typeof template !== 'string' || !/^[^{}]*\{value\}[^{}]*$/.test(template) || controls.test(template)) {
-        throw new BadRequestError(`Secret ${secret.name} has an invalid header template`)
+        throw invalidSecretConfig(secret, `Secret ${secret.name} has an invalid header template`)
       }
       for (const host of hosts) {
         const key = `${host}\0${normalizedHeader}`
         if (seen.has(key)) {
-          throw new BadRequestError(`Conflicting secrets on host ${host} for header ${header}`)
+          throw new BadRequestException({
+            message: `Conflicting secrets on host ${host} for header ${header}`,
+            code: 'invalid_argument',
+          })
         }
         seen.add(key)
       }
@@ -332,10 +350,60 @@ export class BoxService {
     return persist(runner)
   }
 
+  private assertLifecycleStatesValid(box: Box): void {
+    if (!Object.values(BoxState).includes(box.state) || !Object.values(BoxDesiredState).includes(box.desiredState)) {
+      throw new InternalServerErrorException('Box has an invalid stored lifecycle state')
+    }
+  }
+
   private assertBoxNotErrored(box: Box): void {
     if (box.state === BoxState.ERROR) {
-      throw new BoxError('Box is in an errored state')
+      throw new BoxReadinessError(box, box.id)
     }
+  }
+
+  /** A Box stays while the deletion it waits for is retried: one that failed, or one that cancelled a checkpoint. */
+  private deletionPending(box: Partial<Pick<Box, 'state' | 'desiredState'>>): boolean {
+    return box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED
+  }
+
+  /**
+   * The refusal for a Box that failed. `requestDestroy` leaves the cause of an
+   * earlier failure on the row, so a deletion in progress still carries e.g. a
+   * start error: the status of the Box's latest deletion job alone says whether
+   * the deletion itself failed. Until a deletion job has failed, the Box is
+   * reported as being deleted.
+   */
+  async readinessError(
+    box: BoxFailure & Pick<Box, 'id'> & Partial<Pick<Box, 'state' | 'desiredState'>>,
+    message?: string,
+  ): Promise<HttpException> {
+    if (!this.deletionPending(box)) return new BoxReadinessError(box, box.id, message)
+    const job = await this.jobRepository.findOne({
+      where: { resourceType: ResourceType.BOX, resourceId: box.id, type: JobType.DESTROY_BOX },
+      order: { createdAt: 'DESC' },
+    })
+    if (job?.status !== JobStatus.FAILED) {
+      return new ConflictException({ message: `Box ${box.id} is being deleted`, code: 'invalid_state', boxId: box.id })
+    }
+    // The job can finish before reconciliation replaces the previous failure on the Box.
+    const failure = job.errorMessage ? sanitizeBoxError(job.errorMessage) : undefined
+    const engineFailure = (failure ? failure.code : box.failureCode) === 'engine_unavailable'
+    return new BoxReadinessError(
+      {
+        failureCode: engineFailure ? 'engine_unavailable' : 'internal',
+        errorReason: failure?.errorReason,
+        recoverable: failure?.recoverable,
+      },
+      box.id,
+      message ?? 'Box deletion failed',
+      job.status,
+    )
+  }
+
+  /** Refuses a Box whose deletion is still due or failed; a caller who must not learn that reads the row without this check and hides the Box first. */
+  async assertDeletionNotFailed(box: Box): Promise<void> {
+    if (this.deletionPending(box)) throw await this.readinessError(box)
   }
 
   async createForWarmPool(warmPoolItem: WarmPool): Promise<Box> {
@@ -398,7 +466,9 @@ export class BoxService {
       : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
-    const limitsPromise = speculative ? Promise.resolve(null) : this.organizationBoxLimits.resolve(organization)
+    const limitsPromise = speculative
+      ? Promise.resolve(null)
+      : this.organizationBoxLimits.resolve(organization, { forCreation: true })
     const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
       nestedPromise,
@@ -542,16 +612,24 @@ export class BoxService {
             extended && warmPoolBox?.runnerId ? await this.runnerService.findOne(warmPoolBox.runnerId) : undefined
           if (warmPoolBox && (!extended || (policyRunner && supportsExtendedOutbound(policyRunner)))) {
             checkBillingAdmission()
-            const claimed = await this.assignWarmPoolBox(
-              warmPoolBox,
-              createBoxDto,
-              organization,
-              ctx,
-              resolvedOptions,
-              policyRunner ?? undefined,
-            )
-            if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
-            return claimed
+            try {
+              const claimed = await this.assignWarmPoolBox(
+                warmPoolBox,
+                createBoxDto,
+                organization,
+                ctx,
+                resolvedOptions,
+                policyRunner ?? undefined,
+              )
+              if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
+              return claimed
+            } catch (error) {
+              if (!(error instanceof BoxConflictError || error instanceof NotFoundException)) throw error
+              throw new ServiceUnavailableException({
+                message: 'Warm pool Box is unavailable',
+                code: 'upstream_unavailable',
+              })
+            }
           }
         }
       }
@@ -693,12 +771,14 @@ export class BoxService {
       return this.toBoxDto(insertedBox, { lastActivityAt: insertedBox.updatedAt, preparingImage: false })
     } catch (error) {
       if (error.code === 'BS001') throw new ConflictException('Referenced secret is being deleted or has been deleted')
+      if (createBoxDto.name && isBoxNameConflict(error)) {
+        throw new ConflictException({
+          message: `Box with name ${createBoxDto.name} already exists`,
+          code: 'already_exists',
+        })
+      }
       if (error.code === '23505') {
-        throw new ConflictException(
-          createBoxDto.name
-            ? `Box with name ${createBoxDto.name} already exists`
-            : 'Could not allocate a unique box name, please retry',
-        )
+        throw new ServiceUnavailableException('Could not allocate a unique box name, please retry')
       }
 
       throw error
@@ -716,17 +796,11 @@ export class BoxService {
   ): Promise<BoxDto> {
     const { maxCreatedBoxes, onStarted } = options
     const speculative = options.speculativeAdmission !== undefined
-    // A warm-pool Box is already STARTED, so speculative admission gains no
-    // startup overlap and must not route through PENDING -> finalize: the
-    // quota reservation refuses a second claim on the same id, which would
-    // 409 the request and destroy a healthy pool Box. Resolve the in-flight
-    // Commerce reads and reserve quota for this Box id before the claim
-    // mutates the shared pool row, then persist it as already ADMITTED — the
-    // repository's warm-pool hook converts the reservation on commit.
+    // Finish Commerce checks before taking an already running pool Box.
     if (!warmPoolBox.runnerId) {
       // Pure check on the picked entity; before the reservation below so a
       // malformed pick cannot orphan its own quota reservation for a minute.
-      throw new BoxError('Runner not found for warm pool box')
+      throw new InternalServerErrorException('Runner not found for warm pool box')
     }
     otelTrace.getActiveSpan()?.setAttribute('box.runner_id', warmPoolBox.runnerId)
     let reservedLimit: number | undefined
@@ -773,7 +847,7 @@ export class BoxService {
       state: BoxState.STARTED,
       desiredState: BoxDesiredState.STARTED,
       pending: false,
-      ...(policyRunner && { runnerId: policyRunner.id, policyStamp: undefined as Date | undefined }),
+      ...(policyRunner && { runnerId: policyRunner.id }),
     }
     // Reserve as the last step before the claim, after every check that can
     // refuse the request: a refusal raised between the reservation and the
@@ -781,32 +855,34 @@ export class BoxService {
     // when the reservation itself fails: a limit rejection already restored
     // the count inside ACQUIRE, and a same-id conflict means another claim
     // owns the reservation — releasing it would break that claim.
-    if (reservedLimit !== undefined) {
-      await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, reservedLimit)
+    const quota = this.creationQuota
+    const redisLimit = reservedLimit ?? (quota?.enabled ? maxCreatedBoxes : undefined)
+    const pgLimit = redisLimit === undefined ? maxCreatedBoxes : undefined
+    let reservation: string | undefined
+    if (policyRunner && redisLimit !== undefined) {
+      if (!quota) throw new BoxConflictError()
+      reservation = await quota.reserveWarm(organization.id, warmPoolBox.id, redisLimit)
+    } else if (reservedLimit !== undefined) {
+      await quota?.reserveExisting(organization.id, warmPoolBox.id, reservedLimit)
     }
     let updatedBox: Box
-    let policySent = false
-    let applyWarmPolicy: (() => Promise<void>) | undefined
+    const claimData = policyRunner
+      ? {
+          ...updateData,
+          inboundEnabled: false,
+          outboundEnabled: warmPoolBox.outboundEnabled,
+          outboundAllowNet: warmPoolBox.outboundAllowNet,
+          creationAdmission: BoxCreationAdmission.PENDING,
+          creationAdmissionUpdatedAt: now,
+        }
+      : updateData
+    const pendingClaim = {
+      organizationId: organization.id,
+      runnerId: warmPoolBox.runnerId,
+      creationAdmission: BoxCreationAdmission.PENDING,
+      creationAdmissionUpdatedAt: now,
+    }
     try {
-      if (policyRunner) {
-        const allow = updateData.outboundAllowNet ?? []
-        const deny = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? []) ?? []
-        poolLifecycle.policyStamp = await this.warmPoolService.reservePolicy(warmPoolBox.id, policyRunner.id)
-        // A generated-name retry must not send a second PUT. A lost reply still counts as sent.
-        applyWarmPolicy = async () => {
-          if (policySent) return
-          policySent = true
-          await setRunnerOutbound(policyRunner, warmPoolBox.id, { mode: 'enabled', allow_net: allow, deny_net: deny })
-        }
-        if (maxCreatedBoxes === undefined) {
-          await applyWarmPolicy()
-          applyWarmPolicy = undefined
-        }
-        updateData.outboundEnabled = true
-        updateData.outboundAllowNet = allow.length ? allow : null
-        updateData.outboundDenyNet = storedDenies(allow, deny)
-        updateData.warmPolicyClaimedAt = null
-      }
       // Resolve the name at persist time. A caller-provided name updates in one
       // shot (reusing the pre-fetched entity). A generated default falls back to
       // "{name}-{boxId}" on collision and omits `entity` so each attempt re-reads
@@ -814,29 +890,60 @@ export class BoxService {
       // guard.
       updatedBox = createBoxDto.name
         ? await this.boxRepository.update(warmPoolBox.id, {
-            updateData: { ...updateData, name: createBoxDto.name },
+            updateData: { ...claimData, name: createBoxDto.name },
             entity: warmPoolBox,
-            maxCreatedBoxes,
-            applyWarmPolicy,
+            maxCreatedBoxes: policyRunner ? pgLimit : maxCreatedBoxes,
             whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
             whereLifecycle: poolLifecycle,
           })
         : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
             this.boxRepository.update(warmPoolBox.id, {
-              updateData: { ...updateData, name },
-              maxCreatedBoxes,
-              applyWarmPolicy,
+              updateData: { ...claimData, name },
+              maxCreatedBoxes: policyRunner ? pgLimit : maxCreatedBoxes,
               whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
               whereLifecycle: poolLifecycle,
             }),
           )
+      if (policyRunner) {
+        const allow = updateData.outboundAllowNet ?? []
+        const deny = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? []) ?? []
+        await setRunnerOutbound(policyRunner, warmPoolBox.id, { mode: 'enabled', allow_net: allow, deny_net: deny })
+        if (reservation && quota) await quota.pinWarm(organization.id, warmPoolBox.id, reservation)
+        updatedBox = await this.boxRepository.updateWhere(warmPoolBox.id, {
+          whereCondition: { ...pendingClaim, ...poolLifecycle, inboundEnabled: false },
+          warmAdmission: pgLimit === undefined ? undefined : { organizationId: organization.id, limit: pgLimit },
+          updateData: {
+            outboundEnabled: true,
+            outboundAllowNet: allow.length ? allow : null,
+            outboundDenyNet: storedDenies(allow, deny),
+            inboundEnabled: updateData.inboundEnabled,
+            creationAdmission: BoxCreationAdmission.ADMITTED,
+            creationAdmissionUpdatedAt: new Date(),
+          },
+        })
+        if (reservation && quota) await quota.trackCommitted(organization.id, warmPoolBox.id)
+      }
     } catch (error) {
-      if (policyRunner && poolLifecycle.policyStamp) {
-        const args = [warmPoolBox.id, policyRunner.id, poolLifecycle.policyStamp] as const
-        const cleanup = policySent
-          ? this.warmPoolService.retirePolicy(...args)
-          : this.warmPoolService.releaseUnappliedPolicy(...args)
-        await cleanup.catch(() => this.logger.warn('Warm policy cleanup deferred to pool sweep'))
+      if (policyRunner) {
+        // A lost commit reply must never release a winner's quota or repeat its PUT.
+        await this.boxRepository
+          .updateWhere(warmPoolBox.id, {
+            whereCondition: pendingClaim,
+            updateData: {
+              creationAdmission: BoxCreationAdmission.REJECTED,
+              creationAdmissionUpdatedAt: new Date(),
+              creationAdmissionReason: 'Warm policy could not be confirmed',
+            },
+          })
+          .catch((rejection) => {
+            if (!(rejection instanceof BoxConflictError)) {
+              this.logger.warn(`Warm claim cleanup pending for Box ${warmPoolBox.id}`)
+            }
+          })
+        if (reservation && quota && (await this.claimAdmissionCommitted(warmPoolBox.id, organization.id)) === false) {
+          await quota.releaseWarm(organization.id, warmPoolBox.id, reservation)
+        }
+        throw error
       }
       if (reservedLimit !== undefined) {
         // The reservation in our quota hash is still exclusively ours: a
@@ -1307,9 +1414,11 @@ export class BoxService {
       })
     }
 
-    if (!box || (!returnDestroyed && box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED)) {
+    if (!box) {
       throw new NotFoundException(`Box with ID or name ${boxIdOrName} not found`)
     }
+    if (organizationId) this.assertCommerciallyAdmitted(box)
+    if (!returnDestroyed) await this.assertDeletionNotFailed(box)
 
     return box
   }
@@ -1322,9 +1431,10 @@ export class BoxService {
       },
     })
 
-    if (!box || (!returnDestroyed && box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED)) {
+    if (!box) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)
     }
+    if (!returnDestroyed) await this.assertDeletionNotFailed(box)
 
     return box
   }
@@ -1419,8 +1529,9 @@ export class BoxService {
   ) {
     if (lookup === 'id-or-name') return this.findOneByIdOrName(id, organizationId, undefined, lockTimeoutMs)
     const box = await this.findOne(id, true)
-    if (!organizationId || box.organizationId !== organizationId || box.state === BoxState.DESTROYED)
+    if (!organizationId || box.organizationId !== organizationId || box.state === BoxState.DESTROYED) {
       throw new NotFoundException(`Box with ID ${id} not found`)
+    }
     return box
   }
 
@@ -1435,13 +1546,13 @@ export class BoxService {
       selected.id,
       selected.organizationId,
     )
-
     const waitingFilestoreRestart =
       box.state === BoxState.STOPPED &&
       box.desiredState === BoxDesiredState.STARTED &&
       box.volumes?.some((volume) => volume.filestore)
     if (box.pending && !checkpointState?.activeJobId && !waitingFilestoreRestart) {
-      throw new BoxError('Box state change in progress')
+      await this.assertDeletionNotFailed(box)
+      throw new ConflictException('Box state change in progress')
     }
 
     const updatedBox = checkpointState?.activeJobId
@@ -1471,14 +1582,16 @@ export class BoxService {
     options?: { idOnly?: boolean; checkBillingAdmission?: () => void },
   ): Promise<Box> {
     const box = options?.idOnly
-      ? await this.findOne(boxIdOrName)
+      ? await this.lifecycleBox(boxIdOrName, organization.id, 'id')
       : await this.findOneByIdOrName(boxIdOrName, organization.id)
     if (box.organizationId !== organization.id) throw new NotFoundException('Box not found')
+    if (options?.idOnly) await this.assertDeletionNotFailed(box)
     this.assertCommerciallyAdmitted(box)
 
     const region = await this.regionService.findOne(box.region)
     if (!region) {
-      throw new NotFoundException(`Region with ID ${box.region} not found`)
+      this.logger.error(`Region ${box.region} for Box ${box.id} not found`)
+      throw new InternalServerErrorException('Box region not found')
     }
 
     if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) {
@@ -1488,15 +1601,17 @@ export class BoxService {
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
-      throw new BoxError('State change in progress')
+      this.assertLifecycleStatesValid(box)
+      throw new ConflictException('State change in progress')
     }
 
     if (box.state !== BoxState.STOPPED) {
-      throw new BoxError('Box is not in valid state')
+      this.assertLifecycleStatesValid(box)
+      throw new ConflictException('Box is not in valid state')
     }
 
     if (box.pending) {
-      throw new BoxError('Box state change in progress')
+      throw new ConflictException('Box state change in progress')
     }
 
     this.organizationService.assertOrganizationIsNotSuspended(organization)
@@ -1572,18 +1687,21 @@ export class BoxService {
     const box = await this.lifecycleBox(boxIdOrName, organizationId, lookup, ctx.lockTimeoutMs)
 
     this.assertCommerciallyAdmitted(box)
+    await this.assertDeletionNotFailed(box)
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
-      throw new BoxError('State change in progress')
+      this.assertLifecycleStatesValid(box)
+      throw new ConflictException('State change in progress')
     }
 
     if (box.state !== BoxState.STARTED) {
-      throw new BoxError('Box is not started')
+      this.assertLifecycleStatesValid(box)
+      throw new ConflictException('Box is not started')
     }
 
     if (box.pending) {
-      throw new BoxError('Box state change in progress')
+      throw new ConflictException('Box state change in progress')
     }
 
     const updateData: Partial<Box> = {
@@ -1672,6 +1790,7 @@ export class BoxService {
       state: BoxState.STOPPED,
       desiredState: BoxDesiredState.STOPPED,
       errorReason: null,
+      failureCode: null,
       recoverable: false,
     }
 
@@ -1768,8 +1887,10 @@ export class BoxService {
    * to the client as a failed creation and invite a duplicate on retry. The
    * auto-lifecycle paths keep reading it directly, where the distinction
    * between "unknown" and "idle" decides whether a box is stopped.
+   * Pass null to preserve a missing activity timestamp from a snapshot.
+   * An undefined timestamp triggers a fresh activity read.
    */
-  async toBoxDto(box: Box, options: { lastActivityAt?: Date; preparingImage?: boolean } = {}): Promise<BoxDto> {
+  async toBoxDto(box: Box, options: Pick<BoxDtoReads, 'lastActivityAt' | 'preparingImage'> = {}): Promise<BoxDto> {
     const reads = await this.resolveDtoMetadata(box, options.lastActivityAt, options.preparingImage)
     return BoxDto.fromBox(box, reads)
   }
@@ -1780,7 +1901,7 @@ export class BoxService {
    * a caller polling a creating box reads it through
    * {@link toBoxDtoWithExitCode}, and that is the caller progress is for.
    */
-  private async resolveDtoMetadata(box: Box, activityAt?: Date, preparingImage?: boolean): Promise<BoxDtoReads> {
+  private async resolveDtoMetadata(box: Box, activityAt?: Date | null, preparingImage?: boolean): Promise<BoxDtoReads> {
     const [lastActivityAt, preparing] = await Promise.all([
       activityAt === undefined
         ? this.boxActivityService.getLastActivityAt(box.id).catch((err) => {
@@ -1851,7 +1972,8 @@ export class BoxService {
       const defaultRegionId = organization.defaultRegionId || this.configService.getOrThrow('defaultRegion.id')
       const region = await this.regionService.findOne(defaultRegionId)
       if (!region) {
-        throw new NotFoundException('Default region not found')
+        this.logger.error(`Default Region ${defaultRegionId} for organization ${organization.id} not found`)
+        throw new InternalServerErrorException('Default region not found')
       }
       return region
     }
@@ -2103,9 +2225,14 @@ export class BoxService {
       // The runner's words, which can name the registry proxy ref it pulled.
       updateData.errorReason = withoutRegistryProxy(errorReason)
       if (newState === BoxState.ERROR) {
-        updateData.errorReason = await this.imagePullFailureService.reasonFor(box, updateData.errorReason)
+        const reported = updateData.errorReason
+        const reason = await this.imagePullFailureService.reasonFor(box, reported)
+        updateData.errorReason = reason
         updateData.recoverable = recoverable
+        updateData.failureCode = failureCodeOf({ recoverable }, Boolean(reason) && reason !== reported) ?? null
       }
+    } else if (newState === BoxState.ERROR) {
+      updateData.failureCode = null
     }
 
     //  we need to update the desired state to match the new state

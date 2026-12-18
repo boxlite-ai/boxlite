@@ -12,6 +12,7 @@ export type CheckpointOperationState = 'pending' | 'failed' | 'completed' | 'can
 @Index('checkpoint_operation_job_key', ['jobId'], { unique: true })
 @Index('checkpoint_operation_target_sequence_key', ['boxId', 'sequence'], { unique: true })
 @Index('checkpoint_operation_use_idx', ['checkpointId', 'state'])
+@Index('checkpoint_operation_pending_job_idx', ['jobId'], { where: `"state" = 'pending'` })
 export class CheckpointOperation {
   @PrimaryColumn('uuid') id: string
   @Column('uuid') organizationId: string

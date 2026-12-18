@@ -4,8 +4,10 @@
  */
 
 import { context, metrics, propagation, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
+import { logs } from '@opentelemetry/api-logs'
 import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs'
 import {
   AggregationTemporality,
   InMemoryMetricExporter,
@@ -13,10 +15,12 @@ import {
   PeriodicExportingMetricReader,
 } from '@opentelemetry/sdk-metrics'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { NotFoundException } from '@nestjs/common'
 import { EventEmitter } from 'node:events'
-import { createProxyMiddleware, errorResponsePlugin } from 'http-proxy-middleware'
+import { createProxyMiddleware } from 'http-proxy-middleware'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
+import { ATTACH_HANDSHAKE_TIMEOUT_MS } from './attach-handshake'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { FakeRedis } from '../../test/fake-redis'
 import { startTimedOperation } from '../common/decorators/otel.decorator'
@@ -25,7 +29,6 @@ import { otelSdk } from '../tracing'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(),
-  errorResponsePlugin: jest.fn(),
   fixRequestBody: jest.fn(),
 }))
 jest.mock('uuid', () => ({ v4: jest.fn(() => 'mock-uuid'), validate: jest.fn(() => true) }))
@@ -35,9 +38,19 @@ const metricReader = new PeriodicExportingMetricReader({ exporter: metricExporte
 const meterProvider = new MeterProvider({ readers: [metricReader] })
 const spanExporter = new InMemorySpanExporter()
 const tracerProvider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] })
+const logExporter = new InMemoryLogRecordExporter()
+const loggerProvider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor(logExporter)] })
 
 function spans(name: string) {
   return spanExporter.getFinishedSpans().filter((span) => span.name === name)
+}
+
+function attachCompletionLogs() {
+  return logExporter
+    .getFinishedLogRecords()
+    .filter(
+      (record) => record.body === 'http.request.completed' && record.attributes['http.operation'] === 'box.attach',
+    )
 }
 
 async function histogramPoints(name: string): Promise<any[]> {
@@ -51,11 +64,57 @@ async function histogramPoints(name: string): Promise<any[]> {
 }
 
 function proxyRequest() {
-  return Object.assign(new EventEmitter(), { setHeader: jest.fn(), destroy: jest.fn(), reusedSocket: false })
+  return Object.assign(new EventEmitter(), {
+    setHeader: jest.fn(),
+    removeHeader: jest.fn(),
+    destroy: jest.fn(),
+    reusedSocket: false,
+  })
 }
 
 function socket() {
-  return Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
+  const s = Object.assign(new EventEmitter(), {
+    writableFinished: false,
+    destroyed: false,
+    writableEnded: false,
+    end: jest.fn((chunkOrCb?: unknown, cb?: () => void) => {
+      const callback = typeof chunkOrCb === 'function' ? (chunkOrCb as () => void) : cb
+      if (!s.destroyed) {
+        s.writableEnded = true
+        s.writableFinished = true
+        s.emit('finish')
+      }
+      callback?.()
+    }),
+    destroy: jest.fn(() => {
+      if (s.destroyed) return
+      s.destroyed = true
+      queueMicrotask(() => s.emit('close'))
+    }),
+  })
+  return s
+}
+
+function disconnectOnClientCheck(check: number) {
+  let checks = 0
+  return new Proxy(socket(), {
+    get(target, key, receiver) {
+      if (key === 'destroyed' && ++checks === check) target.destroy()
+      return Reflect.get(target, key, receiver)
+    },
+  })
+}
+
+function attachRequest(headers = {}) {
+  return {
+    url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+    method: 'GET',
+    headers: { authorization: 'Bearer blk_live_test', upgrade: 'websocket', connection: 'Upgrade', ...headers },
+  }
+}
+
+function upgrade(service: BoxliteWsProxyService, clientSocket = socket(), headers = {}) {
+  return service.upgrade(attachRequest(headers) as never, clientSocket as never, Buffer.alloc(0))
 }
 
 describe('runner proxy telemetry', () => {
@@ -63,6 +122,7 @@ describe('runner proxy telemetry', () => {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
     metrics.setGlobalMeterProvider(meterProvider)
     trace.setGlobalTracerProvider(tracerProvider)
+    logs.setGlobalLoggerProvider(loggerProvider)
     propagation.setGlobalPropagator(
       (otelSdk as any)._configuration?.textMapPropagator ?? new W3CTraceContextPropagator(),
     )
@@ -70,11 +130,14 @@ describe('runner proxy telemetry', () => {
   beforeEach(() => {
     metricExporter.reset()
     spanExporter.reset()
+    logExporter.reset()
     jest.clearAllMocks()
   })
   afterAll(async () => {
+    await loggerProvider.shutdown()
     await meterProvider.shutdown()
     await tracerProvider.shutdown()
+    logs.disable()
     metrics.disable()
     trace.disable()
     propagation.disable()
@@ -135,6 +198,8 @@ describe('runner proxy telemetry', () => {
       writableFinished: false,
       destroyed: false,
       closed: false,
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
     })
     const completion = controller.proxyExec(
       { organizationId: 'org-1', organization: { id: 'org-1', suspended: false } } as any,
@@ -160,12 +225,6 @@ describe('runner proxy telemetry', () => {
       rejectLookup: (error: unknown) => rejectBox(error),
     }
   }
-
-  it('preserves default proxy error responses while recording failures', async () => {
-    const { options } = await httpHarness()
-
-    expect(options.plugins).toEqual([errorResponsePlugin])
-  })
 
   it('measures upstream TTFB and the complete response while propagating traceparent', async () => {
     const { options, req, res } = await httpHarness()
@@ -205,6 +264,9 @@ describe('runner proxy telemetry', () => {
     expect(points[0].attributes).not.toHaveProperty('execution_id')
     expect(await histogramPoints('box_runner_proxy_ttfb_duration')).toHaveLength(1)
     expect(spans('box.exec.http')).toHaveLength(0)
+    // A response that completes after the Runner answered leaves the request alone.
+    res.emit('close')
+    expect(upstreamReq.destroy).not.toHaveBeenCalled()
   })
 
   it('separates a new TCP connection from runner response time', async () => {
@@ -302,7 +364,15 @@ describe('runner proxy telemetry', () => {
     const closeListeners = res.listenerCount('close')
     options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
     const error = Object.assign(new Error(message), { code: status === 'timeout' ? 'ETIMEDOUT' : 'ECONNRESET' })
-    if (status === 'timeout') upstreamReq.emit('timeout')
+    if (status === 'timeout') {
+      upstreamReq.emit('timeout')
+      expect(res.status).toHaveBeenCalledWith(504)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Gateway Timeout',
+        message: 'Runner request timed out',
+        code: 'timeout',
+      })
+    }
     upstreamReq.emit('error', error)
     options.on!.error!(error, req as any, res as any)
     options.on!.error!(error, req as any, res as any)
@@ -444,15 +514,20 @@ describe('runner proxy telemetry', () => {
       findUser: jest.fn().mockResolvedValue({ userId: 'user-1', role: 'user', email: 'dev@acme.test' }),
       findApiKeyByHash: jest.fn(),
     }
+    const findBox = jest.fn().mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: false })
+    const findRunner = jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' })
     const service = new BoxliteWsProxyService(
       apiKeyStrategy as any,
       { findOne: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }) } as any,
-      { findOne: jest.fn().mockResolvedValue({ id: 'org-1', suspended: false }) } as any,
       {
-        findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: false }),
+        findOne: jest.fn().mockResolvedValue({ id: 'org-1', suspended: false }),
+        assertOrganizationIsNotSuspended: jest.fn(),
+      } as never,
+      {
+        findOneByIdOrName: findBox,
         updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
-      } as any,
-      { findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }) } as any,
+      } as never,
+      { findOne: findRunner } as never,
       { ensureReady: jest.fn() } as any,
       undefined,
       {} as any,
@@ -460,16 +535,13 @@ describe('runner proxy telemetry', () => {
       { http: {}, https: {} } as never,
     )
     Object.assign(service, { apiKeyStrategy, redis: new FakeRedis() })
-    return { service, options: jest.mocked(createProxyMiddleware).mock.calls[0][0] }
+    return { service, findBox, findRunner, options: jest.mocked(createProxyMiddleware).mock.calls[0][0] }
   }
 
   it('traces the real upgrade, runner handshake and socket lifetime', async () => {
     const { service, options } = wsHarness()
     const clientSocket = socket()
-    const req = {
-      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-      headers: { authorization: 'Bearer blk_live_test' },
-    }
+    const req = attachRequest()
     await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
 
     expect(spans('box.exec.ws_auth')).toHaveLength(1)
@@ -506,21 +578,40 @@ describe('runner proxy telemetry', () => {
     expect(await histogramPoints('box_exec_ws_duration')).toHaveLength(0)
   })
 
+  it.each([
+    ['authentication denial', 0],
+    ['disconnect during authentication', 2],
+    ['disconnect during lookup', 4],
+  ] as const)('releases the handshake deadline after %s', async (_reason, check) => {
+    jest.useFakeTimers()
+    try {
+      const { service } = wsHarness(check !== 0)
+      type Upgrade = Parameters<typeof service.upgrade>
+      const req = {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as Upgrade[0]
+      const clientSocket = check ? disconnectOnClientCheck(check) : socket()
+      await service.upgrade(req, clientSocket as unknown as Upgrade[1], Buffer.alloc(0))
+
+      await jest.advanceTimersByTimeAsync(ATTACH_HANDSHAKE_TIMEOUT_MS)
+      expect(clientSocket.end).toHaveBeenCalledTimes(check ? 0 : 1)
+      expect(attachCompletionLogs().map((log) => log.attributes.outcome)).toEqual([
+        check ? 'client_disconnect' : 'client_error',
+      ])
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('continues the client Cloud Trace context for an upgrade server root', async () => {
     const { service } = wsHarness(false)
     const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
     const spanId = '00f067aa0ba902b7'
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: {
-          authorization: 'Bearer bad',
-          'x-cloud-trace-context': `${traceId}/${BigInt(`0x${spanId}`).toString()};o=1`,
-        },
-      } as any,
-      socket() as any,
-      Buffer.alloc(0),
-    )
+    await upgrade(service, socket(), {
+      authorization: 'Bearer bad',
+      'x-cloud-trace-context': `${traceId}/${BigInt(`0x${spanId}`).toString()};o=1`,
+    })
 
     expect(spans('box.exec.ws')).toHaveLength(1)
     expect(spans('box.exec.ws')[0].kind).toBe(SpanKind.SERVER)
@@ -529,7 +620,7 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.exec.ws_auth')[0].spanContext().traceId).toBe(traceId)
   })
 
-  it('runs authentication dependencies in the WS auth context', async () => {
+  it('runs dependencies in the auth span and finishes both spans on denial', async () => {
     const { service } = wsHarness(false)
     let activeSpanName: string | undefined
     jest.mocked((service as any).apiKeyStrategy.findApiKey).mockImplementation(async () => {
@@ -537,30 +628,12 @@ describe('runner proxy telemetry', () => {
       return null
     })
 
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer bad' },
-      } as any,
-      socket() as any,
-      Buffer.alloc(0),
-    )
+    await upgrade(service, socket(), { authorization: 'Bearer bad' })
 
     expect(activeSpanName).toBe('box.exec.ws_auth')
-  })
-
-  it('finishes authentication and the root span on denial', async () => {
-    const { service } = wsHarness(false)
-    const clientSocket = socket()
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer bad' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
-
+    expect(attachCompletionLogs().map((log) => log.attributes)).toMatchObject([
+      { 'http.response.status_code': 401, outcome: 'client_error' },
+    ])
     expect(spans('box.exec.ws_auth')[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(spans('box.exec.ws')).toHaveLength(1)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
@@ -570,14 +643,7 @@ describe('runner proxy telemetry', () => {
   it('records an idempotency rejection as an unsuccessful upgrade', async () => {
     const { service } = wsHarness()
     const clientSocket = socket()
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test', 'idempotency-key': 'request-1' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
+    await upgrade(service, clientSocket, { 'idempotency-key': 'request-1' })
     clientSocket.emit('close')
 
     expect(spans('box.exec.ws')).toHaveLength(1)
@@ -587,14 +653,7 @@ describe('runner proxy telemetry', () => {
   it('records an already closed client socket as an unsuccessful upgrade', async () => {
     const { service } = wsHarness()
     const clientSocket = Object.assign(socket(), { destroyed: true })
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
+    await upgrade(service, clientSocket)
 
     expect(spans('box.exec.ws')).toHaveLength(1)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
@@ -602,19 +661,9 @@ describe('runner proxy telemetry', () => {
 
   it('finishes authentication when the client closes as authentication starts', async () => {
     const { service } = wsHarness()
-    const clientSocket = socket()
-    Object.defineProperty(clientSocket, 'destroyed', {
-      get: jest.fn().mockReturnValueOnce(false).mockReturnValueOnce(true),
-    })
+    const clientSocket = disconnectOnClientCheck(2)
 
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
+    await upgrade(service, clientSocket)
 
     expect((service as any).apiKeyStrategy.findApiKey).not.toHaveBeenCalled()
     expect(spans('box.exec.ws_auth')[0].status.code).toBe(SpanStatusCode.ERROR)
@@ -623,64 +672,25 @@ describe('runner proxy telemetry', () => {
 
   it('finishes lookup when the client closes as lookup starts', async () => {
     const { service } = wsHarness()
-    const clientSocket = socket()
-    Object.defineProperty(clientSocket, 'destroyed', {
-      get: jest
-        .fn()
-        .mockReturnValueOnce(false)
-        .mockReturnValueOnce(false)
-        .mockReturnValueOnce(false)
-        .mockReturnValue(true),
-    })
+    const clientSocket = disconnectOnClientCheck(4)
 
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
+    await upgrade(service, clientSocket)
 
     expect((service as any).boxService.findOneByIdOrName).not.toHaveBeenCalled()
     expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
 
-  it('fails the upgrade when the box no longer exists', async () => {
-    const { service } = wsHarness()
-    jest.mocked((service as any).boxService.findOneByIdOrName).mockResolvedValue(null)
+  it.each([
+    ['Box', '404 Not Found'],
+    ['Runner', '500 Internal Server Error'],
+  ])('finishes both spans when the %s no longer exists', async (missing, status) => {
+    const { service, findBox, findRunner } = wsHarness()
+    if (missing === 'Box') findBox.mockRejectedValue(new NotFoundException())
+    else findRunner.mockResolvedValue(null)
     const clientSocket = socket()
-
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
-
-    expect(clientSocket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 404 Not Found'))
-    expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
-    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
-  })
-
-  it('fails the upgrade when the runner no longer exists', async () => {
-    const { service } = wsHarness()
-    jest.mocked((service as any).runnerService.findOne).mockResolvedValue(null)
-    const clientSocket = socket()
-
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
-
-    expect(clientSocket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 404 Not Found'))
+    await upgrade(service, clientSocket)
+    expect(clientSocket.end).toHaveBeenCalledWith(expect.stringContaining(`HTTP/1.1 ${status}`), expect.any(Function))
     expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
@@ -693,14 +703,7 @@ describe('runner proxy telemetry', () => {
       clientSocket.emit('close')
       return { id: 'audit-1' }
     })
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
+    await upgrade(service, clientSocket)
 
     expect(spans('box.exec.ws')).toHaveLength(1)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
@@ -713,14 +716,7 @@ describe('runner proxy telemetry', () => {
     jest
       .mocked((service as any).apiKeyStrategy.findApiKey)
       .mockReturnValue(new Promise((resolve) => (release = resolve)))
-    const pending = service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
+    const pending = upgrade(service, clientSocket)
 
     clientSocket.emit('close')
     release(null)
@@ -749,14 +745,7 @@ describe('runner proxy telemetry', () => {
       markStarted()
       return new Promise((resolve) => (release = resolve))
     })
-    const pending = service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      clientSocket as any,
-      Buffer.alloc(0),
-    )
+    const pending = upgrade(service, clientSocket)
 
     await started
     release({ id: 'box-uuid', runnerId: 'runner-1', autoResume: false })
@@ -770,10 +759,7 @@ describe('runner proxy telemetry', () => {
   it('closes handshake and root spans on a socket error without open or close events', async () => {
     const { service, options } = wsHarness()
     const clientSocket = socket()
-    const req = {
-      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-      headers: { authorization: 'Bearer blk_live_test' },
-    }
+    const req = attachRequest()
     await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
     options.on!.proxyReqWs!(proxyRequest() as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
 
@@ -789,10 +775,7 @@ describe('runner proxy telemetry', () => {
   it('marks the root as failed when the runner never completes the upgrade', async () => {
     const { service, options } = wsHarness()
     const clientSocket = socket()
-    const req = {
-      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-      headers: { authorization: 'Bearer blk_live_test' },
-    }
+    const req = attachRequest()
     await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
     options.on!.proxyReqWs!(proxyRequest() as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
 
@@ -803,14 +786,16 @@ describe('runner proxy telemetry', () => {
   })
 
   it('observes non-101 responses without imposing a telemetry deadline', async () => {
+    const errorMetricCount = async () =>
+      (await histogramPoints('box_exec_ws_handshake_duration'))
+        .filter((point) => point.attributes.status === 'error')
+        .reduce((count, point) => count + point.value.count, 0)
+    const beforeCount = await errorMetricCount()
     jest.useFakeTimers()
     try {
       const { service, options } = wsHarness()
       const clientSocket = socket()
-      const req = {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      }
+      const req = attachRequest()
       await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
       const upstreamReq = proxyRequest()
       options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
@@ -818,14 +803,9 @@ describe('runner proxy telemetry', () => {
       await jest.advanceTimersByTimeAsync(10_000)
       expect(upstreamReq.destroy).not.toHaveBeenCalled()
       expect(spans('box.exec.ws_handshake')).toHaveLength(0)
-      jest.useRealTimers()
-      const errorMetricCount = async () =>
-        (await histogramPoints('box_exec_ws_handshake_duration'))
-          .filter((point) => point.attributes.status === 'error')
-          .reduce((count, point) => count + point.value.count, 0)
-      const beforeCount = await errorMetricCount()
 
-      upstreamReq.emit('response', { statusCode: 403 })
+      upstreamReq.emit('response', { statusCode: 403, headers: {}, resume: jest.fn() })
+      jest.useRealTimers()
 
       expect(upstreamReq.destroy).not.toHaveBeenCalled()
       expect(upstreamReq.listenerCount('upgrade')).toBe(0)
@@ -834,7 +814,7 @@ describe('runner proxy telemetry', () => {
       expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
       expect(await errorMetricCount()).toBe(beforeCount + 1)
 
-      options.on!.error!(new Error('late failure'), req as any, {} as any)
+      options.on!.error!(new Error('late failure'), req as never, clientSocket as never)
       expect(await errorMetricCount()).toBe(beforeCount + 1)
     } finally {
       jest.useRealTimers()
@@ -855,5 +835,124 @@ describe('runner proxy telemetry', () => {
     const points = await histogramPoints('box_monotonic_test_duration')
     expect(points).toHaveLength(1)
     expect(points[0].value.sum).toBeGreaterThanOrEqual(0)
+  })
+
+  it('ends the socket with a 504 and reports a single timeout', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, options } = wsHarness()
+      const clientSocket = socket()
+      const req = {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      }
+      await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+      const upstreamReq = proxyRequest()
+      const proxyReqWs = options.on?.proxyReqWs
+      if (!proxyReqWs) throw new Error('the proxy has no proxyReqWs hook')
+      proxyReqWs(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+
+      await jest.advanceTimersByTimeAsync(120_000)
+
+      expect(clientSocket.end).toHaveBeenCalledWith(
+        expect.stringContaining('504 Gateway Timeout'),
+        expect.any(Function),
+      )
+      expect(clientSocket.destroyed).toBe(true)
+      clientSocket.emit('close')
+      expect(attachCompletionLogs()).toHaveLength(1)
+      expect(attachCompletionLogs()[0].attributes).toMatchObject({
+        'http.operation': 'box.attach',
+        'http.response.status_code': 504,
+        outcome: 'timeout',
+      })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it.each([
+    [true, 'sync'],
+    [false, 'async'],
+  ] as const)('propagates boxlite.exec.mode=%s across box.exec.http and upstream proxy stages', async (sync, mode) => {
+    jest.mocked(createProxyMiddleware).mockClear()
+    let proxyOptions: any
+    jest.mocked(createProxyMiddleware).mockImplementation(((opts: any) => {
+      proxyOptions = opts
+      return jest.fn()
+    }) as never)
+
+    const autoResume = { ensureReady: jest.fn().mockResolvedValue(undefined) }
+    const controller = new BoxliteProxyController(
+      {
+        findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
+        findOneByIdOrName: jest.fn().mockResolvedValue({
+          id: 'box-uuid',
+          organizationId: 'org-1',
+          runnerId: 'runner-1',
+          autoResume: true,
+          autoStop: 0,
+          state: 'stopped',
+          desiredState: 'stopped',
+        }),
+        updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      } as any,
+      {
+        findOne: jest.fn().mockResolvedValue({
+          apiUrl: 'http://runner.local',
+          apiKey: 'runner-key',
+          capabilities: ['sync-exec'],
+        }),
+      } as any,
+      autoResume as any,
+      {} as any,
+      { forTarget: () => ({}), forTransfer: () => ({}) } as any,
+      { assertOrganizationIsNotSuspended: () => undefined } as any,
+    )
+
+    const req: any = { method: 'POST', url: '/exec', body: sync ? { cmd: 'ls', sync: true } : { cmd: 'ls' } }
+    const res: any = Object.assign(new EventEmitter(), {
+      statusCode: sync ? 200 : 201,
+      writableFinished: false,
+      destroyed: false,
+      closed: false,
+    })
+
+    await controller.proxyExec(
+      { organizationId: 'org-1', organization: { id: 'org-1', suspended: false } } as any,
+      'box-uuid',
+      req,
+      res,
+      jest.fn(),
+    )
+
+    expect(autoResume.ensureReady).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'box-uuid' }),
+      expect.objectContaining({ id: 'org-1' }),
+      expect.any(Function),
+      expect.any(Object),
+      false,
+      'exec',
+    )
+
+    const upstreamReq = proxyRequest()
+    proxyOptions.on.proxyReq(upstreamReq, req, res)
+    upstreamReq.reusedSocket = true
+    upstreamReq.emit('socket', socket())
+    const upstreamRes = Object.assign(new EventEmitter(), { statusCode: sync ? 200 : 201, readableEnded: true })
+    proxyOptions.on.proxyRes(upstreamRes, req, res)
+    upstreamRes.emit('end')
+    res.writableFinished = true
+    res.emit('finish')
+
+    for (const metricName of [
+      'box_exec_http_duration',
+      'box_runner_proxy_connect_duration',
+      'box_runner_proxy_ttfb_duration',
+      'box_runner_proxy_upstream_duration',
+    ]) {
+      const points = await histogramPoints(metricName)
+      expect(points.some((point) => point.attributes['boxlite.exec.mode'] === mode)).toBe(true)
+    }
   })
 })

@@ -29,7 +29,7 @@ export function outboundJobFields(box: NetworkFields) {
     outbound: {
       mode: box.outboundEnabled ? 'enabled' : 'disabled',
       allow_net: box.outboundAllowNet ?? [],
-      deny_net: box.outboundDenyNet ?? [],
+      ...(box.outboundDenyNet == null ? { unmarked: true } : { deny_net: box.outboundDenyNet }),
     },
   }
 }

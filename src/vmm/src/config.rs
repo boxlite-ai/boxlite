@@ -12,6 +12,11 @@ use crate::error::{Error, Result};
 /// count also stays well under the 254 xAPIC ids an x86 MP table can list.
 pub(crate) const MAX_VCPUS: u8 = 64;
 
+#[cfg(any(test, target_arch = "x86_64"))]
+pub(crate) fn cpu_mask(count: u8) -> u64 {
+    u64::MAX >> (u64::BITS - u32::from(count))
+}
+
 /// Bytes of the command line the kernel copies, NUL included
 /// (`COMMAND_LINE_SIZE` in `arch/x86/include/asm/setup.h`).
 pub(crate) const MAX_CMDLINE_BYTES: usize = 2048;
@@ -48,6 +53,9 @@ pub struct DiskConfig {
 pub struct VmConfig {
     /// Number of vCPUs, `1..=MAX_VCPUS`.
     pub vcpu_count: u8,
+    /// Require nested KVM on cold boot. Set to false for ordinary guests.
+    /// Nested VMs cannot export memory snapshots.
+    pub nested_virtualization: bool,
     /// Guest RAM in MiB; must be nonzero and fit the host and boot layout.
     pub memory_mib: u32,
     /// The ELF kernel image to load.
@@ -227,6 +235,7 @@ mod tests {
             vsock: None,
             network: None,
             virtio_console: false,
+            nested_virtualization: false,
             hotplug_mib: 0,
         }
     }

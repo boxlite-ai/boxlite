@@ -291,7 +291,7 @@ state inline.
 | `suspensionReason` | `character varying` | nullable |
 | `suspensionCleanupGracePeriodHours` | `integer` | default `24` |
 | `image_count_limit` | `integer` | default `20`; catalog entries an organization may keep |
-| `domain_count_limit` | `integer` | default `1`; domain names an organization may hold, bound or released |
+| `domain_count_limit` | `integer` | default `1` for schema compatibility. Commerce rank determines managed domain admission |
 | `boxLimitedNetworkEgress` | `boolean` | default `false` |
 | `experimentalConfig` | `jsonb` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
@@ -543,7 +543,6 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `outboundEnabled` | `boolean` | default `true`; `false` blocks all egress |
 | `outboundAllowNet` | `text[]` | nullable destination allowlist. A null or empty list leaves denials in effect. |
 | `outboundDenyNet` | `text[]` | nullable exclusions. Null preserves historical allow rules. An empty array marks port or IPv6 allows without exclusions. |
-| `warmPolicyClaimedAt` | `timestamptz(3)` | nullable reservation timestamp while a warm Box waits for the Runner to apply its outbound policy |
 | `authToken` | `character varying` | `nanoid(32)`, lowercased |
 | `daemonVersion` | `character varying` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
@@ -558,11 +557,10 @@ With outbound enabled, a matching denial takes precedence over any allow.
 For example, a Box with a null allowlist and `deny_net: ["192.0.2.8:443"]`
 still blocks new connections to that address on port 443.
 
-**Warm Box reservation.** The `warm_policy_unassigned` constraint permits
-a non-null timestamp only for the unassigned organization
-(`00000000-0000-0000-0000-000000000000`). After Runner acknowledgment, the API
-checks the reservation, clears the timestamp, assigns the Box and stores the
-policy in one update. See
+**Warm Box ownership.** Extended claims assign the tenant with
+`creationAdmission=pending` and inbound access disabled. After the Runner
+confirms the policy, the API checks the owner, Runner, lifecycle and
+`creationAdmissionUpdatedAt` before committing policy and admission. See
 [Cloud placement and recovery](../outbound-contract.md#cloud-placement-and-recovery)
 for expiration and retry behavior.
 
@@ -1072,14 +1070,14 @@ targets have no `app_id`, and a non-null `box_id` requires a valid port. App tar
 have no `box_id` or `port`. Unsupported target types and blank App references fail.
 
 Claim and binding run under `SELECT … FOR UPDATE` on the organization row; claim
-counts only platform names against `organization.domain_count_limit`. Neither
+counts only platform names against the effective subscription allowance. Neither
 operation touches `tunnel`. Binding a name held for another of the organization's
 ports sets the Box type/reference/port, clears `app_id` and `environment_id`, and leaves other names on
 that port alone. Unbinding (by full hostname, `DELETE /api/v1/domains/{hostname}/target`)
 clears the target references, environment and port, retaining the target type and the row.
 Destroying a Box and later deleting its database row preserve `box_id` and `port`.
 Lists and target resolution continue to return that stored target until explicit
-unbind or rebind. The REST binding endpoint validates the live Box and its
+unbind, rebind or domain deletion. The REST binding endpoint validates the live Box and its
 organization; no foreign key ties the domain's lifetime to Box cleanup.
 Revoking the tunnel also preserves the target: the name answers 404 until the port
 is declared again. Held names, including unbound names and bindings to deleted

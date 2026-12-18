@@ -13,7 +13,7 @@ import { JobService } from './job.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schemaName = `job_runner_status_${process.pid}_${randomUUID().replaceAll('-', '')}`
-const runnerId = 'runner-status-integration'
+const runnerId = randomUUID()
 
 function updateRunnerJobStatus(
   service: JobService,
@@ -52,9 +52,14 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
-    await dataSource.query('CREATE TABLE box (id text PRIMARY KEY, "runnerId" text, "desiredState" text)')
+    await dataSource.query('CREATE TABLE box (id text PRIMARY KEY, "runnerId" uuid, "desiredState" text)')
     repository = dataSource.getRepository(Job)
-    service = new JobService(repository, {} as any, {} as any, jobStateHandlerService as any)
+    service = new JobService(
+      repository,
+      { find: async () => [] } as any,
+      { del: jest.fn() } as any,
+      jobStateHandlerService as any,
+    )
   })
 
   afterAll(async () => {
@@ -102,9 +107,48 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
 
   const extended = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
 
+  it('rejects an expired claim before the next sweep', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended)
+    const old = new Date(Date.now() - 60 * 60_000)
+    await repository.update(job.id, { directDispatching: true, updatedAt: old })
+    await expect(updateRunnerJobStatus(service, job.id, runnerId, JobStatus.IN_PROGRESS)).rejects.toThrow(
+      ConflictException,
+    )
+    expect((await repository.findOneByOrFail({ id: job.id })).directDispatching).toBe(true)
+  })
+
+  it('expires a lost poll response without expiring an ordinary claim', async () => {
+    const lost = await insertJob(JobStatus.PENDING, extended)
+    const ordinary = await insertJob(JobStatus.PENDING)
+    const jobs = await service.pollJobs(runnerId, 2, 1, undefined, ['extended-outbound'])
+    expect(jobs).toHaveLength(2)
+    expect((await repository.findOneByOrFail({ id: ordinary.id })).directDispatching).toBe(false)
+    const old = new Date(Date.now() - 60 * 60_000)
+    await repository.update(lost.id, { updatedAt: old })
+    await service.handleStaleJobs()
+    expect((await repository.findOneByOrFail({ id: lost.id })).status).toBe(JobStatus.FAILED)
+    await expect(updateRunnerJobStatus(service, lost.id, runnerId, JobStatus.IN_PROGRESS)).rejects.toThrow()
+  })
+
+  it('does not replay an old completion over a successor with the same runner and target', async () => {
+    const old = await insertJob(JobStatus.COMPLETED, extended)
+    const successor = new Job({
+      resourceId: old.resourceId,
+      resourceType: ResourceType.BOX,
+      runnerId,
+      type: JobType.START_BOX,
+      status: JobStatus.IN_PROGRESS,
+      payload: extended,
+    })
+    await repository.insert(successor)
+    await updateRunnerJobStatus(service, old.id, runnerId, JobStatus.COMPLETED)
+    expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+    expect((await repository.findOneByOrFail({ id: successor.id })).status).toBe(JobStatus.IN_PROGRESS)
+  })
+
   it('rejects a late extended startup callback after reassignment', async () => {
     const job = await insertJob(JobStatus.IN_PROGRESS, extended)
-    await dataSource.query('UPDATE box SET "runnerId" = $1 WHERE id = $2', ['other', job.resourceId])
+    await dataSource.query('UPDATE box SET "runnerId" = $1 WHERE id = $2', [randomUUID(), job.resourceId])
     await expect(updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED)).rejects.toThrow()
     expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.IN_PROGRESS)
   })

@@ -8,12 +8,12 @@ import { Redis } from 'ioredis'
 import { TypedConfigService } from '../../config/typed-config.service'
 
 export type DomainSubscription = 'active' | 'required' | 'unavailable'
-export type DomainSubscriptionGrant = { status: DomainSubscription; expiresAt: number }
+export type DomainSubscriptionGrant = { status: DomainSubscription; expiresAt: number; rank?: number }
 
 const CACHE_TTL_MS = 60_000
 const RETRY_TTL_MS = 30_000
 const REFRESH_WAIT_MS = 3_000
-const CACHE_PREFIX = 'commerce:custom-domain-subscription:v2:'
+const CACHE_PREFIX = 'commerce:custom-domain-subscription:v3:'
 
 // Compare and publish together: a timed-out refresher cannot overwrite a newer
 // result. Redis time also bounds lifetime when the API clock runs ahead.
@@ -53,13 +53,23 @@ export function subscriptionExpiry(data: unknown, now: number): number | null {
   return end > now ? Math.min(end, now + CACHE_TTL_MS) : null
 }
 
-export function requireDomainSubscription(status: DomainSubscription): void {
+export const CUSTOM_DOMAIN_LIMIT = 10
+
+/** Apply the custom-domain threshold without changing the shared managed-domain grant. */
+export function customDomainStatus(grant: DomainSubscriptionGrant): DomainSubscription {
+  if (grant.status !== 'active') return grant.status
+  if (grant.expiresAt <= Date.now()) return 'unavailable'
+  return grant.rank !== undefined && grant.rank >= 2000 ? 'active' : 'required'
+}
+
+export function requireDomainSubscription(grant: DomainSubscriptionGrant): void {
+  const status = customDomainStatus(grant)
   if (status === 'active') return
   throw new HttpException(
     status === 'required'
       ? {
           code: 'subscription_required',
-          message: 'An active organization subscription is required for custom domains.',
+          message: 'Custom domains require a Team or higher plan.',
         }
       : { code: 'subscription_not_ready', message: 'Subscription eligibility is unavailable. Refresh in Dashboard.' },
     status === 'required' ? 403 : 409,
@@ -87,7 +97,11 @@ export class CustomDomainSubscriptionService {
           Number.isSafeInteger(grant.expiresAt) &&
           grant.expiresAt > Date.now()
         )
-          return { status: grant.status, expiresAt: grant.expiresAt }
+          return {
+            status: grant.status,
+            expiresAt: grant.expiresAt,
+            ...(Number.isSafeInteger(grant.rank) && { rank: grant.rank }),
+          }
       }
     } catch {
       this.logger.warn(`Unable to read custom-domain subscription cache for organization ${organizationId}`)
@@ -124,10 +138,11 @@ export class CustomDomainSubscriptionService {
           { timeout: 2_000, maxRedirects: 0, headers: { authorization: `Bearer ${token}` } },
         )
         const expiresAt = subscriptionExpiry(data, Date.now())
+        const rank = (data as { plan?: { rank?: unknown } }).plan?.rank
         grant =
           expiresAt === null
             ? { status: 'required', expiresAt: Date.now() + RETRY_TTL_MS }
-            : { status: 'active', expiresAt }
+            : { status: 'active', expiresAt, ...(typeof rank === 'number' && Number.isSafeInteger(rank) && { rank }) }
       } catch {
         this.logger.warn(`Unable to check custom-domain subscription for organization ${organizationId}`)
         grant = { status: 'unavailable', expiresAt: Date.now() + RETRY_TTL_MS }
