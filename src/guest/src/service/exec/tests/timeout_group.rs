@@ -156,3 +156,27 @@ async fn detached_timeout_watcher_releases_empty_group_before_deadline() {
     .await
     .expect("detached watcher must release an empty group before its deadline");
 }
+
+#[tokio::test]
+async fn cooperative_timeout_exits_on_sigterm_within_grace() {
+    let _guard = reap_test_guard().await;
+    let mut child = Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("start a cooperative process");
+    let identity = ProcessInstance::capture(Pid::from_raw(child.id() as i32))
+        .expect("capture the process before the deadline");
+    let _cleanup = KillOnDrop(identity);
+    let target = TimeoutTarget::from_spawn(Some(identity), None);
+    let watch = super::enforce_timeout(&target, "cooperative", tokio::time::Instant::now());
+    let reap = tokio::task::spawn_blocking(move || {
+        let _fence = reap_fence();
+        child.wait().unwrap()
+    });
+    let (_, exit) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(watch, reap) })
+            .await
+            .expect("cooperative process and watcher must finish");
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(exit.unwrap().signal(), Some(libc::SIGTERM));
+}

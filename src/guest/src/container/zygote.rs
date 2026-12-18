@@ -391,3 +391,7 @@ mod tests {
         assert!(recv_packet::<Response>(send.as_raw_fd(), 0).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/timed_zygote.rs"]
+mod timed_zygote_tests;

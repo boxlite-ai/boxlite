@@ -240,3 +240,95 @@ async fn lookup_failure_returns_err_status_from_stream() {
     assert_eq!(err.code(), tonic::Code::NotFound);
     assert!(stream.next().await.is_none());
 }
+
+#[test]
+fn timed_guest_exec_streams_output_before_killing_unresponsive_process() {
+    // Keep the production singleton reaper and subreaper state local to the
+    // test, including when Cargo runs multiple tests in the same process.
+    const CHILD: &str = "BOXLITE_TIMED_EXEC_STREAM_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    "service::exec::exec_stream_tests::",
+                    "timed_guest_exec_streams_output_before_killing_unresponsive_process"
+                ),
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "timed execution subprocess failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(check_guest_timeout());
+}
+
+async fn check_guest_timeout() {
+    use std::time::Duration;
+
+    let _guard = crate::reaper::reap_test_guard().await;
+    assert!(crate::reaper::REAPER
+        .set(crate::reaper::Reaper::install())
+        .is_ok());
+    let server = GuestServer::new(crate::layout::GuestLayout::new());
+
+    for tty in [
+        None,
+        Some(boxlite_shared::TtyConfig {
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        }),
+    ] {
+        let response = server
+            .exec_stream(Request::new(ExecRequest {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "trap '' TERM; printf 'ready\\n'; exec sleep 30".into(),
+                ],
+                tty,
+                timeout_ms: 1000,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        let (stdout, exit) = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut frames = response.into_inner();
+            let Some(ExecStreamEvent::Started(started)) =
+                frames.next().await.unwrap().unwrap().event
+            else {
+                panic!("expected started frame");
+            };
+            assert!(started.error.is_none());
+            let mut stdout = Vec::new();
+            while let Some(frame) = frames.next().await {
+                match frame.unwrap().event.unwrap() {
+                    ExecStreamEvent::Output(ExecOutput {
+                        event: Some(boxlite_shared::exec_output::Event::Stdout(chunk)),
+                    }) => stdout.extend(chunk.data),
+                    ExecStreamEvent::ProcessExited(status) => {
+                        assert_eq!(status.signal, nix::libc::SIGKILL)
+                    }
+                    ExecStreamEvent::Exit(status) => return (stdout, status),
+                    _ => {}
+                }
+            }
+            panic!("stream ended without the command's exit status");
+        })
+        .await
+        .expect("timed execution should finish after SIGKILL");
+        assert_eq!(exit.signal, nix::libc::SIGKILL);
+        assert_eq!(std::str::from_utf8(&stdout).unwrap().trim_end(), "ready");
+    }
+}
