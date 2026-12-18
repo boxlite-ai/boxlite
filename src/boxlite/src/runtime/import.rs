@@ -100,6 +100,7 @@ fn options_from_manifest(
     options.sanitize().map_err(|error| {
         BoxliteError::InvalidArgument(format!("invalid archive box_options: {error}"))
     })?;
+    options.hotplug_mib()?;
     if policy == ArchiveImportPolicy::Trusted {
         return Ok(options);
     }
@@ -480,6 +481,123 @@ mod tests {
         assert!(resolved.advanced.privileged);
 
         assert_eq!(resolved.advanced.security, security);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn trusted_import_preserves_memory_ceiling_in_tagged_disk_archive() {
+        use crate::litebox::archive::disk::{archive_version_for_options, build_archive};
+        use crate::litebox::archive::{FullCheckpointManifest, sha256_file};
+        use crate::vmm::VmmKind;
+
+        let dir = TempDir::new().unwrap();
+        let disk = dir.path().join(disk_filenames::CONTAINER_DISK);
+        std::fs::write(&disk, b"disk payload").unwrap();
+        let archive = dir.path().join("native.boxlite");
+        let mut options = BoxOptions {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        options.advanced.engine = Some(VmmKind::Native);
+        assert_eq!(archive_version_for_options(&options), 3);
+        options.max_memory_mib = Some(2048);
+        let version = archive_version_for_options(&options);
+        let manifest = ArchiveManifest {
+            version,
+            container_disk_checksum: sha256_file(&disk).unwrap(),
+            ..v3_manifest(options)
+        };
+        build_archive(&archive, &manifest, &disk, 3).unwrap();
+        let (decoded, _payload) = extract_and_verify(&archive, dir.path()).unwrap();
+        let trusted = options_from_manifest(&decoded, ArchiveImportPolicy::Trusted).unwrap();
+        assert_eq!(trusted.memory_mib, Some(512));
+        assert_eq!(trusted.max_memory_mib, Some(2048));
+        assert_eq!(trusted.hotplug_mib().unwrap(), Some(1536));
+        assert_eq!(decoded.version, 8);
+
+        let wire = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(wire["format"], "disk");
+        assert_eq!(wire["format_version"], 8);
+        assert!(wire.get("version").is_none());
+        assert!(wire.get("memory_checkpoint").is_none());
+        assert!(serde_json::from_value::<FullCheckpointManifest>(wire.clone()).is_err());
+        let roundtrip: ArchiveManifest = serde_json::from_value(wire).unwrap();
+        assert_eq!(roundtrip.box_options.unwrap().max_memory_mib, Some(2048));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn trusted_import_rejects_invalid_memory_ceiling() {
+        use crate::vmm::VmmKind;
+
+        let make_manifest = |memory_mib, max_memory_mib, engine| {
+            let mut options = BoxOptions {
+                memory_mib,
+                max_memory_mib,
+                ..Default::default()
+            };
+            options.advanced.engine = engine;
+            ArchiveManifest {
+                version: 8,
+                ..v3_manifest(options)
+            }
+        };
+
+        let equal_to_boot = make_manifest(Some(512), Some(512), Some(VmmKind::Native));
+        assert!(matches!(
+            options_from_manifest(&equal_to_boot, ArchiveImportPolicy::Trusted),
+            Err(BoxliteError::InvalidArgument(_))
+        ));
+
+        let unaligned_increment = make_manifest(Some(512), Some(700), Some(VmmKind::Native));
+        assert!(matches!(
+            options_from_manifest(&unaligned_increment, ArchiveImportPolicy::Trusted),
+            Err(BoxliteError::InvalidArgument(_))
+        ));
+
+        let non_native_engine = make_manifest(Some(512), Some(2048), Some(VmmKind::Libkrun));
+        assert!(matches!(
+            options_from_manifest(&non_native_engine, ArchiveImportPolicy::Trusted),
+            Err(BoxliteError::Unsupported(_))
+        ));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[test]
+    fn trusted_import_rejects_memory_ceiling_on_unsupported_platform() {
+        use crate::vmm::VmmKind;
+
+        let mut options = BoxOptions {
+            memory_mib: Some(512),
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        options.advanced.engine = Some(VmmKind::Native);
+        let manifest = ArchiveManifest {
+            version: 8,
+            ..v3_manifest(options)
+        };
+        assert!(matches!(
+            options_from_manifest(&manifest, ArchiveImportPolicy::Trusted),
+            Err(BoxliteError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn untrusted_import_rejects_memory_ceiling() {
+        let options = BoxOptions {
+            memory_mib: Some(512),
+            max_memory_mib: Some(2048),
+            ..Default::default()
+        };
+        let manifest = ArchiveManifest {
+            version: 8,
+            ..v3_manifest(options)
+        };
+        assert!(matches!(
+            options_from_manifest(&manifest, ArchiveImportPolicy::UntrustedRemote),
+            Err(BoxliteError::Unsupported(_))
+        ));
     }
 
     #[test]

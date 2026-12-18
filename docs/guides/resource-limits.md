@@ -174,7 +174,7 @@ Go information/list calls obtain CPUs from the existing callback without supplem
 Persistence stores numeric `cpus`; calculations normalize it to integer millicpu.
 Main-branch integer data remains readable, but experimental non-null `cpu_limit` or `cpu_limit_millicpu` records are rejected rather than silently converted.
 Fractional CPU archives require at least version 6; integer exports use the lowest version required by the box configuration.
-Disk-only import supports versions 1–7 and rejects unsupported or newer archive formats; see [Box archive formats](../concepts/storage.md#box-archive-formats).
+Disk-only import supports legacy versions 1–7 without a memory ceiling and tagged `disk/8` with a non-null `max_memory_mib`; see [Box archive formats](../concepts/storage.md#box-archive-formats).
 Downgrading a local database containing fractional CPUs is unsupported.
 
 Monitor consumption with `box.metrics().cpu_time_ms`.
@@ -239,11 +239,11 @@ The guest writes the box size to the container's cgroup, so these files show it:
 | File | Value | Example: `cpus=2, memory_mib=3072` |
 | --- | --- | --- |
 | `/sys/fs/cgroup/cpu.max` | `cpus` × 100000 over a 100000 µs period, lowered by a tighter `max_cpu_time` | `200000 100000` |
-| `/sys/fs/cgroup/memory.max` | `memory_mib` in bytes | `3221225472` |
+| `/sys/fs/cgroup/memory.max` | `max_memory_mib` in bytes when set, otherwise `memory_mib` in bytes | `3221225472` |
 | `/sys/fs/cgroup/pids.max` | No limit | `max` |
 
 Unset `cpus` and `memory_mib` show the VM defaults of 1 CPU and 1024 MiB.
-The VM size already enforces these limits. `memory.max` equals the VM memory, so the guest
+The VM size already enforces these limits. `memory.max` matches the VM memory ceiling (`max_memory_mib` when set, otherwise `memory_mib`), so the guest
 kernel's OOM killer normally acts first.
 
 | Container | Cgroup view |

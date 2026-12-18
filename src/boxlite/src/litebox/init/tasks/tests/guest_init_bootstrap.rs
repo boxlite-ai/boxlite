@@ -59,6 +59,13 @@ impl boxlite_shared::Guest for LegacyStartGuest {
         self.inner.thaw(request).await
     }
 
+    async fn memory_observation(
+        &self,
+        request: tonic::Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::MemoryObservationResponse>, tonic::Status> {
+        self.inner.memory_observation(request).await
+    }
+
     async fn resize_filesystem(
         &self,
         request: tonic::Request<boxlite_shared::ResizeFilesystemRequest>,
@@ -257,6 +264,13 @@ impl boxlite_shared::Guest for HangingPingGuest {
         request: tonic::Request<boxlite_shared::ThawRequest>,
     ) -> Result<tonic::Response<boxlite_shared::ThawResponse>, tonic::Status> {
         self.inner.thaw(request).await
+    }
+
+    async fn memory_observation(
+        &self,
+        request: tonic::Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::MemoryObservationResponse>, tonic::Status> {
+        self.inner.memory_observation(request).await
     }
 
     async fn resize_filesystem(

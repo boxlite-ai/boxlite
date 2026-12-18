@@ -13,10 +13,16 @@ pub(crate) const CAPABILITY_POLICY_ARCHIVE_VERSION: u32 = 4;
 pub(crate) const PUBLISHED_PORTS_ARCHIVE_VERSION: u32 = 5;
 pub(crate) const FRACTIONAL_CPUS_ARCHIVE_VERSION: u32 = 6;
 pub(crate) const MANAGED_MOUNTS_ARCHIVE_VERSION: u32 = 7;
-pub(crate) const MAX_SUPPORTED_VERSION: u32 = MANAGED_MOUNTS_ARCHIVE_VERSION;
+const MAX_LEGACY_VERSION: u32 = MANAGED_MOUNTS_ARCHIVE_VERSION;
+const MEMORY_CEILING_ARCHIVE_VERSION: u32 = 8;
+pub(crate) const MAX_SUPPORTED_VERSION: u32 = MEMORY_CEILING_ARCHIVE_VERSION;
 
 pub(crate) fn archive_version_for_options(options: &BoxOptions) -> u32 {
-    if !options.mounts.is_empty() || options.volumes.iter().any(|m| m.managed_volume.is_some()) {
+    if options.max_memory_mib.is_some() {
+        MEMORY_CEILING_ARCHIVE_VERSION
+    } else if !options.mounts.is_empty()
+        || options.volumes.iter().any(|m| m.managed_volume.is_some())
+    {
         MANAGED_MOUNTS_ARCHIVE_VERSION
     } else if options
         .cpu_count()
@@ -32,9 +38,10 @@ pub(crate) fn archive_version_for_options(options: &BoxOptions) -> u32 {
     }
 }
 
-/// Disk-only archive manifest stored as `manifest.json` inside `.boxlite` archives (v1–v7).
+/// Disk-only archive manifest stored as `manifest.json` inside `.boxlite` archives.
 #[derive(Debug)]
 pub struct ArchiveManifest {
+    /// Logical disk version. Version 8 uses `format: "disk"` and `format_version` on the wire.
     pub version: u32,
     pub box_name: Option<String>,
     pub image: String,
@@ -46,7 +53,12 @@ pub struct ArchiveManifest {
 
 #[derive(Serialize)]
 struct ArchiveManifestWireRef<'a> {
-    version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format_version: Option<u32>,
     box_name: &'a Option<String>,
     image: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,6 +66,15 @@ struct ArchiveManifestWireRef<'a> {
     guest_disk_checksum: &'a str,
     container_disk_checksum: &'a str,
     exported_at: &'a str,
+}
+
+// Legacy readers ignore unknown box options, so a ceiling must never travel under `version`.
+fn check_memory_ceiling(version: u32, options: Option<&BoxOptions>) -> Result<(), &'static str> {
+    let has_ceiling = options.is_some_and(|opts| opts.max_memory_mib.is_some());
+    if has_ceiling != (version == MEMORY_CEILING_ARCHIVE_VERSION) {
+        return Err("disk/8 requires max_memory_mib and legacy disk versions forbid it");
+    }
+    Ok(())
 }
 
 impl Serialize for ArchiveManifest {
@@ -64,8 +85,13 @@ impl Serialize for ArchiveManifest {
                 self.version
             )));
         }
+        check_memory_ceiling(self.version, self.box_options.as_ref())
+            .map_err(serde::ser::Error::custom)?;
+        let tagged = self.version > MAX_LEGACY_VERSION;
         ArchiveManifestWireRef {
-            version: self.version,
+            version: (!tagged).then_some(self.version),
+            format: tagged.then_some("disk"),
+            format_version: tagged.then_some(self.version),
             box_name: &self.box_name,
             image: &self.image,
             box_options: &self.box_options,
@@ -77,20 +103,25 @@ impl Serialize for ArchiveManifest {
     }
 }
 
-fn deserialize_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<()>, D::Error> {
-    let _ = serde::de::IgnoredAny::deserialize(d)?;
-    Ok(Some(()))
+// Missing keys default to None; present keys (including null) must deserialize as T.
+fn deserialize_present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
 struct ArchiveManifestRaw {
-    version: u32,
     #[serde(default, deserialize_with = "deserialize_present")]
-    format: Option<()>,
+    version: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_present")]
-    format_version: Option<()>,
-    #[serde(default)]
-    memory_checkpoint: Option<serde::de::IgnoredAny>,
+    format: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    format_version: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    memory_checkpoint: Option<Option<serde::de::IgnoredAny>>,
     box_name: Option<String>,
     image: String,
     #[serde(
@@ -106,24 +137,26 @@ struct ArchiveManifestRaw {
 impl<'de> Deserialize<'de> for ArchiveManifest {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = ArchiveManifestRaw::deserialize(deserializer)?;
-        if raw.format.is_some() || raw.format_version.is_some() {
-            return Err(serde::de::Error::custom(
-                "disk-only ArchiveManifest must not contain 'format' or 'format_version'",
-            ));
-        }
-        if raw.memory_checkpoint.is_some() {
-            return Err(serde::de::Error::custom(
-                "disk-only ArchiveManifest must not contain a non-null 'memory_checkpoint'",
-            ));
-        }
-        if !(1..=MAX_SUPPORTED_VERSION).contains(&raw.version) {
-            return Err(serde::de::Error::custom(format!(
-                "Unsupported disk archive version {} (supported: 1..={MAX_SUPPORTED_VERSION})",
-                raw.version
-            )));
-        }
+        let version = match (
+            raw.version,
+            raw.format.as_deref(),
+            raw.format_version,
+            raw.memory_checkpoint,
+        ) {
+            (Some(v @ 1..=MAX_LEGACY_VERSION), None, None, None | Some(None)) => v,
+            (None, Some("disk"), Some(MEMORY_CEILING_ARCHIVE_VERSION), None) => {
+                MEMORY_CEILING_ARCHIVE_VERSION
+            }
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "invalid disk manifest discriminants",
+                ));
+            }
+        };
+        check_memory_ceiling(version, raw.box_options.as_ref())
+            .map_err(serde::de::Error::custom)?;
         Ok(Self {
-            version: raw.version,
+            version,
             box_name: raw.box_name,
             image: raw.image,
             box_options: raw.box_options,
@@ -137,16 +170,19 @@ impl<'de> Deserialize<'de> for ArchiveManifest {
 /// Parse and validate a disk-only archive manifest from raw JSON bytes.
 pub(crate) fn parse_manifest(bytes: &[u8]) -> BoxliteResult<ArchiveManifest> {
     match inspect_manifest_kind(bytes)? {
-        ManifestKind::LegacyDisk(v) if v <= MAX_SUPPORTED_VERSION => serde_json::from_slice(bytes)
+        ManifestKind::LegacyDisk(1..=MAX_LEGACY_VERSION)
+        | ManifestKind::TaggedDisk(MEMORY_CEILING_ARCHIVE_VERSION) => serde_json::from_slice(bytes)
             .map_err(|e| BoxliteError::Storage(format!("Invalid manifest: {e}"))),
         ManifestKind::LegacyDisk(v) => Err(BoxliteError::Storage(format!(
-            "Unsupported archive version {v} (max supported: {MAX_SUPPORTED_VERSION}). Upgrade boxlite."
+            "Unsupported archive version {v} (max supported: {MAX_LEGACY_VERSION}). Upgrade boxlite."
         ))),
-        ManifestKind::TaggedDisk(v) if v >= 8 => Err(BoxliteError::Storage(format!(
-            "Unsupported disk archive version {v} (max supported: {MAX_SUPPORTED_VERSION}). Upgrade boxlite."
-        ))),
+        ManifestKind::TaggedDisk(v) if v > MAX_SUPPORTED_VERSION => {
+            Err(BoxliteError::Storage(format!(
+                "Unsupported disk archive version {v} (max supported: {MAX_SUPPORTED_VERSION}). Upgrade boxlite."
+            )))
+        }
         ManifestKind::TaggedDisk(v) => Err(BoxliteError::Storage(format!(
-            "Invalid tagged disk archive version {v}: versions 1..={MAX_SUPPORTED_VERSION} must use legacy format"
+            "Invalid tagged disk archive version {v}: versions 1..={MAX_LEGACY_VERSION} must use legacy format"
         ))),
         ManifestKind::FullCheckpoint(_) | ManifestKind::LegacyFullDraft => {
             Err(BoxliteError::Unsupported(

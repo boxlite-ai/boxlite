@@ -111,9 +111,9 @@ BoxLite separates disk-only archives and full memory checkpoint archives into
 two independent formats and version namespaces:
 
 1. **Disk-only archives** (`LiteBox::export(ExportOptions::default(), ...)` and disk checkpoints):
-   - Versions `1`–`7` use a top-level integer `"version": 1..=7`. Export
-     automatically selects the minimum version required by the box configuration
-     (`3`–`7`).
+   - Versions `1`–`7` use a top-level integer `"version": 1..=7`. Without a
+     memory ceiling, export selects the minimum version required by the box
+     configuration (`3`–`7`).
 
      | Version | Key format / feature |
      |---------|----------------------|
@@ -125,14 +125,13 @@ two independent formats and version namespaces:
      | `6` | Fractional CPUs |
      | `7` | Managed/typed mounts |
 
-   - Future disk-only versions (`>= 8`, such as planned `max_memory_mib`
-     support) use `"format": "disk"` and `"format_version": <n>` without
-     top-level `"version"` or `"memory_checkpoint"`, so older importers fail
-     closed due to the missing required `"version"` field and disk-only
-     evolution stays decoupled from full memory checkpoints. Any
-     `"memory_checkpoint"` field on a `"format": "disk"` manifest (including
-     `null`) is rejected as a format error. The current build supports
-     disk-only archives through version `7`.
+   - A box with `max_memory_mib` set uses `"format": "disk"` and
+     `"format_version": 8` (`disk/8`). The manifest omits top-level `"version"`
+     so older importers reject the archive instead of silently dropping the
+     ceiling. `disk/8` requires a non-null `box_options.max_memory_mib`;
+     legacy disk versions reject a non-null ceiling. The ceiling is a
+     configuration setting, not a memory snapshot. Any `"memory_checkpoint"`
+     field on a `"format": "disk"` manifest (including `null`) is rejected.
 
 2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
    - Use `"format": "full"` and `"format_version": 1`
@@ -172,7 +171,7 @@ two independent formats and version namespaces:
 
 - **`<= v0.15.0`:** Extracts the full archive payload into a temporary directory before reading `manifest.json`; `"format": "full"` (`full/1`) and `"format": "disk"` (`>= 8`) still fail closed due to the missing required `"version"` field, but only after consuming temporary disk space to extract the payload.
 - **`v0.16.0`–`v0.16.3` (`#3104`):** Earliest importers to skip payload extraction on unsupported manifests—creates a `TempDir` and extracts the leading `manifest.json`, then validates immediately and fails on missing `"version"` without extracting trailing `disk.qcow2`, `vmstate.krun`, or `guest-rootfs.ext4` (`v0.16.3` tag is commit `73c5adc195`, which precedes `#3368`).
-- **Post-`v0.16.3` `main` (starting at commit `cef3f950a` / `#3368`, until a release tag includes it):** Preflights the leading `manifest.json` in memory before creating a `TempDir` or writing `manifest.json` to disk, rejecting `"format": "full"` and `"format": "disk"` (`>= 8`) with zero temporary disk usage during local extraction (REST upload endpoints still buffer the incoming HTTP upload to a temporary file before invoking the importer).
+- **Starting at commit `cef3f950a` (`#3368`):** Preflights the leading `manifest.json` in memory before creating a `TempDir` or writing `manifest.json` to disk. Disk-only import rejects `full/1` and unsupported disk versions at this point. Builds without `disk/8` support reject that format too. REST upload endpoints still buffer the incoming HTTP upload to a temporary file before invoking the importer.
 
 ## File copy conflicts
 

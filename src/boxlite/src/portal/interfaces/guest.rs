@@ -219,6 +219,29 @@ impl GuestInterface {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn managed_memory_bytes(&mut self, qualify: bool) -> BoxliteResult<u64> {
+        let observation = self
+            .client
+            .memory_observation(boxlite_shared::MemoryObservationRequest { qualify })
+            .await
+            .map_err(|error| match error.code() {
+                tonic::Code::Unimplemented | tonic::Code::FailedPrecondition => {
+                    BoxliteError::Unsupported(format!(
+                        "guest cannot observe hotplug memory: {error}"
+                    ))
+                }
+                _ => BoxliteError::Engine(format!("guest memory observation failed: {error}")),
+            })?
+            .into_inner();
+        if observation.version != 1 || observation.managed_bytes == 0 {
+            return Err(BoxliteError::Unsupported(
+                "invalid guest memory observation".into(),
+            ));
+        }
+        Ok(observation.managed_bytes)
+    }
+
     /// Fill the container root disk after the kernel observes its new capacity.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) async fn resize_filesystem(&mut self, minimum_bytes: u64) -> BoxliteResult<()> {
@@ -348,6 +371,141 @@ mod tests {
 
             assert!(matches!(error, BoxliteError::Unsupported(_)));
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn managed_memory_bytes_handles_responses_and_status_codes() {
+        use std::sync::{Arc, Mutex};
+        use tonic::{Request, Response, Status};
+
+        type Reply = Result<boxlite_shared::MemoryObservationResponse, Status>;
+
+        struct MockGuest {
+            reply: Arc<Mutex<Reply>>,
+            last_qualify: Arc<Mutex<Option<bool>>>,
+        }
+
+        #[tonic::async_trait]
+        impl boxlite_shared::Guest for MockGuest {
+            async fn bootstrap(
+                &self,
+                _: Request<boxlite_shared::GuestBootstrapRequest>,
+            ) -> Result<Response<boxlite_shared::GuestBootstrapResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn init(
+                &self,
+                _: Request<boxlite_shared::GuestInitRequest>,
+            ) -> Result<Response<boxlite_shared::GuestInitResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn ping(
+                &self,
+                _: Request<boxlite_shared::PingRequest>,
+            ) -> Result<Response<boxlite_shared::PingResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn shutdown(
+                &self,
+                _: Request<boxlite_shared::ShutdownRequest>,
+            ) -> Result<Response<boxlite_shared::ShutdownResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn quiesce(
+                &self,
+                _: Request<boxlite_shared::QuiesceRequest>,
+            ) -> Result<Response<boxlite_shared::QuiesceResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn thaw(
+                &self,
+                _: Request<boxlite_shared::ThawRequest>,
+            ) -> Result<Response<boxlite_shared::ThawResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn sync_clock(
+                &self,
+                _: Request<boxlite_shared::SyncClockRequest>,
+            ) -> Result<Response<boxlite_shared::SyncClockResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn memory_observation(
+                &self,
+                request: Request<boxlite_shared::MemoryObservationRequest>,
+            ) -> Result<Response<boxlite_shared::MemoryObservationResponse>, Status> {
+                *self.last_qualify.lock().unwrap() = Some(request.into_inner().qualify);
+                self.reply.lock().unwrap().clone().map(Response::new)
+            }
+            async fn resize_filesystem(
+                &self,
+                _: Request<boxlite_shared::ResizeFilesystemRequest>,
+            ) -> Result<Response<boxlite_shared::ResizeFilesystemResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+
+        let reply = Arc::new(Mutex::new(Ok(boxlite_shared::MemoryObservationResponse {
+            version: 1,
+            managed_bytes: 512 << 20,
+        })));
+        let last_qualify = Arc::new(Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = MockGuest {
+            reply: Arc::clone(&reply),
+            last_qualify: Arc::clone(&last_qualify),
+        };
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(boxlite_shared::GuestServer::new(svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut guest = GuestInterface::new(channel);
+
+        assert_eq!(guest.managed_memory_bytes(true).await.unwrap(), 512 << 20);
+        assert_eq!(*last_qualify.lock().unwrap(), Some(true));
+
+        for bad in [
+            boxlite_shared::MemoryObservationResponse {
+                version: 2,
+                managed_bytes: 512 << 20,
+            },
+            boxlite_shared::MemoryObservationResponse {
+                version: 1,
+                managed_bytes: 0,
+            },
+        ] {
+            *reply.lock().unwrap() = Ok(bad);
+            assert!(matches!(
+                guest.managed_memory_bytes(false).await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+
+        for code in [tonic::Code::Unimplemented, tonic::Code::FailedPrecondition] {
+            *reply.lock().unwrap() = Err(Status::new(code, "unsupported"));
+            assert!(matches!(
+                guest.managed_memory_bytes(false).await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+
+        *reply.lock().unwrap() = Err(Status::permission_denied("denied"));
+        assert!(matches!(
+            guest.managed_memory_bytes(false).await,
+            Err(BoxliteError::Engine(_))
+        ));
+
+        server.abort();
     }
 }
 
