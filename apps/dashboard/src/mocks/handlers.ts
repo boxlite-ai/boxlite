@@ -187,6 +187,9 @@ export const handlers = [
     }),
   ),
   http.get(`${API_URL}/organizations`, () => HttpResponse.json(mockOrganizations)),
+  http.get(`${API_URL}/organizations/:organizationId/referrals/count`, ({ params }) =>
+    HttpResponse.json({ count: params.organizationId === MOCK_ORGANIZATION.id ? 12 : 0 }),
+  ),
   http.get(`${API_URL}/organizations/:organizationId`, ({ params }) => {
     const organization = mockOrganizations.find(({ id }) => id === params.organizationId)
     return organization ? HttpResponse.json(organization) : new HttpResponse(null, { status: 404 })
@@ -728,6 +731,15 @@ export const handlers = [
     const [removed] = MOCK_PAYMENT_METHODS.splice(index, 1)
     if (removed.isDefault && MOCK_PAYMENT_METHODS.length > 0) MOCK_PAYMENT_METHODS[0].isDefault = true
     return new HttpResponse(null, { status: 204 })
+  }),
+  http.get(`${BILLING_API_URL}/organization/:organizationId/tags`, ({ params, request }) => {
+    const { organizationId } = params
+    const tag = new URL(request.url).searchParams.get('tag')
+    if (tag !== 'ambassador' || (organizationId !== MOCK_ORGANIZATION.id && organizationId !== 'demo-acme')) {
+      return new HttpResponse(null, { status: 404 })
+    }
+    const tagInfo = organizationId === MOCK_ORGANIZATION.id ? { ambassador: { name: 'Jordan Lee' } } : {}
+    return HttpResponse.json({ organizationId, tag, tagInfo, visibleToUser: true })
   }),
   http.get(`${BILLING_API_URL}/organization/:organizationId/referral-code`, ({ params }) => {
     const index = mockOrganizations.findIndex(({ id }) => id === params.organizationId)
