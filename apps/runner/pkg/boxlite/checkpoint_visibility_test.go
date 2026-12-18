@@ -6,6 +6,8 @@ package boxlite
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +51,7 @@ func TestCheckpointVisibilityDuringReplacement(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	})
-	// Adopt an existing candidate, then leave the predecessor pending cleanup.
+	// Resume a published replacement whose predecessor is still busy.
 	req := checkpoint.RestoreRequest{
 		OperationID: op, Sequence: 1, Target: "public", Mode: "recover",
 		PlatformEnv: map[string]string{"BOXLITE_BOX_ID": "public"},
@@ -59,7 +61,22 @@ func TestCheckpointVisibilityDuringReplacement(t *testing.T) {
 		},
 	}
 	ctx := t.Context()
-	_, err := client.RestoreCheckpoint(ctx, req, uuid.NewString(), checkpoint.Artifacts{}, nil)
+	root := client.checkpointOperations().Root
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	record, err := json.Marshal(map[string]any{
+		"version": 1, "request": req, "stage": "removing",
+		"acceptedId": "new", "publishedId": "new", "predecessorId": "old",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, fmt.Sprintf("%x.json", sha256.Sum256([]byte(req.Target))))
+	if err := os.WriteFile(path, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.RestoreCheckpoint(ctx, req, uuid.NewString(), checkpoint.Artifacts{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "predecessor cleanup failed") {
 		t.Fatalf("expected pending cleanup: %v", err)
 	}

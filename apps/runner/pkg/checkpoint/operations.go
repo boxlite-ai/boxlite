@@ -182,14 +182,14 @@ func (o Operations) Bindings() (map[string]string, error) {
 	return bindings, nil
 }
 
-// NativeTargets retains cleanup identities across explicit invalidation or
-// retirement, including a candidate committed before its receipt was written.
+// NativeTargets uses the public name only until a native ID is known.
+// Unpublished imports require a separate ownership check.
 func (l *TargetLease) NativeTargets() ([]string, error) {
 	record, err := l.read()
 	if err != nil {
 		return nil, err
 	}
-	ids := []string{l.target}
+	var ids []string
 	if record != nil {
 		if record.PublishedID != "" {
 			ids = append(ids, record.PublishedID)
@@ -197,28 +197,29 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 		if record.PredecessorID != "" {
 			ids = append(ids, record.PredecessorID)
 		}
-		if record.Request.OperationID != "" {
-			ids = append(ids, "checkpoint-"+record.Request.OperationID)
-		}
+	}
+	if len(ids) == 0 {
+		ids = append(ids, l.target)
 	}
 	return ids, nil
 }
 
 func (l *TargetLease) ClearPublished() error {
 	record, err := l.read()
-	if err != nil || record == nil || record.PublishedID == "" {
+	if err != nil || record == nil || (record.PublishedID == "" && record.PredecessorID == "") {
 		return err
 	}
-	record.PublishedID = ""
+	record.PublishedID, record.PredecessorID = "", ""
 	return l.write(*record)
 }
 
-func (l *TargetLease) UnpublishedCandidate() (string, error) {
+// Retirement and invalidation fence replay but retain the cleanup identity.
+func (l *TargetLease) UnpublishedCandidate() (*RestoreRequest, error) {
 	record, err := l.read()
-	if err != nil || record == nil || record.Stage != "importing" {
-		return "", err
+	if err != nil || record == nil || record.AcceptedID != "" || record.Request.OperationID == "" {
+		return nil, err
 	}
-	return "checkpoint-" + record.Request.OperationID, nil
+	return &record.Request, nil
 }
 
 func (l *TargetLease) read() (*restoreRecord, error) {

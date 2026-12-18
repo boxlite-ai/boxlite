@@ -18,9 +18,10 @@ import (
 // DownloadedArchive owns one import attempt's source file. Keep it until native
 // import finishes; each attempt has a distinct private staging directory.
 type DownloadedArchive struct {
-	Path      string
-	Artifact  Artifact
-	directory string
+	RestoreKey string
+	Path       string
+	Artifact   Artifact
+	directory  string
 }
 
 func (d *DownloadedArchive) Close() error { return os.RemoveAll(d.directory) }

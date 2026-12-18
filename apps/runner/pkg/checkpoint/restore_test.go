@@ -35,7 +35,7 @@ type recoveryNative struct {
 	env           map[string]string
 }
 
-func (n *recoveryNative) Lookup(_ context.Context, target string) (*NativeBox, error) {
+func (n *recoveryNative) Lookup(_ context.Context, target, key string) (*NativeBox, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	id, err := n.operations.Resolve(target)
@@ -353,7 +353,7 @@ func TestCheckpointRestoreRetainsLateNativeSuccessAfterCallerCancellation(t *tes
 	if err != nil || record == nil || record.Stage != "accepted" {
 		t.Fatalf("late native completion was not recorded: %#v %v", record, err)
 	}
-	current, err := native.Lookup(context.Background(), request.Target)
+	current, err := native.Lookup(context.Background(), request.Target, "")
 	if err != nil || current == nil || current.ID != record.AcceptedID {
 		t.Fatalf("accepted child did not survive cancellation: %#v %v", current, err)
 	}
@@ -379,7 +379,7 @@ func TestCheckpointRestoreResumesPredecessorCleanupWithoutImportingAgain(t *test
 	if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil {
 		t.Fatal("cleanup failure was hidden")
 	}
-	published, err := native.Lookup(t.Context(), request.Target)
+	published, err := native.Lookup(t.Context(), request.Target, "")
 	if err != nil || published == nil || published.ID == predecessor || native.current.ID != predecessor {
 		t.Fatalf("candidate was not published before cleanup: %#v %v", published, err)
 	}

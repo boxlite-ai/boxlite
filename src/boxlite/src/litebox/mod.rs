@@ -82,6 +82,23 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
+    /// Check host-only restore provenance against this exact native identity.
+    #[doc(hidden)]
+    pub fn matches_runner_restore(&self, key: &str) -> bool {
+        let Ok(local) = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+        else {
+            return false;
+        };
+        local
+            .runtime
+            .box_manager
+            .store()
+            .matches_restore(self.id(), key)
+            .unwrap_or(false)
+    }
+
     /// Create a LiteBox from backend implementations.
     pub(crate) fn new(
         box_backend: Arc<dyn BoxBackend>,

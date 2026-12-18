@@ -51,23 +51,14 @@ impl BoxManager {
 
     /// Add a new box to the database.
     pub fn add_box(&self, config: &BoxConfig, state: &BoxState) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, None)
+        self.add_box_with_origin(config, state, None)
     }
 
-    pub(crate) fn add_clone_box(
+    pub(crate) fn add_box_with_origin(
         &self,
         config: &BoxConfig,
         state: &BoxState,
-        base_disk_id: &crate::BaseDiskID,
-    ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, Some(base_disk_id))
-    }
-
-    fn add_box_impl(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
-        base_disk_id: Option<&crate::BaseDiskID>,
+        origin: Option<crate::db::BoxOrigin<'_>>,
     ) -> BoxliteResult<()> {
         // Check name uniqueness if name is set
         if let Some(ref name) = config.name
@@ -87,8 +78,8 @@ impl BoxManager {
             )));
         }
 
-        if let Some(base_disk_id) = base_disk_id {
-            self.store.save_clone(config, state, base_disk_id)?;
+        if origin.is_some() {
+            self.store.save_with_origin(config, state, origin)?;
         } else {
             self.store.save(config, state)?;
         }

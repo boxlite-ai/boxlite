@@ -251,7 +251,7 @@ func TestCheckpointNativeAdapterLookupAndRemoval(t *testing.T) {
 				_, _ = io.WriteString(w, checkpointWireBox("native-target", "target", "stopped", "alpine:latest"))
 			})
 			native := nativeCheckpointRecovery{client: client, target: "target"}
-			info, err := native.Lookup(t.Context(), "target")
+			info, err := native.Lookup(t.Context(), "target", "")
 			switch status {
 			case http.StatusOK:
 				if err != nil || info == nil || info.ID != "native-target" || info.State != "stopped" {
@@ -333,7 +333,7 @@ func TestCheckpointNativeAdapterImport(t *testing.T) {
 				t.Fatal(err)
 			}
 			native := nativeCheckpointRecovery{client: client, target: "target"}
-			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
+			source := &checkpoint.DownloadedArchive{Path: path, RestoreKey: "target/1/op", Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
 			id, err := native.Import(t.Context(), source, map[string]string{"BOXLITE_BOX_ID": "target"}, "checkpoint-test")
 			if fail {
 				if err == nil {

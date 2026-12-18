@@ -540,12 +540,16 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if err := operation.CheckIdle(); err != nil {
 		return "", "", err
 	}
-	candidate, err := operation.UnpublishedCandidate()
+	candidate, err := c.unpublishedCheckpoint(ctx, operation)
 	if err != nil {
 		return "", "", err
 	}
-	if candidate != "" {
-		if err := c.runtime.ForceRemove(ctx, candidate); err != nil && !boxlite.IsNotFound(err) {
+	if candidate != nil {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		// Keep the target lease until native removal has finished.
+		if err := c.runtime.ForceRemove(context.WithoutCancel(ctx), candidate.ID); err != nil && !boxlite.IsNotFound(err) {
 			return "", "", err
 		}
 	}
@@ -704,7 +708,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	var bx *boxlite.Box
 	var created bool
 	if boxDto.RequireExisting || id != boxDto.Id {
-		bx, err = c.runtime.Get(ctx, id)
+		bx, err = c.getResolvedBox(ctx, boxDto.Id, id)
 	}
 	// The target lease excludes HTTP destruction until adoption/start finishes.
 	// Never recreate a replay target whose single-use credential was skipped.
@@ -938,12 +942,22 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	if err != nil {
 		return err
 	}
+	candidate, err := c.unpublishedCheckpoint(ctx, operation)
+	if err != nil {
+		return err
+	}
+	if candidate != nil {
+		ids = append(ids, candidate.ID)
+	}
 	root, _ := c.agentRoot()
 	for _, id := range ids {
-		// NativeTargets can contain a name. Resolve it before removal drops the mapping.
+		// Only the public target may be resolved by name. A stale native ID can be reused as an alias.
 		info, lookupErr := c.runtime.GetInfo(ctx, id)
 		if lookupErr != nil && !boxlite.IsNotFound(lookupErr) {
-			c.logger.WarnContext(ctx, "cannot resolve native ID for Codex receipt cleanup", "error", lookupErr)
+			return lookupErr
+		}
+		if id != boxId && (info == nil || info.ID != id) {
+			continue
 		}
 		if err := c.runtime.ForceRemove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
 			return err
@@ -1196,7 +1210,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 	if err != nil {
 		return nil, err
 	}
-	bx, err := c.runtime.Get(ctx, id)
+	bx, err := c.getResolvedBox(ctx, boxId, id)
 	if err != nil {
 		return nil, boxLookupError(fmt.Errorf("box %s not found: %w", boxId, err))
 	}
