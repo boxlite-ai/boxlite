@@ -1489,10 +1489,19 @@ the checkpoint restore journal in create mode and returns the operation ID,
 sequence and target native ID. Both jobs require the `checkpoint-migration`
 poll capability.
 
-For a migration carrying the read-only `/opt/boxlite/agents` mount, the
-destination builds its own verified bundle before native import. The source
-path identifies a snapshot, but it cannot tell the destination which tools
-were present. Provision both OpenCode and Codex on the destination.
+Provision both OpenCode and Codex on the destination. Drain imports recognize
+the read-only `/opt/boxlite/agents` bundle and one older layout with two
+separate read-only mounts under that directory, in either order.
+
+| Host path relative to `/opt/boxlite/agents/` | Guest directory under the same root |
+| --- | --- |
+| `codex/0.177.4/linux-amd64-<64 lowercase hex digits>` | `codex` |
+| `opencode/2.2.2/linux-amd64` | `opencode` |
+
+The pair must be complete and contain only local mounts. Both layouts map
+to one read-only bundle built from the destination's verified releases.
+The guest keeps both tool paths. This rewrite applies only during migration
+and does not update previously imported Boxes or user checkpoints.
 
 ```text
 Verify local releases → rewrite the bind → import → record the native ID → publish

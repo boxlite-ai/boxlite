@@ -1044,6 +1044,12 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
 		t.Skip("set BOXLITE_TEST_MIGRATION_VM=1 on a virtualization-capable host")
 	}
+	t.Run("bundle", func(t *testing.T) { drainGuestFileRoundTrip(t, false) })
+	t.Run("separate releases", func(t *testing.T) { drainGuestFileRoundTrip(t, true) })
+}
+
+func drainGuestFileRoundTrip(t *testing.T, separate bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	a, b := migrationRunner(t), migrationRunner(t)
@@ -1059,7 +1065,13 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bx, err := a.runtime.Create(ctx, "docker.io/library/alpine:3.21", sdk.WithName(id), sdk.WithAutoRemove(false), sdk.WithCmd("sleep", "240"), source.bind())
+	opts := []sdk.BoxOption{sdk.WithName(id), sdk.WithAutoRemove(false), sdk.WithCmd("sleep", "240")}
+	if separate {
+		opts = append(opts, sdk.WithBindMountReadOnly(source.codex, codexTarget), sdk.WithBindMountReadOnly(source.openCode, openCodeTarget))
+	} else {
+		opts = append(opts, source.bind())
+	}
+	bx, err := a.runtime.Create(ctx, "docker.io/library/alpine:3.21", opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
