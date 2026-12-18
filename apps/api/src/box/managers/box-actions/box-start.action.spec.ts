@@ -196,7 +196,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
 
     // The action started the box on its OWN runner, not a different one.
     expect(runnerUsedForStart?.id).toBe(ownRunnerId)
-    expect(startBox).toHaveBeenCalledWith(box.id, box.authToken, expect.any(Object))
+    expect(startBox).toHaveBeenCalledWith(box.id, box.authToken, expect.any(Object), box)
     // findOneOrFail was only ever asked about the box's own runner.
     for (const call of runnerService.findOneOrFail.mock.calls) {
       expect(call[0]).toBe(ownRunnerId)
@@ -395,14 +395,14 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const startBox = jest.fn(async () => undefined)
     const runnerInfo = jest.fn(async () => ({ capabilities: [] }))
     const lockCode = new LockCode('lock-readonly-unsupported')
-    const update = jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
-      Object.assign(box, opts.updateData)
-      return box
-    })
+    const updateWhere = jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => ({
+      ...box,
+      ...opts.updateData,
+    }))
     const action = new BoxStartAction(
       { findOneOrFail: jest.fn(async () => ({ id: ownRunnerId, state: RunnerState.READY, capabilities: [] })) } as any,
       { create: jest.fn(async () => ({ startBox, runnerInfo })) } as any,
-      { update } as any,
+      { updateWhere } as any,
       { findOne: jest.fn(async () => ({ boxMetadata: {} })) } as any,
       { getOrThrow: () => 1 } as any,
       { getCode: jest.fn(async () => lockCode) } as any,
@@ -414,7 +414,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     await expect((action as BoxAction).run(box, { lockCode })).resolves.toBe(DONT_SYNC_AGAIN)
     expect(startBox).not.toHaveBeenCalled()
     expect(box.state).toBe(BoxState.ERROR)
-    expect(update.mock.calls[0][1].updateData.errorReason).toContain('VOLUME_MOUNT_OPTIONS_UNSUPPORTED')
+    expect(updateWhere.mock.calls[0][1].updateData.errorReason).toContain('VOLUME_MOUNT_OPTIONS_UNSUPPORTED')
   })
 
   it('keeps a read-only restart retryable when the v2 capability report is stale', async () => {
@@ -511,9 +511,9 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const lockCode = new LockCode('lock-2')
     const updatedFields: Partial<Box>[] = []
     const boxRepository = {
-      update: jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
+      updateWhere: jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
         updatedFields.push(opts.updateData)
-        return box
+        return { ...box, ...opts.updateData }
       }),
     }
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
@@ -675,9 +675,9 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     const lockCode = new LockCode('lock-boot-2')
     const updatedFields: Partial<Box>[] = []
     const boxRepository = {
-      update: jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
+      updateWhere: jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
         updatedFields.push(opts.updateData)
-        return box
+        return { ...box, ...opts.updateData }
       }),
     }
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }

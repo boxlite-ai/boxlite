@@ -4,14 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
+import {
+  ForbiddenException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common'
 import { PassportStrategy } from '@nestjs/passport'
 import { ExtractJwt, Strategy } from 'passport-jwt'
-import { passportJwtSecret } from 'jwks-rsa'
+import { JwksError, JwksRateLimitError, passportJwtSecret } from 'jwks-rsa'
 import { createRemoteJWKSet, JWTPayload, jwtVerify } from 'jose'
 import { UserService } from '../user/user.service'
 import { AuthContext } from '../common/interfaces/auth-context.interface'
 import { Request } from 'express'
+import { isUnreachable, reportedBy } from '../exceptions/dependency-outage.exception'
 import { CustomHeaders } from '../common/constants/header.constants'
 import { LoginEventRecorder } from './login-event.recorder'
 import { TypedConfigService } from '../config/typed-config.service'
@@ -50,6 +57,22 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         rateLimit: true,
         jwksRequestsPerMinute: 5,
         jwksUri: options.jwksUri,
+        // passport-jwt passes signing-key provider failures to the guard as strategy info.
+        handleSigningKeyError: (error, cb) => {
+          if (error?.name === 'SigningKeyNotFoundError') return cb(null)
+          cb(
+            error instanceof JwksError ||
+              error instanceof JwksRateLimitError ||
+              error instanceof SyntaxError ||
+              reportedBy(error).code === 'EAI_AGAIN' ||
+              isUnreachable(error)
+              ? new ServiceUnavailableException({
+                  message: 'The identity provider is unavailable.',
+                  code: 'upstream_unavailable',
+                })
+              : error,
+          )
+        },
       }),
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       audience: options.audience,
@@ -80,8 +103,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     }
 
     if (!user) {
-      if (this.configService.get('turnstile')) {
-        throw new ForbiddenException({ message: 'Complete registration to continue', code: 'registration_required' })
+      const legal = this.configService.get('legal')
+      if (this.configService.get('turnstile') || legal) {
+        const dashboard = legal && this.configService.get('dashboardUrl')
+        const message = dashboard
+          ? `Complete registration at ${dashboard}, then retry sign-in.`
+          : 'Complete registration to continue'
+        throw new ForbiddenException({ message, code: 'registration_required' })
       }
       if (typeof email !== 'string' || !email.trim()) {
         throw new ForbiddenException({ message: 'Email address required for registration', code: 'email_required' })

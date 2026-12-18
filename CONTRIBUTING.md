@@ -158,8 +158,29 @@ Threshold behavior follows [Codecov's status configuration](https://docs.codecov
 4. Run quality and tests (`make lint && make fmt:check && make test`)
 5. Commit with clear messages — see [Commit & PR messages](#commit--pr-messages)
 6. Open a Pull Request
-7. CI converts unacknowledged PRs to draft. Read the current diff, check that **How it works** explains its mechanism or rationale and that the design doc's research matches its sources, then post the exact `/reviewed <full-head-SHA>` command from the bot comment. Only a new, unedited comment from the PR author counts. Once `Author reviewed the PR` passes, click **Ready for review**. A new commit, or editing/deleting the only acknowledgment, returns the PR to draft and requires a fresh comment. Forks use the same flow. Maintainer approval remains separate
+7. CI converts unacknowledged PRs to draft. Read the current diff, check that **How it works** explains its mechanism or rationale and that the design doc's research matches its sources, then post the exact `/reviewed <full-head-SHA>` command from the bot comment. Only a new, unedited comment from the PR author counts. Once `Author reviewed the PR` passes, click **Ready for review**. A new commit, or editing/deleting the only acknowledgment, returns the PR to draft and requires a fresh comment. Forks use the same flow. This acknowledgment is not an approval — see [Approval and merging](#approval-and-merging)
 8. Sign the [BoxLite Contributor License Agreement](./docs/legal/CLA.md) when CLA Assistant asks you to do so
+
+### Approval and merging
+
+Anyone with write access can merge a PR to `main`, including their own, once the
+required checks pass and review threads are resolved. Only these files also need
+an approval from someone other than the author:
+
+| Changed files | Approval from |
+| --- | --- |
+| `.github/**` | `reviewers` team |
+| `openapi/box.openapi.yaml`, `src/boxlite/src/lib.rs`, `src/cli/src/cli.rs`, and the [SDK entry points](https://github.com/boxlite-ai/boxlite/rules/28584202) | `user-interface` team |
+| `CONTRIBUTING.md`, `docs/legal/**`, `.github/CODEOWNERS` | `user-interface` team |
+
+For example, a PR that edits only `src/boxlite/src/disk/mod.rs` can merge after CI.
+If it also edits `.github/workflows/test.yml`, it waits for a reviewer, because
+those files define the required checks.
+
+[CODEOWNERS](./.github/CODEOWNERS) requests reviewers automatically but does not
+block a merge to `main`. The [`main`](https://github.com/boxlite-ai/boxlite/rules/11274315)
+and [SDK API](https://github.com/boxlite-ai/boxlite/rules/28584202) rulesets enforce
+this table; where they differ from it, the rulesets apply.
 
 ### Updating agent tooling
 

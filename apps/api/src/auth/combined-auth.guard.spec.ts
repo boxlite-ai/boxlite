@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { HttpStatus, UnauthorizedException } from '@nestjs/common'
+import { HttpStatus, ServiceUnavailableException } from '@nestjs/common'
 import { CombinedAuthGuard } from './combined-auth.guard'
 
 import { ReferralRegistrationException } from '../exceptions/referral-registration.exception'
@@ -32,19 +32,11 @@ describe('CombinedAuthGuard.handleRequest', () => {
     expect((thrown as ReferralRegistrationException).getResponse()).toMatchObject({ code })
   })
 
-  it('flattens an ordinary strategy failure to a generic 401', () => {
+  it.each([undefined, new Error('jwt malformed')])('hides credential details for %s', (info) => {
     const guard = new CombinedAuthGuard()
-
-    // A caller must not learn which strategy rejected it: a wrong key and an
-    // unknown key have to look identical.
-    expect(() => guard.handleRequest(new Error('jwt malformed'), false)).toThrow(UnauthorizedException)
-    expect(() => guard.handleRequest(new Error('jwt malformed'), false)).toThrow('Invalid credentials')
-  })
-
-  it('still rejects when no strategy produced a user', () => {
-    const guard = new CombinedAuthGuard()
-
-    expect(() => guard.handleRequest(null, false)).toThrow(UnauthorizedException)
+    expect(() => guard.handleRequest(null, false, info)).toThrow(
+      expect.objectContaining({ status: 401, response: { message: 'Invalid credentials', code: 'unauthenticated' } }),
+    )
   })
 
   it('returns the authenticated user on success', () => {
@@ -52,5 +44,12 @@ describe('CombinedAuthGuard.handleRequest', () => {
     const user = { userId: 'user-1' }
 
     expect(guard.handleRequest(null, user)).toBe(user)
+  })
+
+  it.each([false, true])('preserves a provider outage (multiple strategies: %s)', async (multiple) => {
+    const outage = new ServiceUnavailableException({ code: 'upstream_unavailable' })
+    const info = multiple ? [new Error('Invalid credentials'), outage] : outage
+    const guard = new CombinedAuthGuard()
+    await expect(Promise.resolve().then(() => guard.handleRequest(null, false, info))).rejects.toBe(outage)
   })
 })

@@ -14,6 +14,8 @@ use std::str::FromStr;
     allow(dead_code)
 )]
 pub(crate) mod checkpoint;
+mod contracts;
+pub use contracts::*;
 pub mod controller;
 pub mod engine;
 pub mod exit_info;
@@ -32,6 +34,16 @@ pub mod guest_binary;
 pub mod guest_check;
 #[cfg(feature = "krun")]
 pub mod krun;
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "opt-in engine path pending shim adoption")
+)]
+pub(crate) mod lifecycle;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod native;
 pub mod registry;
@@ -278,12 +290,15 @@ pub struct InstanceSpec {
     /// On Linux, these control seccomp filtering applied in the shim.
     #[serde(default)]
     pub security: SecurityOptions,
-    /// Whether libkrun should expose nested virtualization to the guest.
+    /// Whether the engine should expose nested virtualization to the guest.
     #[doc(hidden)]
     #[serde(default)]
     pub nested_virtualization: bool,
     pub cpus: Option<u8>,
     pub memory_mib: Option<u32>,
+    /// Additional memory capacity reserved at boot, in MiB.
+    #[serde(default)]
+    pub hotplug_mib: u32,
     /// Optional direct Linux boot configuration prepared inside the box before
     /// this specification is assembled.
     #[serde(default)]

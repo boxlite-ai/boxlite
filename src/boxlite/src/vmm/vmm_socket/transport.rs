@@ -2,32 +2,20 @@ use std::fs::File;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-#[cfg(all(
-    target_os = "linux",
-    any(test, all(feature = "native", target_arch = "x86_64"))
-))]
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
-#[cfg(all(
-    target_os = "linux",
-    any(test, all(feature = "native", target_arch = "x86_64"))
-))]
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
-#[cfg(all(
-    target_os = "linux",
-    any(test, all(feature = "native", target_arch = "x86_64"))
-))]
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 
-#[cfg(all(
-    target_os = "linux",
-    any(test, all(feature = "native", target_arch = "x86_64"))
-))]
+#[cfg(target_os = "linux")]
 fn remaining(end: Instant) -> io::Result<Duration> {
     end.checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
@@ -35,10 +23,7 @@ fn remaining(end: Instant) -> io::Result<Duration> {
 }
 
 /// A kernel socket timeout is the deadline, whichever loop the kernel interrupted.
-#[cfg(all(
-    target_os = "linux",
-    any(test, all(feature = "native", target_arch = "x86_64"))
-))]
+#[cfg(target_os = "linux")]
 fn timed_out(error: io::Error) -> io::Error {
     match error.kind() {
         io::ErrorKind::WouldBlock => {
@@ -48,10 +33,7 @@ fn timed_out(error: io::Error) -> io::Error {
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(test, all(feature = "native", target_arch = "x86_64"))
-))]
+#[cfg(target_os = "linux")]
 pub(super) fn connect(path: &Path, end: Instant) -> io::Result<UnixStream> {
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: a zeroed address has a NUL-terminated pathname buffer.
@@ -382,6 +364,11 @@ fn invalid_ancillary() -> io::Error {
 }
 
 /// Whether the peer connected as `owner`, the uid this shim serves.
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
 pub(super) fn same_user(stream: &UnixStream, owner: libc::uid_t) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {

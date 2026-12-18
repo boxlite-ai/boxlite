@@ -40,6 +40,93 @@ omitted. `KRUN_USE_THP=1` only takes effect on **Linux x86_64 (non-TEE)** hosts,
 and THP backing depends on the host kernel (on managed hosts, pairing it with
 `transparent_hugepage/defrag=defer` or `never` is recommended).
 
+## Host and engine contracts
+
+The opt-in [host handle](../../../../src/boxlite/src/vmm/handle.rs) manages one
+shim generation. Query `VmHandle::engine_capabilities(kind)` before preparing
+boot resources. `VmHandle::start(&controller, spec)` returns after spawn.
+Clone the handle to wait for exit in one task while another calls `stop()`.
+Both handles refer to the same run and share its shutdown state.
+`GuestConnectTask` still checks guest readiness. To reconnect, supply the box
+ID, layout, engine and saved PID record from the same run. The handle checks
+that the box directory, live PID and start time match. A PID alone is
+insufficient. The runtime remains responsible for serializing box lifecycle
+changes. Keep the original handle alive to retain its launcher watchdog.
+Reconnecting by PID record does not transfer that watchdog.
+
+A `VmmHandler` can hold a `VmHandle` while callers migrate. Synchronous
+cleanup and async `stop()` share the same launcher lock and reap the child
+once. The launcher timeout bounds the wait after SIGTERM before escalation
+to SIGKILL. It does not limit how long another caller can hold the lock.
+
+Cancelling `wait_exit()` leaves the process and its wait status alone. The
+shim's crash file supplies diagnostics but cannot identify a guest shutdown
+or reset, so process exit alone yields `Unknown`. Call `stop()` to terminate
+and reap the shim. A concurrent waiter does not hold the handler lock.
+Reconnected handlers check the original start time before each signal.
+A natural exit still allows cleanup. If the saved PID record cannot be
+verified before the cgroup sweep, `stop()` returns an error and can be retried.
+
+### Running an opt-in engine
+
+The [engine contracts](../../../../src/boxlite/src/vmm/contracts.rs) let an
+adapter register a factory separately from the production shim registry.
+The internal [VmRun](../../../../src/boxlite/src/vmm/lifecycle.rs) is built
+for tests, `krun`, and Linux x86-64 builds with `native`.
+`VmRun::create(spec)` requires exactly one matching registration. Register
+an engine constructor with `inventory` and declare its platform capabilities
+in `EngineCapabilities::for_engine`. The host checks the same boot requirements
+before spawning the shim that `VmRun` checks before calling the factory. Omitted
+CPU and memory values keep their defaults. Explicit zeros are invalid.
+Unsupported root filesystems, nested virtualization requests, checkpoint
+restores and nonzero hotplug reserves fail before creation.
+
+On Linux x86-64, Native accepts a nested cold boot request and checks the
+actual CPU features in the engine. Native reads persisted mount declarations
+at boot and groups shares under one export. Libkrun prepares individual
+exports. Check `hot_mounts` separately for changes to a running VM.
+
+The native listener runs for the life of the shim. A registered engine owns
+its listener for one run and releases it on exit, even when idle.
+
+Take `stop_handle()` before calling `run()` on the owning thread. An engine
+can give `RunContext` an `Arc<dyn VmControl>` once or skip registration for
+process takeover. A stop requested before registration is delivered when
+control becomes available. Stop submission is independent of the socket,
+so a failed bind or a blocked request still permits shutdown. Only `run()`
+reports the exit reason or engine error. After exit, new requests cannot
+reach the old engine. Requests already in progress can finish.
+
+`VmHandle` verifies the shim identity again on the connected socket before
+sending a command or directory descriptor. If the path now belongs to a
+replacement shim, the connection closes without sending the request.
+
+`StopRequested` acknowledges the engine's stop request. The host still
+waits for launcher exit and reaps it even if the socket request fails.
+The in-process stop handle remains available while socket dispatch is busy.
+
+The shared listener forwards stop, pause, resume, root disk growth and mount
+operations over the existing `vmm.sock` protocol. Both ends restrict disk
+growth to Linux x86-64 Native and require `native` for live mount changes.
+The caller sets the pause
+deadline. Resume waits up to 15 seconds. Pause and disk growth each give
+the engine 10 seconds, independent of the client deadline. A timeout leaves
+the outcome uncertain. The production shim and engines keep their existing
+entry points.
+
+`InstanceSpec::network()` distinguishes a configured backend, explicit disable
+and default selection. `hotplug_mib` requests extra boot capacity in MiB and
+defaults to zero. `VmHandle::start` rejects nonzero requests until the
+engines support them. Runtime memory targets are absolute MiB totals.
+Missing observations remain unknown. Static capabilities guide preparation.
+The host supports Native root disk growth on Linux x86-64 and directory
+registration with the `native` feature. Confirm growth against the returned
+byte count. Reconcile a lost registration reply by its original 16-byte ID.
+Only `Ok(None)` confirms absence. A missing or refused control socket returns
+`Unavailable`. The shim's mount errors preserve their original errno. Dynamic
+resource changes and full memory checkpoints return `Unsupported` until
+adapters implement them.
+
 ## Scope
 
 - **In scope:**
@@ -710,7 +797,7 @@ exercise the same restore paths under coverage.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
   a request it cannot serve fails `create` with `Unsupported` (no kernel, a
-  non-ELF kernel, a virtio-fs root, nested virtualization). It converts filesystem
+  non-ELF kernel, a virtio-fs root). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
   configuration. It takes its kernel from `InstanceSpec.kernel`, preserves disk
   attach order (`vda` container, `vdb` guest root), and defaults to `console=hvc0`.
@@ -720,24 +807,37 @@ exercise the same restore paths under coverage.
   control thread (`src/boxlite/src/vmm/vmm_socket.rs`, exported across Unix hosts
   from `src/boxlite/src/vmm/mod.rs`). Server-side listener binding (`0o600`
   owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
-  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`, `answer`,
-  `check_request`, `handle_http`) validate each request before invoking the shim
-  handler; the macOS production shim does not yet wire `serve` (deferred to a
-  follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs` provides the
-  cross-platform Unix-domain transport: both Linux and macOS share the
-  `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path after
-  connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
+  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`,
+  `answer_with_shutdown`, `check_request`, `handle_http`) validate each request
+  before invoking the shim handler; the macOS production shim does not yet wire
+  `serve` (deferred to a follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs`
+  provides the cross-platform Unix-domain transport: both Linux and macOS share
+  the `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path
+  after connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
   `MSG_NOSIGNAL`, `MSG_CMSG_CLOEXEC`, and `SO_PEERCRED` (`same_user`), and macOS
   uses `SO_NOSIGPIPE` on the listener and client streams, `FD_CLOEXEC` via
   `fcntl` on received descriptors, and `getpeereid` (`same_user`). Both
   platforms can read the peer UID at the transport layer; at the route layer,
-  currently only Linux x86_64 `native` mount routes enforce same-UID peer
-  authorization (while `/v1/resize-disk` preserves its existing behavior of
-  ignoring peer UID). `POST /v1/resize-disk` routes a
+  Linux x86_64 `native` mount routes and `POST /v1/vm-control` enforce
+  same-UID peer authorization (while `/v1/resize-disk` preserves its existing
+  behavior of ignoring peer UID). `POST /v1/resize-disk` routes a
   target size by `block_id` through
   [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
   `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
   operations, with a directory descriptor attached when registering a mount.
+  `POST /v1/vm-control` uses the route as its only version. Each request is a
+  unit `VmCommand` (`Pause`, `Save`, or `Resume`) tagged by `op`, and each
+  reply is a unit `VmReply` (`Paused`, `Saved`, or `Resumed`) tagged by
+  `status`, with no host paths, file descriptors, or unknown fields.
+  `answer_with_shutdown` starts a fresh `CHECKPOINT_WRITE_TIMEOUT` write window
+  once execution finishes and, on `ControlError::ShimShutdown`, flushes an HTTP
+  500 `ControlError::Failed` reply before terminating the shim process. On the
+  client side,
+  `vmm_socket::exchange` uses `exchange_blocking_http` to send `ControlOp`
+  requests with a whole-exchange deadline across Unix platforms. The
+  `vmm_socket::request` wrapper is compiled only for tests.
+  `vmm/native/engine.rs` returns `ControlError::Unsupported` for
+  VM commands and `mount_control/registry.rs` returns `EOPNOTSUPP`.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,

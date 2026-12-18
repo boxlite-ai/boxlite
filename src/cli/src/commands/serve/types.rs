@@ -137,9 +137,15 @@ pub(super) struct OutboundNetworkSpec {
     pub mode: String,
     #[serde(default)]
     pub allow_net: Vec<String>,
+    #[serde(default, deserialize_with = "present_rules")]
+    pub deny_net: Option<Vec<String>>,
 }
 
-/// Aligned field-for-field with [`OutboundNetworkSpec`]: `mode="enabled"`
+fn present_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
+
+/// For inbound traffic, `mode="enabled"`
 /// means services the box exposes are reachable under each tunnel's access
 /// policy (public: no sign-in; private: tunnel token or membership),
 /// `mode="disabled"` keeps them unreachable from outside. `allow_net` exists
@@ -196,6 +202,8 @@ pub(super) struct NetworkInfoResponse {
 pub(super) struct NetworkDirectionResponse {
     pub mode: NetworkMode,
     pub allow_net: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_net: Option<Vec<String>>,
 }
 
 impl From<&NetworkInfo> for NetworkInfoResponse {
@@ -204,10 +212,12 @@ impl From<&NetworkInfo> for NetworkInfoResponse {
             outbound: NetworkDirectionResponse {
                 mode: network.outbound.mode.clone(),
                 allow_net: network.outbound.allow_net.clone(),
+                deny_net: network.outbound.deny_net.clone(),
             },
             inbound: NetworkDirectionResponse {
                 mode: network.inbound.mode.clone(),
                 allow_net: network.inbound.allow_net.clone(),
+                deny_net: None,
             },
         }
     }

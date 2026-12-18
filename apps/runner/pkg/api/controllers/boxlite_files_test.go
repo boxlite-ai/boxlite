@@ -203,7 +203,7 @@ func TestACodeThisTableDoesNotKnowStaysInternal(t *testing.T) {
 // not extract. Each used to answer `{"error": "<text>"}`, which names no class,
 // so the client fell back to reading the status alone and reported them exactly
 // the way it reported a refusal: as a server fault. Driven through the real
-// handlers, which reach their first failure with no runner instance configured.
+// handlers with no path, so even an initialized runner never touches a box.
 func TestFilesRoutesAnswerInTheDeclaredEnvelope(t *testing.T) {
 	routes := map[string]struct {
 		handle func(*gin.Context)
@@ -217,7 +217,7 @@ func TestFilesRoutesAnswerInTheDeclaredEnvelope(t *testing.T) {
 		gin.SetMode(gin.TestMode)
 		recorder := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(recorder)
-		ctx.Request = httptest.NewRequest(route.method, "/v1/boxes/b/files?path=/tmp/x", nil)
+		ctx.Request = httptest.NewRequest(route.method, "/v1/boxes/b/files", nil)
 
 		route.handle(ctx)
 

@@ -1,6 +1,8 @@
 //! Tests for NetworkSpec behavior.
 
 mod common;
+#[path = "network_spec/outbound.rs"]
+mod outbound;
 
 use boxlite::BoxCommand;
 use boxlite::net::constants::{HOST_HOSTNAME, HOST_IP};
@@ -982,6 +984,11 @@ async fn outbound_port_denies_survive_restart_clone_and_disk_import() {
         .await
         .unwrap();
     probe(&source, true).await;
+    let info = source.info().await.unwrap().network.unwrap().outbound;
+    assert_eq!(
+        serde_json::to_value(info).unwrap()["deny_net"],
+        serde_json::json!([])
+    );
     let deny = vec![rule, "192.0.2.0/24".into()];
     source
         .network()
@@ -1005,7 +1012,7 @@ async fn outbound_port_denies_survive_restart_clone_and_disk_import() {
     for bx in [source, clone, imported] {
         bx.start().await.unwrap();
         let policy = bx.info().await.unwrap().network.unwrap().outbound;
-        assert_eq!(policy.deny_net, deny);
+        assert_eq!(policy.deny_net.as_ref(), Some(&deny));
         assert!(policy.allow_net.is_empty());
         probe(&bx, false).await;
         bx.stop().await.unwrap();

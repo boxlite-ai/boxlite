@@ -84,7 +84,7 @@ fn topology(leaf: u32, apic_id: u32, count: u32) -> Vec<X86CpuidEntry> {
 #[test]
 fn places_each_vcpu_by_apic_id_in_one_package_of_cores() {
     let supported = intel();
-    let cpuid = vcpu_cpuid(&supported, 3, 5);
+    let cpuid = vcpu_cpuid(&supported, 3, 5, Default::default());
 
     let [leaf_1] = subleaves(&cpuid, 1)[..] else {
         panic!("one leaf 1")
@@ -122,7 +122,7 @@ fn masks_shadow_stack_only_on_leaf_7_subleaf_0() {
             subleaf_required,
             ..entry(7, [0x11, 0x22, 0x1c0, 0x44])
         };
-        let cpuid = vcpu_cpuid(&[subleaf_0, indexed_subleaf_1], 0, 1);
+        let cpuid = vcpu_cpuid(&[subleaf_0, indexed_subleaf_1], 0, 1, Default::default());
         assert_eq!(
             subleaves(&cpuid, 7),
             [
@@ -144,7 +144,7 @@ fn amd_reports_the_apic_id_in_its_extended_topology_leaves() {
         .find(|entry| entry.leaf == 0x8000_0001)
         .unwrap();
     features.edx |= 1 << 26;
-    let cpuid = vcpu_cpuid(&supported, 3, 5);
+    let cpuid = vcpu_cpuid(&supported, 3, 5, Default::default());
 
     let [sizes] = subleaves(&cpuid, 0x8000_0008)[..] else {
         panic!("one 0x8000_0008")
@@ -175,7 +175,7 @@ fn a_single_vcpu_is_one_core_without_htt() {
     let mut supported = intel();
     supported[1].edx |= 1 << 28;
 
-    let cpuid = vcpu_cpuid(&supported, 0, 1);
+    let cpuid = vcpu_cpuid(&supported, 0, 1, Default::default());
 
     let [leaf_1] = subleaves(&cpuid, 1)[..] else {
         panic!("one leaf 1")
@@ -315,4 +315,50 @@ fn preflight_checks_identity_end_before_allocation() {
             "{error:?}"
         );
     }
+}
+
+#[test]
+fn nested_virtualization_masks_features_by_default() {
+    for mut host in [intel(), amd()] {
+        host[1].ecx |= 32;
+        host.extend([
+            entry(0x8000_0001, [0, 0, 4, 0]),
+            entry(0x8000_000a, [1, 8, 0, 1]),
+            host[1],
+        ]);
+        for id in 0..2 {
+            for e in vcpu_cpuid(&host, id, 2, Default::default()) {
+                match e.leaf {
+                    1 => assert_eq!(e.ecx & 32, 0),
+                    0x8000_0001 => assert_eq!(e.ecx & 4, 0),
+                    0x8000_000a => assert_eq!([e.eax, e.ebx, e.ecx, e.edx], [0; 4]),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_virtualization_requires_vendor_features() {
+    use super::{Nesting, supported_nesting};
+    let mut i = intel();
+    assert!(supported_nesting(&i).is_err());
+    i[1].ecx |= 32;
+    assert_eq!(supported_nesting(&i).unwrap(), Nesting::Vmx);
+    i.push(entry(1, [0; 4]));
+    assert!(supported_nesting(&i).is_err());
+    let mut a = amd();
+    a[3].ecx |= 4;
+    assert!(supported_nesting(&a).is_err());
+    a.push(entry(0x8000_000a, [1, 1, 0, 0]));
+    assert!(supported_nesting(&a).is_err());
+    a.last_mut().unwrap().ebx = 2;
+    let policy = supported_nesting(&a).unwrap();
+    assert_eq!(policy, Nesting::Svm);
+    a[1].ecx |= 32;
+    let cpu = vcpu_cpuid(&a, 1, 2, policy);
+    assert_eq!(subleaves(&cpu, 1)[0].ecx & 32, 0);
+    assert_eq!(subleaves(&cpu, 0x8000_0001)[0].ecx & 4, 4);
+    assert_eq!(subleaves(&cpu, 0x8000_000a)[0].ebx, 2);
 }

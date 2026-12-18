@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	common_errors "github.com/boxlite-ai/common-go/pkg/errors"
 	"github.com/gorilla/securecookie"
 )
 
@@ -48,18 +49,11 @@ type tunnelSession struct {
 	ExpiresAt int64       `json:"exp"`
 }
 
-type tunnelAuthError struct {
-	status  int
-	message string
-}
-
-func (err *tunnelAuthError) Error() string { return err.message }
-
-func (p *Proxy) tunnelAccess(ctx context.Context, boxID string, port uint16, token *string, identity ...string) (*tunnelAccessGrant, *tunnelAuthError) {
+func (p *Proxy) tunnelAccess(ctx context.Context, boxID string, port uint16, token *string, identity ...string) (*tunnelAccessGrant, *common_errors.CustomError) {
 	configuration := p.apiclient.GetConfig()
 	endpoint, err := url.JoinPath(configuration.Servers[0].URL, "preview", boxID, "tunnels", strconv.Itoa(int(port)), "access")
 	if err != nil {
-		return nil, &tunnelAuthError{502, "tunnel access unavailable"}
+		return nil, proxyFailure(http.StatusBadGateway, "tunnel access unavailable")
 	}
 	userID := ""
 	if len(identity) != 0 {
@@ -73,7 +67,7 @@ func (p *Proxy) tunnelAccess(ctx context.Context, boxID string, port uint16, tok
 	defer cancel()
 	request, err := http.NewRequestWithContext(checkCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, &tunnelAuthError{502, "tunnel access unavailable"}
+		return nil, proxyFailure(http.StatusBadGateway, "tunnel access unavailable")
 	}
 	request.Header.Set("Authorization", configuration.DefaultHeader["Authorization"])
 	request.Header.Set("Content-Type", "application/json")
@@ -83,24 +77,34 @@ func (p *Proxy) tunnelAccess(ctx context.Context, boxID string, port uint16, tok
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, &tunnelAuthError{502, "tunnel access unavailable"}
+		return nil, dependencyFailure(err, http.StatusBadGateway, "tunnel access unavailable")
 	}
 	defer response.Body.Close()
 	if response.StatusCode == 404 {
-		return nil, &tunnelAuthError{404, "tunnel not found"}
+		return nil, proxyFailure(http.StatusNotFound, "tunnel not found")
 	}
 	if response.StatusCode == 403 {
-		if billingRefusal(response) {
-			return nil, balanceAuthError
+		body := readAPIError(response)
+		switch {
+		case body.Code == errInsufficientBalance.Code:
+			return nil, errInsufficientBalance
+		case token != nil && (body.Code == "unauthenticated" || body.Message == "Invalid tunnel token"):
+			return nil, proxyFailure(http.StatusUnauthorized, "invalid tunnel token")
+		case proxyCredentialRejected(response.StatusCode, body):
+			return nil, proxyFailure(http.StatusBadGateway, "tunnel access unavailable")
+		case body.Code == "permission_denied":
+			return nil, proxyFailure(http.StatusForbidden, "tunnel access denied")
 		}
-		return nil, &tunnelAuthError{401, "invalid tunnel token"}
 	}
 	if response.StatusCode != 200 {
-		return nil, &tunnelAuthError{502, "tunnel access unavailable"}
+		return nil, proxyFailure(http.StatusBadGateway, "tunnel access unavailable")
 	}
 	var grant tunnelAccessGrant
-	if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&grant) != nil || grant.OrganizationID == "" || grant.ID == "" || grant.BoxID != boxID || grant.Port != port || grant.Generation < 1 {
-		return nil, &tunnelAuthError{502, "invalid tunnel access response"}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&grant); err != nil {
+		return nil, dependencyFailure(err, http.StatusBadGateway, "invalid tunnel access response")
+	}
+	if grant.OrganizationID == "" || grant.ID == "" || grant.BoxID != boxID || grant.Port != port || grant.Generation < 1 {
+		return nil, proxyFailure(http.StatusBadGateway, "invalid tunnel access response")
 	}
 	return &grant, nil
 }
@@ -145,7 +149,7 @@ func (p *Proxy) issueTunnelSession(writer http.ResponseWriter, grant *tunnelGran
 	return nil
 }
 
-func (p *Proxy) authorizeTunnel(writer http.ResponseWriter, request *http.Request, boxID string, port uint16) *tunnelAuthError {
+func (p *Proxy) authorizeTunnel(writer http.ResponseWriter, request *http.Request, boxID string, port uint16) *common_errors.CustomError {
 	token, extractionErr := tunnelToken(request)
 	proof := token
 	if extractionErr != nil {
@@ -170,7 +174,7 @@ func (p *Proxy) authorizeTunnel(writer http.ResponseWriter, request *http.Reques
 	}
 	platformHeader, explicitPlatform := request.Header[http.CanonicalHeaderKey(platformAuthorizationHeader)]
 	if explicitPlatform && (len(platformHeader) != 1 || token != nil) {
-		return &tunnelAuthError{400, "ambiguous tunnel credentials"}
+		return proxyFailure(http.StatusBadRequest, "ambiguous tunnel credentials")
 	}
 	*request = *request.WithContext(context.WithValue(request.Context(), privateTunnelKey{}, true))
 	writer.Header().Set("Cache-Control", "private, no-store")
@@ -183,14 +187,14 @@ func (p *Proxy) authorizeTunnel(writer http.ResponseWriter, request *http.Reques
 	if token != nil {
 		if request.Method != http.MethodConnect && (session == nil || session.AuthKind != "token" || session.ExpiresAt-now.Unix() <= int64(sessionRenewalWindow.Seconds())) {
 			if p.issueTunnelSession(writer, grant, now) != nil {
-				return &tunnelAuthError{500, "cannot create tunnel session"}
+				return proxyFailure(http.StatusInternalServerError, "cannot create tunnel session")
 			}
 		}
 		return nil
 	}
 	if session != nil {
 		if !p.sameTunnelOrigin(request) {
-			return &tunnelAuthError{403, "cross-origin tunnel session denied"}
+			return proxyFailure(http.StatusForbidden, "cross-origin tunnel session denied")
 		}
 		if session.AuthKind == "user" {
 			current, err := p.tunnelAccess(request.Context(), boxID, port, nil, session.UserID)
@@ -198,12 +202,12 @@ func (p *Proxy) authorizeTunnel(writer http.ResponseWriter, request *http.Reques
 				return err
 			}
 			if current.tunnelGrant != *grant {
-				return &tunnelAuthError{401, "tunnel session changed"}
+				return proxyFailure(http.StatusUnauthorized, "tunnel session changed")
 			}
 		}
 		if request.Method != http.MethodConnect && session.ExpiresAt-now.Unix() <= int64(sessionRenewalWindow.Seconds()) {
 			if p.issueTunnelSession(writer, grant, now, session.UserID) != nil {
-				return &tunnelAuthError{500, "cannot renew tunnel session"}
+				return proxyFailure(http.StatusInternalServerError, "cannot renew tunnel session")
 			}
 		}
 		return nil
@@ -215,13 +219,13 @@ func (p *Proxy) authorizeTunnel(writer http.ResponseWriter, request *http.Reques
 		request.Header.Del("Authorization")
 		return nil
 	}
-	return &tunnelAuthError{401, "private tunnel requires an API key, JWT, or access token"}
+	return proxyFailure(http.StatusUnauthorized, "private tunnel requires an API key, JWT, or access token")
 }
 
-func (p *Proxy) authorizeTunnelBearer(request *http.Request, boxID, header string) *tunnelAuthError {
+func (p *Proxy) authorizeTunnelBearer(request *http.Request, boxID, header string) *common_errors.CustomError {
 	token, ok := strings.CutPrefix(header, "Bearer ")
 	if !ok || strings.TrimSpace(token) == "" {
-		return &tunnelAuthError{401, "invalid platform credential"}
+		return proxyFailure(http.StatusUnauthorized, "invalid platform credential")
 	}
 	ctx := request.Context()
 	if ctx.Value(clientIPContextKey{}) == nil {
@@ -229,14 +233,14 @@ func (p *Proxy) authorizeTunnelBearer(request *http.Request, boxID, header strin
 			ctx = context.WithValue(ctx, clientIPContextKey{}, ip)
 		}
 	}
-	valid, err := p.getBoxBearerTokenValid(ctx, boxID, strings.TrimSpace(token))
+	token = strings.TrimSpace(token)
+	refusal, err := p.validateAndCache(ctx, boxID, token, func() (*common_errors.CustomError, error) {
+		return p.hasBoxAccess(ctx, boxID, token)
+	})
 	if err != nil {
-		return &tunnelAuthError{502, "platform authorization unavailable"}
+		return dependencyFailure(err, http.StatusBadGateway, "platform authorization unavailable")
 	}
-	if valid == nil || !*valid {
-		return &tunnelAuthError{401, "invalid platform credential"}
-	}
-	return nil
+	return refusal
 }
 
 func (p *Proxy) sameTunnelOrigin(request *http.Request) bool {
@@ -269,12 +273,12 @@ type tunnelTokenKey struct{}
 type privateTunnelKey struct{}
 type capturedTunnelToken struct {
 	token *string
-	err   *tunnelAuthError
+	err   *common_errors.CustomError
 }
 
 // Run before tracing: the browser retains its URL, while logs and the guest see
 // only application query parameters. Keep their original escaping and order.
-func tunnelToken(request *http.Request) (*string, *tunnelAuthError) {
+func tunnelToken(request *http.Request) (*string, *common_errors.CustomError) {
 	if captured, ok := request.Context().Value(tunnelTokenKey{}).(capturedTunnelToken); ok {
 		return captured.token, captured.err
 	}
@@ -289,7 +293,7 @@ func tunnelToken(request *http.Request) (*string, *tunnelAuthError) {
 		}
 		decoded, err := url.QueryUnescape(value)
 		if captured.token != nil || err != nil {
-			captured.err = &tunnelAuthError{400, "invalid tunnel token parameter"}
+			captured.err = proxyFailure(http.StatusBadRequest, "invalid tunnel token parameter")
 		}
 		captured.token = &decoded
 	}
@@ -297,13 +301,13 @@ func tunnelToken(request *http.Request) (*string, *tunnelAuthError) {
 	request.RequestURI = request.URL.RequestURI()
 	if headers, present := request.Header[http.CanonicalHeaderKey(accessTokenHeader)]; present {
 		if len(headers) != 1 || captured.token != nil {
-			captured.err = &tunnelAuthError{400, "ambiguous tunnel credentials"}
+			captured.err = proxyFailure(http.StatusBadRequest, "ambiguous tunnel credentials")
 		} else {
 			captured.token = &headers[0]
 		}
 	}
 	if captured.token != nil && len(*captured.token) > 256 {
-		captured.err = &tunnelAuthError{400, "invalid tunnel token"}
+		captured.err = proxyFailure(http.StatusBadRequest, "invalid tunnel token")
 	}
 	if referer, err := url.Parse(request.Header.Get("Referer")); err == nil && referer.Query().Has(accessTokenQuery) {
 		request.Header.Del("Referer")

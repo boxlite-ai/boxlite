@@ -5,9 +5,15 @@
 package common
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"syscall"
+
+	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/containerd/errdefs"
 
 	"github.com/boxlite-ai/runner/pkg/models"
 )
@@ -51,19 +57,72 @@ func IsRecoverable(errorReason string) bool {
 	return DeduceRecoveryType(errorReason) != models.UnknownRecoveryType
 }
 
-func FormatRecoverableError(err error) error {
-	msg := err.Error()
+// The codes a failed box job is recorded under by the control plane. The next
+// request for the box is answered by them.
+const (
+	CodeInvalidArgument   = "invalid_argument"
+	CodeInvalidState      = "invalid_state"
+	CodeResourceExhausted = "resource_exhausted"
+	CodeEngineUnavailable = "engine_unavailable"
+)
 
-	if IsRecoverable(msg) {
-		res := map[string]any{
-			"errorReason": msg,
-			"recoverable": true,
-		}
-		b, marshalErr := json.Marshal(res)
-		if marshalErr == nil {
-			return errors.New(string(b))
+// ErrBoxMissing says the runner no longer holds a box the control plane
+// assigned to it. It is a missing resource to whoever asks for it, and the
+// platform's failure to whoever asks why.
+var ErrBoxMissing = fmt.Errorf("box missing from runner: %w", errdefs.ErrNotFound)
+
+// FailureCode distinguishes host storage failures from the Box's own quota.
+func FailureCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var runtimeErr *sdkboxlite.Error
+	switch {
+	case sdkboxlite.IsInvalidArgument(err), errdefs.IsInvalidArgument(err):
+		return CodeInvalidArgument
+	case sdkboxlite.IsInvalidState(err) && !errors.Is(err, sdkboxlite.ErrRuntimeClosed), errdefs.IsConflict(err):
+		return CodeInvalidState
+	case errors.Is(err, ErrBoxMissing),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, sdkboxlite.ErrRuntimeClosed),
+		errors.Is(err, syscall.ENOSPC):
+		return CodeEngineUnavailable
+	}
+	if errors.As(err, &runtimeErr) {
+		switch runtimeErr.Code {
+		case sdkboxlite.ErrEngine:
+			return CodeEngineUnavailable
+		case sdkboxlite.ErrStorage:
+			// The FFI preserves the host storage class but renders ENOSPC as text.
+			if strings.Contains(strings.ToLower(runtimeErr.Message), syscall.ENOSPC.Error()) {
+				return CodeEngineUnavailable
+			}
+		case sdkboxlite.ErrResourceExhausted:
+			return CodeResourceExhausted
 		}
 	}
+	if IsRecoverable(err.Error()) {
+		return CodeResourceExhausted
+	}
+	return ""
+}
 
-	return err
+// FormatRecoverableError adds a classification without turning an ordinary
+// failure into a recovery report. The API uses the presence of recoverable
+// to decide whether a late CREATE_BOX completion can reconcile the Box.
+func FormatRecoverableError(err error) error {
+	code := FailureCode(err)
+	if code == "" {
+		return err
+	}
+	report := struct {
+		Reason      string `json:"errorReason"`
+		Code        string `json:"code"`
+		Recoverable bool   `json:"recoverable,omitempty"`
+	}{err.Error(), code, IsRecoverable(err.Error())}
+	b, marshalErr := json.Marshal(report)
+	if marshalErr != nil {
+		return err
+	}
+	return errors.New(string(b))
 }

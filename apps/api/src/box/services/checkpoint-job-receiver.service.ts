@@ -26,6 +26,10 @@ import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidati
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
 import { BOX_MONOTONIC_UPDATED_AT_SQL, EXEC_SNAPSHOT_PROJECTION } from '../utils/box-monotonic-updated-at'
+import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
+
+/** Both arms are capped per tick so a flood of stuck rows cannot grow without bound. */
+const RECONCILE_BATCH = 100
 
 export function isCheckpointJobType(type: JobType): boolean {
   return type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT || type === JobType.IMPORT_CHECKPOINT
@@ -259,6 +263,7 @@ export class CheckpointJobReceiver {
           state: BoxState.STOPPED,
           pending: false,
           errorReason: null,
+          failureCode: null,
           recoverable: false,
         })
         box.assertValid()
@@ -279,6 +284,8 @@ export class CheckpointJobReceiver {
         operation.errorReason = 'Checkpoint import failed; delete the Box and create another from the checkpoint'
         box.state = BoxState.ERROR
         box.errorReason = operation.errorReason
+        box.failureCode =
+          job.status === JobStatus.FAILED ? (failureCodeOf(sanitizeBoxError(job.errorMessage)) ?? null) : null
         box.recoverable = false
         setValues = {}
       }
@@ -290,6 +297,7 @@ export class CheckpointJobReceiver {
         state: box.state,
         pending: box.pending,
         errorReason: box.errorReason,
+        failureCode: box.failureCode,
         recoverable: box.recoverable,
       }
       for (const key of Object.keys(setValues)) {
@@ -337,21 +345,19 @@ export class CheckpointJobReceiver {
   // JobService persists terminal status before delivering its callback. Replay
   // those durable results after a lost callback or API restart; ownership
   // changes in the transaction make concurrent cron/callback delivery harmless.
+  //
+  // The sweep drives from the small pending sides instead of the job table:
+  // checkpoint_active_job_key and checkpoint_operation_job_key pin one row per
+  // job, so with checkpoint_creating_job_idx and
+  // checkpoint_operation_pending_job_idx in place each arm below reads a
+  // handful of index entries and probes the job primary key. Driving from the
+  // job side — the previous LEFT JOIN over both tables — cannot reorder a
+  // filter that ORs across two LEFT JOINs, so it walked every COMPLETED/FAILED
+  // job every tick while almost always reading zero rows.
   @Cron(CronExpression.EVERY_10_SECONDS, { name: 'checkpoint-job-reconciliation' })
   async reconcile(): Promise<void> {
-    const jobs = await this.dataSource
-      .getRepository(Job)
-      .createQueryBuilder('job')
-      .leftJoin(Checkpoint, 'checkpoint', 'checkpoint."activeJobId" = job.id')
-      .leftJoin(CheckpointOperation, 'operation', 'operation."jobId" = job.id')
-      .where('(checkpoint.state = :captureState OR operation.state = :useState)', {
-        captureState: 'creating',
-        useState: 'pending',
-      })
-      .andWhere('job.status IN (:...statuses)', { statuses: [JobStatus.COMPLETED, JobStatus.FAILED] })
-      .orderBy('job.completedAt', 'ASC')
-      .limit(100)
-      .getMany()
+    const statuses = [JobStatus.COMPLETED, JobStatus.FAILED]
+    const jobs = await this.reconcileCandidates(statuses, RECONCILE_BATCH)
     for (const job of jobs) {
       try {
         await this.handleJobCompletion(job)
@@ -359,6 +365,42 @@ export class CheckpointJobReceiver {
         this.logger.error(`Could not reconcile checkpoint job ${job.id}`, error)
       }
     }
+  }
+
+  /** Terminal checkpoint jobs whose checkpoint capture or checkpoint use never received the completion callback. */
+  private async reconcileCandidates(statuses: JobStatus[], limit: number): Promise<Job[]> {
+    const jobRepository = this.dataSource.getRepository(Job)
+    const capturing = await jobRepository
+      .createQueryBuilder('job')
+      .innerJoin(Checkpoint, 'checkpoint', 'checkpoint."activeJobId" = job.id')
+      .where('checkpoint.state = :captureState', { captureState: 'creating' })
+      .andWhere('job.status IN (:...statuses)', { statuses })
+      .orderBy('job.completedAt', 'ASC')
+      .limit(limit)
+      .getMany()
+    const using = await jobRepository
+      .createQueryBuilder('job')
+      .innerJoin(CheckpointOperation, 'operation', 'operation."jobId" = job.id')
+      .where('operation.state = :useState', { useState: 'pending' })
+      .andWhere('job.status IN (:...statuses)', { statuses })
+      .orderBy('job.completedAt', 'ASC')
+      .limit(limit)
+      .getMany()
+    const merged: Job[] = []
+    const seen = new Set<string>()
+    for (const job of [...capturing, ...using]) {
+      if (!seen.has(job.id)) {
+        seen.add(job.id)
+        merged.push(job)
+      }
+    }
+    return merged
+      .sort(
+        (a, b) =>
+          (a.completedAt?.getTime() ?? Number.POSITIVE_INFINITY) -
+          (b.completedAt?.getTime() ?? Number.POSITIVE_INFINITY),
+      )
+      .slice(0, limit)
   }
 }
 

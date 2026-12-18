@@ -83,6 +83,16 @@ impl HealthProbe {
     }
 }
 
+pub(crate) struct WatcherExit {
+    done: CancellationToken,
+}
+
+impl WatcherExit {
+    pub(crate) async fn wait(self) {
+        self.done.cancelled().await;
+    }
+}
+
 /// A runtime keeps observing a run between short-lived SDK handle handouts.
 #[derive(Default)]
 pub(crate) struct BoxWatchers {
@@ -104,6 +114,13 @@ struct Registry {
 struct WatchedRun {
     shim: PidRecord,
     shutdown: Option<CancellationToken>,
+    // Cancelled only by `BoxWatchers::cancel` once a stop or removal commits.
+    // Distinct from `runtime.shutdown_token`: runtime teardown must still let
+    // an in-flight `on_shim_exit` wait for admission and reap the child.
+    committed_stop: CancellationToken,
+    // Cancelled by `WatchRegistration::drop` once the watcher task exits and
+    // drops any queued lifecycle-lock waiter.
+    done: CancellationToken,
     // A stop that starts after observation can skip its signal. Shutdown may
     // reap the PID only after the watcher acquires the lifecycle lock.
     exit_seen: bool,
@@ -146,12 +163,15 @@ impl BoxWatchers {
                 executor
             }
         };
+        let done = CancellationToken::new();
         let watcher = BoxWatcher::new(bx, run, verified_shim, locker, health);
         registry.runs.insert(
             key.clone(),
             WatchedRun {
                 shim: watcher.shim,
                 shutdown: Some(watcher.shutdown.clone()),
+                committed_stop: watcher.committed_stop.clone(),
+                done: done.clone(),
                 exit_seen: false,
             },
         );
@@ -161,6 +181,7 @@ impl BoxWatchers {
         let registration = WatchRegistration {
             watchers: bx.runtime.watchers.clone(),
             key,
+            done,
         };
         self.tasks.spawn_on(
             async move {
@@ -173,14 +194,31 @@ impl BoxWatchers {
     }
 
     pub(crate) fn cancel(&self, id: &BoxID, run: BoxRun) {
-        if let Some(shutdown) = self
-            .registry
-            .lock()
-            .runs
-            .get_mut(&(id.clone(), run))
-            .and_then(|run| run.shutdown.take())
-        {
+        let _ = self.begin_cancel(id, run);
+    }
+
+    /// Synchronously notify the watcher for a committed stop/removal and
+    /// return a handle to wait for its task to exit (dropping any queued
+    /// lifecycle-lock waiter) after synchronous cleanup completes.
+    pub(crate) fn begin_cancel(&self, id: &BoxID, run: BoxRun) -> Option<WatcherExit> {
+        let mut registry = self.registry.lock();
+        let watched = registry.runs.get_mut(&(id.clone(), run))?;
+        if let Some(shutdown) = watched.shutdown.take() {
             shutdown.cancel();
+        }
+        watched.committed_stop.cancel();
+        Some(WatcherExit {
+            done: watched.done.clone(),
+        })
+    }
+
+    /// Cancel the watcher for a committed stop and wait until its task exits,
+    /// guaranteeing any queued lifecycle-lock waiter is dropped before the
+    /// caller releases its own `LockGuard`.
+    #[cfg(test)]
+    pub(crate) async fn cancel_and_wait(&self, id: &BoxID, run: BoxRun) {
+        if let Some(exit) = self.begin_cancel(id, run) {
+            exit.wait().await;
         }
     }
 
@@ -319,11 +357,13 @@ fn start_executor(shutdown: CancellationToken, tasks: TaskTracker) -> std::io::R
 struct WatchRegistration {
     watchers: Arc<BoxWatchers>,
     key: (BoxID, BoxRun),
+    done: CancellationToken,
 }
 
 impl Drop for WatchRegistration {
     fn drop(&mut self) {
         self.watchers.registry.lock().runs.remove(&self.key);
+        self.done.cancel();
     }
 }
 
@@ -341,6 +381,7 @@ pub(crate) struct BoxWatcher {
     /// VMs. Both arms upgrade it when they need to persist.
     runtime: Weak<RuntimeImpl>,
     shutdown: CancellationToken,
+    committed_stop: CancellationToken,
     box_id: BoxID,
     /// `None` ⇒ exit-only watcher. `Some` ⇒ also probe the guest's health.
     health: Option<HealthProbe>,
@@ -366,6 +407,7 @@ impl BoxWatcher {
             watchers: bx.runtime.watchers.clone(),
             runtime: Arc::downgrade(&bx.runtime),
             shutdown: bx.runtime.shutdown_token.child_token(),
+            committed_stop: CancellationToken::new(),
             box_id: bx.config.id.clone(),
             health,
         }
@@ -389,6 +431,7 @@ impl BoxWatcher {
 
         loop {
             tokio::select! {
+                biased;
                 // A committed stop or native runtime shutdown ends observation.
                 _ = shutdown.cancelled() => return,
                 _ = shim.observe_exit() => {
@@ -402,6 +445,7 @@ impl BoxWatcher {
                     // that dies mid-probe must still be recorded, not mistaken for a
                     // health failure and left Running forever.
                     tokio::select! {
+                        biased;
                         _ = shutdown.cancelled() => return,
                         _ = shim.observe_exit() => {
                             self.on_shim_exit().await;
@@ -421,6 +465,9 @@ impl BoxWatcher {
 
     /// Report process exit; BoxImpl owns state changes and configured cleanup.
     async fn on_shim_exit(&mut self) {
+        if self.committed_stop.is_cancelled() {
+            return;
+        }
         const FIRST_RETRY: Duration = Duration::from_millis(250);
         let mut delay = FIRST_RETRY;
         let run = self.run;
@@ -434,9 +481,14 @@ impl BoxWatcher {
             entry.exit_seen = true;
         }
         loop {
-            // After the last runtime owner finishes synchronous teardown, no stop
-            // can signal this PID. Settle any waitable child even if a locker survives.
+            // A committed stop/removal has already persisted terminal state and
+            // reaped the shim, so exit immediately without queueing on or taking
+            // the lifecycle lock. After the last runtime owner finishes
+            // synchronous teardown, no stop can signal this PID; settle any
+            // waitable child even if a locker survives.
             let admission = tokio::select! {
+                biased;
+                _ = self.committed_stop.cancelled() => return,
                 guard = LockGuard::new_async(self.locker.as_ref()) => Some(guard),
                 _ = self.watchers.runtime_dropped.cancelled() => None,
             };
@@ -536,5 +588,203 @@ async fn tick(interval: Option<Duration>) {
     match interval {
         Some(interval) => tokio::time::sleep(interval).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod cancel_race_tests {
+    use super::*;
+    use crate::runtime::options::{BoxOptions, BoxliteOptions};
+
+    struct ReapOnDrop(std::process::Child);
+
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn create_exited_running_box(
+        runtime: &Arc<RuntimeImpl>,
+    ) -> (Arc<BoxImpl>, BoxRun, Arc<dyn Locker>, ReapOnDrop) {
+        let handle = runtime
+            .create(
+                BoxOptions {
+                    detach: true,
+                    auto_delete: Some(0),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let bx = handle
+            .box_backend
+            .clone()
+            .as_any_arc()
+            .downcast::<BoxImpl>()
+            .ok()
+            .unwrap();
+        let process = std::process::Command::new("true").spawn().unwrap();
+        let pid = process.id();
+        // Wait until the child is waitable without reaping it, pinning the PID so
+        // it cannot be recycled before remove_box(..., force=true) completes.
+        // SAFETY: waitid writes into info for this test's own child process.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        let wait_rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(wait_rc, 0, "{}", std::io::Error::last_os_error());
+        let child = ReapOnDrop(process);
+        let started_at = {
+            let mut state = bx.state.write();
+            state.mark_started();
+            state.status = BoxStatus::Running;
+            state.pid = Some(pid);
+            runtime.box_manager.save_box(bx.id(), &state).unwrap();
+            state.started_at
+        };
+        let locker = runtime
+            .lock_manager
+            .retrieve(bx.state.read().lock_id.unwrap())
+            .unwrap();
+        (bx, BoxRun { pid, started_at }, locker, child)
+    }
+
+    #[tokio::test]
+    async fn stop_cancel_releases_lock_gate_before_immediate_remove() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for round in 0..50 {
+            let (bx, run, locker, _child) = create_exited_running_box(&runtime).await;
+            let stop_guard = LockGuard::new_async(locker.as_ref()).await;
+
+            // Arm the real watcher on the background watcher executor while stop holds the lock.
+            bx.watch_running_box().unwrap();
+
+            // Wait until the watcher observes exit and enters on_shim_exit() -> LockGuard::new_async.
+            timeout(Duration::from_secs(5), async {
+                while !runtime.watchers.exit_observed(bx.id(), run) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("watcher must observe exited shim");
+            // Give the watcher thread a moment to park inside LockGuard::new_async.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+
+            // Simulate stop_inner() committing and cancelling the watcher before releasing the lock.
+            runtime.watchers.cancel_and_wait(bx.id(), run).await;
+            drop(stop_guard);
+
+            // Simulate immediate remove(..., force=true) right after stop() returns.
+            let try_guard = LockGuard::try_new(locker.as_ref());
+            assert!(
+                try_guard.is_some(),
+                "round {round}: immediate LockGuard::try_new failed after stop cancelled watcher \
+                 (box {} has an operation in progress; retry removal)",
+                bx.id()
+            );
+            drop(try_guard);
+            runtime.remove_box(bx.id(), true).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn on_shim_exit_drops_lock_waiter_immediately_on_committed_stop() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for round in 0..50 {
+            let (bx, run, locker, _child) = create_exited_running_box(&runtime).await;
+            let mut watcher = BoxWatcher::new(&bx, run, None, locker.clone(), None);
+            let committed_stop = watcher.committed_stop.clone();
+
+            let stop_guard = LockGuard::new_async(locker.as_ref()).await;
+            let mut exit = Box::pin(watcher.on_shim_exit());
+            assert!(
+                futures::poll!(&mut exit).is_pending(),
+                "round {round}: watcher must park on LockGuard::new_async while stop holds admission"
+            );
+
+            // Cancel while stop still holds admission; on_shim_exit must exit immediately
+            // and drop its queued RwLock waiter.
+            committed_stop.cancel();
+            assert!(
+                futures::poll!(&mut exit).is_ready(),
+                "round {round}: on_shim_exit must return immediately after committed_stop.cancel()"
+            );
+
+            drop(stop_guard);
+            let try_guard = LockGuard::try_new(locker.as_ref());
+            assert!(
+                try_guard.is_some(),
+                "round {round}: LockGuard::try_new must succeed immediately once stop releases admission"
+            );
+            drop(try_guard);
+            runtime.remove_box(bx.id(), true).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn begin_cancel_allows_sync_removal_before_waiting_watcher_exit() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (bx, run, locker, _child) = create_exited_running_box(&runtime).await;
+        let box_dir = bx.layout.root().to_path_buf();
+        std::fs::create_dir_all(&box_dir).unwrap();
+        let stop_guard = LockGuard::new_async(locker.as_ref()).await;
+
+        bx.watch_running_box().unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !runtime.watchers.exit_observed(bx.id(), run) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watcher must observe exited shim");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // Notify watcher synchronously, commit Stopped state + synchronous removal
+        // with no .await in between, and only then wait for the watcher task to exit.
+        {
+            let mut state = bx.state.write();
+            state.status = BoxStatus::Stopped;
+            state.pid = None;
+            runtime.box_manager.save_box(bx.id(), &state).unwrap();
+        }
+        runtime.watchers.reap_committed_exit(bx.id(), run);
+        let exit = runtime
+            .watchers
+            .begin_cancel(bx.id(), run)
+            .expect("watcher must be registered");
+        assert!(box_dir.exists());
+        runtime.remove_box_locked(bx.id(), false).unwrap();
+        assert!(!box_dir.exists());
+
+        exit.wait().await;
+        assert!(!runtime.watchers.is_watching(bx.id()));
+
+        drop(stop_guard);
+        assert!(LockGuard::try_new(locker.as_ref()).is_some());
     }
 }

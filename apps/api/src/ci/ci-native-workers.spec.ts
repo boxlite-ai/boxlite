@@ -872,8 +872,12 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     const foreign = randomUUID()
     await db.getRepository(Box).update(second.box.box_id, { organizationId: foreign })
     expect((await workers.list(org, 1, 25)).total).toBe(1)
+    // An uppercase organization header must still match the lowercased ledger scope.
+    expect((await workers.list(org.toUpperCase(), 1, 25)).total).toBe(1)
     expect((await workers.list(foreign, 1, 25)).total).toBe(0)
     expect((await workers.list(foreign, 1, 25, 'ci-jit-')).total).toBe(0)
+    // A past-the-end page still reports the exact total through the fallback count.
+    expect(await workers.list(org, 5, 25)).toMatchObject({ items: [], total: 1, totalPages: 1 })
   })
   it('creation refusal boundary: a typed error after committed persistence retains its original Box ID', async () => {
     const { host, config } = await prepared()
@@ -1136,7 +1140,12 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         invalidateAuthToken: jest.fn(),
       } as never,
     )
-    const locks = { lock: async () => true, unlock: async () => true, getCode: async () => null }
+    const locks = {
+      lock: async () => true,
+      unlock: async () => true,
+      releaseLease: jest.fn(),
+      getCode: async () => null,
+    }
     const handler = new JobStateHandlerService(repository, locks as never, {} as never, {} as never, {} as never)
     const jobRows = db.getRepository(Job)
     const jobs = new JobService(jobRows, { find: async () => [] } as any, { lpush: jest.fn() } as never, handler)
@@ -1254,6 +1263,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
         isLocked: async (key: string) => held.has(key),
         getCode: async (key: string) => held.get(key) ?? null,
         unlock: async (key: string) => held.delete(key),
+        releaseLease: async (key: string, code: LockCode) => held.get(key) === code && held.delete(key),
       }
       const handler = new JobStateHandlerService(repository, locks as never, {} as never, {} as never, {} as never)
       const jobs = new JobService(jobRows, { find: async () => [] } as any, { lpush: jest.fn() } as never, handler)

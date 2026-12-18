@@ -370,7 +370,7 @@ mod tests {
     fn box_info_conversion_preserves_network_and_publication_state() {
         let resolved = JsBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },
@@ -402,7 +402,7 @@ mod tests {
 
         let resolved_empty = JsBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
             },
@@ -425,7 +425,7 @@ mod tests {
 
         let unresolved = JsBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: Vec::new(),
             },

@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { act, useEffect } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter, useLocation } from 'react-router-dom'
+import { onlineManager, QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { ErrorBoundary } from 'react-error-boundary'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RegistrationEmailError, RegistrationError } from '@/api/errors'
+import { queryKeys } from '@/hooks/queries/queryKeys'
 import { RegistrationGate } from '../RegistrationGate'
 import { ErrorBoundaryFallback } from '../ErrorBoundaryFallback'
 
@@ -16,8 +17,15 @@ const config = vi.hoisted(() => ({ turnstileEnabled: true }))
 const businessMount = vi.fn()
 const businessUnmount = vi.fn()
 vi.mock('@/hooks/useApi', () => ({ useApi: () => api }))
+const legal = {
+  tosVersion: '2026-11-17',
+  privacyVersion: '2026-10-10',
+  tosUrl: 'https://example.com/terms',
+  privacyUrl: 'https://example.com/privacy',
+}
+const widgetConfig = { turnstile: { sitekey: 'sitekey', action: 'signup' } }
 vi.mock('@/hooks/useConfig', () => ({
-  useConfig: () => ({ turnstile: config.turnstileEnabled ? { sitekey: 'sitekey', action: 'signup' } : undefined }),
+  useConfig: () => useQueryClient().getQueryData(queryKeys.config.all) ?? (config.turnstileEnabled ? widgetConfig : {}),
 }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => auth }))
 vi.mock('../Turnstile', () => ({
@@ -70,26 +78,47 @@ async function flush() {
     else await new Promise((resolve) => setTimeout(resolve, 0))
   })
 }
-async function render(path = '/dashboard/boxes?template=python') {
+function CachedConfig({ fetchConfig }: { fetchConfig: () => Promise<unknown> }) {
+  useQuery({ queryKey: queryKeys.config.all, queryFn: fetchConfig, initialData: {}, staleTime: Infinity })
+  return null
+}
+
+async function render(input?: string | (() => Promise<unknown>), configLoader?: () => Promise<unknown>) {
+  const fetchConfig = typeof input === 'function' ? input : configLoader
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>
-          <ErrorBoundary FallbackComponent={ErrorBoundaryFallback}>
-            <RegistrationGate key={auth.user.profile.sub}>
-              <Business />
-            </RegistrationGate>
-          </ErrorBoundary>
+        <MemoryRouter initialEntries={[typeof input === 'string' ? input : '/dashboard/boxes?template=python']}>
+          {fetchConfig && <CachedConfig fetchConfig={fetchConfig} />}
+          <Routes>
+            <Route path="/logout" element={<p>Sign-out route</p>} />
+            <Route
+              path="*"
+              element={
+                <ErrorBoundary FallbackComponent={ErrorBoundaryFallback}>
+                  <RegistrationGate key={auth.user.profile.sub}>
+                    <Business />
+                  </RegistrationGate>
+                </ErrorBoundary>
+              }
+            />
+          </Routes>
         </MemoryRouter>
       </QueryClientProvider>,
     )
   })
   await flush()
+  if (fetchConfig) await flush()
 }
 function button(text: string) {
   const found = [...document.querySelectorAll<HTMLButtonElement>('button')].find((node) => node.textContent === text)
-  expect(found, `button: ${text}`).toBeDefined()
-  return found!
+  assert.isDefined(found, `button: ${text}`)
+  return found
+}
+function consentCheckbox() {
+  const checkbox = document.querySelector<HTMLButtonElement>('[role="checkbox"]')
+  assert.isNotNull(checkbox, 'Expected the registration consent checkbox')
+  return checkbox
 }
 async function click(text: string) {
   await act(async () => {
@@ -157,8 +186,10 @@ describe('RegistrationGate', () => {
     'waits for an explicit decision when a referral is rejected (%s)',
     async (code) => {
       config.turnstileEnabled = false
-      api.userApi.getAuthenticatedUser.mockRejectedValue(
-        new RegistrationError('Code not found', 'invalid_referral_code'),
+      api.userApi.getAuthenticatedUser.mockImplementation(({ headers }) =>
+        headers
+          ? Promise.reject(new RegistrationError('Code not found', 'invalid_referral_code'))
+          : Promise.resolve(userResponse),
       )
       await render(`/dashboard?referral-code=${code}`)
 
@@ -171,6 +202,138 @@ describe('RegistrationGate', () => {
     },
   )
 
+  it('loads Turnstile after a consent-only submission and submits the challenge token', async () => {
+    const fetchConfig = vi
+      .fn()
+      .mockResolvedValueOnce({ legal })
+      .mockResolvedValue({ legal, ...widgetConfig })
+    api.register.mockRejectedValueOnce(new RegistrationError('Complete verification', 'turnstile_token_required'))
+    await render(fetchConfig)
+    await act(async () => consentCheckbox().click())
+    await click('Continue')
+    await flush()
+    expect(widgetMount).toHaveBeenCalledTimes(1)
+    expect(button('Continue').disabled).toBe(true)
+    await click('Complete challenge')
+    expect(consentCheckbox().getAttribute('aria-checked')).toBe('false')
+    await act(async () => consentCheckbox().click())
+    api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
+    await click('Continue')
+    expect(api.register).toHaveBeenLastCalledWith('token-1', undefined, {
+      accepted: true,
+      tosVersion: legal.tosVersion,
+      privacyVersion: legal.privacyVersion,
+    })
+    expect(businessMount).toHaveBeenCalledTimes(1)
+  })
+
+  it('admits an existing account without a second config request when both checks are off', async () => {
+    const fetchConfig = vi.fn().mockRejectedValue(new Error('Config unavailable'))
+    api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
+    await render(fetchConfig)
+    expect(fetchConfig).not.toHaveBeenCalled()
+    expect(businessMount).toHaveBeenCalledTimes(1)
+  })
+
+  it('offers retry when the required config refresh stalls for ten seconds', async () => {
+    vi.useFakeTimers()
+    client.setQueryData(queryKeys.config.all, widgetConfig)
+    const fetchConfig = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue({ legal })
+    await render(fetchConfig)
+    expect(fetchConfig).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_001)
+    })
+    await flush()
+    expect(button('Try again').disabled).toBe(false)
+    expect(businessMount).not.toHaveBeenCalled()
+    await click('Try again')
+    await flush()
+    expect(consentCheckbox().getAttribute('aria-checked')).toBe('false')
+    expect(fetchConfig).toHaveBeenCalledTimes(2)
+  })
+
+  it('rechecks registration after removing a malformed referral when legal was enabled meanwhile', async () => {
+    const fetchConfig = vi.fn().mockResolvedValue({ legal })
+    await render('/dashboard?referral-code=bad-code', fetchConfig)
+    expect(api.userApi.getAuthenticatedUser).not.toHaveBeenCalled()
+    await click('Continue without referral')
+    await flush()
+    await flush()
+    expect(businessMount).not.toHaveBeenCalled()
+    expect(consentCheckbox().getAttribute('aria-checked')).toBe('false')
+    expect(api.userApi.getAuthenticatedUser.mock.calls[0][0]).not.toHaveProperty('headers')
+  })
+
+  it('refreshes config from a tab that cached neither flag, and sends the accepted versions without a challenge', async () => {
+    const fetchConfig = vi.fn().mockResolvedValue({ legal })
+    await render(fetchConfig)
+    expect(fetchConfig).toHaveBeenCalledTimes(1)
+    expect(widgetMount).not.toHaveBeenCalled()
+    const checkbox = consentCheckbox()
+    expect(checkbox.getAttribute('aria-checked')).toBe('false')
+    expect(button('Continue').disabled).toBe(true)
+    const label = checkbox.labels?.[0]
+    assert.isDefined(label, 'Expected a label associated with the consent checkbox')
+    await act(async () => label.click())
+    expect(checkbox.getAttribute('aria-checked')).toBe('true')
+    expect(checkbox.querySelector('[data-slot="checkbox-indicator"]')).not.toBeNull()
+    api.userApi.getAuthenticatedUser.mockResolvedValue(userResponse)
+    await click('Continue')
+    expect(api.register).toHaveBeenCalledWith(undefined, undefined, {
+      accepted: true,
+      tosVersion: legal.tosVersion,
+      privacyVersion: legal.privacyVersion,
+    })
+    expect(businessMount).toHaveBeenCalledTimes(1)
+  })
+
+  it('takes Cancel to existing logout without submitting', async () => {
+    await render(async () => ({ legal }))
+    await click('Cancel')
+    expect(document.body.textContent).toContain('Sign-out route')
+    expect(api.register).not.toHaveBeenCalled()
+    expect(businessMount).not.toHaveBeenCalled()
+  })
+
+  it('refreshes a Turnstile-only form when registration starts requiring consent', async () => {
+    const fetchConfig = vi
+      .fn()
+      .mockResolvedValueOnce(widgetConfig)
+      .mockResolvedValue({ ...widgetConfig, legal })
+    api.register.mockRejectedValueOnce(
+      new RegistrationError('Accept the terms to continue registration', 'consent_required'),
+    )
+    await render(fetchConfig)
+    expect(document.querySelector('[role="checkbox"]')).toBeNull()
+    await click('Complete challenge')
+    await click('Create account')
+    expect(fetchConfig).toHaveBeenCalledTimes(2)
+    expect(document.querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe('false')
+    expect(button('Continue').disabled).toBe(true)
+  })
+
+  it('refreshes changed terms and requires the user to tick again after a version mismatch', async () => {
+    const fetchConfig = vi
+      .fn()
+      .mockResolvedValueOnce({ legal })
+      .mockResolvedValue({
+        legal: { ...legal, tosVersion: '2026-12-01', tosUrl: 'https://example.com/updated-terms' },
+      })
+    api.register.mockRejectedValue(
+      new RegistrationError('Review the current terms and try again', 'legal_version_mismatch'),
+    )
+    await render(fetchConfig)
+    await act(async () => consentCheckbox().click())
+    await click('Continue')
+    expect(fetchConfig).toHaveBeenCalledTimes(2)
+    expect(document.querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe('false')
+    expect(document.querySelector('a[href="https://example.com/updated-terms"]')).not.toBeNull()
+    expect(button('Continue').disabled).toBe(true)
+  })
   it('waits for a fresh account check when cached user data is available offline', async () => {
     client.setQueryData(['users', 'registration', 'auth0|user'], userResponse.data)
     onlineManager.setOnline(false)

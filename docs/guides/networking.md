@@ -33,13 +33,14 @@ Rust uses `box.network().update_outbound(OutboundNetworkConfig { ... }).await`.
 | C/REST | JSON direction object | JSON direction object | Omit `allow_net` or pass `[]` |
 
 Rust keeps `allow_net: Vec<String>` in `OutboundNetworkConfig`.
-To re-enable with restrictions, supply the complete desired list again:
+To re-enable a suspended Box, supply the intended allows and preserve its saved exclusions.
 
 ```rust
+let saved = box_handle.info().await?.network.ok_or("missing network policy")?;
 box_handle.network().update_outbound(OutboundNetworkConfig {
     mode: NetworkMode::Enabled,
     allow_net: vec!["example.com".into()],
-    deny_net: None,
+    deny_net: saved.outbound.deny_net,
 }).await?;
 ```
 
@@ -135,12 +136,13 @@ boxlite start mybox
 outbound with an empty list and disabled inbound. Creation with `--network
 disabled` cannot include rules because it provisions no NIC.
 
-Creation and updates accept the same rules: hostnames, `*.` wildcard hostnames,
-IPv4 addresses and IPv4 CIDRs, with surrounding spaces trimmed. Both reject
-anything else, such as `''`, `example.com:443` or `a.com,b.com`, so every saved
-list can be re-sent as an update. Start and import do not recheck rules, so boxes and archives saved by
-older releases keep working; replace such a list with a valid one before
-updating it.
+Local creation and replacement accept [destination rules](#local-rust-destination-rules)
+such as `example.com:443`. Empty strings and comma-separated entries are invalid.
+Surrounding spaces count toward the size limit but are ignored when matching.
+
+Restart and import preserve historical rules. For example, an older saved
+`api.example.com:8443` can still mean a bare hostname. Resubmitting it as a
+new rule grants access on 8443 instead.
 
 ### Update paths
 
@@ -171,7 +173,17 @@ This blocks fresh TCP and UDP flows to port 443 at that address, while permittin
 With an empty allowlist the deny list still applies.
 
 Use `Some(vec![])` to clear denies. Omitting the field during an update fails if saved or live denies exist or the network state is uncertain.
-When constructing Rust structs explicitly, use `None` for omitted creation or update denies and an empty vector for `OutboundNetworkInfo.deny_net` when there are none.
+Rust details return `Option<Vec<String>>`. A port or IPv6 allow saved without
+denials has `Some(vec![])`, while historical entries omit the field.
+
+On Serve, send `network.outbound.deny_net` on creation and `deny_net` on
+the outbound PUT. Read saved rules in Box details or `Network.Outbound.DenyNet`
+in CLI inspect. An ordinary explicit clear can return `[]` on PUT and omit
+the field in saved details.
+
+The replacement and its rollback each have a 65,536-byte JSON limit.
+A policy omitting the deny list must fit in 65,522 bytes to leave room
+for an explicit clear on rollback.
 
 Each list accepts up to 64 entries, counting duplicates. Specify an address, CIDR, ASCII hostname or subdomain wildcard such as `*.example.org`.
 An optional port ranges from 1 to 65535.

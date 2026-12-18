@@ -31,7 +31,7 @@ use crate::litebox::copy::CopyOptions;
 use crate::litebox::{
     BoxConnection, BoxTunnel, SshConfig, SshStatus, SshUsageBatch, TunnelOptions,
 };
-use crate::lock::{LockGuard, Locker};
+use crate::lock::{LockGuard, Locker, OwnedLockGuard};
 use crate::metrics::{BoxMetrics, BoxMetricsStorage};
 use crate::net::NetworkBackend;
 use crate::portal::GuestSession;
@@ -150,11 +150,18 @@ pub(crate) struct BoxImpl {
     // --- Always available ---
     pub(crate) config: BoxConfig,
     pub(crate) state: Arc<RwLock<BoxState>>,
+    // A later refresh can observe another VM before attachment succeeds.
+    origin: outbound::HandleOrigin,
     pub(crate) runtime: SharedRuntimeImpl,
     pub(crate) layout: BoxFilesystemLayout,
     /// Cancellation token for this box (child of runtime's token).
     /// When cancelled (via stop() or runtime shutdown), all operations abort gracefully.
     pub(crate) shutdown_token: CancellationToken,
+    /// Cancellation token for execution operations on this handle.
+    /// Cancelled on handle stop() or force box removal after passing admission
+    /// (before active-box teardown, or on confirmed inactive-box removal),
+    /// independent of handle lifetime.
+    pub(crate) exec_shutdown_token: CancellationToken,
     auto_removed: AtomicBool,
 
     /// Event listeners (from runtime options).
@@ -205,12 +212,15 @@ impl BoxImpl {
             .expect(
                 "box_layout is structurally infallible — only warns on isolate_mounts mismatch",
             );
+        let exec_shutdown_token = shutdown_token.child_token();
         Self {
             config,
+            origin: outbound::HandleOrigin::from_state(&state, &layout),
             state: Arc::new(RwLock::new(state)),
             runtime,
             layout,
             shutdown_token,
+            exec_shutdown_token,
             auto_removed: AtomicBool::new(false),
             event_listeners: Vec::new(), // populated from runtime options
             live: OnceCell::new(),
@@ -225,6 +235,29 @@ impl BoxImpl {
             #[cfg(test)]
             outbound_before_persist: None,
         }
+    }
+
+    pub(crate) fn with_exec_shutdown_token(
+        mut self,
+        exec_shutdown_token: CancellationToken,
+    ) -> Self {
+        self.exec_shutdown_token = exec_shutdown_token;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_live_for_test(&self, live: LiveState) -> bool {
+        self.live.set(live).is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_token_for_test(&self) -> &CancellationToken {
+        &self.exec_shutdown_token
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_live_initialized_for_test(&self) -> bool {
+        self.live.initialized()
     }
 
     /// Adopted runs need exit observation even after callers release their handles.
@@ -340,7 +373,7 @@ impl BoxImpl {
     /// A Running VM may still have an unstarted container; this starts its main command once.
     pub(crate) async fn start(&self) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.with_operation(self.start_inner(t0)).await {
+        match self.start_inner(t0).await {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -366,6 +399,7 @@ impl BoxImpl {
 
     /// Returns true if this call started init as part of Bootstrap.
     async fn start_inner(&self, t0: Instant) -> BoxliteResult<bool> {
+        let admission = Arc::new(self.enter_operation().await?);
         // Check if already shutdown (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
@@ -388,7 +422,9 @@ impl BoxImpl {
 
         // A fresh default-command boot can start init inside Bootstrap. User
         // commands and containers already created by attach use Container.Start.
-        let (live, started_here) = self.ensure_booted_with_start_locked(true).await?;
+        let (live, started_here) = self
+            .ensure_booted_with_start_locked(true, Some(&admission))
+            .await?;
         if started_here || self.is_started() {
             return Ok(started_here);
         }
@@ -549,15 +585,15 @@ impl BoxImpl {
     pub(crate) async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
         use boxlite_shared::constants::executor as executor_const;
 
-        // Check if box is stopped before proceeding (via stop() or runtime shutdown)
-        if self.shutdown_token.is_cancelled() {
+        // Check if box is stopped before proceeding (via stop(), runtime shutdown, or force remove)
+        if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
                 "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
             ));
         }
         self.ensure_usable_without_rerunning_main("exec")?;
 
-        let live = self.live_state().await?;
+        let live = self.live_state_for_exec().await?;
 
         // Inject container ID into environment if not already set
         let command = if command
@@ -586,7 +622,7 @@ impl BoxImpl {
 
         let mut exec_interface = live.guest_session.execution().await?;
         let result = exec_interface
-            .exec(command, self.shutdown_token.clone())
+            .exec(command, self.exec_shutdown_token.clone())
             .await;
 
         // Instrument metrics
@@ -684,7 +720,7 @@ impl BoxImpl {
     pub(crate) async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution> {
         let existing_id = options.execution_id().map(str::to_owned);
 
-        if self.shutdown_token.is_cancelled() {
+        if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
                 "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
             ));
@@ -721,7 +757,7 @@ impl BoxImpl {
                     .as_deref()
                     .unwrap_or_else(|| self.container_id()),
                 options.wants_stdin(),
-                self.shutdown_token.clone(),
+                self.exec_shutdown_token.clone(),
             )
             .await?;
 
@@ -760,6 +796,11 @@ impl BoxImpl {
     }
 
     pub(crate) async fn get_execution(&self, execution_id: &str) -> BoxliteResult<Execution> {
+        if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
+        }
         let live = self.existing_live_state().await?;
         let mut interface = live.guest_session.execution().await?;
         if !interface
@@ -773,11 +814,16 @@ impl BoxImpl {
                 self.config.id
             )));
         }
+        if self.shutdown_token.is_cancelled() || self.exec_shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
+        }
         if execution_id != self.container_id() {
-            return Ok(interface.control_existing(execution_id, self.shutdown_token.clone()));
+            return Ok(interface.control_existing(execution_id, self.exec_shutdown_token.clone()));
         }
         let result_rx = self.exit_code_from_file_when_portal_has_none(
-            interface.wait_existing(execution_id, self.shutdown_token.clone()),
+            interface.wait_existing(execution_id, self.exec_shutdown_token.clone()),
         );
         Ok(Execution::new(
             execution_id.to_owned(),
@@ -811,7 +857,7 @@ impl BoxImpl {
         }
         self.live
             .get_or_try_init(|| async {
-                let (live, _) = self.init_live_state(false, false).await?;
+                let (live, _) = self.init_live_state(None, false).await?;
                 Ok(live)
             })
             .await
@@ -887,6 +933,7 @@ impl BoxImpl {
 
         let run = BoxRun::from_state(&self.state.read());
         self.shutdown_token.cancel();
+        self.exec_shutdown_token.cancel();
 
         // Only attempt graceful shutdown for boxes that should have a live
         // shim. Calling live_state() on Configured/Failed would route
@@ -898,7 +945,7 @@ impl BoxImpl {
         let mut stopped_by_handler = false;
         if exit_observed {
             crate::jailer::reap_box(self.id());
-        } else if should_attach && let Ok(live) = self.ensure_booted_locked(false).await {
+        } else if should_attach && let Ok(live) = self.ensure_booted_locked(false, None).await {
             // Recovered boxes lazy-attach here via vmm_attach (now
             // ProcessIdentity-gated). Live boxes hit the cached LiveState.
             // Either way the teardown is identical:
@@ -937,16 +984,19 @@ impl BoxImpl {
         }
 
         let commit = self.finish_stop(StopReason::Requested)?;
-        if let Some(run) = run {
+        let watcher_exit = run.and_then(|run| {
             if !stopped_by_handler {
                 // A shim that exited before attach can still be our waitable child.
                 self.runtime.watchers.reap_committed_exit(self.id(), run);
             }
-            self.runtime.watchers.cancel(self.id(), run);
-        }
+            self.runtime.watchers.begin_cancel(self.id(), run)
+        });
         if matches!(commit, StopCommit::Remove) {
             self.runtime.remove_box_locked(self.id(), false)?;
             self.auto_removed.store(true, Ordering::Release);
+        }
+        if let Some(exit) = watcher_exit {
+            exit.wait().await;
         }
         tracing::info!(box_id = %self.id(), elapsed_ms = t0.elapsed().as_millis() as u64, "Box stopped");
         Ok(())
@@ -1299,15 +1349,22 @@ impl BoxImpl {
     /// default command during boot; otherwise this starts it exactly once.
     /// `attach` deliberately boots without starting init.
     async fn live_state(&self) -> BoxliteResult<&LiveState> {
-        let live = self
-            .with_operation(async {
-                if self.shutdown_token.is_cancelled() {
-                    return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
-                }
-                self.ensure_usable_without_rerunning_main("use")?;
-                self.ensure_booted_locked(true).await
-            })
-            .await?;
+        self.live_state_inner(false).await
+    }
+
+    /// Like `live_state`, but also rejects handles whose `exec_shutdown_token`
+    /// was cancelled (e.g., by force remove) after acquiring the lifecycle lock
+    /// and before `ensure_booted_locked` can implicitly boot a new VM.
+    async fn live_state_for_exec(&self) -> BoxliteResult<&LiveState> {
+        self.live_state_inner(true).await
+    }
+
+    async fn live_state_inner(&self, check_exec_token: bool) -> BoxliteResult<&LiveState> {
+        let live = {
+            let admission = self.enter_implicit_boot(check_exec_token).await?;
+            self.ensure_usable_without_rerunning_main("use")?;
+            self.ensure_booted_locked(true, Some(&admission)).await?
+        };
         self.ensure_container_started(live).await?;
         Ok(live)
     }
@@ -1325,19 +1382,31 @@ impl BoxImpl {
     /// booting it is the restart. Only an *initialized* cell on a box that is no
     /// longer Running means the VM behind it is dead.
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
-        self.with_operation(async {
-            if self.shutdown_token.is_cancelled() {
-                return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
-            }
-            self.ensure_booted_locked(false).await
-        })
-        .await
+        let admission = self.enter_implicit_boot(true).await?;
+        self.ensure_booted_locked(false, Some(&admission)).await
+    }
+
+    async fn enter_implicit_boot(
+        &self,
+        check_exec_token: bool,
+    ) -> BoxliteResult<Arc<OwnedLockGuard>> {
+        let admission = Arc::new(self.enter_operation().await?);
+        if self.shutdown_token.is_cancelled()
+            || (check_exec_token && self.exec_shutdown_token.is_cancelled())
+        {
+            return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
+        }
+        Ok(admission)
     }
 
     /// Caller owns lifecycle admission, including when stop attaches for teardown.
-    async fn ensure_booted_locked(&self, start_container: bool) -> BoxliteResult<&LiveState> {
+    async fn ensure_booted_locked(
+        &self,
+        start_container: bool,
+        admission: Option<&Arc<OwnedLockGuard>>,
+    ) -> BoxliteResult<&LiveState> {
         let (live, _) = self
-            .ensure_booted_with_start_locked(start_container)
+            .ensure_booted_with_start_locked(start_container, admission)
             .await?;
         Ok(live)
     }
@@ -1346,6 +1415,7 @@ impl BoxImpl {
     async fn ensure_booted_with_start_locked(
         &self,
         start_container: bool,
+        admission: Option<&Arc<OwnedLockGuard>>,
     ) -> BoxliteResult<(&LiveState, bool)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
@@ -1361,7 +1431,8 @@ impl BoxImpl {
         let live = self
             .live
             .get_or_try_init(|| async {
-                let (live, container_started) = self.init_live_state(true, start_container).await?;
+                let (live, container_started) =
+                    self.init_live_state(admission, start_container).await?;
                 started_here = container_started;
                 Ok::<_, BoxliteError>(live)
             })
@@ -1506,14 +1577,14 @@ impl BoxImpl {
     /// happens in create().
     async fn init_live_state(
         &self,
-        allow_start: bool,
+        admission: Option<&Arc<OwnedLockGuard>>,
         start_container: bool,
     ) -> BoxliteResult<(LiveState, bool)> {
         use super::BoxBuilder;
         use std::sync::Arc;
 
         let state = self.state.read().clone();
-        if !allow_start && state.status != BoxStatus::Running {
+        if admission.is_none() && state.status != BoxStatus::Running {
             return Err(BoxliteError::InvalidState(format!(
                 "Box {} is not running",
                 self.config.id
@@ -1541,7 +1612,11 @@ impl BoxImpl {
         )?;
         let auto_start = start_container && !self.has_user_main_command();
         let built = builder
-            .build(auto_start, self.bootstrap_shutdown_token())
+            .build(
+                auto_start,
+                self.bootstrap_shutdown_token(),
+                admission.cloned(),
+            )
             .await?;
         self.commit_built_box(built, adopting_running, is_first_start)
     }
@@ -1834,7 +1909,7 @@ impl BoxImpl {
     /// Best-effort guest filesystem quiesce (FIFREEZE) with timeout.
     /// Returns true if quiesce succeeded.
     async fn guest_quiesce(&self) -> bool {
-        let Ok(live) = self.ensure_booted_locked(false).await else {
+        let Ok(live) = self.ensure_booted_locked(false, None).await else {
             tracing::warn!("Cannot quiesce: LiveState not available");
             return false;
         };
@@ -1868,7 +1943,7 @@ impl BoxImpl {
 
     /// Best-effort guest filesystem thaw (FITHAW) with timeout.
     async fn guest_thaw(&self) {
-        let Ok(live) = self.ensure_booted_locked(false).await else {
+        let Ok(live) = self.ensure_booted_locked(false, None).await else {
             tracing::warn!("Cannot thaw: LiveState not available");
             return;
         };
@@ -2148,7 +2223,6 @@ mod tests {
     mod execution_recovery;
     mod host_reaping;
     mod operation_lock;
-    #[cfg(feature = "gvproxy")]
     mod outbound_recovery;
     mod watcher_lifetime;
 
@@ -2540,10 +2614,12 @@ mod tests {
         let listener = Arc::new(StartedCounter::default());
         let mut box_impl = BoxImpl::new(
             config,
-            state,
+            BoxState::new(),
             runtime.clone(),
             runtime.shutdown_token.child_token(),
         );
+        // This fixture installs a local live VM after construction.
+        *box_impl.state.write() = state;
         box_impl
             .event_listeners
             .push(listener.clone() as Arc<dyn EventListener>);

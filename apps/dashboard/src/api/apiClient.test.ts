@@ -300,6 +300,58 @@ it.each([204, 401, 403, 503])('preserves HTTP %i when eligibility has no decisio
   await expect(api.billingApi.getPlanTrialEligibility('org')).rejects.toMatchObject({ cause: { response: { status } } })
 })
 
+describe('organization referral count', () => {
+  it('reads the total from the selected organization on the Cloud API', async () => {
+    const requests: import('axios').InternalAxiosRequestConfig[] = []
+    const api = await makeClient(vi.fn(), 200, { count: 7 }, requests)
+    const { signal } = new AbortController()
+    await expect(api.getOrganizationReferralCount('org/one', signal)).resolves.toBe(7)
+    expect(requests[0]).toMatchObject({
+      method: 'get',
+      baseURL: 'http://api.test/api',
+      url: '/organizations/org%2Fone/referrals/count',
+      headers: { Authorization: 'Bearer tok' },
+    })
+    expect(requests[0].signal).toBe(signal)
+  })
+
+  it.each([null, -1, 0.5])('rejects an invalid total (%j)', async (count) => {
+    const api = await makeClient(vi.fn(), 200, { count })
+    await expect(api.getOrganizationReferralCount('org')).rejects.toThrow('Invalid referral count')
+  })
+})
+
+describe('organization tag lookup', () => {
+  it('requests only the named tag with the current bearer token and cancellation signal', async () => {
+    const requests: import('axios').InternalAxiosRequestConfig[] = []
+    const tag = { organizationId: 'org/one', tag: 'ambassador', tagInfo: {}, visibleToUser: true }
+    const api = await makeClient(vi.fn(), 200, tag, requests, {}, { billingApiUrl: '/api/billing' } as never)
+    const { signal } = new AbortController()
+    api.setAccessToken('current')
+    await expect(api.billingApi.getOrganizationTag('org/one', 'ambassador', signal)).resolves.toEqual(tag)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({
+      method: 'get',
+      baseURL: '/api/billing',
+      url: '/organization/org%2Fone/tags?tag=ambassador',
+      headers: { Authorization: 'Bearer current' },
+    })
+    expect(requests[0].signal).toBe(signal)
+  })
+
+  it('treats an absent or hidden tag as a successful empty result', async () => {
+    const api = await makeClient(vi.fn(), 404)
+    await expect(api.billingApi.getOrganizationTag('org', 'ambassador')).resolves.toBeNull()
+  })
+
+  it.each([400, 401, 403, 500, 503])('preserves HTTP %i as a lookup error', async (status) => {
+    const api = await makeClient(vi.fn(), status)
+    await expect(api.billingApi.getOrganizationTag('org', 'ambassador')).rejects.toMatchObject({
+      cause: { response: { status } },
+    })
+  })
+})
+
 describe('ApiClient Box API errors', () => {
   it('uses the current access token for Box API requests', async () => {
     const requests: any[] = []
@@ -410,6 +462,18 @@ describe('ApiClient registration deadline', () => {
 })
 
 describe('ApiClient registration', () => {
+  it('sends the displayed legal versions without a Turnstile token when the widget is absent', async () => {
+    const requests: any[] = []
+    const api = await makeClient(vi.fn(), 201, { id: 'registered' }, requests)
+    const consent = { accepted: true as const, tosVersion: '2026-11-17', privacyVersion: '2026-10-10' }
+
+    await api.register(undefined, undefined, consent)
+
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({ method: 'post', url: '/auth/register' })
+    expect(JSON.parse(requests[0].data)).toEqual(consent)
+  })
+
   it.each([200, 201])('returns the user for HTTP %i using the current access token', async (status) => {
     const user = { id: 'auth0|new-user', name: 'User' }
     const requests: any[] = []

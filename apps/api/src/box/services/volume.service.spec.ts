@@ -1,3 +1,4 @@
+import { boxApiFailure } from '../../../test/http-failure'
 import { Context } from '../../common/context/context'
 import {
   ForbiddenException,
@@ -267,16 +268,22 @@ describe('VolumeService validateVolumes query safety', () => {
     )
   })
 
-  it('still rejects a selected volume that is not ready', async () => {
-    const { service } = createService([{ id: 'uuid-1', name: 'my-data', state: VolumeState.PENDING_CREATE }])
-
-    await expect(service.validateVolumes('org-1', ['my-data'])).rejects.toThrow('not in a ready state')
+  it.each([
+    [VolumeState.PENDING_CREATE, 409, 'invalid_state'],
+    [VolumeState.ERROR, 503, 'engine_unavailable'],
+  ] as const)('rejects a selected volume in %s', async (state, status, code) => {
+    const { service } = createService([{ id: 'uuid-1', name: 'my-data', state }])
+    const validation = service.validateVolumes('org-1', ['my-data'])
+    expect(await boxApiFailure(validation)).toMatchObject({ status, response: { code } })
   })
 
   it('rejects a selector that matches nothing', async () => {
     const { service } = createService([])
 
-    await expect(service.validateVolumes('org-1', ['missing'])).rejects.toThrow("Volume 'missing' not found")
+    expect(await boxApiFailure(service.validateVolumes('org-1', ['missing']))).toMatchObject({
+      status: 404,
+      response: { code: 'not_found', message: "Volume 'missing' not found" },
+    })
   })
 })
 
@@ -430,10 +437,10 @@ describe('VolumeService filestore volumes', () => {
       false,
     )
 
-    await expect(
-      service.create(organization, { name: 'nfs-data', storageBackend: 'performance' }, Context.user()),
-    ).rejects.toMatchObject({
-      constructor: NotImplementedException,
+    const creation = service.create(organization, { name: 'nfs-data', storageBackend: 'performance' }, Context.user())
+    await expect(creation).rejects.toBeInstanceOf(NotImplementedException)
+    expect(await boxApiFailure(creation)).toMatchObject({
+      status: 501,
       response: { code: 'unsupported', message: expect.stringContaining('not supported') },
     })
     expect(volumeRepository.save).not.toHaveBeenCalled()

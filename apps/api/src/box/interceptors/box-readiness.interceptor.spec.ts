@@ -172,9 +172,9 @@ describe('Cloud readiness metrics at actual REST routes', () => {
   })
 
   it('includes a checkpoint readiness failure in service failures while returning the admitted Box ID', async () => {
-    waiter.waitForStarted.mockRejectedValue(new BoxReadinessError('restore failed'))
+    waiter.waitForStarted.mockRejectedValue(new BoxReadinessError({ errorReason: 'restore failed' }))
     const response = await post('/api/v1/boxes', { checkpoint_id: 'checkpoint-1' })
-    expect(response.status).toBe(400)
+    expect(response.status).toBe(500)
     expect(await response.json()).toMatchObject({ boxId: started.id })
     expect(observed[1]).toMatchObject({ 'event.name': 'cloud.box.create', 'operation.result': 'service_error' })
   })
@@ -216,6 +216,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         return box
       })
       let subscriber: EventEmitter | undefined
+      let service: BoxStateWaiterService | undefined
       if (path === 'waiter') {
         boxService.create.mockImplementation(async () => {
           now += 25
@@ -224,10 +225,19 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         // The controller hands the CREATING snapshot to the waiter, so the real
         // service goes through its subscription path; deliver the started event.
         const stub = new EventEmitter() as any
+        stub.status = 'ready'
+        stub.connect = jest.fn().mockResolvedValue(undefined)
         stub.subscribe = jest.fn().mockResolvedValue(1)
-        stub.quit = jest.fn().mockResolvedValue(undefined)
+        stub.ping = jest.fn().mockResolvedValue('PONG')
+        stub.disconnect = jest.fn()
         subscriber = stub
-        const service = new BoxStateWaiterService(boxService as never, { duplicate: () => stub } as never)
+        service = new BoxStateWaiterService(
+          boxService as never,
+          { duplicate: () => stub } as never,
+          {
+            get: () => false,
+          } as never,
+        )
         waiter.waitForStarted.mockImplementation(service.waitForStarted.bind(service))
       }
       const pending = post(path === 'waiter' ? '/api/v1/boxes' : '/api/v1/boxes/box-1/start')
@@ -240,6 +250,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         )
       }
       const response = await pending
+      service?.onModuleDestroy()
       expect(response.status).toBe(201)
       expect((await response.json()).status).toBe('running')
       expect(Number(observed[1]['operation.duration_ms'])).toBe(25)
@@ -282,7 +293,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
 
   it.each([
     [new RequestTimeoutException('private-timeout'), 408, 'timeout'],
-    [new BoxReadinessError('private-runtime-error'), 400, 'service_error'],
+    [new BoxReadinessError({ errorReason: 'private-runtime-error' }), 500, 'service_error'],
     [new Error('private-database-error'), 500, 'service_error'],
   ])('preserves the HTTP failure and records a sanitized category: %s', async (error, status, result) => {
     waiter.waitForStarted.mockRejectedValue(error)

@@ -72,45 +72,6 @@ test('a release rollout compiles no runner at all', () => {
   )
 })
 
-test('the deploy names which of the two artifacts the stack installs', () => {
-  // `selectRunnerBinary` defaults to `release` and reads `VERSION`, stripping
-  // the leading v itself. Both modes are written explicitly so the run says
-  // which one it is rather than leaving it to an absent variable.
-  const addressing = source.slice(source.indexOf('- name: Address what this deploy installs'))
-  assert.match(addressing, /source=release/)
-  assert.match(addressing, /printf 'VERSION=%s\\n' "\$VERSION"/)
-  assert.match(addressing, /source=build/)
-  assert.match(addressing, /printf 'RUNNER_ARTIFACT_REF=%s\\n' "\$SHA"/)
-})
-
-test('a run that was not about the runner never installs one this run did not stage', () => {
-  /*
-   * `plan` leaves the runner alone for `components: api`, so build mode there
-   * addresses `runner/<sha>/` in a bucket nothing wrote to. `runnerArtifactFor`
-   * composes that address without asking whether it exists, so the apply
-   * reports success and the host 404s at boot — the same failure the release
-   * gate above exists to stop, on the other line.
-   *
-   * The old shape passed `runner_ref` only when the components named the
-   * runner, and the workflow it called turned an empty one into release mode;
-   * the components test has to survive the two becoming one job.
-   */
-  const addressing = source.slice(
-    source.indexOf('- name: Address what this deploy installs'),
-    source.indexOf('- name: Resolve the stage', source.indexOf('- name: Address what this deploy installs')),
-  )
-  assert.match(addressing, /COMPONENTS: \$\{\{ inputs\.components \}\}/, 'the step cannot see what this run was about')
-  assert.match(
-    addressing,
-    /case "\$COMPONENTS" in\n\s*\*runner\*\)[^\n]*source=build/,
-    'build mode is entered without asking whether this run staged a binary',
-  )
-  // And the plan it has to agree with: the same membership test decides
-  // whether anything is staged at all.
-  const plan = source.slice(source.indexOf('- name: Decide'))
-  assert.match(plan.slice(0, plan.indexOf('printf')), /case "\$COMPONENTS" in\n\s*\*runner\*\)/)
-})
-
 test('release apply forwards verified pins to the stack', () => {
   assert.match(source, /registry-digests: \$\{\{ needs.resolve.outputs.registry_digests/)
   assert.match(source, /BOXLITE_RELEASE_DIGESTS=%s/)

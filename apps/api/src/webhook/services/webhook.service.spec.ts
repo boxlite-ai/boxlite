@@ -11,6 +11,7 @@ import { ApiKeyStrategy } from '../../auth/api-key.strategy'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { ConfigController } from '../../config/config.controller'
+import { LegalVersionService } from '../../config/legal-version.service'
 import { OidcMetadataService } from '../../config/oidc-metadata.service'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { OrganizationService } from '../../organization/services/organization.service'
@@ -70,6 +71,7 @@ describe('organization webhooks', () => {
       controllers: [WebhookController, ConfigController],
       providers: [
         WebhookService,
+        LegalVersionService,
         { provide: OrganizationService, useValue: { findOne } },
         { provide: OrganizationUserService, useValue: { findOneCached: membership, findOne: membership } },
         { provide: getRedisConnectionToken(), useValue: redis },

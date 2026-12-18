@@ -6,6 +6,8 @@
 
 import { Request } from 'express'
 import * as jose from 'jose'
+import { JwksClient, JwksRateLimitError, SigningKeyNotFoundError } from 'jwks-rsa'
+import { CombinedAuthGuard } from './combined-auth.guard'
 import { JwtStrategy } from './jwt.strategy'
 import { UserService } from '../user/user.service'
 import { LoginEventRecorder } from './login-event.recorder'
@@ -13,7 +15,7 @@ import { Context } from '../common/context/context'
 
 import { ReferralRegistrationException } from '../exceptions/referral-registration.exception'
 
-function buildStrategy(protectedRegistration = true) {
+function buildStrategy(protectedRegistration = true, legalEnabled = false) {
   const createdUser = { id: 'user-1', role: 'user', email: 'new@boxlite.dev' }
 
   const userService = {
@@ -27,12 +29,37 @@ function buildStrategy(protectedRegistration = true) {
   const strategy = new JwtStrategy(
     { jwksUri: 'https://example.com/.well-known/jwks.json', audience: 'aud', issuer: 'iss' },
     userService,
-    { get: () => (protectedRegistration ? { sitekey: 'configured' } : undefined), getOrThrow: () => 'us' } as never,
+    {
+      get: (key: string) => {
+        if (key === 'dashboardUrl') return 'https://console.example.com'
+        if (key === 'turnstile' && protectedRegistration) return { sitekey: 'configured' }
+        if (key === 'legal' && legalEnabled) return { tosVersion: 'current', privacyVersion: 'current' }
+      },
+      getOrThrow: () => 'us',
+    } as never,
     loginEvents,
   )
 
   return { strategy, userService, loginEvents }
 }
+
+it.each([
+  [new JwksRateLimitError('limited'), 503, 'upstream_unavailable'],
+  [Object.assign(new Error('DNS'), { code: 'EAI_AGAIN' }), 503, 'upstream_unavailable'],
+  [new SigningKeyNotFoundError('unknown kid'), 401, 'unauthenticated'],
+] as const)('classifies signing key failure %s', async (error, status, code) => {
+  const keys = jest.spyOn(JwksClient.prototype, 'getKeys').mockRejectedValue(error)
+  try {
+    const { strategy } = buildStrategy()
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'key' })).toString('base64url')
+    const request = { headers: { authorization: `Bearer ${header}.e30.c2ln` } } as Request
+    const failure = new Promise((fail) => Object.assign(strategy, { fail }).authenticate(request))
+    const result = failure.then((info) => new CombinedAuthGuard().handleRequest(null, false, [info]))
+    await expect(result).rejects.toMatchObject({ status, response: { code } })
+  } finally {
+    keys.mockRestore()
+  }
+})
 
 describe('JwtStrategy.validate — local account access', () => {
   it.each([undefined, '', '   ', 42])(
@@ -49,6 +76,27 @@ describe('JwtStrategy.validate — local account access', () => {
       expect(loginEvents.recordFirstUse).not.toHaveBeenCalled()
     },
   )
+
+  it('blocks automatic user creation when the last instance enables legal without Turnstile', async () => {
+    const request = { get: jest.fn() } as unknown as Request
+    const existing = buildStrategy(false, true)
+    const lastDisabled = buildStrategy(false, false)
+    const fresh = { sub: 'github|new-user', email: 'new@gmail.com' }
+
+    await expect(existing.strategy.validate(request, fresh)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'registration_required', message: expect.stringContaining('https://console.example.com') },
+    })
+    await expect(lastDisabled.strategy.validate(request, fresh)).resolves.toBeDefined()
+
+    const lastEnabled = buildStrategy(false, true)
+    await expect(lastEnabled.strategy.validate(request, fresh)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'registration_required' },
+    })
+    expect(existing.userService.create).not.toHaveBeenCalled()
+    expect(lastEnabled.userService.create).not.toHaveBeenCalled()
+  })
 
   it('records the first login after automatic registration when protection is disabled', async () => {
     const { strategy, userService, loginEvents } = buildStrategy(false)

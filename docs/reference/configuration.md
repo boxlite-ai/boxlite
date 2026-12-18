@@ -54,7 +54,19 @@ Structured network configuration for outbound connectivity.
 **Notes:**
 - `"enabled"` gives the guest outbound connectivity.
 - `"disabled"` removes the guest network interface entirely.
-- Empty or omitted `allow_net` means full outbound access.
+- For local Rust and Serve, an empty or omitted `allow_net` permits destinations
+  subject to the existing network restrictions and `deny_net`. Denials take
+  precedence, including on TLS connections eligible for secret injection.
+- Each list accepts up to 64 rules. Addresses, prefixes, ASCII hostnames and
+  subdomain wildcards can specify a port from 1 to 65535, for example
+  `example.org:8443` or `[2001:db8::1]:443`. IPv6 syntax alone does not
+  enable IPv6 networking.
+- A bare hostname allows HTTP on port 80 and TLS on 443. A name denial
+  applies to all ports unless qualified. UDP has no name evidence and is
+  blocked where a name denial applies.
+- Restart and import retain the meaning of historical rules. Deliberately
+  resubmitting an old hostname with a port makes the port effective.
+  See [local replacement and inspection](../guides/networking.md#local-rust-destination-rules).
 - A non-empty `allow_net` restricts both TCP and UDP egress. IP and CIDR rules
   match the destination address and apply to both. Hostname rules are enforced
   by inspecting TLS SNI / HTTP Host, which only TCP carries, so an `allow_net`
@@ -81,8 +93,8 @@ Structured network configuration for outbound connectivity.
   **connects**, not when it looks the name up. A denied name previously
   resolved to `0.0.0.0`, so code that detected the block by inspecting a
   lookup result must check for a failed connection instead.
-- A host named by `secrets` below is reachable on port 443 without an
-  `allow_net` rule of its own. Injection runs in front of the allowlist, and
+- A host named by `secrets` below is eligible for TLS on port 443 without an
+  `allow_net` rule of its own unless denied. Injection is restricted to TLS, and
   the connection is dialed by name like any hostname rule, so the guest cannot
   steer it elsewhere by choosing an address. Under a non-empty `allow_net` that
   dial also refuses an answer in a private, loopback or CGNAT range unless an
@@ -98,7 +110,7 @@ Structured network configuration for outbound connectivity.
   `"192.168.127.254"`, or a CIDR covering it, to reach it under a non-empty
   allowlist.
 - Security: `allow_net` is not the only egress gate — declaring a secret for a
-  host opens port 443 to it, as above. With an empty or omitted `allow_net`,
+  host permits its TLS route unless denied. With both lists empty,
   any service bound to host loopback is reachable from inside the box via
   `host.boxlite.internal` or `192.168.127.254`; allowing that address opens all
   of them. And `allow_net` bounds where the guest can **connect**, not what it

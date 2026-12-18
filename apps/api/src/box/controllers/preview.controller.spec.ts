@@ -1,20 +1,50 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common'
+import { ConflictException, NotFoundException } from '@nestjs/common'
 import { PreviewController } from './preview.controller'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { ProxyGuard } from '../guards/proxy.guard'
 import { BoxState } from '../enums/box-state.enum'
 import { billingAdmission } from '../services/billing-admission'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { JobStatus } from '../enums/job-status.enum'
+import { BoxService } from '../services/box.service'
 
 describe('PreviewController private tunnel credential scope', () => {
-  function fixture(membership: object | null = { role: 'owner', assignedRoles: [] }) {
+  const otherOrganizationKey = {
+    user: {
+      userId: 'user-1',
+      role: 'user',
+      organizationId: 'other-org',
+      apiKey: { organizationId: 'other-org', permissions: ['write:boxes'] },
+    },
+  }
+  const jwt = { user: { userId: 'user-1', role: 'user' } }
+  const failedDeletion = {
+    id: 'box-1',
+    organizationId: 'box-org',
+    state: BoxState.ERROR,
+    desiredState: BoxDesiredState.DESTROYED,
+    failureCode: 'engine_unavailable',
+    errorReason: 'Runner did not answer the deletion',
+  }
+
+  // The Box service's real lookup and refusal, over a row and a latest deletion job the test picks.
+  function fixture(
+    membership: object | null = { role: 'owner', assignedRoles: [] },
+    row: object | null = { id: 'box-1', organizationId: 'box-org', state: BoxState.STARTED },
+    deletionJob: { status: JobStatus } | null = null,
+  ) {
     const redis = { get: jest.fn().mockResolvedValue(null), setex: jest.fn() }
     const memberships = {
       exists: jest.fn().mockResolvedValue(membership !== null),
       findOne: jest.fn().mockResolvedValue(membership),
     }
+    const boxService = Object.assign(Object.create(BoxService.prototype), {
+      boxRepository: { findOne: jest.fn().mockResolvedValue(row) },
+      jobRepository: { findOne: jest.fn().mockResolvedValue(deletionJob) },
+    })
     const controller = new PreviewController(
       redis as never,
-      { findOne: jest.fn().mockResolvedValue({ organizationId: 'box-org' }) } as never,
+      boxService,
       memberships as never,
       null as never,
       { findOne: jest.fn().mockResolvedValue({ id: 'box-org' }) } as never,
@@ -22,19 +52,36 @@ describe('PreviewController private tunnel credential scope', () => {
       null as never,
       null as never,
     )
-    return controller
+    return { controller, boxService }
   }
 
   it('rejects an API key for another organization even when its owner belongs to both', async () => {
-    const request = {
-      user: {
-        userId: 'user-1',
-        role: 'user',
-        organizationId: 'other-org',
-        apiKey: { organizationId: 'other-org', permissions: ['write:boxes'] },
-      },
-    }
-    await expect(fixture().hasBoxAccess(request as never, 'box-1')).rejects.toBeInstanceOf(NotFoundException)
+    await expect(fixture().controller.hasBoxAccess(otherOrganizationKey as never, 'box-1')).rejects.toBeInstanceOf(
+      NotFoundException,
+    )
+  })
+
+  // A caller the Box is hidden from learns nothing about it: not that a deletion is running, nor why one failed.
+  it.each([
+    ['an API key for another organization', otherOrganizationKey, {}],
+    ['a user who is no longer a member', jwt, null],
+  ])('hides a Box whose deletion failed from %s', async (_caller, request, membership) => {
+    const { controller, boxService } = fixture(membership, failedDeletion, { status: JobStatus.FAILED })
+
+    await expect(controller.hasBoxAccess(request as never, 'box-1')).rejects.toMatchObject({ status: 404 })
+    expect(boxService.jobRepository.findOne).not.toHaveBeenCalled()
+  })
+
+  it('keeps a failed deletion hidden from a current member without querying its job', async () => {
+    const { controller, boxService } = fixture(undefined, failedDeletion, { status: JobStatus.FAILED })
+    await expect(controller.hasBoxAccess(jwt as never, 'box-1')).rejects.toMatchObject({ status: 404 })
+    expect(boxService.jobRepository.findOne).not.toHaveBeenCalled()
+  })
+
+  it('hides a destroyed Box from a member', async () => {
+    const { controller } = fixture(undefined, { ...failedDeletion, state: BoxState.DESTROYED })
+
+    await expect(controller.hasBoxAccess(jwt as never, 'box-1')).rejects.toMatchObject({ status: 404 })
   })
 
   // Reaching a tunnel needs membership only; creating one needs write:boxes.
@@ -48,14 +95,12 @@ describe('PreviewController private tunnel credential scope', () => {
         apiKey: { organizationId: 'box-org', permissions: [] },
       },
     }
-    const jwt = { user: { userId: 'user-1', role: 'user' } }
-    await expect(fixture(readOnly).hasBoxAccess(apiKey as never, 'box-1')).resolves.toBe(true)
-    await expect(fixture(readOnly).hasBoxAccess(jwt as never, 'box-1')).resolves.toBe(true)
+    await expect(fixture(readOnly).controller.hasBoxAccess(apiKey as never, 'box-1')).resolves.toBe(true)
+    await expect(fixture(readOnly).controller.hasBoxAccess(jwt as never, 'box-1')).resolves.toBe(true)
   })
 
   it('rejects a user who is no longer a member', async () => {
-    const jwt = { user: { userId: 'user-1', role: 'user' } }
-    await expect(fixture(null).hasBoxAccess(jwt as never, 'box-1')).rejects.toBeInstanceOf(NotFoundException)
+    await expect(fixture(null).controller.hasBoxAccess(jwt as never, 'box-1')).rejects.toBeInstanceOf(NotFoundException)
   })
 })
 
@@ -152,9 +197,14 @@ describe('PreviewController browser tunnel sessions', () => {
     const memberships = { exists: jest.fn().mockResolvedValue(true) }
     const users = { findOne: jest.fn().mockResolvedValue({ id: 'user-1', role: 'user' }) }
     const tunnels = { access: jest.fn().mockResolvedValue({ id: 'tunnel-1', authGeneration: 1 }) }
+    const boxService = Object.assign(Object.create(BoxService.prototype), {
+      boxRepository: {
+        findOne: jest.fn().mockResolvedValue({ id: 'box-1', organizationId: 'org-1', state: BoxState.STARTED }),
+      },
+    })
     const controller = new PreviewController(
       null as never,
-      { findOne: jest.fn().mockResolvedValue({ organizationId: 'org-1' }) } as never,
+      boxService,
       memberships as never,
       tunnels as never,
       null as never,
@@ -225,6 +275,8 @@ describe('PreviewController ensure-ready', () => {
         requestedAt: expect.any(Date),
         monotonicStart: expect.any(Number),
       },
+      false,
+      'ensure_ready',
     )
   })
 
@@ -249,7 +301,14 @@ describe('PreviewController ensure-ready', () => {
 
     it('finishes an active replacement without recording visitor activity', async () => {
       await controller.ensureReady(box.id, { headers: { 'x-boxlite-active-replacement': '1' } })
-      expect(autoResume.ensureReady).toHaveBeenCalledWith(box, organization, undefined, expect.any(Object), true)
+      expect(autoResume.ensureReady).toHaveBeenCalledWith(
+        box,
+        organization,
+        undefined,
+        expect.any(Object),
+        true,
+        'ensure_ready',
+      )
       expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
     })
   })
@@ -257,7 +316,7 @@ describe('PreviewController ensure-ready', () => {
   it('refuses to wake a box that disabled auto-resume, without recording activity', async () => {
     boxService.findOne.mockResolvedValue({ ...box, autoResume: false })
 
-    await expect(controller.ensureReady('box-1')).rejects.toBeInstanceOf(ConflictException)
+    await expect(controller.ensureReady('box-1')).rejects.toMatchObject({ status: 409, response: { code: 'stopped' } })
     expect(calls).toEqual([])
   })
 
@@ -295,23 +354,27 @@ describe('PreviewController ensure-ready', () => {
         requestedAt: expect.any(Date),
         monotonicStart: expect.any(Number),
       },
+      false,
+      'ensure_ready',
     )
   })
 
-  it.each([BoxState.ARCHIVED, BoxState.ARCHIVING, BoxState.RESIZING, BoxState.ERROR])(
-    'refuses a box in the %s state at once instead of waiting for a start that never comes',
-    async (state) => {
-      boxService.findOne.mockResolvedValue({ ...box, state })
+  it.each([
+    [BoxState.ARCHIVED, null, 400, 'invalid_state'],
+    [BoxState.ARCHIVED, 'engine_unavailable', 400, 'engine_unavailable'],
+    [BoxState.ERROR, 'engine_unavailable', 400, 'engine_unavailable'],
+    [BoxState.ARCHIVING, null, 400, 'invalid_state'],
+    [BoxState.RESIZING, null, 400, 'invalid_state'],
+  ])('refuses %s with cause %s before starting the Box', async (state, failureCode, status, code) => {
+    boxService.findOne.mockResolvedValue({ ...box, state, failureCode })
+    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({ status, response: { code, boxId: box.id } })
+    expect(calls).toEqual([])
+  })
 
-      await expect(controller.ensureReady('box-1')).rejects.toBeInstanceOf(BadRequestException)
-      expect(calls).toEqual([])
-    },
-  )
-
-  it('treats a box whose organization is gone as not found', async () => {
+  it('treats a missing organization on an existing Box as an internal error', async () => {
     organizationService.findOne.mockResolvedValue(null)
 
-    await expect(controller.ensureReady('box-1')).rejects.toBeInstanceOf(NotFoundException)
+    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({ status: 404, response: { code: 'internal' } })
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
   })
 })

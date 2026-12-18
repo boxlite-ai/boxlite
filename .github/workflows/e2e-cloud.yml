@@ -572,7 +572,7 @@ jobs:
       # A separate pytest process keeps the session runtime and auth cache scoped.
       - name: Run identity E2E (dev and stage)
         id: identity
-        continue-on-error: &capture-release-e2e ${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}
+        continue-on-error: &capture-release-e2e ${{ inputs.allow_e2e_override == true && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}
         if: ${{ (inputs.stage || 'dev') == 'dev' || inputs.stage == 'stage' }}
         timeout-minutes: 10
         env:

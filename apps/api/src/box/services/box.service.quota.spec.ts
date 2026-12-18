@@ -15,21 +15,15 @@ describe('assertWithinPerBoxLimits', () => {
     expect(() => assertWithinPerBoxLimits(1, 1, 10, limits)).not.toThrow()
   })
 
-  it('rejects cpu above the per-box limit (the cpu=999 leak)', () => {
-    expect(() => assertWithinPerBoxLimits(999, 8, 20, limits)).toThrow(BadRequestException)
-  })
-
-  it('rejects cpu above the org limit that the guest kernel would still allow', () => {
-    expect(() => assertWithinPerBoxLimits(8, 8, 20, limits)).toThrow(/cpu 8 exceeds the per-box limit of 4/)
-  })
-
-  it('rejects memory above the per-box limit (the 8 PiB leak)', () => {
-    // 8_192_000_000 MiB === the absurd value that used to be persisted.
-    expect(() => assertWithinPerBoxLimits(4, 8_192_000_000, 20, limits)).toThrow(BadRequestException)
-  })
-
-  it('rejects disk above the per-box limit', () => {
-    expect(() => assertWithinPerBoxLimits(4, 8, 9999, limits)).toThrow(BadRequestException)
+  it.each([
+    [999, 8, 20, /cpu 999 .*limit of 16/],
+    [8, 8, 20, /cpu 8 exceeds the per-box limit of 4/],
+    [4, 8_192_000_000, 20, /memory .*limit of 8GB/],
+    [4, 8, 9999, /disk .*limit of 20GB/],
+  ] as const)('identifies the exceeded limit for %s CPUs, %s GB memory, %s GB disk', (cpu, memory, disk, reason) => {
+    expect(() => assertWithinPerBoxLimits(cpu, memory, disk, limits)).toThrow(
+      expect.objectContaining({ status: 400, message: expect.stringMatching(reason) }),
+    )
   })
 
   it('reports every violated dimension in one message', () => {

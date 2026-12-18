@@ -22,6 +22,17 @@ Linux host that has the packages below. Both take `BOOT_OUTPUT` and
 
 ## How it works
 
+The x86_64 ELF includes guest KVM, Docker bridge networking, packet filtering
+and inotify. Keep the built-ins in `kernel.config` aligned with
+[`dind-kernel.config`](../../../scripts/build/dind-kernel.config).
+
+`make test:vmm:boot` checks the required list with stubbed tools. The real
+build checks the resolved Kconfig values after `allnoconfig`.
+
+After changing the fragment, run the [Docker checks](../../../tests/docker/README.md#native-vmm)
+and `make test:integration:vmm:nested` against the same `VMM_KERNEL` on a
+host with nested KVM. The Docker checks cover Engine and Compose only.
+
 `kernel.lock` pins Linux 6.12.110, its tarball SHA-256 and the build epoch. The
 tarball is cached under `target/vmm/boot/.cache`, verified on every run, and
 downloaded into that directory first so the cache never holds a partial file.

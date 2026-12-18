@@ -117,6 +117,13 @@ describe('onboarding route access', () => {
       getHandler: () => OnboardingController.prototype[method],
       getClass: () => OnboardingController,
     } as unknown as ExecutionContext
+    if (role === null) {
+      await expect(guard.canActivate(context)).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'permission_denied' },
+      })
+      return
+    }
     expect(await guard.canActivate(context)).toBe(allowed)
   })
 })

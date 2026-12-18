@@ -82,7 +82,7 @@ impl StartGate {
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) enum Startup<'a> {
-    Boot(&'a X86BootRegisters),
+    Boot(&'a X86BootRegisters, crate::lifecycle::Nesting),
     #[cfg(target_os = "linux")]
     Restore(&'a MachineState),
 }
@@ -126,8 +126,9 @@ impl<H: X86Vm> Workers<'_, H> {
     fn configure(&self, id: u8) -> Result<H::Vcpu> {
         let mut vcpu = self.host_vm.create_vcpu(id.into())?;
         match self.startup {
-            Startup::Boot(regs) => {
-                let cpuid = vcpu_cpuid(self.host_vm.supported_cpuid(), id, self.vcpu_count);
+            Startup::Boot(regs, nesting) => {
+                let cpuid =
+                    vcpu_cpuid(self.host_vm.supported_cpuid(), id, self.vcpu_count, nesting);
                 vcpu.set_cpu_features(&cpuid, &BOOT_MSRS)?;
                 // The other vCPUs wait in their reset state for INIT and SIPI.
                 if id == 0 {

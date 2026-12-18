@@ -7,11 +7,14 @@ export interface HeldDomain {
   target: { type: 'box'; box: string; port: number } | { type: 'app'; app: string; environment?: string } | null
 }
 
-export interface DomainList {
-  domains: (HeldDomain & { kind: 'platform' | 'custom' })[]
+interface DomainQuota {
   limit: number
   used: number
   remaining: number
+}
+
+export interface DomainList extends DomainQuota {
+  domains: (HeldDomain & { kind: 'platform' | 'custom' })[]
   min_length: number
   domain_suffix: string | null
 }
@@ -38,7 +41,7 @@ export interface CustomDomain {
   challengeExpiresAt: string | null
   dnsRecords: { name: string; type: 'CNAME' | 'TXT'; value: string }[]
 }
-export interface CustomDomainList {
+export interface CustomDomainList extends DomainQuota {
   enabled: boolean
   subscription: 'active' | 'required' | 'unavailable'
   domains: CustomDomain[]

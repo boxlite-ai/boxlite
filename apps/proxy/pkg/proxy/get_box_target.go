@@ -63,11 +63,15 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 			return nil, err
 		}
 		if err != nil {
-			ctx.Error(common_errors.NewCustomError(http.StatusBadGateway, err.Error(), "BAD_GATEWAY"))
+			ctx.Error(dependencyFailure(err, http.StatusBadGateway, err.Error()))
 			return nil, err
 		}
 		if target.Type == "app" {
-			return p.appGatewayTarget(ctx, target.EnvironmentID, targetPath)
+			result, err := p.appGatewayTarget(ctx, target.EnvironmentID, targetPath)
+			if err != nil {
+				ctx.Error(proxyFailure(http.StatusInternalServerError, "cannot construct app gateway target"))
+			}
+			return result, err
 		}
 		// Named domains admit only public tunnels. Strip the same platform
 		// credentials as the generated public URL before reaching the guest.
@@ -87,8 +91,9 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 	}
 
 	if boxId == "" {
-		ctx.Error(common_errors.NewBadRequestError(errors.New("box ID is required")))
-		return nil, errors.New("box ID is required")
+		err := common_errors.NewBadRequestError(errors.New("box ID is required"))
+		ctx.Error(err)
+		return nil, err
 	}
 
 	if decodedBoxId, ok, decodeErr := decodeDirectPreviewBoxID(boxId); decodeErr != nil {
@@ -100,28 +105,31 @@ func (p *Proxy) GetProxyTarget(ctx *gin.Context) (*common_proxy.RequestTarget, e
 
 	inboundEnabled, err := p.getBoxInboundEnabled(ctx, boxId)
 	if err != nil {
-		ctx.Error(common_errors.NewBadRequestError(fmt.Errorf("failed to get box inbound mode: %w", err)))
-		return nil, fmt.Errorf("failed to get box inbound mode: %w", err)
+		ctx.Error(err)
+		return nil, err
 	}
 
 	if !*inboundEnabled {
-		err := common_errors.NewCustomError(http.StatusForbidden, "box inbound access is disabled", "FORBIDDEN")
+		err := proxyFailure(http.StatusForbidden, "box inbound access is disabled")
 		ctx.Error(err)
 		return nil, err
 	}
 	ctx.Request = ctx.Request.WithContext(context.WithValue(ctx.Request.Context(), clientIPContextKey{}, ctx.ClientIP()))
 	if authErr := p.authorizeTunnel(ctx.Writer, ctx.Request, boxId, targetPort); authErr != nil {
-		if authErr == balanceAuthError {
+		if authErr == errInsufficientBalance {
 			writeBillingRefusal(ctx.Writer, ctx.Request)
-			return nil, errInsufficientBalance
+			return nil, authErr
 		}
-		if authErr.message == "private tunnel requires an API key, JWT, or access token" && ctx.Request.Method == http.MethodGet && strings.Contains(ctx.Request.Header.Get("Accept"), "text/html") && p.config.Oidc.ClientId != "" {
-			if location, err := p.getAuthUrl(ctx, boxId); err == nil {
-				ctx.Redirect(http.StatusFound, location)
-				return nil, authErr
+		if authErr.Message == "private tunnel requires an API key, JWT, or access token" && ctx.Request.Method == http.MethodGet && strings.Contains(ctx.Request.Header.Get("Accept"), "text/html") && p.config.Oidc.ClientId != "" {
+			location, err := p.getAuthUrl(ctx, boxId)
+			if err != nil {
+				ctx.Error(err)
+				return nil, err
 			}
+			ctx.Redirect(http.StatusFound, location)
+			return nil, authErr
 		}
-		ctx.Error(common_errors.NewCustomError(authErr.status, authErr.message, "TUNNEL_ACCESS_DENIED"))
+		ctx.Error(authErr)
 		return nil, authErr
 	}
 	return p.forwardToGuest(ctx, boxId, targetPort, targetPath)
@@ -166,6 +174,7 @@ func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16
 
 	target, err := url.Parse("http://" + net.JoinHostPort(boxId, strconv.Itoa(int(targetPort))) + targetPath)
 	if err != nil {
+		ctx.Error(proxyFailure(http.StatusInternalServerError, "cannot construct guest target"))
 		return nil, fmt.Errorf("failed to parse guest target URL: %w", err)
 	}
 	if ctx.Request.Method == http.MethodGet && ctx.Request.Header.Get("Sec-Fetch-Mode") == "navigate" && ctx.Request.Header.Get("Sec-Fetch-Dest") == "document" {
@@ -240,11 +249,15 @@ func (p *Proxy) getBoxRunnerInfo(ctx context.Context, boxId string) (*RunnerInfo
 
 	var runner *apiclient.RunnerFull
 	err = utils.RetryWithExponentialBackoff(ctx, "getBoxRunnerInfo", proxyMaxRetries, proxyBaseDelay, proxyMaxDelay, func() error {
-		r, _, e := p.apiclient.RunnersAPI.GetRunnerByBoxId(context.Background(), boxId).Execute()
+		r, response, e := p.apiclient.RunnersAPI.GetRunnerByBoxId(context.Background(), boxId).Execute()
 		runner = r
 		openapiErr := common_errors.ConvertOpenAPIError(e)
+		retry := common_errors.IsRetryableOpenAPIError(openapiErr)
+		if openapiErr != nil && response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
+			openapiErr = proxyFailure(http.StatusServiceUnavailable, "runner lookup unavailable")
+		}
 
-		if openapiErr != nil && !common_errors.IsRetryableOpenAPIError(openapiErr) {
+		if openapiErr != nil && !retry {
 			return &utils.NonRetryableError{Err: openapiErr}
 		}
 
@@ -271,9 +284,8 @@ func (p *Proxy) getBoxRunnerInfo(ctx context.Context, boxId string) (*RunnerInfo
 	return &info, nil
 }
 
-// Whether the box's inbound mode is `enabled`, which lets preview traffic and
-// raw tunnels skip sign-in. A box the API does not know (4xx) counts as not
-// enabled, so the request falls through to authentication like before.
+// Cache the inbound decision as a boolean. Only the request that made the
+// lookup has the API's detailed refusal.
 func (p *Proxy) getBoxInboundEnabled(ctx context.Context, boxId string) (*bool, error) {
 	cached, err := p.boxInboundCache.Get(ctx, boxId)
 	if err == nil {
@@ -281,68 +293,72 @@ func (p *Proxy) getBoxInboundEnabled(ctx context.Context, boxId string) (*bool, 
 	}
 
 	var enabled bool
+	var refusal error
 	err = utils.RetryWithExponentialBackoff(ctx, "getBoxInboundMode", proxyMaxRetries, proxyBaseDelay, proxyMaxDelay, func() error {
-		mode, res, err := p.apiclient.PreviewAPI.GetBoxInboundMode(context.Background(), boxId).Execute()
-		if res != nil && res.StatusCode == http.StatusOK {
-			// The generated client hands a string result back as the raw JSON
-			// body, quotes included, so strip them before comparing.
-			enabled = strings.Trim(strings.TrimSpace(mode), `"`) == "enabled"
+		mode, response, lookupErr := p.apiclient.PreviewAPI.GetBoxInboundMode(context.Background(), boxId).Execute()
+		if response != nil && response.StatusCode == http.StatusOK {
+			mode = strings.Trim(strings.TrimSpace(mode), `"`)
+			enabled = mode == "enabled"
+			if !enabled && mode != "disabled" {
+				refusal = dependencyFailure(lookupErr, http.StatusBadGateway, "invalid box inbound mode response")
+			}
 			return nil
 		}
-		openapiErr := common_errors.ConvertOpenAPIError(err)
-
-		if openapiErr != nil {
-			if res != nil && res.StatusCode >= 400 && res.StatusCode < 500 &&
-				res.StatusCode != http.StatusRequestTimeout && res.StatusCode != http.StatusTooManyRequests {
-				enabled = false
+		if lookupErr == nil {
+			return nil
+		}
+		failure := dependencyFailure(lookupErr, http.StatusServiceUnavailable, "box inbound mode unavailable")
+		if response != nil {
+			status := response.StatusCode
+			body := readAPIError(response)
+			if !proxyCredentialRejected(status, body) {
+				if typed := classifyPreviewAPIError(status, body, response.Header.Get("Retry-After")); typed != nil {
+					failure = typed
+				} else if status == http.StatusNotFound {
+					failure = proxyFailure(status, "box not found")
+				}
+			}
+			if cacheableRefusal(status) {
+				refusal = failure
 				return nil
 			}
-			if !common_errors.IsRetryableOpenAPIError(openapiErr) {
-				return &utils.NonRetryableError{Err: openapiErr}
-			}
-			return openapiErr
 		}
-		enabled = false
-		return nil
+		if !common_errors.IsRetryableOpenAPIError(common_errors.ConvertOpenAPIError(lookupErr)) {
+			return &utils.NonRetryableError{Err: failure}
+		}
+		return failure
 	})
 	if err != nil {
-		return nil, err
+		return nil, guestDialFailure(nil, err)
 	}
 
 	if cacheErr := p.boxInboundCache.Set(ctx, boxId, enabled, 3*time.Second); cacheErr != nil {
 		slog.ErrorContext(ctx, "Failed to set box inbound mode in cache", "error", cacheErr)
 	}
 
-	return &enabled, nil
+	return &enabled, refusal
 }
 
-func (p *Proxy) getBoxBearerTokenValid(ctx context.Context, boxId string, bearerToken string) (*bool, error) {
-	apiValidation := func() (bool, error) {
-		return p.hasBoxAccess(ctx, boxId, bearerToken)
-	}
-
-	return p.validateAndCache(ctx, boxId, bearerToken, apiValidation)
-}
-
+// Only denials are cached. The status reproduces the public code and message
+// without retaining credentials or upstream response bodies.
 func (p *Proxy) validateAndCache(
 	ctx context.Context,
 	boxId string,
 	authKey string,
-	apiValidation func() (bool, error),
-) (*bool, error) {
+	apiValidation func() (*common_errors.CustomError, error),
+) (*common_errors.CustomError, error) {
 	cacheKey := fmt.Sprintf("%s:%x", boxId, sha256.Sum256([]byte(authKey)))
-	authKeyValidCache, err := p.boxAuthKeyValidCache.Get(ctx, cacheKey)
-	if err == nil {
-		return authKeyValidCache, nil
+	if status, err := p.credentialRefusalCache.Get(ctx, cacheKey); err == nil && status != nil {
+		return credentialRefusal(*status), nil
 	}
 
-	var isValid bool
+	var refusal *common_errors.CustomError
 	validationErr := utils.RetryWithExponentialBackoff(ctx, "validateAndCache", proxyMaxRetries, proxyBaseDelay, proxyMaxDelay, func() error {
 		result, err := apiValidation()
 		if err != nil {
 			return err
 		}
-		isValid = result
+		refusal = result
 		return nil
 	})
 	if validationErr != nil {
@@ -350,13 +366,13 @@ func (p *Proxy) validateAndCache(
 	}
 
 	// Acceptances are deliberately not cached -- see authInvalidCacheTTL.
-	if !isValid {
-		if err := p.boxAuthKeyValidCache.Set(ctx, cacheKey, isValid, authInvalidCacheTTL); err != nil {
-			slog.ErrorContext(ctx, "Failed to set box auth key valid in cache", "error", err)
+	if refusal != nil {
+		if err := p.credentialRefusalCache.Set(ctx, cacheKey, refusal.StatusCode, authInvalidCacheTTL); err != nil {
+			slog.ErrorContext(ctx, "Failed to cache credential refusal", "error", err)
 		}
 	}
 
-	return &isValid, nil
+	return refusal, nil
 }
 
 // parseHost returns the target port as a number, so every caller compares one

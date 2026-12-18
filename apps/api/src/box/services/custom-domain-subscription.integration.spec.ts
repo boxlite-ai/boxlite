@@ -9,7 +9,7 @@ jest.mock('axios')
 const get = axios.get as jest.Mock
 const describeWithRedis = process.env.BOXLITE_TEST_REDIS_URL ? describe : describe.skip
 const org = randomUUID()
-const key = `commerce:custom-domain-subscription:v2:{${org}}`
+const key = `commerce:custom-domain-subscription:v3:{${org}}`
 const lock = `${key}:refresh`
 
 describeWithRedis('custom domain subscription (real Redis)', () => {
@@ -46,7 +46,7 @@ describeWithRedis('custom domain subscription (real Redis)', () => {
   })
 
   it('ignores legacy one-day grants when the cache namespace changes', async () => {
-    const oldKey = key.replace(':v2:', ':v1:')
+    const oldKey = key.replace(':v3:', ':v2:')
     await redis.set(oldKey, JSON.stringify({ status: 'active', expiresAt: Date.now() + 86_400_000 }), 'EX', 86400)
     try {
       expect(await service.read(org)).toEqual({ status: 'unavailable', expiresAt: 0 })
@@ -56,6 +56,13 @@ describeWithRedis('custom domain subscription (real Redis)', () => {
     } finally {
       await redis.del(oldKey)
     }
+  })
+
+  it.each([999, 1000, 1999, 2000])('shares effective rank %i with another replica', async (rank) => {
+    get.mockResolvedValue({ data: { plan: { ...activePlan().data.plan, rank } } })
+    await service.refresh(org)
+    expect(await replica.refresh(org)).toMatchObject({ status: 'active', rank })
+    expect(get).toHaveBeenCalledTimes(1)
   })
 
   it('shares a one-minute grant without sliding expiry or repeating the existing Commerce request', async () => {

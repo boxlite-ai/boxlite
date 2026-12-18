@@ -174,8 +174,17 @@ when the box and its service come up within 30 seconds
    that arrives during this window gets `502` on its first dial, not `box_not_running`, so it
    joins the wake in progress for that box rather than failing. The wake lasts as long as the
    shared poll, so it stays joinable even after the request that started it hangs up.
-5. The request is served once its dial succeeds. If 30 seconds pass first, the client gets `503`
-   with `Retry-After: 3` and code `BOX_STARTING`, and the start keeps going.
+5. Only HTTP 400, 403, 404 and 409 from the readiness API stop the wake immediately.
+   Other failures still allow the port to open within the shared 30-second deadline.
+   The API status governs polling and the error code determines the public response.
+   For example, a lock timeout (408 with `invalid_state`) allows polling and returns
+   409 only if the port stays closed. A missing organization (404 with `internal`)
+   stops polling and returns 500.
+   If polling expires, the proxy forwards the readiness error, including progress and
+   `Retry-After` from an API `408 timeout` received before that deadline.
+   If the API never answers, the proxy returns `504 timeout`.
+6. If the port opens, the proxy serves the request. If it stays closed, the proxy returns
+   the readiness error when available. See [Failure responses](#failure-responses) for retries.
 
 Only a port that passed the tunnel check reaches this path, so an undeclared port never wakes a
 box.
@@ -243,32 +252,44 @@ cannot change logs already written by the edge.
 
 ## Failure responses
 
-| Situation                                                  | HTTP or WebSocket                                                   | `CONNECT`                    |
-| ---------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------- |
-| The API refuses the Box owner for a negative balance | `403`, code `insufficient_balance`, message `Insufficient balance. Top up your organization to continue.` | Same JSON error before the tunnel opens |
-| Inbound is disabled                                        | `403`, whatever the credential                                      | `403`, whatever the credential |
-| Inbound is enabled but the port has no active declaration  | `404`                                     | `404` |
-| A private tunnel gets no credential                        | `302` to OIDC login for HTML navigation when OIDC is configured; otherwise `401` | `401` |
-| A private tunnel gets an invalid token or platform credential, or a session from another generation | `401` | `401` |
-| A private tunnel gets ambiguous or malformed token parameters | `400`                                                            | `400`                        |
-| A cookie-authenticated cross-origin fetch, write or WebSocket upgrade | `403`                                                    | Not applicable               |
-| The tunnel access API is unavailable                       | `502`                                     | `502` |
-| The host has no `<port>-<id>` label                        | `404`, except the utility routes                                    | `400`                        |
-| The API still fails the visibility check after its retries | `400`                                                               | `502`                        |
-| A woken box, or its service, is not up after 30 s           | `503`, `Retry-After: 3`, code `BOX_STARTING`              | `503`, `Retry-After: 3`      |
-| The box is stopped and auto-resume is off                  | `503`, code `BOX_STOPPED`                                           | `503`                        |
-| The organization is suspended, or the box is in error, archived or resizing | `409`, code `BOX_UNAVAILABLE`                      | `409`                        |
-| The runner, or a running box's port, is unreachable        | `502`, code `BAD_GATEWAY`                                           | `502`                        |
+HTTP, WebSocket upgrades and `CONNECT` return JSON with `message` and `code` on refusal.
+`CONNECT` also sends `X-BoxLite-Error-Code` before opening the tunnel. After takeover,
+a transport failure closes the connection and the proxy logs the failure. A guest HTTP
+header timeout returns `504 timeout` on the HTTP path. With `CONNECT`, the client reads
+those headers inside the open tunnel.
 
-Guest-dial failures on the HTTP path return the JSON error body that the proxy's other errors use.
-Access failures happen before the proxy wakes the box or records activity.
+See [Cloud request failures](../../docs/reference/errors.md#cloud-request-failures) for
+Box failure codes, readiness details and recovery steps. The proxy forwards the API's
+`Retry-After` on classified readiness failures. Access checks precede wake and activity recording.
+
+| Situation | Response |
+| --- | --- |
+| Malformed host, port, Box ID or conflicting credentials | `400 invalid_argument` |
+| Missing private tunnel credentials | `401 unauthenticated`, except HTML navigation redirects to OIDC when configured |
+| Invalid token, invalid platform credential or changed session | `401 unauthenticated` |
+| Disabled inbound access, suspended organization or cross-origin cookie request | `403 permission_denied` |
+| Missing or hidden Box, unbound domain or undeclared port | `404 not_found` |
+| Auto-resume disabled or current state prevents resume | `409 invalid_state` or `409 stopped` |
+| Inbound lookup exhausted its retries or the API rejected the proxy's credential | `503 upstream_unavailable` without a retry hint for readiness credential refusals |
+| Invalid inbound mode, failed domain, tunnel or bearer lookup, or unreachable guest | `502 upstream_unavailable`, or `504 timeout` on a deadline |
+| Wake budget exhausted with the guest port closed | `503 box_starting` while starting, `503 upstream_unavailable` on an unclassified readiness failure, or `504 timeout` on a readiness deadline. Each carries `Retry-After: 3`. |
+| Browser session creation or renewal fails, or the server cannot take over a `CONNECT` socket | `500 internal` |
+
+The proxy recognizes the API message `Proxy credentials required` as a service credential
+failure. A visitor cannot fix it by signing in again.
+
+Browser login returns `400` for invalid arguments and `403` for changed grants.
+Browser-state mismatches, rejected authorization codes and missing or expired handoff
+tickets return `401`.
+The final access check can also return `404`. OIDC and handoff failures return `502`,
+explicit deadlines return `504`, and encoding failures return `500`.
 
 ## Organization billing admission
 
-The proxy keeps no balance state. The API decides, and the proxy relays its refusal:
-when the tunnel-access lookup, the Box-domain lookup, or the ensure-ready call that wakes a stopped Box
-returns `403 insufficient_balance`, the proxy answers with the same JSON error before it opens a tunnel.
-A failed tunnel credential keeps its authentication error.
+The API decides whether the Box owner has sufficient balance. When tunnel access, Box-domain
+lookup, or the readiness request returns `403 insufficient_balance`, the proxy sends that JSON
+refusal to the client before forwarding the request or opening the tunnel. An invalid tunnel
+credential receives its authentication error.
 
 Traffic to a running Box continues until the Cloud API's billing stop stops the Box; its open WebSockets,
 CONNECT tunnels and SSH connections close with it. Waking it again goes through the API's balance check.
@@ -293,6 +314,14 @@ per-box cache drops reports made within the previous 45 seconds.
 | Runner URL and API key    | box ID              | 2 min |
 | Rejected credential       | box ID + credential hash | 2 min |
 | Activity already reported | box ID              | 45 s  |
+
+Inbound and credential checks cache 4xx refusals except 408 and 429.
+A cached inbound denial returns `403 permission_denied`. The proxy rechecks
+accepted credentials on every request.
+
+The credential cache stores the public HTTP status so retries return the same
+code and message. For example, a key from another organization gets
+`404 not_found` on both requests.
 
 The caches live in Redis when `REDIS_HOST` is set, as in the local stack
 ([`native.py`](../infra-local/compose/native.py)). Otherwise each process keeps its own caches in

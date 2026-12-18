@@ -208,6 +208,13 @@ describeIfDatabase('BoxRepository creation admission (integration, real Postgres
     await dataSource.query(`DELETE FROM "${schemaName}"."box"`)
   })
 
+  it('admits the 80th Starter Box and rejects the 81st', async () => {
+    await boxes.insert(Array.from({ length: 79 }, (_, i) => newBox(`seed-${i}`)))
+    await expect(repository.insert(newBox('last'), 80)).resolves.toBeInstanceOf(Box)
+    await expect(repository.insert(newBox('excess'), 80)).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
+    expect(await boxes.countBy({ organizationId })).toBe(80)
+  })
+
   it.each([
     { count: 0, limit: 100 },
     { count: 850, limit: 1000 },

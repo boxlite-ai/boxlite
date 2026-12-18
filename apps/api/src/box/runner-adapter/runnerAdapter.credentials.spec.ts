@@ -27,11 +27,12 @@ describe('Secret credential rollout', () => {
   it('does not issue credentials for empty boxes or START_BOX', async () => {
     const jobs = { createJob: jest.fn() }
     const issue = jest.fn()
-    const adapter = new RunnerAdapterV2({} as any, {} as any, jobs as any)
+    const adapter = new RunnerAdapterV2({} as never, {} as any, jobs as any)
     Object.assign(adapter, { config: { get: () => true }, credentials: { issue } })
     await adapter.init({ id: 'runner' } as any)
     await adapter.createBox({ id: 'box', secrets: [] } as any, 'base')
-    await adapter.startBox('box', 'auth')
+    await adapter.startBox('box', 'auth', {}, { id: 'box' } as never)
+    expect(jobs.createJob).toHaveBeenCalledTimes(2)
     expect(issue).not.toHaveBeenCalled()
     for (const call of jobs.createJob.mock.calls) expect(call[5]).not.toHaveProperty('secretCredential')
   })

@@ -5,11 +5,13 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -391,6 +393,76 @@ func TestDirectCreateIntakeSkipsAJobTheStartupReplayRegistered(t *testing.T) {
 
 	if got := backend.calls.Load(); got != 1 {
 		t.Fatalf("native Create calls after duplicate dispatch = %d, want 1", got)
+	}
+}
+
+func captureReplayReports(reports *[]apiclient.UpdateJobStatus) *apiclient.APIClient {
+	cfg := apiclient.NewConfiguration()
+	cfg.Servers[0].URL = "http://runner.test"
+	cfg.HTTPClient = &http.Client{Transport: secretRoundTrip(func(req *http.Request) (*http.Response, error) {
+		var report apiclient.UpdateJobStatus
+		if err := json.NewDecoder(req.Body).Decode(&report); err != nil {
+			return nil, err
+		}
+		*reports = append(*reports, report)
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	})}
+	return apiclient.NewAPIClient(cfg)
+}
+
+func TestStartupReplayWithFullCacheDoesNotRefetchCredentials(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend := &secretBackend{}
+		e := secretExecutor(backend, nil)
+		e.jobcache = newJobCache(time.Minute, 1, time.Now)
+		busy, _, err := e.jobcache.register("busy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reports []apiclient.UpdateJobStatus
+		e.client = captureReplayReports(&reports)
+		job := secretJob(t, true, requestedSecrets())
+		e.Recover(t.Context(), job)
+		synctest.Wait()
+		if len(reports) != 1 || reports[0].Status != apiclient.JOBSTATUS_FAILED || reports[0].GetErrorMessage() != "secret fetch may have been attempted before runner restart. Please submit a new create request" {
+			t.Fatalf("startup replay reports: %+v", reports)
+		}
+		if len(backend.created) != 0 || job.Payload != nil || e.jobcache.entries["busy"] != busy {
+			t.Fatal("replay created a box, retained credentials or displaced in-flight work")
+		}
+	})
+}
+
+func TestStartupReplayReportsCachedResultWithoutCreatingAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend := &secretBackend{}
+		e := secretExecutor(backend, nil)
+		var reports []apiclient.UpdateJobStatus
+		e.client = captureReplayReports(&reports)
+		entry, _ := completedEntry(t, &harness{executor: e})
+		job := directCreateJob()
+		e.Recover(t.Context(), job)
+		synctest.Wait()
+		if len(reports) != 1 || reports[0].Status != apiclient.JOBSTATUS_COMPLETED || !entry.reported {
+			t.Fatalf("cached replay reports: %+v", reports)
+		}
+		if job.Payload != nil || len(backend.created) != 0 {
+			t.Fatal("cached replay retained the payload or ran create again")
+		}
+	})
+}
+
+func TestPrimaryReportYieldsToExistingClaim(t *testing.T) {
+	h := newHarness(t, nil)
+	entry, _ := completedEntry(t, h)
+	cache := h.executor.directJobCache()
+	if !cache.beginReport(entry) {
+		t.Fatal("could not claim report")
+	}
+	h.executor.backend = &directCreateBackend{fakeBackend: h.backend}
+	h.executor.execute(t.Context(), directCreateJob(), entry)
+	if len(h.reported) != 0 || !entry.reporting || entry.reported {
+		t.Fatal("primary report interfered with an existing claim")
 	}
 }
 

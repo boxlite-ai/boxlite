@@ -708,7 +708,7 @@ mod tests {
 
         let network = NonNull::new(network_to_c_ptr(&Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },
@@ -751,7 +751,7 @@ mod tests {
 
         let unresolved = NonNull::new(network_to_c_ptr(&Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },
@@ -784,7 +784,7 @@ mod tests {
 
         let resolved_empty = NonNull::new(network_to_c_ptr(&Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
             },
@@ -808,7 +808,7 @@ mod tests {
 
         let resolved = NonNull::new(network_to_c_ptr(&Some(NetworkInfo::new(
             OutboundNetworkInfo {
-                deny_net: Vec::new(),
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: Vec::new(),
             },

@@ -216,6 +216,10 @@ impl Vcpu for Cpu {
 }
 
 impl X86Vcpu for Cpu {
+    fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        panic!("unexpected vCPU detach")
+    }
+
     fn set_cpu_features(
         &mut self,
         _: &[X86CpuidEntry],
@@ -622,6 +626,7 @@ fn flat_config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     }
 }
@@ -1100,6 +1105,7 @@ fn kvm_linux_device_less_export_destroy_restore_resume_makes_progress() {
         vsock: None,
         network: None,
         virtio_console: false,
+        nested_virtualization: false,
         hotplug_mib: 0,
     })
     .unwrap();
@@ -1281,6 +1287,7 @@ fn console_e2e_vm(dir: &Path, sink: SerialSink) -> Vm<KvmVm> {
             vsock: None,
             network: None,
             virtio_console: true,
+            nested_virtualization: false,
             hotplug_mib: 0,
         },
         Box::new(sink),
@@ -1363,6 +1370,7 @@ fn net_e2e_vm(dir: &Path, network: crate::NetConfig, port: u16, sink: SerialSink
             vsock: None,
             network: Some(network),
             virtio_console: false,
+            nested_virtualization: false,
             hotplug_mib: 0,
         },
         Box::new(sink),
@@ -1483,6 +1491,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
             vsock: None,
             network: None,
             virtio_console: false,
+            nested_virtualization: false,
             hotplug_mib: 0,
         },
         Box::new(source_log.clone()),
@@ -2139,6 +2148,7 @@ fn run_fs_snapshot_e2e() {
             vsock: None,
             network: None,
             virtio_console: false,
+            nested_virtualization: false,
             hotplug_mib: 0,
         },
         Box::new(source_log.clone()),
@@ -2422,6 +2432,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
             vsock: None,
             network: None,
             virtio_console: false,
+            nested_virtualization: false,
             hotplug_mib: 0,
         },
         Box::new(source_log.clone()),
@@ -2645,6 +2656,7 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
             vsock: None,
             network: None,
             virtio_console: false,
+            nested_virtualization: false,
             hotplug_mib: 0,
         },
         || Ok(MockVm::new()),

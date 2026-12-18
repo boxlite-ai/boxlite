@@ -89,7 +89,9 @@ test('a newly dispatched publish stages complete named groups from the same sour
   const digest = 'sha256:' + createHash('sha256').update('prior build bytes').digest('hex')
   const asset = { id: 11, name, state: 'uploaded', size: 17, digest }
   const wheel = 'boxlite-0.16.3-cp312-cp312-macosx_14_0_arm64.whl'
-  const inventory = [asset, { id: 12, name: wheel, state: 'uploaded', size: 1 }]
+  const runtime = 'boxlite-runtime-v0.16.3-linux-x64-gnu.tar.gz'
+  const cli = 'boxlite-cli-v0.16.3-x86_64-unknown-linux-gnu.tar.gz'
+  const inventory = [asset, ...[wheel, runtime, cli].map((name, i) => ({ id: 12 + i, name, state: 'uploaded', size: 1 }))]
   await writeFile(join(root, 'assets'), JSON.stringify([inventory]))
   await writeFile(join(root, 'ids'), 'wheels-macos-15\tcp312-macosx_arm64\n')
   await writeFile(join(root, 'gh'), `#!/bin/sh
@@ -97,29 +99,32 @@ set -eu
 api="repos/$GITHUB_REPOSITORY"
 case "$*" in
   "api $api/releases/7") printf '{"draft":true,"tag_name":"%s","target_commitish":"%s"}' "$TAG" "$ORIGIN" ;;
-  "api $api/commits/refs%2Ftags%2F$TAG") printf '{"sha":"%s"}' "$SHA" ;;
+  "api $api/commits/refs%2Ftags%2F$TAG") test -n "$TAG_SHA" || exit 1; printf '{"sha":"%s"}' "$TAG_SHA" ;;
   "api --paginate --slurp $api/releases/7/assets?per_page=100") cat "$FIXTURE/assets" ;;
   "api -H Accept: application/octet-stream $api/releases/assets/11") printf 'prior build bytes' ;;
   *) echo "Unexpected GitHub request: $*" >> "$FIXTURE/requests"; exit 1 ;;
 esac
 `, { mode: 0o755 })
   const env = { ...process.env, PATH: root + delimiter + process.env.PATH, FIXTURE: root,
-    GH_TOKEN: 'fixture', GITHUB_REPOSITORY: 'fixture/boxlite', RELEASE_ID: '7', TAG: tag, SHA: sha, ORIGIN: sha,
+    GH_TOKEN: 'fixture', GITHUB_REPOSITORY: 'fixture/boxlite', RELEASE_ID: '7', TAG: tag, SHA: sha,
     GITHUB_RUN_ATTEMPT: '1', GITHUB_OUTPUT: join(root, 'outputs'), WHEEL_IDENTIFIERS: join(root, 'ids') }
-  async function plan(run, origin = sha) {
+  async function plan(run, target = 'main', tagSha = sha) {
     await writeFile(env.GITHUB_OUTPUT, '')
-    execFileSync(process.execPath, [planner], { cwd: repo, env: { ...env, GITHUB_RUN_ID: run, ORIGIN: origin } })
+    execFileSync(process.execPath, [planner], { cwd: repo, env: { ...env, GITHUB_RUN_ID: run, ORIGIN: target, TAG_SHA: tagSha } })
     const outputs = Object.fromEntries((await readFile(env.GITHUB_OUTPUT, 'utf8')).trim().split('\n').map(row => {
       const end = row.indexOf('=')
       return [row.slice(0, end), JSON.parse(row.slice(end + 1))]
     }))
     return { ...outputs.plan, drafts: { ...outputs.linux_drafts }, other: { ...outputs.other_drafts } }
   }
-  const before = await plan(oldRun)
+  const before = await plan(oldRun, sha)
   const after = await plan(newRun)
+  assert.deepEqual(after.other['wheels-darwin-arm64']?.files.map(file => file.name), [wheel])
+  assert.deepEqual(after.drafts['runtime-linux-x64-gnu']?.files.map(file => file.name), [runtime, cli])
   assert.ok(after.drafts[unit], 'a new run must see the existing C archive')
   assert.deepEqual(Object.keys(after.other), ['wheels-darwin-arm64'])
-  assert.deepEqual(Object.keys(after.drafts), [unit])
+  assert.deepEqual(Object.keys(after.drafts).sort(), [unit, 'runtime-linux-x64-gnu'])
+  assert.deepEqual(before.drafts, after.drafts)
   assert.notEqual(before.key, after.key)
   assert.equal(after.attempt, 1)
   assert.deepEqual(after.sources, {})
@@ -132,11 +137,15 @@ esac
   assert.equal(await readFile(join(output, name), 'utf8'), 'prior build bytes')
   assert.deepEqual(JSON.parse(await readFile(join(output, 'producer.json'))), { sha, run: Number(newRun), attempt: 1 })
   assert.equal(await restoreDraft({ root: output, directory: root, unit, plan: after, run: newRun, attempt: 2 }), false)
+  const otherSha = 'b'.repeat(40)
+  for (const rejected of [await plan(newRun, otherSha), await plan(newRun, 'main', otherSha), await plan(newRun, 'main', '')]) {
+    assert.deepEqual(rejected.drafts, {})
+    assert.deepEqual(rejected.other, {})
+  }
   await writeFile(join(root, 'assets'), JSON.stringify([[inventory[1]]]))
   const missing = await plan(newRun)
   assert.equal(missing.drafts[unit], undefined)
   assert.deepEqual(missing.other['wheels-darwin-arm64'], after.other['wheels-darwin-arm64'])
-  assert.deepEqual((await plan(newRun, 'b'.repeat(40))).drafts, {})
   assert.ok(!(await readdir(root)).includes('requests'), 'a new run should not read old jobs, caches or the candidate manifest')
 })
 

@@ -35,6 +35,8 @@ pub struct BoxStore {
     db: Database,
     #[cfg(test)]
     pub(crate) hide_outbound_result: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) before_outbound_read: Arc<parking_lot::Mutex<Option<outbound::ReadProbe>>>,
     #[cfg(any(test, feature = "test-support"))]
     config_reads: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
@@ -48,6 +50,8 @@ impl BoxStore {
             db,
             #[cfg(test)]
             hide_outbound_result: Default::default(),
+            #[cfg(test)]
+            before_outbound_read: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             config_reads: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]

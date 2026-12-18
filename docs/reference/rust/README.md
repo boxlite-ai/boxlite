@@ -821,7 +821,7 @@ pub struct BoxInfo {
 pub struct OutboundNetworkInfo {
     pub mode: NetworkMode,
     pub allow_net: Vec<String>,
-    pub deny_net: Vec<String>,
+    pub deny_net: Option<Vec<String>>,
 }
 
 pub struct InboundNetworkInfo {
@@ -1419,6 +1419,8 @@ SNI, so a name allow cannot authorize UDP and an applicable name deny blocks UDP
 
 Under filtering, a private DNS answer needs an explicit address grant for
 the same port. Use `deny_net: Some(vec![])` to clear exclusions on replacement.
+Box details retain `Some(vec![])` on port or IPv6 allows without exclusions.
+Ordinary policies without exclusions return `None`.
 See [Local Rust destination rules](../../guides/networking.md#local-rust-destination-rules)
 for omitted fields and protocol matching.
 

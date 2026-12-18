@@ -14,6 +14,9 @@ import { AuditLogFilter } from '../interfaces/audit-filter.interface'
 import { createRangeFilter } from '../../common/utils/range-filter'
 import { USER_VISIBLE_AUDIT_EVENTS } from '../constants/user-visible-audit-events'
 
+/** The dashboard's offset pagination never addresses rows past this bound, so exact totals beyond it are unread. */
+const AUDIT_TOTAL_BOUND = 10_000
+
 export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
   private readonly logger = new Logger(AuditTypeormStorageAdapter.name)
 
@@ -38,14 +41,7 @@ export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
       },
     }
 
-    const [items, total] = await this.auditLogRepository.findAndCount(options)
-
-    return {
-      items,
-      total,
-      page: page,
-      totalPages: Math.ceil(total / limit),
-    }
+    return this.findWithCappedTotal(page, limit, options)
   }
 
   async getOrganizationLogs(
@@ -68,14 +64,46 @@ export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
       where,
     }
 
-    const [items, total] = await this.auditLogRepository.findAndCount(options)
+    return this.findWithCappedTotal(page, limit, options)
+  }
+
+  // findAndCount counts every matching row before returning a page; on the
+  // production audit table that aggregate alone ran ~8s per unfiltered list.
+  // The reader-facing pagination stops at AUDIT_TOTAL_BOUND, so counting past
+  // the bound serves no one: keep the total exact while it is within the
+  // bound and pin it to the bound beyond that.
+  private async findWithCappedTotal(
+    page: number | undefined,
+    limit: number,
+    options: FindManyOptions<AuditLog>,
+  ): Promise<PaginatedList<AuditLog>> {
+    const [items, counted] = await Promise.all([this.auditLogRepository.find(options), this.cappedTotal(options.where)])
 
     return {
       items,
-      total,
-      page: page,
-      totalPages: Math.ceil(total / limit),
+      total: counted.total,
+      hasMore: counted.hasMore,
+      page,
+      totalPages: Math.ceil(counted.total / limit),
     }
+  }
+
+  private async cappedTotal(where: FindManyOptions<AuditLog>['where']): Promise<{ total: number; hasMore: boolean }> {
+    const bounded = await this.auditLogRepository.manager
+      .createQueryBuilder()
+      .select('count(*)::int', 'total')
+      .from(
+        (sub) =>
+          sub
+            .from(AuditLog, 'AuditLog')
+            .setFindOptions({ where })
+            .select('1')
+            .limit(AUDIT_TOTAL_BOUND + 1),
+        'bounded',
+      )
+      .getRawOne<{ total: number }>()
+    const count = Number(bounded?.total ?? 0)
+    return { total: Math.min(count, AUDIT_TOTAL_BOUND), hasMore: count > AUDIT_TOTAL_BOUND }
   }
 }
 

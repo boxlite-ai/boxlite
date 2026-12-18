@@ -166,6 +166,8 @@ describe('CommerceBoxLimitService', () => {
   })
 
   it.each([
+    ['Starter', [{ id: 'starter', concurrencyLimit: 80 }], 'starter', 80, 'limit:80'],
+    ['retired Starter', [{ id: 'legacy', concurrencyLimit: 40, selfServe: false }], 'legacy', 40, 'limit:40'],
     ['zero', [{ id: 'free', concurrencyLimit: 0 }], 'free', 0, 'limit:0'],
     ['unlimited', [{ id: 'enterprise', concurrencyLimit: null }], 'enterprise', undefined, 'unlimited'],
   ])('caches a successful %s limit without losing its meaning', async (_label, plans, planId, expected, cached) => {

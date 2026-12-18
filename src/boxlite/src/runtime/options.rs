@@ -877,7 +877,7 @@ impl<S> CreateBoxOptions<S> {
     /// boxes and archives saved by older releases usable.
     pub(crate) fn sanitize_create(&self) -> BoxliteResult<()> {
         self.sanitize_common()?;
-        self.outbound_config().validate()
+        self.outbound_config().validate_write()
     }
 
     pub(crate) fn outbound_config(&self) -> OutboundNetworkConfig {
@@ -1581,7 +1581,9 @@ pub struct OutboundNetworkConfig {
     pub deny_net: Option<Vec<String>>,
 }
 
-fn present_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+pub(crate) fn present_rules<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
     <Vec<String> as serde::Deserialize>::deserialize(d).map(Some)
 }
 
@@ -1590,6 +1592,24 @@ fn has_extended_allow(rules: &[String]) -> bool {
 }
 
 impl OutboundNetworkConfig {
+    pub(crate) const WIRE_LIMIT: usize = 64 * 1024;
+
+    /// An ordinary policy may need an explicit clear when restoring it after
+    /// the first denial. This form also bounds the request and saved form.
+    pub(crate) fn validate_write(&self) -> BoxliteResult<()> {
+        self.validate()?;
+        let mut restore = self.clone();
+        restore.deny_net.get_or_insert_default();
+        let bytes =
+            serde_json::to_vec(&restore).map_err(|e| BoxliteError::Internal(e.to_string()))?;
+        if bytes.len() > Self::WIRE_LIMIT {
+            return Err(BoxliteError::InvalidArgument(
+                "outbound policy exceeds 64 KiB including restoration".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> BoxliteResult<()> {
         self.validate_mode()?;
         for (field, rules) in [
@@ -1638,6 +1658,12 @@ impl OutboundNetworkConfig {
 
     pub(crate) fn needs_extended_storage(&self) -> bool {
         self.has_denies() || has_extended_allow(&self.allow_net)
+    }
+
+    pub(crate) fn installed_denies(&self) -> Option<&[String]> {
+        self.deny_net
+            .as_deref()
+            .or_else(|| has_extended_allow(&self.allow_net).then_some(&[]))
     }
 
     pub(crate) fn for_storage(mut self) -> Self {
