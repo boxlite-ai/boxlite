@@ -100,7 +100,7 @@ export function ApiKeyTable({
                     </span>
                     <span>
                       <ApiKeyPermissionsSummary
-                        permissions={key.permissions}
+                        permissions={[...key.permissions, ...(key.proxyPermissions ?? [])]}
                         appHostingPermissions={appHostingPermissions}
                       />
                     </span>

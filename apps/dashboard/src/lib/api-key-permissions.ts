@@ -1,5 +1,9 @@
-import { CreateApiKeyPermissionsEnum as Permission } from '@boxlite-ai/api-client'
+import {
+  CreateApiKeyPermissionsEnum as Permission,
+  CreateApiKeyProxyPermissionsEnum as Proxy,
+} from '@boxlite-ai/api-client'
 import { CREATE_API_KEY_PERMISSIONS_GROUPS } from '@/constants/CreateApiKeyPermissionsGroups'
+import { ResourcePermission } from './resource-permissions'
 
 /** Labels describe enforced operations, rather than assuming write implies read or delete. */
 export const API_KEY_PERMISSION_LABELS: Record<string, string> = {
@@ -25,6 +29,9 @@ export const API_KEY_PERMISSION_LABELS: Record<string, string> = {
   'write:templates': 'Manage legacy templates',
   'delete:templates': 'Delete legacy templates',
   'read:audit_logs': 'View audit logs',
+  'read:proxies': 'View outbound proxies',
+  'write:proxies': 'Create and update outbound proxies',
+  'delete:proxies': 'Delete outbound proxies',
 }
 export const API_KEY_PERMISSION_HELP: Record<string, string> = {
   'write:boxes': 'Operate boxes across this organization, including terminal access.',
@@ -37,11 +44,12 @@ export const API_KEY_PERMISSION_HELP: Record<string, string> = {
   'write:webhooks':
     'Manage endpoints and signing secrets, replay deliveries, and receive organization-wide Box and Volume events even without the corresponding read permissions.',
 }
-export const SUPPORTED_API_KEY_PERMISSIONS = Object.values(Permission).filter(
-  (permission) => permission !== Permission.UNKNOWN_DEFAULT_OPEN_API,
-)
-export const STANDARD_API_KEY_PERMISSIONS = SUPPORTED_API_KEY_PERMISSIONS.filter(
-  (permission) => permission !== Permission.WRITE_WEBHOOKS,
+export const SUPPORTED_API_KEY_PERMISSIONS: ResourcePermission[] = [
+  ...Object.values(Permission),
+  ...Object.values(Proxy),
+].filter((permission) => permission !== Permission.UNKNOWN_DEFAULT_OPEN_API)
+export const STANDARD_API_KEY_PERMISSIONS = Object.values(Permission).filter(
+  (permission) => permission !== Permission.WRITE_WEBHOOKS && permission !== Permission.UNKNOWN_DEFAULT_OPEN_API,
 )
 
 const primaryGroupNames = ['Boxes', 'Apps', 'Volumes', 'Images', 'Registries', 'Members', 'Secrets']
@@ -87,7 +95,12 @@ export function apiKeyExpirationDate(expiresAt?: string | Date | null): string {
 }
 
 /** Presets are exact capability bundles, never a partial intersection with available scopes. */
-export const API_KEY_ACCESS_PRESETS: { id: string; label: string; description: string; permissions: Permission[] }[] = [
+export const API_KEY_ACCESS_PRESETS: {
+  id: string
+  label: string
+  description: string
+  permissions: ResourcePermission[]
+}[] = [
   {
     id: 'operate',
     label: 'Operate boxes',

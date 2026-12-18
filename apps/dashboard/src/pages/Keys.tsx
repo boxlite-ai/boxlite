@@ -17,6 +17,7 @@ import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { SUPPORTED_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
 import { handleApiError } from '@/lib/error-handling'
+import { ResourcePermission } from '@/lib/resource-permissions'
 import { ApiKeyList, CreateApiKeyPermissionsEnum, OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { useCallback, useMemo, useState } from 'react'
 import { toast } from 'sonner'
@@ -44,13 +45,16 @@ const Keys: React.FC = () => {
   const needle = filter.trim().toLowerCase()
   const filteredKeys = (apiKeysQuery.data ?? []).filter((key) => key.name.toLowerCase().includes(needle))
 
-  const availablePermissions = useMemo<CreateApiKeyPermissionsEnum[]>(() => {
+  const availablePermissions = useMemo<ResourcePermission[]>(() => {
     if (!authenticatedUserOrganizationMember) {
       return []
     }
     const isOwner = authenticatedUserOrganizationMember.role === OrganizationUserRoleEnum.OWNER
     const assignedPermissions = new Set(
-      authenticatedUserOrganizationMember.assignedRoles.flatMap((role) => role.permissions),
+      authenticatedUserOrganizationMember.assignedRoles.flatMap((role) => [
+        ...role.permissions,
+        ...(role.proxyPermissions ?? []),
+      ]),
     )
     return SUPPORTED_API_KEY_PERMISSIONS.filter((scope) => {
       if (scope === CreateApiKeyPermissionsEnum.WRITE_WEBHOOKS) return isOwner && organizationMembersStatus === 'ready'

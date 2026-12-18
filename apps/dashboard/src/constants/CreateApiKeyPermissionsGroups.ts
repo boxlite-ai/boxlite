@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { CreateApiKeyPermissionsEnum } from '@boxlite-ai/api-client'
+import { CreateApiKeyPermissionsEnum, CreateApiKeyProxyPermissionsEnum } from '@boxlite-ai/api-client'
+import { ResourcePermission } from '@/lib/resource-permissions'
 
-export const CREATE_API_KEY_PERMISSIONS_GROUPS: { name: string; permissions: CreateApiKeyPermissionsEnum[] }[] = [
+export const CREATE_API_KEY_PERMISSIONS_GROUPS: { name: string; permissions: ResourcePermission[] }[] = [
   {
     name: 'Webhooks',
     permissions: [CreateApiKeyPermissionsEnum.WRITE_WEBHOOKS],
@@ -67,5 +68,13 @@ export const CREATE_API_KEY_PERMISSIONS_GROUPS: { name: string; permissions: Cre
   {
     name: 'Audit logs',
     permissions: [CreateApiKeyPermissionsEnum.READ_AUDIT_LOGS],
+  },
+  {
+    name: 'Outbound proxies',
+    permissions: [
+      CreateApiKeyProxyPermissionsEnum.READ_PROXIES,
+      CreateApiKeyProxyPermissionsEnum.WRITE_PROXIES,
+      CreateApiKeyProxyPermissionsEnum.DELETE_PROXIES,
+    ],
   },
 ]

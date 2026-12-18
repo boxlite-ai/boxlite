@@ -21,6 +21,8 @@ import { replayIdentity, replayPolicy, REPLAY_ONLY, REPLAY_RESOURCE, validateRep
 import { captureReplayResponse } from './request-replay-response'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { hasNoEffect } from '../common/replay-no-effect'
+import { isProxyCredentialWrite } from '../box/outbound-proxy/proxy-registry-body'
+import { proxyName, proxyPatch } from '../box/outbound-proxy/proxy-registration.input'
 import { AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { RESPONSE_PASSTHROUGH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants'
 import { RouteParamtypes } from '@nestjs/common/enums/route-paramtypes.enum'
@@ -45,6 +47,12 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
   async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<unknown>> {
     if (context.getType() !== 'http') return next.handle()
     const req = context.switchToHttp().getRequest<ReplayRequest>()
+    let emptyProxyPatch = false
+    if (req.method === 'PATCH' && isProxyCredentialWrite(req.method, req.path)) {
+      proxyName(req.params.name)
+      const patch = proxyPatch(req.body)
+      emptyProxyPatch = patch.url === undefined && patch.credential === undefined
+    }
     const route = String(req.route?.path ?? req.path)
     const policy = replayPolicy(req.method, route)
     if (policy === 'outside' || policy === 'read') return next.handle()
@@ -73,6 +81,10 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
     const response = context.switchToHttp().getResponse<Response>()
     if (session.response) {
       const stored = session.response
+      if (emptyProxyPatch && stored.status >= 200 && stored.status < 300) {
+        response.status(204)
+        return of(undefined)
+      }
       const recheckBalance = ['startExecution', 'POST /api/v1/boxes/*/start', 'POST /api/v1/checkpoints'].includes(
         identity.operation,
       )

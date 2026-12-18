@@ -707,6 +707,75 @@ GitHub installation settings URL. See
 
 ## Hosted BoxLite-compatible API
 
+### Organization outbound proxies
+
+Use the organization’s Bearer token with `/v1/proxies` or
+`/v1/{prefix}/proxies`. With `read:proxies`, list registrations with `GET` and read
+one with `GET /v1/proxies/{name}`.
+
+Responses expose the name, normalized URL,
+`registration_id`, revision and `credential_configured`. Credentials are write-only.
+
+Register a proxy with `POST /v1/proxies`. Supply the username and password
+separately from the URL when authentication is required.
+
+**Use HTTPS for password authentication.** The Runner verifies the HTTPS
+proxy certificate before sending credentials. HTTP CONNECT sends a reversible
+Basic header, and SOCKS5 sends the username and password without encryption.
+
+Anyone who can observe either plaintext connection between the Runner and
+the proxy can recover the credentials. HTTPS on the API connection or at
+the destination does not protect the proxy handshake.
+
+```json
+{
+  "name": "build-egress",
+  "url": "https://proxy.example.com:443",
+  "credential": { "username": "<user>", "password": "<password>" }
+}
+```
+
+Read the endpoint with `GET /v1/proxies/{name}` before replacing a credential.
+Include the reviewed `registration_id` and `revision` with the new credential
+in `PATCH /v1/proxies/{name}`. Missing fields return 400.
+
+On 409, review the current registration before retrying. A name can point to a
+different registration after deletion. The client must preserve the reviewed
+identity even when the new endpoint has the same name and revision.
+
+For a credentialed endpoint change, supply a replacement or explicit `null`
+to clear the login. Omit the version fields when keeping or clearing a login.
+An authorized empty patch returns 204 without revealing whether the name exists.
+
+`DELETE /v1/proxies/{name}` refuses a registration with pinned references.
+
+Grant `write:proxies` to register or update proxies and `delete:proxies` to
+remove them. Neither grant includes `read:proxies`.
+
+An organization Owner can issue the first key with explicit `proxyPermissions`.
+An Owner or system admin session needs an assigned grant to administer the
+registry directly. A scoped Owner key can use its explicit grants.
+
+For members, each proxy operation checks the intersection of current role
+grants and key scopes before replay. Editing a role preserves the key.
+Restoring a grant restores access while the key remains valid.
+
+Set these grants in the optional `proxyPermissions` array on roles and API
+keys. A role update that omits the array preserves its proxy grants. An empty
+array removes them, provided the role retains another permission.
+
+Set `OUTBOUND_PROXY_REGISTRY_KEYS` to a secret containing a JSON object mapping
+key IDs to base64-encoded 32-byte keys. Use a single key on first startup.
+Replicas lock the database selector before initializing the writer.
+
+Rotate with a fresh key ID and distribute the ring with both keys before
+switching writers. Keep old keys while stored credentials or rollbacks need
+them. Reusing an ID with different key material can make credentials unreadable
+even if startup succeeds.
+
+A missing key ring leaves ordinary Boxes available and registry operations
+return HTTP 503.
+
 ### Secret Server forwarding (staging)
 
 `SECRET_SERVER_ENABLED=true` forwards each new box's nonempty inline secret batch
