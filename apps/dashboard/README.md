@@ -228,6 +228,8 @@ When `/config` returns `googleTagManagerId`, the Console loads that container on
 | Canada                                           | Analytics granted, ads denied |
 | Everywhere else                                  | Everything granted            |
 
+Google receives `page_location` as the route template plus `utm_*` parameters, such as `/dashboard/boxes/:boxId?utm_source=x`, and only the referrer's origin. Each route change pushes `console_page_view` with that URL.
+
 Turning usage analytics off pushes an all-denied consent update. Turning it back on takes effect on the next page load.
 
 #### Session recordings and error reports

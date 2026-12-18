@@ -1,5 +1,7 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { useEffect } from 'react'
+import { useLocation } from 'react-router-dom'
+import { templateUrl } from '@/lib/console-recording'
 import { useConfig } from './useConfig'
 
 type ConsentState = 'granted' | 'denied'
@@ -110,6 +112,22 @@ export function pushConsentDefaults(globalPrivacyControl: boolean) {
 }
 
 let loaded = false
+const campaignParameter = /^utm_(source|medium|campaign|term|content)$/
+
+/** The page URL Google receives: the Console route template plus campaign parameters only. */
+export function sanitizedPage(href: string): string {
+  const { searchParams } = new URL(href)
+  const campaign = new URLSearchParams([...searchParams].filter(([key]) => campaignParameter.test(key))).toString()
+  return templateUrl(href) + (campaign ? '?' + campaign : '')
+}
+
+function referrerOrigin(): string {
+  try {
+    return new URL(document.referrer).origin
+  } catch {
+    return ''
+  }
+}
 
 /**
  * Loads the configured Tag Manager container while `usage` holds. A later decline denies every
@@ -117,6 +135,8 @@ let loaded = false
  */
 export function useTagManager(usage: boolean | undefined) {
   const { googleTagManagerId } = useConfig()
+  const { pathname, search } = useLocation()
+  const page = sanitizedPage(window.location.origin + pathname + search)
   useEffect(() => {
     if (!googleTagManagerId || !containerId.test(googleTagManagerId) || usage === undefined) return
     if (!usage) {
@@ -126,10 +146,19 @@ export function useTagManager(usage: boolean | undefined) {
     if (loaded) return
     loaded = true
     pushConsentDefaults(navigator.globalPrivacyControl === true)
+    // Google tags otherwise read the raw URL, which can carry resource IDs and tokens.
+    gtag('set', { page_location: page, page_referrer: referrerOrigin() })
     ;(window.dataLayer ??= []).push({ 'gtm.start': Date.now(), event: 'gtm.js' })
     const script = document.createElement('script')
     script.async = true
     script.src = `https://www.googletagmanager.com/gtm.js?id=${googleTagManagerId}`
     document.head.appendChild(script)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the page effect below reports later pages
   }, [googleTagManagerId, usage])
+
+  useEffect(() => {
+    if (!loaded || !usage) return
+    gtag('set', { page_location: page })
+    window.dataLayer?.push({ event: 'console_page_view', page_location: page })
+  }, [page, usage])
 }

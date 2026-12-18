@@ -60,8 +60,6 @@ function AccountPreference({
 }) {
   const api = useApi()
   const queryClient = useQueryClient()
-  // When usage was turned back on locally, before the saved preference is read again.
-  const [resumedAt, setResumedAt] = useState<string>()
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const pendingChoice = useRef<{ allowed: boolean | null } | undefined>(undefined)
@@ -69,22 +67,20 @@ function AccountPreference({
   const queryKey = [...accountQueryKey, organizationId] as const
   const query = useQuery({
     queryKey,
-    queryFn: async ({ signal }): Promise<ConsolePreference> => {
-      const resumePendingAtStart = !!pendingChoice.current && pendingChoice.current.allowed !== false
-      const { data } = await api.axiosInstance.get<ConsolePreference>(
-        '/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent',
-        { signal },
-      )
-      // A read overlapping a resume may still reflect the preference before it.
-      if (!resumePendingAtStart && !pendingChoice.current && !signal.aborted) setResumedAt(undefined)
-      return data
-    },
+    queryFn: async ({ signal }): Promise<ConsolePreference> =>
+      (
+        await api.axiosInstance.get<ConsolePreference>(
+          '/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent',
+          { signal },
+        )
+      ).data,
     retry: false,
     refetchOnMount: 'always',
   })
   const allowed = query.data?.allowed
-  const usage = query.isError ? false : resumedAt ? true : query.data?.usage
-  const usageFrom = usage === undefined ? undefined : usage ? (resumedAt ?? usageFromStart) : null
+  // Only the API knows the creator's choice, so usage always follows its latest answer.
+  const usage = query.isError ? false : query.data?.usage
+  const usageFrom = usage === undefined ? undefined : usage ? usageFromStart : null
   useConsoleAnalytics(organizationId, posthogEnabled ? usageFrom : null)
   // Recording waits for the saved, scoped grants of both the member and the creator.
   useConsoleRecording(organizationId, query.isError ? null : query.data?.enabledFrom)
@@ -100,14 +96,12 @@ function AccountPreference({
     pendingChoice.current = { allowed: next }
     setSaving(true)
     setSaveError(null)
-    if (next !== false) setResumedAt((current) => current ?? new Date().toISOString())
     try {
       const { data: decision } = await api.axiosInstance.put<AnalyticsPreference>('/analytics/consent', {
         allowed: next,
         version: analyticsNoticeVersion,
       })
       if (decision.allowed === false) {
-        setResumedAt(undefined)
         const accountQueries = { queryKey: accountQueryKey }
         await queryClient.cancelQueries(accountQueries)
         clearSignupSource()
@@ -116,10 +110,11 @@ function AccountPreference({
         await queryClient.cancelQueries({ queryKey, exact: true })
         queryClient.setQueryData<ConsolePreference>(queryKey, (cached) => ({
           ...decision,
-          usage: cached?.usage ?? true,
-          // Clearing a grant stops recording at once; a new grant waits for the next read.
+          usage: cached?.usage ?? false,
+          // Clearing a grant stops recording at once; usage and a new grant wait for the next read.
           enabledFrom: decision.allowed === true ? (cached?.enabledFrom ?? null) : null,
         }))
+        void queryClient.invalidateQueries({ queryKey, exact: true })
       }
     } catch {
       setSaveError('Could not confirm your preference. Check your connection and try again.')
@@ -136,10 +131,7 @@ function AccountPreference({
         save,
         loadError: query.isError ? 'Could not load your preference.' : null,
         saveError,
-        refresh: () => {
-          setResumedAt(undefined)
-          void query.refetch()
-        },
+        refresh: () => void query.refetch(),
       }}
     >
       {children}

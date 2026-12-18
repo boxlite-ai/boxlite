@@ -136,6 +136,17 @@ it('sends nothing when the organization creator turned analytics off', async () 
   expect(http.post).not.toHaveBeenCalled()
   expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
 })
+it('keeps the creator off when the member saves a choice of their own', async () => {
+  creatorOff = true
+  allowed = false
+  await mount()
+  await click('Usage analytics', 'switch')
+  await click('Session recordings and error reports', 'switch')
+  expect(http.put.mock.calls.map(([, choice]) => choice.allowed)).toEqual([null, true])
+  await click('Private project name')
+  await click('Open private box', 'link')
+  expect(http.post.mock.calls.filter(([route]) => String(route).includes('console-events'))).toEqual([])
+})
 it('saves a refusal when usage is turned off and clears it when turned back on', async () => {
   await mount()
   http.post.mockClear()

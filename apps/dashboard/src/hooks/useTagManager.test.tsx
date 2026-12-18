@@ -2,6 +2,7 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const config: { googleTagManagerId?: string } = {}
@@ -16,7 +17,7 @@ const commands = () =>
 describe('useTagManager', () => {
   let container: HTMLDivElement
   let root: Root
-  let render: (usage: boolean | undefined) => Promise<void>
+  let render: (usage: boolean | undefined, path?: string) => Promise<void>
 
   beforeEach(async () => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -31,8 +32,14 @@ describe('useTagManager', () => {
     }
     container = document.createElement('div')
     root = createRoot(container)
-    render = async (usage) => {
-      await act(async () => root.render(<Console usage={usage} />))
+    render = async (usage, path = '/dashboard/boxes') => {
+      await act(async () =>
+        root.render(
+          <MemoryRouter key={path} initialEntries={[path]}>
+            <Console usage={usage} />
+          </MemoryRouter>,
+        ),
+      )
     }
   })
   afterEach(async () => {
@@ -60,6 +67,31 @@ describe('useTagManager', () => {
       expect.objectContaining({ analytics_storage: 'granted', ad_storage: 'granted' }),
     ])
     expect((defaults[2] as [string, string, Record<string, unknown>])[2]).not.toHaveProperty('region')
+  })
+
+  it('gives Google only route templates and campaign parameters, before the container and on navigation', async () => {
+    await render(true, '/dashboard/boxes/private-box?utm_source=launch&token=secret')
+    await render(true, '/dashboard/settings?tab=settings&code=oauth-code')
+    const pushed = commands()
+    const loadAt = pushed.findIndex((entry) => (entry as { event?: string }).event === 'gtm.js')
+    const pages = pushed.flatMap((entry) =>
+      Array.isArray(entry) && entry[0] === 'set' && typeof entry[1] === 'object'
+        ? [(entry[1] as { page_location?: string }).page_location]
+        : [],
+    )
+    const origin = window.location.origin
+    expect(pages).toEqual([
+      `${origin}/dashboard/boxes/:boxId?utm_source=launch`,
+      `${origin}/dashboard/boxes/:boxId?utm_source=launch`,
+      `${origin}/dashboard/settings`,
+    ])
+    expect(pushed.findIndex((entry) => Array.isArray(entry) && entry[0] === 'set')).toBeLessThan(loadAt)
+    expect(
+      pushed
+        .filter((entry) => (entry as { event?: string }).event === 'console_page_view')
+        .map((e) => (e as { page_location: string }).page_location),
+    ).toEqual([`${origin}/dashboard/boxes/:boxId?utm_source=launch`, `${origin}/dashboard/settings`])
+    expect(JSON.stringify(pushed)).not.toMatch(/private-box|secret|oauth-code/)
   })
 
   it('denies every Google consent type under Global Privacy Control', async () => {
