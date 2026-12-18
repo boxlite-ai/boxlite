@@ -1050,6 +1050,10 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/start` | Starts a box and waits until it is running. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/stop`  | Stops a box.                                |
 
+`HEAD` looks up a box by ID or name in the caller's organization. It returns
+`204` with no body if the box exists and `404` if the lookup finds no match.
+Unexpected lookup failures return `500`.
+
 </details>
 
 <details>
