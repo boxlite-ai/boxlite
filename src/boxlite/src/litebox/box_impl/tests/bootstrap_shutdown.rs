@@ -904,6 +904,7 @@ async fn initial_start_failure_after_disk_creation_preserves_resolved_image_and_
             retry_rootfs_init,
             ContainerRootfsInitConfig::DiskImage {
                 need_resize: true,
+                minimum_bytes: 0,
                 ..
             }
         ),
@@ -939,6 +940,7 @@ async fn initial_start_failure_after_disk_creation_preserves_resolved_image_and_
             restart_rootfs_init,
             ContainerRootfsInitConfig::DiskImage {
                 need_resize: false,
+                minimum_bytes: 0,
                 ..
             }
         ),

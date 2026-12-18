@@ -373,6 +373,26 @@ fn mount_status(error: BoxliteError) -> Status {
     }
 }
 
+/// Resolve `/dev/<name>` to `/sys/class/block/<name>/size`.
+///
+/// Rejects paths outside `/dev/`, empty names, `.` / `..`, nested paths, NUL
+/// bytes, and characters outside `[A-Za-z0-9_-]`.
+fn block_device_size_path(device: &str) -> Result<PathBuf, String> {
+    let name = device
+        .strip_prefix("/dev/")
+        .ok_or_else(|| format!("block device path must start with /dev/: {device:?}"))?;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("invalid block device name in path: {device:?}"));
+    }
+    Ok(PathBuf::from(format!("/sys/class/block/{name}/size")))
+}
+
 /// Prepare container rootfs based on the initialization strategy.
 ///
 /// Handles three strategies:
@@ -460,12 +480,13 @@ fn prepare_rootfs<'a>(
     Ok(bundle_rootfs)
 }
 
-#[tonic::async_trait]
-impl ContainerService for GuestServer {
-    async fn init(
+impl GuestServer {
+    async fn init_with_capacity_wait(
         &self,
         request: Request<ContainerInitRequest>,
-    ) -> Result<Response<ContainerInitResponse>, Status> {
+        size_path_for_device: impl FnOnce(&str) -> Result<PathBuf, String>,
+        capacity_wait_timeout: std::time::Duration,
+    ) -> Result<Response<ContainerInitResponse>, Box<Status>> {
         let init_req = request.into_inner();
         info!("Received container init request");
 
@@ -589,6 +610,19 @@ impl ContainerService for GuestServer {
             }
         };
         init_guard.arm_bundle_cleanup(bundle_dir);
+
+        if let Some(rootfs_init::Strategy::Disk(disk)) = &rootfs_init.strategy {
+            if disk.minimum_bytes > 0 {
+                let size_path =
+                    size_path_for_device(&disk.device).map_err(Status::invalid_argument)?;
+                super::guest::wait_for_disk_capacity(
+                    &size_path,
+                    disk.minimum_bytes,
+                    capacity_wait_timeout,
+                )
+                .await?;
+            }
+        }
 
         let rootfs = match prepare_rootfs(
             &rootfs_init,
@@ -1029,7 +1063,7 @@ impl ContainerService for GuestServer {
             // host maps to a bare InvalidArgument.
             Err(e @ BoxliteError::InvalidArgument(_)) => {
                 error!("Failed to create container: {}", e);
-                Err(e.into_validation_status())
+                Err(Box::new(e.into_validation_status()))
             }
             Err(e) => {
                 error!("Failed to create container: {}", e);
@@ -1041,6 +1075,22 @@ impl ContainerService for GuestServer {
                 }))
             }
         }
+    }
+}
+
+#[tonic::async_trait]
+impl ContainerService for GuestServer {
+    async fn init(
+        &self,
+        request: Request<ContainerInitRequest>,
+    ) -> Result<Response<ContainerInitResponse>, Status> {
+        self.init_with_capacity_wait(
+            request,
+            block_device_size_path,
+            super::guest::DISK_CAPACITY_WAIT_TIMEOUT,
+        )
+        .await
+        .map_err(|status| *status)
     }
 
     async fn start(
@@ -1846,5 +1896,137 @@ mod tests {
                 "{invalid_id:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn block_device_size_path_accepts_valid_and_rejects_invalid_paths() {
+        for (device, expected) in [
+            ("/dev/vda", "/sys/class/block/vda/size"),
+            ("/dev/vdb", "/sys/class/block/vdb/size"),
+            ("/dev/nvme0n1", "/sys/class/block/nvme0n1/size"),
+            ("/dev/vd_a-1", "/sys/class/block/vd_a-1/size"),
+        ] {
+            let path = block_device_size_path(device)
+                .unwrap_or_else(|e| panic!("expected valid device {device:?}, got error: {e}"));
+            assert_eq!(path, PathBuf::from(expected));
+        }
+
+        for invalid in [
+            "vda",
+            "/tmp/vda",
+            "/dev/",
+            "/dev/.",
+            "/dev/..",
+            "/dev/a/b",
+            "/dev/vda\0",
+            "/dev/vda;ls",
+            "/dev/vda.1",
+            "",
+        ] {
+            assert!(
+                block_device_size_path(invalid).is_err(),
+                "expected invalid device {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_disk_capacity_handles_delayed_attach_and_timeout() {
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let size_path = root.path().join("size");
+        tokio::fs::write(&size_path, "0\n").await.unwrap();
+
+        // Timeout when disk stays at 0 bytes.
+        let timeout_err = super::super::guest::wait_for_disk_capacity(
+            &size_path,
+            4096,
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_err.code(), Code::DeadlineExceeded);
+
+        // Delayed transition from 0 -> non-zero below target -> target capacity.
+        // Use temp file + atomic rename so concurrent readers never see a truncated file.
+        let writer_dir = root.path().to_path_buf();
+        let writer_path = size_path.clone();
+        let writer = tokio::spawn(async move {
+            for (step, content) in [(1, "4\n"), (2, "16\n")] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let tmp = writer_dir.join(format!("size.tmp.{step}"));
+                tokio::fs::write(&tmp, content).await.unwrap();
+                tokio::fs::rename(&tmp, &writer_path).await.unwrap();
+            }
+        });
+
+        super::super::guest::wait_for_disk_capacity(&size_path, 8192, Duration::from_secs(1))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disk_capacity_wait_timeout_releases_reservation_and_cleans_bundle() {
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let layout = GuestLayout::with_base(root.path());
+        let server = GuestServer::new(layout.clone());
+        server.init_state.lock().await.initialized = true;
+        let cid = "lazy-timeout-box";
+        let bundle_dir = layout.container_bundle_dir(cid);
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+
+        let size_path = root.path().join("size");
+        tokio::fs::write(&size_path, "0\n").await.unwrap();
+
+        let make_req = || {
+            init_request_for_test(
+                cid,
+                Some(rootfs_init::Strategy::Disk(boxlite_shared::DiskRootfs {
+                    device: "/dev/vdb".to_string(),
+                    need_format: false,
+                    need_resize: false,
+                    minimum_bytes: 4096,
+                })),
+            )
+        };
+
+        let first_err = server
+            .init_with_capacity_wait(
+                Request::new(make_req()),
+                |_| Ok(size_path.clone()),
+                Duration::from_millis(30),
+            )
+            .await
+            .expect_err("Init must time out while disk stays at 0 bytes");
+
+        assert_eq!(first_err.code(), Code::DeadlineExceeded);
+        assert!(
+            !bundle_dir.exists(),
+            "Init timeout must clean up armed bundle directory"
+        );
+        assert!(
+            !server.initializing_containers.lock().unwrap().contains(cid),
+            "Init timeout must release container ID reservation"
+        );
+
+        // Retrying the real Init path with the same container ID must re-acquire the
+        // reservation (not fail with duplicate-init) and hit the capacity timeout again.
+        let retry_err = server
+            .init_with_capacity_wait(
+                Request::new(make_req()),
+                |_| Ok(size_path.clone()),
+                Duration::from_millis(30),
+            )
+            .await
+            .expect_err("retry with same ID must re-enter capacity wait and time out");
+        assert_eq!(retry_err.code(), Code::DeadlineExceeded);
+        assert!(
+            !server.initializing_containers.lock().unwrap().contains(cid),
+            "retry timeout must also release container ID reservation"
+        );
     }
 }
