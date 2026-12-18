@@ -11,7 +11,7 @@ import { AnalyticsConsentService } from './services/analytics-consent.service'
 
 /** posthog-js splits recording batches near 7 MB, so one request stays under this. */
 export const relayBodyLimitBytes = 8 * 1024 * 1024
-const relayTimeoutMs = 10_000
+export const relayTimeoutMs = 10_000
 
 /**
  * Where posthog-js would send a request for `host`: PostHog Cloud app hosts map to their
@@ -109,9 +109,15 @@ export class PostHogRelayController {
     const host = this.requireHost()
     await this.consent.requireMember(actor.userId, org)
     if (Number(req.headers['content-length']) > relayBodyLimitBytes) return discard(req, res, 413)
-    const sent = await this.consent.dispatch({ users: [actor.userId], organizations: [org] }, new Date(), async () => {
-      res.status((await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)).status).end()
-    })
+    const sent = await this.consent.dispatch(
+      { users: [actor.userId], organizations: [org] },
+      new Date(),
+      async () => {
+        res.status((await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)).status).end()
+      },
+      undefined,
+      'granted',
+    )
     if (!sent) discard(req, res, 204)
   }
 
@@ -129,7 +135,7 @@ const forwardedParams: Record<string, string[]> = {
 }
 
 /** Rebuilds the upstream query from known values; geolocation stays off, as the client address is never sent. */
-function query(req: Request): string {
+export function query(req: Request): string {
   const params = new URLSearchParams({ ip: '0' })
   for (const [name, values] of Object.entries(forwardedParams)) {
     const value = values.find((known) => known === req.query[name])
@@ -144,7 +150,7 @@ function discard(req: Request, res: Response, status: number) {
 }
 
 /** Streams the request body upstream, stopping at {@link relayBodyLimitBytes}. */
-async function forward(req: Request, url: string): Promise<{ status: number; type: string; body: Buffer }> {
+export async function forward(req: Request, url: string): Promise<{ status: number; type: string; body: Buffer }> {
   let size = 0
   const limited = new Transform({
     transform(chunk: Buffer, _encoding, done) {

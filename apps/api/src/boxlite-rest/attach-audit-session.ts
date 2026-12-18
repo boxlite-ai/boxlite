@@ -22,7 +22,7 @@ type AttachIdentity = { actorId: string; actorEmail: string; organizationId: str
 
 /** Owns one upgrade's audit lifecycle, independent of the shared proxy. */
 export class AttachAuditSession {
-  private readonly metadata: { connectionId: string; executionId: string }
+  private readonly metadata: { connectionId: string; executionId?: string }
   private logId?: string
   private request?: ClientRequest
   private upstream?: Socket
@@ -37,7 +37,7 @@ export class AttachAuditSession {
     private readonly audit: AuditService,
     client: Socket,
     private readonly identity: AttachIdentity,
-    executionId: string,
+    executionId?: string,
   ) {
     this.metadata = { connectionId: randomUUID(), executionId }
     this.client = client
@@ -50,7 +50,7 @@ export class AttachAuditSession {
     audit: AuditService,
     client: Socket,
     identity: AttachIdentity,
-    executionId: string,
+    executionId?: string,
   ): AttachAuditSession | undefined {
     const session = new AttachAuditSession(audit, client, identity, executionId)
     // A client that is already gone never attached, so there is no row to insert or complete.
@@ -104,13 +104,16 @@ export class AttachAuditSession {
       return
     }
     // This precedes httpxy's write of 101: it proves Runner acceptance, not client receipt.
+    const resolvedId = _response.headers?.['x-boxlite-execution-id']
+    const mainId = !this.metadata.executionId && typeof resolvedId === 'string' ? resolvedId : undefined
+    if (mainId) this.metadata.executionId = mainId
     this.connected = { at: new Date().toISOString(), started: performance.now() }
     this.client?.removeListener('end', this.onClientEnd)
     this.upstream = upstream
     upstream.once('close', this.onClose)
     upstream.on('error', this.onError)
     this.removeRequestListeners()
-    this.completeAttach(101)
+    this.completeAttach(101, mainId)
   }
 
   private readonly onResponse = (response: IncomingMessage): void => {
@@ -172,7 +175,7 @@ export class AttachAuditSession {
     })
   }
 
-  private completeAttach(statusCode: number): void {
+  private completeAttach(statusCode: number, mainId?: string): void {
     if (this.completed) return
     this.completed = true
     const connectedAt = this.connected?.at
@@ -180,7 +183,7 @@ export class AttachAuditSession {
       if (!this.logId) return
       await this.audit.updateLog(
         this.logId,
-        { statusCode, ...(connectedAt ? { metadata: { connectedAt } } : {}) },
+        { statusCode, ...(connectedAt ? { metadata: { connectedAt, ...(mainId && { executionId: mainId }) } } : {}) },
         WRITE_TIMEOUT_MS,
       )
     })

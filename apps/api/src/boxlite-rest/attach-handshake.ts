@@ -15,10 +15,10 @@ export const ATTACH_HANDSHAKE_TIMEOUT_MS = 120_000
 
 const logger = new Logger('AttachHandshake')
 
-const pendingStatus = new WeakMap<Socket, number>()
+const pendingRefusals = new WeakMap<Socket, { status: number; code: string }>()
 
-export function getPendingAttachStatus(socket: Socket): number | undefined {
-  return pendingStatus.get(socket)
+export function getPendingAttachRefusal(socket: Socket) {
+  return pendingRefusals.get(socket)
 }
 
 export type AttachError = {
@@ -50,7 +50,7 @@ export function respondAndClose(
   if (status === 401) headers.push('WWW-Authenticate: Bearer')
   if (retryAfter !== undefined) headers.push(`Retry-After: ${retryAfter}`)
   socket.once('error', onSocketError)
-  pendingStatus.set(socket, status)
+  pendingRefusals.set(socket, { status, code })
   socket.end(headers.join('\r\n') + '\r\n\r\n' + body, () => socket.destroy())
 }
 

@@ -1069,7 +1069,22 @@ listen on the API's HTTP server, so each upgrade reaches both. The notification
 gateway disables engine.io's `destroyUpgrade` cleanup, which ends any upgrade
 outside its own path that has written nothing after one second: a legitimate
 attach handshake waits for the Box to resume and for the runner to answer.
-`main.ts` closes upgrades on every other path itself.
+After checking Cloud App, attach and notification routes, `main.ts` sends an
+empty HTTP 404 with `Connection: close` before closing an unmatched upgrade.
+
+`GET /api/v1/boxes/{boxId}/attach` connects to the existing main process.
+The optional organization prefix works as on execution attach. Use a bearer
+with Box write access. Execution tickets authorize only their named execution.
+The `101` response includes `x-boxlite-execution-id`. Connecting through the
+execution route while that socket is active returns `409`. Both routes accept
+`stdin=0` or `stdin=false` for read-only access. After authentication, the API
+rejects invalid or repeated `stdin` values with `400` before resuming the Box
+or updating its last activity time.
+
+For a failed handshake, find `http.request.completed` with `http.operation=box.attach`.
+Check `attach.stage` and `attach.reason`. When the request reached the Runner,
+use the event's trace ID to find its `trace_id`, `stage` and `reason` fields.
+For example, `claim` with `slot_occupied` identifies a second client.
 
 ```mermaid
 sequenceDiagram
@@ -1732,7 +1747,7 @@ flowchart LR
     CI[Managed CI execution] --> Event[Business event]
     Image[Started tenant image] --> Event
     Ingest --> Event
-    Event --> Consent[Check personal and creator grants]
+    Event --> Consent[Check personal and creator choices]
     Consent -->|Eligible| PH[PostHog]
     Event --> OTLP[OTLP / HyperDX]
 ```
@@ -1745,14 +1760,20 @@ Older Guests return Unsupported. Run API ingestion before enabling reporting bin
 The Cloud reporter uses a dedicated HTTP transport, a one-second flush timer and a two-second request deadline, without retries or redirects.
 Forwarding and SSH authentication never await uploads; shutdown cancels uploads instead of flushing them synchronously.
 Overflow and collection failures have diagnostics, and failed uploads count observations as delivery-unconfirmed.
+
 API rejection counts are logged separately. Memory queues are volatile; process/Guest exits, failed drains and resource deletion can lose evidence.
+
 The hosted API records CI activity after accepting a signed GitHub `workflow_job` webhook for a connected organization.
 A BoxLite resource label on `queued` emits `cloud.ci.request` at `created_at`.
 An assigned runner ID and BoxLite JIT name on `in_progress` or `completed` emit `runner_started` at `started_at` or `runner_completed` at `completed_at`.
+
 Completion counts the reported end of execution for every conclusion, including failure.
-The creator's current analytics grant must cover Job creation (`ci.job_created_at` on usage events), including for delayed deliveries.
+Usage events carry `ci.job_created_at`. A creator's saved "off" stops them, including delayed deliveries.
+
 Each accepted receipt has its own event ID. All three phases share an opaque Job correlation ID, derived from installation, repository and Job IDs.
+
 Count distinct correlation IDs for unique Jobs or event IDs for observations. Missing webhooks and dropped analytics can leave a partial lifecycle.
+
 These observations identify the receiving API environment and organization. They do not identify the executing Box or Listener.
 
 Adoption is the intersection of feature-using organizations with an explicitly eligible, active organization cohort.
@@ -1814,13 +1835,21 @@ Status polling, terminal resize frames, credential introspection and local-only 
 The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_ENVIRONMENT` settings.
 Cloud deployments set `POSTHOG_ENVIRONMENT` to the deployed stage name on both AWS and GCP.
 Without the key or host, analytics is disabled while business operations and operational logs continue.
-Product analytics requires a current, explicit personal grant. An organization inherits its recorded creator’s choice. An event that identifies both a person and an organization needs both grants. An unknown subject, an unavailable decision, or an event predating the most recent grant produces no PostHog event. Dashboard activity and Cloud metrics therefore describe the consenting population. Operational logging, metering and functional flag evaluation run independently.
+
+Product analytics is on by default; a saved "off" withdraws it.
+An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
+
+Events keep their user distinct IDs, so they join the person the Console identifies with the same OIDC subject, including that person's earlier boxlite.ai visits.
+Session recordings, error reports (the Console relay) and signup attribution still need current grants from every subject.
+An unknown subject or an unavailable decision produces no PostHog event.
+
+Operational logging, metering and functional flag evaluation run independently.
 
 Each event gets an asynchronous consent check and, if eligible, one HTTP attempt. An API instance shares concurrent reads for the same subject.
 Only messages needing a SQL lookup count towards the per-process backlog. Set `POSTHOG_CONSENT_BACKLOG_LIMIT` in the mstage API group to override the default of 1,000. Each excess message increments `posthog_consent_backlog_dropped_total`.
 Up to two SQL consent reads run concurrently on a pool of at least three connections, one on a pool of two, and none on a pool of one.
 The SQL slot is released after the query. HTTP deliveries have no application-level concurrency limit.
-Redis caches each organization creator and each user's grant time or denial for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
+Redis caches each organization creator and each user's grant time, `off` or no choice for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 
@@ -1885,6 +1914,20 @@ for new clicks and pageviews in the current scope. Pageviews from before the sel
 Saving the selection updates the personal preference without an additional GET.
 A fresh scoped consent response takes precedence once the opt-in write has settled.
 The API checks the saved user and creator grants against each event's original timestamp before delivery.
+
+### First-party PostHog proxy
+
+`/ph-proxy/*` on the API origin, outside the `/api` prefix, carries the Console's posthog-js traffic to PostHog. It mirrors a reverse proxy, so ad blockers that drop the PostHog host don't drop `$identify`.
+
+| Path | Upstream |
+| --- | --- |
+| `POST /ph-proxy/e`, `/i/v0/e`, `/batch`, `/flags` | The regional ingestion host for `POSTHOG_HOST` |
+| `GET /ph-proxy/array/<project key>/config` | The regional asset host, for the configured key only |
+| Anything else, including recordings (`/s`) | 404, nothing forwarded |
+
+The proxy needs no credentials. Browsers whose account saved "off" opt out before sending.
+
+It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation.
 
 ### Console recordings relay
 

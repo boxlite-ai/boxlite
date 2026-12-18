@@ -40,7 +40,8 @@ import { AnalyticsConsentService } from './services/analytics-consent.service'
 import { logSignupAttribution, logSignupAttributionSkip, signupAttributionEvent } from './signup-attribution-log'
 
 class ConsentChoice {
-  @IsBoolean() allowed: boolean
+  /** `null` clears the saved choice, so the default applies again. */
+  @ValidateIf((_input, value) => value !== null) @IsBoolean() allowed: boolean | null
   @IsIn([analyticsNoticeVersion]) version: number
 }
 

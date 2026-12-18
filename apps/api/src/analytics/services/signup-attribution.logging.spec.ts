@@ -36,7 +36,7 @@ describe('Signup attribution logging', () => {
     const send = jest.fn(async () => {})
     const onSkip = jest.fn()
 
-    await expect(consent.dispatch(subjects, time, send, onSkip)).resolves.toBe(false)
+    await expect(consent.dispatch(subjects, time, send, onSkip, 'granted')).resolves.toBe(false)
     expect(send).not.toHaveBeenCalled()
     expect(onSkip.mock.calls).toEqual([[reason]])
   })

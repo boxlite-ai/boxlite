@@ -13,18 +13,20 @@ import { PostHogRelayController, posthogUpstream, relayBodyLimitBytes } from './
 describe('PostHog relay', () => {
   const org = 'a98b01ab-0a84-4b06-955a-2cfacf733f09'
   const received: { url: string; headers: IncomingHttpHeaders; body: Buffer }[] = []
-  const dispatched: { subjects: AnalyticsSubjects; at: Date }[] = []
+  const dispatched: { subjects: AnalyticsSubjects; at: Date; purpose?: string }[] = []
   let granted = true
   const consent = {
     requireMember: jest.fn(async (id: string, organization: string) => {
       if (id !== 'member' || organization !== org) throw new ForbiddenException()
     }),
-    dispatch: jest.fn(async (subjects: AnalyticsSubjects, at: Date, send: () => Promise<void>) => {
-      dispatched.push({ subjects, at })
-      if (!granted) return false
-      await send()
-      return true
-    }),
+    dispatch: jest.fn(
+      async (subjects: AnalyticsSubjects, at: Date, send: () => Promise<void>, _onSkip?: unknown, purpose?: string) => {
+        dispatched.push({ subjects, at, purpose })
+        if (!granted) return false
+        await send()
+        return true
+      },
+    ),
   }
   const upstream = createServer((req, res) => {
     const chunks: Buffer[] = []
@@ -107,7 +109,9 @@ describe('PostHog relay', () => {
       'X-Forwarded-For': '203.0.113.9',
     })
     expect(res.status).toBe(200)
-    expect(dispatched).toEqual([{ subjects: { users: ['member'], organizations: [org] }, at: expect.any(Date) }])
+    expect(dispatched).toEqual([
+      { subjects: { users: ['member'], organizations: [org] }, at: expect.any(Date), purpose: 'granted' },
+    ])
     expect(received).toHaveLength(1)
     expect(received[0].url).toBe('/s/?ip=0&compression=gzip-js')
     expect(received[0].body).toEqual(body)

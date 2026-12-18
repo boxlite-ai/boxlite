@@ -64,6 +64,10 @@ export interface BoxliteConfiguration {
      */
     'pylonAppId'?: string;
     /**
+     * Google Tag Manager container ID the Console loads for usage analytics
+     */
+    'googleTagManagerId'?: string;
+    /**
      * Proxy template URL
      */
     'proxyTemplateUrl': string;

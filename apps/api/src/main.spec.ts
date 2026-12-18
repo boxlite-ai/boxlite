@@ -7,6 +7,8 @@
 import type { NestFactory } from '@nestjs/core'
 import express from 'express'
 import { EventEmitter } from 'node:events'
+import { createServer } from 'node:http'
+import { connect, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 
 jest.mock('./tracing', () => ({ otelSdk: { start: jest.fn() } }))
@@ -30,6 +32,7 @@ jest.mock('./auth/failed-auth-tracker.service', () => ({ FailedAuthTrackerServic
 jest.mock('./filters/all-exceptions.filter', () => ({ AllExceptionsFilter: jest.fn() }))
 jest.mock('./interceptors/metrics.interceptor', () => ({ MetricsInterceptor: jest.fn() }))
 jest.mock('./analytics/services/analytics.service', () => ({ AnalyticsService: class {} }))
+jest.mock('./analytics/posthog-proxy.controller', () => ({ POSTHOG_PROXY_ROUTES: ['ph-proxy/flags'] }))
 jest.mock('./audit/interceptors/audit.interceptor', () => ({ AuditInterceptor: class {} }))
 jest.mock('./api-key/api-key.service', () => ({ ApiKeyService: class {} }))
 jest.mock('./app.service', () => ({ BOXLITE_ADMIN_USER_ID: 'admin' }))
@@ -128,6 +131,27 @@ describe('API bootstrap listener', () => {
     return { listen, httpServer, router, service: full, readFileSync, setGlobalPrefix: app.setGlobalPrefix }
   }
 
+  it('flushes a complete 404 for unknown upgrades before closing TCP', async () => {
+    resetProcess({})
+    const { httpServer, service } = await runBootstrap({ get: () => undefined })
+    const server = createServer()
+    server.on('upgrade', (...args) => httpServer.emit('upgrade', ...args))
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      for (const path of ['/', '/raw', '/ws', '/socket.io/', '/api/v1/raw']) {
+        const client = connect(port, '127.0.0.1')
+        client.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`)
+        let response = ''
+        for await (const chunk of client) response += chunk
+        expect(response).toBe('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+      }
+      expect(service.upgrade).not.toHaveBeenCalled()
+    } finally {
+      server.close()
+    }
+  })
+
   it.each([
     [undefined, undefined],
     ['', undefined],
@@ -146,7 +170,7 @@ describe('API bootstrap listener', () => {
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
     expect(httpServer.listeners('request')).toHaveLength(1)
     expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
-      exclude: ['internal/v1/credentials/introspect'],
+      exclude: ['internal/v1/credentials/introspect', 'ph-proxy/flags'],
     })
     expect(service.query).toHaveBeenCalledTimes(2)
     expect(service.query).toHaveBeenCalledWith('SELECT 1')
@@ -173,6 +197,10 @@ describe('API bootstrap listener', () => {
     httpServer.emit('upgrade', ingress, socket, head)
     await Promise.resolve()
     expect(socket.end).toHaveBeenCalledWith(expect.stringContaining('403 Forbidden'))
+    const notification = { end: jest.fn(), destroy: jest.fn() }
+    httpServer.emit('upgrade', { url: '/api/socket.io/?transport=websocket' }, notification, head)
+    expect(notification.end).not.toHaveBeenCalled()
+    expect(notification.destroy).not.toHaveBeenCalled()
     expect(httpServer.requestTimeout).toBe(0)
     expect(service.start).toHaveBeenCalledTimes(1)
     expect(listen.mock.invocationCallOrder[0]).toBeLessThan(service.start.mock.invocationCallOrder[0])

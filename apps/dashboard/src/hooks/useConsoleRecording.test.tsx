@@ -55,12 +55,12 @@ describe('useConsoleRecording', () => {
     expect(posthog.set_config).toHaveBeenLastCalledWith({ request_headers: { Authorization: 'Bearer second' } })
   })
 
-  it('stops and returns to PostHog when the grant ends', async () => {
+  it('stops and returns to PostHog when the grant ends, leaving the usage opt-in alone', async () => {
     await render('2026-12-12T00:00:00.000Z')
     await render(null)
     expect(posthog.set_config).toHaveBeenLastCalledWith(
-      expect.objectContaining({ api_host: 'https://us.posthog.com', request_headers: {} }),
+      expect.objectContaining({ api_host: 'https://console.test/ph-proxy', request_headers: {} }),
     )
-    expect(posthog.opt_out_capturing).toHaveBeenCalled()
+    expect(posthog.opt_out_capturing).not.toHaveBeenCalled()
   })
 })
