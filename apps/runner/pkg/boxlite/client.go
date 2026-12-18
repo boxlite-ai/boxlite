@@ -1079,6 +1079,23 @@ func (c *Client) ListImages(ctx context.Context) ([]boxlite.ImageInfo, error) {
 	return images.List(ctx)
 }
 
+// PullImage pulls ref into the local image cache and returns the digest of the
+// pulled build. Startup prewarm uses it; the runtime dedupes a ref it already
+// holds, so re-pulling a cached image is a cheap metadata check rather than a
+// re-download.
+func (c *Client) PullImage(ctx context.Context, ref string) (string, error) {
+	images, err := c.runtime.Images()
+	if err != nil {
+		return "", err
+	}
+	defer images.Close()
+	result, err := images.Pull(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	return result.ConfigDigest, nil
+}
+
 // Ping checks if the BoxLite runtime is healthy.
 func (c *Client) Ping(ctx context.Context) error {
 	_, err := c.runtime.Metrics(ctx)

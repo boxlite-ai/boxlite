@@ -31,7 +31,8 @@ import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-r
 import { RegionRunnerAccessGuard } from '../guards/region-runner-access.guard'
 import { RegionBoxAccessGuard } from '../guards/region-box-access.guard'
 import { RunnerFullDto } from '../dto/runner-full.dto'
-import { RunnerHealthcheckDto } from '../dto/runner-health.dto'
+import { RunnerHealthcheckDto, RunnerHealthcheckResponseDto } from '../dto/runner-health.dto'
+import { supportedImages } from '../constants/curated-images.constant'
 
 @ApiTags('runners')
 @Controller('runners')
@@ -119,12 +120,13 @@ export class RunnerController {
   })
   @ApiResponse({
     status: 200,
-    description: 'Healthcheck received',
+    description: 'Healthcheck received, with the deployment context a startup may consume',
+    type: RunnerHealthcheckResponseDto,
   })
   async runnerHealthcheck(
     @RunnerContextDecorator() runnerContext: RunnerContext,
     @Body() healthcheck: RunnerHealthcheckDto,
-  ): Promise<void> {
+  ): Promise<RunnerHealthcheckResponseDto> {
     await this.runnerService.updateRunnerHealth(
       runnerContext.runnerId,
       healthcheck.domain,
@@ -140,5 +142,11 @@ export class RunnerController {
       },
       healthcheck.dataDiskRef,
     )
+
+    // The effective curated set rides every answer: a runner starting up learns
+    // it on its first healthcheck and a rotation propagates on the next tick.
+    // It is what the runner's startup image prewarm pulls; an empty or absent
+    // list simply means nothing to prewarm.
+    return { curatedImageRefs: supportedImages().map(({ ref }) => ref) }
   }
 }

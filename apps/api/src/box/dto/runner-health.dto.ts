@@ -234,3 +234,17 @@ export class RunnerHealthcheckDto {
   @IsString()
   appVersion: string
 }
+
+@ApiSchema({ name: 'RunnerHealthcheckResponse' })
+export class RunnerHealthcheckResponseDto {
+  @ApiPropertyOptional({
+    description:
+      'The OCI refs of the curated images this deployment currently serves (env-overridable), handed back so a runner can pull them into its local cache while it is idle. Absent means nothing to prewarm.',
+    type: [String],
+    example: ['ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0'],
+  })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  curatedImageRefs?: string[]
+}
