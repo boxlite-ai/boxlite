@@ -29,8 +29,13 @@ so inserts can omit it until a later release drops it.
 
 The default organization created at signup can reference the organization that invited it.
 The pre-deploy migration adds the nullable UUID `organization.referredByOrganizationId`.
-Existing organizations start with null attribution. The old referral code identified its
-issuer and supplies no information about who invited that issuer.
+Existing organizations start with null attribution.
+
+The column addition commits before the partial index is built concurrently, releasing
+the exclusive table lock before the scan. A retry uses the existing column and
+keeps a valid index or rebuilds an interrupted one.
+
+The old referral code identified its issuer and supplies no information about who invited that issuer.
 
 The post-deploy migration drops `organization.referralCode` and its unique constraint.
 Reverting this migration restores a nullable `varchar(10)` and the original uniqueness
