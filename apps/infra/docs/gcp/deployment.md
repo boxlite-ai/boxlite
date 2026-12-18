@@ -80,6 +80,23 @@ The API and its worker also pin their per-instance concurrency to 80 (`maxInstan
 The collector, registry proxy and Secret Server roles keep that platform default.
 Changing a declared value creates a new revision and restarts each service it applies to.
 
+## Cloud SQL machine size
+
+Set `deploy.database.size` to a general purpose Cloud SQL Enterprise tier in the GCP stage declaration.
+For example, `"size": "db-custom-4-15360"` requests 4 vCPUs and 15 GiB of memory.
+
+| Existing alias | Equivalent direct tier |
+| --- | --- |
+| `small` | `db-f1-micro` |
+| `standard` | `db-g1-small` |
+| `medium` | `db-custom-2-7680` |
+
+For `db-custom-<vCPUs>-<memoryMiB>`, mdeploy checks the [general purpose CPU and memory limits](https://cloud.google.com/sql/docs/postgres/machine-series-overview).
+Check regional availability before deployment. N4 and Enterprise Plus tiers are outside this configuration. AWS stages use aliases only.
+
+After resizing an instance manually, update the stage declaration to match and refresh the Pulumi checkpoint.
+Run a full preview before applying. A stale alias can move the instance back to its previous tier even after a refresh.
+
 ## Verify and recover
 
 Run the shared [service checks](../deployment.md#verify-the-result), then inspect

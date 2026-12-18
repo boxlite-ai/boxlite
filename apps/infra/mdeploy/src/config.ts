@@ -28,12 +28,12 @@
  */
 
 import { dirname } from 'node:path'
-import { loadConfig as loadMstageConfig, stageIn } from 'mstage/config'
+import { loadConfig as loadMstageConfig, stageIn, type Cloud } from 'mstage/config'
 import type { ApiRequest } from '../stack/api.ts'
 import type { AlarmRequest, AlarmThreshold } from '../stack/alarms.ts'
 import type { CacheRequest, CacheSize } from '../stack/cache.ts'
 import type { ClickHouseMode, ClickHouseRequest } from '../stack/clickhouse.ts'
-import type { DatabaseRequest, DatabaseSize } from '../stack/database.ts'
+import { DATABASE_ALIASES, isDatabaseAlias, type CloudSqlTier, type DatabaseRequest } from '../stack/database.ts'
 import { RUNNER_SIZES, type RunnerRequest } from '../stack/runners.ts'
 import type { StorageRequest } from '../stack/storage.ts'
 
@@ -93,7 +93,6 @@ const BUCKET_PREFIX = /^[a-z0-9][a-z0-9-]{1,40}$/
  */
 const VOLUME_PREFIX = 'boxlite-volume'
 
-const DATABASE_SIZES: DatabaseSize[] = ['small', 'standard', 'medium']
 const CACHE_SIZES: CacheSize[] = ['small', 'medium']
 const CLICKHOUSE_MODES: ClickHouseMode[] = ['self-hosted', 'managed', 'disabled']
 
@@ -167,13 +166,41 @@ const assertPattern = (value: unknown, pattern: RegExp, where: string): string =
   return value
 }
 
-const parseDatabase = (raw: unknown, where: string, { partial }: { partial: boolean }): Partial<DatabaseRequest> => {
+// General purpose Enterprise limits. Cloud SQL checks regional availability.
+// https://cloud.google.com/sql/docs/postgres/machine-series-overview
+const isCloudSqlTier = (value: unknown): value is CloudSqlTier => {
+  if (value === 'db-f1-micro' || value === 'db-g1-small') return true
+  if (typeof value !== 'string') return false
+  const match = /^db-custom-([1-9]\d?)-([1-9]\d{3,5})$/.exec(value)
+  if (!match) return false
+  const cpu = Number(match[1])
+  const memoryMiB = Number(match[2])
+  return (
+    (cpu === 1 || (cpu % 2 === 0 && cpu <= 96)) &&
+    memoryMiB % 256 === 0 &&
+    memoryMiB >= Math.max(3840, cpu * 0.9 * 1024) &&
+    memoryMiB <= cpu * 6.5 * 1024
+  )
+}
+
+const parseDatabaseSize = (value: unknown, where: string, home?: Cloud): DatabaseRequest['size'] => {
+  if (isDatabaseAlias(value)) return value
+  if (home !== 'aws' && isCloudSqlTier(value)) return value
+  const tiers = home === 'aws' ? '' : ' or a general purpose Cloud SQL tier such as db-custom-4-15360'
+  throw new DeployConfigError(`${where} must be one of ${DATABASE_ALIASES.join(', ')}${tiers}`)
+}
+
+const parseDatabase = (
+  raw: unknown,
+  where: string,
+  { partial, home }: { partial: boolean; home?: Cloud },
+): Partial<DatabaseRequest> => {
   const block = assertObject(raw, where)
   const known = ['name', 'size', 'highlyAvailable', 'backupRetentionDays', 'protected'] as const
   assertKeys(block, known, where, { partial })
   const parsed: Partial<DatabaseRequest> = {}
   if ('name' in block) parsed.name = assertPattern(block.name, UNQUOTED_NAME, `${where}.name`)
-  if ('size' in block) parsed.size = assertOneOf(block.size, DATABASE_SIZES, `${where}.size`)
+  if ('size' in block) parsed.size = parseDatabaseSize(block.size, `${where}.size`, home)
   if ('highlyAvailable' in block) {
     parsed.highlyAvailable = assertBoolean(block.highlyAvailable, `${where}.highlyAvailable`)
   }
@@ -333,7 +360,7 @@ const PARSERS = {
   alarms: parseAlarms,
 } as const
 
-export const parseDeployConfig = (path: string, contents: string): DeployConfig => {
+export const parseDeployConfig = (path: string, contents: string, home?: Cloud): DeployConfig => {
   let raw: unknown
   try {
     raw = JSON.parse(contents)
@@ -342,8 +369,9 @@ export const parseDeployConfig = (path: string, contents: string): DeployConfig 
   }
   const root = assertObject(raw, path)
   assertKeys(root, [...SECTIONS, 'api'], path, { partial: true })
+  const options = { partial: false, home }
   const defaults = Object.fromEntries(
-    SECTIONS.map((section) => [section, PARSERS[section](root[section], `${path}: "${section}"`, { partial: false })]),
+    SECTIONS.map((section) => [section, PARSERS[section](root[section], `${path}: "${section}"`, options)]),
   ) as Pick<DeployConfig, (typeof SECTIONS)[number]>
 
   const config: DeployConfig = { path, root: dirname(path), ...defaults }
@@ -385,5 +413,6 @@ export const loadDeployConfig = ({
         'repository-wide defaults to fall back on — copy the block from .mstage.config.example.json',
     )
   }
-  return { ...parseDeployConfig(where, JSON.stringify(declared.deploy)), path: mstage.path, root: mstage.root }
+  const config = parseDeployConfig(where, JSON.stringify(declared.deploy), declared.home)
+  return { ...config, path: mstage.path, root: mstage.root }
 }

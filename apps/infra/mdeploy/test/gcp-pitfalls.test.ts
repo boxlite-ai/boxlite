@@ -30,7 +30,7 @@ import {
   MACHINE as CLICKHOUSE_MACHINE,
   clickHouseStartupScript,
 } from '../stack/providers/gcp/clickhouse.ts'
-import { MACHINE as DATABASE_MACHINE } from '../stack/providers/gcp/database.ts'
+import { cloudSqlMachine, MACHINE as DATABASE_MACHINE } from '../stack/providers/gcp/database.ts'
 import { gcpStackProviders } from '../stack/providers/gcp/index.ts'
 import {
   GKE_POD_CIDR,
@@ -1056,6 +1056,15 @@ test('a Pod outlives the window its endpoint is drained for', () => {
 })
 
 // ── the database's machine ──────────────────────────────────────────────────
+
+test('direct Cloud SQL tiers use Enterprise and aliases resolve to the same machine settings', () => {
+  for (const tier of ['db-f1-micro', 'db-g1-small', 'db-custom-4-15360', 'db-custom-8-32768'] as const) {
+    assert.deepEqual(cloudSqlMachine(tier), { tier, edition: 'ENTERPRISE' })
+  }
+  assert.deepEqual(cloudSqlMachine('small'), cloudSqlMachine('db-f1-micro'))
+  assert.deepEqual(cloudSqlMachine('standard'), cloudSqlMachine('db-g1-small'))
+  assert.deepEqual(cloudSqlMachine('medium'), cloudSqlMachine('db-custom-2-7680'))
+})
 
 test('every Cloud SQL size names its edition beside its tier', () => {
   /*
