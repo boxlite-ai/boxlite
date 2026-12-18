@@ -446,7 +446,6 @@ impl Lifecycle {
             state.pause_unavailable = worker_uncertain;
         }
         let _ = request.reply.try_send(result);
-        state.sender().wake();
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

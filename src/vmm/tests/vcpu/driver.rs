@@ -44,11 +44,6 @@ impl TestVm<'_, '_> {
         }
     }
 
-    fn expire_transfer(&mut self) {
-        self.driver.transfer.as_mut().unwrap().started -= WORKER_DEADLINE;
-        self.drive();
-    }
-
     fn assert_resize_and_pause_closed(&self) {
         assert_eq!(self.control.status(), VmStatus::Running);
         assert!(matches!(
@@ -103,10 +98,9 @@ fn with_test_vm(host_vm: MockVm, boot_count: u8, run: impl FnOnce(&mut TestVm<'_
         });
         if boot_count < 4 {
             let reply = vm.control.enqueue_vcpu_resize(boot_count).unwrap();
-            vm.drive_until("initial shrink did not complete", |vm| {
-                vm.driver.attached_mask() == cpu_mask(boot_count) && vm.driver.transfer.is_none()
-            });
+            vm.drive();
             assert_eq!(reply.try_recv().unwrap().unwrap(), boot_count);
+            assert_eq!(vm.driver.attached_mask(), cpu_mask(boot_count));
             entries.lock().unwrap().clear();
         }
         run(&mut vm);
@@ -136,9 +130,8 @@ fn revoke_diagnostic_distinguishes_startup_and_runnable_states() {
             assert_eq!(warnings.len(), warning_count, "{state:?}: {warnings:?}");
 
             let reply = vm.control.enqueue_vcpu_resize(3).unwrap();
-            vm.drive_until("CPU 3 did not retire", |vm| {
-                matches!(vm.driver.slots[3], Slot::Detached(_))
-            });
+            vm.drive();
+            assert!(matches!(vm.driver.slots[3], Slot::Detached(_)));
             assert_eq!(reply.try_recv().unwrap().unwrap(), 3);
         });
     }
@@ -147,9 +140,8 @@ fn revoke_diagnostic_distinguishes_startup_and_runnable_states() {
         4,
         |vm| {
             let reply = vm.control.enqueue_vcpu_resize(3).unwrap();
-            vm.drive_until("CPU 3 did not detach", |vm| {
-                matches!(vm.driver.slots[3], Slot::Detached(_))
-            });
+            vm.drive();
+            assert!(matches!(vm.driver.slots[3], Slot::Detached(_)));
             let result = reply.try_recv().unwrap();
             assert!(matches!(
                 result,
@@ -169,14 +161,8 @@ fn timed_out_revoke_retries_kick_and_joins_without_advancing_resize() {
 
     with_test_vm(host_vm, 4, |vm| {
         let reply = vm.control.enqueue_vcpu_resize(2).unwrap();
-        vm.drive();
-        assert_eq!(
-            vm.driver.transfer.as_ref().map(|transfer| transfer.id),
-            Some(3)
-        );
         *kick_error.lock().unwrap() = Some(ErrorKind::WouldBlock);
         vm.drive();
-        vm.expire_transfer();
         *kick_error.lock().unwrap() = None;
         let reason = assert_deadline(reply, "vCPU 3 revoke did not complete before the deadline");
         assert!(matches!(*reason, Error::ParkTimedOut { vcpu: 3 }));
@@ -198,14 +184,8 @@ fn timed_out_grant_joins_without_authorizing_the_worker() {
 
     with_test_vm(host_vm, 1, move |vm| {
         let reply = vm.control.enqueue_vcpu_resize(4).unwrap();
-        vm.drive_until("CPU 2 was never granted a transfer", |vm| {
-            vm.driver
-                .transfer
-                .as_ref()
-                .is_some_and(|transfer| transfer.id == 2)
-        });
+        vm.drive();
         entered.recv_timeout(WAIT).unwrap();
-        vm.expire_transfer();
         release.send(()).unwrap();
         let reason = assert_deadline(reply, "vCPU 2 grant did not complete before the deadline");
         assert!(matches!(*reason, Error::GrantTimedOut { vcpu: 2 }));
@@ -228,7 +208,6 @@ fn hard_revoke_kick_failure_keeps_the_worker_for_stop() {
 
     with_test_vm(host_vm, 4, |vm| {
         let reply = vm.control.enqueue_vcpu_resize(2).unwrap();
-        vm.drive();
         *kick_error.lock().unwrap() = Some(ErrorKind::BrokenPipe);
         vm.drive();
         *kick_error.lock().unwrap() = None;
@@ -239,13 +218,10 @@ fn hard_revoke_kick_failure_keeps_the_worker_for_stop() {
         vm.drive();
         assert!(
             matches!(
-                vm.driver.transfer.as_ref(),
-                Some(Transfer {
+                vm.driver.cleanup.as_ref(),
+                Some(Cleanup {
                     id: 3,
-                    progress: None,
-                    kind: TransferKind::Revoke {
-                        kick_pending: false
-                    },
+                    retry_kick: false,
                     ..
                 })
             ),

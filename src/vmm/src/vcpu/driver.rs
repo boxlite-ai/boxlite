@@ -8,7 +8,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver},
     },
     thread::{self, Builder, Scope, ScopedJoinHandle},
     time::{Duration, Instant},
@@ -50,6 +50,21 @@ impl<H: X86Vm> Worker<'_, H> {
         }
     }
 
+    fn poll_exit(&self, retry_kick: &mut bool) -> Result<bool> {
+        if self.thread.is_finished() {
+            return Ok(true);
+        }
+        if mem::take(retry_kick) {
+            let kick = self.kick.as_ref().expect("attached worker kick");
+            match kick.kick() {
+                Ok(()) => {}
+                Err(error) if retryable_kick(&error) => *retry_kick = true,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
+    }
+
     fn join(self, id: u8) -> Result<WorkerOutput<H>> {
         self.thread
             .join()
@@ -57,41 +72,20 @@ impl<H: X86Vm> Worker<'_, H> {
     }
 }
 
-struct ResizeProgress {
-    original: u8,
-    grant_failure: Option<Error>,
-}
-
-struct Transfer<'scope, H: X86Vm> {
+// Only an unsettled resize can leave a worker for a later drive to collect.
+struct Cleanup<'scope, H: X86Vm> {
     id: u8,
     worker: Worker<'scope, H>,
-    kind: TransferKind,
-    started: Instant,
-    // After an unsettled reply the worker stays here solely for cleanup.
-    progress: Option<ResizeProgress>,
+    retry_kick: bool,
 }
 
-enum TransferKind {
-    Grant(Option<SyncSender<()>>),
-    Revoke { kick_pending: bool },
-}
-
-impl<H: X86Vm> Transfer<'_, H> {
-    fn cancel(&mut self) {
-        self.progress = None;
-        if let TransferKind::Grant(authorize) = &mut self.kind {
-            authorize.take();
-        }
-    }
-}
-
-/// Owns the workers and CPU transfers on the VM run thread.
+/// Owns the vCPU workers on the VM run thread.
 pub(crate) struct VcpuRun<'scope, 'env: 'scope, H: X86Vm> {
     vcpus: &'env Workers<'env, H>,
     slots: Vec<Slot<'scope, H>>,
     // After startup the settled grants are exactly the IDs below current.
     current: u8,
-    transfer: Option<Transfer<'scope, H>>,
+    cleanup: Option<Cleanup<'scope, H>>,
     pending_pause_kicks: u64,
 }
 
@@ -101,7 +95,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             vcpus,
             slots: (0..vcpus.boot_count).map(|_| Slot::Unavailable).collect(),
             current: vcpus.boot_count,
-            transfer: None,
+            cleanup: None,
             pending_pause_kicks: 0,
         }
     }
@@ -125,10 +119,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
 
     pub(crate) fn interval(&self) -> Duration {
         if !self.vcpus.lifecycle.startup_complete()
-            || self.transfer.as_ref().is_some_and(|transfer| {
-                transfer.progress.is_some()
-                    || matches!(transfer.kind, TransferKind::Revoke { kick_pending: true })
-            })
+            || self.cleanup.as_ref().is_some_and(|c| c.retry_kick)
             || self.pending_pause_kicks != 0
         {
             KICK_RETRY
@@ -191,43 +182,43 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
 
     fn drive_resize(&mut self, scope: &'scope Scope<'scope, 'env>) {
         let Some(target) = self.vcpus.lifecycle.resize_target() else {
-            if let Some(Err(error)) = self.poll_transfer() {
-                tracing::warn!(%error, "vCPU transfer cleanup failed");
+            if let Err(error) = self.collect_late_worker() {
+                tracing::warn!(%error, "vCPU cleanup failed");
             }
             return;
         };
 
-        let mut progress = if self.transfer.is_some() {
-            match self.poll_transfer() {
-                None => return,
-                Some(Err(error)) => return self.finish(Err(error)),
-                Some(Ok(progress)) => progress,
-            }
-        } else {
-            ResizeProgress {
-                original: self.current,
-                grant_failure: None,
-            }
-        };
-        if self.vcpus.sender.is_stopping() {
+        let result = self.resize(scope, target);
+        if self.vcpus.sender.is_stopping()
+            || (result.is_ok() && !self.vcpus.sender.try_commit_control())
+        {
             return;
         }
-
-        debug_assert_eq!(self.attached_mask(), cpu_mask(self.current));
-        if progress.grant_failure.is_none() && self.current < target {
-            match self.grant(scope, progress.original) {
-                Ok(()) => return,
-                Err(error) => progress.grant_failure = Some(error),
-            }
-        }
-        match progress.grant_failure {
-            Some(error) if self.current == progress.original => self.finish(Err(error)),
-            None if self.current == target => self.finish(Ok(target)),
-            _ => self.revoke(progress),
-        }
+        self.vcpus
+            .lifecycle
+            .finish_resize(result, self.cleanup.is_some());
     }
 
-    fn grant(&mut self, scope: &'scope Scope<'scope, 'env>, original: u8) -> Result<()> {
+    fn resize(&mut self, scope: &'scope Scope<'scope, 'env>, target: u8) -> Result<u8> {
+        debug_assert_eq!(self.attached_mask(), cpu_mask(self.current));
+        let original = self.current;
+        while self.current < target {
+            if self.vcpus.sender.is_stopping() {
+                return Err(Error::VmNotRunning);
+            }
+            if let Err(error) = self.grant(scope) {
+                // A failed grant must be settled before we retire earlier grants.
+                if self.cleanup.is_none() {
+                    self.shrink_to(original)?;
+                }
+                return Err(error);
+            }
+        }
+        self.shrink_to(target)?;
+        Ok(target)
+    }
+
+    fn grant(&mut self, scope: &'scope Scope<'scope, 'env>) -> Result<()> {
         let id = self.current;
         let slot = &mut self.slots[usize::from(id)];
         if !matches!(slot, Slot::Detached(_)) {
@@ -246,132 +237,127 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         let Slot::Detached(detached) = mem::replace(slot, Slot::Unavailable) else {
             unreachable!("the vCPU is detached");
         };
-        self.transfer = Some(Transfer {
-            id,
-            worker: Worker {
-                thread,
-                ready: Some(notification),
-                kick: None,
-                retire,
-            },
-            kind: TransferKind::Grant(Some(authorize)),
-            progress: Some(ResizeProgress {
-                original,
-                grant_failure: None,
-            }),
-            started: Instant::now(),
-        });
+        let mut worker = Worker {
+            thread,
+            ready: Some(notification),
+            kick: None,
+            retire,
+        };
         if let Err(mpsc::SendError(detached)) = handoff.send(detached) {
             *slot = Slot::Detached(detached);
+        }
+
+        // Returning without authorization closes the channel, even for a late bind.
+        let vcpu = u32::from(id);
+        if let Err(error) = self.wait_for_worker(Error::GrantTimedOut { vcpu }, || {
+            worker.register_kick();
+            Ok(worker.kick.is_some() || worker.thread.is_finished())
+        }) {
+            return Err(self.defer_cleanup(id, worker, false, error));
+        }
+        if worker.thread.is_finished() {
+            self.collect(id, worker)?;
+            return Err(Error::VcpuNotRunning { vcpu });
+        }
+        if !self.vcpus.sender.try_commit_control() {
+            return Err(Error::VmNotRunning);
+        }
+        if authorize.try_send(()).is_err() {
+            return Err(self.defer_cleanup(id, worker, false, Error::VcpuNotRunning { vcpu }));
+        }
+        self.slots[usize::from(id)] = Slot::Attached(worker);
+        self.current += 1;
+        Ok(())
+    }
+
+    fn shrink_to(&mut self, target: u8) -> Result<()> {
+        while self.current > target {
+            if self.vcpus.sender.is_stopping() {
+                return Err(Error::VmNotRunning);
+            }
+            let id = self.current - 1;
+            let Slot::Attached(worker) = &self.slots[usize::from(id)] else {
+                unreachable!("the worker is attached");
+            };
+            worker.retire.store(true, Ordering::SeqCst);
+            let mut retry_kick = true;
+            let result = self.wait_for_worker(Error::ParkTimedOut { vcpu: id.into() }, || {
+                worker.poll_exit(&mut retry_kick)
+            });
+            let Slot::Attached(worker) =
+                mem::replace(&mut self.slots[usize::from(id)], Slot::Unavailable)
+            else {
+                unreachable!("the worker is attached");
+            };
+            if let Err(error) = result {
+                return Err(self.defer_cleanup(id, worker, retry_kick, error));
+            }
+            self.collect(id, worker).map_err(unsettled)?;
         }
         Ok(())
     }
 
-    fn revoke(&mut self, progress: ResizeProgress) {
-        let id = self.current - 1;
-        let slot = &mut self.slots[usize::from(id)];
-        let Slot::Attached(worker) = mem::replace(slot, Slot::Unavailable) else {
-            unreachable!("the worker is attached");
-        };
-        worker.retire.store(true, Ordering::SeqCst);
-        self.transfer = Some(Transfer {
+    fn wait_for_worker(
+        &self,
+        timeout: Error,
+        mut ready: impl FnMut() -> Result<bool>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        // Keep fast handoffs cheap and recheck terminal events even on a stuck worker.
+        let mut delay = Duration::from_micros(50);
+        loop {
+            if self.vcpus.sender.is_stopping() {
+                return Err(Error::VmNotRunning);
+            }
+            let remaining = WORKER_DEADLINE.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(timeout);
+            }
+            if ready()? {
+                return Ok(());
+            }
+            thread::sleep(delay.min(remaining));
+            delay = (delay * 2).min(KICK_RETRY);
+        }
+    }
+
+    fn defer_cleanup(
+        &mut self,
+        id: u8,
+        worker: Worker<'scope, H>,
+        retry_kick: bool,
+        error: Error,
+    ) -> Error {
+        self.cleanup = Some(Cleanup {
             id,
             worker,
-            kind: TransferKind::Revoke { kick_pending: true },
-            progress: Some(progress),
-            started: Instant::now(),
+            retry_kick,
         });
-        self.vcpus.sender.wake();
+        unsettled(error)
     }
 
-    fn poll_transfer(&mut self) -> Option<Result<ResizeProgress>> {
-        let transfer = self.transfer.as_mut()?;
-        let id = transfer.id;
-        let resizing = transfer.progress.is_some();
-        if transfer.worker.thread.is_finished() {
-            let transfer = self.transfer.take().expect("finished transfer");
-            let slot = &mut self.slots[usize::from(id)];
-            let result = match transfer.worker.join(id) {
-                Ok(WorkerOutput::Detached(detached, result)) => {
-                    *slot = Slot::Detached(detached);
-                    result
-                }
-                Ok(WorkerOutput::Stopped) => Err(Error::VcpuNotRunning { vcpu: id.into() }),
-                Ok(WorkerOutput::Failed(error)) | Err(error) => Err(error),
-            };
-            if matches!(transfer.kind, TransferKind::Revoke { .. }) {
-                self.current = id;
-            }
-            let Some(mut progress) = transfer.progress else {
-                return result.err().map(Err);
-            };
-            return Some(match transfer.kind {
-                TransferKind::Grant(_) => {
-                    progress.grant_failure = Some(
-                        result
-                            .err()
-                            .unwrap_or(Error::VcpuNotRunning { vcpu: id.into() }),
-                    );
-                    Ok(progress)
-                }
-                TransferKind::Revoke { .. } => result.map(|()| progress).map_err(unsettled),
-            });
-        }
-        if resizing && transfer.started.elapsed() >= WORKER_DEADLINE {
-            let vcpu = u32::from(id);
-            let reason = match transfer.kind {
-                TransferKind::Grant(_) => Error::GrantTimedOut { vcpu },
-                TransferKind::Revoke { .. } => Error::ParkTimedOut { vcpu },
-            };
-            return Some(Err(unsettled(reason)));
-        }
-
-        match &mut transfer.kind {
-            TransferKind::Grant(authorize) if resizing => {
-                let permit = authorize.as_ref()?;
-                transfer.worker.register_kick();
-                transfer.worker.kick.as_ref()?;
-                if !self.vcpus.sender.try_commit_control() {
-                    return None;
-                }
-                if permit.try_send(()).is_err() {
-                    return Some(Err(unsettled(Error::VcpuNotRunning { vcpu: id.into() })));
-                }
-                let transfer = self.transfer.take().expect("authorized transfer");
-                self.slots[usize::from(id)] = Slot::Attached(transfer.worker);
-                self.current += 1;
-                transfer.progress.map(Ok)
-            }
-            TransferKind::Grant(_) => None,
-            TransferKind::Revoke { kick_pending } => {
-                if *kick_pending {
-                    let kick = transfer.worker.kick.as_ref().expect("attached worker kick");
-                    match kick.kick() {
-                        Ok(()) => *kick_pending = false,
-                        Err(error) if retryable_kick(&error) => {}
-                        Err(error) => {
-                            *kick_pending = false;
-                            return Some(Err(unsettled(error.into())));
-                        }
-                    }
-                }
-                None
-            }
-        }
-    }
-
-    fn finish(&mut self, result: Result<u8>) {
-        if self.vcpus.sender.is_stopping()
-            || (result.is_ok() && !self.vcpus.sender.try_commit_control())
+    fn collect_late_worker(&mut self) -> Result<()> {
+        if let Some(cleanup) = &mut self.cleanup
+            && cleanup.worker.poll_exit(&mut cleanup.retry_kick)?
         {
-            return;
+            let cleanup = self.cleanup.take().expect("finished worker");
+            self.collect(cleanup.id, cleanup.worker)?;
         }
-        if let Some(transfer) = &mut self.transfer {
-            transfer.cancel();
+        Ok(())
+    }
+
+    fn collect(&mut self, id: u8, worker: Worker<'scope, H>) -> Result<()> {
+        let output = worker.join(id);
+        // A failed grant is at current, a retiring worker is at current - 1.
+        self.current = id;
+        match output? {
+            WorkerOutput::Detached(detached, result) => {
+                self.slots[usize::from(id)] = Slot::Detached(detached);
+                result
+            }
+            WorkerOutput::Stopped => Err(Error::VcpuNotRunning { vcpu: id.into() }),
+            WorkerOutput::Failed(error) => Err(error),
         }
-        self.vcpus
-            .lifecycle
-            .finish_resize(result, self.transfer.is_some());
     }
 
     fn attached_mask(&self) -> u64 {
@@ -419,9 +405,8 @@ impl<'scope, 'env: 'scope, H: X86Vm> Drop for VcpuRun<'scope, 'env, H> {
                 _ => None,
             })
             .collect();
-        if let Some(transfer) = &mut self.transfer {
-            transfer.cancel();
-            pending.extend(transfer.worker.kick.take());
+        if let Some(cleanup) = &mut self.cleanup {
+            pending.extend(cleanup.worker.kick.take());
         }
         // Scope joins run after this guard, even when the poller fails or a kick panics.
         while !pending.is_empty() {

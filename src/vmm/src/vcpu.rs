@@ -72,10 +72,11 @@ impl<H: X86Vm> Workers<'_, H> {
             Ok(vcpu) => vcpu,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
         };
-        let registered = match self.publish_ready(id, &vcpu, ready) {
+        let registered = match Self::publish_ready(id, &vcpu, ready) {
             Ok(registered) => registered,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
         };
+        self.sender.wake();
         if !registered || !self.lifecycle.wait_for_startup() || self.sender.is_stopping() {
             return WorkerOutput::Stopped;
         }
@@ -100,7 +101,7 @@ impl<H: X86Vm> Workers<'_, H> {
             Ok(vcpu) => vcpu,
             Err(error) => return WorkerOutput::Failed(error),
         };
-        let registered = match self.publish_ready(id, &vcpu, ready) {
+        let registered = match Self::publish_ready(id, &vcpu, ready) {
             Ok(registered) => registered,
             Err(error) => return WorkerOutput::Failed(error),
         };
@@ -111,12 +112,8 @@ impl<H: X86Vm> Workers<'_, H> {
         self.execute(vcpu, id, retire)
     }
 
-    fn publish_ready(&self, id: u8, vcpu: &H::Vcpu, ready: SyncSender<Kick<H>>) -> Result<bool> {
-        catch_panic(id, || {
-            let registered = ready.try_send(vcpu.handle()).is_ok();
-            self.sender.wake();
-            Ok(registered)
-        })
+    fn publish_ready(id: u8, vcpu: &H::Vcpu, ready: SyncSender<Kick<H>>) -> Result<bool> {
+        catch_panic(id, || Ok(ready.try_send(vcpu.handle()).is_ok()))
     }
 
     fn configure(&self, id: u8) -> Result<H::Vcpu> {

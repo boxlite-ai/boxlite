@@ -971,8 +971,14 @@ When growing, grant CPUs on the host before bringing them online in the guest.
 Use `VmControl::set_online_vcpus(n)` on a running VM to grant exactly CPU IDs
 below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
 
-The VM loop handles binding and retirement alongside terminal events. During
-startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes startup.
+During startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes
+startup. Once running, the driver handles a resize and any rollback in one
+call to `drive()` on the VM run thread.
+
+The driver waits up to five seconds per CPU for binding or retirement.
+While waiting, it checks the terminal event flag between sleeps of at most
+10 ms. Stop, guest shutdown or reset, and fatal worker or device errors
+interrupt the wait so the VM loop can handle the queued event.
 
 A resize occupies the lifecycle command slot until the driver replies.
 During that time another resize returns `VcpuResizeBusy`, and a pause request
@@ -983,10 +989,9 @@ With `n` settled grants, the driver grants CPU `n` or retires CPU `n - 1`.
 It updates the count after authorizing entry or joining a retiring worker.
 Each CPU keeps its own slot for its worker or detached descriptor.
 
-The pending transfer carries the starting count and any grant error.
-Between transfers the VM loop keeps both while preparing the next worker.
-If a grant fails before a worker starts or after it joins, the driver
-retires newly granted CPUs in reverse order before returning the error.
+The driver saves the starting count locally. If a grant fails before a
+worker starts or after it joins, the driver retires newly granted CPUs in
+reverse order. A failed rollback reports the retirement error.
 
 ```text
 set_online_vcpus(2) → detach and join CPUs 3 and 2 → resize reply
@@ -1012,14 +1017,14 @@ next online request. Send that request promptly after granting the vCPU.
 If binding fails, the CPU slot stays `Unavailable` for the life of the VM.
 Later targets that include that CPU ID fail.
 
-When a worker transfer reaches its deadline, `VcpuResizeUnsettled` wraps
+When the wait reaches its deadline, `VcpuResizeUnsettled` wraps
 `GrantTimedOut` for a grant or `ParkTimedOut` for a revoke. Both causes name
 the affected vCPU.
 
 Timeouts, failed authorization sends and permanent revoke kick failures
-can leave a worker outstanding after the reply. The driver drops the
-resize progress and retains that worker for cleanup. Earlier grants stay
-attached if a grant is still outstanding.
+can leave a worker outstanding after the reply. The driver retains that
+worker for cleanup. Earlier grants stay attached if a grant is still
+outstanding.
 
 An unsettled transition closes resize admission and, if worker ownership is
 uncertain, prevents a pause from reporting completion. While the VM runs, the

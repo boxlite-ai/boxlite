@@ -137,7 +137,7 @@ impl VmControl {
     /// A granted vCPU can process startup events queued while it had no worker.
     /// Startup, a concurrent resize and a reserved pause return a retryable busy error.
     /// An unsettled result closes CPU resize admission for this VM.
-    /// The driver continues cleaning up the outstanding worker transfer.
+    /// The driver collects any outstanding worker after replying.
     #[cfg(target_arch = "x86_64")]
     pub fn set_online_vcpus(&self, count: u8) -> Result<u8> {
         self.enqueue_vcpu_resize(count)?
