@@ -43,6 +43,15 @@ pub(crate) trait RuntimeBackend: Send + Sync {
         name: Option<String>,
     ) -> BoxliteResult<LiteBox>;
 
+    async fn create_with_managed_outbound_proxy(
+        &self,
+        _options: CreateBoxOptions,
+        _name: Option<String>,
+        _proxy: Option<&str>,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
+        Err(super::outbound_proxy::requires_cloud().into())
+    }
+
     async fn get_or_create(
         &self,
         options: CreateBoxOptions,
@@ -269,6 +278,14 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 )]
 #[async_trait]
 pub(crate) trait BoxNetworkBackend: Send + Sync {
+    async fn set_managed_proxy(&self, _proxy: Option<&str>) -> BoxliteResult<crate::ProxyMutation> {
+        Err(super::outbound_proxy::requires_cloud())
+    }
+
+    async fn managed_proxy_status(&self) -> BoxliteResult<crate::ManagedProxyStatus> {
+        Err(super::outbound_proxy::requires_cloud())
+    }
+
     async fn outbound_status(&self) -> BoxliteResult<crate::net::OutboundStatus> {
         Err(BoxliteError::Unsupported(
             "this backend does not support revisioned outbound status".into(),

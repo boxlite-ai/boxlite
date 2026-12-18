@@ -553,6 +553,13 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
         for (const body of ['{"credential":null,"creden\\u0074ial":null}', JSON.stringify({ credential })])
           expect((await request(path, { ...empty, headers: keyed, body })).status).toBe(400)
         expect(session).not.toHaveBeenCalled()
+        for (const fields of [{}, { credential: null }]) {
+          const name = `public-${randomUUID()}`
+          const body = JSON.stringify({ name, url: registration.url, ...fields })
+          const created = await request(`${prefix}/proxies`, write('writer', body))
+          expect(created.status).toBe(201)
+          expect(await created.json()).toMatchObject({ name, credential_configured: false })
+        }
       }
       await loggerProvider.forceFlush()
       const exported = exporter.getFinishedLogRecords().map(({ body, attributes }) => ({ body, attributes }))

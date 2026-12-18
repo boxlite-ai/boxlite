@@ -97,6 +97,7 @@ pub(crate) struct ServerConfig {
 #[allow(dead_code)] // Constructed via serde::Deserialize
 #[derive(Debug, Deserialize, Clone, Default)]
 pub(crate) struct ServerCapabilities {
+    pub outbound_proxy_registry_enabled: Option<bool>,
     pub privileged_enabled: Option<bool>,
     pub linux_capabilities_enabled: Option<bool>,
     pub snapshots_enabled: Option<bool>,
@@ -380,6 +381,8 @@ pub(crate) struct CreateBoxNestedNetworkSpec {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct CreateBoxOutboundNetworkSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     pub mode: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_net: Vec<String>,
@@ -400,6 +403,25 @@ fn mode_str(mode: crate::runtime::options::NetworkMode) -> String {
 }
 
 impl CreateBoxNetworkSpec {
+    pub(super) fn with_proxy(self, name: &str) -> Self {
+        let mut nested = match self {
+            Self::Nested(network) => network,
+            Self::Legacy(network) => CreateBoxNestedNetworkSpec {
+                outbound: CreateBoxOutboundNetworkSpec {
+                    mode: network.mode,
+                    allow_net: network.allow_net,
+                    proxy: None,
+                },
+                inbound: CreateBoxInboundNetworkSpec {
+                    mode: "disabled".into(),
+                    allow_net: Vec::new(),
+                },
+            },
+        };
+        nested.outbound.proxy = Some(name.to_owned());
+        Self::Nested(nested)
+    }
+
     fn from_options(
         outbound: &crate::runtime::options::NetworkSpec,
         inbound: &crate::runtime::options::NetworkSpec,
@@ -418,6 +440,7 @@ impl CreateBoxNetworkSpec {
             crate::runtime::options::NetworkSpec::Enabled { .. } => {
                 Self::Nested(CreateBoxNestedNetworkSpec {
                     outbound: CreateBoxOutboundNetworkSpec {
+                        proxy: None,
                         mode: mode_str(config.outbound.mode),
                         allow_net: config.outbound.allow_net,
                     },

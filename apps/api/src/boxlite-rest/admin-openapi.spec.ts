@@ -6,10 +6,14 @@
 import { ArgumentsHost, HttpException, UnauthorizedException } from '@nestjs/common'
 import Ajv2020 from 'ajv/dist/2020'
 import addFormats from 'ajv-formats'
+import express from 'express'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse } from 'yaml'
 import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
+import { isProxyCredentialWrite, parseProxyCredentialWrite } from '../box/outbound-proxy/proxy-registry-body'
 
 const adminId = 'https://contract.test/admin.openapi.yaml'
 const admin = parse(readFileSync(resolve(__dirname, '../../../../openapi/admin.openapi.yaml'), 'utf8'))
@@ -34,36 +38,63 @@ const errors = Object.entries(admin.paths).flatMap(([path, item]) =>
 )
 
 describe('Admin API error contract', () => {
-  it.each(errors)('$method $path documents the actual $status response', async ({ path, status, schemaRef }) => {
-    const validate = ajv.getSchema(schemaRef)
-    if (!validate) throw new Error(`Missing Admin API error schema: ${schemaRef}`)
+  it.each(errors)(
+    '$method $path documents the actual $status response',
+    async ({ path, method, status, schemaRef }) => {
+      const validate = ajv.getSchema(schemaRef)
+      if (!validate) throw new Error(`Missing Admin API error schema: ${schemaRef}`)
 
-    const json = jest.fn()
-    const sendStatus = jest.fn().mockReturnValue({ json })
-    const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn().mockResolvedValue(undefined) } as never)
-    const url = `/api/v1${path.replace('{prefix}', 'org-1')}`
-    const host = {
-      switchToHttp: () => ({
-        getResponse: () => ({ status: sendStatus, getHeader: jest.fn() }),
-        getRequest: () => ({ path: url, url }),
-      }),
-    } as ArgumentsHost
-    const exception =
-      status === 401
-        ? new UnauthorizedException('Invalid credentials')
-        : new HttpException(
-            { message: ['Request refused', 'Check organization access'], code: 'request_refused' },
-            status,
-          )
+      const json = jest.fn()
+      const sendStatus = jest.fn().mockReturnValue({ json })
+      const filter = new AllExceptionsFilter({ incrementFailedAuth: jest.fn().mockResolvedValue(undefined) } as never)
+      const url = `/api/v1${path.replace('{prefix}', 'org-1').replace('{name}', 'office')}`
+      // These failures originate before Nest dispatch. Exercise the parser that
+      // emits the redacted response rather than synthesizing an HttpException.
+      if (isProxyCredentialWrite(method, url) && (status === 413 || status === 415)) {
+        const server = express().use(parseProxyCredentialWrite).listen(0, '127.0.0.1')
+        try {
+          await once(server, 'listening')
+          const { port } = server.address() as AddressInfo
+          const response = await fetch(`http://127.0.0.1:${port}${url}`, {
+            method: method.toUpperCase(),
+            headers: { 'Content-Type': status === 413 ? 'application/json' : 'text/plain' },
+            body: JSON.stringify({ password: 'redaction-marker', extra: 'x'.repeat(status === 413 ? 103000 : 1) }),
+          })
+          expect(response.status).toBe(status)
+          const body = await response.json()
+          expect(validate(body)).toBe(true)
+          expect(body.statusCode).toBe(status)
+          expect(JSON.stringify(body)).not.toContain('redaction-marker')
+          expect(validate({ message: body.message })).toBe(false)
+          expect(validate({ ...body, error: 'Conflict' })).toBe(false)
+        } finally {
+          server.close()
+        }
+        return
+      }
+      const host = {
+        switchToHttp: () => ({
+          getResponse: () => ({ status: sendStatus, getHeader: jest.fn() }),
+          getRequest: () => ({ path: url, url }),
+        }),
+      } as ArgumentsHost
+      const exception =
+        status === 401
+          ? new UnauthorizedException('Invalid credentials')
+          : new HttpException(
+              { message: ['Request refused', 'Check organization access'], code: 'request_refused' },
+              status,
+            )
 
-    await filter.catch(exception, host)
+      await filter.catch(exception, host)
 
-    expect(sendStatus).toHaveBeenCalledWith(status)
-    expect(json).toHaveBeenCalledTimes(1)
-    const body = json.mock.calls[0][0]
-    expect(validate(body)).toBe(true)
-    expect(validate({ error: { message: body.error.message } })).toBe(false)
-    // Hosted Box APIs send a flat error; Admin clients never receive that shape.
-    expect(validate({ statusCode: status, error: 'Conflict', message: body.error.message })).toBe(false)
-  })
+      expect(sendStatus).toHaveBeenCalledWith(status)
+      expect(json).toHaveBeenCalledTimes(1)
+      const body = json.mock.calls[0][0]
+      expect(validate(body)).toBe(true)
+      expect(validate({ error: { message: body.error.message } })).toBe(false)
+      // Hosted Box APIs send a flat error; Admin clients never receive that shape.
+      expect(validate({ statusCode: status, error: 'Conflict', message: body.error.message })).toBe(false)
+    },
+  )
 })

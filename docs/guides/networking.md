@@ -103,6 +103,50 @@ Persisting the replacement does not retain a separate list for later re-enabling
 Normal restart uses the latest saved policy. Defaults here mean an empty outbound
 allowlist, not a lookup of earlier, organization, or system configuration.
 
+### Using a registered proxy on Cloud
+
+Register the endpoint once with the [Cloud CLI](../../src/cli/README.md#managed-outbound-proxies).
+Give Box writers the name, not the proxy password. A caller with `write:boxes`
+can use the name without permission to list registrations.
+
+For both `POST /v1/proxies` and `POST /v1/{prefix}/proxies`, omitting
+`credential` and sending `"credential": null` both register a proxy without
+a login. The SDK omits the field for either an omitted credential or an
+explicit null (`None` in Python).
+
+On PATCH, omit `credential` to keep the login for an unchanged endpoint.
+Send `"credential": null` to clear it. Supply the registration ID and
+revision when replacing the login.
+
+```python
+box = await runtime.create_with_outbound_proxy(
+    boxlite.BoxOptions(image="alpine"), "corp"
+)
+binding = await box.network.managed_proxy_status()
+result = await box.network.set_managed_proxy(None)
+if result["state"] != "accepted":
+    print(await box.network.managed_proxy_status())
+```
+
+Use a proxy-capable V2 Runner. For REST creation, add `"proxy": "corp"` inside
+`network.outbound` alongside `"mode": "enabled"`.
+
+Omit the name for ordinary
+creation. Restoring a checkpoint inherits its binding.
+
+In Node.js, pass a registered name to `box.network.setManagedProxy(name)`.
+Only `setManagedProxy(null)` unbinds. A missing argument or `undefined`
+fails locally without changing the binding.
+
+| Operation | Request |
+| --- | --- |
+| Bind or switch | `PUT /v1/boxes/{id}/network/outbound` with `{"proxy":"corp"}` |
+| Unbind | The same PUT with `{"proxy":null}` |
+| Read the saved name | `GET /v1/boxes/{id}`, field `network.outbound.proxy` |
+
+A binding write preserves current rules. A rules write preserves the binding.
+Keep the two requests separate and omit version headers.
+
 ### Creating with an allowlist
 
 Creation uses the same repeated-rule syntax:

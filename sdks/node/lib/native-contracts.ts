@@ -690,7 +690,64 @@ export interface MountHandle {
   get(target: string): Promise<MountInfo | null>;
 }
 
+export interface OutboundProxyRegistration {
+  registration_id: string;
+  name: string;
+  url: string;
+  revision: number;
+  credential_configured: boolean;
+}
+
+export interface ProxyCredentialInput {
+  username: string;
+  password: string;
+}
+
+export interface ProxyMutation {
+  state: "accepted" | "rejected" | "unknown";
+  http_status: number | null;
+}
+
+export interface ManagedProxyStatus {
+  proxy: string | null;
+}
+
+export interface OutboundProxyHandle {
+  list(): Promise<OutboundProxyRegistration[]>;
+  get(name: string): Promise<OutboundProxyRegistration>;
+  create(
+    name: string,
+    url: string,
+    credential?: ProxyCredentialInput,
+  ): Promise<ProxyMutation>;
+  update(
+    name: string,
+    options: {
+      url?: string;
+      credential?: ProxyCredentialInput;
+      clearCredential?: boolean;
+      registrationId?: string;
+      revision?: number;
+    },
+  ): Promise<ProxyMutation>;
+  remove(name: string): Promise<ProxyMutation>;
+}
+
+export interface ManagedCreateFailure {
+  admission: "rejected" | "admitted" | "unknown";
+  httpStatus?: number;
+  boxId?: string;
+  message: string;
+}
+
+export interface ManagedCreateResult {
+  readonly box?: JsBox | null;
+  readonly error?: ManagedCreateFailure | null;
+}
+
 export interface JsNetworkHandle {
+  setManagedProxy(name: string | null): Promise<ProxyMutation>;
+  managedProxyStatus(): Promise<ManagedProxyStatus>;
   updateInbound(spec: {
     mode: "enabled" | "disabled";
     allowNet?: string[];
@@ -848,6 +905,12 @@ export interface JsGetOrCreateResult {
 export interface JsBoxlite {
   importBox(archivePath: string, name?: string | null): Promise<JsBox>;
   create(options: JsBoxOptions, name?: string | null): Promise<JsBox>;
+  createWithOutboundProxy(
+    options: JsBoxOptions,
+    proxy: string | null,
+    name?: string | null,
+  ): Promise<ManagedCreateResult>;
+  outboundProxies(): OutboundProxyHandle;
   getOrCreate(
     options: JsBoxOptions,
     name?: string | null,
