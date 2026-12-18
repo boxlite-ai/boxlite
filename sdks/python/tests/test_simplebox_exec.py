@@ -95,6 +95,55 @@ async def test_timed_exec_returns_when_native_status_stalls(monkeypatch):
     assert result.error_message == "Timed out waiting for the command result"
 
 
+@pytest.mark.asyncio
+async def test_exec_keeps_partial_output_when_streams_fail(caplog):
+    def failed_stderr():
+        raise RuntimeError("stderr unavailable")
+
+    async def interrupted_stdout():
+        yield b"partial output\n"
+        raise RuntimeError("stdout disconnected")
+
+    execution = SimpleNamespace(
+        stdin=lambda: SimpleNamespace(close=AsyncMock()),
+        stdout=interrupted_stdout,
+        stderr=failed_stderr,
+        wait=AsyncMock(
+            return_value=SimpleNamespace(exit_code=7, error_message="guest diagnostic")
+        ),
+    )
+
+    result = await started_box(execution).exec("work", timeout=1)
+
+    assert result.stdout == "partial output\n"
+    assert result.stderr == ""
+    assert result.exit_code == 7
+    assert result.error_message == "guest diagnostic"
+    assert "take stderr err: stderr unavailable" in caplog.messages
+    assert "collecting stdout err: stdout disconnected" in caplog.messages
+
+
+@pytest.mark.asyncio
+async def test_exec_keeps_output_when_wait_fails(caplog):
+    async def stdout():
+        yield "collected output\n"
+
+    execution = SimpleNamespace(
+        stdin=lambda: SimpleNamespace(close=AsyncMock()),
+        stdout=stdout,
+        stderr=lambda: None,
+        wait=AsyncMock(side_effect=RuntimeError("status unavailable")),
+    )
+
+    result = await started_box(execution).exec("work", timeout=1)
+
+    assert result.exit_code == -1
+    assert result.stdout == "collected output\n"
+    assert result.stderr == ""
+    assert result.error_message is None
+    assert "failed to wait execution: status unavailable" in caplog.messages
+
+
 @sync_only
 def test_sync_timed_exec_returns_with_output_pipe_still_open(monkeypatch):
     monkeypatch.setattr(exec_api, "_EXEC_COMPLETION_GRACE_SECONDS", 0.05, raising=False)
