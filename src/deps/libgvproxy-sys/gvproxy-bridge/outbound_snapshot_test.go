@@ -164,9 +164,6 @@ func TestOutboundSnapshot_DelayedResolutionKeepsCapturedTransport(t *testing.T) 
 	// Configure the new snapshot's network seams without changing its compiled
 	// policy. An old flow must retain the prior resolver and connector.
 	current := *tap.policy.active.Load()
-	if current.revision == cfg.OutboundRevision {
-		t.Fatal("replacement reused the captured revision")
-	}
 	nextDialer := *current.dialer
 	nextDialer.resolve = refuseResolve
 	nextDialer.connect = func(context.Context, egressTarget) (net.Conn, error) {
@@ -199,8 +196,8 @@ func TestOutboundSnapshot_DelayedResolutionKeepsCapturedTransport(t *testing.T) 
 	if oldCalls.Load() != 1 || newCalls.Load() != 0 {
 		t.Fatalf("transport ownership: old=%d new=%d", oldCalls.Load(), newCalls.Load())
 	}
-	if target := <-oldTargets; target.PolicyRevision != cfg.OutboundRevision {
-		t.Fatalf("delayed flow changed policy identity: got %q, want %q", target.PolicyRevision, cfg.OutboundRevision)
+	if target := <-oldTargets; target.Hostname != "api.example.com" || target.ConnectionIP.String() != "198.51.100.8" {
+		t.Fatalf("delayed flow changed destination: %+v", target)
 	}
 }
 

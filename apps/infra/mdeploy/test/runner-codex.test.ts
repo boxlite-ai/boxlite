@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chownSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -49,6 +49,24 @@ test('real Codex release is verified, atomically published and reusable offline'
   assert.match(release, /-[a-f0-9]{64}$/)
   assert.equal(run('validate'), 100)
   assert.equal(run('enforce'), 100)
+  for (const name of ['bin/codex', 'bin/codex-code-mode-host', 'bin/codex-exec-server', 'codex-resources/bwrap', 'codex-path/rg']) {
+    assert.ok(statSync(join(release, name)).mode & 0o111)
+  }
+  assert.equal(JSON.parse(readFileSync(join(release, 'codex-package.json'), 'utf8')).entrypoint, 'bin/codex')
+  const executable = join(release, 'bin/codex')
+  const owner = statSync(release)
+  for (const path of [join(release, 'bin'), executable]) {
+    assert.equal(statSync(path).uid, owner.uid)
+    assert.equal(statSync(path).gid, owner.gid)
+  }
+  if (process.getuid?.() === 0) {
+    chownSync(executable, 1001, 1001)
+    assert.equal(run('validate'), 101)
+    chownSync(executable, owner.uid, owner.gid)
+  }
+  rmSync(join(release, 'codex-path/rg'))
+  assert.equal(run('validate'), 101)
+  assert.notEqual(run('enforce', archive), 100)
   for (const name of ['common.sh', 'setup.sh', 'start.sh']) {
     const actual = readFileSync(join(release, name))
     assert.deepEqual(actual, readFileSync(new URL(`../runner-codex/${name}`, import.meta.url)))
@@ -78,7 +96,8 @@ test('guest setup isolates Box tokens, reuses them and rejects foreign listeners
   for (const script of ['setup.sh', 'common.sh']) {
     copyFileSync(new URL(`../runner-codex/${script}`, import.meta.url), join(root, script))
   }
-  writeFileSync(join(root, 'codex'), '#!/bin/sh\necho "codex-cli $VERSION"\n', { mode: 0o755 })
+  mkdirSync(join(root, 'bin'))
+  writeFileSync(join(root, 'bin/codex'), '#!/bin/sh\n[ -w "$CODEX_HOME" ] || exit 1\necho "codex-cli $VERSION"\n', { mode: 0o755 })
   writeFileSync(join(bin, 'curl'), '#!/bin/sh\nexit "$HEALTH"\n', { mode: 0o755 })
   const setup = (box: string, health = '1', version = codex.version) =>
     spawnSync('sh', [join(root, 'setup.sh')], {

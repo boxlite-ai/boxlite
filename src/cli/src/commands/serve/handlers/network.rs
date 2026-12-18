@@ -38,8 +38,14 @@ pub(in crate::commands::serve) async fn set_inbound(
 pub(in crate::commands::serve) async fn set_outbound(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,
+    headers: axum::http::HeaderMap,
     body: Result<Json<OutboundNetworkConfig>, JsonRejection>,
 ) -> Response {
+    if headers.contains_key("if-match") || headers.contains_key("x-boxlite-outbound-revision") {
+        return error_from_boxlite(&boxlite::BoxliteError::InvalidArgument(
+            "conditional outbound updates are unsupported".into(),
+        ));
+    }
     let config = match policy_body(body) {
         Ok(config) => config,
         Err(error) => return error,

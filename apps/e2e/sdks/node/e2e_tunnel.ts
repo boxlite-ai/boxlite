@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { SocketAddress } from 'node:net'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { ApiKeyCredential, BoxliteRestOptions, JsBoxlite, SimpleBox } from '../../../../sdks/node'
+import { ApiKeyCredential, BoxliteRestOptions, errorCode, JsBoxlite, SimpleBox } from '../../../../sdks/node'
 import { DEFAULT_BOX_IMAGE } from '../../../../scripts/test/image.js'
 import { read, readHttp, websocketEcho } from './tunnel-probes.mjs'
 
@@ -167,7 +167,7 @@ async function main(): Promise<void> {
           await delay(200)
         }
         await assert.rejects(() => box.network.tunnel(address), /not running/i)
-        await assert.rejects(() => tunnel.connect(), /box is stopped and auto-resume is disabled/i)
+        await assert.rejects(() => tunnel.connect(), (error: unknown) => errorCode(error) === 'stopped')
         assert.equal((await runtime.getInfo(box.id))?.state.status, 'stopped')
       } else if (scenario === 'tls-shutdown' || scenario === 'half-close') {
         const socket = await tunnel.connect()

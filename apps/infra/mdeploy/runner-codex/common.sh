@@ -21,5 +21,5 @@ running() {
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  kill -0 "$pid" 2>/dev/null && [ "$(readlink "/proc/$pid/exe")" = "$dir/codex" ]
+  kill -0 "$pid" 2>/dev/null && [ "$(readlink "/proc/$pid/exe")" = "$dir/bin/codex" ]
 }

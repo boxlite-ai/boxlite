@@ -3,6 +3,7 @@
 package boxlite
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -58,6 +59,9 @@ func openCodeRelease(root string, owner uint32) (string, error) {
 	}
 	current := filepath.Join(dir, "current")
 	if err := checkAgentPath(current, owner, os.ModeSymlink); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil // Installation publishes current only after all files are ready.
+		}
 		return "", err
 	}
 	release, err := os.Readlink(current)

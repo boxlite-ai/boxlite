@@ -31,7 +31,7 @@
  * one with it would take every box running on it.
  */
 
-import { grantUrn, ignoreInstanceChanges, runnerInstances, startupScript, usesStagedOpenCode, type StartupContext } from './runner-startup.ts'
+import { grantUrn, ignoreInstanceChanges, runnerInstances, startupScript, usesStagedAgent, type StartupContext } from './runner-startup.ts'
 import { randomUUID } from 'node:crypto'
 import {
   checkSecretFetchEnrollment,
@@ -50,6 +50,7 @@ import {
 } from '../../runner-registration.ts'
 import { runnerLogPolicy } from '../../runner-log-service.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
+import { managedAgentsEnabled } from '../../runner-binary.ts'
 import { renderStagedCodexPolicy } from '../../runner-codex.ts'
 import { renderStagedOpenCodePolicy } from '../../runner-opencode.ts'
 import { thpDeployment } from '../../runner-thp.ts'
@@ -359,13 +360,15 @@ udevadm trigger --name-match=kvm || true`,
     const preserveBootGrant = preservePolicyGrant || startup.phase === 'policy' || startup.phase === 'full-policy'
     const build = request.binary.transport === 'gcs'
     const manual = startup.manualPolicy
-    const policyNeedsGrant = build || (manual && usesStagedOpenCode(manual))
+    const agents = managedAgentsEnabled($app.stage, request.binary.transport)
+    const policyNeedsGrant = build || (manual ? usesStagedAgent(manual) : startup.manualBoot?.needsAgentGrant ?? agents)
     const consumers = new Set(recorded.filter(r => r.dependencies?.includes(artifactGrant)).map(r => r.urn))
     const hasGrant = recorded.some(r => r.urn === artifactGrant)
+    const retainedConsumer = [...consumers].some(urn => startup.preserveStartup?.has(urn))
     // A VM may still be running a script fetched before the metadata write.
     const awaitingStartup = startup.phase === 'confirm-startup' || (startup.phase === 'boot' && !startup.preview)
     const staged =
-      ((preserveBootGrant || awaitingStartup) && hasGrant) || (!preservePolicyGrant && policyNeedsGrant)
+      ((preserveBootGrant || awaitingStartup || retainedConsumer) && hasGrant) || (!preservePolicyGrant && policyNeedsGrant)
         ? [
             new gcp.storage.BucketIAMMember('RunnerArtifactsRead', {
               bucket: artifactsBucket,
@@ -373,7 +376,7 @@ udevadm trigger --name-match=kvm || true`,
               member: placement.serviceAccount.apply((email: string) => `serviceAccount:${email}`),
               condition: {
                 title: 'runner-artifacts-only',
-                description: 'Only the staged runner binaries, not the rest of the bucket',
+                description: 'Read staged Runner binaries and managed agent archives',
                 expression: `resource.name.startsWith("projects/_/buckets/${artifactsBucket}/objects/runner/")`,
               },
             }),
@@ -548,7 +551,8 @@ udevadm trigger --name-match=kvm || true`,
       )
 
       const vm = installedVMs.get(slot.resourceName)
-      const bootNeedsGrant = preserveBootGrant && vm ? consumers.has(vm.urn) : build
+      const keepBoot = vm && (preserveBootGrant || startup.preserveStartup?.has(vm.urn))
+      const bootNeedsGrant = keepBoot ? consumers.has(vm.urn) : build
       const args = {
         name: slot.nameTag,
         project,
@@ -809,7 +813,7 @@ fi
       )
       return [zone, { enrolledResources, unitEnvResources }] as const
     }))
-    const agentPolicies = $app.stage === 'dev' && request.binary.transport === 'gcs'
+    const agentPolicies = agents
       ? [
           { name: 'opencode', ...renderStagedOpenCodePolicy(artifactsBucket) },
           { name: 'codex', ...renderStagedCodexPolicy(artifactsBucket) },

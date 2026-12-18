@@ -381,6 +381,11 @@ await usersApi.getAuthenticatedUser({
 - Existing accounts ignore the header. Attribution requires both `BILLING_API_URL`
   and `USAGE_EXPORT_TOKEN`.
 
+Organization owners can check the referral total in the Dashboard. The API
+counts the organizations attributed to the selected organization and returns
+only the total. Creating additional organizations or inviting team members
+does not increase it.
+
 </details>
 
 <details>

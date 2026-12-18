@@ -339,8 +339,8 @@ func (p *Proxy) getBoxInboundEnabled(ctx context.Context, boxId string) (*bool, 
 	return &enabled, refusal
 }
 
-// Accepted credentials are checked on every request. A cached refusal has
-// only the original boolean decision, so it gets a generic 401.
+// Only denials are cached. The status reproduces the public code and message
+// without retaining credentials or upstream response bodies.
 func (p *Proxy) validateAndCache(
 	ctx context.Context,
 	boxId string,
@@ -348,12 +348,8 @@ func (p *Proxy) validateAndCache(
 	apiValidation func() (*common_errors.CustomError, error),
 ) (*common_errors.CustomError, error) {
 	cacheKey := fmt.Sprintf("%s:%x", boxId, sha256.Sum256([]byte(authKey)))
-	cached, err := p.boxAuthKeyValidCache.Get(ctx, cacheKey)
-	if err == nil {
-		if cached != nil && *cached {
-			return nil, nil
-		}
-		return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
+	if status, err := p.credentialRefusalCache.Get(ctx, cacheKey); err == nil && status != nil {
+		return credentialRefusal(*status), nil
 	}
 
 	var refusal *common_errors.CustomError
@@ -371,8 +367,8 @@ func (p *Proxy) validateAndCache(
 
 	// Acceptances are deliberately not cached -- see authInvalidCacheTTL.
 	if refusal != nil {
-		if err := p.boxAuthKeyValidCache.Set(ctx, cacheKey, false, authInvalidCacheTTL); err != nil {
-			slog.ErrorContext(ctx, "Failed to set box auth key valid in cache", "error", err)
+		if err := p.credentialRefusalCache.Set(ctx, cacheKey, refusal.StatusCode, authInvalidCacheTTL); err != nil {
+			slog.ErrorContext(ctx, "Failed to cache credential refusal", "error", err)
 		}
 	}
 

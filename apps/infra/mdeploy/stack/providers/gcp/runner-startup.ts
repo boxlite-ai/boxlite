@@ -9,15 +9,16 @@ export type ManualPolicy = {
   osPolicies: import('@pulumi/gcp/types/input.js').osconfig.OsPolicyAssignmentOsPolicy[]
 }
 
-// Manual updates replace only the binary. OpenCode can still fetch its staged archive on repair.
-export const usesStagedOpenCode = ({ osPolicies }: ManualPolicy) =>
-  osPolicies.some(policy => policy.id === 'runner-opencode')
+// Manual updates replace only the binary. Managed agents still need their staged archives on repair.
+export const usesStagedAgent = ({ osPolicies }: ManualPolicy) =>
+  osPolicies.some(policy => policy.id === 'runner-opencode' || policy.id === 'runner-codex')
 
 export type StartupContext = {
   phase: RunnerPhase
   resources: DeployedResource[]
   preview?: boolean
-  manualBoot?: { scripts: ReadonlyMap<string, string> }
+  preserveStartup?: ReadonlySet<string>
+  manualBoot?: { needsAgentGrant: boolean; scripts: ReadonlyMap<string, string> }
   manualPolicy?: ManualPolicy
 }
 
@@ -32,23 +33,23 @@ export function runnerInstances(app: string, stage: string, resources: DeployedR
 }
 
 // Automation exports secrets as JSON encoded in SecretV1.plaintext. Never include the value in diagnostics.
-function checkpointValue(value: unknown): unknown {
+export function checkpointValue(value: unknown, field: string): unknown {
   if (!value || typeof value !== 'object' || !('4dabf18193072939515e22adb298388d' in value)) return value
   if (value['4dabf18193072939515e22adb298388d'] === '1b47061264138c4ac30d75fd1eb44270' &&
       'plaintext' in value && typeof value.plaintext === 'string') {
     try { return JSON.parse(value.plaintext) } catch { /* Report the field without the script. */ }
   }
-  throw new Error('Cannot read the protected Runner startup input from the checkpoint')
+  throw new Error(`Cannot read protected ${field} from the checkpoint`)
 }
 
 function recordedMetadata(vm: DeployedResource): Record<string, unknown> {
-  const metadata = checkpointValue(vm.inputs?.metadata) ?? {}
+  const metadata = checkpointValue(vm.inputs?.metadata, `${vm.urn} metadata`) ?? {}
   if (typeof metadata !== 'object' || Array.isArray(metadata)) throw new Error('Invalid Runner instance metadata')
   return metadata as Record<string, unknown>
 }
 
 function recordedStartup(vm: DeployedResource): string {
-  const script = checkpointValue(vm.inputs?.metadataStartupScript ?? recordedMetadata(vm)['startup-script'])
+  const script = checkpointValue(vm.inputs?.metadataStartupScript ?? recordedMetadata(vm)['startup-script'], `${vm.urn} startup script`)
   if (typeof script !== 'string' || !script) throw new Error(`Missing recorded startup script for ${vm.urn}`)
   return script
 }
@@ -90,6 +91,7 @@ export function manualRunnerBoot(vm: DeployedResource, binary: ResolvedRunnerBin
 export function startupScript(vm: DeployedResource | undefined, context: StartupContext,
   candidate: () => $util.Output<string>): $util.Output<string> {
   if (!vm) return $util.secret(candidate())
+  if (context.preserveStartup?.has(vm.urn)) return $util.secret(recordedStartup(vm))
   const legacy = vm.inputs?.metadataStartupScript
   const publishing = context.phase === 'boot' || context.phase === 'full'
   if (publishing && legacy === undefined) {

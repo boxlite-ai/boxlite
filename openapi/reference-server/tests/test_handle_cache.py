@@ -130,6 +130,20 @@ class _DummyRequest:
 
 
 class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_outbound_conditions_rejected_before_lookup(self):
+        from starlette.requests import Request
+
+        for name in (b"if-match", b"x-boxlite-outbound-revision"):
+            for values in ([b""], [b"*"], [b"old"], [b"old", b"new"]):
+                with self.subTest(name=name, values=values):
+                    request = Request({"type": "http", "headers": [(name, v) for v in values]})
+                    with patch.object(SERVER, "get_box_or_404", new_callable=AsyncMock) as lookup:
+                        response = await SERVER.set_outbound_network(
+                            "default", "box1", SERVER.NetworkSpec(mode="enabled"), request=request
+                        )
+                        self.assertEqual(response.status_code, 400)
+                        lookup.assert_not_called()
+
     def test_required_headers_reject_missing_null_empty(self):
         for extra in ({}, {"headers": None}, {"headers": {}}):
             with self.subTest(extra=extra), self.assertRaises(ValidationError):

@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn build_failure_syncs_cached_box_state_to_failed() {
+fn startup_fixture() -> (tempfile::TempDir, BoxBuilder) {
     use crate::litebox::config::ContainerRuntimeConfig;
     use crate::runtime::{
         id::BoxIDMint,
@@ -33,7 +32,8 @@ async fn build_failure_syncs_cached_box_state_to_failed() {
         engine_kind: crate::vmm::VmmKind::Libkrun,
         box_home: runtime.layout.boxes_dir().join(id.as_str()),
     };
-    let state = BoxState::new();
+    let mut state = BoxState::new();
+    state.set_lock_id(runtime.lock_manager.allocate().unwrap());
     runtime.box_manager.add_box(&config, &state).unwrap();
     let cached_state = Arc::new(parking_lot::RwLock::new(state.clone()));
 
@@ -44,8 +44,58 @@ async fn build_failure_syncs_cached_box_state_to_failed() {
         Some(Arc::clone(&cached_state)),
     )
     .unwrap();
+    (home, builder)
+}
+
+#[tokio::test]
+async fn outbound_abandoned_preflight_cleans_up_before_readmission() {
+    use std::time::Duration;
+    let (_home, builder) = startup_fixture();
+    let runtime = builder.runtime.clone();
+    let id = builder.config.id.clone();
+    let locker = runtime
+        .lock_manager
+        .retrieve(builder.state.lock_id.unwrap())
+        .unwrap();
+    let admission = Arc::new(OwnedLockGuard::new_async(locker.clone()).await);
+    let (_, ctx) = builder.prepare_context().unwrap();
+    let ready = ColdStart::prepare(ctx, Some(admission.clone()))
+        .await
+        .unwrap();
+    let writer = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let progressed = wait.recv_timeout(Duration::from_secs(3)).is_ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        progressed
+    });
+    drop(admission);
+    drop(ready);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let blocked = crate::lock::LockGuard::try_new(locker.as_ref()).is_none();
+    let _ = release.send(());
+    assert!(
+        watchdog.join().unwrap(),
+        "abandoned result stalled the executor"
+    );
+    assert!(blocked, "lifecycle admission released before cleanup");
+    let _retry = tokio::time::timeout(Duration::from_secs(3), OwnedLockGuard::new_async(locker))
+        .await
+        .unwrap();
+    let state = runtime.box_manager.update_box(&id).unwrap();
+    assert_eq!(state.status, BoxStatus::Failed);
+    assert!(state.error_reason.unwrap().contains("startup canceled"));
+}
+
+#[tokio::test]
+async fn build_failure_syncs_cached_box_state_to_failed() {
+    let (_home, builder) = startup_fixture();
+    let runtime = builder.runtime.clone();
+    let id = builder.config.id.clone();
+    let cached_state = builder.box_state.clone().unwrap();
     let err = builder
-        .build(false, CancellationToken::new())
+        .build(false, CancellationToken::new(), None)
         .await
         .err()
         .expect("missing rootfs path must fail build");

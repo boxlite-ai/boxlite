@@ -116,6 +116,13 @@ is its reader, and p1 is foreign. Readonly preview responses must contain the
 guest marker (or exact WS echo), network mutations must return 403, and the
 owner's network readback and private preview remain unchanged after rejection.
 
+The foreign key must receive 404 over HTTP, WebSocket and CONNECT, including
+when the proxy reuses a cached denial.
+
+With automatic resume disabled, an authorized request to a stopped Box must
+leave it stopped. HTTP reports 409 with code `stopped`. The Node SDK test
+checks the same code through `errorCode()` on the rejected connection.
+
 The tracking issue remains open for these matrix entries:
 
 - OIDC browser login, foreign-org JWT and membership-removal behavior.

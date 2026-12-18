@@ -43,7 +43,6 @@ impl VmmSpawnTask {
 
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
-    outbound_revision: Option<crate::net::OutboundRevision>,
     options: BoxOptions,
     layout: BoxFilesystemLayout,
     container_image_config: ContainerImageConfig,
@@ -81,7 +80,6 @@ impl VmmSpawnInputs {
 
         Ok(Self {
             outbound_policy: ctx.outbound_policy.clone(),
-            outbound_revision: ctx.outbound_revision.clone(),
             options: ctx.config.options.clone(),
             layout,
             container_image_config,
@@ -114,8 +112,11 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        // Spawn VM
-        let handler = spawn_vm(&box_id, &instance_spec, &inputs)
+        let ca_cert_pem = instance_spec
+            .network_backend_spec
+            .as_ref()
+            .and_then(|s| s.ca_cert_pem.clone());
+        let handler = spawn_vm(&box_id, instance_spec, &inputs)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
@@ -129,10 +130,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         // Hand the box's one network backend to LiveState assembly (init/mod.rs).
         ctx.network_backend = network_backend;
         // Store CA cert PEM for Container.Init gRPC (passed as CACert proto field)
-        ctx.ca_cert_pem = instance_spec
-            .network_backend_spec
-            .as_ref()
-            .and_then(|s| s.ca_cert_pem.clone());
+        ctx.ca_cert_pem = ca_cert_pem;
         Ok(())
     }
 
@@ -156,7 +154,6 @@ async fn build_config(
 )> {
     let VmmSpawnInputs {
         outbound_policy,
-        outbound_revision: _,
         options,
         layout,
         container_image_config,
@@ -312,6 +309,7 @@ async fn build_config(
         // VM resources
         cpus: options.cpu_count()?.map(|cpu| cpu.vcpus()),
         memory_mib: options.memory_mib,
+        hotplug_mib: 0,
         kernel: prepared_kernel.clone(),
         // Filesystem and devices
         fs_shares: vmm_config.fs_shares,
@@ -459,7 +457,7 @@ fn build_guest_entrypoint(
 /// disabled. The returned backend is used for both
 /// its wire spec (`spec()`) and, threaded on to `LiveState`, runtime control — no
 /// caller here names a concrete backend.
-fn build_network_backend(
+pub(in crate::litebox) fn build_network_backend(
     options: &crate::runtime::options::BoxOptions,
     layout: &BoxFilesystemLayout,
     runtime: &SharedRuntimeImpl,
@@ -534,7 +532,7 @@ fn warn_cpus_beyond_guest_kernel(options: &BoxOptions) {
 /// Spawn VM subprocess and return handler.
 async fn spawn_vm(
     box_id: &BoxID,
-    config: &InstanceSpec,
+    config: InstanceSpec,
     inputs: &VmmSpawnInputs,
 ) -> BoxliteResult<Box<dyn VmmHandler>> {
     let mut controller = ShimController::new(
@@ -545,8 +543,12 @@ async fn spawn_vm(
         inputs.layout.clone(),
     )?;
 
-    controller = controller.with_outbound_revision(inputs.outbound_revision.clone());
-    controller.start(config).await
+    if inputs.engine_kind == VmmKind::Libkrun {
+        return Ok(Box::new(
+            crate::vmm::VmHandle::start(&controller, config).await?,
+        ));
+    }
+    controller.start(&config).await
 }
 
 #[cfg(test)]

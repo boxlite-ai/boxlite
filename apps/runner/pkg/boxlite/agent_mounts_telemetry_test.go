@@ -20,7 +20,7 @@ func TestAgentMountPlanningSpan(t *testing.T) {
 			recorder := spanRecorder(t)
 			client := &Client{testAgentRoot: t.TempDir()}
 			if tc.want == codes.Error {
-				if err := os.MkdirAll(filepath.Join(client.testAgentRoot, openCodeTarget), 0o755); err != nil {
+				if err := os.MkdirAll(filepath.Join(client.testAgentRoot, openCodeTarget, "current"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}

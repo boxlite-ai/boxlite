@@ -100,7 +100,13 @@ Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests 
 
 ### Retries
 
-A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. A component and platform group is eligible when the draft has every expected filename in the uploaded state with a positive size. Each downloaded input must match its GitHub release asset SHA-256 before extraction or upload. A missing or invalid group tries this run’s Actions Cache when available, then builds.
+A new full **Run workflow** and **Re-run all jobs** can reuse the draft for the requested tag and source SHA. The planner and manual draft opener resolve `refs/tags/vX.Y.Z` to a commit and compare it with the SHA pinned by `resolve`. GitHub can return `main` as the draft’s `target_commitish` even when the release tag points to an earlier commit.
+
+The planner skips reuse if tag lookup fails, the tag moves during the run, or the draft specifies a conflicting full SHA. These conditions also block opening a required draft manually.
+
+Keep the tag fixed across retries. Asset digests verify the downloaded bytes but cannot establish which commit produced them if someone moved the tag before the run.
+
+A component and platform group is eligible when the draft has every expected filename in the uploaded state with a positive size. Each downloaded input must match its GitHub release asset SHA-256 before extraction or upload. A missing or invalid group tries this run’s Actions Cache when available, then builds.
 
 The planner and both transfer jobs use a token with push access to see drafts. Only a successful release listing can establish that a tag needs a new draft. Draft reuse works before the release candidate manifest is written. If checkout or Node setup for an existing draft fails, native builds proceed. A tag-only release must open its draft successfully before it can proceed.
 

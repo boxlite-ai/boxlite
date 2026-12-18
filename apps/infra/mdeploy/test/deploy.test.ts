@@ -257,3 +257,28 @@ test("the engine's progress spinner does not reach the log", async () => {
     'only the resource line and the diagnostic survive, indentation intact',
   )
 })
+
+test('production release verifies agent archives before apply and leaves previews read-only', async () => {
+  const calls: string[] = []
+  const run = (intent: 'diff' | 'deploy', corrupt = false) => pulumiDeploy({
+    intent, config, scope: scope({ home: 'gcp', stage: 'prod', project: 'example-prod' }),
+    identity: identity('gcp') as any, state: { bucket: 'state' },
+    stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'test', RUNNER_ARTIFACT_SOURCE: 'release' },
+    log: () => {},
+    stageAgents: ({ stage, project }) => {
+      calls.push(`${stage}/${project}`)
+      if (corrupt) throw new Error('archive mismatch')
+      return true
+    },
+    createStackWith: (async () => ({
+      exportStack: async () => ({ deployment: { manifest: {} } }),
+      setAllConfig: async () => {},
+      preview: async () => calls.push('preview'),
+      up: async () => calls.push('apply'),
+    })) as any,
+  })
+  await run('diff')
+  await assert.rejects(run('deploy', true), /archive mismatch/)
+  await run('deploy')
+  assert.deepEqual(calls, ['preview', 'prod/example-prod', 'prod/example-prod', 'apply'])
+})
