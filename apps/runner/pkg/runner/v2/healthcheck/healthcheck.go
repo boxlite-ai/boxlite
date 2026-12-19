@@ -7,7 +7,6 @@ package healthcheck
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -193,25 +192,25 @@ func (s *Service) sendHealthcheck(ctx context.Context) error {
 	}
 
 	req := s.client.RunnersAPI.RunnerHealthcheck(reqCtx).RunnerHealthcheck(*healthcheck)
-	resp, err := req.Execute()
+	payload, resp, err := req.Execute()
 	if err != nil {
+		// A 2xx answer that failed to parse is an older control plane: the
+		// response predates the curated-image handback (empty body), so the
+		// health was recorded but there is nothing to learn. Failing every
+		// tick against such a deployment would only add noise — treat it as
+		// success without refs and let the caller's own warn be the trace.
+		if resp != nil && resp.StatusCode < 300 {
+			s.log.DebugContext(reqCtx, "Healthcheck response carried no parseable curated image list", "status", resp.StatusCode)
+			return nil
+		}
 		return err
 	}
 
-	// The answer may carry the deployment's curated image list. The generated
-	// client buffers the body behind a NopCloser, so it decodes here until a
-	// client regeneration materializes a typed response model. A body without
-	// the field (older control plane) simply leaves the previous list — an
-	// empty list is also "nothing learned yet" for startup prewarm.
-	if resp != nil && resp.Body != nil {
-		var payload struct {
-			CuratedImageRefs []string `json:"curatedImageRefs"`
-		}
-		if decodeErr := json.NewDecoder(resp.Body).Decode(&payload); decodeErr == nil && len(payload.CuratedImageRefs) > 0 {
-			s.curatedMu.Lock()
-			s.curatedRefs = payload.CuratedImageRefs
-			s.curatedMu.Unlock()
-		}
+	if payload != nil && len(payload.CuratedImageRefs) > 0 {
+		s.curatedMu.Lock()
+		s.curatedRefs = payload.CuratedImageRefs
+		s.curatedMu.Unlock()
+		s.log.DebugContext(reqCtx, "Learned curated image list", "refs", len(payload.CuratedImageRefs))
 	}
 
 	s.log.DebugContext(reqCtx, "Healthcheck sent successfully")

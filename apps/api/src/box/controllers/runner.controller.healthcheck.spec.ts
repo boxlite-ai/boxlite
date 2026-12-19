@@ -7,8 +7,33 @@ import { RunnerHealthcheckDto, RunnerHealthcheckResponseDto } from '../dto/runne
 import { RunnerController } from './runner.controller'
 import { RunnerService } from '../services/runner.service'
 
+// The handback reads the operator env on every answer, so the suite must be
+// isolated from the host: variables a developer legitimately sets would flip
+// the default-set assertion, and deleting them at the end alone would clobber
+// the host's own values.
 describe('RunnerController healthcheck curated image handback', () => {
   const runnerId = 'runner-1'
+  const ENV_KEYS = [
+    'BOXLITE_SYSTEM_BASE_IMAGE',
+    'BOXLITE_SYSTEM_PYTHON_IMAGE',
+    'BOXLITE_SYSTEM_NODE_IMAGE',
+    'BOXLITE_SYSTEM_IMAGES',
+  ]
+  const saved: Record<string, string | undefined> = {}
+
+  beforeEach(() => {
+    for (const k of ENV_KEYS) {
+      saved[k] = process.env[k]
+      delete process.env[k]
+    }
+  })
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k]
+      else process.env[k] = saved[k]
+    }
+  })
 
   function makeController() {
     const runnerService = { updateRunnerHealth: jest.fn().mockResolvedValue(undefined) } as any
@@ -17,11 +42,6 @@ describe('RunnerController healthcheck curated image handback', () => {
   }
 
   const healthcheck = (): RunnerHealthcheckDto => ({ ...({} as RunnerHealthcheckDto), appVersion: 'v0.0.0-dev' })
-
-  afterEach(() => {
-    delete process.env.BOXLITE_SYSTEM_NODE_IMAGE
-    delete process.env.BOXLITE_SYSTEM_IMAGES
-  })
 
   it('hands back the effective curated refs with the defaults', async () => {
     const { controller, runnerService } = makeController()
@@ -60,11 +80,16 @@ describe('RunnerController healthcheck curated image handback', () => {
     expect(response.curatedImageRefs).not.toContain('ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0')
   })
 
-  it('still records the healthcheck when the handback is built', async () => {
+  // A malformed operator env fails box creation loudly at its own boundary;
+  // the healthcheck endpoint records the health either way and must keep its
+  // availability contract, so the handback degrades to empty instead of 500.
+  it('degrades the handback to empty when the operator env is malformed', async () => {
+    process.env.BOXLITE_SYSTEM_IMAGES = 'tools='
     const { controller, runnerService } = makeController()
 
-    await controller.runnerHealthcheck({ runnerId } as any, healthcheck())
+    const response = await controller.runnerHealthcheck({ runnerId } as any, healthcheck())
 
+    expect(response.curatedImageRefs).toEqual([])
     expect(runnerService.updateRunnerHealth).toHaveBeenCalledTimes(1)
   })
 })

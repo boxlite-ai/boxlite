@@ -239,7 +239,7 @@ export class RunnerHealthcheckDto {
 export class RunnerHealthcheckResponseDto {
   @ApiPropertyOptional({
     description:
-      'The OCI refs of the curated images this deployment currently serves (env-overridable), handed back so a runner can pull them into its local cache while it is idle. Absent means nothing to prewarm.',
+      'The OCI refs of the curated images this deployment currently serves (env-overridable). A runner consumes this once for its startup image prewarm — pulling the refs into its local cache before the first boxes arrive; a curated rotation reaches an already-running runner only after its next restart. Omitted (control planes predating the field) or empty means nothing to prewarm.',
     type: [String],
     example: ['ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0'],
   })
