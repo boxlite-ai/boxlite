@@ -55,6 +55,9 @@ pub enum Error {
     Snapshot(io::Error),
     /// The vCPU count is outside `1..=config::MAX_VCPUS`.
     InvalidVcpuCount(u8),
+    /// The maximum vCPU count is below the online count or above
+    /// `config::MAX_VCPUS`.
+    InvalidMaxVcpus { max: u8, online: u8 },
     /// A grant found vCPU `vcpu` not parked.
     VcpuNotParked { vcpu: u32 },
     /// A revoke found vCPU `vcpu` not running.
@@ -159,6 +162,9 @@ impl fmt::Display for Error {
             Self::Vsock(_) => f.write_str("failed to configure vsock bridges"),
             Self::Filesystem(_) => f.write_str("failed to configure virtio-fs exports"),
             Self::InvalidVcpuCount(count) => write!(f, "invalid vCPU count: {count}"),
+            Self::InvalidMaxVcpus { max, online } => {
+                write!(f, "invalid maximum vCPU count {max} for {online} online")
+            }
             Self::VcpuNotParked { vcpu } => write!(f, "vCPU {vcpu} is not parked"),
             Self::VcpuNotRunning { vcpu } => write!(f, "vCPU {vcpu} is not running"),
             Self::VmNotRunning => f.write_str("the VM is not running"),
@@ -252,6 +258,7 @@ impl error::Error for Error {
             Self::VcpuResizeUnsettled(error) => Some(error.as_ref()),
             Self::Control { .. }
             | Self::InvalidVcpuCount(_)
+            | Self::InvalidMaxVcpus { .. }
             | Self::VcpuNotParked { .. }
             | Self::VcpuNotRunning { .. }
             | Self::VmNotRunning
