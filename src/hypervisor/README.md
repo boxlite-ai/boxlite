@@ -102,6 +102,11 @@ per vCPU on its owning thread. A failed vCPU save can be retried in the same
 round. Finish all vCPU saves before starting another round. KVM timers can
 advance during capture, and PIT restore can lose sub-tick timing.
 
+MSR capture reads up to 255 indices per `KVM_GET_MSRS` call. A batch stops at
+the first index the vCPU's CPUID or MCE configuration does not implement.
+Capture keeps the entries before it, skips that index, and resumes at the next
+one, so a short read never drops later registers.
+
 ### Restore
 
 Restore into an identically configured VM with fresh, never-entered vCPUs.
