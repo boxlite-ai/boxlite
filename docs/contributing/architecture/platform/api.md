@@ -527,7 +527,7 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
 | `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
-| `POST`   | `/runners/healthcheck`             | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). |
+| `POST`   | `/runners/healthcheck`             | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). The answer carries `curatedImageRefs` — the deployment's effective curated set — for the runner's startup image prewarm. |
 | `GET`    | `/jobs`                            | Lists jobs assigned to the authenticated runner.               |
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |

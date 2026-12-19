@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -55,6 +56,11 @@ type Service struct {
 	// dataDiskRef is nil unless project, zone and disk name are all set, so a
 	// runner without the infra-injected env never sends a partial identity.
 	dataDiskRef *apiclient.RunnerDataDiskRef
+	// curatedRefs is the effective curated image list the API hands back with
+	// each healthcheck answer. Guarded by curatedMu; readers (startup prewarm)
+	// take the latest snapshot, and an empty slice means nothing learned yet.
+	curatedMu   sync.Mutex
+	curatedRefs []string
 }
 
 func NewService(cfg *HealthcheckServiceConfig) (*Service, error) {
@@ -186,11 +192,39 @@ func (s *Service) sendHealthcheck(ctx context.Context) error {
 	}
 
 	req := s.client.RunnersAPI.RunnerHealthcheck(reqCtx).RunnerHealthcheck(*healthcheck)
-	_, err = req.Execute()
+	payload, resp, err := req.Execute()
 	if err != nil {
+		// A 2xx answer that failed to parse is an older control plane: the
+		// response predates the curated-image handback (empty body), so the
+		// health was recorded but there is nothing to learn. Failing every
+		// tick against such a deployment would only add noise — treat it as
+		// success without refs and let the caller's own warn be the trace.
+		if resp != nil && resp.StatusCode < 300 {
+			s.log.DebugContext(reqCtx, "Healthcheck response carried no parseable curated image list", "status", resp.StatusCode)
+			return nil
+		}
 		return err
+	}
+
+	if payload != nil && len(payload.CuratedImageRefs) > 0 {
+		s.curatedMu.Lock()
+		s.curatedRefs = payload.CuratedImageRefs
+		s.curatedMu.Unlock()
+		s.log.DebugContext(reqCtx, "Learned curated image list", "refs", len(payload.CuratedImageRefs))
 	}
 
 	s.log.DebugContext(reqCtx, "Healthcheck sent successfully")
 	return nil
+}
+
+// CuratedImageRefs returns the latest curated image list the API handed back,
+// or nil before the first healthcheck answer. Startup prewarm treats nil and
+// empty the same way: nothing to pull yet.
+func (s *Service) CuratedImageRefs() []string {
+	s.curatedMu.Lock()
+	defer s.curatedMu.Unlock()
+	if len(s.curatedRefs) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.curatedRefs...)
 }

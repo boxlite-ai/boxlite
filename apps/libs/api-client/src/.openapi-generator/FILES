@@ -147,6 +147,7 @@ docs/RunnerDataDiskRef.md
 docs/RunnerFull.md
 docs/RunnerHealthMetrics.md
 docs/RunnerHealthcheck.md
+docs/RunnerHealthcheckResponse.md
 docs/RunnerMemoryIncident.md
 docs/RunnerServiceHealth.md
 docs/RunnerState.md
@@ -290,6 +291,7 @@ models/runner-cpu-incident.ts
 models/runner-data-disk-ref.ts
 models/runner-full.ts
 models/runner-health-metrics.ts
+models/runner-healthcheck-response.ts
 models/runner-healthcheck.ts
 models/runner-memory-incident.ts
 models/runner-service-health.ts

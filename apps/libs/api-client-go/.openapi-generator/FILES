@@ -132,6 +132,7 @@ model_runner_data_disk_ref.go
 model_runner_full.go
 model_runner_health_metrics.go
 model_runner_healthcheck.go
+model_runner_healthcheck_response.go
 model_runner_memory_incident.go
 model_runner_service_health.go
 model_runner_state.go
