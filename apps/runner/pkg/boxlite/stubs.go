@@ -10,12 +10,18 @@ import (
 	"regexp"
 	"strings"
 
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
+
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/containerd/errdefs"
 )
 
 // RecoverBox destroys and recreates a box.
 func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.RecoverBoxDTO) error {
+	if err := c.admitNative(); err != nil {
+		return err
+	}
+	defer c.nativeCalls.Done()
 	c.logger.Info("recover box", "box", boxId)
 
 	// Check before Destroy: a request that cannot be recreated must not cost
@@ -48,7 +54,10 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 		return err
 	}
 
-	if err := c.Destroy(ctx, boxId); err != nil {
+	if err := c.destroy(ctx, boxId); err != nil {
+		if sdk.IsStopped(err) {
+			return err
+		}
 		c.logger.Warn("failed to destroy during recover", "error", err)
 	}
 

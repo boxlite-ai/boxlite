@@ -424,8 +424,8 @@ impl NetworkInfo {
 /// directions and the pre-split flat fields. A payload carrying only
 /// `mode`/`allow_net` predates the split and described egress, so it folds
 /// into `outbound`.
-#[derive(Deserialize)]
-struct NetworkInfoWire {
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct NetworkInfoWire {
     #[serde(default)]
     outbound: Option<OutboundNetworkInfo>,
     #[serde(default)]
@@ -436,6 +436,13 @@ struct NetworkInfoWire {
     mode: Option<NetworkMode>,
     #[serde(default)]
     allow_net: Option<Vec<String>>,
+}
+
+#[cfg(feature = "rest")]
+impl NetworkInfoWire {
+    pub(crate) fn has_outbound_mode(&self) -> bool {
+        self.outbound.is_some() || self.mode.is_some()
+    }
 }
 
 impl From<NetworkInfoWire> for NetworkInfo {

@@ -396,7 +396,7 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, resu
 		updateStatus.SetResultMetadata(string(resultMetadataJSON))
 	}
 
-	err := e.reportJobStatus(ctx, job, updateStatus, result.startup)
+	err := e.reportJobStatus(ctx, job, updateStatus, result)
 
 	if err != nil {
 		span.RecordError(err)

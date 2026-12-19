@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	api "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -25,17 +28,28 @@ import (
 
 type policyBackend struct {
 	*fakeBackend
-	calls int
-	fail  bool
-	saved sdk.BoxInfo
+	calls     int
+	fail      bool
+	saved     sdk.BoxInfo
+	reads     int
+	fault     int
+	permanent bool
+	delay     time.Duration
 }
 
 func (b *policyBackend) SavedBoxInfo(context.Context, string) (*sdk.BoxInfo, error) {
+	b.reads++
+	if b.reads == b.fault || b.permanent {
+		return nil, &sdk.Error{Code: sdk.ErrDatabase, Message: "state read"}
+	}
 	return &b.saved, nil
 }
-func (b *policyBackend) Info(context.Context) (*sdk.BoxInfo, error) { return &b.saved, nil }
+func (b *policyBackend) Info(ctx context.Context) (*sdk.BoxInfo, error) {
+	return b.SavedBoxInfo(ctx, "")
+}
 func (b *policyBackend) Create(ctx context.Context, d dto.CreateBoxDTO) (string, string, error) {
 	b.calls++
+	time.Sleep(b.delay)
 	if d.OutboundEnabled == nil || !*d.OutboundEnabled || !slices.Equal(d.OutboundDenyNet, []string{"example.org:443"}) {
 		return "", "", errors.New("missing policy")
 	}
@@ -62,8 +76,159 @@ func (b *policyBackend) Start(ctx context.Context, _ string, _ *string, _ map[st
 	return "daemon", nil
 }
 
+func TestExtendedStartupClock(t *testing.T) {
+	for _, scenario := range []string{"direct", "poll", "undated_ack", "invalid_ack"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				job := directCreateJob()
+				job.ResourceId = "box-1"
+				job.SetUpdatedAt(time.Now().Add(-8 * time.Minute).Format(time.RFC3339Nano))
+				job.SetPayload(`{"id":"box-1","outbound":{"mode":"enabled","allow_net":[],"deny_net":["example.org:443"]}}`)
+				wire := *job
+				b := &policyBackend{fakeBackend: &fakeBackend{calls: &callLog{}}, delay: 2 * time.Minute,
+					saved: sdk.BoxInfo{ID: "native", State: sdk.StateStopped, StartedAt: time.Now(), Network: &sdk.NetworkInfo{Outbound: sdk.OutboundNetworkInfo{Mode: sdk.NetworkModeEnabled, DenyNet: []string{"example.org:443"}}}}}
+				var statuses []api.JobStatus
+				fallback := scenario == "undated_ack" || scenario == "invalid_ack"
+				if fallback {
+					b.fail = true
+					job.Type = api.JOBTYPE_START_BOX
+					wire.Type = job.Type
+				}
+				cfg := api.NewConfiguration()
+				cfg.Servers = api.ServerConfigurations{{URL: "http://runner-report.test"}}
+				cfg.HTTPClient = &http.Client{Transport: jobStatusRoundTripper(func(r *http.Request) (*http.Response, error) {
+					reply := wire
+					if r.Method != http.MethodGet {
+						var update api.UpdateJobStatus
+						if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+							t.Fatal(err)
+						}
+						statuses = append(statuses, update.Status)
+						if fallback && len(statuses) == 2 {
+							return jobStatusResponse(r, 409, "")
+						}
+						reply.Payload = nil
+						reply.SetUpdatedAt(time.Now().Format(time.RFC3339Nano))
+						if scenario == "undated_ack" {
+							reply.UpdatedAt = nil
+						}
+						if scenario == "invalid_ack" {
+							reply.SetUpdatedAt("invalid")
+						}
+					}
+					response, _ := jobStatusResponse(r, 200, "")
+					data, err := json.Marshal(reply)
+					if err != nil {
+						t.Fatal(err)
+					}
+					response.Body = io.NopCloser(strings.NewReader(string(data)))
+					return response, nil
+				})}
+				e := &Executor{client: api.NewAPIClient(cfg), backend: b, log: slog.New(slog.DiscardHandler), reportCtx: t.Context(), jobcache: newJobCache(5*time.Minute, 2, time.Now)}
+				var entry *jobCacheEntry
+				if scenario != "poll" {
+					entry, _, _ = e.jobcache.register(job.Id)
+				}
+				e.execute(t.Context(), job, entry)
+				want := []api.JobStatus{api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_COMPLETED}
+				if fallback {
+					want[1] = api.JOBSTATUS_FAILED
+					_, result, _ := e.jobcache.snapshot(entry)
+					if result == nil {
+						t.Fatal("missing cached failure")
+					}
+					time.Sleep(2 * time.Minute)
+					job.SetUpdatedAt(time.Now().Format(time.RFC3339Nano))
+					e.retryDirectReport(t.Context(), job, entry, result)
+				}
+				if b.calls != 1 || !slices.Equal(statuses, want) {
+					t.Fatalf("starts=%d statuses=%v want %v", b.calls, statuses, want)
+				}
+			})
+		})
+	}
+}
+
+func TestExtendedStartupReads(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		httpFault, status, localFault int
+		gets, reads, starts           int
+	}{
+		{"assignment", 1, 429, 0, 3, 5, 1},
+		{"outage", -1, 503, 0, 2, 0, 0},
+		{"lost_connection", 1, 0, 0, 3, 5, 1},
+		{"confirmation", 2, 503, 0, 3, 5, 1},
+		{"forbidden", 1, 403, 0, 1, 0, 0},
+		{"preflight", 0, 0, 1, 2, 6, 1},
+		{"before", 0, 0, 2, 2, 6, 1},
+		{"after", 0, 0, 3, 2, 6, 1},
+		{"saved", 0, 0, 4, 2, 6, 1},
+		{"terminal", 0, 0, 5, 2, 6, 1},
+		{"corrupt", 0, 0, -1, 1, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			e := h.executor
+			b := &policyBackend{fakeBackend: h.backend, fault: tc.localFault, permanent: tc.localFault < 0,
+				saved: sdk.BoxInfo{ID: "native", State: sdk.StateStopped, StartedAt: time.Now(),
+					Network: &sdk.NetworkInfo{Outbound: sdk.OutboundNetworkInfo{Mode: sdk.NetworkModeEnabled, DenyNet: []string{"example.org:443"}}}}}
+			e.backend = b
+			job := directCreateJob()
+			job.Type, job.ResourceId = api.JOBTYPE_START_BOX, "box-1"
+			job.SetUpdatedAt(time.Now().Format(time.RFC3339Nano))
+			job.SetPayload(`{"id":"box-1","outbound":{"mode":"enabled","allow_net":[],"deny_net":["example.org:443"]}}`)
+			wire := *job
+			var gets int
+			var statuses []api.JobStatus
+			var mu sync.Mutex
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				reply := wire
+				if r.Method == http.MethodGet {
+					gets++
+					if gets == tc.httpFault || tc.httpFault < 0 {
+						if tc.status == 0 {
+							panic(http.ErrAbortHandler)
+						}
+						w.WriteHeader(tc.status)
+						return
+					}
+				} else {
+					var update api.UpdateJobStatus
+					if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+						t.Error(err)
+					}
+					statuses = append(statuses, update.Status)
+					reply.Payload = nil
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(reply)
+			}))
+			defer server.Close()
+			cfg := api.NewConfiguration()
+			cfg.Servers = api.ServerConfigurations{{URL: server.URL}}
+			e.client = api.NewAPIClient(cfg)
+			e.execute(t.Context(), job, nil)
+			mu.Lock()
+			defer mu.Unlock()
+			want := []api.JobStatus{api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_COMPLETED}
+			if tc.status == 403 || tc.httpFault < 0 {
+				want = nil
+			}
+			if b.permanent {
+				want[1] = api.JOBSTATUS_FAILED
+			}
+			if gets != tc.gets || b.reads != tc.reads || b.calls != tc.starts || !slices.Equal(statuses, want) {
+				t.Fatalf("GETs=%d reads=%d starts=%d statuses=%v, want %d/%d/%d %v", gets, b.reads, b.calls, statuses, tc.gets, tc.reads, tc.starts, want)
+			}
+		})
+	}
+}
+
 func TestExtendedStartupRecovery(t *testing.T) {
-	for _, scenario := range []string{"direct", "poll", "expired", "lost_ack", "noop", "immediate_exit", "exited", "replaced", "lost_failure", "lost_result", "full_cache", "old_result", "retry"} {
+	for _, scenario := range []string{"direct", "poll", "expired", "lost_ack", "noop", "immediate_exit", "exited", "replaced", "lost_failure", "lost_result", "full_cache", "old_result", "retry", "undated"} {
 		t.Run(scenario, func(t *testing.T) {
 			h := newHarness(t, nil)
 			e := h.executor
@@ -83,6 +248,9 @@ func TestExtendedStartupRecovery(t *testing.T) {
 			}
 			if scenario == "old_result" {
 				job.SetUpdatedAt(time.Now().Add(-time.Hour).Format(time.RFC3339Nano))
+			}
+			if scenario == "undated" {
+				job.UpdatedAt = nil
 			}
 			wire := *job
 			var mu sync.Mutex
@@ -122,7 +290,11 @@ func TestExtendedStartupRecovery(t *testing.T) {
 					}
 				}
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(wire)
+				response := wire
+				if r.Method != http.MethodGet {
+					response.Payload = nil
+				}
+				json.NewEncoder(w).Encode(response)
 			}))
 			defer server.Close()
 			cfg := api.NewConfiguration()
@@ -138,7 +310,7 @@ func TestExtendedStartupRecovery(t *testing.T) {
 			want := []api.JobStatus{api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_COMPLETED}
 			count := 1
 			switch scenario {
-			case "lost_ack", "expired", "old_result":
+			case "lost_ack", "expired", "old_result", "undated":
 				count = 0
 				want = nil
 				if scenario == "lost_ack" {
@@ -170,6 +342,7 @@ func TestExtendedStartupRecovery(t *testing.T) {
 					t.Fatal("failure cached with private details")
 				}
 				job.Payload = nil
+				job.SetUpdatedAt(time.Now().Add(-time.Hour).Format(time.RFC3339Nano))
 				e.retryDirectReport(ctx, job, entry, result)
 			case "lost_result", "full_cache":
 				restart := &Executor{client: e.client, log: e.log, reportCtx: ctx, backend: b, jobcache: newJobCache(time.Minute, 1, time.Now)}

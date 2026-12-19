@@ -87,10 +87,12 @@ func TestCheckpointClientLifecycleRefusesCorruptJournalAndCancelledAdmission(t *
 	}
 }
 
-func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *testing.T) {
-	for _, scenario := range []string{"success", "already-present", "lookup-error", "import-error"} {
+func TestCheckpointClientImportUsesNativePresenceAndCachesSuccess(t *testing.T) {
+	for _, scenario := range []string{"success", "already-present", "lookup-error", "import-error", "existing-match", "existing-mismatch", "new-match", "new-mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
 			var imports atomic.Int32
+			existing := strings.HasPrefix(scenario, "existing-")
+			withPolicy := existing || strings.HasPrefix(scenario, "new-")
 			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path == "/v1/config" {
@@ -98,7 +100,14 @@ func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *tes
 					return
 				}
 				if r.Method == http.MethodGet {
-					if scenario == "already-present" {
+					if existing || r.URL.Path == "/v1/boxes/accepted" {
+						id := "existing"
+						if !existing {
+							id = "accepted"
+						}
+						box := checkpointWireBox(id, "target", "stopped", "alpine:latest")
+						io.WriteString(w, strings.TrimSuffix(box, "}")+`,"network":{"outbound":{"mode":"enabled","deny_net":["blocked.org"]}}}`)
+					} else if scenario == "already-present" {
 						_, _ = io.WriteString(w, checkpointWireBox("existing", "target", "stopped", "alpine:latest"))
 					} else if scenario == "lookup-error" {
 						w.WriteHeader(http.StatusConflict)
@@ -124,19 +133,32 @@ func TestCheckpointClientOrdinaryImportUsesNativePresenceAndCachesSuccess(t *tes
 			if err := os.WriteFile(archive, []byte("archive bytes"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			err := client.ImportBox(t.Context(), "target", archive)
-			if scenario == "lookup-error" || scenario == "import-error" {
+			var err error
+			mismatch := strings.HasSuffix(scenario, "-mismatch")
+			if withPolicy {
+				p := &dto.OutboundNetworkPolicy{Mode: "enabled", DenyNet: []string{"blocked.org"}}
+				if mismatch {
+					p.DenyNet = []string{"different.org"}
+				}
+				err = client.ImportWithPolicy(t.Context(), "target", archive, p)
+			} else {
+				err = client.ImportBox(t.Context(), "target", archive)
+			}
+			if mismatch && (err == nil || !strings.Contains(err.Error(), "migration target policy mismatch")) {
+				t.Fatalf("missing mismatch error: %v", err)
+			}
+			if scenario == "lookup-error" || scenario == "import-error" || mismatch {
 				if err == nil || client.boxes["target"] != nil {
 					t.Fatalf("failed import cached a box: %v", err)
 				}
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			if scenario == "success" && (client.boxes["target"] == nil || client.boxes["target"].ID() != "accepted") {
+			if (scenario == "success" || scenario == "new-match") && (client.boxes["target"] == nil || client.boxes["target"].ID() != "accepted") {
 				t.Fatal("accepted native handle was not cached")
 			}
 			wantImports := int32(1)
-			if scenario == "already-present" || scenario == "lookup-error" {
+			if scenario == "already-present" || scenario == "lookup-error" || existing {
 				wantImports = 0
 			}
 			if got := imports.Load(); got != wantImports {
@@ -344,6 +366,13 @@ func TestCheckpointNativeAdapterImport(t *testing.T) {
 			}
 			if len(client.boxes) != 0 {
 				t.Fatal("unpublished candidate entered the public cache")
+			}
+			if err := client.Shutdown(t.Context(), 0); err != nil {
+				t.Fatal(err)
+			}
+			_, err = native.Import(t.Context(), source, map[string]string{"BOXLITE_BOX_ID": "target"}, "checkpoint-test")
+			if !sdk.IsStopped(err) {
+				t.Fatalf("restore after shutdown: %v", err)
 			}
 		})
 	}

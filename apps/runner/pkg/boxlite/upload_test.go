@@ -234,9 +234,9 @@ func TestPrepareFileUploadRejectsFetchErrorAndShutdown(t *testing.T) {
 	t.Run("closed admissions rejects without registering", func(t *testing.T) {
 		bx := &sdk.Box{}
 		client := &Client{
-			homeDir:                t.TempDir(),
-			boxes:                  map[string]*sdk.Box{"box-1": bx},
-			uploadAdmissionsClosed: true,
+			homeDir:          t.TempDir(),
+			boxes:            map[string]*sdk.Box{"box-1": bx},
+			admissionsClosed: true,
 			uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
 				return bx, nil
 			},
@@ -305,18 +305,18 @@ func TestUploadContextCanceledOnLifecycleAndShutdown(t *testing.T) {
 		}
 	})
 
-	t.Run("closeUploadAdmissionsLocked cancels all and closes admissions", func(t *testing.T) {
+	t.Run("sealAdmissionsLocked cancels all and closes admissions", func(t *testing.T) {
 		client, _, ctx1, ctx2 := newClientWithCancels(t)
 
 		client.mu.Lock()
-		client.closeUploadAdmissionsLocked()
+		client.sealAdmissionsLocked()
 		client.mu.Unlock()
 
 		if !errors.Is(ctx1.Err(), context.Canceled) || !errors.Is(ctx2.Err(), context.Canceled) {
 			t.Fatalf("all upload contexts must be canceled on close")
 		}
-		if !client.uploadAdmissionsClosed {
-			t.Fatalf("uploadAdmissionsClosed must be set")
+		if !client.admissionsClosed {
+			t.Fatalf("admissionsClosed must be set")
 		}
 		if len(client.uploadCancels) != 0 {
 			t.Fatalf("all uploadCancels must be removed, got %d", len(client.uploadCancels))
@@ -621,8 +621,8 @@ func TestPrepareFileUploadSerializesWithCheckpointOperations(t *testing.T) {
 func TestPrepareFileUploadRejectsClosedAdmissionsWithoutFetching(t *testing.T) {
 	var fetches atomic.Int32
 	client := &Client{
-		homeDir:                t.TempDir(),
-		uploadAdmissionsClosed: true,
+		homeDir:          t.TempDir(),
+		admissionsClosed: true,
 		uploadBoxFetcher: func(context.Context, string) (*sdk.Box, error) {
 			fetches.Add(1)
 			return &sdk.Box{}, nil
@@ -896,7 +896,7 @@ func TestPrepareFileUploadRejectsShutdownAfterCheckpointLockWait(t *testing.T) {
 		}
 
 		client.mu.Lock()
-		client.uploadAdmissionsClosed = true
+		client.admissionsClosed = true
 		client.mu.Unlock()
 
 		if err := lease.Close(); err != nil {
@@ -906,7 +906,7 @@ func TestPrepareFileUploadRejectsShutdownAfterCheckpointLockWait(t *testing.T) {
 		select {
 		case err := <-errCh:
 			if !sdk.IsStopped(err) {
-				t.Fatalf("PrepareFileUpload after uploadAdmissionsClosed while waiting on checkpoint lock: got %v, want sdk.IsStopped", err)
+				t.Fatalf("PrepareFileUpload after admissionsClosed while waiting on checkpoint lock: got %v, want sdk.IsStopped", err)
 			}
 		case <-time.After(time.Second):
 			t.Fatal("PrepareFileUpload did not finish after checkpoint lock release")

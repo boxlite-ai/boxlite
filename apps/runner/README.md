@@ -11,14 +11,27 @@ before entering the runtime. A duplicate delivery joins the active attempt or
 retries its cached result. Each success report checks the native ID, start time
 and saved policy again, even if the guest has already exited.
 
+The delivery timestamp bounds the claim. A successful acknowledgement
+supplies the reporting timestamp, while execution uses the validated job
+payload. A missing or malformed acknowledgement time keeps the delivery
+deadline, including for cached failures.
+
+Both windows allow ten minutes less five seconds for clock skew. Without a
+valid delivery time the Runner skips the claim. A repeated delivery cannot
+extend a cached result's deadline.
+
+An assignment read can retry once on a transport error, HTTP 429 or a
+server error. A local database error allows one more read, even for
+malformed state. Neither retry repeats a create or start.
+
 A restart loses the in-memory evidence. Recovery reports `extended startup failed`
 for an acknowledged attempt whose outcome it cannot prove, even with a full
 job cache. Inspect the Box before retrying because a failed job can leave a
 running guest.
 
-Inventory starts before reporter setup. The Runner joins every reader it
-started on initialization failure, server failure or shutdown. An admitted
-startup can publish its handle as the Runner waits for it to finish.
+Shutdown stops intake and requests a graceful stop while admitted calls
+finish. A lifecycle request waiting for a Box lock checks admission again
+after acquiring it. Detached guests can keep running.
 
 ```mermaid
 sequenceDiagram
@@ -30,27 +43,22 @@ sequenceDiagram
     W->>C: Register while open under mutex
     C->>R: Execute outside mutex
     S->>M: SIGTERM at t=0, service limit 60s
-    M->>C: Seal under mutex and release
+    M->>M: Stop intake and cancel readers
+    M->>C: Seal admission and register shutdown under mutex
     W->>C: Attempt a late operation
     C-->>W: Reject before SDK entry
     par Last poll, up to 45s from signal
         M->>M: Drain response without execution
-    and Native drain
-        M->>M: Cancel inventory, monitors, metrics and health checks
-        M->>M: Join started loops and pending SDK reads
-        R-->>C: Last admitted call returns
-        C-->>M: Drain complete
-        alt At least one VM second remains
-            M->>R: VM stop for min(25, floor(50 minus elapsed)) seconds
-            Note over M,R: Wait at most 30s within remaining budget before warning
-            R-->>M: Actual completion required even after warning
-        else No budget
-            M->>M: Warn and skip graceful stop
-        end
-        M->>M: HTTP stop up to 5s and cleanup
+    and Runtime stop
+        C->>R: Request VM stop with 25s budget
+        C-->>M: Return on completion or after 30s
+        M->>M: Stop HTTP
     end
+    M->>M: Join readers and cancel SSH watches
+    M->>C: Close
     alt Completion before deadline
-        M->>R: Close only after last user exits
+        R-->>C: Admitted calls and native shutdown complete
+        C->>R: Release handles
     else Operation still blocked at 60s
         S--xM: Forced termination, VM state uncertain
         Note over M,R: Inspect the Box before retrying

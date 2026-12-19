@@ -27,6 +27,10 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 		return checkpoint.CaptureResult{}, err
 	}
 	defer operation.Close()
+	if err := c.admitNative(); err != nil {
+		return checkpoint.CaptureResult{}, err
+	}
+	defer c.nativeCalls.Done()
 	ctx = context.WithoutCancel(ctx)
 	info, err := c.nativeBoxInfo(ctx, boxId)
 	if err != nil {
@@ -66,6 +70,10 @@ func (c *Client) ExportBox(ctx context.Context, boxId, destDir string) (string, 
 		return "", err
 	}
 	defer operation.Close()
+	if err := c.admitNative(); err != nil {
+		return "", err
+	}
+	defer c.nativeCalls.Done()
 	return c.exportBoxWithOptions(context.WithoutCancel(ctx), boxId, destDir, boxlite.ExportOptions{})
 }
 
@@ -106,6 +114,10 @@ func (c *Client) ImportWithPolicy(ctx context.Context, boxId, archivePath string
 		return err
 	}
 	defer operation.Close()
+	if err := c.admitNative(); err != nil {
+		return err
+	}
+	defer c.nativeCalls.Done()
 	ctx = context.WithoutCancel(ctx)
 	present, err := c.boxPresent(ctx, boxId)
 	if err != nil {
@@ -122,6 +134,9 @@ func (c *Client) ImportWithPolicy(ctx context.Context, boxId, archivePath string
 		return nil
 	}
 
+	if err := c.checkAdmissionsOpen(); err != nil {
+		return err
+	}
 	bx, err := c.runtime.Import(ctx, archivePath, boxId)
 	if err != nil {
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)
@@ -129,6 +144,7 @@ func (c *Client) ImportWithPolicy(ctx context.Context, boxId, archivePath string
 	if policy != nil {
 		info, readErr := c.runtime.GetInfo(ctx, bx.ID())
 		if readErr != nil || info == nil || !policy.Matches(info.Network) {
+			bx.Close()
 			return fmt.Errorf("imported migration target policy mismatch")
 		}
 	}

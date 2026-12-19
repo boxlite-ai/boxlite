@@ -130,11 +130,10 @@ func run() int {
 	syncDone := boxSyncService.StartSyncProcess(readCtx)
 	var readers sync.WaitGroup
 	readers.Go(func() { <-syncDone })
-	drainReaders := sync.OnceFunc(func() {
+	defer func() {
 		stopReads()
 		readers.Wait()
-	})
-	defer drainReaders()
+	}()
 
 	var observeCPU func(time.Time, float64)
 	var observeMemory func(context.Context, time.Time, float64)
@@ -343,7 +342,6 @@ func run() int {
 		logger.Error("API server error", "error", err)
 		return 1
 	case <-interruptChannel:
-		stopBy := time.Now().Add(60 * time.Second)
 		stopIntake()
 		// The default poll takes up to 30s. Overlap its drain with VM and HTTP
 		// shutdown and leave headroom inside the unit's 60s stop deadline.
@@ -351,14 +349,10 @@ func run() int {
 		defer cancelDrain()
 		logger.Info("Signal received, shutting down")
 
-		// Gracefully stop all running boxes BEFORE freeing the runtime / killing
-		// the API server. Without this step, the systemd SIGTERM that restarts
-		// this runner would kill libkrun mid-write, leaving boxes that can't
-		// re-boot (the original CL84LvGx7RBE incident).
+		// Submit the stop before joining readers. Deferred cleanup waits
+		// for them and the native shutdown before releasing the runtime.
 		stopReads()
-		boxliteClient.DrainStartups()
-		drainReaders()
-		shutdownVMs(stopBy, boxliteClient.Shutdown, logger)
+		shutdownVMs(boxliteClient.Shutdown, logger)
 
 		apiServer.Stop()
 		select {
@@ -371,20 +365,10 @@ func run() int {
 	}
 }
 
-// Reserve five seconds for HTTP and five for deferred cleanup. Cancelling
-// the SDK wait would let Close destroy the runtime before native completion.
-func shutdownVMs(stopBy time.Time, shutdown func(context.Context, time.Duration) error, logger *slog.Logger) {
-	remaining := time.Until(stopBy) - 10*time.Second
-	timeout := min(25*time.Second, remaining.Truncate(time.Second))
-	if timeout < time.Second {
-		logger.Warn("No graceful VM shutdown budget remains; inspect boxes before retrying")
-		return
-	}
-	warn := time.AfterFunc(min(30*time.Second, remaining), func() {
-		logger.Warn("Waiting for native shutdown; forced termination may leave boxes in an uncertain state")
-	})
-	defer warn.Stop()
-	if err := shutdown(context.Background(), timeout); err != nil {
+func shutdownVMs(shutdown func(context.Context, time.Duration) error, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := shutdown(ctx, 25*time.Second); err != nil {
 		logger.Warn("BoxLite graceful shutdown failed; boxes may be in inconsistent state", "error", err)
 	}
 }

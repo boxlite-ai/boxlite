@@ -501,7 +501,7 @@ pub(crate) struct BoxResponse {
     /// The policy in both directions. A server that predates the field
     /// omits it, which reads as "unknown", not as any particular policy.
     #[serde(default)]
-    pub network: Option<crate::NetworkInfo>,
+    pub network: Option<crate::runtime::types::NetworkInfoWire>,
 }
 
 impl BoxResponse {
@@ -550,7 +550,7 @@ impl BoxResponse {
             // Local host bindings never travel over REST, so a published
             // policy arrives with `published_ports: None`; a server that
             // predates the field leaves the whole thing unknown.
-            network: self.network.clone(),
+            network: self.network.clone().map(Into::into),
             labels: self.labels.clone(),
             auto_stop: self.auto_stop,
             auto_delete: self.auto_delete,

@@ -22,6 +22,7 @@ var (
 )
 
 type jobResult struct {
+	reportBy       time.Time
 	startup        *startupEvidence
 	status         apiclient.JobStatus
 	resultMetadata any

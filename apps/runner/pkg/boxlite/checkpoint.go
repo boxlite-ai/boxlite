@@ -68,6 +68,10 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target string) (*c
 }
 
 func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) error {
+	if err := n.client.admitNative(); err != nil {
+		return err
+	}
+	defer n.client.nativeCalls.Done()
 	n.client.mu.Lock()
 	if active := n.client.uploadCancels[n.target]; active != nil && (active.nativeID == "" || active.nativeID == nativeID) {
 		n.client.cancelFileUploadsLocked(n.target)
@@ -95,7 +99,11 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 	if err != nil {
 		return "", err
 	}
-	bx, err := n.client.runtime.Import(ctx, path, name)
+	if err := n.client.admitNative(); err != nil {
+		return "", err
+	}
+	defer n.client.nativeCalls.Done()
+	bx, err := n.client.runtime.Import(context.WithoutCancel(ctx), path, name)
 	if err != nil {
 		return "", err
 	}

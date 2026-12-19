@@ -10,10 +10,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,6 +30,53 @@ import (
 )
 
 type archiveSource struct{ Path, SHA256, PinnedImage string }
+
+func TestNativeStartupObservationDatabaseRead(t *testing.T) {
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	policy := &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{}, DenyNet: []string{"example.org:443"}}
+	seed := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64), policy)
+	box, err := rt.Import(t.Context(), seed.Path, "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	sql := func(query string) {
+		t.Helper()
+		if output, err := exec.Command("sqlite3", filepath.Join(home, "db", "boxlite.db"), query).CombinedOutput(); err != nil {
+			t.Fatalf("test state: %v %s", err, output)
+		}
+	}
+	sql("CREATE TABLE original AS SELECT id,json FROM box_state")
+	for _, repair := range []bool{false, true} {
+		sql("UPDATE box_state SET json = 'invalid'")
+		calls := 0
+		_, obs := dto.ObserveStartup(t.Context(), policy)
+		err := obs.Before(t.Context(), observedRead(func(ctx context.Context) (*sdk.BoxInfo, error) {
+			calls++
+			info, err := box.Info(ctx)
+			if calls == 1 || !repair {
+				var native *sdk.Error
+				if !errors.As(err, &native) || native.Code != sdk.ErrDatabase {
+					t.Fatalf("native database error: %v", err)
+				}
+				if repair {
+					sql("UPDATE box_state SET json = (SELECT json FROM original WHERE original.id=box_state.id)")
+				}
+			} else if err != nil || info.ID != box.ID() {
+				t.Fatalf("identity after repair: %v %v", info, err)
+			}
+			return info, err
+		}))
+		if calls != 2 || (err == nil) != repair {
+			t.Errorf("repair=%v reads=%d err=%v", repair, calls, err)
+		}
+	}
+}
 
 func checkpointDigest(data []byte) string {
 	digest := sha256.Sum256(data)
@@ -105,8 +154,9 @@ func checkpointSourceFixture(t *testing.T, image string, policy *dto.OutboundNet
 }
 
 type nativeArchiveStore struct {
-	data      []byte
-	downloads int
+	data       []byte
+	downloads  int
+	onDownload func()
 }
 
 func (s *nativeArchiveStore) Upload(context.Context, string, string) error {
@@ -117,6 +167,9 @@ func (s *nativeArchiveStore) Remove(context.Context, string) error {
 }
 func (s *nativeArchiveStore) Download(_ context.Context, _ string, path string) error {
 	s.downloads++
+	if s.onDownload != nil {
+		s.onDownload()
+	}
 	return os.WriteFile(path, s.data, 0600)
 }
 
@@ -128,7 +181,7 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 	if _, err := config.GetConfig(); err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"corrupt", "ordinary", "denied", "port"} {
+	for _, scenario := range []string{"corrupt", "ordinary", "denied", "port", "sealed-download"} {
 		t.Run(scenario, func(t *testing.T) {
 			corrupt := scenario == "corrupt"
 			var policy *dto.OutboundNetworkPolicy
@@ -209,6 +262,24 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 				t.Fatal(err)
 			}
 			request := checkpoint.RestoreRequest{Outbound: policy, OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover", Archive: artifact, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}}
+			if scenario == "sealed-download" {
+				store.onDownload = func() {
+					client.mu.Lock()
+					defer client.mu.Unlock()
+					client.sealAdmissionsLocked()
+				}
+				_, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
+				if !sdk.IsStopped(err) || store.downloads != 1 {
+					t.Errorf("expected stopped during download, got %v after %d downloads", err, store.downloads)
+				}
+				if _, err := rt.GetInfo(ctx, "checkpoint-"+request.OperationID); !sdk.IsNotFound(err) {
+					t.Errorf("candidate created after shutdown: %v", err)
+				}
+				if info, err := rt.GetInfo(ctx, target); err != nil || info.ID != originalID {
+					t.Errorf("predecessor changed: %#v %v", info, err)
+				}
+				return
+			}
 			result, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
 			if corrupt {
 				if err == nil {

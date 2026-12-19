@@ -326,6 +326,39 @@ fn litebox_from_rest(rest_box: Arc<RestBox>) -> LiteBox {
 }
 
 impl<S> crate::CreateBoxOptions<S> {
+    fn verify_outbound_reuse(&self, name: &str, response: &BoxResponse) -> BoxliteResult<()> {
+        let requested = self.outbound_config();
+        if requested.deny_net.is_none()
+            && !requested.needs_extended_storage()
+            && requested.allow_net.len() <= 10
+        {
+            return Ok(());
+        }
+        let expected = requested.for_storage();
+        let matches = response.network.as_ref().is_some_and(|network| {
+            // Compatibility defaults do not prove which mode the server saved.
+            if !network.has_outbound_mode() {
+                return false;
+            }
+            let saved = crate::NetworkInfo::from(network.clone()).outbound;
+            // An unmarked historical port rule can have different semantics.
+            saved.mode == expected.mode
+                && saved.allow_net == expected.allow_net
+                && (saved.deny_net == expected.deny_net
+                    || (expected.deny_net.is_none() && saved.deny_net.as_deref() == Some(&[])))
+        });
+        if !matches
+            || response.name.as_deref() != Some(name)
+            || response.box_id == name
+            || crate::runtime::id::BoxID::parse(&response.box_id).is_none()
+        {
+            return Err(BoxliteError::Unsupported(format!(
+                "cannot verify outbound policy for existing box {name:?}"
+            )));
+        }
+        Ok(())
+    }
+
     /// The remote sibling of [`BoxOptions::sanitize`]: check these options
     /// against what a REST server accepts from a client, before any network I/O.
     ///
@@ -571,21 +604,7 @@ impl RuntimeBackend for RestRuntime {
                             options.advanced.privileged
                         )));
                     }
-                    if let Some(requested) = &options.deny_net {
-                        let saved = response
-                            .network
-                            .as_ref()
-                            .and_then(|n| n.outbound.deny_net.as_ref());
-                        if response.name.as_ref() != Some(box_name)
-                            || response.box_id.is_empty()
-                            || response.box_id == *box_name
-                            || saved != Some(requested)
-                        {
-                            return Err(BoxliteError::Unsupported(format!(
-                                "cannot verify deny_net for existing box {box_name:?}"
-                            )));
-                        }
-                    }
+                    options.verify_outbound_reuse(box_name, &response)?;
                     let info = response.to_box_info()?;
                     let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
                     return Ok((litebox_from_rest(rest_box), false));
@@ -2424,6 +2443,124 @@ mod tests {
         );
         let body: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
         assert_eq!(body["advanced"], serde_json::json!({"privileged": true}));
+    }
+
+    #[tokio::test]
+    async fn named_reuse_checks_extended_allows_without_mutating() {
+        use crate::runtime::options::NetworkSpec;
+        use serde_json::json;
+
+        let rules: Vec<_> = (0..11).map(|i| format!("host{i}.example.com")).collect();
+        let port = vec!["example.com:443".to_string()];
+        let ipv6 = vec!["2001:db8::1".to_string()];
+        let mut mismatches = Vec::new();
+        for (allow_net, saved, expected) in [
+            (
+                port.clone(),
+                json!({"mode":"enabled","allow_net":port,"deny_net":[]}),
+                true,
+            ),
+            (
+                port.clone(),
+                json!({"mode":"enabled","allow_net":port}),
+                false,
+            ),
+            (port.clone(), json!({"mode":"enabled"}), false),
+            (
+                port.clone(),
+                json!({"mode":"disabled","allow_net":port,"deny_net":[]}),
+                false,
+            ),
+            (
+                ipv6.clone(),
+                json!({"mode":"enabled","allow_net":ipv6,"deny_net":[]}),
+                true,
+            ),
+            (
+                ipv6,
+                json!({"mode":"enabled","allow_net":["2001:db8::2"],"deny_net":[]}),
+                false,
+            ),
+            (rules[..10].to_vec(), json!({"mode":"enabled"}), true),
+            (
+                rules.clone(),
+                json!({"mode":"enabled","allow_net":rules}),
+                true,
+            ),
+            (
+                rules.clone(),
+                json!({"mode":"enabled","allow_net":rules[..10]}),
+                false,
+            ),
+            (
+                rules.clone(),
+                json!({"mode":"enabled","allow_net":rules.iter().rev().collect::<Vec<_>>()}),
+                false,
+            ),
+        ] {
+            let mut body: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
+            body["privileged"] = false.into();
+            body["network"] = json!({"outbound":saved});
+            let opts = BoxOptions {
+                network: NetworkSpec::Enabled { allow_net },
+                ..Default::default()
+            };
+            if named_reuse_matches(opts, body).await != expected {
+                mismatches.push(saved);
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "unexpected reuse results for {mismatches:?}"
+        );
+    }
+
+    async fn named_reuse_matches(opts: BoxOptions, body: serde_json::Value) -> bool {
+        let (port, server) = json_server(vec![Box::leak(body.to_string().into_boxed_str())]).await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+        let result =
+            RuntimeBackend::get_or_create(&runtime, opts.into_entries(), Some("named".into()))
+                .await;
+        assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
+        match result {
+            Ok((_, false)) => true,
+            Err(BoxliteError::Unsupported(_)) => false,
+            Err(error) => panic!("unexpected error: {error}"),
+            Ok((_, true)) => panic!("created a Box during reuse"),
+        }
+    }
+
+    #[tokio::test]
+    async fn named_reuse_needs_an_observed_outbound_mode() {
+        use serde_json::json;
+        for network in [
+            json!({}),
+            json!({"inbound":{"mode":"enabled"}}),
+            json!({"allow_net":[]}),
+            json!({"outbound":null}),
+        ] {
+            let mut body: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
+            body["privileged"] = false.into();
+            body["network"] = network;
+            let opts = BoxOptions {
+                deny_net: Some(vec![]),
+                ..Default::default()
+            };
+            assert!(!named_reuse_matches(opts, body).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn named_reuse_accepts_omitted_empty_denials_only_for_plain_rules() {
+        let mut body: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
+        body["privileged"] = false.into();
+        body["network"] = serde_json::json!({"outbound":{"mode":"enabled"}});
+        let opts = BoxOptions {
+            deny_net: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(named_reuse_matches(opts, body).await);
     }
 
     #[tokio::test]

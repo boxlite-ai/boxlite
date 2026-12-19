@@ -19,7 +19,7 @@ type uploadCancel struct {
 // PrepareFileUpload resolves the current box handle while serialized with
 // checkpoint and lifecycle operations and returns a per-box upload context.
 func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box, context.Context, error) {
-	if err := c.checkUploadAdmissionsOpen(); err != nil {
+	if err := c.checkAdmissionsOpen(); err != nil {
 		return nil, nil, err
 	}
 	operation, err := c.lockCheckpointTarget(ctx, boxID)
@@ -27,7 +27,7 @@ func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box,
 		return nil, nil, err
 	}
 	defer operation.Close()
-	if err := c.checkUploadAdmissionsOpen(); err != nil {
+	if err := c.checkAdmissionsOpen(); err != nil {
 		return nil, nil, err
 	}
 	var nativeID string
@@ -55,7 +55,7 @@ func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box,
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.uploadAdmissionsClosed {
+	if c.admissionsClosed {
 		return nil, nil, &sdk.Error{Code: sdk.ErrStopped, Message: "runner is shutting down"}
 	}
 	if existing := c.uploadCancels[boxID]; existing != nil && existing.ctx.Err() == nil {
@@ -76,9 +76,9 @@ func (c *Client) PrepareFileUpload(ctx context.Context, boxID string) (*sdk.Box,
 	return box, live, nil
 }
 
-func (c *Client) checkUploadAdmissionsOpen() error {
+func (c *Client) checkAdmissionsOpen() error {
 	c.mu.RLock()
-	closed := c.uploadAdmissionsClosed
+	closed := c.admissionsClosed
 	c.mu.RUnlock()
 	if closed {
 		return &sdk.Error{Code: sdk.ErrStopped, Message: "runner is shutting down"}
@@ -86,8 +86,11 @@ func (c *Client) checkUploadAdmissionsOpen() error {
 	return nil
 }
 
-func (c *Client) closeUploadAdmissionsLocked() {
-	c.uploadAdmissionsClosed = true
+func (c *Client) sealAdmissionsLocked() {
+	c.admissionsClosed = true
+	if c.stopWatch != nil {
+		c.stopWatch()
+	}
 	for boxID := range c.uploadCancels {
 		c.cancelFileUploadsLocked(boxID)
 	}

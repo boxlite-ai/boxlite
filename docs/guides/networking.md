@@ -153,6 +153,15 @@ Use `network.outbound.deny_net` on REST creation and `deny_net` alongside
 `mode` and `allow_net` on PUT. Read the current lists from Box details.
 Send `[]` to clear denials explicitly.
 
+The Rust REST client checks a named Box before reusing it when you supply
+`deny_net`, ports, IPv6 rules or more than ten allows. The name, Box ID,
+mode and ordered rules must identify a matching policy. For example, an
+unrestricted Box cannot satisfy a request for only `api.example.com:443`.
+
+An empty denial list can be omitted for plain rules. A saved port or IPv6
+rule needs the explicit marker to distinguish it from historical rules.
+If verification fails, `get_or_create` returns an error and leaves the Box unchanged.
+
 Dashboard versions that read only the allowlist can label a deny-only
 Box unrestricted. Check the REST response before editing. The reference
 server rejects extended rules, and Python and Node clients that expose

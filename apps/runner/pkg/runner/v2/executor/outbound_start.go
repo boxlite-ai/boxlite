@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -50,20 +51,46 @@ func (e *Executor) savedStartup(ctx context.Context, id string, p *dto.OutboundN
 	if !ok {
 		return nil, fmt.Errorf("missing native policy reader")
 	}
-	info, err := reader.SavedBoxInfo(ctx, id)
+	info, err := dto.ReadStartupInfo(ctx, func(readCtx context.Context) (*sdk.BoxInfo, error) {
+		return reader.SavedBoxInfo(readCtx, id)
+	})
 	if err != nil || info == nil || !p.Matches(info.Network) {
 		return nil, fmt.Errorf("cannot confirm saved outbound policy")
 	}
 	return info, nil
 }
 
-func (e *Executor) currentStartup(ctx context.Context, id string, proof *startupEvidence) (*api.Job, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	job, response, err := e.client.JobsAPI.GetJob(ctx, id).Capabilities(strings.Join(dto.CompiledCapabilities(), ",")).Execute()
-	if response != nil && response.Body != nil {
-		response.Body.Close()
+func (e *Executor) readAssignment(ctx context.Context, id string) (*api.Job, error) {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		job, response, err := e.client.JobsAPI.GetJob(requestCtx, id).Capabilities(strings.Join(dto.CompiledCapabilities(), ",")).Execute()
+		cancel()
+		if response != nil && response.Body != nil {
+			response.Body.Close()
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil || attempt != 0 || (response != nil && response.StatusCode != http.StatusTooManyRequests && response.StatusCode < 500) {
+			return job, err
+		}
+		delay := jobStatusRetryDelay(response, time.Second)
+		if until, ok := ctx.Deadline(); ok && time.Until(until) <= delay {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
 	}
+}
+
+func (e *Executor) currentStartup(ctx context.Context, id string, proof *startupEvidence) (*api.Job, error) {
+	job, err := e.readAssignment(ctx, id)
 	if err != nil || job == nil || job.Id != id || job.Type != proof.kind || job.ResourceId != proof.box || job.ResourceType != "BOX" {
 		return nil, fmt.Errorf("cannot confirm job ownership")
 	}
@@ -80,22 +107,36 @@ func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.Outbound
 	unlock := e.lockBox(job.ResourceId)
 	defer unlock()
 	reason := "extended startup failed"
-	failed := &jobResult{status: api.JOBSTATUS_FAILED, errorMessage: &reason}
+	deadline := jobDeadline(job)
+	if deadline.IsZero() || !time.Now().Before(deadline) {
+		return nil
+	}
+	failed := &jobResult{status: api.JOBSTATUS_FAILED, errorMessage: &reason, reportBy: deadline}
 	if ctx.Value(startupRecoveryKey{}) == true {
 		// Recovery only lists acknowledged attempts. A running guest cannot
 		// tell us whether this particular attempt succeeded.
 		return failed
 	}
 	proof := &startupEvidence{box: job.ResourceId, kind: job.Type, policy: policyDigest(p)}
-	claimCtx := e.reportCtx
-	if updated, err := time.Parse(time.RFC3339Nano, job.GetUpdatedAt()); err == nil {
-		var cancel context.CancelFunc
-		claimCtx, cancel = context.WithDeadline(claimCtx, updated.Add(10*time.Minute-5*time.Second))
-		defer cancel()
+	claimCtx, cancel := context.WithDeadline(e.reportCtx, deadline)
+	defer cancel()
+	stopClaim := context.AfterFunc(ctx, cancel)
+	defer stopClaim()
+	if ctx.Err() != nil {
+		return nil
 	}
 	current, err := e.currentStartup(claimCtx, job.Id, proof)
-	if err != nil || e.updateJobStatus(claimCtx, job, &jobResult{status: api.JOBSTATUS_IN_PROGRESS}) != nil {
+	claim := &jobResult{status: api.JOBSTATUS_IN_PROGRESS, reportBy: deadline}
+	if err != nil || e.updateJobStatus(claimCtx, job, claim) != nil || claimCtx.Err() != nil {
 		return nil
+	}
+	failed.reportBy = claim.reportBy
+	ctx, end := context.WithDeadline(ctx, claim.reportBy)
+	defer end()
+	stop := context.AfterFunc(e.reportCtx, end)
+	defer stop()
+	if ctx.Err() != nil || e.reportCtx.Err() != nil {
+		return failed
 	}
 	ctx, observation := dto.ObserveStartup(ctx, p)
 	if job.Type == api.JOBTYPE_START_BOX {
@@ -113,7 +154,7 @@ func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.Outbound
 		return failed
 	}
 	proof.nativeID, proof.startedAt = info.ID, info.StartedAt
-	return &jobResult{status: api.JOBSTATUS_COMPLETED, resultMetadata: result, startup: proof}
+	return &jobResult{status: api.JOBSTATUS_COMPLETED, resultMetadata: result, startup: proof, reportBy: claim.reportBy}
 }
 
 func (e *Executor) confirmStartup(ctx context.Context, id string, proof *startupEvidence) error {

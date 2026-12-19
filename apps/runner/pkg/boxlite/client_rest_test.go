@@ -203,6 +203,48 @@ func TestRunnerClientCopy(t *testing.T) {
 	}
 }
 
+func TestStartupReadAdoptedBox(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprint(changed), func(t *testing.T) {
+			var reads, starts atomic.Int32
+			c := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				id := "native"
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/boxes/public":
+					switch reads.Add(1) {
+					case 2:
+						w.WriteHeader(http.StatusInternalServerError)
+						io.WriteString(w, `{"error":{"code":"database_error","message":"state unreadable"}}`)
+						return
+					case 3:
+						if changed {
+							id = "replacement"
+						}
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/boxes/native/start":
+					starts.Add(1)
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/boxes/native":
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+					return
+				}
+				fmt.Fprintf(w, `{"box_id":%q,"name":"public","privileged":false,"network":{"outbound":{"mode":"enabled","deny_net":["example.org:443"]}},"status":"stopped","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine","cpus":1,"memory_mib":256}`, id)
+			})
+			enabled := true
+			_, _, err := c.Create(t.Context(), dto.CreateBoxDTO{Id: "public", Image: "alpine", OutboundEnabled: &enabled, OutboundDenyNet: []string{"example.org:443"}})
+			want := int32(1)
+			if changed {
+				want = 0
+			}
+			if reads.Load() != 3 || starts.Load() != want || (err != nil) != changed {
+				t.Fatalf("reads=%d starts=%d err=%v", reads.Load(), starts.Load(), err)
+			}
+		})
+	}
+}
+
 func TestRunnerClientCreateOptionsAndFailedStart(t *testing.T) {
 	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	ctx := propagation.TraceContext{}.Extract(t.Context(), propagation.MapCarrier{"traceparent": parent, "tracestate": "tenant=test"})
