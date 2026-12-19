@@ -525,6 +525,7 @@ mod tests {
             unmount,
         )
         .unwrap_err();
+        eprintln!("ROLLBACK_ERROR={error:?}");
         assert!(error.to_string().contains("missing"));
         assert!(
             !target.join("file").exists(),
