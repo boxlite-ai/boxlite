@@ -23,6 +23,7 @@ pub mod cache;
 pub mod config_matrix;
 pub mod fault_injection;
 pub mod home;
+pub mod outbound;
 pub mod registry;
 pub mod sync_point;
 

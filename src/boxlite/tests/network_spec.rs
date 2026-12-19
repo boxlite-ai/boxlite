@@ -1,6 +1,8 @@
 //! Tests for NetworkSpec behavior.
 
 mod common;
+#[path = "network_spec/outbound.rs"]
+mod outbound;
 
 use boxlite::BoxCommand;
 use boxlite::net::constants::{HOST_HOSTNAME, HOST_IP};
@@ -908,6 +910,113 @@ async fn host_alias_reaches_host_loopback_service() {
 
     server.join().unwrap();
     litebox.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn outbound_port_denies_survive_restart_clone_and_disk_import() {
+    use boxlite::runtime::options::OutboundNetworkConfig;
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let datagrams = UdpSocket::bind(listener.local_addr().unwrap()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    datagrams.set_nonblocking(true).unwrap();
+    let rule = format!("{HOST_IP}:{port}");
+    let options = BoxOptions {
+        network: NetworkSpec::Enabled {
+            allow_net: vec![HOST_IP.into()],
+        },
+        deny_net: Some(vec![rule.clone()]),
+        ..common::alpine_opts()
+    };
+    let source = runtime
+        .create(options, Some("policy-source".into()))
+        .await
+        .unwrap();
+    source.start().await.unwrap();
+    let probe = async |bx: &boxlite::LiteBox, allowed: bool| {
+        let tcp = run_stdout(bx, "sh", &["-c", &nc_tcp_command(HOST_IP, port)]).await;
+        let udp = run_stdout(bx, "sh", &["-c", &nc_udp_command(HOST_IP, port)]).await;
+        assert_udp_probe_ran(&udp);
+        let mut buf = [0; 128];
+        if allowed {
+            assert!(tcp.contains("TCP_PROBE_EXIT:0"), "{tcp}");
+            listener.accept().expect("allow TCP to host");
+            let n = datagrams.recv(&mut buf).expect("allow UDP to host");
+            assert_eq!(&buf[..n], UDP_PROBE_MARKER.as_bytes());
+        } else {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                datagrams.recv(&mut buf).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let (other, server) = start_host_http_server("allowed-neighbor");
+            let command = wget_url_command(&format!("http://{HOST_IP}:{other}/"));
+            let response = run_stdout(bx, "sh", &["-c", &command]).await;
+            assert!(response.contains("allowed-neighbor"), "{response}");
+            server.join().unwrap();
+        }
+    };
+    probe(&source, false).await;
+    assert!(
+        source
+            .network()
+            .update_outbound(Default::default())
+            .await
+            .is_err()
+    );
+    source
+        .network()
+        .update_outbound(OutboundNetworkConfig {
+            allow_net: vec![rule.clone()],
+            deny_net: Some(vec![]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    probe(&source, true).await;
+    let info = source.info().await.unwrap().network.unwrap().outbound;
+    assert_eq!(
+        serde_json::to_value(info).unwrap()["deny_net"],
+        serde_json::json!([])
+    );
+    let deny = vec![rule, "192.0.2.0/24".into()];
+    source
+        .network()
+        .update_outbound(OutboundNetworkConfig {
+            deny_net: Some(deny.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    probe(&source, false).await;
+    source.stop().await.unwrap();
+    drop(source);
+    let source = runtime.get("policy-source").await.unwrap().unwrap();
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let archive = source.export(Default::default(), dir.path()).await.unwrap();
+    let imported = runtime
+        .import_box(archive, Some("policy-import".into()))
+        .await
+        .unwrap();
+    for bx in [source, clone, imported] {
+        bx.start().await.unwrap();
+        let policy = bx.info().await.unwrap().network.unwrap().outbound;
+        assert_eq!(policy.deny_net.as_ref(), Some(&deny));
+        assert!(policy.allow_net.is_empty());
+        probe(&bx, false).await;
+        bx.stop().await.unwrap();
+    }
 }
 
 /// Resolution and egress are separate policies: the built-in DNS record is

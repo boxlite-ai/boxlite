@@ -67,6 +67,8 @@ struct InspectNetworkDirectionPresenter {
     mode: NetworkMode,
     #[serde(rename = "AllowNet")]
     allow_net: Vec<String>,
+    #[serde(rename = "DenyNet", skip_serializing_if = "Option::is_none")]
+    deny_net: Option<Vec<String>>,
 }
 
 impl From<&NetworkInfo> for InspectNetworkPresenter {
@@ -75,10 +77,12 @@ impl From<&NetworkInfo> for InspectNetworkPresenter {
             outbound: InspectNetworkDirectionPresenter {
                 mode: network.outbound.mode.clone(),
                 allow_net: network.outbound.allow_net.clone(),
+                deny_net: network.outbound.deny_net.clone(),
             },
             inbound: InspectNetworkDirectionPresenter {
                 mode: network.inbound.mode.clone(),
                 allow_net: network.inbound.allow_net.clone(),
+                deny_net: None,
             },
         }
     }
@@ -346,6 +350,7 @@ mod tests {
         let mut info = inspect_info(None);
         info.network = Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: Some(vec!["[2001:db8::1]:443".into()]),
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.openai.com".into()],
             },
@@ -360,7 +365,7 @@ mod tests {
         assert_eq!(
             value["Network"],
             serde_json::json!({
-                "Outbound": { "Mode": "enabled", "AllowNet": ["api.openai.com"] },
+                "Outbound": { "Mode": "enabled", "AllowNet": ["api.openai.com"], "DenyNet": ["[2001:db8::1]:443"] },
                 "Inbound": { "Mode": "enabled", "AllowNet": [] },
             })
         );

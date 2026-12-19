@@ -1583,6 +1583,7 @@ impl NetworkFlags {
             None => NetworkMode::Disabled,
         };
         opts.network = NetworkSpec::try_from(OutboundNetworkConfig {
+            deny_net: None,
             mode,
             allow_net: self.allow_net.clone(),
         })?;

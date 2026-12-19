@@ -63,7 +63,7 @@ impl BoxImpl {
     }
 
     pub(super) async fn apply_outbound(&self, policy: OutboundNetworkConfig) -> BoxliteResult<()> {
-        policy.validate()?;
+        policy.validate_write()?;
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
@@ -95,21 +95,44 @@ impl BoxImpl {
             Err(BoxliteError::Network(message)) if message == crate::net::NIC_UNCERTAIN => None,
             Err(error) => return Err(error),
         };
+        let saved_denies = current.outbound_policy.as_ref().map_or_else(
+            || {
+                self.config
+                    .options
+                    .deny_net
+                    .as_ref()
+                    .is_some_and(|d| !d.is_empty())
+            },
+            OutboundNetworkConfig::has_denies,
+        );
+        if policy.deny_net.is_none()
+            && (saved_denies
+                || previous
+                    .as_ref()
+                    .is_none_or(OutboundNetworkConfig::has_denies))
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "specify deny_net to replace the outbound policy".into(),
+            ));
+        }
+        // Keep both the Box admission and its Runtime home lock until the
+        // last write finishes, even if the caller drops the update future.
+        let ownership = (guard, self.runtime.clone());
         let state = self.state.clone();
         #[cfg(test)]
         let pause = self.outbound_before_persist.clone();
 
-        // Cancellation detaches the caller. The writer retains admission through any rollback.
         tokio::spawn(async move {
             backend.set_outbound(&policy).await?;
+            let policy = policy.for_storage();
             #[cfg(test)]
             if let Some(barrier) = pause {
                 barrier.wait().await;
                 barrier.wait().await;
             }
-            let (result, policy, _guard) = tokio::task::spawn_blocking(move || {
+            let (result, policy, _ownership) = tokio::task::spawn_blocking(move || {
                 let result = store.persist_outbound(&id, &policy, &current, control.as_deref());
-                (result, policy, guard)
+                (result, policy, ownership)
             })
             .await
             .map_err(|error| {
@@ -121,10 +144,15 @@ impl BoxImpl {
                     Ok(())
                 }
                 Err(SaveError::NotApplied(error)) => {
-                    if let Some(prior) = previous.filter(|p| p.validate().is_ok())
-                        && backend.set_outbound(&prior).await.is_ok()
-                    {
-                        return Err(error);
+                    if let Some(mut prior) = previous.filter(|p| {
+                        p.validate().is_ok() && (p.deny_net.is_some() || p.valid_legacy())
+                    }) {
+                        if policy.has_denies() {
+                            prior.deny_net.get_or_insert_default();
+                        }
+                        if backend.set_outbound(&prior).await.is_ok() {
+                            return Err(error);
+                        }
                     }
                     Err(BoxliteError::InvalidState(format!(
                         "outbound persistence failed ({error}); live policy is uncertain"

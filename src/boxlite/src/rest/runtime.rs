@@ -347,6 +347,11 @@ impl<S> crate::CreateBoxOptions<S> {
     /// types (`CreateBoxRequest::from_options`), in `boxlite serve`
     /// (`src/cli/src/commands/serve/types.rs`), and in the spec.
     fn sanitize_remote(&self) -> BoxliteResult<()> {
+        if self.deny_net.is_some() || self.outbound_config().needs_extended_storage() {
+            return Err(BoxliteError::Unsupported(
+                "extended outbound rules require a local runtime".into(),
+            ));
+        }
         // The server validates CPU quota support on its execution host.
         self.cpu_count()?;
         self.advanced.validate_privileged_capability_conflict()?;
@@ -2522,6 +2527,19 @@ mod tests {
         assert!(matches!(
             options.sanitize_remote(),
             Err(BoxliteError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn outbound_create_rejects_extended_rules_before_rest_dispatch() {
+        let runtime = RestRuntime::new(&BoxliteRestOptions::new("http://localhost:1")).unwrap();
+        let options = BoxOptions {
+            deny_net: Some(vec!["example.com".into()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            RuntimeBackend::create(&runtime, options.into_entries(), None).await,
+            Err(BoxliteError::Unsupported(_))
         ));
     }
 

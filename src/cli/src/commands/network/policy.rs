@@ -27,6 +27,7 @@ pub struct OutboundArgs {
 impl OutboundArgs {
     fn config(&self) -> Result<OutboundNetworkConfig> {
         let config = OutboundNetworkConfig {
+            deny_net: None,
             mode: self.access.mode.parse::<NetworkMode>()?,
             allow_net: self.allow_net.clone(),
         };

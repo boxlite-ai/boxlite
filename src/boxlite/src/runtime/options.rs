@@ -407,6 +407,13 @@ pub struct CreateBoxOptions<S = SecretBindings> {
     /// dropping them.
     pub mounts: Vec<MountSpec>,
     pub network: NetworkSpec,
+    /// Destination exclusions for local egress. An empty list clears all exclusions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_rules"
+    )]
+    pub deny_net: Option<Vec<String>>,
     /// Inbound reachability of the services this box exposes. A sibling of
     /// `network` rather than a field inside it: the two directions are
     /// independent, and `network` keeps its pre-split meaning (egress
@@ -754,6 +761,7 @@ impl<S> CreateBoxOptions<S> {
             volumes: Vec::new(),
             mounts: Vec::new(),
             network: NetworkSpec::default(),
+            deny_net: None,
             inbound_network: NetworkSpec::disabled(),
             ports: Vec::new(),
             auto_remove: default_auto_remove(),
@@ -783,6 +791,7 @@ impl<S> CreateBoxOptions<S> {
                 volumes: self.volumes,
                 mounts: self.mounts,
                 network: self.network,
+                deny_net: self.deny_net,
                 inbound_network: self.inbound_network,
                 ports: self.ports,
                 auto_remove: self.auto_remove,
@@ -807,6 +816,12 @@ impl<S> CreateBoxOptions<S> {
     {
         let (mut options, entries) = self.split_secrets();
         options.secrets = entries.into();
+        if matches!(&options.network, NetworkSpec::Enabled { allow_net } if has_extended_allow(allow_net))
+        {
+            options.deny_net.get_or_insert_default();
+        } else if options.deny_net.as_ref().is_some_and(Vec::is_empty) {
+            options.deny_net = None;
+        }
         options
     }
 
@@ -862,7 +877,14 @@ impl<S> CreateBoxOptions<S> {
     /// boxes and archives saved by older releases usable.
     pub(crate) fn sanitize_create(&self) -> BoxliteResult<()> {
         self.sanitize_common()?;
-        OutboundNetworkConfig::from(&self.network).validate()
+        self.outbound_config().validate_write()
+    }
+
+    pub(crate) fn outbound_config(&self) -> OutboundNetworkConfig {
+        OutboundNetworkConfig {
+            deny_net: self.deny_net.clone(),
+            ..OutboundNetworkConfig::from(&self.network)
+        }
     }
 
     /// Sanitize and validate options.
@@ -1095,6 +1117,9 @@ impl BoxOptions {
 
     /// Validate a persisted box on this host without requiring ingestion sources to remain.
     pub(crate) fn sanitize_persisted(&self) -> BoxliteResult<()> {
+        if self.deny_net.is_some() {
+            self.outbound_config().validate()?;
+        }
         self.validate_local_cpu_support()?;
         self.sanitize_common()?;
 
@@ -1547,38 +1572,145 @@ pub struct OutboundNetworkConfig {
     pub mode: NetworkMode,
     #[serde(default)]
     pub allow_net: Vec<String>,
+    /// Omit only when no existing denial can be lost. Use Some(vec![]) to clear.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_rules"
+    )]
+    pub deny_net: Option<Vec<String>>,
+}
+
+pub(crate) fn present_rules<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    <Vec<String> as serde::Deserialize>::deserialize(d).map(Some)
+}
+
+fn has_extended_allow(rules: &[String]) -> bool {
+    rules.iter().any(|rule| rule.contains(':'))
 }
 
 impl OutboundNetworkConfig {
-    /// Validate a complete replacement before contacting the network backend.
-    pub fn validate(&self) -> boxlite_shared::errors::BoxliteResult<()> {
-        NetworkSpec::try_from(self.clone())?;
-        // Padding is trimmed, not rejected: gvproxy and the cloud API always
-        // accepted it.
-        for rule in &self.allow_net {
-            validate_outbound_rule(rule.trim())?;
+    pub(crate) const WIRE_LIMIT: usize = 64 * 1024;
+
+    /// An ordinary policy may need an explicit clear when restoring it after
+    /// the first denial. This form also bounds the request and saved form.
+    pub(crate) fn validate_write(&self) -> BoxliteResult<()> {
+        self.validate()?;
+        let mut restore = self.clone();
+        restore.deny_net.get_or_insert_default();
+        let bytes =
+            serde_json::to_vec(&restore).map_err(|e| BoxliteError::Internal(e.to_string()))?;
+        if bytes.len() > Self::WIRE_LIMIT {
+            return Err(BoxliteError::InvalidArgument(
+                "outbound policy exceeds 64 KiB including restoration".into(),
+            ));
         }
         Ok(())
     }
+
+    pub fn validate(&self) -> BoxliteResult<()> {
+        self.validate_mode()?;
+        for (field, rules) in [
+            ("allow_net", self.allow_net.as_slice()),
+            ("deny_net", self.deny_net.as_deref().unwrap_or_default()),
+        ] {
+            if rules.len() > 64 {
+                return Err(BoxliteError::InvalidArgument(format!(
+                    "{field} exceeds 64 rules"
+                )));
+            }
+            for rule in rules {
+                if !valid_outbound_rule(rule.trim()) {
+                    return Err(BoxliteError::InvalidArgument(format!(
+                        "invalid {field} rule: {rule:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_mode(&self) -> BoxliteResult<()> {
+        if self.mode == NetworkMode::Disabled && !self.allow_net.is_empty() {
+            return Err(BoxliteError::InvalidArgument(
+                "disabled outbound mode is incompatible with allow_net".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Legacy control evidence was written under a narrower grammar, without
+    // a count limit. It must not acquire new meaning during upgrade.
+    pub(crate) fn valid_legacy(&self) -> bool {
+        self.deny_net.is_none()
+            && self.validate_mode().is_ok()
+            && self.allow_net.iter().all(|rule| {
+                let rule = rule.trim();
+                !rule.contains(':') && valid_outbound_rule(rule)
+            })
+    }
+
+    pub(crate) fn has_denies(&self) -> bool {
+        self.deny_net.as_ref().is_some_and(|list| !list.is_empty())
+    }
+
+    pub(crate) fn needs_extended_storage(&self) -> bool {
+        self.has_denies() || has_extended_allow(&self.allow_net)
+    }
+
+    pub(crate) fn installed_denies(&self) -> Option<&[String]> {
+        self.deny_net
+            .as_deref()
+            .or_else(|| has_extended_allow(&self.allow_net).then_some(&[]))
+    }
+
+    pub(crate) fn for_storage(mut self) -> Self {
+        if self.needs_extended_storage() {
+            self.deny_net.get_or_insert_default();
+        } else {
+            self.deny_net = None;
+        }
+        self
+    }
 }
 
-fn validate_outbound_rule(rule: &str) -> BoxliteResult<()> {
-    let valid = if rule.parse::<std::net::Ipv4Addr>().is_ok() {
-        true
-    } else if let Some((address, prefix)) = rule.split_once('/') {
-        address.parse::<std::net::Ipv4Addr>().is_ok()
-            && !prefix.is_empty()
-            && prefix.bytes().all(|c| c.is_ascii_digit())
-            && prefix.parse::<u8>().is_ok_and(|bits| bits <= 32)
-    } else {
-        valid_outbound_hostname(rule.strip_prefix("*.").unwrap_or(rule))
-    };
-    if !valid {
-        return Err(BoxliteError::InvalidArgument(format!(
-            "invalid allow_net rule: {rule:?}; expected a hostname, wildcard hostname, IPv4 or IPv4 CIDR"
-        )));
+fn valid_outbound_rule(rule: &str) -> bool {
+    if valid_outbound_address(rule) {
+        return true;
     }
-    Ok(())
+    let Some((host, port)) = rule.rsplit_once(':') else {
+        return valid_outbound_hostname(rule.strip_prefix("*.").unwrap_or(rule));
+    };
+    if !port.bytes().all(|b| b.is_ascii_digit()) || !matches!(port.parse::<u16>(), Ok(1..)) {
+        return false;
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip.contains(':') && valid_outbound_address(ip);
+    }
+    !host.contains(':')
+        && (valid_outbound_address(host)
+            || valid_outbound_hostname(host.strip_prefix("*.").unwrap_or(host)))
+}
+
+fn valid_outbound_address(text: &str) -> bool {
+    let Some((ip, prefix)) = text.split_once('/') else {
+        return text.parse::<std::net::IpAddr>().is_ok();
+    };
+    if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(bits) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => bits <= 32,
+        Ok(std::net::IpAddr::V6(addr)) => {
+            bits <= 128 && (addr.to_ipv4_mapped().is_none() || bits >= 96)
+        }
+        Err(_) => false,
+    }
 }
 
 fn valid_outbound_hostname(host: &str) -> bool {
@@ -1596,8 +1728,8 @@ fn valid_outbound_hostname(host: &str) -> bool {
         })
 }
 
-/// Wire shape for the inbound direction, aligned field-for-field with
-/// [`OutboundNetworkConfig`]. `Enabled` means services the box exposes are
+/// Wire shape for the inbound direction. Unlike
+/// [`OutboundNetworkConfig`], inbound has no exclusions. `Enabled` means services the box exposes are
 /// reachable under each tunnel's access policy (public: no sign-in;
 /// private: tunnel token or membership); `Disabled` means they are unreachable from
 /// outside the box. `allow_net` exists for shape symmetry with outbound but
@@ -1614,6 +1746,11 @@ impl TryFrom<OutboundNetworkConfig> for NetworkSpec {
     type Error = boxlite_shared::errors::BoxliteError;
 
     fn try_from(config: OutboundNetworkConfig) -> Result<Self, Self::Error> {
+        if config.deny_net.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "NetworkSpec cannot represent deny_net".into(),
+            ));
+        }
         match config.mode {
             NetworkMode::Enabled => Ok(Self::Enabled {
                 allow_net: config.allow_net,
@@ -1660,7 +1797,11 @@ impl From<&NetworkSpec> for OutboundNetworkConfig {
             NetworkSpec::Enabled { allow_net } => (NetworkMode::Enabled, allow_net.clone()),
             NetworkSpec::Disabled => (NetworkMode::Disabled, Vec::new()),
         };
-        Self { mode, allow_net }
+        Self {
+            mode,
+            allow_net,
+            deny_net: None,
+        }
     }
 }
 
@@ -1691,7 +1832,7 @@ impl NetworkConfig {
 /// overloading outbound network mode.
 ///
 /// Outbound examples:
-/// - `Enabled { allow_net: [] }` — full internet access (default)
+/// - `Enabled { allow_net: [] }` — permit traffic except for `BoxOptions::deny_net`
 /// - `Enabled { allow_net: ["api.openai.com"] }` — only listed hosts reachable
 /// - `Disabled` — no network interface at all
 ///
@@ -1700,6 +1841,11 @@ impl NetworkConfig {
 /// - `"*.example.com"` — wildcard subdomain
 /// - `"192.168.1.1"` — exact IP
 /// - `"10.0.0.0/8"` — CIDR range
+/// - `"api.example.com:8443"` — HTTP or TLS on the specified port
+/// - `"[2001:db8::/32]:443"` — IPv6 prefix with a port
+///
+/// A matching deny wins over every grant, including secret routes. A name
+/// denial requires an observable name, so UDP is blocked on affected ports.
 ///
 /// A non-empty `allow_net` restricts both TCP and UDP egress. The two
 /// transports enforce it differently:
@@ -1712,9 +1858,8 @@ impl NetworkConfig {
 ///   directly. QUIC/HTTP3 to such a host falls back to TCP; add the IP or
 ///   CIDR to `allow_net` to keep UDP open.
 /// - A host matched by a configured [`Secret`] is additionally reachable on
-///   port 443 without a rule of its own, so `allow_net` is not the only
-///   egress gate. That connection is dialed by name, and under a non-empty
-///   `allow_net` an answer in a private, loopback or CGNAT range is refused
+///   TLS port 443 without a rule of its own, so `allow_net` is not the only
+///   egress gate. That connection is dialed by name, and under filtering an answer in a private, loopback or CGNAT range is refused
 ///   unless an IP or CIDR rule covers it.
 ///
 /// The gateway's DNS resolver and DHCP are unaffected: they are internal
@@ -1726,7 +1871,7 @@ impl NetworkConfig {
 /// field `BoxOptions::inbound_network`, which reuses this same type.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum NetworkSpec {
-    /// Network enabled. Empty `allow_net` = full access.
+    /// Network enabled. Empty `allow_net` leaves only the deny list in effect.
     /// Non-empty = only listed hosts/IPs allowed; others are refused when the
     /// guest connects. DNS is not filtered.
     Enabled {
@@ -2879,6 +3024,7 @@ mod tests {
     #[test]
     fn test_network_config_enabled_converts_to_internal_network_spec() {
         let spec = NetworkSpec::try_from(OutboundNetworkConfig {
+            deny_net: None,
             mode: NetworkMode::Enabled,
             allow_net: vec!["example.com".to_string()],
         })
@@ -2952,6 +3098,32 @@ mod tests {
     /// box keeps an allowlist that can never be re-sent or rolled back to.
     /// Start and import keep accepting them, so older saved boxes still run.
     #[test]
+    fn outbound_contract_and_rule_count() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/outbound/contract-v1.json"
+        ))
+        .unwrap();
+        for case in cases["policy_cases"].as_array().unwrap() {
+            let parsed = serde_json::from_value::<OutboundNetworkConfig>(case["policy"].clone());
+            assert_eq!(
+                parsed.is_ok_and(|p| p.validate().is_ok()),
+                case["valid"].as_bool().unwrap(),
+                "{}",
+                case["id"]
+            );
+        }
+        for n in [0, 1, 64, 65] {
+            let rules = vec!["203.0.113.1:443".to_string(); n];
+            for field in ["allow_net", "deny_net"] {
+                let policy: OutboundNetworkConfig =
+                    serde_json::from_value(serde_json::json!({"mode": "enabled", (field): rules}))
+                        .unwrap();
+                assert_eq!(policy.validate().is_ok(), n <= 64);
+            }
+        }
+    }
+
+    #[test]
     fn test_sanitize_create_rejects_invalid_outbound_allow_net() {
         // Padding was always accepted (gvproxy and the cloud API trim it), so
         // create and update keep accepting it.
@@ -2965,7 +3137,7 @@ mod tests {
             opts.sanitize_create()
                 .unwrap_or_else(|err| panic!("{rule:?}: padding must stay accepted: {err}"));
         }
-        for rule in ["example.com:443", "a.com,b.com", "", "  ", "10.0.0.0/33"] {
+        for rule in ["example.com:65536", "a.com,b.com", "", "  ", "10.0.0.0/33"] {
             let opts = BoxOptions {
                 network: NetworkSpec::Enabled {
                     allow_net: vec![rule.to_string()],
@@ -3060,6 +3232,7 @@ mod tests {
     #[test]
     fn test_network_config_disabled_rejects_allow_net() {
         let err = NetworkSpec::try_from(OutboundNetworkConfig {
+            deny_net: None,
             mode: NetworkMode::Disabled,
             allow_net: vec!["example.com".to_string()],
         })

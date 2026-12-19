@@ -73,7 +73,8 @@ func TestOutboundModeRetryAfterFailedEnable(t *testing.T) {
 		t.Fatalf("failed enable: %d %s", response.Code, response.Body)
 	}
 	tap.policy.nic -= 1000
-	replacePolicy(t, tap, `{"mode":"enabled"}`, http.StatusOK)
+	replacePolicy(t, tap, `{"mode":"enabled"}`, http.StatusBadRequest)
+	replacePolicy(t, tap, `{"mode":"enabled","deny_net":[]}`, http.StatusOK)
 	probe()
 	receivePolicyProbe(t, upstream, []byte(probePayload))
 }

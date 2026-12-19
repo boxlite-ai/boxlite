@@ -51,6 +51,57 @@ pub enum NetworkBackendEndpoint {
     },
 }
 
+/// An array preserves historical rule interpretation. A policy with extensions
+/// travels in the same slot as an object so older shims reject it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum StartupRules {
+    Legacy(Vec<String>),
+    Extended {
+        allow_net: Vec<String>,
+        deny_net: Vec<String>,
+    },
+}
+
+impl Default for StartupRules {
+    fn default() -> Self {
+        Self::Legacy(Vec::new())
+    }
+}
+
+impl From<Vec<String>> for StartupRules {
+    fn from(rules: Vec<String>) -> Self {
+        Self::Legacy(rules)
+    }
+}
+
+impl StartupRules {
+    pub(crate) fn saved(allow_net: Vec<String>, deny_net: Option<Vec<String>>) -> Self {
+        match deny_net {
+            Some(deny_net) => Self::Extended {
+                allow_net,
+                deny_net,
+            },
+            None => Self::Legacy(allow_net),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Legacy(rules) if rules.is_empty())
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &String> {
+        let (allow, deny): (&[String], &[String]) = match self {
+            Self::Legacy(rules) => (rules, &[]),
+            Self::Extended {
+                allow_net,
+                deny_net,
+            } => (allow_net, deny_net),
+        };
+        allow.iter().chain(deny)
+    }
+}
+
 /// The core-side inputs used to **create** a box's network backend.
 ///
 /// Built by the core from the box's options + layout, then handed to
@@ -64,9 +115,8 @@ pub struct NetworkBackendConfig {
     pub outbound_disabled: bool,
     /// Unix socket path for the network backend (`net.sock`).
     pub socket_path: PathBuf,
-    /// Network allowlist. When non-empty, the gateway allows only listed
-    /// destinations and dials hostname rules by name. DNS is not filtered.
-    pub allow_net: Vec<String>,
+    /// Startup rules for both transports. Extended input carries both lists.
+    pub allow_net: StartupRules,
     /// Secrets for MITM proxy injection.
     pub secrets: Vec<crate::runtime::options::Secret>,
     /// Directory holding the persisted per-box MITM CA — used only when
@@ -89,10 +139,9 @@ pub struct NetworkBackendSpec {
     pub outbound_disabled: bool,
     /// Unix socket path for the network backend.
     pub socket_path: PathBuf,
-    /// Network allowlist. When non-empty, the gateway allows only listed
-    /// destinations and dials hostname rules by name. DNS is not filtered.
+    /// Startup rules for both transports. Extended input carries both lists.
     #[serde(default)]
-    pub allow_net: Vec<String>,
+    pub allow_net: StartupRules,
     /// Secrets for MITM proxy injection. Passed through to gvproxy.
     #[serde(default)]
     pub secrets: Vec<crate::runtime::options::Secret>,
@@ -516,7 +565,7 @@ mod tests {
         let spec = NetworkBackendSpec {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/test-net.sock"),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_cert_pem: Some(cert_sentinel.to_string()),
             ca_key_pem: Some(key_sentinel.to_string()),
@@ -550,7 +599,7 @@ mod tests {
         let spec = NetworkBackendSpec {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/net.sock"),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_cert_pem: Some("CERTDATA".to_string()),
             ca_key_pem: Some("KEYDATA".to_string()),
@@ -584,7 +633,7 @@ mod tests {
         let spec = NetworkBackendSpec {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/net.sock"),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_cert_pem: None,
             ca_key_pem: None,
@@ -614,7 +663,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/default-factory/net.sock"),
-            allow_net: vec!["example.com".to_string()],
+            allow_net: vec!["example.com".to_string()].into(),
             secrets: Vec::new(),
             ca_dir: PathBuf::from("/tmp/default-factory/ca"),
             rate_limit: Default::default(),
@@ -695,7 +744,7 @@ mod tests {
             NetworkBackendSpec {
                 outbound_disabled: false,
                 socket_path: PathBuf::from("/tmp/net.sock"),
-                allow_net: Vec::new(),
+                allow_net: Default::default(),
                 secrets: Vec::new(),
                 ca_cert_pem: None,
                 ca_key_pem: None,
@@ -775,5 +824,34 @@ mod tests {
         assert_eq!(&back, b"pong");
 
         // the owned OS fd is recoverable with no unsafe downcast (SDK handoff)
+    }
+
+    #[test]
+    fn outbound_startup_wire_preserves_historical_rules_and_fails_closed() {
+        use crate::runtime::options::{BoxOptions, NetworkSpec};
+        let rules = vec!["api.example.com:8443".to_owned()];
+        let legacy = StartupRules::saved(rules.clone(), None);
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            serde_json::json!(rules)
+        );
+        let fresh = BoxOptions {
+            network: NetworkSpec::Enabled {
+                allow_net: rules.clone(),
+            },
+            ..Default::default()
+        }
+        .into_entries();
+        assert_eq!(fresh.deny_net, Some(vec![]));
+        let wire =
+            serde_json::to_value(StartupRules::saved(rules.clone(), fresh.deny_net)).unwrap();
+        assert_eq!(wire, serde_json::json!({"allow_net": rules, "deny_net":[]}));
+        assert!(serde_json::from_value::<Vec<String>>(wire).is_err());
+        for bad in [
+            serde_json::json!({"allow_net": []}),
+            serde_json::json!({"allow_net": [],"deny_net": null}),
+        ] {
+            assert!(serde_json::from_value::<StartupRules>(bad).is_err());
+        }
     }
 }

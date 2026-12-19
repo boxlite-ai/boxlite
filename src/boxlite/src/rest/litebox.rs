@@ -811,6 +811,11 @@ impl BoxNetworkBackend for RestBox {
     }
 
     async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
+        if config.deny_net.is_some() || config.needs_extended_storage() {
+            return Err(BoxliteError::Unsupported(
+                "extended outbound rules require a local runtime".into(),
+            ));
+        }
         self.client
             .put_no_content(
                 &format!("/boxes/{}/network/outbound", self.box_id_str()),
@@ -1978,6 +1983,27 @@ mod tests {
     type SharedState = Arc<Mutex<ServerState>>;
 
     #[tokio::test]
+    async fn outbound_extended_updates_fail_before_rest_dispatch() {
+        use crate::runtime::options::OutboundNetworkConfig;
+        let handle = crate::litebox::NetworkHandle::new(Arc::new(rest_box_for(1, "policy-box")));
+        for policy in [
+            OutboundNetworkConfig {
+                deny_net: Some(vec!["example.com".into()]),
+                ..Default::default()
+            },
+            OutboundNetworkConfig {
+                allow_net: vec!["example.com:443".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                handle.update_outbound(policy).await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn network_policy_updates_send_directional_puts_and_preserve_errors() {
         use crate::{InboundNetworkConfig, NetworkMode, OutboundNetworkConfig};
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -2025,6 +2051,7 @@ mod tests {
             .unwrap();
         handle
             .update_outbound(OutboundNetworkConfig {
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["example.com".into()],
             })
