@@ -25,6 +25,7 @@ import (
 // DTOs, whose secrets must continue to require inline values.
 type createBoxJobPayload struct {
 	dto.CreateBoxDTO
+	Outbound         *dto.OutboundNetworkPolicy `json:"outbound"`
 	SecretCredential *struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expiresAt"`

@@ -347,11 +347,7 @@ impl<S> crate::CreateBoxOptions<S> {
     /// types (`CreateBoxRequest::from_options`), in `boxlite serve`
     /// (`src/cli/src/commands/serve/types.rs`), and in the spec.
     fn sanitize_remote(&self) -> BoxliteResult<()> {
-        if self.deny_net.is_some() || self.outbound_config().needs_extended_storage() {
-            return Err(BoxliteError::Unsupported(
-                "extended outbound rules require a local runtime".into(),
-            ));
-        }
+        self.outbound_config().validate()?;
         // The server validates CPU quota support on its execution host.
         self.cpu_count()?;
         self.advanced.validate_privileged_capability_conflict()?;
@@ -574,6 +570,21 @@ impl RuntimeBackend for RestRuntime {
                              existing box has privileged={actual}; use a different name or recreate it",
                             options.advanced.privileged
                         )));
+                    }
+                    if let Some(requested) = &options.deny_net {
+                        let saved = response
+                            .network
+                            .as_ref()
+                            .and_then(|n| n.outbound.deny_net.as_ref());
+                        if response.name.as_ref() != Some(box_name)
+                            || response.box_id.is_empty()
+                            || response.box_id == *box_name
+                            || saved != Some(requested)
+                        {
+                            return Err(BoxliteError::Unsupported(format!(
+                                "cannot verify deny_net for existing box {box_name:?}"
+                            )));
+                        }
                     }
                     let info = response.to_box_info()?;
                     let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
@@ -1035,6 +1046,44 @@ mod tests {
             server.await.unwrap(),
             ["GET /v1/config HTTP/1.1", "POST /v1/boxes HTTP/1.1"]
         );
+    }
+
+    #[tokio::test]
+    async fn outbound_create_preserves_missing_empty_and_populated_lists() {
+        let (port, server) = capture_server(vec![(200, BOX_RESPONSE); 3]).await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+        for deny_net in [None, Some(vec![]), Some(vec!["example.com:443".to_owned()])] {
+            let opts = BoxOptions {
+                deny_net,
+                ..Default::default()
+            };
+            RuntimeBackend::create(&runtime, opts.into_entries(), None)
+                .await
+                .unwrap();
+        }
+        let requests = server.await.unwrap();
+        for (headers, _) in &requests {
+            assert_eq!(headers.lines().next(), Some("POST /v1/boxes HTTP/1.1"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("content-type: application/json")
+            );
+        }
+        assert_eq!(
+            json_body(&requests[0].1)["network"],
+            serde_json::json!({"mode":"enabled"})
+        );
+        for (i, rules) in [
+            (1, serde_json::json!([])),
+            (2, serde_json::json!(["example.com:443"])),
+        ] {
+            assert_eq!(
+                json_body(&requests[i].1)["network"]["outbound"],
+                serde_json::json!({"mode":"enabled","deny_net":rules})
+            );
+        }
     }
 
     #[tokio::test]
@@ -2378,6 +2427,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_reuse_checks_explicit_denials_without_mutating() {
+        for (reported, name, allowed) in [
+            (None, "named", false),
+            (Some(vec![]), "named", false),
+            (Some(vec!["example.com:443"]), "other", false),
+            (Some(vec!["example.com:443"]), "named", true),
+        ] {
+            let mut body: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
+            body["name"] = name.into();
+            body["privileged"] = false.into();
+            if let Some(deny) = reported {
+                body["network"] = serde_json::json!({
+                    "outbound": {"mode": "enabled", "deny_net": deny}
+                });
+            }
+            let response = Box::leak(body.to_string().into_boxed_str());
+            let (port, server) = json_server(vec![response]).await;
+            let runtime =
+                RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
+                    .unwrap();
+            let opts = BoxOptions {
+                deny_net: Some(vec!["example.com:443".into()]),
+                ..Default::default()
+            };
+            let result =
+                RuntimeBackend::get_or_create(&runtime, opts.into_entries(), Some("named".into()))
+                    .await;
+            assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
+            if allowed {
+                assert!(matches!(result, Ok((_, false))));
+            } else {
+                assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn privileged_reuse_requires_matching_reported_mode() {
         let mut failures = Vec::new();
         for reported in [false, true] {
@@ -2531,15 +2617,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outbound_create_rejects_extended_rules_before_rest_dispatch() {
+    async fn outbound_create_rejects_invalid_exclusions_before_rest_dispatch() {
         let runtime = RestRuntime::new(&BoxliteRestOptions::new("http://localhost:1")).unwrap();
         let options = BoxOptions {
-            deny_net: Some(vec!["example.com".into()]),
+            deny_net: Some(vec!["example.com:65536".into()]),
             ..Default::default()
         };
         assert!(matches!(
             RuntimeBackend::create(&runtime, options.into_entries(), None).await,
-            Err(BoxliteError::Unsupported(_))
+            Err(BoxliteError::InvalidArgument(_))
         ));
     }
 

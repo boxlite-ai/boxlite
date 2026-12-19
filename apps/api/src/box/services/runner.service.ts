@@ -16,6 +16,7 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common'
+import { supportsExtendedOutbound } from '../utils/extended-outbound'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
@@ -74,6 +75,7 @@ export class GetRunnerParams {
   availabilityScoreThreshold?: number
   requiresPrivileged?: boolean
   requiredCapability?: string
+  requiresExtendedOutbound?: boolean
 }
 
 @Injectable()
@@ -417,7 +419,9 @@ export class RunnerService {
       }
       const { requiredCapability } = params
       const eligible = candidates.filter(
-        (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
+        (runner) =>
+          (!params.requiresExtendedOutbound || supportsExtendedOutbound(runner)) &&
+          (requiredCapability === undefined || runner.capabilities?.includes(requiredCapability)),
       )
       if (requiredCapability !== undefined && eligible.length === 0 && candidates.length > 0) {
         this.logger.warn(

@@ -47,6 +47,22 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
     ).resolves.toEqual([capable])
   })
 
+  it('combines v2 outbound and mount requirements before scoring and caching', async () => {
+    const matches = { ...capable, apiVersion: '2', capabilities: ['extended-outbound', 'filestore'] }
+    const old = { ...matches, apiVersion: '0', id: 'old', availabilityScore: 99 }
+    const incompatible = Array.from({ length: 10 }, (_, index) => ({
+      ...unrelated,
+      apiVersion: '2',
+      id: 'old-' + index,
+    }))
+    const service = serviceWithRunners([...incompatible, old, matches])
+    const ordinary = { availabilityScoreThreshold: 1, requiredCapability: 'filestore' }
+    expect(await service.findAvailableRunners(ordinary)).toHaveLength(10)
+    await expect(service.findAvailableRunners({ ...ordinary, requiresExtendedOutbound: true })).resolves.toEqual([
+      matches,
+    ])
+  })
+
   it('keeps runners regardless of capability when none is required', async () => {
     const service = serviceWithRunners([capable, unrelated, undeclared])
     await expect(service.findAvailableRunners({ availabilityScoreThreshold: 1 })).resolves.toEqual([

@@ -14,10 +14,13 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/google/uuid"
 )
 
 type recoveryNative struct {
+	importNetwork *sdk.NetworkInfo
 	mu            sync.Mutex
 	current       *NativeBox
 	importErr     error
@@ -104,7 +107,7 @@ func (n *recoveryNative) Import(ctx context.Context, source *DownloadedArchive, 
 	if state == "" {
 		state = "stopped"
 	}
-	candidate := &NativeBox{ID: uuid.NewString(), State: state}
+	candidate := &NativeBox{ID: uuid.NewString(), State: state, Network: n.importNetwork}
 	n.candidates[name] = candidate
 	if n.current == nil {
 		n.current = candidate
@@ -124,6 +127,24 @@ func recoveryHarness(t *testing.T) (Restorer, RestoreRequest, *recoveryNative, *
 	operations := Operations{Root: filepath.Join(t.TempDir(), "operations")}
 	native.operations, native.target = operations, target
 	return Restorer{Operations: operations, Artifacts: artifacts, Store: store, Backend: native}, request, native, store
+}
+
+func TestCheckpointRestoreConfirmsImportedNetwork(t *testing.T) {
+	for _, matches := range []bool{false, true} {
+		r, request, native, _ := recoveryHarness(t)
+		request.Outbound = &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{}}
+		if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil || native.imports != 0 {
+			t.Fatal("accepted an incomplete restore policy")
+		}
+		request.Outbound.DenyNet = []string{"blocked.org"}
+		if matches {
+			native.importNetwork = &sdk.NetworkInfo{Outbound: sdk.OutboundNetworkInfo{Mode: "enabled", DenyNet: []string{"blocked.org"}}}
+		}
+		_, err := r.Restore(t.Context(), request, uuid.NewString())
+		if native.imports != 1 || (err == nil) != matches || (native.removes == 1) != matches {
+			t.Fatalf("matches=%t imports=%d removes=%d: %v", matches, native.imports, native.removes, err)
+		}
+	}
 }
 
 func TestCheckpointRestoreKindValidation(t *testing.T) {

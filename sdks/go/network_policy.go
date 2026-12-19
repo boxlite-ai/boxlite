@@ -19,20 +19,20 @@ func (n *Network) UpdateInbound(ctx context.Context, spec InboundNetworkSpec) er
 	if spec.Mode == "" {
 		spec.Mode = NetworkModeDisabled
 	}
-	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, true)
+	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, nil, true)
 }
 
 // UpdateOutbound replaces outbound policy and its entire allowlist.
-// Enabled with no AllowNet clears restrictions. Like Tunnel, cancellation is
+// Omit DenyNet only when there are no denies. Like Tunnel, cancellation is
 // checked before the blocking native call; a timeout can leave an applied policy.
 func (n *Network) UpdateOutbound(ctx context.Context, spec OutboundNetworkSpec) error {
 	if spec.Mode == "" {
 		spec.Mode = NetworkModeEnabled
 	}
-	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, false)
+	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, spec.DenyNet, false)
 }
 
-func (n *Network) setPolicy(ctx context.Context, mode NetworkMode, rules []string, inbound bool) error {
+func (n *Network) setPolicy(ctx context.Context, mode NetworkMode, rules, denies []string, inbound bool) error {
 	if n == nil {
 		return ErrRuntimeClosed
 	}
@@ -47,10 +47,15 @@ func (n *Network) setPolicy(ctx context.Context, mode NetworkMode, rules []strin
 	if rules == nil {
 		rules = []string{}
 	}
+	var denyNet *[]string
+	if denies != nil {
+		denyNet = &denies
+	}
 	body, err := json.Marshal(struct {
 		Mode     NetworkMode `json:"mode"`
 		AllowNet []string    `json:"allow_net"`
-	}{mode, rules})
+		DenyNet  *[]string   `json:"deny_net,omitempty"`
+	}{mode, rules, denyNet})
 	if err != nil {
 		return err
 	}

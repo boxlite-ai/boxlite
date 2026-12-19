@@ -108,6 +108,59 @@ Application status, platform constraints, and proxy authentication material belo
 The future public proxy reference belongs at `network.outbound.proxy`; a Box selects at most one registration.
 Proxy credentials use a separate host-only channel and do not enter Guest configuration, ordinary Box options, or exports.
 
+## Cloud placement and recovery
+
+Roll out compatible v2 Runners before sending extended policies. Keep the
+existing installer and scheduler.
+
+The API checks `extended-outbound` at
+placement and job delivery. A v0 Runner handles ordinary traffic only.
+
+An extended warm claim assigns the tenant and name with admission pending
+and inbound access off. The API sends one policy PUT outside the transaction.
+It checks the owner, Runner, timestamp, quota and lifecycle again before
+committing both lists and admitting the Box. The rules govern new connections.
+Connections established during warmup may continue.
+
+| Starting state | Event | Result |
+| --- | --- | --- |
+| Unassigned | Quota refused | Leave the Box available. |
+| Pending admission | Policy confirmed | Save policy and enable tenant access together. |
+| Pending admission | PUT fails or its result is unknown | Reject this claim and retire the Box without returning it to the pool. |
+| Pending admission | API stops | Existing compensation rejects claims older than five minutes. |
+| Extended direct or polled startup | Runner receives work | Verify ownership and consume one acknowledgement before starting. |
+| Missing acknowledgement | Dispatch or poll response lost | Skip execution without confirmation. The sweep can expire stale work after ten minutes. |
+| Acknowledged attempt | Runner restarts without a cached result | Report failure without repeating startup or inferring success from a running guest. |
+| Cached terminal result | Report is lost | Retry the callback from memory. Recheck the current job, saved policy and guest identity before reporting success. |
+| Expired attempt | Box reassigned | Fail the old job only. Leave the new assignment and Box unchanged. |
+
+The Runner compares the native ID and start time across startup under its target lease.
+A confirmed new start can finish before the first report.
+The API commits the job result and Box transition together, then accepts matching retries without changing a successor.
+
+A timed-out policy update can still arrive after a later update.
+Check actual new connections before resubmitting the intended policy.
+A successful API read alone cannot prove enforcement.
+
+PostgreSQL stores denials in `outboundDenyNet`. Null preserves historical
+allow semantics and an empty list marks port or IPv6 allows without denials.
+
+Eleven plain hostnames without denials use null on both new and historical
+rows. Both require a capable v2 Runner by count. Restart and disk transfer
+preserve the unmarked interpretation. Unmarked historical ports retain
+their original meaning.
+
+Disk checkpoints use tagged version 8 for extended rules. Restore and drain
+verify the policy before publishing the target. Checkpoint publication also
+checks the operation ID and sequence under a lease. Drain checks policy,
+which cannot distinguish two disks with identical rules. Reusing checkpoint
+publication would require a transfer record, target binding and cleanup.
+
+Before rolling back, stop Cloud writers and drain jobs. Inspect Box rows,
+pending admissions, checkpoint environments, disks and Runner homes for
+extended policies. Keep compatible readers and the deny column until those
+dependencies are gone.
+
 ## Ordinary replacement
 
 Read saved policy through Box details. Cloud reads PostgreSQL through its ID and

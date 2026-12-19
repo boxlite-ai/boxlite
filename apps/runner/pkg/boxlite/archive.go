@@ -9,6 +9,7 @@ import (
 	"os"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 )
 
@@ -96,6 +97,10 @@ func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string
 // would leave a second box holding the same disk. A box that is already present
 // therefore satisfies the job.
 func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error {
+	return c.ImportWithPolicy(ctx, boxId, archivePath, nil)
+}
+
+func (c *Client) ImportWithPolicy(ctx context.Context, boxId, archivePath string, policy *dto.OutboundNetworkPolicy) error {
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
 	if err != nil {
 		return err
@@ -107,6 +112,12 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return err
 	}
 	if present {
+		if policy != nil {
+			info, err := c.nativeBoxInfo(ctx, boxId)
+			if err != nil || info == nil || !policy.Matches(info.Network) {
+				return fmt.Errorf("existing migration target policy mismatch")
+			}
+		}
 		c.logger.InfoContext(ctx, "import skipped, box already present", "box", boxId)
 		return nil
 	}
@@ -114,6 +125,12 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 	bx, err := c.runtime.Import(ctx, archivePath, boxId)
 	if err != nil {
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)
+	}
+	if policy != nil {
+		info, readErr := c.runtime.GetInfo(ctx, bx.ID())
+		if readErr != nil || info == nil || !policy.Matches(info.Network) {
+			return fmt.Errorf("imported migration target policy mismatch")
+		}
 	}
 
 	c.mu.Lock()

@@ -144,6 +144,20 @@ Restart and import preserve historical rules. For example, an older saved
 `api.example.com:8443` can still mean a bare hostname. Resubmitting it as a
 new rule grants access on 8443 instead.
 
+Cloud requires a v2 Runner advertising `extended-outbound` for denies,
+ports, IPv6 rules or more than ten allows. When a warm Box is assigned,
+the Runner applies the policy before delivery. Connections already
+established during warmup can continue.
+
+Use `network.outbound.deny_net` on REST creation and `deny_net` alongside
+`mode` and `allow_net` on PUT. Read the current lists from Box details.
+Send `[]` to clear denials explicitly.
+
+Dashboard versions that read only the allowlist can label a deny-only
+Box unrestricted. Check the REST response before editing. The reference
+server rejects extended rules, and Python and Node clients that expose
+only allowlists cannot display the full policy.
+
 ### Update paths
 
 | Path | Application and persistence |
@@ -173,6 +187,8 @@ This blocks fresh TCP and UDP flows to port 443 at that address, while permittin
 With an empty allowlist the deny list still applies.
 
 Use `Some(vec![])` to clear denies. Omitting the field during an update fails if saved or live denies exist or the network state is uncertain.
+When constructing Rust structs explicitly, use `None` for omitted creation or update denies and handle both `None` and `Some(vec![])` when reading `OutboundNetworkInfo.deny_net`.
+
 Rust details return `Option<Vec<String>>`. A port or IPv6 allow saved without
 denials has `Some(vec![])`, while historical entries omit the field.
 

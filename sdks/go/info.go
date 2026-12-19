@@ -42,6 +42,7 @@ type PublishedPort struct {
 type OutboundNetworkInfo struct {
 	Mode     NetworkMode
 	AllowNet []string
+	DenyNet  []string
 }
 
 // InboundNetworkInfo is the network configuration for inbound
@@ -336,6 +337,12 @@ func cNetworkInfoToGo(network *C.CNetworkInfo) *NetworkInfo {
 	}
 
 	outbound := cOutboundNetworkInfoToGo(network.outbound)
+	if network.deny_net != nil {
+		outbound.DenyNet = make([]string, 0, int(network.deny_net_count))
+		for _, host := range unsafe.Slice(network.deny_net, int(network.deny_net_count)) {
+			outbound.DenyNet = append(outbound.DenyNet, cString(host))
+		}
+	}
 	return &NetworkInfo{
 		Outbound:       outbound,
 		Inbound:        cInboundNetworkInfoToGo(network.inbound),

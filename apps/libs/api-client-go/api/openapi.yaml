@@ -766,6 +766,14 @@ paths:
         \ by status."
       operationId: listJobs
       parameters:
+      - description: Comma-separated capabilities of the running worker
+        explode: true
+        in: query
+        name: capabilities
+        required: false
+        schema:
+          type: string
+        style: form
       - description: Page number of the results
         explode: true
         in: query
@@ -890,6 +898,14 @@ paths:
         schema:
           type: string
         style: simple
+      - description: Comma-separated capabilities of the running worker
+        explode: true
+        in: query
+        name: capabilities
+        required: false
+        schema:
+          type: string
+        style: form
       responses:
         "200":
           content:
@@ -4218,10 +4234,15 @@ components:
           - $ref: "#/components/schemas/NetworkMode"
           description: Whether the guest may reach out
         allow_net:
-          description: Outbound allowlist in force; empty means unrestricted egress
+          description: Allowed destinations. An empty list still honors exclusions.
           example:
           - api.openai.com
           - 10.0.0.0/8
+          items:
+            type: string
+          type: array
+        deny_net:
+          description: Denied destinations take precedence over allowed ones.
           items:
             type: string
           type: array

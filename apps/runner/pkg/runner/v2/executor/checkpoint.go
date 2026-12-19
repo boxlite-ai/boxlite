@@ -8,15 +8,31 @@ import (
 	"fmt"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/backend"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/storage"
 )
 
 type ExportCheckpointPayload struct {
-	CheckpointID string `json:"checkpointId"`
-	ArcPath      string `json:"arcPath"`
-	Kind         string `json:"kind,omitempty"`
+	Outbound     *dto.OutboundNetworkPolicy `json:"outbound"`
+	CheckpointID string                     `json:"checkpointId"`
+	ArcPath      string                     `json:"arcPath"`
+	Kind         string                     `json:"kind,omitempty"`
+}
+
+func (e *Executor) diskCheck(policy *dto.OutboundNetworkPolicy) func(string) error {
+	return func(path string) error {
+		if checker, ok := e.backend.(interface {
+			ValidateDisk(string, *dto.OutboundNetworkPolicy) error
+		}); ok {
+			return checker.ValidateDisk(path, policy)
+		}
+		if policy != nil {
+			return fmt.Errorf("backend cannot verify extended policy")
+		}
+		return nil
+	}
 }
 
 func (e *Executor) checkpointSetup(arcPath string) (checkpoint.Artifacts, error) {
@@ -41,6 +57,9 @@ func (e *Executor) exportCheckpoint(ctx context.Context, job *apiclient.Job) (an
 	}
 	ref := checkpoint.Reference{CheckpointID: payload.CheckpointID, ExportJobID: job.Id, SourceBoxID: job.ResourceId, ArcPath: payload.ArcPath, Kind: payload.Kind}
 	kind := ref.NormalizedKind()
+	if payload.Outbound != nil && kind != checkpoint.KindDisk {
+		return nil, fmt.Errorf("extended policy requires disk capture")
+	}
 	if kind != checkpoint.KindDisk && kind != checkpoint.KindFull {
 		return nil, fmt.Errorf("invalid checkpoint kind %q", payload.Kind)
 	}
@@ -52,6 +71,7 @@ func (e *Executor) exportCheckpoint(ctx context.Context, job *apiclient.Job) (an
 	if !ok {
 		return nil, fmt.Errorf("backend does not support checkpoint export")
 	}
+	artifacts.CheckDisk = e.diskCheck(payload.Outbound)
 	return artifacts.Export(ctx, ref, func(ctx context.Context, directory string) (checkpoint.CaptureResult, error) {
 		return exporter.ExportCheckpoint(ctx, job.ResourceId, directory, kind)
 	})
@@ -69,6 +89,16 @@ func (e *Executor) uploadCheckpoint(ctx context.Context, job *apiclient.Job) (an
 	if err != nil {
 		return nil, err
 	}
+	var policy struct {
+		Outbound *dto.OutboundNetworkPolicy `json:"outbound"`
+	}
+	if err := e.parsePayload(job.Payload, &policy); err != nil {
+		return nil, err
+	}
+	if policy.Outbound != nil && payload.NormalizedKind() != checkpoint.KindDisk {
+		return nil, fmt.Errorf("extended policy requires disk upload")
+	}
+	artifacts.CheckDisk = e.diskCheck(policy.Outbound)
 	return artifacts.Upload(ctx, payload, e.archiveStore)
 }
 

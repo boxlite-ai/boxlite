@@ -541,18 +541,28 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `volumes` | `jsonb` | array of `{ volumeId, mountPath }` |
 | `inboundEnabled` | `boolean` | default `false`; `true` lets the proxy serve exposed services under each tunnel's access policy (public: no sign-in; private: tunnel token or member) |
 | `outboundEnabled` | `boolean` | default `true`; `false` blocks all egress |
-| `outboundAllowNet` | `text[]` | nullable egress allowlist (hosts, wildcards, IPv4, CIDRs); null = full egress |
+| `outboundAllowNet` | `text[]` | nullable destination allowlist. A null or empty list leaves denials in effect. |
+| `outboundDenyNet` | `text[]` | nullable exclusions. Null preserves historical allow rules. An empty array marks port or IPv6 allows without exclusions. |
 | `authToken` | `character varying` | `nanoid(32)`, lowercased |
 | `daemonVersion` | `character varying` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
 
-The network policy columns store the `/v1` NetworkSpec's `enabled` / `disabled`
-modes as booleans (`true` = `enabled`); the API converts `mode` strings at its
-edges, and its internal create input and the runner create, recover and
-network-settings bodies carry the same `outboundEnabled` / `outboundAllowNet`.
-The control-plane `Box` DTO reports them as `network.outbound {mode, allow_net}`
-and `network.inbound {mode, allow_net}`, the same `NetworkInfo` schema the `/v1`
-box read returns, and nothing else.
+**Network policy.** The control plane and `/v1` Box details map each enabled
+flag to `mode` (`enabled` or `disabled`). They return `network.inbound.allow_net`
+as `[]` and `network.outbound.allow_net` as the stored list or `[]` for null.
+They include `network.outbound.deny_net` whenever `outboundDenyNet` is non-null,
+including an empty array.
+
+With outbound enabled, a matching denial takes precedence over any allow.
+For example, a Box with a null allowlist and `deny_net: ["192.0.2.8:443"]`
+still blocks new connections to that address on port 443.
+
+**Warm Box ownership.** Extended claims assign the tenant with
+`creationAdmission=pending` and inbound access disabled. After the Runner
+confirms the policy, the API checks the owner, Runner, lifecycle and
+`creationAdmissionUpdatedAt` before committing policy and admission. See
+[Cloud placement and recovery](../outbound-contract.md#cloud-placement-and-recovery)
+for expiration and retry behavior.
 
 **Unique:** `(organizationId, name)`.
 
@@ -939,10 +949,14 @@ A unit of work handed to exactly one runner. Optimistic-locked through
 | `resultMetadata`          | `character varying` | nullable; JSON text                                   |
 | `traceContext`            | `jsonb`             | nullable                                              |
 | `errorMessage`            | `text`              | nullable                                              |
-| `directDispatching`       | `boolean`           | default `false`; a direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST resolves, and while the flag is set the row stays invisible to the startup recovery listing. Every dispatch exit (the intake's 202, an ambiguous outcome, or the fallback requeue) clears it in the same UPDATE. Polled jobs never set it |
+| `directDispatching`       | `boolean`           | Defaults to `false`. Hides an `IN_PROGRESS` job from startup recovery while it awaits dispatch confirmation. |
 | `startedAt`               | `timestamptz`       | nullable                                              |
 | `completedAt`             | `timestamptz`       | nullable                                              |
 | `createdAt` / `updatedAt` | `timestamptz`       |                                                       |
+
+Direct creates set `directDispatching` before dispatch. Ordinary creates clear it on HTTP 202 or ambiguous delivery. Fallback to `PENDING` clears it in the same update.
+
+Polled extended creates and starts set the flag when claimed. Extended dispatches retain it until the executor acknowledges `IN_PROGRESS` once, even after HTTP 202 or ambiguous delivery. Unacknowledged jobs remain eligible for expiry.
 
 Job types: `CREATE_BOX`, `START_BOX`, `STOP_BOX`, `DESTROY_BOX`, `EXPORT_BOX`,
 `IMPORT_BOX`, `ROLLBACK_EXPORT_BOX`, `ROLLBACK_IMPORT_BOX`,

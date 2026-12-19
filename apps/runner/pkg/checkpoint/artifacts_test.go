@@ -113,6 +113,19 @@ func (*transferStore) Download(context.Context, string, string) error {
 }
 func (*transferStore) Remove(context.Context, string) error { return errors.New("remove not expected") }
 
+func TestCheckpointValidatesDiskAtCaptureAndReplay(t *testing.T) {
+	blocked := errors.New("wrong policy")
+	artifacts := Artifacts{Root: t.TempDir(), CheckDisk: func(string) error { return blocked }}
+	if _, err := artifacts.Export(t.Context(), reference(), captureBytes("disk")); !errors.Is(err, blocked) {
+		t.Fatalf("capture: %v", err)
+	}
+	ref := reference()
+	mustExport(t, Artifacts{Root: artifacts.Root}, ref, captureBytes("disk"))
+	if _, err := artifacts.Export(t.Context(), ref, noCapture(t)); !errors.Is(err, blocked) {
+		t.Fatalf("replay: %v", err)
+	}
+}
+
 func TestCheckpointArtifactReplayDoesNotReadTheSource(t *testing.T) {
 	artifacts := Artifacts{Root: t.TempDir()}
 	ref := reference()

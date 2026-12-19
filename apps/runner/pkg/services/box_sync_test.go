@@ -222,6 +222,36 @@ func newSyncServiceForTest(
 	}
 }
 
+type blockedInventory struct {
+	stubBoxReader
+	release chan struct{}
+}
+
+func (r *blockedInventory) ListInfo(context.Context) ([]sdkboxlite.BoxInfo, error) {
+	<-r.release
+	return nil, errors.New("inventory unavailable")
+}
+
+func TestSyncShutdownWaitsForInventory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		reader := &blockedInventory{release: make(chan struct{})}
+		s := NewBoxSyncService(BoxSyncServiceConfig{Logger: slog.Default(), Interval: time.Minute})
+		s.boxlite = reader
+		done := s.StartSyncProcess(ctx)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Error("shutdown finished before inventory")
+		default:
+		}
+		close(reader.release)
+		<-done
+	})
+}
+
 func TestSyncLoopRetriesInventoryFailuresUntilCanceled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())

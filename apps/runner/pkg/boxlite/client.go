@@ -47,6 +47,7 @@ type Client struct {
 	homeDir                string
 	kernelPath             string
 	mu                     sync.RWMutex
+	startups               sync.WaitGroup
 	boxes                  map[string]*boxlite.Box
 	uploadCancels          map[string]*uploadCancel
 	uploadAdmissionsClosed bool
@@ -122,11 +123,16 @@ func networkSpec(boxDto dto.CreateBoxDTO) (boxlite.NetworkSpec, error) {
 		return boxlite.NetworkSpec{}, errMissingOutboundPolicy
 	}
 	policy := dto.OutboundNetworkPolicy{Mode: boxlite.NetworkModeEnabled, AllowNet: boxDto.OutboundAllowNet}
-	if !*boxDto.OutboundEnabled {
+	if boxDto.OutboundEnabled != nil && !*boxDto.OutboundEnabled {
 		policy.Mode = boxlite.NetworkModeDisabled
 	}
 	if err := policy.Validate(); err != nil {
 		return boxlite.NetworkSpec{}, err
+	}
+	if boxDto.OutboundDenyNet != nil {
+		return boxlite.NetworkSpec{Outbound: boxlite.OutboundNetworkSpec{
+			Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet), DenyNet: boxDto.OutboundDenyNet,
+		}}, nil
 	}
 	return boxlite.NetworkSpec{Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet)}, nil
 }
@@ -441,17 +447,34 @@ func (c *Client) HomeDir() string {
 // `timeout=0` means "use the runtime default (10s)". Negative values are
 // clamped by the SDK.
 func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
+	c.DrainStartups()
+	return c.runtime.Shutdown(ctx, timeout)
+}
+
+// DrainStartups seals admission before waiting. An admitted startup can still
+// take mu to publish its handle, so the wait must be outside the critical section.
+func (c *Client) DrainStartups() {
 	c.mu.Lock()
 	c.closeUploadAdmissionsLocked()
 	c.mu.Unlock()
-	return c.runtime.Shutdown(ctx, timeout)
+	c.startups.Wait()
+}
+
+func (c *Client) admitStartup() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.uploadAdmissionsClosed {
+		return &boxlite.Error{Code: boxlite.ErrStopped, Message: "runner is shutting down"}
+	}
+	c.startups.Add(1)
+	return nil
 }
 
 // Close releases the BoxLite runtime handle. Prefer calling `Shutdown` first
 // so boxes get a graceful stop before the C handle is freed.
 func (c *Client) Close() error {
+	c.DrainStartups()
 	c.mu.Lock()
-	c.closeUploadAdmissionsLocked()
 	boxes := make([]*boxlite.Box, 0, len(c.boxes))
 	for id, bx := range c.boxes {
 		boxes = append(boxes, bx)
@@ -475,6 +498,10 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
+	if err := c.admitStartup(); err != nil {
+		return "", "", err
+	}
+	defer c.startups.Done()
 	return c.createWithMounts(ctx, boxDto, nil)
 }
 
@@ -706,7 +733,6 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.runtime.Get(ctx, id)
 	}
-	// The target lease excludes HTTP destruction until adoption/start finishes.
 	// Never recreate a replay target whose single-use credential was skipped.
 	if boxDto.RequireExisting && bx == nil {
 		if len(volumeMounts) > 0 && boxlite.IsNotFound(err) {
@@ -761,6 +787,18 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", fmt.Errorf("failed to create box: %w", err)
 	}
 
+	// The target lease excludes HTTP destruction until adoption/start finishes.
+	if !created && (boxDto.OutboundDenyNet != nil || len(boxDto.OutboundAllowNet) > 10) {
+		info, lookupErr := c.nativeBoxInfo(ctx, boxDto.Id)
+		expected := dto.OutboundNetworkPolicy{Mode: boxlite.NetworkModeEnabled, AllowNet: boxDto.OutboundAllowNet, DenyNet: boxDto.OutboundDenyNet, Unmarked: boxDto.OutboundDenyNet == nil}
+		if boxDto.OutboundEnabled != nil && !*boxDto.OutboundEnabled {
+			expected.Mode = boxlite.NetworkModeDisabled
+		}
+		if lookupErr != nil || info == nil || info.ID != bx.ID() || !expected.Matches(info.Network) {
+			bx.Close()
+			return "", "", fmt.Errorf("existing box outbound policy mismatch")
+		}
+	}
 	// Failed rollback can leave a configured Box behind. Neither lookup path
 	// may start it or infer a trusted bind from the current host release.
 	if !created && mounts.codex != "" && !hasCodexReceipt(mounts.root, mounts.owner, bx.ID()) {
@@ -796,6 +834,11 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if !skipStart {
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
+		observation := dto.StartupObservationFrom(ctx)
+		if err := observation.Before(startSpanCtx, bx); err != nil {
+			startSpan.End()
+			return bx.ID(), "", err
+		}
 		if err := bx.Start(startSpanCtx); err != nil {
 			startSpan.RecordError(err)
 			startSpan.SetStatus(codes.Error, "box start failed")
@@ -803,6 +846,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			return bx.ID(), "", fmt.Errorf("failed to start box: %w", err)
 		}
 		startSpan.End()
+		observation.After(startSpanCtx, bx)
 		c.recordPulledImage(ctx, boxDto.Id, bx)
 	}
 
@@ -855,6 +899,10 @@ func boxLookupError(err error) error {
 
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
+	if err := c.admitStartup(); err != nil {
+		return "", err
+	}
+	defer c.startups.Done()
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -882,9 +930,14 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	if err != nil {
 		return "", err
 	}
+	observation := dto.StartupObservationFrom(ctx)
+	if err := observation.Before(ctx, bx); err != nil {
+		return "", err
+	}
 	if err := bx.Start(ctx); err != nil {
 		return "", err
 	}
+	observation.After(ctx, bx)
 	// The other place a box is first started: one created with SkipStart has
 	// pulled nothing until now.
 	c.recordPulledImage(ctx, boxId, bx)
@@ -1006,7 +1059,7 @@ func ToBoxState(state boxlite.State) enums.BoxState {
 // BoxExists distinguishes absence from runtime lookup failures without fetching
 // a bootable handle. GetBoxInfo intentionally maps absence to an unknown state.
 func (c *Client) BoxExists(ctx context.Context, boxId string) (bool, error) {
-	_, err := c.nativeBoxInfo(ctx, boxId)
+	_, err := c.SavedBoxInfo(ctx, boxId)
 	if boxlite.IsNotFound(err) {
 		return false, nil
 	}
@@ -1120,13 +1173,18 @@ func (c *Client) ListImages(ctx context.Context) ([]boxlite.ImageInfo, error) {
 
 // Ping checks if the BoxLite runtime is healthy.
 func (c *Client) Ping(ctx context.Context) error {
-	_, err := c.runtime.Metrics(ctx)
+	_, err := c.Metrics(ctx)
 	return err
 }
 
 // Metrics returns runtime-level metrics.
 func (c *Client) Metrics(ctx context.Context) (*boxlite.RuntimeMetrics, error) {
-	return c.runtime.Metrics(ctx)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.uploadAdmissionsClosed {
+		return nil, &boxlite.Error{Code: boxlite.ErrStopped, Message: "runner is shutting down"}
+	}
+	return c.runtime.Metrics(context.WithoutCancel(ctx))
 }
 
 // BoxMetrics returns metrics for a specific box.
@@ -1140,7 +1198,12 @@ func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetr
 
 // ListInfo returns info for all boxes managed by this runtime.
 func (c *Client) ListInfo(ctx context.Context) ([]boxlite.BoxInfo, error) {
-	return c.listPublicBoxes(ctx)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.uploadAdmissionsClosed {
+		return nil, &boxlite.Error{Code: boxlite.ErrStopped, Message: "runner is shutting down"}
+	}
+	return c.listPublicBoxes(context.WithoutCancel(ctx))
 }
 
 // WatchSSHUsage holds a separate native handle for the subscription.

@@ -60,6 +60,23 @@ function makeWaiterWithStalledActivity() {
 }
 
 describe('BoxStateWaiterService', () => {
+  it('can observe a pending speculative startup without granting public access or reading by name', async () => {
+    const { waiter, boxService } = makeWaiter()
+    const row = { id: 'box-1', organizationId: 'org-1', creationAdmission: 'pending', state: BoxState.STARTED }
+    const findOne = jest.fn(async ({ where }) =>
+      where.id === row.id && where.organizationId === row.organizationId ? row : null,
+    )
+    boxService.boxRepository = { findOne }
+    boxService.findOneByIdOrName = BoxService.prototype.findOneByIdOrName
+    await expect(boxService.findOneByIdOrName(row.id, row.organizationId)).rejects.toThrow(/not commercially admitted/)
+    const initial = { id: row.id, admitted: true, speculative: true } as const
+    await expect(waiter.waitForStarted(row.id, row.organizationId, 1, undefined, initial)).resolves.toMatchObject({
+      id: row.id,
+    })
+    await expect(waiter.waitForStarted(row.id, 'foreign', 1, undefined, initial)).rejects.toThrow()
+    expect(findOne.mock.calls.some(([options]) => options.where.name)).toBe(false)
+  })
+
   it('keeps the post-subscription gap check cached and defers the fresh read', async () => {
     jest.useFakeTimers()
     const { waiter, boxService, subscriber } = makeWaiter()

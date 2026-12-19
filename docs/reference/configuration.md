@@ -54,7 +54,7 @@ Structured network configuration for outbound connectivity.
 **Notes:**
 - `"enabled"` gives the guest outbound connectivity.
 - `"disabled"` removes the guest network interface entirely.
-- For local Rust and Serve, an empty or omitted `allow_net` permits destinations
+- For local Rust, Serve and Cloud, an empty or omitted `allow_net` permits destinations
   subject to the existing network restrictions and `deny_net`. Denials take
   precedence, including on TLS connections eligible for secret injection.
 - Each list accepts up to 64 rules. Addresses, prefixes, ASCII hostnames and
@@ -67,6 +67,9 @@ Structured network configuration for outbound connectivity.
 - Restart and import retain the meaning of historical rules. Deliberately
   resubmitting an old hostname with a port makes the port effective.
   See [local replacement and inspection](../guides/networking.md#local-rust-destination-rules).
+
+**Traffic matching**
+
 - A non-empty `allow_net` restricts both TCP and UDP egress. IP and CIDR rules
   match the destination address and apply to both. Hostname rules are enforced
   by inspecting TLS SNI / HTTP Host, which only TCP carries, so an `allow_net`
@@ -109,25 +112,28 @@ Structured network configuration for outbound connectivity.
   always served, but egress to that address is governed by `allow_net`: add
   `"192.168.127.254"`, or a CIDR covering it, to reach it under a non-empty
   allowlist.
-- Security: `allow_net` is not the only egress gate — declaring a secret for a
-  host permits its TLS route unless denied. With both lists empty,
-  any service bound to host loopback is reachable from inside the box via
-  `host.boxlite.internal` or `192.168.127.254`; allowing that address opens all
-  of them. And `allow_net` bounds where the guest can **connect**, not what it
-  can look up: every query it makes reaches the host's resolver, denied names
-  included, so a query name is a channel out of the box. Earlier versions
-  answered denied names `0.0.0.0` locally, which narrowed that channel for A
-  queries but never closed it, since other record types were forwarded
-  regardless. Treat `allow_net` as a routing control, not a containment
-  boundary.
+
+**Security considerations**
+
+Declaring a secret for a host permits port 443 unless denied.
+With both lists empty, the guest can reach host loopback services through
+`host.boxlite.internal` or `192.168.127.254`.
+Allowing that address without port restrictions exposes all those services.
+
+The host resolver receives every DNS query, including denied names, so a guest
+can send data through query names. Earlier versions answered denied A queries
+with `0.0.0.0` locally but still forwarded other record types.
+Use `allow_net` for routing and account separately for DNS traffic.
 
 **Supported patterns:**
 - Exact hostname: `"api.openai.com"`
 - Wildcard hostname: `"*.example.com"`
 - Exact IPv4: `"192.168.1.10"`
 - IPv4 CIDR range: `"10.0.0.0/8"`
+- IPv6 addresses and CIDRs, such as `"2001:db8::/32"`
+- Optional port from 1 through 65535, such as `"example.com:443"` or `"[2001:db8::1]:8443"`
 
-Create and runtime updates reject any other rule, such as `"example.com:443"`.
+The REST API and Go SDK accept both lists. Use the [network guide](../guides/networking.md) for binding and Runner requirements.
 
 ### `secrets`
 

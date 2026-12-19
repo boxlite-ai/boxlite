@@ -22,11 +22,29 @@ func (c *Client) nativeBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo
 	if err != nil {
 		return nil, err
 	}
+	return c.resolvedBoxInfo(ctx, id, target)
+}
+
+func (c *Client) resolvedBoxInfo(ctx context.Context, id, target string) (*sdk.BoxInfo, error) {
 	info, err := c.runtime.GetInfo(ctx, id)
 	if err == nil && id != target {
 		info.Name = target
 	}
 	return info, err
+}
+
+// SavedBoxInfo reads the published target, including policy edits saved after creation.
+func (c *Client) SavedBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo, error) {
+	id, err := c.nativeBoxID(target)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.uploadAdmissionsClosed {
+		return nil, &sdk.Error{Code: sdk.ErrStopped, Message: "runner is shutting down"}
+	}
+	return c.resolvedBoxInfo(context.WithoutCancel(ctx), id, target)
 }
 
 func (c *Client) listPublicBoxes(ctx context.Context) ([]sdk.BoxInfo, error) {

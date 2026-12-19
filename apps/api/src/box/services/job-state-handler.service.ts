@@ -5,6 +5,8 @@
  */
 
 import { Injectable, Logger, Optional } from '@nestjs/common'
+import { EntityManager, In } from 'typeorm'
+import { hasExtendedOutbound } from '../utils/extended-outbound'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationCompensationService } from './box-creation-compensation.service'
@@ -45,6 +47,43 @@ export class JobStateHandlerService {
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
   ) {}
 
+  // Keep the incomplete job slot until its Box transition commits. A late
+  // result cannot cross another claim or release its state-change lock.
+  async settleStartup(job: Job, onPersist: (manager: EntityManager) => Promise<void>): Promise<void> {
+    const create = job.type === JobType.CREATE_BOX
+    const updateData: Partial<Box> = { pending: false }
+    if (job.status === JobStatus.COMPLETED) {
+      Object.assign(updateData, { state: BoxState.STARTED, errorReason: null, failureCode: null })
+      const version = job.getResultMetadata()?.daemonVersion
+      if (typeof version === 'string' && version) updateData.daemonVersion = version
+    } else {
+      const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
+      Object.assign(updateData, {
+        state: BoxState.ERROR,
+        recoverable,
+        errorReason: errorReason || 'Extended startup failed',
+        failureCode: failureCodeOf({ code, recoverable }, false) ?? null,
+        runnerReported,
+      })
+    }
+    const box = await this.boxRepository.updateWhere(job.resourceId, {
+      whereCondition: {
+        runnerId: job.runnerId,
+        desiredState: BoxDesiredState.STARTED,
+        pending: true,
+        state: create ? In([BoxState.UNKNOWN, BoxState.CREATING]) : In([BoxState.STARTING, BoxState.STOPPED]),
+      },
+      updateData,
+      onPersist,
+    })
+    if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+      recordBoxJobOutcome(create ? 'box.create' : 'box.start', job.status, box, job)
+    }
+    if (create && box.creationAdmission !== BoxCreationAdmission.ADMITTED) {
+      await this.creationCompensation?.onCreateSettled(box.id)
+    }
+  }
+
   /**
    * Handle job completion and update entity state accordingly.
    * Called when a job status is updated to COMPLETED or FAILED.
@@ -55,6 +94,11 @@ export class JobStateHandlerService {
     }
 
     if (!job.resourceId) {
+      return
+    }
+
+    if ((job.type === JobType.START_BOX || job.type === JobType.CREATE_BOX) && hasExtendedOutbound(job)) {
+      // Callbacks and expiry settle the Box and job together in JobService.
       return
     }
 

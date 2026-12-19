@@ -21,6 +21,7 @@ import (
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
@@ -33,7 +34,7 @@ func checkpointDigest(data []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func checkpointSourceFixture(t *testing.T, image string) archiveSource {
+func checkpointSourceFixture(t *testing.T, image string, policy *dto.OutboundNetworkPolicy) archiveSource {
 	t.Helper()
 	// Empty standalone QCOW2 v2: header, refcount table, refcount block and L1
 	// occupy four clusters; no guest data is allocated. This tests the archive
@@ -52,7 +53,7 @@ func checkpointSourceFixture(t *testing.T, image string) archiveSource {
 	for i := 0; i < 4; i++ {
 		binary.BigEndian.PutUint16(disk[2*cluster+2*i:], 1)
 	}
-	manifest, err := json.Marshal(map[string]any{
+	metadata := map[string]any{
 		"version": 3, "box_name": "source", "image": image,
 		"box_options": map[string]any{
 			"rootfs": map[string]string{"Image": image}, "cpus": 1, "memory_mib": 128,
@@ -61,7 +62,15 @@ func checkpointSourceFixture(t *testing.T, image string) archiveSource {
 		},
 		"guest_disk_checksum": "", "container_disk_checksum": "sha256:" + checkpointDigest(disk),
 		"exported_at": time.Now().UTC().Format(time.RFC3339),
-	})
+	}
+	if policy != nil {
+		delete(metadata, "version")
+		metadata["format"], metadata["format_version"] = "disk", 8
+		options := metadata["box_options"].(map[string]any)
+		options["network"] = map[string]any{"Enabled": map[string]any{"allow_net": policy.AllowNet}}
+		options["deny_net"] = policy.DenyNet
+	}
+	manifest, err := json.Marshal(metadata)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,8 +128,16 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 	if _, err := config.GetConfig(); err != nil {
 		t.Fatal(err)
 	}
-	for _, corrupt := range []bool{true, false} {
-		t.Run(fmt.Sprint(corrupt), func(t *testing.T) {
+	for _, scenario := range []string{"corrupt", "ordinary", "denied", "port"} {
+		t.Run(scenario, func(t *testing.T) {
+			corrupt := scenario == "corrupt"
+			var policy *dto.OutboundNetworkPolicy
+			switch scenario {
+			case "denied":
+				policy = &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{}, DenyNet: []string{"example.org:443"}}
+			case "port":
+				policy = &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{"example.org:443"}, DenyNet: []string{}}
+			}
 			ctx := context.Background()
 			home := t.TempDir()
 			rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
@@ -131,13 +148,13 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			t.Cleanup(func() { _ = client.Close() })
 			target := uuid.NewString()
 			image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
-			seed := checkpointSourceFixture(t, image)
+			seed := checkpointSourceFixture(t, image, policy)
 			original, err := rt.Import(ctx, seed.Path, target)
 			if err != nil {
 				t.Fatal(err)
 			}
 			originalID := original.ID()
-			artifacts := checkpoint.Artifacts{Root: filepath.Join(home, "work", "archives")}
+			artifacts := checkpoint.Artifacts{Root: filepath.Join(home, "work", "archives"), CheckDisk: func(path string) error { return ValidateDiskPolicy(path, policy) }}
 			ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://archives/" + uuid.NewString() + ".boxlite"}
 			store := &nativeArchiveStore{}
 			artifact, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
@@ -191,7 +208,7 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			request := checkpoint.RestoreRequest{OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover", Archive: artifact, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}}
+			request := checkpoint.RestoreRequest{Outbound: policy, OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover", Archive: artifact, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}}
 			result, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
 			if corrupt {
 				if err == nil {
@@ -234,6 +251,9 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			info, err = client.nativeBoxInfo(ctx, target)
 			if err != nil || info.ID != result.NativeID {
 				t.Fatalf("restart lost mapping: %#v %v", info, err)
+			}
+			if policy != nil && !policy.Matches(info.Network) {
+				t.Fatalf("restart lost outbound policy: %#v", info.Network)
 			}
 			replay, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
 			if err != nil || replay.NativeID != result.NativeID || store.downloads != 1 {

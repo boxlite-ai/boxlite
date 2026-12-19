@@ -819,8 +819,6 @@ impl<S> CreateBoxOptions<S> {
         if matches!(&options.network, NetworkSpec::Enabled { allow_net } if has_extended_allow(allow_net))
         {
             options.deny_net.get_or_insert_default();
-        } else if options.deny_net.as_ref().is_some_and(Vec::is_empty) {
-            options.deny_net = None;
         }
         options
     }
@@ -1012,6 +1010,9 @@ impl TryFrom<CreateBoxOptions> for BoxOptions {
 
     fn try_from(request: CreateBoxOptions) -> BoxliteResult<Self> {
         let (mut options, entries) = request.split_secrets();
+        // Preserve explicit clears on the wire. Only local storage uses an
+        // empty array as a marker for extended allow rules.
+        options.deny_net = options.outbound_config().for_storage().deny_net;
         options.secrets = entries
             .entries
             .into_iter()

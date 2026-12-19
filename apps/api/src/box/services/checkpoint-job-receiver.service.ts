@@ -12,6 +12,7 @@ import { Redis } from 'ioredis'
 import { Checkpoint, CheckpointArchive } from '../entities/checkpoint.entity'
 import { Job } from '../entities/job.entity'
 import { Box } from '../entities/box.entity'
+import { outboundJobFields } from '../utils/extended-outbound'
 import { memoryMibOf } from '../utils/memory-allocation'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
@@ -130,7 +131,7 @@ export class CheckpointJobReceiver {
           runnerId: checkpoint.sourceRunnerId,
           resourceType: ResourceType.CHECKPOINT,
           resourceId: checkpoint.id,
-          payload: JSON.stringify(archive),
+          payload: JSON.stringify({ ...archive, ...outboundJobFields(checkpoint.environment) }),
         })
         await manager.insert(Job, upload)
         checkpoint.activeJobId = upload.id
