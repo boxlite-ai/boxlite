@@ -32,7 +32,9 @@ impl TimeoutTarget {
 
     fn signal_if_live(&self, signal: Signal) -> Result<bool, Errno> {
         match self.process {
-            Some(process) => process.signal(signal, false),
+            // Container execs call setsid before exec. Include children holding
+            // the output pipes, but never signal an inherited process group.
+            Some(process) => process.signal(signal, process.is_group_leader()?),
             None => Ok(false),
         }
     }

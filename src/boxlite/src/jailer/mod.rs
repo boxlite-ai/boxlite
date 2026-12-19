@@ -418,11 +418,13 @@ fn build_path_access(
     Ok(paths)
 }
 
-fn system_ca_paths() -> [PathBuf; 5] {
+fn system_ca_paths() -> [PathBuf; 6] {
     // Directory mounts already expose their bundles. Binding those files again
     // fails with bwrap 0.12+ when the directory supplied a symlink destination.
     [
         PathBuf::from("/etc/ssl/certs"),
+        // NixOS links the bundle outside /etc/ssl/certs via /etc/static.
+        PathBuf::from("/etc/static/ssl/certs/ca-certificates.crt"),
         PathBuf::from("/etc/pki/tls/certs"),
         PathBuf::from("/etc/ca-certificates"),
         PathBuf::from("/etc/ssl/cert.pem"),
@@ -1132,7 +1134,7 @@ mod tests {
         // Arch uses a relative link; RHEL uses an absolute link to the extracted
         // bundle. Also cover regular files and a symlinked source directory.
         let mut failures = Vec::new();
-        for layout in ["regular", "arch", "rhel", "directory-link"] {
+        for layout in ["regular", "arch", "rhel", "nixos", "directory-link"] {
             let dir = tempdir().unwrap();
             let certs = dir.path().join(if layout == "rhel" {
                 "etc/pki/tls/certs"
@@ -1153,6 +1155,7 @@ mod tests {
                 "ca-certificates.crt"
             });
             let target = match layout {
+                "nixos" => dir.path().join("etc/static/ssl/certs/ca-certificates.crt"),
                 "arch" => dir
                     .path()
                     .join("etc/ca-certificates/extracted/tls-ca-bundle.pem"),
@@ -1173,7 +1176,7 @@ mod tests {
                     &bundle,
                 )
                 .unwrap();
-            } else if layout == "rhel" {
+            } else if matches!(layout, "rhel" | "nixos") {
                 std::os::unix::fs::symlink(&target, &bundle).unwrap();
             }
 

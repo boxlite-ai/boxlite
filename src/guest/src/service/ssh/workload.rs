@@ -764,7 +764,9 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        shell.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+        // A bare `exit` returns the status of the last command run by the
+        // account's login startup files, which this test does not control.
+        shell.stdin.take().unwrap().write_all(b"exit 0\n").unwrap();
         let output = shell.wait_with_output().unwrap();
         assert!(
             output.status.success(),

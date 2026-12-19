@@ -280,7 +280,16 @@ pub struct BoxInternalTunnel {
 
 impl BoxInternalTunnel {
     /// Wrap a same-host unix-socket tunnel already connected to `peer`.
+    ///
+    /// The tunnel keeps the `UnixStream` so [`Self::into_owned_fd`] can hand it
+    /// to an SDK, which rules out a [`NoSigpipeUnixStream`]; its writes go
+    /// through [`write_local`] instead.
     pub fn from_local(stream: UnixStream, peer: SocketAddr) -> Self {
+        // Darwin protects the socket rather than each write. The option can be
+        // rejected on a stream whose peer has already disconnected; the tunnel
+        // is returned either way, as this constructor promises.
+        #[cfg(target_os = "macos")]
+        let _ = crate::util::suppress_sigpipe(&stream);
         Self {
             stream: TunnelStream::Local(stream),
             peer,
@@ -333,7 +342,7 @@ impl AsyncWrite for BoxInternalTunnel {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         match &mut self.get_mut().stream {
-            TunnelStream::Local(s) => Pin::new(s).poll_write(cx, buf),
+            TunnelStream::Local(s) => write_local(s, cx, &[io::IoSlice::new(buf)]),
         }
     }
 
@@ -345,7 +354,7 @@ impl AsyncWrite for BoxInternalTunnel {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         match &mut self.get_mut().stream {
-            TunnelStream::Local(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            TunnelStream::Local(s) => write_local(s, cx, bufs),
         }
     }
 
@@ -366,6 +375,31 @@ impl AsyncWrite for BoxInternalTunnel {
         match &mut self.get_mut().stream {
             TunnelStream::Local(s) => Pin::new(s).poll_shutdown(cx),
         }
+    }
+}
+
+/// One write per readiness of the local transport.
+///
+/// A gvproxy that closed its end fails the write with `EPIPE` instead of raising
+/// `SIGPIPE` on the thread that owns the runtime. Linux has that protection per
+/// write; Darwin has it on the socket, which [`BoxInternalTunnel::from_local`]
+/// sets, so the plain write is safe there.
+fn write_local(
+    stream: &mut UnixStream,
+    cx: &mut Context<'_>,
+    slices: &[io::IoSlice<'_>],
+) -> Poll<io::Result<usize>> {
+    if slices.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        crate::util::poll_send_nosignal(stream, cx, slices)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Pin::new(stream).poll_write_vectored(cx, slices)
     }
 }
 
@@ -775,5 +809,51 @@ mod tests {
         assert_eq!(&back, b"pong");
 
         // the owned OS fd is recoverable with no unsafe downcast (SDK handoff)
+    }
+
+    /// A gvproxy that closes its end must fail the tunnel's next vectored write
+    /// with `EPIPE`. The plain `writev` underneath raises `SIGPIPE`, which a Go
+    /// or CGO host keeps lethal on a thread it does not own, so the process ends
+    /// with no panic. The check therefore runs in a child of this test binary.
+    #[cfg(target_os = "linux")]
+    mod closed_peer {
+        use super::BoxInternalTunnel;
+        use crate::util::sigpipe_child;
+        use std::io::IoSlice;
+        use std::net::SocketAddr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+
+        const TEST: &str = "net::tests::closed_peer::vectored_write_to_closed_peer_returns_epipe";
+
+        #[tokio::test]
+        async fn vectored_write_to_closed_peer_returns_epipe() {
+            if !sigpipe_child::is_child() {
+                let status = sigpipe_child::exit_status(TEST);
+                assert_eq!(
+                    status.code(),
+                    Some(sigpipe_child::PASSED),
+                    "child ended: {status}"
+                );
+                return;
+            }
+            let (near, far) = UnixStream::pair().unwrap();
+            let peer: SocketAddr = "192.168.127.2:8080".parse().unwrap();
+            let mut tunnel = BoxInternalTunnel::from_local(near, peer);
+
+            // gvproxy closes its end. EOF shows the close has completed.
+            drop(far);
+            let mut byte = [0u8; 1];
+            assert_eq!(tunnel.read(&mut byte).await.unwrap(), 0);
+
+            sigpipe_child::arm_sigpipe();
+
+            let error = tunnel
+                .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+                .await
+                .expect_err("a closed peer rejects the write");
+            assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
+            std::process::exit(sigpipe_child::PASSED);
+        }
     }
 }
