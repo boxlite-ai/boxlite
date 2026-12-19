@@ -41,8 +41,11 @@ type ImagePrewarmConfig struct {
 	WaitForRefs time.Duration
 	// MaxJitter spreads a fleet-wide restart's pulls over time (default 45s).
 	MaxJitter time.Duration
-	// PullTimeout bounds one image pull (default 10m; curated layers can be
-	// large and a cold scratch disk is slow).
+	// PullTimeout bounds how long the prewarm waits for one image pull
+	// (default 10m; curated layers can be large and a cold scratch disk is
+	// slow). Expiry gives up on waiting, not on the download itself: the
+	// native pull keeps running and its layers still land in the cache, so a
+	// timed-out ref is at worst slower than hoped, never lost.
 	PullTimeout time.Duration
 }
 

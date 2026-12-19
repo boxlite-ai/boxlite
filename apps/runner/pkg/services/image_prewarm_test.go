@@ -143,3 +143,75 @@ func TestImagePrewarmStopsWhenContextCancelled(t *testing.T) {
 		t.Fatalf("pulls = %v after context cancellation, want none", got)
 	}
 }
+
+// A pull that exceeds its deadline gives up on waiting and moves to the next
+// ref — the fake blocks until its context is cancelled, which is exactly what
+// the deadline does, and the run continues instead of wedging.
+func TestImagePrewarmContinuesPastATimedOutPull(t *testing.T) {
+	refs := []string{"slow", "fast"}
+	var pulled []string
+	var mu sync.Mutex
+	cache := slowThenCache{refs: refs, onPull: func(ref string) {
+		mu.Lock()
+		pulled = append(pulled, ref)
+		mu.Unlock()
+	}}
+
+	StartImagePrewarm(t.Context(), ImagePrewarmConfig{
+		Refs:        func() []string { return refs },
+		Cache:       cache,
+		WaitForRefs: time.Second,
+		MaxJitter:   time.Millisecond,
+		PullTimeout: 50 * time.Millisecond,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		count := len(pulled)
+		mu.Unlock()
+		if count == len(refs)-1 {
+			mu.Lock()
+			defer mu.Unlock()
+			if pulled[0] != "fast" {
+				t.Fatalf("pulls = %v, want the second ref pulled after the first timed out", pulled)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("pulls = %v, want the loop to move on to 'fast' after the first pull timed out", pulled)
+}
+
+// The defaults are production behavior, not an implementation detail: a typo
+// in one of them (45 minutes instead of 45 seconds) should fail this test.
+func TestImagePrewarmDefaults(t *testing.T) {
+	if defaultPrewarmWaitForRefs != 90*time.Second {
+		t.Errorf("defaultPrewarmWaitForRefs = %s, want 90s", defaultPrewarmWaitForRefs)
+	}
+	if defaultPrewarmMaxJitter != 45*time.Second {
+		t.Errorf("defaultPrewarmMaxJitter = %s, want 45s", defaultPrewarmMaxJitter)
+	}
+	if defaultPrewarmPullTimeout != 10*time.Minute {
+		t.Errorf("defaultPrewarmPullTimeout = %s, want 10m", defaultPrewarmPullTimeout)
+	}
+}
+
+// slowThenCache fails the first ref by blocking until its pull context is
+// cancelled (what a deadline expiry does), then serves the rest instantly.
+type slowThenCache struct {
+	refs   []string
+	onPull func(string)
+}
+
+func (c slowThenCache) PullImage(ctx context.Context, ref string) (string, error) {
+	if ref == c.refs[0] {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	c.onPull(ref)
+	return "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", nil
+}

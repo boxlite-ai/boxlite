@@ -29,7 +29,7 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	service := &Service{client: client, domain: "runner.test", apiPort: 8080, proxyPort: 8081}
 	healthcheck := service.newHealthcheck(false)
 
-	if _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
+	if _, _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
 		t.Fatal(err)
 	}
 	payload := <-payloads
@@ -84,7 +84,7 @@ func TestHealthcheckCapabilityWireContract(t *testing.T) {
 						healthcheck.SetNestedVirtualizationEnabled(*tc.privileged)
 					}
 				}
-				if _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
+				if _, _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
 					t.Fatal(err)
 				}
 				payload := <-payloads

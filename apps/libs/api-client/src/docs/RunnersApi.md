@@ -153,7 +153,7 @@ const { status, data } = await apiInstance.getRunnerFullById(
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
 # **runnerHealthcheck**
-> runnerHealthcheck(runnerHealthcheck)
+> RunnerHealthcheckResponse runnerHealthcheck(runnerHealthcheck)
 
 Endpoint for version 2 runners to send healthcheck and metrics. Updates lastChecked timestamp and runner metrics.
 
@@ -185,7 +185,7 @@ const { status, data } = await apiInstance.runnerHealthcheck(
 
 ### Return type
 
-void (empty response body)
+**RunnerHealthcheckResponse**
 
 ### Authorization
 
@@ -194,13 +194,13 @@ void (empty response body)
 ### HTTP request headers
 
  - **Content-Type**: application/json
- - **Accept**: Not defined
+ - **Accept**: application/json
 
 
 ### HTTP response details
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
-|**200** | Healthcheck received |  -  |
+|**200** | Healthcheck received, with the deployment context a startup may consume |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 

@@ -38,7 +38,7 @@ func TestHealthcheckReportsPrivilegedSupport(t *testing.T) {
 		t.Run(scheme, func(t *testing.T) {
 			service.tlsEnabled = scheme == "https"
 			healthcheck := service.newHealthcheck(false)
-			if _, err := service.client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
+			if _, _, err := service.client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
 				t.Fatal(err)
 			}
 			payload := <-payloads

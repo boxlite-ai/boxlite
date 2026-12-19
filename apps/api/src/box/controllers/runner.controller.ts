@@ -8,6 +8,7 @@ import {
   Body,
   Controller,
   Get,
+  Logger,
   Post,
   Param,
   UseGuards,
@@ -40,6 +41,8 @@ import { supportedImages } from '../constants/curated-images.constant'
 @ApiOAuth2(['openid', 'profile', 'email'])
 @ApiBearerAuth()
 export class RunnerController {
+  private readonly logger = new Logger(RunnerController.name)
+
   constructor(private readonly runnerService: RunnerService) {}
 
   @Get('/me')
@@ -112,6 +115,7 @@ export class RunnerController {
   }
 
   @Post('healthcheck')
+  @HttpCode(200)
   @ApiOperation({
     summary: 'Runner healthcheck',
     operationId: 'runnerHealthcheck',
@@ -143,10 +147,21 @@ export class RunnerController {
       healthcheck.dataDiskRef,
     )
 
-    // The effective curated set rides every answer: a runner starting up learns
-    // it on its first healthcheck and a rotation propagates on the next tick.
-    // It is what the runner's startup image prewarm pulls; an empty or absent
-    // list simply means nothing to prewarm.
-    return { curatedImageRefs: supportedImages().map(({ ref }) => ref) }
+    // The effective curated set rides every answer, so a runner starting up
+    // learns it on its first healthcheck. A runner consumes the list once for
+    // its startup image prewarm; a curated rotation reaches the runner's
+    // healthcheck cache on the next tick but pulls happen at its next restart.
+    // An operator env that cannot be parsed must not fail this endpoint: the
+    // health is already recorded, and the box-create boundary surfaces the
+    // misconfiguration loudly where it matters.
+    let curatedImageRefs: string[] = []
+    try {
+      curatedImageRefs = supportedImages().map(({ ref }) => ref)
+    } catch (error) {
+      this.logger.warn(
+        `Runner ${runnerContext.runnerId} healthcheck: skipping curated image handback, operator image config is invalid: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    return { curatedImageRefs }
   }
 }
