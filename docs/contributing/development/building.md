@@ -92,6 +92,11 @@ that file read-only when present, without exposing the rest of `/etc/static`.
   On NixOS, enable `programs.fuse.userAllowOther = true;` in the host configuration
   and activate it before running volume tests; entering the dev shell does not
   change `/etc/fuse.conf` or device permissions.
+  Managed E2E volume writes run as guest GID 1000, and unprivileged libkrun
+  virtio-fs returns `EPERM` when the host primary GID differs, as it does for
+  NixOS `isNormalUser = true` accounts, which default to `users` (GID 100). Run
+  `make test:e2e` with primary GID 1000, such as a NixOS user configuration
+  whose primary group has that GID, or through `/run/wrappers/bin/sg <group>`.
 - CI checks it: the `nix` job in `.github/workflows/test.yml` checks C lint and
   formatting, script, boot, infrastructure and guest tests in the clean dev
   shell. It also builds the CLI, checks CI tools and boots a box when build inputs change.
