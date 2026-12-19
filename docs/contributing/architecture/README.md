@@ -444,17 +444,22 @@ channel). Existing interface handles keep their channel and in-flight RPCs are
 not replayed; when no channel is cached and no connect is in flight, `reset` is
 an immediate no-op.
 
-The guest connection and the gvproxy control client both write through
-`NoSigpipeUnixStream` (`src/boxlite/src/util/unix_stream.rs`). A vectored write on
-a Unix socket is a `writev`, which raises `SIGPIPE` once the peer has closed, and
-a host that embeds `libboxlite` behind a Go or CGO runtime keeps that signal
-lethal on threads it does not own: the process ends with no panic. On Linux each
-write is instead a `sendmsg` with `MSG_NOSIGNAL`; on macOS the socket carries
-`SO_NOSIGPIPE`. A closed peer is therefore an `EPIPE` error on the writing task.
+The guest connection, the gvproxy control client, and the VMM resize socket client
+(`request_resize` in `src/boxlite/src/vmm/vmm_socket.rs`) write through
+`NoSigpipeUnixStream` (`src/boxlite/src/util/unix_stream.rs`). The Box tunnel
+(`BoxInternalTunnel` in `src/boxlite/src/net/mod.rs`) keeps its `UnixStream`,
+because an SDK receives that socket's fd, and sends through the same helper.
+A vectored write on a Unix socket is a `writev`, which raises `SIGPIPE` once the
+peer has closed, and a host that embeds `libboxlite` behind a Go or CGO runtime
+keeps that signal lethal on threads it does not own: the process ends with no
+panic. On Linux each write is instead a `sendmsg` with `MSG_NOSIGNAL`; on macOS
+the socket carries `SO_NOSIGPIPE`. A closed peer is therefore an `EPIPE` error on
+the writing task.
 
-Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection` for
-delayed-listener, timeout, channel-reset, permanent-error, and closed-peer-write
-regressions.
+Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=closed_peer` for the
+closed-peer regressions of the guest connection and the Box tunnel, and
+`BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection` for
+delayed-listener, timeout, channel-reset, and permanent-error regressions.
 
 ### Guest agent
 

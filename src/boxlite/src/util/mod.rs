@@ -2,6 +2,8 @@ mod binary_finder;
 mod diagnostic;
 pub(crate) mod pid_file;
 pub mod process;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod sigpipe_child;
 mod unix_stream;
 
 pub(crate) use binary_finder::configured_runtime_dirs;
@@ -12,6 +14,8 @@ pub(crate) use diagnostic::assert_client_safe;
 pub use pid_file::{PidFileReader, PidRecord, ProcessIdentity};
 pub(crate) use pid_file::{PidFileWriter, ShimPidRecord};
 pub(crate) use unix_stream::NoSigpipeUnixStream;
+#[cfg(target_os = "linux")]
+pub(crate) use unix_stream::poll_send_nosignal;
 #[cfg(target_os = "macos")]
 pub(crate) use unix_stream::suppress_sigpipe;
 

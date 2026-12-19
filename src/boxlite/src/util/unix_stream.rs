@@ -66,26 +66,29 @@ impl NoSigpipeUnixStream {
         suppress_sigpipe(&stream)?;
         Ok(Self { stream })
     }
+}
 
-    /// One `sendmsg` per readiness of the wrapped stream.
-    #[cfg(target_os = "linux")]
-    fn send(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        slices: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        if slices.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let stream = &self.get_mut().stream;
-        loop {
-            ready!(stream.poll_write_ready(cx))?;
-            // `try_io` clears the readiness and reports `WouldBlock` when the
-            // kernel refuses the write, so the next poll waits for the peer.
-            match stream.try_io(Interest::WRITABLE, || send_msg(stream.as_raw_fd(), slices)) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
-            }
+/// One `sendmsg` with `MSG_NOSIGNAL` per readiness of `stream`.
+///
+/// [`NoSigpipeUnixStream`] writes through here, and so does a stream whose owner
+/// must keep the `UnixStream` itself, such as a tunnel that later hands its fd
+/// to an SDK.
+#[cfg(target_os = "linux")]
+pub(crate) fn poll_send_nosignal(
+    stream: &mut UnixStream,
+    cx: &mut Context<'_>,
+    slices: &[IoSlice<'_>],
+) -> Poll<io::Result<usize>> {
+    if slices.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    loop {
+        ready!(stream.poll_write_ready(cx))?;
+        // `try_io` clears the readiness and reports `WouldBlock` when the
+        // kernel refuses the write, so the next poll waits for the peer.
+        match stream.try_io(Interest::WRITABLE, || send_msg(stream.as_raw_fd(), slices)) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return Poll::Ready(result),
         }
     }
 }
@@ -108,7 +111,7 @@ impl AsyncWrite for NoSigpipeUnixStream {
     ) -> Poll<io::Result<usize>> {
         #[cfg(target_os = "linux")]
         {
-            self.send(cx, &[IoSlice::new(bytes)])
+            poll_send_nosignal(&mut self.get_mut().stream, cx, &[IoSlice::new(bytes)])
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -123,7 +126,7 @@ impl AsyncWrite for NoSigpipeUnixStream {
     ) -> Poll<io::Result<usize>> {
         #[cfg(target_os = "linux")]
         {
-            self.send(cx, slices)
+            poll_send_nosignal(&mut self.get_mut().stream, cx, slices)
         }
         #[cfg(not(target_os = "linux"))]
         {

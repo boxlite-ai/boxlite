@@ -162,6 +162,37 @@ impl RestRuntime {
             response.to_box_info()?,
         ))))
     }
+
+    /// The box named exactly `box_name`, when the server has one.
+    ///
+    /// The server resolves `/boxes/{box_name}` as an exact ID, then an exact
+    /// name, then an unambiguous ID prefix, so a response describes this caller's
+    /// box only when it carries `box_name` as its name. Any other outcome means
+    /// `box_name` matched an ID:
+    ///
+    /// - Exactly: the lookup ended before any name was checked, so a box named
+    ///   `box_name` may still exist and the listing finds it.
+    /// - As a prefix, or ambiguously (`InvalidArgument`): the exact ID and the
+    ///   exact name were both checked first and matched nothing.
+    ///
+    /// Any other error is not a lookup outcome and propagates.
+    async fn named_box(&self, box_name: &str) -> BoxliteResult<Option<BoxInfo>> {
+        let path = format!("/boxes/{box_name}");
+        match self.client.get::<BoxResponse>(&path).await {
+            Ok(response) if response.name.as_deref() == Some(box_name) => {
+                Ok(Some(response.to_box_info()?))
+            }
+            Ok(response) if response.box_id == box_name => Ok(self
+                .list_info()
+                .await?
+                .into_iter()
+                .find(|info| info.name.as_deref() == Some(box_name))),
+            Ok(_) | Err(BoxliteError::NotFound(_)) | Err(BoxliteError::InvalidArgument(_)) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -540,44 +571,37 @@ impl RuntimeBackend for RestRuntime {
                 .await?;
         }
 
-        if let Some(box_name) = &name {
-            let path = format!("/boxes/{box_name}");
-            match self.client.get::<BoxResponse>(&path).await {
-                // The server can also resolve this path as a box ID or prefix.
-                Ok(response) if response.name.as_ref() == Some(box_name) => {
-                    if options.has_named_secrets() {
-                        return Err(BoxliteError::Unsupported(
-                            "cannot verify named secret bindings on an existing box".into(),
-                        ));
-                    }
-                    // TODO DISCUSS: Legacy read-write volumes retain name-based reuse without
-                    // verifying mount metadata; decide whether tighter protection is preferable.
-                    if uses_mounts_field_for_new_mountspec || has_read_only_mounts {
-                        return Err(BoxliteError::Unsupported(format!(
-                            "cannot reuse box {box_name:?}: the REST response does not expose its \
-                             existing mount configuration; use a different name or recreate the box"
-                        )));
-                    }
-                    let actual = response.privileged.ok_or_else(|| {
-                        BoxliteError::Unsupported(format!(
-                            "cannot reuse box {box_name:?}: the server did not report its \
-                             privileged mode; upgrade the server to expose privilege metadata"
-                        ))
-                    })?;
-                    if actual != options.advanced.privileged {
-                        return Err(BoxliteError::Unsupported(format!(
-                            "cannot reuse box {box_name:?}: requested privileged={}, but the \
-                             existing box has privileged={actual}; use a different name or recreate it",
-                            options.advanced.privileged
-                        )));
-                    }
-                    let info = response.to_box_info()?;
-                    let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
-                    return Ok((litebox_from_rest(rest_box), false));
-                }
-                Ok(_) | Err(BoxliteError::NotFound(_)) => {}
-                Err(error) => return Err(error),
+        if let Some(box_name) = &name
+            && let Some(info) = self.named_box(box_name).await?
+        {
+            if options.has_named_secrets() {
+                return Err(BoxliteError::Unsupported(
+                    "cannot verify named secret bindings on an existing box".into(),
+                ));
             }
+            // TODO DISCUSS: Legacy read-write volumes retain name-based reuse without
+            // verifying mount metadata; decide whether tighter protection is preferable.
+            if uses_mounts_field_for_new_mountspec || has_read_only_mounts {
+                return Err(BoxliteError::Unsupported(format!(
+                    "cannot reuse box {box_name:?}: the REST response does not expose its \
+                     existing mount configuration; use a different name or recreate the box"
+                )));
+            }
+            let actual = info.privileged.ok_or_else(|| {
+                BoxliteError::Unsupported(format!(
+                    "cannot reuse box {box_name:?}: the server did not report its \
+                     privileged mode; upgrade the server to expose privilege metadata"
+                ))
+            })?;
+            if actual != options.advanced.privileged {
+                return Err(BoxliteError::Unsupported(format!(
+                    "cannot reuse box {box_name:?}: requested privileged={}, but the \
+                     existing box has privileged={actual}; use a different name or recreate it",
+                    options.advanced.privileged
+                )));
+            }
+            let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
+            return Ok((litebox_from_rest(rest_box), false));
         }
         // Create new box
         let litebox = self.create(options, name).await?;
@@ -740,7 +764,7 @@ mod tests {
     }
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     const BOX_RESPONSE: &str = r#"{"box_id":"01HJK4TNRPQSXYZ8WM6NCVT9R5","name":"named","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","pid":null,"image":"alpine:latest","cpus":2,"memory_mib":512,"labels":{}}"#;
 
@@ -801,37 +825,77 @@ mod tests {
             let mut requests = Vec::new();
             for (status, body) in replies {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(socket.read_u8().await.unwrap());
-                }
-                let request = String::from_utf8(headers).unwrap();
-                let length = request
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                let mut request_body = vec![0; length];
-                socket.read_exact(&mut request_body).await.unwrap();
-                requests.push((request, String::from_utf8(request_body).unwrap()));
-                socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
+                let request = read_request(&mut socket).await;
+                reply(&mut socket, status, body).await;
+                requests.push(request);
             }
             requests
         });
         (port, server)
+    }
+
+    /// Answer exactly `count` connections, each with the first `routes` entry
+    /// whose text starts its request line, and return the request lines in order.
+    /// A request no route names gets a 500, so a flow that sends one fails on
+    /// the lines it sent.
+    async fn routed_server(
+        routes: Vec<(&'static str, u16, &'static str)>,
+        count: usize,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for _ in 0..count {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (request, _) = read_request(&mut socket).await;
+                let line = request.lines().next().unwrap().to_string();
+                let (_, status, body) = routes
+                    .iter()
+                    .find(|(prefix, _, _)| line.starts_with(prefix))
+                    .copied()
+                    .unwrap_or(("", 500, ""));
+                reply(&mut socket, status, body).await;
+                lines.push(line);
+            }
+            lines
+        });
+        (port, server)
+    }
+
+    /// Read one request from `socket`: its headers and its body.
+    async fn read_request(socket: &mut TcpStream) -> (String, String) {
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(headers).unwrap();
+        let length = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut request_body = vec![0; length];
+        socket.read_exact(&mut request_body).await.unwrap();
+        (request, String::from_utf8(request_body).unwrap())
+    }
+
+    /// Answer one request with a JSON body, then close the connection.
+    async fn reply(socket: &mut TcpStream, status: u16, body: &str) {
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
     }
 
     const BOXES_PAGE: &str = r#"{"boxes":[{"box_id":"01HJK4TNRPQSXYZ8WM6NCVT9R5","name":"first","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine:latest","cpus":2,"memory_mib":512}],"next_page_token":"cursor+/="}"#;
@@ -1955,6 +2019,81 @@ mod tests {
         assert_eq!(
             server.await.unwrap(),
             ["GET /v1/boxes/c4 HTTP/1.1", "POST /v1/boxes HTTP/1.1"]
+        );
+    }
+
+    /// Two boxes whose IDs start with the name make `GET /boxes/{name}` an
+    /// ambiguous ID prefix. The server checks the exact ID and the exact name
+    /// before any prefix, so the name is still free and the box is created.
+    #[tokio::test]
+    async fn get_or_create_creates_a_name_that_is_an_ambiguous_id_prefix() {
+        const CREATED: &str = r#"{"box_id":"xy1234567890","name":"c4","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine","cpus":1,"memory_mib":512}"#;
+        let (port, server) = http_server(vec![
+            (
+                400,
+                r#"{"error":{"message":"multiple boxes match prefix 'c4': [\"c4abcdefghij\",\"c4klmnopqrst\"]","type":"InvalidArgumentError","code":"invalid_argument"}}"#,
+            ),
+            (200, CREATED),
+        ])
+        .await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+
+        let (litebox, created) = RuntimeBackend::get_or_create(
+            &runtime,
+            BoxOptions::default().into_entries(),
+            Some("c4".into()),
+        )
+        .await
+        .expect("an ambiguous ID prefix must not reserve the name");
+        assert!(created);
+        assert_eq!(litebox.name(), Some("c4"));
+        assert_eq!(
+            server.await.unwrap(),
+            ["GET /v1/boxes/c4 HTTP/1.1", "POST /v1/boxes HTTP/1.1"]
+        );
+    }
+
+    /// The server resolves a path as an exact ID before it looks for a name. A
+    /// name that is another box's ID answers `GET /boxes/{name}` with that box,
+    /// so the box that carries the name is found only in the listing.
+    #[tokio::test]
+    async fn get_or_create_reuses_the_box_named_after_another_boxs_id() {
+        const BY_ID: &str = r#"{"box_id":"K7mQ2xP9aB1c","name":"other","privileged":false,"status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine","cpus":1,"memory_mib":512}"#;
+        const NAMED: &str = r#"{"boxes":[{"box_id":"zz1234567890","name":"K7mQ2xP9aB1c","privileged":false,"status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine","cpus":1,"memory_mib":512}]}"#;
+        // The listing settles the lookup, so the create is never sent.
+        let (port, server) = routed_server(
+            vec![
+                ("GET /v1/boxes/", 200, BY_ID),
+                ("GET /v1/boxes", 200, NAMED),
+                (
+                    "POST /v1/boxes",
+                    409,
+                    r#"{"error":{"message":"box with name 'K7mQ2xP9aB1c' already exists","type":"InvalidStateError","code":"invalid_state"}}"#,
+                ),
+            ],
+            2,
+        )
+        .await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+
+        let (litebox, created) = RuntimeBackend::get_or_create(
+            &runtime,
+            BoxOptions::default().into_entries(),
+            Some("K7mQ2xP9aB1c".into()),
+        )
+        .await
+        .expect("the box named after another box's ID is reusable");
+        assert!(!created);
+        assert_eq!(litebox.id().as_str(), "zz1234567890");
+        assert_eq!(litebox.name(), Some("K7mQ2xP9aB1c"));
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "GET /v1/boxes/K7mQ2xP9aB1c HTTP/1.1",
+                "GET /v1/boxes HTTP/1.1"
+            ]
         );
     }
 

@@ -686,7 +686,11 @@ async fn request_resize(path: &Path, block_id: &str, bytes: u64) -> io::Result<C
         block_id: block_id.into(),
         bytes,
     })?;
-    let stream = tokio::net::UnixStream::connect(path).await?;
+    // The shim closes the socket once it has replied; a write that races that
+    // close must fail instead of raising `SIGPIPE`.
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .and_then(crate::util::NoSigpipeUnixStream::new)?;
     exchange_http(TokioIo::new(stream), RESIZE_PATH, body, MAX_BODY).await
 }
 
