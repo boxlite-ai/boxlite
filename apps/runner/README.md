@@ -688,7 +688,7 @@ counts are logged — never headers, the request URL, stdin or output.
 
 | Line | Level | When |
 | --- | --- | --- |
-| `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
+| `boxlite exec attach session ended` | INFO for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
 | `boxlite exec attach refused` | WARN | Invalid query, failed Box or execution lookup, or refused slot claim |
 | `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
 
@@ -723,6 +723,59 @@ A client Close that ends a running exec still includes its close details.
 The `/metrics` endpoint exposes these events under `exec_attach_sessions_total{reason}`
 and `exec_attach_refusals_total{reason}`. Slot refusal reasons are `slot_occupied`,
 `reaping`, and `transport_lost`.
+
+#### Exec lifecycle logs
+
+Every async exec started through `POST /exec` leaves one line when the runner
+accepts it and one when it ends. A start the handler refuses leaves one line
+saying why. With the attach lines above, a query can count per `execId` how
+many execs reached a terminal state.
+
+A request with `sync: true` bypasses `ExecManager` and leaves neither line.
+It leaves a refusal line only when its body fails to decode, which is checked
+before the sync and async paths split.
+
+| Line | Level | When |
+| --- | --- | --- |
+| `boxlite exec accepted` | INFO | The SDK returns the execution ID |
+| `boxlite exec finished` | INFO | The process has exited and its output is drained |
+| `boxlite exec start refused` | WARN | The handler refuses a start |
+
+`accepted` carries `boxId`, `execId`, `tty` and `timeoutMs` (`0` is
+unbounded). `finished` carries `boxId`, `execId`, `exitCode` and
+`durationMs`, plus what applies:
+
+- `termination`: who ended the exec when the runner did. `client_kill` is
+  `DELETE /executions/{id}`; `reaper` is a signal or kill from the cleanup
+  loop. It is absent when the process exited on its own and when a client
+  signal sent through `POST /signal` ended it. `client_kill` outranks
+  `reaper` whichever came first: a client kill that the cleanup loop
+  finishes stays a `client_kill`.
+  A reattach drops a pending `reaper` signal with the escalation clock it
+  resets, so a signal the process ignored is not held against it.
+- `error`: `Wait` failed, for example because the box stopped. That exit is
+  not confirmed: count as an exit only a line without `error`.
+- `recovered=true`: the runner process did not start the exec; the manager
+  found it on the box, so it has no `durationMs`.
+
+`boxlite exec start refused` carries `boxId`, `stage`, `status` and a fixed
+`reason` per the table below. From `box_lookup` on they are the status and
+error code of the response the client gets, so any other SDK error class
+appears as the client sees it. It carries no error text at any status: a
+start failure reports what the guest said, which can quote an environment
+value or container init output.
+
+| `stage` | `status` | `reason` |
+| --- | --- | --- |
+| `runner` | 500 | `internal` |
+| `decode` | 400 | `invalid_request` |
+| `box_lookup` | 502 | `upstream_unavailable` |
+| `start` | 409 | `stopped`, `invalid_state` |
+| `start` | 400 | `invalid_argument` |
+| `start` | 500 | `internal` |
+
+Nothing from the request is logged: no command, arguments, environment,
+user or working directory, and no stdin or output.
 
 #### Reaping policy
 
