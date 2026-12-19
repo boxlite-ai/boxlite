@@ -22,10 +22,29 @@ import { BoxliteBoxController } from './boxlite-box.controller'
 import { Context } from '../common/context/context'
 import { CreateBoxDto } from './dto/create-box.dto'
 import { Box } from '../box/entities/box.entity'
+import { NetworkInfoResponseDto } from '../box/dto/network-info.dto'
 import { BoxState } from '../box/enums/box-state.enum'
 import { Organization } from '../organization/entities/organization.entity'
 
 describe('BoxliteBoxController existing box lookup', () => {
+  it('reads fresh denials on name reuse even when the detail cache still has the old policy', async () => {
+    const box = new Box('region-1', 'saved-box')
+    const boxService = {
+      findOneByIdOrName: jest.fn(async (_name, _org, _destroyed, _timeout, cache = true) => ({
+        ...box,
+        outboundDenyNet: cache ? ['stale.example'] : [],
+      })),
+      toBoxDtoWithExitCode: jest.fn(async (row) => ({
+        ...row,
+        state: 'started',
+        network: NetworkInfoResponseDto.fromBox(row),
+      })),
+    }
+    const controller = new BoxliteBoxController(boxService as any, {} as any, {} as any, {} as any, {} as any)
+    const response = await controller.getBox({ organizationId: 'org' } as any, box.name)
+    expect(response.network?.outbound?.deny_net).toEqual([])
+  })
+
   it.each([false, true])('reads the existing box for current policy=%s', async (enabled) => {
     const box = new Box('region-1', 'saved-box')
     const organization = new Organization()
@@ -39,7 +58,7 @@ describe('BoxliteBoxController existing box lookup', () => {
     expect(response.box_id).toBe(box.id)
     expect(response).not.toHaveProperty('reuse_error')
     expect(box).not.toHaveProperty('nestedVirtualization')
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(box.name, organization.id)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(box.name, organization.id, undefined, undefined, false)
     expect(boxService.toBoxDtoWithExitCode).toHaveBeenCalledWith(box)
   })
 })
@@ -443,7 +462,7 @@ describe('BoxliteBoxController deferred admission race', () => {
     }
     const boxService = {
       create: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING, cpu: 1, memory: 1, disk: 1 }),
-      findOneByIdOrName: jest.fn().mockResolvedValue(persistedRow),
+      findCreatingBox: jest.fn().mockResolvedValue(persistedRow),
     }
     const boxStateWaiter = { waitForStarted: jest.fn(waitForStarted) }
     const controller = new BoxliteBoxController(
@@ -489,7 +508,7 @@ describe('BoxliteBoxController deferred admission race', () => {
       boxId: 'box-1',
     })
     // The artifact pair pays its one error-path read, cache-off.
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    expect(boxService.findCreatingBox).toHaveBeenCalledWith('box-1', 'org-1')
   })
 
   it('reports the persisted failure when the admitted guard 409 lands beside a committed startup', async () => {
@@ -508,7 +527,7 @@ describe('BoxliteBoxController deferred admission race', () => {
       code: 'internal',
       boxId: 'box-1',
     })
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    expect(boxService.findCreatingBox).toHaveBeenCalledWith('box-1', 'org-1')
   })
 
   // The abort artifact reads the row once for the persisted verdict; when the
@@ -527,7 +546,7 @@ describe('BoxliteBoxController deferred admission race', () => {
     expect(error).not.toBeInstanceOf(BoxReadinessError)
     // The one error-path read answered with a live row, so the admission's
     // own artifact is what the caller sees.
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    expect(boxService.findCreatingBox).toHaveBeenCalledWith('box-1', 'org-1')
   })
 
   // The diagnostic read shares the wait lane this request already found
@@ -543,7 +562,7 @@ describe('BoxliteBoxController deferred admission race', () => {
         waitForStarted: () => new Promise(() => undefined),
         persistedRow: { state: BoxState.STARTING },
       })
-      boxService.findOneByIdOrName.mockImplementation(() => new Promise(() => undefined))
+      boxService.findCreatingBox.mockImplementation(() => new Promise(() => undefined))
 
       const pending = create().catch((failure: unknown) => failure)
       await jest.advanceTimersByTimeAsync(0) // the admission settles; the race reports its artifact
@@ -553,7 +572,7 @@ describe('BoxliteBoxController deferred admission race', () => {
       // The fallback is the admission artifact that won the race, not a hang
       // and not a substituted error.
       expect(error.name).toBe('AbortError')
-      expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+      expect(boxService.findCreatingBox).toHaveBeenCalledWith('box-1', 'org-1')
     } finally {
       jest.useRealTimers()
     }

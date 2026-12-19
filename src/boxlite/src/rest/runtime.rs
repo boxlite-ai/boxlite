@@ -571,6 +571,21 @@ impl RuntimeBackend for RestRuntime {
                             options.advanced.privileged
                         )));
                     }
+                    if let Some(requested) = &options.deny_net {
+                        let saved = response
+                            .network
+                            .as_ref()
+                            .and_then(|n| n.outbound.deny_net.as_ref());
+                        if response.name.as_ref() != Some(box_name)
+                            || response.box_id.is_empty()
+                            || response.box_id == *box_name
+                            || saved != Some(requested)
+                        {
+                            return Err(BoxliteError::Unsupported(format!(
+                                "cannot verify deny_net for existing box {box_name:?}"
+                            )));
+                        }
+                    }
                     let info = response.to_box_info()?;
                     let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
                     return Ok((litebox_from_rest(rest_box), false));
@@ -2409,6 +2424,43 @@ mod tests {
         );
         let body: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
         assert_eq!(body["advanced"], serde_json::json!({"privileged": true}));
+    }
+
+    #[tokio::test]
+    async fn named_reuse_checks_explicit_denials_without_mutating() {
+        for (reported, name, allowed) in [
+            (None, "named", false),
+            (Some(vec![]), "named", false),
+            (Some(vec!["example.com:443"]), "other", false),
+            (Some(vec!["example.com:443"]), "named", true),
+        ] {
+            let mut body: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
+            body["name"] = name.into();
+            body["privileged"] = false.into();
+            if let Some(deny) = reported {
+                body["network"] = serde_json::json!({
+                    "outbound": {"mode": "enabled", "deny_net": deny}
+                });
+            }
+            let response = Box::leak(body.to_string().into_boxed_str());
+            let (port, server) = json_server(vec![response]).await;
+            let runtime =
+                RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
+                    .unwrap();
+            let opts = BoxOptions {
+                deny_net: Some(vec!["example.com:443".into()]),
+                ..Default::default()
+            };
+            let result =
+                RuntimeBackend::get_or_create(&runtime, opts.into_entries(), Some("named".into()))
+                    .await;
+            assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
+            if allowed {
+                assert!(matches!(result, Ok((_, false))));
+            } else {
+                assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
+            }
+        }
     }
 
     #[tokio::test]

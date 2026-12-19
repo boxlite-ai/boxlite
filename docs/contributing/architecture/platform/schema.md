@@ -949,10 +949,14 @@ A unit of work handed to exactly one runner. Optimistic-locked through
 | `resultMetadata`          | `character varying` | nullable; JSON text                                   |
 | `traceContext`            | `jsonb`             | nullable                                              |
 | `errorMessage`            | `text`              | nullable                                              |
-| `directDispatching`       | `boolean`           | default `false`; a direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST resolves, and while the flag is set the row stays invisible to the startup recovery listing. Every dispatch exit (the intake's 202, an ambiguous outcome, or the fallback requeue) clears it in the same UPDATE. Polled jobs never set it |
+| `directDispatching`       | `boolean`           | Defaults to `false`. Hides an `IN_PROGRESS` job from startup recovery while it awaits dispatch confirmation. |
 | `startedAt`               | `timestamptz`       | nullable                                              |
 | `completedAt`             | `timestamptz`       | nullable                                              |
 | `createdAt` / `updatedAt` | `timestamptz`       |                                                       |
+
+Direct creates set `directDispatching` before dispatch. Ordinary creates clear it on HTTP 202 or ambiguous delivery. Fallback to `PENDING` clears it in the same update.
+
+Polled extended creates and starts set the flag when claimed. Extended dispatches retain it until the executor acknowledges `IN_PROGRESS` once, even after HTTP 202 or ambiguous delivery. Unacknowledged jobs remain eligible for expiry.
 
 Job types: `CREATE_BOX`, `START_BOX`, `STOP_BOX`, `DESTROY_BOX`, `EXPORT_BOX`,
 `IMPORT_BOX`, `ROLLBACK_EXPORT_BOX`, `ROLLBACK_IMPORT_BOX`,

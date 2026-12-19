@@ -34,12 +34,11 @@ type BoxSyncServiceConfig struct {
 }
 
 type BoxSyncService struct {
-	RetryStartupReports func(context.Context)
-	observeInventory    func([]sdkboxlite.BoxInfo)
-	log                 *slog.Logger
-	boxlite             boxStateReader
-	interval            time.Duration
-	client              *apiclient.APIClient
+	observeInventory func([]sdkboxlite.BoxInfo)
+	log              *slog.Logger
+	boxlite          boxStateReader
+	interval         time.Duration
+	client           *apiclient.APIClient
 }
 
 // localContainerState pairs a box's local runtime state with its durable
@@ -194,9 +193,6 @@ func (s *BoxSyncService) SyncBoxState(ctx context.Context, boxId string, localSt
 }
 
 func (s *BoxSyncService) PerformSync(ctx context.Context) error {
-	if s.RetryStartupReports != nil {
-		s.RetryStartupReports(ctx)
-	}
 	localStates, err := s.GetLocalContainerStates(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get local container states: %w", err)
@@ -280,9 +276,11 @@ func (s *BoxSyncService) canReport(local localContainerState, remoteState apicli
 	}
 }
 
-func (s *BoxSyncService) StartSyncProcess(ctx context.Context) {
+func (s *BoxSyncService) StartSyncProcess(ctx context.Context) <-chan struct{} {
 	s.log.InfoContext(ctx, "Starting box sync process")
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		err := s.PerformSync(ctx)
 		if err != nil {
 			s.log.ErrorContext(ctx, "Failed to perform initial sync", "error", err)
@@ -304,6 +302,7 @@ func (s *BoxSyncService) StartSyncProcess(ctx context.Context) {
 			}
 		}
 	}()
+	return done
 }
 
 func (s *BoxSyncService) convertToApiState(localState enums.BoxState) apiclient.BoxState {

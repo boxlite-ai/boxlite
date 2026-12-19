@@ -967,6 +967,26 @@ mod headers_map_tests {
     use std::ptr;
 
     #[test]
+    fn outbound_denials_distinguish_omission_clear_and_add() {
+        let mut handle = OptionsHandle {
+            options: BoxOptions::default().into(),
+            name: None,
+            checkpoint_override: false,
+            checkpoint_selected: false,
+        };
+        assert!(handle.options.deny_net.is_none());
+        unsafe {
+            boxlite_options_add_network_deny(ptr::null_mut(), ptr::null());
+            boxlite_options_add_network_deny(&mut handle, ptr::null());
+        }
+        assert!(handle.checkpoint_override);
+        assert_eq!(handle.options.deny_net.as_deref(), Some([].as_slice()));
+        let host = CString::new("example.org:443").unwrap();
+        unsafe { boxlite_options_add_network_deny(&mut handle, host.as_ptr()) };
+        assert_eq!(handle.options.deny_net.unwrap(), ["example.org:443"]);
+    }
+
+    #[test]
     fn bind_mount_subdir_ffi_maps_the_cloud_contract() {
         let host = CString::new("/mnt/boxlite-volume-id").unwrap();
         let guest = CString::new("/workspace").unwrap();

@@ -128,11 +128,11 @@ Connections established during warmup may continue.
 | Pending admission | Policy confirmed | Save policy and enable tenant access together. |
 | Pending admission | PUT fails or its result is unknown | Reject this claim and retire the Box without returning it to the pool. |
 | Pending admission | API stops | Existing compensation rejects claims older than five minutes. |
-| Extended direct or polled startup | Runner accepts the request | Save an unexecuted record before acknowledging the job. An unacknowledged dispatch can expire after ten minutes. |
-| Recorded handoff | Worker restarts | Verify assignment and policy, then persist the executing state before starting. |
-| Interrupted execution | No active executor and same job confirmed | Report failure without repeating startup. Inspect the Box before issuing a fresh request. |
-| Missing evidence or uncertain ownership | Worker restarts | Do not execute or infer success. |
-| Saved success or failure | Report is lost | Recheck ownership and the successful guest identity, then resend the saved result. |
+| Extended direct or polled startup | Runner receives work | Verify ownership and consume one acknowledgement before starting. |
+| Missing acknowledgement | Dispatch or poll response lost | Skip execution without confirmation. The sweep can expire stale work after ten minutes. |
+| Acknowledged attempt | Runner restarts without a cached result | Report failure without repeating startup or inferring success from a running guest. |
+| Cached terminal result | Report is lost | Retry the callback from memory. Recheck the current job, saved policy and guest identity before reporting success. |
+| Expired attempt | Box reassigned | Fail the old job only. Leave the new assignment and Box unchanged. |
 
 The Runner compares the native ID and start time across startup under its target lease.
 A confirmed new start can finish before the first report.

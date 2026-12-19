@@ -403,6 +403,22 @@ func TestCheckpointImportJobReportsItsOwnedNativeResult(t *testing.T) {
 	}
 }
 
+func TestCheckpointExtendedPolicyRequiresDisk(t *testing.T) {
+	h, _, job := checkpointHarness(t)
+	job.SetPayload(`{"checkpointId":"cp","kind":"full","outbound":{"mode":"enabled","allow_net":[],"deny_net":["blocked.org"]}}`)
+	if _, err := h.executor.exportCheckpoint(t.Context(), job); err == nil || !strings.Contains(err.Error(), "requires disk capture") {
+		t.Fatalf("full capture: %v", err)
+	}
+	job.ResourceId, job.ResourceType, job.Type = "cp", "CHECKPOINT", apiclient.JOBTYPE_UPLOAD_CHECKPOINT
+	if _, err := h.executor.uploadCheckpoint(t.Context(), job); err == nil || !strings.Contains(err.Error(), "requires disk upload") {
+		t.Fatalf("full upload: %v", err)
+	}
+	job.SetPayload(`{"checkpointId":"cp","kind":"disk","outbound":{"deny_net":null}}`)
+	if _, err := h.executor.uploadCheckpoint(t.Context(), job); err == nil || !strings.Contains(err.Error(), "deny_net") {
+		t.Fatalf("malformed upload policy: %v", err)
+	}
+}
+
 func TestCheckpointJobsRejectInvalidPayloadOwnershipAndConfiguration(t *testing.T) {
 	for _, kind := range []apiclient.JobType{apiclient.JOBTYPE_EXPORT_CHECKPOINT, apiclient.JOBTYPE_UPLOAD_CHECKPOINT, apiclient.JOBTYPE_IMPORT_CHECKPOINT} {
 		for _, damage := range []string{"payload", "resource", "work-directory", "store", "backend"} {

@@ -5,7 +5,7 @@
  */
 
 import { Injectable, Logger, Optional } from '@nestjs/common'
-import { EntityManager, In, IsNull, MoreThanOrEqual, Not } from 'typeorm'
+import { EntityManager, In } from 'typeorm'
 import { hasExtendedOutbound } from '../utils/extended-outbound'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
@@ -98,21 +98,7 @@ export class JobStateHandlerService {
     }
 
     if ((job.type === JobType.START_BOX || job.type === JobType.CREATE_BOX) && hasExtendedOutbound(job)) {
-      // The timeout sweep commits failure before invoking this handler.
-      // Runner replies settle synchronously and never need a second write.
-      if (job.status !== JobStatus.FAILED || !job.completedAt) return
-      try {
-        await this.settleStartup(job, async (manager) => {
-          const sameBox = { resourceType: ResourceType.BOX, resourceId: job.resourceId, id: Not(job.id) }
-          const displaced = await manager.existsBy(Job, [
-            { ...sameBox, completedAt: IsNull() },
-            { ...sameBox, createdAt: MoreThanOrEqual(job.createdAt) },
-          ])
-          if (displaced) throw new BoxConflictError()
-        })
-      } catch (error) {
-        if (!(error instanceof BoxConflictError)) throw error
-      }
+      // Callbacks and expiry settle the Box and job together in JobService.
       return
     }
 

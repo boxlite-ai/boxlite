@@ -484,6 +484,55 @@ func TestExportBoxRejectsJobWithoutArcPath(t *testing.T) {
 
 // --- IMPORT_BOX --------------------------------------------------------------
 
+type policyMigrationBackend struct {
+	*fakeBackend
+	validated *dto.OutboundNetworkPolicy
+	imported  bool
+}
+
+func (b *policyMigrationBackend) ValidateDisk(path string, p *dto.OutboundNetworkPolicy) error {
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	if p == nil || !p.Complete() || len(p.DenyNet) != 1 || p.DenyNet[0] != "blocked.org" {
+		return errors.New("unexpected policy")
+	}
+	b.validated = p
+	return nil
+}
+
+func (b *policyMigrationBackend) ImportWithPolicy(ctx context.Context, id, path string, p *dto.OutboundNetworkPolicy) error {
+	if p == nil || p != b.validated {
+		return errors.New("unchecked policy")
+	}
+	b.imported = true
+	return b.ImportBox(ctx, id, path)
+}
+
+func TestMigrationChecksPolicyBeforeTransfer(t *testing.T) {
+	payload := strings.TrimSuffix(arcPathPayload(), "}") + `,"outbound":{"mode":"enabled","allow_net":[],"deny_net":["blocked.org"]}}`
+	for _, kind := range []apiclient.JobType{apiclient.JOBTYPE_IMPORT_BOX, apiclient.JOBTYPE_EXPORT_BOX} {
+		for _, supported := range []bool{false, true} {
+			h := newHarness(t, nil)
+			b := &policyMigrationBackend{fakeBackend: h.backend}
+			if supported {
+				h.executor.backend = b
+			}
+			_, err := h.executor.executeJob(t.Context(), migrateJob(kind, payload))
+			if (err == nil) != supported || (b.validated != nil) != supported {
+				t.Fatalf("%s supported=%t: %v", kind, supported, err)
+			}
+			if kind == apiclient.JOBTYPE_IMPORT_BOX {
+				if b.imported != supported || h.backend.archivePresentOnImport != supported {
+					t.Fatal("incorrect import admission")
+				}
+			} else if (h.store.uploadedKey == testArcPath) != supported {
+				t.Fatal("incorrect upload admission")
+			}
+		}
+	}
+}
+
 func TestImportBoxRestoresBoxFromDownloadedArchive(t *testing.T) {
 	h := newHarness(t, nil)
 

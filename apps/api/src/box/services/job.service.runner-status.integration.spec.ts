@@ -9,6 +9,7 @@ import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { JobService } from './job.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -31,7 +32,21 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
   let repository: Repository<Job>
   let service: JobService
   let ownsSchema = false
-  const jobStateHandlerService = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
+  const jobStateHandlerService = {
+    handleJobCompletion: jest.fn().mockResolvedValue(undefined),
+    settleStartup: jest.fn(async (job: Job, onPersist: (manager: DataSource['manager']) => Promise<void>) =>
+      dataSource.transaction(async (manager) => {
+        const [, count] = await manager.query('UPDATE box SET state=$1 WHERE id=$2 AND "runnerId"=$3 AND state=$4', [
+          'error',
+          job.resourceId,
+          job.runnerId,
+          'creating',
+        ])
+        if (!count) throw new BoxConflictError()
+        await onPersist(manager)
+      }),
+    ),
+  }
 
   beforeAll(async () => {
     dataSource = await new DataSource({
@@ -52,7 +67,8 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
-    await dataSource.query('CREATE TABLE box (id text PRIMARY KEY, "runnerId" uuid, "desiredState" text)')
+    await dataSource.query(`CREATE TABLE box (id text PRIMARY KEY, "runnerId" uuid, "desiredState" text,
+      state text DEFAULT 'creating', pending boolean DEFAULT true)`)
     repository = dataSource.getRepository(Job)
     service = new JobService(
       repository,
@@ -106,6 +122,80 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
   }
 
   const extended = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
+
+  it.each([JobType.CREATE_BOX, JobType.START_BOX])('authorizes only one batched %s acknowledgement', async (type) => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended, undefined, type)
+    await repository.update(job.id, { directDispatching: true })
+    const before = await repository.findOneByOrFail({ id: job.id })
+    const acknowledge = () => updateRunnerJobStatus(service, job.id, runnerId, JobStatus.IN_PROGRESS)
+    const replies = await Promise.allSettled([acknowledge(), acknowledge()])
+
+    expect(replies.filter((reply) => reply.status === 'fulfilled')).toHaveLength(1)
+    expect(replies).toContainEqual({ status: 'rejected', reason: expect.any(ConflictException) })
+    expect(await repository.findOneByOrFail({ id: job.id })).toMatchObject({
+      directDispatching: false,
+      status: JobStatus.IN_PROGRESS,
+      version: before.version + 1,
+    })
+  })
+
+  async function waitForBlockedClaims(blocker: ReturnType<DataSource['createQueryRunner']>, count: number) {
+    for (let i = 0; i < 200; i++) {
+      const [{ waiting }] = await blocker.query(
+        `SELECT count(*)::int AS waiting FROM pg_locks
+         WHERE NOT granted AND (
+           (database = (SELECT oid FROM pg_database WHERE datname=current_database()) AND relation = 'job'::regclass)
+           OR pg_backend_pid() = ANY(pg_blocking_pids(pid))
+         )`,
+      )
+      if (waiting >= count) return
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    throw new Error('acknowledgements did not reach the job lock')
+  }
+
+  it.each([JobType.CREATE_BOX, JobType.START_BOX])('serializes %s grants across independent batches', async (type) => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended, undefined, type)
+    await repository.update(job.id, { directDispatching: true })
+    const before = await repository.findOneByOrFail({ id: job.id })
+    const other = new JobService(repository, {} as any, {} as any, jobStateHandlerService as any)
+    const blocker = dataSource.createQueryRunner()
+    await blocker.startTransaction()
+    try {
+      await blocker.query('SELECT id FROM job WHERE id=$1 FOR UPDATE', [job.id])
+      const replies = Promise.allSettled(
+        [service, other].map((worker) => updateRunnerJobStatus(worker, job.id, runnerId, JobStatus.IN_PROGRESS)),
+      )
+      await waitForBlockedClaims(blocker, 2)
+      await blocker.commitTransaction()
+      const results = await replies
+      expect(results.filter((reply) => reply.status === 'fulfilled')).toHaveLength(1)
+      expect(results).toContainEqual({ status: 'rejected', reason: expect.any(ConflictException) })
+      expect((await repository.findOneByOrFail({ id: job.id })).version).toBe(before.version + 1)
+    } finally {
+      if (blocker.isTransactionActive) await blocker.rollbackTransaction()
+      await blocker.release()
+    }
+  })
+
+  it('checks freshness after acquiring the job lock', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended)
+    await repository.update(job.id, { directDispatching: true })
+    const blocker = dataSource.createQueryRunner()
+    await blocker.startTransaction()
+    try {
+      await blocker.query('SELECT id FROM job WHERE id=$1 FOR UPDATE', [job.id])
+      const response = updateRunnerJobStatus(service, job.id, runnerId, JobStatus.IN_PROGRESS)
+      await waitForBlockedClaims(blocker, 1)
+      await blocker.query(`UPDATE job SET "updatedAt"=clock_timestamp() - interval '10 minutes' WHERE id=$1`, [job.id])
+      await blocker.commitTransaction()
+      await expect(response).rejects.toThrow(ConflictException)
+      expect((await repository.findOneByOrFail({ id: job.id })).directDispatching).toBe(true)
+    } finally {
+      if (blocker.isTransactionActive) await blocker.rollbackTransaction()
+      await blocker.release()
+    }
+  })
 
   it('rejects an expired claim before the next sweep', async () => {
     const job = await insertJob(JobStatus.IN_PROGRESS, extended)
@@ -174,7 +264,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect((await repository.findOneByOrFail({ id: job.id })).directDispatching).toBe(false)
   })
 
-  it('expires an interrupted direct dispatch but preserves acknowledged extended work', async () => {
+  it('expires interrupted extended starts even after acknowledgement', async () => {
     const claimed = await insertJob(JobStatus.IN_PROGRESS, extended)
     const dispatch = await insertJob(JobStatus.IN_PROGRESS, extended)
     const pending = await insertJob(JobStatus.PENDING, extended)
@@ -184,9 +274,52 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     await repository.update(pending.id, { updatedAt: old, createdAt: old })
     await service.handleStaleJobs()
     expect((await repository.findOneByOrFail({ id: dispatch.id })).status).toBe(JobStatus.FAILED)
-    expect((await repository.findOneByOrFail({ id: claimed.id })).status).toBe(JobStatus.IN_PROGRESS)
+    expect((await repository.findOneByOrFail({ id: claimed.id })).status).toBe(JobStatus.FAILED)
     expect((await repository.findOneByOrFail({ id: pending.id })).status).toBe(JobStatus.FAILED)
     await expect(updateRunnerJobStatus(service, dispatch.id, runnerId, JobStatus.IN_PROGRESS)).rejects.toThrow()
+  })
+
+  it('rolls back the Box update if the expired job cannot be saved and retries on the next sweep', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended)
+    await repository.update(job.id, { updatedAt: new Date(Date.now() - 60 * 60_000) })
+    await dataSource.query("ALTER TABLE job ADD CONSTRAINT fail_expiry CHECK (status <> 'FAILED')")
+    try {
+      await service.handleStaleJobs()
+      expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.IN_PROGRESS)
+      expect(await dataSource.query('SELECT state FROM box WHERE id=$1', [job.resourceId])).toEqual([
+        { state: 'creating' },
+      ])
+    } finally {
+      await dataSource.query('ALTER TABLE job DROP CONSTRAINT fail_expiry')
+    }
+    await service.handleStaleJobs()
+    expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.FAILED)
+    expect(await dataSource.query('SELECT state FROM box WHERE id=$1', [job.resourceId])).toEqual([{ state: 'error' }])
+  })
+
+  it('expires a displaced attempt without settling the new owner or changing its job', async () => {
+    const old = await insertJob(JobStatus.IN_PROGRESS, extended)
+    const next = randomUUID()
+    await repository.update(old.id, { updatedAt: new Date(Date.now() - 60 * 60_000) })
+    await dataSource.query('UPDATE box SET "runnerId"=$1 WHERE id=$2', [next, old.resourceId])
+    const successor = new Job({
+      type: JobType.START_BOX,
+      runnerId: next,
+      status: JobStatus.IN_PROGRESS,
+      resourceType: ResourceType.BOX,
+      resourceId: old.resourceId,
+      payload: extended,
+    })
+    await repository.insert(successor)
+    const before = await repository.findOneByOrFail({ id: successor.id })
+    await service.handleStaleJobs()
+    await service.handleStaleJobs()
+    expect((await repository.findOneByOrFail({ id: old.id })).status).toBe(JobStatus.FAILED)
+    expect(await repository.findOneByOrFail({ id: successor.id })).toEqual(before)
+    expect(await dataSource.query('SELECT * FROM box WHERE id=$1', [old.resourceId])).toMatchObject([
+      { runnerId: next, state: 'creating', pending: true },
+    ])
+    expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
   })
 
   it.each([

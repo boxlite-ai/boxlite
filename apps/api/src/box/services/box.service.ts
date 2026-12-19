@@ -1348,6 +1348,19 @@ export class BoxService {
     return this.boxRepository.manager.create(Box, { ...snapshot, updatedAt: new Date(snapshot.updatedAt) })
   }
 
+  // Only the create request knows this pending identity. Public reads must still
+  // enforce admission and must never fall back to a name for a missing attempt.
+  async findCreatingBox(id: string, organizationId: string): Promise<Box> {
+    if (!id || !organizationId) throw new NotFoundException('Missing startup identity')
+    const box = await this.boxRepository.findOne({
+      where: { id, organizationId, state: Not(BoxState.DESTROYED) },
+      cache: false,
+    })
+    if (!box) throw new NotFoundException(`Box ${id} not found`)
+    await this.assertDeletionNotFailed(box)
+    return box
+  }
+
   @WithInstrumentation('box.lookup')
   async findOneByIdOrName(
     boxIdOrName: string,

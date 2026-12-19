@@ -48,6 +48,7 @@ import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
 import { recordBoxRequested } from '../box/utils/box-business-event.util'
 import { Box } from '../box/entities/box.entity'
+import { isBoxId } from '../box/utils/box-id.util'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
@@ -244,6 +245,7 @@ export class BoxliteBoxController {
                   // Same INSERT this request made — the freshFromInsert skip
                   // applies here too (identical contract to the branch below).
                   freshFromInsert: true,
+                  speculative: true,
                   admitted: true as const,
                 },
                 abort.signal,
@@ -391,7 +393,7 @@ export class BoxliteBoxController {
       // fallback instead. Both losing branches resolve their own rejection,
       // so a failure landing after the deadline won cannot surface unhandled.
       const read = await Promise.race([
-        this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false).then(
+        this.boxService.findCreatingBox(boxId, organizationId).then(
           (box) => ({ box, error: undefined as unknown }),
           (error) => ({ box: undefined, error }),
         ),
@@ -547,7 +549,12 @@ export class BoxliteBoxController {
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
   ): Promise<BoxResponseDto> {
-    const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    // A twelve-character name can also look like an ID. Only cache a true ID hit.
+    const byId = isBoxId(boxId) ? await this.boxService.findOneByIdOrName(boxId, authContext.organizationId) : undefined
+    const box =
+      byId?.id === boxId
+        ? byId
+        : await this.boxService.findOneByIdOrName(boxId, authContext.organizationId, undefined, undefined, false)
     const dto = await this.boxService.toBoxDtoWithExitCode(box)
     return boxToBoxResponse(dto)
   }

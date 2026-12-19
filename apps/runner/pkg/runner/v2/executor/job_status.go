@@ -16,10 +16,9 @@ import (
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 )
 
-func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, update *apiclient.UpdateJobStatus) error {
+func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, update *apiclient.UpdateJobStatus, proof *startupEvidence) error {
 	updatedAt, timestampErr := time.Parse(time.RFC3339Nano, job.GetUpdatedAt())
-	terminalStartup := update.Status != apiclient.JOBSTATUS_IN_PROGRESS && startupPolicy(job) != nil
-	if timestampErr == nil && !terminalStartup {
+	if timestampErr == nil {
 		// Match JobService's ten-minute stale threshold, allowing clock skew.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, updatedAt.Add(10*time.Minute-5*time.Second))
@@ -35,10 +34,15 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 			return context.DeadlineExceeded
 		}
 
+		if proof != nil {
+			if err := e.confirmStartup(ctx, job.Id, proof); err != nil {
+				return err
+			}
+		}
 		requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, response, err := e.client.JobsAPI.UpdateJobStatus(requestCtx, job.GetId()).UpdateJobStatus(*update).Execute()
 		cancel()
-		if err == nil || terminalStartup {
+		if err == nil {
 			return err
 		}
 		if ctx.Err() != nil {

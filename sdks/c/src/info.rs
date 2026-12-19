@@ -733,7 +733,9 @@ mod tests {
                 },
                 None,
             );
-            let raw = network_to_c_ptr(&Some(network));
+            let raw = NonNull::new(network_to_c_ptr(&Some(network)))
+                .expect("network info allocation")
+                .as_ptr();
             unsafe {
                 let present = !(*raw).deny_net.is_null();
                 let count = (*raw).deny_net_count;

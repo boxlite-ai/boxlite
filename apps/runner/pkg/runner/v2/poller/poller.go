@@ -97,11 +97,6 @@ func (s *Service) Start(ctx, intake context.Context) {
 		// Receiving the response orders the API's claim before our exit. A batch
 		// returned after intake closed belongs to the next runner's startup scan.
 		if intake.Err() != nil {
-			for i := range jobs {
-				if err := s.executor.HandoffStartup(&jobs[i]); err != nil {
-					s.log.ErrorContext(ctx, "Cannot save startup handoff", "job_id", jobs[i].Id, "error", err)
-				}
-			}
 			if err != nil {
 				s.log.WarnContext(ctx, "Final job poll failed during shutdown", "error", err)
 			}

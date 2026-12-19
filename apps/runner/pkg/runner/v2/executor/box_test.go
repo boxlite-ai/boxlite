@@ -109,7 +109,7 @@ func TestJobTraceContextAcceptsOnlyValidRemoteParents(t *testing.T) {
 
 func TestJobStatusRejectsUnserializableMetadataBeforeReporting(t *testing.T) {
 	e := Executor{}
-	err := e.updateJobStatus(t.Context(), &apiclient.Job{Id: testJobId}, apiclient.JOBSTATUS_COMPLETED, make(chan int), nil)
+	err := e.updateJobStatus(t.Context(), &apiclient.Job{Id: testJobId}, &jobResult{status: apiclient.JOBSTATUS_COMPLETED, resultMetadata: make(chan int)})
 	var unsupported *json.UnsupportedTypeError
 	if !errors.As(err, &unsupported) {
 		t.Fatalf("expected wrapped metadata encoding error, got %v", err)

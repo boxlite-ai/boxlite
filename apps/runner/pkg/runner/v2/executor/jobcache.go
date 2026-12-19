@@ -22,6 +22,7 @@ var (
 )
 
 type jobResult struct {
+	startup        *startupEvidence
 	status         apiclient.JobStatus
 	resultMetadata any
 	errorMessage   *string
@@ -87,6 +88,14 @@ func (c *jobCache) register(jobID string) (*jobCacheEntry, bool, error) {
 	entry := &jobCacheEntry{expiresAt: now.Add(c.ttl)}
 	c.entries[jobID] = entry
 	return entry, true, nil
+}
+
+func (c *jobCache) discardUnclaimed(id string, entry *jobCacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries[id] == entry && !entry.done {
+		delete(c.entries, id)
+	}
 }
 
 func (c *jobCache) complete(entry *jobCacheEntry, result *jobResult) {

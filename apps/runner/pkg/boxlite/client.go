@@ -47,6 +47,7 @@ type Client struct {
 	homeDir                string
 	kernelPath             string
 	mu                     sync.RWMutex
+	startups               sync.WaitGroup
 	boxes                  map[string]*boxlite.Box
 	uploadCancels          map[string]*uploadCancel
 	uploadAdmissionsClosed bool
@@ -446,17 +447,34 @@ func (c *Client) HomeDir() string {
 // `timeout=0` means "use the runtime default (10s)". Negative values are
 // clamped by the SDK.
 func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
+	c.DrainStartups()
+	return c.runtime.Shutdown(ctx, timeout)
+}
+
+// DrainStartups seals admission before waiting. An admitted startup can still
+// take mu to publish its handle, so the wait must be outside the critical section.
+func (c *Client) DrainStartups() {
 	c.mu.Lock()
 	c.closeUploadAdmissionsLocked()
 	c.mu.Unlock()
-	return c.runtime.Shutdown(ctx, timeout)
+	c.startups.Wait()
+}
+
+func (c *Client) admitStartup() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.uploadAdmissionsClosed {
+		return &boxlite.Error{Code: boxlite.ErrStopped, Message: "runner is shutting down"}
+	}
+	c.startups.Add(1)
+	return nil
 }
 
 // Close releases the BoxLite runtime handle. Prefer calling `Shutdown` first
 // so boxes get a graceful stop before the C handle is freed.
 func (c *Client) Close() error {
+	c.DrainStartups()
 	c.mu.Lock()
-	c.closeUploadAdmissionsLocked()
 	boxes := make([]*boxlite.Box, 0, len(c.boxes))
 	for id, bx := range c.boxes {
 		boxes = append(boxes, bx)
@@ -480,6 +498,10 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
+	if err := c.admitStartup(); err != nil {
+		return "", "", err
+	}
+	defer c.startups.Done()
 	return c.createWithMounts(ctx, boxDto, nil)
 }
 
@@ -877,6 +899,10 @@ func boxLookupError(err error) error {
 
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
+	if err := c.admitStartup(); err != nil {
+		return "", err
+	}
+	defer c.startups.Done()
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -1033,7 +1059,7 @@ func ToBoxState(state boxlite.State) enums.BoxState {
 // BoxExists distinguishes absence from runtime lookup failures without fetching
 // a bootable handle. GetBoxInfo intentionally maps absence to an unknown state.
 func (c *Client) BoxExists(ctx context.Context, boxId string) (bool, error) {
-	_, err := c.nativeBoxInfo(ctx, boxId)
+	_, err := c.SavedBoxInfo(ctx, boxId)
 	if boxlite.IsNotFound(err) {
 		return false, nil
 	}
@@ -1147,13 +1173,18 @@ func (c *Client) ListImages(ctx context.Context) ([]boxlite.ImageInfo, error) {
 
 // Ping checks if the BoxLite runtime is healthy.
 func (c *Client) Ping(ctx context.Context) error {
-	_, err := c.runtime.Metrics(ctx)
+	_, err := c.Metrics(ctx)
 	return err
 }
 
 // Metrics returns runtime-level metrics.
 func (c *Client) Metrics(ctx context.Context) (*boxlite.RuntimeMetrics, error) {
-	return c.runtime.Metrics(ctx)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.uploadAdmissionsClosed {
+		return nil, &boxlite.Error{Code: boxlite.ErrStopped, Message: "runner is shutting down"}
+	}
+	return c.runtime.Metrics(context.WithoutCancel(ctx))
 }
 
 // BoxMetrics returns metrics for a specific box.
@@ -1167,7 +1198,12 @@ func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetr
 
 // ListInfo returns info for all boxes managed by this runtime.
 func (c *Client) ListInfo(ctx context.Context) ([]boxlite.BoxInfo, error) {
-	return c.listPublicBoxes(ctx)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.uploadAdmissionsClosed {
+		return nil, &boxlite.Error{Code: boxlite.ErrStopped, Message: "runner is shutting down"}
+	}
+	return c.listPublicBoxes(context.WithoutCancel(ctx))
 }
 
 // WatchSSHUsage holds a separate native handle for the subscription.

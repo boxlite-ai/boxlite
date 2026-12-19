@@ -41,10 +41,11 @@ const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 function canExpire(job: Job, threshold: Date): boolean {
   if (job.updatedAt >= threshold) return false
-  const restricted = hasExtendedOutbound(job)
-  if (job.status === JobStatus.PENDING) return restricted
-  if (job.status !== JobStatus.IN_PROGRESS) return false
-  return !restricted || job.directDispatching || (job.type !== JobType.START_BOX && job.type !== JobType.CREATE_BOX)
+  return job.status === JobStatus.IN_PROGRESS || (job.status === JobStatus.PENDING && hasExtendedOutbound(job))
+}
+
+function extendedStart(job: Job): boolean {
+  return (job.type === JobType.START_BOX || job.type === JobType.CREATE_BOX) && hasExtendedOutbound(job)
 }
 export const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
 export const JOB_STATUS_BATCH_MAX_SIZE = 32
@@ -782,12 +783,13 @@ export class JobService implements OnModuleDestroy {
            SELECT * FROM jsonb_to_recordset($1::jsonb)
              AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, now timestamptz)
          ), previous AS (
-           SELECT j.id, j.status
+           SELECT j.id, j.status, j."updatedAt", j."directDispatching",
+                  j.type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('j.payload')} AS startup
            FROM job AS j
            JOIN input AS v ON j.id=v."jobId" AND j."runnerId"=v."runnerId"
            WHERE CASE WHEN j.type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('j.payload')}
              THEN v.status='IN_PROGRESS' AND j.status='IN_PROGRESS'
-               AND (NOT j."directDispatching" OR j."updatedAt" > v.now - make_interval(mins => ${DEFAULT_STALE_TIMEOUT_MINUTES}))
+               AND j."directDispatching"
                AND EXISTS (SELECT 1 FROM box AS b WHERE b.id=j."resourceId" AND b."runnerId"::text=j."runnerId"
                AND b."desiredState"='started' FOR SHARE)
              ELSE true END
@@ -830,6 +832,8 @@ export class JobService implements OnModuleDestroy {
          JOIN previous AS p ON p.id=v."jobId"
          WHERE j.id=v."jobId"
            AND j."runnerId"=v."runnerId"
+           AND (NOT p.startup OR (p."directDispatching"
+                AND p."updatedAt" > clock_timestamp() - make_interval(mins => ${DEFAULT_STALE_TIMEOUT_MINUTES})))
            AND (
              p.status=v.status
              OR (p.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED')
@@ -858,12 +862,21 @@ export class JobService implements OnModuleDestroy {
     )
     const previousStatusById = new Map(updatedRows.map((row) => [row.id, row.previousStatus]))
     const leadStatusById = new Map(rows.map((row) => [row.jobId, row.status]))
+    const authorized = new Set<string>()
     for (const waiter of waiters) {
       const updatedJob = updatedById.get(waiter.jobId)
       // Defense in depth for the runner scoping above: the statement matches
       // only the lead's runner, so a waiter from another runner must never be
       // resolved with a Job it does not own.
       if (updatedJob && updatedJob.runnerId === waiter.runnerId) {
+        // Batching may share a terminal result, but one claim permits one execution.
+        if (waiter.status === JobStatus.IN_PROGRESS && extendedStart(updatedJob)) {
+          if (authorized.has(updatedJob.id)) {
+            waiter.reject(new ConflictException('Startup attempt already acknowledged'))
+            continue
+          }
+          authorized.add(updatedJob.id)
+        }
         this.logger.debug(`Updated job ${waiter.jobId} status to ${waiter.status}`)
         waiter.resolve(updatedJob)
       }
@@ -1023,20 +1036,9 @@ export class JobService implements OnModuleDestroy {
     afterId?: string,
     capabilities: string[] = [],
   ): Promise<PaginatedList<JobDto>> {
-    // IN_PROGRESS is only listed for the startup recovery replay (the poll
-    // claims through PENDING). A direct dispatch whose POST may still be in
-    // flight stays invisible to it: claiming such a row would race the intake,
-    // and the secret-bearing recovery path would fail a healthy create. Every
-    // dispatch exit clears directDispatching, so once the dispatch has
-    // resolved the row replays normally after a restart, however fresh.
-    //
-    // Accepted trade-off: the replay lists once per runner process, so a scan
-    // that runs while the flag is still set skips that row for good. It takes
-    // a runner replaced inside the dispatch window (the 10s POST timeout plus
-    // the clearing UPDATE), or a flag that never clears because the API
-    // process died before the dispatch exit or that UPDATE failed. The job
-    // then converges through the callback or the stale-job sweep instead of a
-    // replay.
+    // Recovery skips a direct dispatch while the POST may still be in flight.
+    // Extended startups remain hidden until the Runner acknowledges the claim.
+    // An unconfirmed dispatch converges through the stale-job sweep.
     const recoveryListing = status === JobStatus.IN_PROGRESS
     const [jobs, total] = await this.jobRepository.findAndCount({
       where: {
@@ -1136,6 +1138,51 @@ export class JobService implements OnModuleDestroy {
     return allowedTransitions[currentStatus]?.includes(newStatus) ?? false
   }
 
+  private async expireStartup(job: Job, threshold: Date): Promise<void> {
+    // Called inside the Box transaction. Recheck the exact attempt after the
+    // lock wait so a fresh acknowledgement rolls back the provisional Box write.
+    const failAttempt = async (manager: EntityManager) => {
+      const current = await manager.findOne(Job, {
+        where: { id: job.id, runnerId: job.runnerId, resourceId: job.resourceId, type: job.type },
+        lock: { mode: 'pessimistic_write' },
+      })
+      if (!current || current.completedAt || !extendedStart(current) || !canExpire(current, threshold)) {
+        throw new BoxConflictError()
+      }
+      current.status = JobStatus.FAILED
+      current.errorMessage = STALE_JOB_ERROR_REASON
+      current.completedAt = new Date()
+      const payload = current.getPayload()
+      if (payload?.secretCredential) {
+        delete payload.secretCredential
+        current.payload = JSON.stringify(payload)
+      }
+      await manager.save(Job, current)
+    }
+    job.status = JobStatus.FAILED
+    job.errorMessage = STALE_JOB_ERROR_REASON
+    try {
+      await this.jobStateHandlerService.settleStartup(job, failAttempt)
+    } catch (error) {
+      if (!(error instanceof BoxConflictError)) throw error
+      // A displaced attempt still owns its old job slot, but no Box transition.
+      await this.jobRepository.manager.transaction(async (manager) => {
+        const [box] = await manager.query(
+          'SELECT "runnerId", state, pending, "desiredState" FROM box WHERE id=$1 FOR UPDATE',
+          [job.resourceId],
+        )
+        if (
+          box?.runnerId === job.runnerId &&
+          box.pending &&
+          box.state !== BoxState.ERROR &&
+          box.desiredState === BoxDesiredState.STARTED
+        )
+          throw error
+        await failAttempt(manager)
+      })
+    }
+  }
+
   /**
    * Cron job to check for stale jobs and mark them as failed
    * Runs every minute to find jobs that have been IN_PROGRESS for too long
@@ -1149,10 +1196,6 @@ export class JobService implements OnModuleDestroy {
           status: JobStatus.IN_PROGRESS,
           type: In(Object.values(JobType)),
           updatedAt: LessThan(threshold),
-          payload: Raw(
-            () =>
-              `NOT (${extendedOutboundSql('"payload"')} AND "type" IN ('CREATE_BOX','START_BOX') AND NOT "directDispatching")`,
-          ),
         },
         take: 500,
       })
@@ -1177,7 +1220,8 @@ export class JobService implements OnModuleDestroy {
 
       for (const job of staleJobs) {
         try {
-          await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
+          if (extendedStart(job)) await this.expireStartup(job, threshold)
+          else await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
 
           this.logger.warn(
             `Marked job ${job.id} (type: ${job.type}, resource: ${job.resourceType} ${job.resourceId}) as failed due to timeout`,

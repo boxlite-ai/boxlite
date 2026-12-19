@@ -152,7 +152,7 @@ func (e *Executor) retryDirectReport(ctx context.Context, job *apiclient.Job, en
 	// callback: an HTTP request that already returned, or a startup sequence
 	// that has moved on, must not own the retry's lifetime.
 	ctx = trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(e.extractTraceContext(ctx, job)))
-	if err := e.updateJobStatus(ctx, job, result.status, result.resultMetadata, result.errorMessage); err != nil {
+	if err := e.updateJobStatus(ctx, job, result); err != nil {
 		e.log.ErrorContext(ctx, "Failed to retry direct job status", "job_id", job.GetId(), "error", err)
 		e.directJobCache().abandonReport(entry)
 		return
@@ -162,13 +162,9 @@ func (e *Executor) retryDirectReport(ctx context.Context, job *apiclient.Job, en
 
 type startupRecoveryKey struct{}
 
-// Recover executes a job listed as in progress on runner startup.
-// The job may have run before the previous process exited, or it may be a
-// direct dispatch the previous process accepted mid-flight. The replay
-// registers through the same dedupe cache as the HTTP intake, so a job the
-// intake already accepted (or reported) executes — and reports — exactly
-// once; a cache at capacity falls back to the ordinary path rather than
-// strand a mid-flight job.
+// Recover joins known jobs or retries their cached result. Ordinary jobs
+// can replay after a restart. An extended startup without a cached result
+// fails without execution, even when the cache is full.
 func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
 	ctx = context.WithValue(ctx, startupRecoveryKey{}, true)
 	cache := e.directJobCache()
@@ -247,36 +243,33 @@ func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry 
 
 	jobLog.InfoContext(ctx, "Executing job")
 
+	var result *jobResult
 	if policy := startupPolicy(job); policy != nil {
-		defer func() { job.Payload = nil }()
-		if err := e.runStartup(ctx, job, policy, directEntry); err != nil {
-			jobLog.ErrorContext(ctx, "Extended startup awaiting reconciliation", "error", err)
+		result = e.runStartup(ctx, job, policy)
+		job.Payload = nil
+		if result == nil {
+			if directEntry != nil {
+				e.directJobCache().discardUnclaimed(job.Id, directEntry)
+			}
+			jobLog.WarnContext(ctx, "Startup was not acknowledged")
+			return
 		}
-		return
+	} else {
+		metadata, err := e.executeJob(ctx, job)
+		result = &jobResult{status: apiclient.JOBSTATUS_COMPLETED, resultMetadata: metadata}
+		if err != nil {
+			msg := err.Error()
+			result.status, result.errorMessage = apiclient.JOBSTATUS_FAILED, &msg
+		}
 	}
-
-	// Execute the job based on type
-	resultMetadata, err := e.executeJob(ctx, job)
-
-	// Update job status
-	status := apiclient.JOBSTATUS_COMPLETED
-	var errorMessage *string
-	if err != nil {
-		status = apiclient.JOBSTATUS_FAILED
-		errMsg := err.Error()
-		errorMessage = &errMsg
+	if result.errorMessage != nil {
 		jobSpan.SetStatus(codes.Error, "job execution failed")
-		jobLog.ErrorContext(ctx, "Job failed", "error", err)
+		jobLog.ErrorContext(ctx, "Job failed", "error", *result.errorMessage)
 	} else {
 		jobLog.InfoContext(ctx, "Job completed successfully")
 	}
-
 	if directEntry != nil {
-		e.directJobCache().complete(directEntry, &jobResult{
-			status:         status,
-			resultMetadata: resultMetadata,
-			errorMessage:   errorMessage,
-		})
+		e.directJobCache().complete(directEntry, result)
 	}
 
 	if e.reportCtx.Err() != nil {
@@ -290,7 +283,7 @@ func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry 
 		return
 	}
 	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
-	reportErr := e.updateJobStatus(reportCtx, job, status, resultMetadata, errorMessage)
+	reportErr := e.updateJobStatus(reportCtx, job, result)
 	if reportErr != nil {
 		if directEntry != nil {
 			e.directJobCache().abandonReport(directEntry)
@@ -377,7 +370,8 @@ func (e *Executor) dispatchJob(ctx context.Context, job *apiclient.Job) (any, er
 }
 
 // updateJobStatus reports job completion status to the API
-func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, status apiclient.JobStatus, resultMetadata any, errorMessage *string) error {
+func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, result *jobResult) error {
+	status, resultMetadata, errorMessage := result.status, result.resultMetadata, result.errorMessage
 	// Create a span for the API call - otelhttp will create a child span for the HTTP request
 	tracer := otel.Tracer("runner")
 	ctx, span := tracer.Start(ctx, "update_job_status",
@@ -402,7 +396,7 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, stat
 		updateStatus.SetResultMetadata(string(resultMetadataJSON))
 	}
 
-	err := e.reportJobStatus(ctx, job, updateStatus)
+	err := e.reportJobStatus(ctx, job, updateStatus, result.startup)
 
 	if err != nil {
 		span.RecordError(err)

@@ -63,22 +63,23 @@ func (b *policyBackend) Start(ctx context.Context, _ string, _ *string, _ map[st
 }
 
 func TestExtendedStartupRecovery(t *testing.T) {
-	for _, scenario := range []string{"direct", "expired", "handoff", "missing", "executing", "noop", "immediate_exit", "exited", "poll", "lost_ack", "old_result", "lost_failure", "lost_success", "replaced"} {
+	for _, scenario := range []string{"direct", "poll", "expired", "lost_ack", "noop", "immediate_exit", "exited", "replaced", "lost_failure", "lost_result", "full_cache", "old_result", "retry"} {
 		t.Run(scenario, func(t *testing.T) {
 			h := newHarness(t, nil)
 			e := h.executor
 			e.checkpointWorkDir = filepath.Join(h.workDir, "checkpoints")
-			b := &policyBackend{fakeBackend: h.backend, fail: scenario == "lost_failure", saved: sdk.BoxInfo{ID: "native", State: sdk.StateRunning, StartedAt: time.Now(), Network: &sdk.NetworkInfo{Outbound: sdk.OutboundNetworkInfo{Mode: sdk.NetworkModeEnabled, DenyNet: []string{"example.org:443"}}}}}
-			if scenario != "noop" {
-				b.saved.State = sdk.StateStopped
-			}
+			b := &policyBackend{fakeBackend: h.backend, fail: scenario == "lost_failure", saved: sdk.BoxInfo{ID: "native", State: sdk.StateStopped, StartedAt: time.Now(), Network: &sdk.NetworkInfo{Outbound: sdk.OutboundNetworkInfo{Mode: sdk.NetworkModeEnabled, DenyNet: []string{"example.org:443"}}}}}
 			e.backend = b
 			job := directCreateJob()
 			job.Id = uuid.NewString()
+			job.SetUpdatedAt(time.Now().Format(time.RFC3339Nano))
 			job.SetPayload(`{"id":"box-1","outbound":{"mode":"enabled","allow_net":[],"deny_net":["example.org:443"]}}`)
 			job.ResourceId = "box-1"
 			if b.fail || scenario == "noop" || scenario == "immediate_exit" {
 				job.Type = api.JOBTYPE_START_BOX
+			}
+			if scenario == "noop" {
+				b.saved.State = sdk.StateRunning
 			}
 			if scenario == "old_result" {
 				job.SetUpdatedAt(time.Now().Add(-time.Hour).Format(time.RFC3339Nano))
@@ -86,6 +87,7 @@ func TestExtendedStartupRecovery(t *testing.T) {
 			wire := *job
 			var mu sync.Mutex
 			var statuses []api.JobStatus
+			recovered := make(chan struct{}, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -94,7 +96,7 @@ func TestExtendedStartupRecovery(t *testing.T) {
 						wire.Status = api.JOBSTATUS_FAILED
 					}
 					if !strings.Contains(r.URL.Query().Get("capabilities"), dto.ExtendedOutboundCapability) {
-						t.Error("missing live capability")
+						t.Error("missing capability")
 					}
 				} else {
 					var body api.UpdateJobStatus
@@ -102,7 +104,19 @@ func TestExtendedStartupRecovery(t *testing.T) {
 						t.Error(err)
 					}
 					statuses = append(statuses, body.Status)
-					if scenario == "expired" || (len(statuses) == 1 && (scenario == "exited" || strings.HasPrefix(scenario, "lost") || scenario == "replaced")) {
+					if body.Status == api.JOBSTATUS_FAILED {
+						if body.GetErrorMessage() != "extended startup failed" || body.GetResultMetadata() != "" {
+							t.Error("unsafe failure report")
+						}
+						if scenario == "lost_result" || scenario == "full_cache" {
+							recovered <- struct{}{}
+						}
+					}
+					if scenario == "retry" && len(statuses) == 2 {
+						w.WriteHeader(503)
+						return
+					}
+					if scenario == "lost_ack" || (len(statuses) == 2 && (scenario == "exited" || scenario == "replaced" || scenario == "lost_failure" || scenario == "lost_result" || scenario == "full_cache")) {
 						w.WriteHeader(409)
 						return
 					}
@@ -115,81 +129,69 @@ func TestExtendedStartupRecovery(t *testing.T) {
 			cfg.Servers = api.ServerConfigurations{{URL: server.URL}}
 			e.client = api.NewAPIClient(cfg)
 			ctx := t.Context()
-			p := startupPolicy(job)
-			path, err := e.startupFile(job.Id)
-			if err != nil || p == nil {
-				t.Fatal(err)
+			cache := e.directJobCache()
+			var entry *jobCacheEntry
+			if scenario != "poll" {
+				entry, _, _ = cache.register(job.Id)
 			}
-			if scenario == "poll" {
-				e.execute(ctx, job, nil)
-			} else if scenario == "direct" || scenario == "expired" || scenario == "lost_ack" {
-				entry, _, _ := e.directJobCache().register(job.Id)
-				e.execute(ctx, job, entry)
-			} else {
-				if scenario != "missing" {
-					if err := e.HandoffStartup(job); err != nil {
-						t.Fatal(err)
-					}
-					if scenario == "executing" {
-						rec := newRecord(job, p)
-						rec.Phase = "executing"
-						if err = rec.save(path, false); err != nil {
-							t.Fatal(err)
-						}
-					}
-					if err = e.HandoffStartup(job); !os.IsExist(err) {
-						t.Fatalf("overwrote handoff: %v", err)
-					}
-				}
-				e.execute(context.WithValue(ctx, startupRecoveryKey{}, true), job, nil)
-			}
-			if scenario == "exited" {
-				b.saved.State = sdk.StateStopped
-			}
-			if scenario == "replaced" {
-				b.saved.ID = "other"
-			}
-			if b.fail {
-				data, err := os.ReadFile(path)
-				if err != nil || strings.Contains(string(data), "private detail") || !strings.Contains(string(data), "failed") {
-					t.Fatal("missing sanitized failure evidence", err)
-				}
-			}
-			// Simulate loss of all process memory, including the direct dispatch cache.
-			restart := &Executor{client: e.client, log: e.log, backend: b, checkpointWorkDir: e.checkpointWorkDir}
-			restart.RetryStartupReports(ctx)
-			mu.Lock()
-			defer mu.Unlock()
-			expected := []api.JobStatus{api.JOBSTATUS_COMPLETED}
+			e.execute(ctx, job, entry)
+			want := []api.JobStatus{api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_COMPLETED}
 			count := 1
 			switch scenario {
-			case "lost_ack":
-				expected = []api.JobStatus{api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_COMPLETED}
-			case "direct", "poll":
-				expected = []api.JobStatus{api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_COMPLETED}
-			case "expired":
-				expected = []api.JobStatus{api.JOBSTATUS_IN_PROGRESS}
+			case "lost_ack", "expired", "old_result":
 				count = 0
-			case "noop":
-				expected = []api.JobStatus{api.JOBSTATUS_FAILED}
-				count = 0
-			case "executing":
-				expected = []api.JobStatus{api.JOBSTATUS_FAILED}
-				count = 0
-			case "missing":
-				expected = nil
-				count = 0
-			case "lost_failure":
-				expected = []api.JobStatus{api.JOBSTATUS_FAILED, api.JOBSTATUS_FAILED}
-			case "lost_success", "exited":
-				expected = []api.JobStatus{api.JOBSTATUS_COMPLETED, api.JOBSTATUS_COMPLETED}
-			case "replaced":
-				if _, err := os.Stat(path); err != nil {
-					t.Fatal("discarded uncertain evidence")
+				want = nil
+				if scenario == "lost_ack" {
+					want = []api.JobStatus{api.JOBSTATUS_IN_PROGRESS}
 				}
+				if _, fresh, _ := cache.register(job.Id); !fresh {
+					t.Error("unconfirmed claim retained its cache slot")
+				}
+			case "noop":
+				count = 0
+				want[1] = api.JOBSTATUS_FAILED
+			case "retry":
+				want = append(want, api.JOBSTATUS_COMPLETED)
+			case "lost_failure", "exited", "replaced":
+				if scenario == "exited" {
+					b.saved.State = sdk.StateStopped
+					want = append(want, api.JOBSTATUS_COMPLETED)
+				} else if scenario == "replaced" {
+					b.saved.StartedAt = b.saved.StartedAt.Add(time.Minute)
+				} else {
+					want[1] = api.JOBSTATUS_FAILED
+					want = append(want, api.JOBSTATUS_FAILED)
+				}
+				done, result, sent := cache.snapshot(entry)
+				if !done || sent || result == nil {
+					t.Fatal("no retryable result")
+				}
+				if b.fail && (result.errorMessage == nil || *result.errorMessage != "extended startup failed" || result.resultMetadata != nil) {
+					t.Fatal("failure cached with private details")
+				}
+				job.Payload = nil
+				e.retryDirectReport(ctx, job, entry, result)
+			case "lost_result", "full_cache":
+				restart := &Executor{client: e.client, log: e.log, reportCtx: ctx, backend: b, jobcache: newJobCache(time.Minute, 1, time.Now)}
+				if scenario == "full_cache" {
+					restart.jobcache.register("busy")
+				}
+				next := wire
+				restart.Recover(ctx, &next)
+				select {
+				case <-recovered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("unconfirmed result did not fail on restart")
+				}
+				want = append(want, api.JOBSTATUS_FAILED)
 			}
-			if b.calls != count || !slices.Equal(statuses, expected) {
-				t.Fatalf("calls=%d statuses=%v want %d %v", b.calls, statuses, count, expected)
+			mu.Lock()
+			defer mu.Unlock()
+			if b.calls != count || !slices.Equal(statuses, want) {
+				t.Fatalf("calls=%d statuses=%v want %d %v", b.calls, statuses, count, want)
+			}
+			if _, err := os.Stat(filepath.Join(h.workDir, "outbound-starts")); !os.IsNotExist(err) {
+				t.Fatal("created startup files")
 			}
 		})
 	}
