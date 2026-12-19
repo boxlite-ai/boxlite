@@ -7288,6 +7288,7 @@ components:
             text: New feature available!
             learnMoreUrl: https://example.com
         pylonAppId: pylon-app-123
+        googleTagManagerId: GTM-XXXXXXX
         proxyTemplateUrl: "https://{{PORT}}-{{boxId}}.proxy.example.com"
         dashboardUrl: https://dashboard.example.com
         maintananceMode: false
@@ -7332,6 +7333,11 @@ components:
         pylonAppId:
           description: Pylon application ID
           example: pylon-app-123
+          type: string
+        googleTagManagerId:
+          description: Google Tag Manager container ID the Console loads for usage
+            analytics
+          example: GTM-XXXXXXX
           type: string
         proxyTemplateUrl:
           description: Proxy template URL
@@ -7658,6 +7664,7 @@ components:
         total: 6.027456183070403
         page: 1.4658129805029452
         totalPages: 5.962133916683182
+        hasMore: true
         nextToken: nextToken
       properties:
         items:
@@ -7670,6 +7677,10 @@ components:
           type: number
         totalPages:
           type: number
+        hasMore:
+          description: True when more matching rows exist than the capped total reports;
+            total is exact when this is false or absent
+          type: boolean
         nextToken:
           description: Token for next page in cursor-based pagination
           type: string

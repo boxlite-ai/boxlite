@@ -510,6 +510,26 @@ loses the connection after a partial reply rejects its remaining commands
 with `AbortError` immediately, a path no retry limit covers, and publishes
 are low-volume enough that one socket write each costs nothing.
 
+The checkpoint reconciliation sweep replays terminal checkpoint jobs whose
+callback was lost; it runs every 10 seconds. It now drives from the small
+pending sides instead of one LEFT JOIN over both tables. Each side is one
+capped query, and the results merge on completion order.
+
+The partial indexes `checkpoint_creating_job_idx` and
+`checkpoint_operation_pending_job_idx` keep each side a handful of entries
+with job primary-key probes. The pending sets only hold stuck rows, so an
+idle system reads an empty index. Before this change the sweep was the
+database's slowest statement: 1.96s mean over ~113k executions, about 0.8
+of the instance's 2 vCPUs.
+
+The organization usage-window reads (`OrganizationOverviewService`,
+`usage.sql.ts` UNION) filter by organizationId equality plus a startAt
+range. Both tables lacked an org-leading window index; the
+(organizationId, endAt) index is partial on `cpu > 0`, which these reads
+do not filter on. `idx_box_usage_periods_org_window` and
+`idx_box_usage_periods_archive_org_window` add (organizationId, startAt)
+to each table.
+
 ## HTTP forwarding to runners
 
 The REST controller owns one HTTP proxy for execution, file, metrics and SSH
@@ -844,10 +864,75 @@ notification after the Box, import job and operation commit. Failed admission
 does not emit it; listener failures are logged without repeating creation.
 
 The import completion transaction verifies operation ID, target sequence and
-current job ownership, then marks the Box `stopped` and clears its checkpoint
-ownership. The desired state `started` then starts it. Late or replayed callbacks cannot commit
-an older attempt. If that commit fails after native import, reconciliation
-replays the durable success receipt without scheduling another import.
+current job ownership, then marks the Box `stopped` and clears checkpoint
+ownership. After commit, the `checkpoint_restored` state event wakes BoxManager.
+
+BoxManager waits up to 30 seconds for the Box lock, then reads the current
+state and desired state. For a stopped Box that still requests `started`, it
+runs the normal startup checks and queues `START_BOX` on the ready runner.
+If the stored desired state is already `destroyed`, reconciliation follows it.
+
+Calling `BoxService.destroy` during an ordinary pending restart after import
+returns HTTP 409 (`Box state change in progress`). A restart waiting for a
+filestore volume has a separate deletion exception.
+
+The creation handler can still hold the lock when the import commits.
+
+```text
+API waiter       CREATED handler       Import receiver      Restore listener
+wait for STARTED     lock Box
+       │             see active import
+       │             │                 commit STOPPED ────→ wait for lock
+       │             release lock ────────────────────────→ acquire lock
+       │                                                    read current intent
+       │                                                    ├─ started   → START_BOX
+       │                                                    └─ stored destroy → DESTROY_BOX
+```
+
+The restore listener starts its ten-second sync budget after obtaining a
+renewable lease. Ordinary sync includes the Redis lock request in that budget.
+Both release only the lock they own.
+
+For a stopped Box, v2 dispatch checks Redis ownership and queues `START_BOX`
+against the Box snapshot. It checks ownership again before writing `starting`
+and the activity timestamp. No PostgreSQL row lock spans these steps.
+
+```text
+BoxManager    check owner → enqueue START_BOX → check owner → write STARTING
+Runner                            ↓
+                          poll or receive notice
+```
+
+A failed ownership check leaves the Box available for reconciliation. Each
+Redis check has at most one second and ends early on lease cancellation.
+
+Sync failures, runner errors and startup timeouts follow the same rule.
+Before writing `ERROR`, the worker checks Redis ownership before requesting
+the Box row lock and again after acquiring it. If ownership changed during
+the wait, the old worker leaves the Box unchanged even when its lifecycle
+fields still match.
+
+The ten-second budget limits dispatch and retries. A v0 runner may reject
+a request after that window, or a slow status check may reveal a startup
+timeout. The worker records the failure if both ownership checks succeed.
+
+An inbound access change can advance the Box version before insertion.
+BoxManager then rechecks ownership and reads the current Box and checkpoint
+within the original sync budget. A stored destroy intent takes priority.
+
+The job survives a failed state write. If notification fails, the runner
+can poll for the job. The unique index prevents duplicate unfinished jobs
+for the same Box and runner.
+
+Once the job finishes, another sync can queue a start before the callback
+updates the Box. A callback that reads `stopped` can lose its update if
+`starting` is written first. The Box can then stay in `starting` and lose
+the original runner error.
+
+Late or replayed import callbacks cannot commit an older attempt. If the
+transaction fails after native import, reconciliation replays the durable success receipt
+without scheduling another import. If the event is lost or the lock wait
+expires, periodic state synchronization can still pick up the Box.
 
 A failed import, including a terminal runner job whose success receipt is
 missing or invalid, leaves the Box in `error` and keeps its checkpoint use.
@@ -891,10 +976,16 @@ Run the transaction and HTTP admission checks with
 `make test:apps:api TEST_FILES='checkpoint|job-state-handler'`, providing
 `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD` and `DB_DATABASE` for a test
 PostgreSQL instance. Without `DB_HOST`, the database suites are skipped.
+
+The `checkpoint restore dispatch` cases also require `REDIS_HOST`. Set
+`REDIS_PORT` if Redis uses a port other than 6379 and provide `REDIS_USERNAME`
+and `REDIS_PASSWORD` when authentication is enabled.
+
 Checkpoint ownership lives in `box_checkpoint_state`, an optional one-to-one
 record keyed by `boxId`. Ordinary Box queries do not load this table. Lifecycle
-synchronization and deletion explicitly read Box and checkpoint ownership in
-one query; callback transactions lock the checkpoint, Box, coordination record,
+synchronization and deletion read Box and checkpoint ownership in one query.
+
+Callback transactions lock the checkpoint, Box, coordination record,
 then operation in that order. The Box lock also serializes first use before a
 coordination record exists.
 
@@ -978,7 +1069,22 @@ listen on the API's HTTP server, so each upgrade reaches both. The notification
 gateway disables engine.io's `destroyUpgrade` cleanup, which ends any upgrade
 outside its own path that has written nothing after one second: a legitimate
 attach handshake waits for the Box to resume and for the runner to answer.
-`main.ts` closes upgrades on every other path itself.
+After checking Cloud App, attach and notification routes, `main.ts` sends an
+empty HTTP 404 with `Connection: close` before closing an unmatched upgrade.
+
+`GET /api/v1/boxes/{boxId}/attach` connects to the existing main process.
+The optional organization prefix works as on execution attach. Use a bearer
+with Box write access. Execution tickets authorize only their named execution.
+The `101` response includes `x-boxlite-execution-id`. Connecting through the
+execution route while that socket is active returns `409`. Both routes accept
+`stdin=0` or `stdin=false` for read-only access. After authentication, the API
+rejects invalid or repeated `stdin` values with `400` before resuming the Box
+or updating its last activity time.
+
+For a failed handshake, find `http.request.completed` with `http.operation=box.attach`.
+Check `attach.stage` and `attach.reason`. When the request reached the Runner,
+use the event's trace ID to find its `trace_id`, `stage` and `reason` fields.
+For example, `claim` with `slot_occupied` identifies a second client.
 
 ```mermaid
 sequenceDiagram
@@ -1641,7 +1747,7 @@ flowchart LR
     CI[Managed CI execution] --> Event[Business event]
     Image[Started tenant image] --> Event
     Ingest --> Event
-    Event --> Consent[Check personal and creator grants]
+    Event --> Consent[Check personal and creator choices]
     Consent -->|Eligible| PH[PostHog]
     Event --> OTLP[OTLP / HyperDX]
 ```
@@ -1654,14 +1760,20 @@ Older Guests return Unsupported. Run API ingestion before enabling reporting bin
 The Cloud reporter uses a dedicated HTTP transport, a one-second flush timer and a two-second request deadline, without retries or redirects.
 Forwarding and SSH authentication never await uploads; shutdown cancels uploads instead of flushing them synchronously.
 Overflow and collection failures have diagnostics, and failed uploads count observations as delivery-unconfirmed.
+
 API rejection counts are logged separately. Memory queues are volatile; process/Guest exits, failed drains and resource deletion can lose evidence.
+
 The hosted API records CI activity after accepting a signed GitHub `workflow_job` webhook for a connected organization.
 A BoxLite resource label on `queued` emits `cloud.ci.request` at `created_at`.
 An assigned runner ID and BoxLite JIT name on `in_progress` or `completed` emit `runner_started` at `started_at` or `runner_completed` at `completed_at`.
+
 Completion counts the reported end of execution for every conclusion, including failure.
-The creator's current analytics grant must cover Job creation (`ci.job_created_at` on usage events), including for delayed deliveries.
+Usage events carry `ci.job_created_at`. A creator's saved "off" stops them, including delayed deliveries.
+
 Each accepted receipt has its own event ID. All three phases share an opaque Job correlation ID, derived from installation, repository and Job IDs.
+
 Count distinct correlation IDs for unique Jobs or event IDs for observations. Missing webhooks and dropped analytics can leave a partial lifecycle.
+
 These observations identify the receiving API environment and organization. They do not identify the executing Box or Listener.
 
 Adoption is the intersection of feature-using organizations with an explicitly eligible, active organization cohort.
@@ -1723,13 +1835,21 @@ Status polling, terminal resize frames, credential introspection and local-only 
 The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_ENVIRONMENT` settings.
 Cloud deployments set `POSTHOG_ENVIRONMENT` to the deployed stage name on both AWS and GCP.
 Without the key or host, analytics is disabled while business operations and operational logs continue.
-Product analytics requires a current, explicit personal grant. An organization inherits its recorded creator’s choice. An event that identifies both a person and an organization needs both grants. An unknown subject, an unavailable decision, or an event predating the most recent grant produces no PostHog event. Dashboard activity and Cloud metrics therefore describe the consenting population. Operational logging, metering and functional flag evaluation run independently.
+
+Product analytics is on by default; a saved "off" withdraws it.
+An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
+
+Events keep their user distinct IDs, so they join the person the Console identifies with the same OIDC subject, including that person's earlier boxlite.ai visits.
+Session recordings, error reports (the Console relay) and signup attribution still need current grants from every subject.
+An unknown subject or an unavailable decision produces no PostHog event.
+
+Operational logging, metering and functional flag evaluation run independently.
 
 Each event gets an asynchronous consent check and, if eligible, one HTTP attempt. An API instance shares concurrent reads for the same subject.
 Only messages needing a SQL lookup count towards the per-process backlog. Set `POSTHOG_CONSENT_BACKLOG_LIMIT` in the mstage API group to override the default of 1,000. Each excess message increments `posthog_consent_backlog_dropped_total`.
 Up to two SQL consent reads run concurrently on a pool of at least three connections, one on a pool of two, and none on a pool of one.
 The SQL slot is released after the query. HTTP deliveries have no application-level concurrency limit.
-Redis caches each organization creator and each user's grant time or denial for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
+Redis caches each organization creator and each user's grant time, `off` or no choice for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 
@@ -1794,6 +1914,20 @@ for new clicks and pageviews in the current scope. Pageviews from before the sel
 Saving the selection updates the personal preference without an additional GET.
 A fresh scoped consent response takes precedence once the opt-in write has settled.
 The API checks the saved user and creator grants against each event's original timestamp before delivery.
+
+### First-party PostHog proxy
+
+`/ph-proxy/*` on the API origin, outside the `/api` prefix, carries the Console's posthog-js traffic to PostHog. It mirrors a reverse proxy, so ad blockers that drop the PostHog host don't drop `$identify`.
+
+| Path | Upstream |
+| --- | --- |
+| `POST /ph-proxy/e`, `/i/v0/e`, `/batch`, `/flags` | The regional ingestion host for `POSTHOG_HOST` |
+| `GET /ph-proxy/array/<project key>/config` | The regional asset host, for the configured key only |
+| Anything else, including recordings (`/s`) | 404, nothing forwarded |
+
+The proxy needs no credentials. Browsers whose account saved "off" opt out before sending.
+
+It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation.
 
 ### Console recordings relay
 
@@ -2438,6 +2572,11 @@ the original request identifier, or no target for creation. Recovery still retur
 current DTO on timeout; a reported error remains a failed operation.
 Startup uses the first resolved Box ID for its mutation, with an ID-only lookup and
 organization check, so reusing the original name cannot redirect the operation.
+
+The TypeORM audit list read caps its reported total at 10,000 instead of counting
+every matching row first. Totals within the bound stay exact; past the bound the
+response sets `hasMore` and the dashboard keeps sequential paging working beyond
+the capped page.
 Leaving an organization targets that organization; linking or unlinking an account
 targets the secondary `provider|userId`. Invalid identity fields leave the target empty.
 
@@ -3162,6 +3301,11 @@ of inventory pagination and Box row existence. The read-only repeatable-read
 transaction validates scope and allocation records without borrowing a leader lease;
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
+
+The list drives from the hosted CI ledger's per-Box records through the namespace
+primary-key range, so one read touches only that organization's CI Boxes. One
+statement returns the page and the exact total together. A page past the end
+counts the same small set once instead.
 
 `PATCH /api/v1/{organization-prefix}/ci/connections/{bindingId}` accepts only
 `{ "allow_private_repositories": boolean }`, with the same owner and Box write/delete

@@ -85,6 +85,7 @@ impl TestBox {
             nested_virtualization: false,
             cpus: Some(1),
             memory_mib: Some(256),
+            hotplug_mib: 0,
             kernel,
             fs_shares: FsShares::new(),
             volume_access: Vec::new(),
@@ -195,7 +196,23 @@ fn a_missing_kernel_and_a_virtiofs_root_are_unsupported() {
     );
     let error = Native.create(spec).err().expect("create fails");
     assert!(
-        matches!(&error, BoxliteError::Unsupported(message) if message.contains("advanced.kernel")),
+        matches!(&error, BoxliteError::Unsupported(message)
+            if message.contains("advanced.kernel") && message.contains("virtio-fs root")),
+        "both causes are reported: {error:?}"
+    );
+}
+
+#[test]
+fn another_engines_spec_is_rejected_before_preparation() {
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let mut spec = runtime_like_spec(&test_box, Some(kernel));
+    spec.engine = VmmKind::Libkrun;
+
+    let error = Native.create(spec).err().expect("create fails");
+
+    assert!(
+        matches!(&error, BoxliteError::InvalidArgument(message) if message == "native received a Libkrun spec"),
         "{error:?}"
     );
 }

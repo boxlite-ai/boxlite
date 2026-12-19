@@ -26,13 +26,13 @@ export const MCP_JSON_LIMIT_BYTES = 12 * 1024 * 1024
 /** {@link MCP_ROUTE}, matched as Express routes it: any case, with or without a trailing slash. */
 const MCP_PATH = new RegExp(`^${MCP_ROUTE}/?$`, 'i')
 const CLOUD_APP_PATH = /^\/api\/(?:internal\/apps\/ingress\/|v1\/[^/]+\/apps(?:\/|$))/i
-const POSTHOG_RELAY_PATH = /^\/api\/analytics\/organizations\/[^/]+\/posthog\//i
+const POSTHOG_RELAY_PATH = /^(?:\/api\/analytics\/organizations\/[^/]+\/posthog|\/ph-proxy)\//i
 
 /**
  * The API's body parsers, for an app created with `bodyParser: false`: the
  * defaults Nest would register (JSON, and extended form bodies), except on
  * `/mcp`, whose body {@link McpBodyGuard} reads once the caller is
- * authenticated, and Cloud App and PostHog relay routes, whose handlers consume
+ * authenticated, and Cloud App, PostHog relay and `/ph-proxy` routes, whose handlers consume
  * the original upload, webhook, visitor or analytics stream. Call before `app.init()`.
  */
 export function useApiBodyParsers(app: INestApplication): void {

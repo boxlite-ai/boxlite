@@ -28,12 +28,12 @@
  */
 
 import { dirname } from 'node:path'
-import { loadConfig as loadMstageConfig, stageIn } from 'mstage/config'
+import { loadConfig as loadMstageConfig, stageIn, type Cloud } from 'mstage/config'
 import type { ApiRequest } from '../stack/api.ts'
 import type { AlarmRequest, AlarmThreshold } from '../stack/alarms.ts'
 import type { CacheRequest, CacheSize } from '../stack/cache.ts'
 import type { ClickHouseMode, ClickHouseRequest } from '../stack/clickhouse.ts'
-import type { DatabaseRequest, DatabaseSize } from '../stack/database.ts'
+import { CLOUD_SQL_EDITIONS, DATABASE_ALIASES, type DatabaseRequest } from '../stack/database.ts'
 import { RUNNER_SIZES, type RunnerRequest } from '../stack/runners.ts'
 import type { StorageRequest } from '../stack/storage.ts'
 
@@ -93,7 +93,6 @@ const BUCKET_PREFIX = /^[a-z0-9][a-z0-9-]{1,40}$/
  */
 const VOLUME_PREFIX = 'boxlite-volume'
 
-const DATABASE_SIZES: DatabaseSize[] = ['small', 'standard', 'medium']
 const CACHE_SIZES: CacheSize[] = ['small', 'medium']
 const CLICKHOUSE_MODES: ClickHouseMode[] = ['self-hosted', 'managed', 'disabled']
 
@@ -167,13 +166,27 @@ const assertPattern = (value: unknown, pattern: RegExp, where: string): string =
   return value
 }
 
-const parseDatabase = (raw: unknown, where: string, { partial }: { partial: boolean }): Partial<DatabaseRequest> => {
-  const block = assertObject(raw, where)
+const parseDatabaseSize = (value: unknown, where: string, home?: Cloud): string => {
+  if (home === 'aws') return assertOneOf(value, DATABASE_ALIASES, where)
+  if (typeof value !== 'string') throw new DeployConfigError(`${where} must be a string`)
+  return value
+}
+
+const parseDatabase = (
+  raw: unknown,
+  where: string,
+  { partial, home }: { partial: boolean; home?: Cloud },
+): Partial<DatabaseRequest> => {
+  const { edition, ...block } = assertObject(raw, where)
   const known = ['name', 'size', 'highlyAvailable', 'backupRetentionDays', 'protected'] as const
   assertKeys(block, known, where, { partial })
   const parsed: Partial<DatabaseRequest> = {}
+  if (edition !== undefined) {
+    if (home === 'aws') throw new DeployConfigError(`${where}.edition is only supported on GCP`)
+    parsed.edition = assertOneOf(edition, CLOUD_SQL_EDITIONS, `${where}.edition`)
+  }
   if ('name' in block) parsed.name = assertPattern(block.name, UNQUOTED_NAME, `${where}.name`)
-  if ('size' in block) parsed.size = assertOneOf(block.size, DATABASE_SIZES, `${where}.size`)
+  if ('size' in block) parsed.size = parseDatabaseSize(block.size, `${where}.size`, home)
   if ('highlyAvailable' in block) {
     parsed.highlyAvailable = assertBoolean(block.highlyAvailable, `${where}.highlyAvailable`)
   }
@@ -333,7 +346,7 @@ const PARSERS = {
   alarms: parseAlarms,
 } as const
 
-export const parseDeployConfig = (path: string, contents: string): DeployConfig => {
+export const parseDeployConfig = (path: string, contents: string, home?: Cloud): DeployConfig => {
   let raw: unknown
   try {
     raw = JSON.parse(contents)
@@ -342,8 +355,9 @@ export const parseDeployConfig = (path: string, contents: string): DeployConfig 
   }
   const root = assertObject(raw, path)
   assertKeys(root, [...SECTIONS, 'api'], path, { partial: true })
+  const options = { partial: false, home }
   const defaults = Object.fromEntries(
-    SECTIONS.map((section) => [section, PARSERS[section](root[section], `${path}: "${section}"`, { partial: false })]),
+    SECTIONS.map((section) => [section, PARSERS[section](root[section], `${path}: "${section}"`, options)]),
   ) as Pick<DeployConfig, (typeof SECTIONS)[number]>
 
   const config: DeployConfig = { path, root: dirname(path), ...defaults }
@@ -385,5 +399,6 @@ export const loadDeployConfig = ({
         'repository-wide defaults to fall back on — copy the block from .mstage.config.example.json',
     )
   }
-  return { ...parseDeployConfig(where, JSON.stringify(declared.deploy)), path: mstage.path, root: mstage.root }
+  const config = parseDeployConfig(where, JSON.stringify(declared.deploy), declared.home)
+  return { ...config, path: mstage.path, root: mstage.root }
 }

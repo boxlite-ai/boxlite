@@ -779,8 +779,12 @@ async def set_inbound_network(
 
 @app.put("/v1/{prefix}/boxes/{box_id}/network/outbound")
 async def set_outbound_network(
-    prefix: str, box_id: str, req: NetworkSpec, _auth: dict = Depends(require_auth)
+    prefix: str, box_id: str, req: NetworkSpec, request: Request, _auth: dict = Depends(require_auth)
 ):
+    if "if-match" in request.headers or "x-boxlite-outbound-revision" in request.headers:
+        return error_response(
+            400, "conditional outbound updates are unsupported", "InvalidArgumentError", "invalid_argument"
+        )
     box_handle = await get_box_or_404(box_id)
     await box_handle.network.update_outbound(
         boxlite.OutboundNetworkSpec(mode=req.mode, allow_net=req.allow_net)

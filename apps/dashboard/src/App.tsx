@@ -9,7 +9,6 @@ import { NotificationSocketProvider } from '@/providers/NotificationSocketProvid
 import { OrganizationsProvider } from '@/providers/OrganizationsProvider'
 import { SelectedOrganizationProvider } from '@/providers/SelectedOrganizationProvider'
 import { initPylon } from '@/vendor/pylon'
-import { usePostHog } from 'posthog-js/react'
 import React, { Suspense, useEffect } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
@@ -90,14 +89,10 @@ const SlackRedirect = () => {
 function App() {
   const config = useConfig()
   const location = useLocation()
-  const posthog = usePostHog()
   const { error: authError, isAuthenticated, user } = useAuth()
   const boxesRedirect = `${RoutePath.BOXES}${location.search}`
 
   useEffect(() => {
-    if (isAuthenticated && user && posthog?.get_distinct_id() !== user.profile.sub) {
-      posthog?.identify(user.profile.sub)
-    }
     if (import.meta.env.PROD && config.pylonAppId && isAuthenticated && user) {
       initPylon(config.pylonAppId, {
         chat_settings: {
@@ -109,7 +104,7 @@ function App() {
         },
       })
     }
-  }, [isAuthenticated, user, posthog, config.pylonAppId])
+  }, [isAuthenticated, user, config.pylonAppId])
 
   if (authError && location.pathname !== RoutePath.LOGOUT) return <LandingPage />
 

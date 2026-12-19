@@ -6,7 +6,7 @@ How BoxLite's code fits together, for contributors: the runtime, and the hosted 
 ## Design documents
 
 - [Outbound connection and replacement contract](outbound-contract.md): shared target ownership,
-  transport selection, conditional updates, revision acknowledgements, and recovery examples.
+  transport selection, ordinary replacement, and persistence failures.
 - [Hosted platform](platform/README.md): how the `apps/` services fit together, their
   [interfaces](platform/api.md), and their [data model](platform/schema.md).
 - [VMM](vmm/README.md): BoxLite's own VMM, which is replacing libkrun.
@@ -80,6 +80,10 @@ image pulling, Box startup) is deferred until first use.
 1. `runtime.create()` returns immediately with handle
 2. First API call triggers initialization pipeline
 3. Pipeline: filesystem layout → boot assets + rootfs prep → Box spawn → guest ready
+
+On start or restart, `VmmSpawn` binds the host Ready socket before launching the
+VM, so an early one-shot connection queues on the same listener that
+`GuestConnect` accepts from. Reattaching to a running Box skips this handshake.
 
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline
@@ -160,10 +164,12 @@ this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
 still permits a restart; attach-before-start still permits preparing a fresh box.
 
-Outbound status preserves the installed rules and revision, including legacy
-rules that fail the current replacement validator. If a replacement takes
-effect but its SQLite commit fails, Runtime retains the pending revision when
-the predecessor has no valid write representation.
+Box details reflect saved outbound rules. Before replacing a live policy the
+Runtime reads the installed rules, including rules outside the current write
+grammar.
+
+The Runtime can restore a writable predecessor after a definite save failure.
+If the outcome is unknown, inspect both the saved policy and actual traffic.
 
 Recovery preserves the shim's OS start-time fingerprint when the PID file provides one.
 If the PID is reused, the watcher observes the original shim's exit and leaves the replacement process alone.
@@ -526,14 +532,21 @@ Represents a configured Box ready to execute:
 
 ```rust
 pub struct VmmInstance {
-    inner: Box<dyn VmmInstanceImpl>,
+    run: VmRun,
 }
 
 impl VmmInstance {
     /// Transfer control to the Box (may never return)
     pub fn enter(self) -> BoxliteResult<()>;
+
+    /// Stop request for the shim's signal thread; `true` once accepted
+    pub fn stop_callback(&self) -> impl Fn() -> bool + Send + 'static + use<>;
 }
 ```
+
+`VmRun` holds the instance of one run and its control listener. Engines whose
+VM registers a control object accept Stop through it; the others report no
+control and the shim keeps its signal path.
 
 ### libkrun (Krun Vmm)
 
@@ -562,8 +575,8 @@ Current production Vmm implementation using libkrun hypervisor.
 
 To add a new Vmm implementation:
 
-1. Implement `Vmm` trait
-2. Implement `VmmInstanceImpl` for the instance type
+1. Implement `VmInstance` for the instance type and submit its `VmRegistration`
+2. Implement `Vmm` trait; `create` returns `VmmInstance::new(VmRun::create(spec)?)`
 3. Register in `VmmFactory`
 4. Add `VmmKind` variant
 

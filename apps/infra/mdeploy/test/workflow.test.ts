@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -88,13 +88,53 @@ test('the public workflow forwards every component selection through preview and
   }
 })
 
+test('scoped rollbacks require a candidate that preserves the installed Runner or publishes its boot script', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'mdeploy-rollback-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const infra = fileURLToPath(new URL('../../', import.meta.url))
+  const source = join(directory, 'mdeploy/src')
+  mkdirSync(source, { recursive: true })
+  symlinkSync(join(infra, 'node_modules'), join(directory, 'node_modules'))
+  symlinkSync(join(infra, 'mdeploy/src/run.ts'), join(source, 'run.ts'))
+  writeFileSync(join(directory, 'package.json'), '{"type":"module"}')
+  const module = new URL('../src/components.ts', import.meta.url).href
+  const exports = join(source, 'components.ts')
+  writeFileSync(exports, `export { deploymentComponents } from ${JSON.stringify(module)}`)
+
+  const gate = (load(rawWorkflow) as any).jobs.plan.steps.find((s: any) => s.name === 'Check component deployment support')
+  const preflight = (components: string, apply = false) => spawnSync('bash', ['-c', gate.run], {
+    cwd: directory, encoding: 'utf8',
+    env: { ...process.env, COMPONENTS: components, STAGE: 'dev2', KIND: 'artifact-registry', APPLY: String(apply), CONFIRMED: 'true',
+      MSTAGE_CONFIG: join(infra, '.mstage.config.example.json'), MSTAGE_ENV_CONFIG: ENV_CONFIG,
+      GITHUB_WORKSPACE: join(infra, '../..') },
+  })
+  const selected = new Function('inputs', 'steps', 'return ' + (gate.if ?? 'true'))(
+    { components: 'api+runner' }, { config: { outputs: { kind: 'artifact-registry' } } })
+  for (const apply of [false, true]) {
+    assert.ok(selected && preflight('api+runner', apply).status !== 0,
+      'workflow admitted old full GCP deploy that can erase migrated startup metadata')
+  }
+  const rollback = preflight('api')
+  assert.notEqual(rollback.status, 0, 'pre-fix candidate accepted for API-only deployment')
+  assert.match(rollback.stderr, /supported infrastructure revision/)
+  const runner = preflight('runner')
+  assert.notEqual(runner.status, 0, 'candidate with frozen boot scripts accepted for Runner-only deployment')
+  assert.match(runner.stderr, /startup metadata/)
+  writeFileSync(exports, `export * from ${JSON.stringify(module)}`)
+  for (const component of ['api', 'runner', 'api+runner']) {
+    const current = preflight(component)
+    assert.equal(current.status, 0, current.stderr)
+  }
+})
+
 test('component-specific artifact and cloud checks stay aligned with the public selection', () => {
   const parsed = load(rawWorkflow) as any
   const steps = parsed.jobs.plan.steps
   const gate = steps.findIndex((step: any) => step.name === 'Check component deployment support')
   assert.ok(gate > steps.findIndex((step: any) => step.name === 'Resolve the stage'))
   assert.ok(gate < steps.findIndex((step: any) => step.name === 'Federate an AWS identity'))
-  assert.equal(steps[gate].if, "inputs.components != 'api+runner'")
+  const enabled = new Function('inputs', 'steps', 'return ' + steps[gate].if)
+  assert.equal(enabled({ components: 'api+runner' }, { config: { outputs: { kind: 'ecr' } } }), false)
   assert.notEqual(spawnSync('bash', ['-c', steps[gate].run], { env: { ...process.env, KIND: 'ecr' } }).status, 0)
   const images = actionSteps('mdeploy').find((step: any) => step.name === 'Verify the images')
   assert.equal(images.if, "inputs.components != 'runner' && inputs.api-route != 'release-import'")

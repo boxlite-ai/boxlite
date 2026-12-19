@@ -58,7 +58,11 @@ Each assignment has a 40-minute create/update timeout, covering convergence and 
 the initial migration from a whole-fleet assignment. This is an upper bound, not an added wait:
 completed operations proceed immediately. Deletion keeps the provider's default timeout.
 
-Each assignment carries binary (or `runner-enrolled-binary` when Secret Server host enrollment is enabled), NFS client package, and unit-environment policies. When `BOXLITE_RUNNER_ENV` sets `"KRUN_USE_THP":"1"`, `configure-thp` runs before `converge-unit-environment` in the same ordered resource group (`runner-unit-env`, or `runner-enrolled-binary` alongside `swap-binary`) so `KRUN_USE_THP=1` is not applied if host THP fails; when `KRUN_USE_THP` is unset, removed, or not `"1"`, `converge-unit-environment` (and `swap-binary` when enrolled) runs before `configure-thp` so THP opt-out, unrelated environment updates, and the enrolled binary swap can finish on the current host even if host THP fails afterward. Because `configure-thp` still attempts convergence in the same policy (`runner-unit-env`, or `runner-enrolled-binary`), its failure still leaves that policy non-compliant on that host: during `runner:update`, that non-compliance stops progression at the canary at its 900-second deadline (even when the canary's binary swap finished) without submitting `<app>-<stage>-runner-binary-fleet` until the canary's THP failure is repaired and `runner:update` is retried; `mdeploy` itself only waits for the canary assignment rollout LRO and does not verify per-policy compliance reports, so inspect reports after `mdeploy` as described below. An update converges
+Each assignment carries binary (or `runner-enrolled-binary` when Secret Server host enrollment is enabled), NFS client package, and unit-environment policies. When `BOXLITE_RUNNER_ENV` sets `"KRUN_USE_THP":"1"`, `configure-thp` runs before `converge-unit-environment` in the same ordered resource group (`runner-unit-env`, or `runner-enrolled-binary` alongside `swap-binary`) so `KRUN_USE_THP=1` is not applied if host THP fails; when `KRUN_USE_THP` is unset, removed, or not `"1"`, `converge-unit-environment` (and `swap-binary` when enrolled) runs before `configure-thp` so THP opt-out, unrelated environment updates, and the enrolled binary swap can finish on the current host even if host THP fails afterward. Because `configure-thp` still attempts convergence in the same policy (`runner-unit-env`, or `runner-enrolled-binary`), its failure still leaves that policy non-compliant on that host: during `runner:update`, that non-compliance stops progression at the canary at its 900-second deadline (even when the canary's binary swap finished) without submitting `<app>-<stage>-runner-binary-fleet` until the canary's THP failure is repaired and `runner:update` is retried.
+
+`mdeploy` waits for assignment operations. Before retiring GCS access, it also requires each host to report a compliant binary policy at a fresh revision after boot publication. Inspect the remaining policy reports after deployment as described below.
+
+An update converges
 the API address, volume backend, registry proxy host, host THP (`enabled=madvise`, `defrag=defer`) and `nfs-common`; the package policy also covers
 existing hosts whose startup script predates Filestore, without requiring SSH or a boot-script rerun.
 `runner:update` preserves existing package, enrollment, and environment policies (`runner-nfs-client` and `runner-unit-env`, as well as `configure-thp` and `converge-unit-environment` inside `runner-enrolled-binary`) but cannot add new policies or resources to an older assignment; run
@@ -72,9 +76,59 @@ It inventories assignments across the region to detect policies left behind by m
 
 Runner labels must be unique after normalization, and every zonal assignment must select its exact stage and runners.
 
-The command updates the canary first, then each fleet assignment in order.
+The command uses the same Pulumi stack as mdeploy to update the canary first, then each fleet assignment in order.
 For each rollout it waits up to 900 seconds for every targeted host to report every policy as `COMPLIANT` at the updated revision.
 A failed update, non-compliant policy, missing report or stale revision stops progression.
+
+For explicit rollbacks and releases involving a GCS grant, the confirmation policy checks GCE startup before validating or installing the binary. It waits up to ten minutes for the startup service to start and finish, without holding the installation lock.
+
+An idle service can report success before it runs. Confirmation requires a successful result and a positive `ExecMainExitTimestampMonotonic` for this boot. A failed or unreadable service leaves the host unconfirmed.
+
+```text
+GCE startup   pending → running → successful exit
+OS Config     wait outside lock ────────────────→ take lock → verify or install → confirm
+              failure or timeout ───────────────→ stop confirmation and keep the grant
+```
+
+Ordinary releases and explicit rollbacks check the serving version and release digests under the installation lock. Even when the installation record matches the disk file, both policy phases hash the executable of the systemd MainPID and recheck the PID and health response.
+
+Two builds can report the same version. If the process still runs the previous build, validation requests enforcement. Enforcement replaces it and verifies the restarted executable against the selected archive before reporting success.
+
+Every GCP boot refreshes the gcsfuse keyring without prompting. A failed conversion leaves the installed keyring intact.
+
+Boot verifies the archive, extracts it beside the installed executable and checks the staged file. Failed extraction leaves the executable and its records untouched. After successful extraction, boot clears the previous OCI digest and renames the candidate into place under the installation lock.
+
+A release writes the installed version and executable SHA-256, then publishes the manifest digest, archive digest and executable SHA-256 together in `.oci-digest`. A staged build leaves the release digest absent.
+
+If the digest write fails, boot stops. Explicit rollback waits for successful startup and then fetches the selected release when its digest is missing. The host must verify the release and publish its digest before reporting success.
+
+For a serving Runner, a missing or inconsistent record triggers verification against the selected archive. This includes a digest record without an executable hash. A matching version alone cannot distinguish two builds.
+
+An enrolled host repairing a damaged record for the selected release checks that the running executable and installed file share an inode before rewriting the record. When the installed bytes match the verified archive but the stable process runs different bytes, enforcement uses that same download to replace the process. An unreadable executable or changing MainPID leaves the host unconfirmed.
+
+A running service with a missing unit file blocks even an ordinary release. Before startup confirmation, OS Config can defer installation to a new VM's boot script.
+
+Disk-only confirmation requires an existing service unit, an inactive and disabled service, and matching installation and release records. A missing unit, unknown service state or inconsistent record leaves that host unconfirmed. The batch timeout lists the outstanding hosts.
+
+Before the canary, a manual release reads the kernel URL, SHA-256 and health port from each assignment’s binary policy. The validation and enforcement scripts must agree on a recognized kernel configuration. An additional reference to a managed kernel setting outside its generated block stops the command and names the assignment. For example, a second `KERNEL_HEALTH` assignment can change the validator’s effective port.
+
+A manual release also checks the recorded startup installer for every VM. An unrecognized or locally modified installer stops the rollout and names the VM. Use a standard `mdeploy --components runner` deployment to publish a recognized installer after reviewing the pending configuration.
+
+After the final batch, the stack changes only the artifact installer in each VM’s startup metadata. For example, a host deployed with `KRUN_USE_THP=0` retains that setting even if the stage store already requests `1`. Direct console edits and older tools can bypass the stack lock.
+
+An explicit rollback or a release that retains, restores or retires a GCS grant starts a second OS Config rollout after boot publication. Each batch must report compliance at the new assignment revision before the command returns success. A canary that reinstalls the old version during a reboot must converge again.
+
+Both `runner:update` and `mdeploy` keep `RunnerArtifactsRead` while any batch awaits confirmation. A VM may have fetched its previous startup script before the metadata update and still need to download the build.
+
+```text
+Publish release boot scripts → confirm canary → confirm fleet → remove unused grant
+```
+
+If any batch retains `runner-opencode`, `runner:update` keeps or restores the grant so OS Config can repair OpenCode from the staged archive. Otherwise, retiring the grant takes one extra Pulumi update scoped to that grant.
+
+An intervening stack update or a changed live policy revision stops cleanup. Check the current rollout before retrying.
+
+Allow time for the extra canary and fleet rollouts, including up to 900 seconds per batch waiting for host reports after its assignment update. If confirmation fails, the boot target may already have changed. Retry the command with the intended release. Ordinary releases without a grant keep a single rollout.
 
 Repair a canary THP failure before retrying, even if the binary swap finished.
 The command refuses `--host`, and the next mdeploy reasserts the checkout's policy target.
@@ -115,6 +169,26 @@ data-disk prefix in the zones occupied by the runner fleet.
 The attachment is fixed at creation too: a host that existed before its disk does not get it attached,
 and that disk stays unattached, and billed, until the host is destroyed and recreated; a `--replace`
 would carry the ignored attachment over.
+
+Runner-only and combined deployments check each retained VM before writing stack configuration and again under the Pulumi stack lock. Pulumi records the requested attachments in `inputs.attachedDisks` and the provider's last observation in `outputs.attachedDisks`. Each populated list must contain exactly one `boxlite-data` entry pointing to the expected project, VM zone and slot disk.
+
+If either list is absent or empty, mdeploy warns and keeps that VM's startup script and any artifact read grant it uses. OS Config still updates the running service, and VMs with verified disks receive the candidate script. A conflicting or unreadable record on either side blocks deployment even if the other list is missing.
+
+```text
+VM 2 mount    boxlite-data → …/disks/<app>-<stage>-runner-data-2-replacement
+Resize target               …/disks/<app>-<stage>-runner-data-2
+                             ↑ different disks → stop publication
+```
+
+Both a project-relative disk ID and its full Compute v1 HTTPS selfLink identify the same resource. A missing or mismatched source blocks preview and deployment, even if the original disk still exists.
+
+On a warning, verify the filesystem backing `/var/lib/boxlite` before relying on automatic growth. The resize target can name an unattached disk. Preserve any existing data when migrating to a dedicated disk.
+
+After a manual disk change, refresh and verify both records. [The provider bridge](https://github.com/pulumi/pulumi-terraform-bridge/blob/v3.138.0/pkg/tfbridge/schema.go#L2028-L2037) refreshes existing input keys and can leave a missing key absent.
+
+Deployment never reattaches a disk. Once both records match, the next rollout updates the script normally.
+
+API-only deployments leave storage untouched. Manual `runner:update` preserves the recorded storage setup when replacing the installer.
 
 ## Verify and recover
 

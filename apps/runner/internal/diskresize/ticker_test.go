@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // recordingHandler captures slog records so tests can assert on event logs
@@ -71,6 +73,27 @@ func newTestTicker(deviceBytes uint64, readErr error, resizeErr error) (*Ticker,
 		},
 	})
 	return ticker, &reads, &runs
+}
+
+func TestRunRepairsImmediatelyAndPollsUntilCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ticker, reads, runs := newTestTicker(1<<30, nil, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() { defer close(done); ticker.Run(ctx) }()
+		synctest.Wait()
+		if reads.Load() != 1 || runs.Load() != 1 {
+			t.Fatal("missing immediate startup repair")
+		}
+		time.Sleep(2 * DefaultInterval)
+		synctest.Wait()
+		cancel()
+		<-done
+		if reads.Load() != 3 || runs.Load() != 1 {
+			t.Fatalf("unchanged size: reads=%d resizes=%d", reads.Load(), runs.Load())
+		}
+	})
 }
 
 func TestTickStateMachine(t *testing.T) {

@@ -76,6 +76,7 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	router := gin.New()
 	router.GET("/v1/boxes/:boxId/executions", BoxliteListExecutions)
 	router.GET("/v1/boxes/:boxId/executions/:execId", BoxliteGetExecution)
+	router.GET("/v1/boxes/:boxId/attach", BoxliteBoxAttach)
 	router.GET("/v1/boxes/:boxId/executions/:execId/attach", BoxliteExecAttach)
 	router.DELETE("/v1/boxes/:boxId/executions/:execId", BoxliteExecKill)
 	server := httptest.NewServer(router)
@@ -141,10 +142,21 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 		}
 	}
 	wsURL := strings.Replace(server.URL, "http://", "ws://", 1) + base + "/" + mainID + "/attach"
-	connection, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	mainURL := strings.Replace(server.URL, "http://", "ws://", 1) + "/v1/boxes/" + box.Name() + "/attach?stdin=0"
+	connection, upgrade, err := websocket.DefaultDialer.DialContext(ctx, mainURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := upgrade.Header.Get("X-BoxLite-Execution-Id"); got != mainID {
+		connection.Close()
+		t.Fatalf("main execution id %q, want %q", got, mainID)
+	}
+	_, busy, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	if !errors.Is(err, websocket.ErrBadHandshake) || busy.StatusCode != http.StatusConflict {
+		connection.Close()
+		t.Fatalf("execution attach while main is connected: %v, %v", busy, err)
+	}
+	busy.Body.Close()
 	if deadline, ok := t.Deadline(); ok {
 		_ = connection.SetReadDeadline(deadline)
 	}
@@ -216,4 +228,17 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	if err == nil || rejection == nil || rejection.StatusCode != http.StatusConflict {
 		t.Fatalf("second output reader was not rejected: response=%v, err=%v", rejection, err)
 	}
+
+	t.Run("fresh manager logs main ID when the guest reader is occupied", func(t *testing.T) {
+		lookup := getExecutionBox
+		withFreshExecManager(t)
+		getExecutionBox = lookup
+		logs := captureAttachLogs(t)
+		_, resp, err := websocket.DefaultDialer.DialContext(ctx, mainURL, nil)
+		if !errors.Is(err, websocket.ErrBadHandshake) || resp == nil || resp.StatusCode != http.StatusConflict {
+			t.Fatalf("expected guest reader conflict: %v, %v", resp, err)
+		}
+		resp.Body.Close()
+		logLine(t, logs, `"stage":"resolve"`, `"execId":"`+mainID+`"`, `"status":409`)
+	})
 }

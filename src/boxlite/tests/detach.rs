@@ -395,6 +395,33 @@ async fn detached_box_force_remove_reaps_whole_tree() {
     );
 }
 
+#[cfg(feature = "krun")]
+#[tokio::test]
+async fn refused_force_remove_preserves_existing_exec_handle() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = runtime.create(common::alpine_opts(), None).await.unwrap();
+    handle.start().await.unwrap();
+    let id = handle.id().as_str();
+    let path = pid_file_path(&home.path, id);
+    let original = std::fs::read(&path).unwrap();
+    let pid = PidFileReader::at(&path).read().unwrap().pid;
+    for invalid in [format!("{pid}\n0\n"), format!("{pid}\n"), "invalid".into()] {
+        std::fs::write(&path, invalid).unwrap();
+        let result = runtime.remove(id, true).await;
+        std::fs::write(&path, &original).unwrap();
+        assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+    }
+    let exec = handle.exec(BoxCommand::new("true")).await.unwrap();
+    assert_eq!(exec.wait().await.unwrap().exit_code, 0);
+    runtime.remove(id, true).await.unwrap();
+}
+
 /// `box.stop()` on a detached box must reap the full process tree while
 /// preserving the box record and disk state for a later start.
 #[cfg(target_os = "linux")]

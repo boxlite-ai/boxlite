@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // wsKeepaliveInterval is how often the server sends a WebSocket Ping on
@@ -164,6 +166,30 @@ var resolveAttachExec = func(ctx *gin.Context, execId, boxId string) (attachExec
 	return managedExecAttach{me: exec}, nil
 }
 
+var resolveMainAttach = func(ctx *gin.Context, boxID string) (attachExec, string, error) {
+	bx, err := lookupExecutionBox(ctx, boxID)
+	if err != nil {
+		return nil, "", err
+	}
+	exec, id, err := execManager.AttachMain(ctx.Request.Context(), bx, boxID)
+	if err != nil {
+		return nil, id, err
+	}
+	return managedExecAttach{me: exec}, id, nil
+}
+
+func BoxliteBoxAttach(ctx *gin.Context) {
+	serveAttach(ctx, true)
+}
+
+func attachLogger(ctx context.Context, stage string, status int) *slog.Logger {
+	logger := slog.With("stage", stage, "status", status)
+	if id := trace.SpanContextFromContext(ctx).TraceID(); id.IsValid() {
+		logger = logger.With("trace_id", id.String())
+	}
+	return logger
+}
+
 // allowedSignals is the in-band signal whitelist mirrored from Phase 2.3
 // (HUP/INT/QUIT/ABRT/USR1/USR2/TERM/WINCH). KILL/STOP/CONT are excluded —
 // KILL has its own DELETE path and STOP/CONT bypass PTY semantics and
@@ -206,6 +232,10 @@ var attachUpgrader = websocket.Upgrader{
 //	@Failure	409	{object}	map[string]string	"already attached"
 //	@Router		/v1/boxes/{boxId}/executions/{execId}/attach [get]
 func BoxliteExecAttach(ctx *gin.Context) {
+	serveAttach(ctx, false)
+}
+
+func serveAttach(ctx *gin.Context, mainSession bool) {
 	// Recovery renders a panic after this handler unwinds.
 	defer func() {
 		if !ctx.Writer.Written() {
@@ -217,12 +247,25 @@ func BoxliteExecAttach(ctx *gin.Context) {
 	execId := ctx.Param("execId")
 
 	_, resolveSpan := otel.Tracer("runner").Start(ctx.Request.Context(), "box.exec.ws_resolve")
-	resolveSpan.SetAttributes(attribute.String("box_id", boxId), attribute.String("execution_id", execId))
-	target, err := resolveAttachExec(ctx, execId, boxId)
-	if err != nil {
-		resolveSpan.RecordError(err)
-		resolveSpan.SetStatus(codes.Error, "failed to resolve attach execution")
+	query, err := url.ParseQuery(ctx.Request.URL.RawQuery)
+	stdin, supplied := query["stdin"]
+	if err != nil || (supplied && (len(stdin) != 1 || (stdin[0] != "0" && stdin[0] != "1" && stdin[0] != "true" && stdin[0] != "false"))) {
+		resolveSpan.SetStatus(codes.Error, "invalid attach query")
 		resolveSpan.End()
+		attachLogger(ctx.Request.Context(), "validation", http.StatusBadRequest).WarnContext(ctx.Request.Context(),
+			"boxlite exec attach refused", "boxId", boxId, "execId", execId, "reason", "invalid_argument")
+		respondAttachError(ctx, errors.New("invalid attach query: stdin must be 0, 1, true or false"), classifySDKError(sdkboxlite.ErrInvalidArgument))
+		return
+	}
+	readOnly := supplied && (stdin[0] == "0" || stdin[0] == "false")
+	var target attachExec
+	if mainSession {
+		target, execId, err = resolveMainAttach(ctx, boxId)
+	} else {
+		target, err = resolveAttachExec(ctx, execId, boxId)
+	}
+	resolveSpan.SetAttributes(attribute.String("box_id", boxId), attribute.String("execution_id", execId))
+	if err != nil {
 		class := classifyExecError(err)
 		switch {
 		case errors.Is(err, boxlite.ErrExecClosed):
@@ -230,6 +273,14 @@ func BoxliteExecAttach(ctx *gin.Context) {
 		case sdkboxlite.IsAlreadyExists(err):
 			class = classifySDKError(sdkboxlite.ErrInvalidState)
 		}
+		resolveSpan.SetStatus(codes.Error, class.code)
+		resolveSpan.End()
+		stage := "resolve"
+		if errors.Is(err, errAssignedBoxMissing) {
+			stage = "box_lookup"
+		}
+		attachLogger(ctx.Request.Context(), stage, class.status).WarnContext(ctx.Request.Context(),
+			"boxlite exec attach refused", "boxId", boxId, "execId", execId, "reason", class.code)
 		respondAttachError(ctx, err, class)
 		return
 	}
@@ -241,7 +292,7 @@ func BoxliteExecAttach(ctx *gin.Context) {
 	if connected, state := target.MarkConnected(); !connected {
 		acceptSpan.SetStatus(codes.Error, "execution attach slot unavailable")
 		acceptSpan.End()
-		logAttachRefused(boxId, execId, target, state)
+		logAttachRefused(ctx.Request.Context(), boxId, execId, target, state)
 		if state.TransportLost {
 			respondAttachError(ctx, fmt.Errorf("execution %s is releasing a disconnected attach", execId), execUpstreamUnavailable)
 			return
@@ -259,23 +310,26 @@ func BoxliteExecAttach(ctx *gin.Context) {
 		class.status = status
 		respondAttachError(ctx, err, class)
 	}
-	conn, err := upgrader.Upgrade(ctx.Writer, ctx.Request, nil)
+	var headers http.Header
+	if mainSession {
+		headers = http.Header{"X-BoxLite-Execution-Id": {execId}}
+	}
+	conn, err := upgrader.Upgrade(ctx.Writer, ctx.Request, headers)
 	if err != nil {
-		acceptSpan.RecordError(err)
 		acceptSpan.SetStatus(codes.Error, "WebSocket upgrade failed")
 		acceptSpan.End()
 		// The upgrader invokes its error responder before the handshake commits.
 		common.ExecAttachSessions.WithLabelValues(string(attachEndUpgradeFailed)).Inc()
-		slog.Warn("boxlite exec attach upgrade failed",
+		attachLogger(ctx.Request.Context(), "upgrade", ctx.Writer.Status()).WarnContext(ctx.Request.Context(), "boxlite exec attach upgrade failed",
 			"boxId", boxId, "execId", execId,
-			"reason", attachEndUpgradeFailed, "error", err)
+			"reason", string(attachEndUpgradeFailed))
 		target.MarkDisconnected()
 		return
 	}
 	acceptSpan.SetStatus(codes.Ok, "")
 	acceptSpan.End()
 
-	runAttachLoop(ctx.Request.Context(), conn, target, boxId, execId)
+	runAttachLoop(ctx.Request.Context(), conn, target, boxId, execId, readOnly)
 }
 
 func respondAttachError(ctx *gin.Context, err error, class sdkErrorClass) {
@@ -294,6 +348,7 @@ const (
 	attachEndExecDone attachEndReason = "exec_done"
 	// attachEndClientClose: the client sent a WebSocket Close frame.
 	attachEndClientClose attachEndReason = "client_close"
+	attachEndReadOnly    attachEndReason = "read_only_attach"
 	// attachEndPongTimeout: pongWait passed with no frame from the client.
 	// On a still-running exec this means the client stopped reading.
 	attachEndPongTimeout attachEndReason = "pong_timeout"
@@ -371,6 +426,9 @@ func classifyAttachEnd(err error) attachEndReason {
 	if err == nil {
 		return attachEndServerShutdown
 	}
+	if errors.Is(err, errReadOnlyAttach) {
+		return attachEndReadOnly
+	}
 	if clientCloseCode(err) != 0 {
 		return attachEndClientClose
 	}
@@ -417,11 +475,13 @@ func execFinished(exec attachExec) bool {
 
 // logAttachRefused records the state at the failed slot claim, including the
 // connection age for diagnosis. It does not log request headers or query data.
-func logAttachRefused(boxId, execId string, exec attachExec, state boxlite.AttachState) {
+func logAttachRefused(ctx context.Context, boxId, execId string, exec attachExec, state boxlite.AttachState) {
 	reason := attachRefusalSlotOccupied
+	status := http.StatusConflict
 	switch {
 	case state.TransportLost:
 		reason = attachRefusalTransportLost
+		status = http.StatusServiceUnavailable
 	case state.Reaping:
 		reason = attachRefusalReaping
 	}
@@ -429,14 +489,14 @@ func logAttachRefused(boxId, execId string, exec attachExec, state boxlite.Attac
 
 	args := []any{
 		"boxId", boxId, "execId", execId,
-		"reason", reason,
+		"reason", string(reason),
 		"execDone", execFinished(exec),
 	}
 	if state.Connected && !state.ConnectedAt.IsZero() {
 		args = append(args, "occupantConnectedForMs",
 			time.Since(state.ConnectedAt).Milliseconds())
 	}
-	slog.Warn("boxlite exec attach refused", args...)
+	attachLogger(ctx, "claim", status).WarnContext(ctx, "boxlite exec attach refused", args...)
 }
 
 // runAttachLoop owns the WebSocket lifecycle: spawns reader/writer/keepalive
@@ -447,7 +507,7 @@ func logAttachRefused(boxId, execId string, exec attachExec, state boxlite.Attac
 // unbounded allocation.
 const maxAttachFrameBytes = 1 * 1024 * 1024 // 1 MiB
 
-func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachExec, boxId, execId string) {
+func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachExec, boxId, execId string, readOnly bool) {
 	conn.SetReadLimit(maxAttachFrameBytes)
 
 	// Detect a dead client via Pong liveness: a tiny Ping write fits in
@@ -584,7 +644,7 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 	go func() {
 		defer sideWg.Done()
 		defer close(readerDone)
-		readClientFrames(loopCtx, conn, exec, &writeMu, pongWait, fail, slot.Sessions)
+		readClientFrames(loopCtx, conn, exec, &writeMu, pongWait, fail, slot.Sessions, readOnly)
 	}()
 
 	// keepalive ping ticker
@@ -656,7 +716,11 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 		// complete the handshake below. A cancelled loop is not always a dead
 		// peer — a pump write that failed, or an exec that ended badly, leaves
 		// a client that is still there and still owed the close.
-		closeWS(websocket.CloseGoingAway, "")
+		if endReason == attachEndReadOnly {
+			closeWS(websocket.ClosePolicyViolation, string(endReason))
+		} else {
+			closeWS(websocket.CloseGoingAway, "")
+		}
 	}
 
 	// Cancel before waiting: past our own Close the reader may only drain,
@@ -706,7 +770,7 @@ func logAttachSessionEnd(r attachSessionReport) {
 
 	args := []any{
 		"boxId", r.boxId, "execId", r.execId,
-		"reason", r.reason,
+		"reason", string(r.reason),
 		"connectedForMs", r.connectedFor.Milliseconds(),
 		"execAttachSessions", r.sessionCount,
 		"execDone", r.execDone,
@@ -761,13 +825,19 @@ func (o *attachOutput) pump(ctx context.Context, conn *websocket.Conn, writeMu *
 	}
 }
 
+var errReadOnlyAttach = errors.New(string(attachEndReadOnly))
+
 // readClientFrames reads frames from the WebSocket and routes them to the
 // exec: binary → stdin, text JSON → control verbs. Pongs are dispatched by
 // gorilla inside ReadMessage and reset the deadline via the handler set on
 // runAttachLoop; we additionally bump the deadline on every successful
 // data/control read so an active session stays alive without depending on
 // the pong cadence alone.
-func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec, writeMu *sync.Mutex, pongWait time.Duration, fail func(error), session int) {
+func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec, writeMu *sync.Mutex, pongWait time.Duration, fail func(error), session int, readOnly bool) {
+	var refused map[string]bool
+	if readOnly {
+		refused = make(map[string]bool, 3)
+	}
 	for {
 		mt, data, err := conn.ReadMessage()
 		if err != nil {
@@ -809,19 +879,28 @@ func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec
 
 		switch mt {
 		case websocket.BinaryMessage:
+			if readOnly {
+				writeReadOnlyError(conn, writeMu, "binary stdin")
+				fail(errReadOnlyAttach)
+				continue
+			}
 			if _, werr := exec.WriteStdin(data); werr != nil {
 				_ = writeErrorFrame(conn, writeMu, fmt.Sprintf("stdin write failed: %s", werr))
 				continue
 			}
 		case websocket.TextMessage:
-			handleControlFrame(conn, writeMu, exec, data)
+			handleControlFrame(conn, writeMu, exec, data, refused)
 		default:
 			// Ignore other message types (close handled by ReadMessage err).
 		}
 	}
 }
 
-func handleControlFrame(conn *websocket.Conn, writeMu *sync.Mutex, exec attachExec, data []byte) {
+func writeReadOnlyError(conn *websocket.Conn, mu *sync.Mutex, kind string) {
+	_ = writeJSONFrame(conn, mu, map[string]string{"type": "error", "code": "read_only_attach", "message": "read-only attach rejected a write: " + kind})
+}
+
+func handleControlFrame(conn *websocket.Conn, writeMu *sync.Mutex, exec attachExec, data []byte, refused map[string]bool) {
 	var msg struct {
 		Type string `json:"type"`
 		Cols int    `json:"cols"`
@@ -830,6 +909,13 @@ func handleControlFrame(conn *websocket.Conn, writeMu *sync.Mutex, exec attachEx
 	}
 	if err := json.Unmarshal(data, &msg); err != nil {
 		_ = writeErrorFrame(conn, writeMu, fmt.Sprintf("invalid control frame: %s", err))
+		return
+	}
+	if refused != nil && (msg.Type == "resize" || msg.Type == "signal" || msg.Type == "stdin_eof") {
+		if !refused[msg.Type] {
+			refused[msg.Type] = true
+			writeReadOnlyError(conn, writeMu, msg.Type)
+		}
 		return
 	}
 	switch msg.Type {

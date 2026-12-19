@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -446,6 +447,89 @@ func TestBoxliteExecAttach_StdinAndExit(t *testing.T) {
 	}
 	if !foundExitCode {
 		t.Fatalf("exit-frame span attributes = %v, want exit_code=42", exitSpan.Attributes())
+	}
+}
+
+func TestAttachMainSharesExecutionSlot(t *testing.T) {
+	logs := captureAttachLogs(t)
+	stub := newStubAttachExec()
+	defer withStubExec(t, "guest-id", stub)()
+	previous := resolveMainAttach
+	defer func() { resolveMainAttach = previous }()
+	resolveMainAttach = func(_ *gin.Context, box string) (attachExec, string, error) {
+		if box != "box" {
+			return nil, "", boxlite.ErrExecNotFound
+		}
+		return stub, "guest-id", nil
+	}
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		ctx := propagation.TraceContext{}.Extract(c.Request.Context(), propagation.HeaderCarrier(c.Request.Header))
+		c.Request = c.Request.WithContext(ctx)
+	})
+	r.GET("/v1/boxes/:boxId/attach", BoxliteBoxAttach)
+	r.GET("/v1/boxes/:boxId/executions/:execId/attach", BoxliteExecAttach)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	base := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/boxes/"
+	for _, path := range []string{"attach?stdin=0&stdin=1", "executions/guest-id/attach?stdin=", "executions/guest-id/attach?stdin=typo"} {
+		_, invalid, _ := websocket.DefaultDialer.Dial(base+"box/"+path, nil)
+		assertAttachRefusal(t, invalid, 400, "invalid_argument")
+	}
+	_, missing, _ := websocket.DefaultDialer.Dial(base+"absent/attach", nil)
+	assertAttachRefusal(t, missing, 404, "not_found")
+	conn, response, err := websocket.DefaultDialer.Dial(base+"box/attach?stdin=false", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if id := response.Header.Get("X-BoxLite-Execution-Id"); id != "guest-id" {
+		t.Fatalf("main execution ID = %q", id)
+	}
+	const traceID = "1234567890abcdef1234567890abcdef"
+	headers := http.Header{"Traceparent": {"00-" + traceID + "-1234567890abcdef-01"}}
+	_, busy, _ := websocket.DefaultDialer.Dial(base+"box/executions/guest-id/attach", headers)
+	assertAttachRefusal(t, busy, 409, "invalid_state")
+	logLine(t, logs, traceID, `"stage":"claim"`, `"reason":"slot_occupied"`)
+	for _, kind := range []string{"signal", "resize", "stdin_eof", "binary"} {
+		if kind == "binary" {
+			err = conn.WriteMessage(websocket.BinaryMessage, []byte("input"))
+		} else {
+			err = conn.WriteJSON(map[string]any{"type": kind, "sig": 2})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, data, err := readNextDataFrame(t, conn, time.Second)
+		if err != nil || !strings.Contains(string(data), "read_only_attach") || !strings.Contains(string(data), kind) {
+			t.Fatalf("%s: %s %v", kind, data, err)
+		}
+		if kind == "signal" {
+			if err := conn.WriteJSON(map[string]any{"type": kind, "sig": 2}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, _, err := readNextDataFrame(t, conn, time.Second); !websocket.IsCloseError(err, 1008) {
+		t.Fatalf("expected policy close, got %v", err)
+	}
+	logLine(t, logs, "exec attach session ended", `"reason":"read_only_attach"`)
+	if stub.stdinClosed.Load() {
+		t.Fatal("read-only attach closed the main process stdin")
+	}
+	writable, _, err := websocket.DefaultDialer.Dial(base+"box/executions/guest-id/attach?stdin=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writable.Close()
+	if err := writable.WriteJSON(map[string]string{"type": "stdin_eof"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writable.WriteJSON(map[string]string{"type": "unknown"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, data, err := readNextDataFrame(t, writable, time.Second); err != nil || !strings.Contains(string(data), "unknown") || !stub.stdinClosed.Load() {
+		t.Fatalf("writable reconnect did not deliver stdin_eof: %s %v", data, err)
 	}
 }
 
@@ -1585,8 +1669,8 @@ func TestBoxliteExecAttach_SessionEndLog_UpgradeFailed(t *testing.T) {
 	}
 
 	assertLogHas(t, logs, []string{"exec attach upgrade failed", `"execId":"exec-up"`}, []string{
-		`"level":"WARN"`, `"boxId":"box"`, `"execId":"exec-up"`, `"reason":"upgrade_failed"`, `"error":`,
-	}, "secret-query-value")
+		`"level":"WARN"`, `"boxId":"box"`, `"execId":"exec-up"`, `"reason":"upgrade_failed"`, `"stage":"upgrade"`, `"status":400`,
+	}, "secret-query-value", `"error":`)
 	if stub.connected.Load() {
 		t.Error("attach slot still held after the failed upgrade")
 	}

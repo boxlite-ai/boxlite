@@ -1,4 +1,5 @@
 use super::*;
+use crate::vmm::VmmError;
 
 fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> InstanceSpec {
     use crate::jailer::SecurityOptions;
@@ -26,6 +27,7 @@ fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> 
         nested_virtualization: false,
         cpus: Some(2),
         memory_mib: Some(512),
+        hotplug_mib: 0,
         kernel: None,
         fs_shares: Default::default(),
         volume_access: Vec::new(),
@@ -130,4 +132,164 @@ async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
             "expected Unsupported for {engine:?}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn vm_contract_stop_distinguishes_reused_pid_from_exit_before_signal() {
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = crate::util::process_start_time(child.id()).unwrap();
+    let mut handler = ShimHandler::from_pid(child.id(), crate::BoxIDMint::mint());
+    assert!(matches!(
+        handler.graceful_stop(Some(start.wrapping_add(1)), Duration::from_secs(2)),
+        Err(BoxliteError::InvalidState(_))
+    ));
+    assert!(child.wait().unwrap().success());
+    handler
+        .graceful_stop(Some(start), Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn vm_contract_boot_inputs_survive_the_shim_boundary() {
+    use crate::vmm::NetworkIntent;
+    let mut spec = make_test_spec(None, "rootfs".into());
+    assert!(matches!(spec.network(), NetworkIntent::Disabled));
+    spec.disable_network = false;
+    assert!(matches!(spec.network(), NetworkIntent::Default));
+    spec.network_backend_spec =
+        Some(serde_json::from_str(r#"{"socket_path":"net.sock"}"#).unwrap());
+    assert!(
+        matches!(spec.network(), NetworkIntent::Enabled(backend) if backend.socket_path == std::path::Path::new("net.sock"))
+    );
+    spec.hotplug_mib = 512;
+    spec.volume_access.push(crate::jailer::PathAccess {
+        path: "private".into(),
+        writable: true,
+    });
+    spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+        path: "runtime".into(),
+        connection_type: crate::net::ConnectionType::UnixStream,
+        mac_address: [0; 6],
+    });
+    let config = build_serializable_config(
+        spec.engine,
+        &BoxID::parse(&spec.box_id).unwrap(),
+        &spec.security,
+        &spec,
+        spec.guest_entrypoint.clone(),
+    );
+    let mut json = serde_json::to_value(config).unwrap();
+    assert!(json.get("volume_access").is_none());
+    assert!(json.get("network_backend_endpoint").is_none());
+    let decoded: InstanceSpec = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(decoded.hotplug_mib, 512);
+    assert!(matches!(decoded.network(), NetworkIntent::Enabled(_)));
+    json.as_object_mut().unwrap().remove("hotplug_mib");
+    assert_eq!(
+        serde_json::from_value::<InstanceSpec>(json)
+            .unwrap()
+            .hotplug_mib,
+        0
+    );
+}
+
+#[test]
+fn vm_contract_capabilities_describe_wired_operations() {
+    use crate::vmm::EngineCapabilities;
+    let krun = VmHandle::engine_capabilities(VmmKind::Libkrun);
+    let native = VmHandle::engine_capabilities(VmmKind::Native);
+    assert!(
+        krun.builtin_kernel && krun.shared_rootfs && krun.disk_rootfs && krun.online_disk_snapshot
+    );
+    assert!(!krun.clock_sync && !krun.disk_resize && !krun.hot_mounts);
+    assert!(!native.builtin_kernel && !native.shared_rootfs && !native.online_disk_snapshot);
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    assert_eq!(native.nested_virtualization, supported);
+    assert_eq!(native.disk_rootfs, supported);
+    assert_eq!(native.clock_sync, supported);
+    assert_eq!(native.disk_resize, supported);
+    assert_eq!(
+        krun.nested_virtualization,
+        supported || cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    );
+    assert_eq!(native.hot_mounts, supported && cfg!(feature = "native"));
+    for caps in [native, krun] {
+        assert!(
+            !caps.dynamic_memory
+                && !caps.dynamic_vcpus
+                && !caps.checkpoint_export
+                && !caps.checkpoint_restore
+        );
+    }
+    assert_eq!(
+        VmHandle::engine_capabilities(VmmKind::Firecracker),
+        EngineCapabilities::default()
+    );
+}
+
+#[test]
+fn vm_contract_validate_boot_resources_and_reservations() {
+    let mut spec = make_test_spec(None, "rootfs".into());
+    for (cpus, memory) in [(Some(0), None), (None, Some(0))] {
+        spec.cpus = cpus;
+        spec.memory_mib = memory;
+        assert!(matches!(
+            spec.validate_capabilities(),
+            Err(VmmError::Runtime(BoxliteError::InvalidArgument(_)))
+        ));
+    }
+    spec.cpus = None;
+    spec.memory_mib = None;
+    spec.validate_capabilities().unwrap();
+    spec.hotplug_mib = 512;
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(_))
+    ));
+    spec.hotplug_mib = 0;
+    spec.checkpoint_restore = Some("saved".into());
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn vm_contract_boot_layout_and_nested_cold_start() {
+    let mut spec = make_test_spec(None, "rootfs".into());
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let native = VmHandle::engine_capabilities(VmmKind::Native);
+    let krun = VmHandle::engine_capabilities(VmmKind::Libkrun);
+    assert_eq!(native.aggregate_mounts, supported);
+    assert_eq!(native.persisted_mounts, supported);
+    assert!(!krun.aggregate_mounts && !krun.persisted_mounts);
+    spec.engine = VmmKind::Native;
+    spec.nested_virtualization = true;
+    if supported {
+        spec.validate_capabilities().unwrap();
+    } else {
+        assert!(matches!(
+            spec.validate_capabilities(),
+            Err(VmmError::Unsupported(_))
+        ));
+    }
+    spec.checkpoint_restore = Some("saved".into());
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(_))
+    ));
+    spec.checkpoint_restore = None;
+    spec.nested_virtualization = false;
+    spec.guest_rootfs.strategy = crate::rootfs::guest::Strategy::Direct;
+    spec.kernel = None;
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(message))
+            if message.contains("advanced.kernel") && message.contains("virtio-fs root")
+    ));
+    spec.engine = VmmKind::Libkrun;
+    spec.validate_capabilities().unwrap();
 }

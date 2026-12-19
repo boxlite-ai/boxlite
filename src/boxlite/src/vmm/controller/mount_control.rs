@@ -4,7 +4,6 @@
 //! replying; a client whose reply was lost finds it again by request ID.
 
 use crate::vmm::vmm_socket::{self, ControlError, ControlOp, ControlReply};
-use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
@@ -14,17 +13,9 @@ mod registry;
 pub(crate) use registry::Registry;
 
 // Include time queued behind an online disk resize in the exchange budget.
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+pub(in crate::vmm) const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(crate) type MountRequestId = [u8; 16];
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ControlMount {
-    pub export: String,
-    pub source: String,
-    pub target: String,
-    pub read_only: bool,
-}
+pub use crate::vmm::{ControlMount, MountRequestId};
 
 /// Blocking client. Each operation opens a connection for one exchange.
 /// Call from `spawn_blocking` when using an async executor.
@@ -76,6 +67,7 @@ impl MountControlClient {
     }
 
     /// The export registered under `request_id`, if any.
+    #[cfg(test)]
     pub(crate) fn find_registered(
         &self,
         request_id: MountRequestId,

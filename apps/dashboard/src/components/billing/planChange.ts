@@ -5,6 +5,7 @@
 
 import { OrganizationPlan, OrganizationWallet, Plan } from '@/billing-api'
 import { formatAmount, formatWholeDollars } from '@/lib/utils'
+import { isLegacyStarter } from './planBenefits'
 import { format } from 'date-fns'
 
 /**
@@ -125,7 +126,7 @@ export function planChangeSummary({
   plan: OrganizationPlan | null
   wallet?: OrganizationWallet
 }): PlanChangeSummary {
-  const target = catalog.find((entry) => entry.id === planId && entry.selfServe) ?? null
+  const target = catalog.find((entry) => entry.id === planId && entry.selfServe && !isLegacyStarter(entry)) ?? null
   // The catalog row for the live plan. Missing means a negotiated deal that
   // never appears in the public catalog (Plan.ts), not a loading gap.
   const current = plan ? catalog.find((entry) => entry.id === plan.planId) : undefined
@@ -383,8 +384,9 @@ export function scheduledChange({
   }
 }
 
-/** What a plan's card offers. `disabled` covers both "already yours" and "already queued". */
+/** Retired plans have no action unless a current or scheduled subscription supplies a status. */
 export type PlanCardCta =
+  | { kind: 'retired'; disabled: true }
   | { kind: 'current'; label: string; disabled: true }
   | { kind: 'scheduled'; label: string; disabled: true }
   | { kind: 'upgrade'; label: string; disabled: false }
@@ -411,6 +413,7 @@ export function planCardCta({
   if (live && queued?.kind === 'downgrade' && queued.planId === plan.id) {
     return { kind: 'scheduled', label: `Starts ${format(live.cycleTo, 'MMM d')}`, disabled: true }
   }
+  if (isLegacyStarter(plan)) return { kind: 'retired', disabled: true }
   return isUpgradeTo(plan, currentPriceCents)
     ? { kind: 'upgrade', label: 'Upgrade →', disabled: false }
     : { kind: 'downgrade', label: 'Downgrade', disabled: false }

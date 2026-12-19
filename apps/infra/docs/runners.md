@@ -26,26 +26,31 @@ changing the boot image or startup script does not replace an existing runner du
 
 Use new image tags or digests when box-image bytes change; a runner can retain an already-cached ref.
 
-## Managed OpenCode on GCP dev
+## Managed OpenCode on GCP
 
-A commit-based dev deployment that includes the Runner prepares OpenCode 2.2.2
+In every configured GCP stage, a deployment that includes the Runner prepares OpenCode 2.2.2
 even if that commit's Runner package is already in the bucket. CI downloads and
 checks the [pinned upstream archive](../mdeploy/runner-opencode/opencode.json),
 then stages it once in the existing Runner artifact bucket under `runner/opencode/<version>/<archive-sha256>.tar.gz`.
 
 ```text
-CI → checked archive in the dev bucket → OS Config on each Runner → read-only share at Box start
+CI → checked archive in the stage bucket → OS Config on each Runner → read-only share at Box start
 ```
 
-The existing dev deployment identity writes the object and each Runner reads it
+The deployment also stages the [guest dependencies](../mdeploy/stack/guest-tools.ts)
+under `runner/guest/`. These include OpenCode for musl, the Alpine C++ and GCC
+runtime libraries, and static BusyBox for the Codex readiness check. When
+updating a dependency, verify both the archive digest and the extracted
+file digest. Recreate Boxes to pick up the new read-only snapshot.
+
+The stage deployment identity writes the objects and each Runner reads them
 with its existing service account. OS Config checks the archive and executable
 digests before installing the program, license and checksum receipt under
 `/opt/boxlite/agents/opencode/2.2.2/`. Running hosts can install it in place.
 See [OS Config policies](https://docs.cloud.google.com/compute/vm-manager/docs/os-policies)
 and [Cloud Storage write preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions).
 
-The build fails if staging fails. A Runner must pass the runner-opencode OS
-policy before rollout advances. Check the boxlite-opencode journal tag for
+Staging failure stops the deployment. Check both agent policies on every host before accepting rollout. Check the boxlite-opencode journal tag for
 installation errors. OS Config retries on a later policy check.
 
 The policy publishes a root-owned link at `/opt/boxlite/agents/opencode/current`
@@ -83,13 +88,13 @@ On a provisioned Linux x64 host run
 `BOXLITE_TEST_RUNNER_OPENCODE=1 make test:integration:runner FILTER=TestManagedOpenCode`
 to check the bind, service and SDK session creation before and after a cold start.
 
-## Managed Codex on GCP dev
+## Managed Codex on GCP
 
-The same build stages the Linux amd64 archive pinned in
+The same deployment stages the complete Linux amd64 musl package pinned in
 [`codex.json`](../mdeploy/runner-codex/codex.json). The `runner-codex`
-OS policy checks the archive, executable, scripts and license files before
-switching `/opt/boxlite/agents/codex/current`. The directory name includes
-a digest of the executable, scripts and notices. Even a script-only change
+OS policy extracts files as root and verifies ownership, package contents,
+scripts and notices before switching `/opt/boxlite/agents/codex/current`.
+The release digest covers the ownership policy, package, scripts and notices. Even a script-only change
 publishes a separate directory. Existing Boxes keep their original bind source
 until deletion. New Boxes see Codex under `/opt/boxlite/agents/codex`. If a published directory
 fails verification, the policy stops. Drain its Boxes before removing the
@@ -119,6 +124,32 @@ Python image. It checks the read-only mount before Agent creation, then
 exercises streaming, final results, restart, steering and interruption
 through the REST SDK. The test uses a loopback Responses fixture in the
 Box. It does not verify external provider credentials or billing.
+
+## Verify or roll back managed agents
+
+Commit builds use GCS for the Runner. Releases use GHCR for the Runner and the same stage GCS bucket for agents.
+The deployer verifies cached archives and creates missing objects with generation zero. A digest mismatch stops apply.
+Investigate corrupt objects before restoring verified bytes. Never replace a live host directory in place.
+
+1. Record the infrastructure SHA, Runner identity, image and both agent versions. Check the stage deployer can list, create and read the pinned objects.
+2. Check each zone’s current OS Config revision and both agent compliance reports on existing and newly provisioned hosts. Verify the Runner service account can read the objects under `runner/`.
+3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/current`. A successful version check alone cannot prove sandboxed commands work.
+4. On a fresh supported Box verify the read-only mount and both adapters. Check ordinary Box creation during partial provisioning. Existing Boxes need recreation to gain new files.
+
+With the cloud E2E environment configured, set `BOXLITE_E2E_AGENT_SECRET` to an organization secret that supplies `OPENAI_API_KEY` for api.openai.com.
+Run `make test:rest:e2e PYTEST_FILTER="-k managed_agent_tools"` with the public Python SDK. This opt-in check incurs model charges.
+It checks file contents, working directory, streamed events and restart. Codex additionally exercises patching and search.
+Keep credentials, prompts and session logs out of rollout evidence.
+
+Before enabling the full package, confirm the selected Runner supports `bin/codex`.
+Older Runners expect a top-level executable and cannot recover full-package receipts.
+
+Pause placement and drain Boxes using the package before downgrading. Restore the matching
+standalone policy and selector together with the older Runner before resuming placement.
+
+Release selection uses infrastructure from the workflow commit. Restore approved pins, scripts and policy renderers through main, then run the approved Runner rollout.
+Verify policy revisions and selector targets before reopening placement. On first-rollout withdrawal, pause placement and drain before removing selectors.
+Removing policies alone leaves installed files. Retain releases and snapshots referenced by older Boxes.
 
 ## Build and promote
 
@@ -181,7 +212,15 @@ backup and leaves the running service and configuration untouched. Failed activa
 attempts both configuration restores, a systemd reload and a restart, even if an earlier recovery
 step fails. Incomplete recovery retains the backups and reports their location;
 activation failure always reports failure to the rollout.
-Refusing a runner binary downgrade still allows environment and kernel convergence.
+
+Before replacing a release, the installer checks both the running version and
+the installed version under the installation lock. It trusts the installed
+version only when its recorded SHA-256 matches the executable on disk.
+
+If boot installs `1.3.0` while the process still serves `1.2.3`, an ordinary
+update to `1.2.3` preserves the newer file and its installation records.
+Only `--allow-downgrade` permits replacing a newer release.
+Environment and kernel convergence can still proceed when the installer refuses a downgrade.
 
 Runner environment convergence retains the target stage settings once their rewrite
 is verified. A restart failure reports failure and requires service-log diagnosis;

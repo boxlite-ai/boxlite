@@ -5,10 +5,11 @@
  */
 
 import { Injectable, Logger, OnApplicationShutdown, ServiceUnavailableException } from '@nestjs/common'
+import { OnEvent } from '@nestjs/event-emitter'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
 
-import { BoxConflictError } from '../errors/box-conflict.error'
+import { BoxConflictError, BoxJobSnapshotConflictError } from '../errors/box-conflict.error'
 import { RunnerApiError } from '../errors/runner-api-error'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { BoxState } from '../enums/box-state.enum'
@@ -27,7 +28,7 @@ import { BoxStoppedEvent } from '../events/box-stopped.event'
 import { BoxStartedEvent } from '../events/box-started.event'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxCreatedEvent } from '../events/box-create.event'
-import { BoxStateRequest } from '../events/box-state-updated.event'
+import { BoxStateRequest, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { Box } from '../entities/box.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 
@@ -36,7 +37,15 @@ import { WithInstrumentation, WithMetric, WithSpan } from '../../common/decorato
 import { BoxStartAction } from './box-actions/box-start.action'
 import { BoxStopAction } from './box-actions/box-stop.action'
 import { BoxDestroyAction } from './box-actions/box-destroy.action'
-import { SYNC_AGAIN, DONT_SYNC_AGAIN, SyncState, BoxActionResult } from './box-actions/box.action'
+import {
+  SYNC_AGAIN,
+  DONT_SYNC_AGAIN,
+  SyncState,
+  BoxActionResult,
+  ownsBoxLock,
+  syncErrorGuard,
+  SYNC_BUDGET_MS,
+} from './box-actions/box.action'
 
 import { TrackJobExecution } from '../../common/decorators/track-job-execution.decorator'
 import { TrackableJobExecutions } from '../../common/interfaces/trackable-job-executions'
@@ -53,6 +62,7 @@ import { ImagePullFailureService } from '../../image/services/image-pull-failure
 
 type BoxSyncOptions = {
   force?: boolean
+  lockWait?: AbortSignal
   request?: BoxStateRequest
   committed?: {
     box: Box
@@ -354,41 +364,37 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
    * Sync the state of a box.
    *
    * Loop to handle SYNC_AGAIN without releasing the lock or re-fetching.
-   * The box entity is mutated in-place by repository.update() on each iteration,
-   * and the lock guarantees no concurrent modification.
+   * The box entity is mutated in-place by repository.update() on each iteration.
+   * Both CREATED and restore can see STOPPED. Each checks ownership before
+   * starting the Box and fences the v2 job against the version it read.
    *
    * A committed event snapshot seeds the loop. Fresh v2 CREATE_BOX and
    * DESTROY_BOX jobs fence the snapshot in their INSERT; v0 falls back to a
    * live read in the action. Events without a Job fence are re-read because
    * the lock cannot keep a snapshot that waited out a pause current.
    */
-  async syncInstanceState(boxId: string, { force, committed, request }: BoxSyncOptions = {}): Promise<void> {
-    // Track the start time of the sync operation.
-    const startedAt = new Date()
-
-    // Generate a random lock code to prevent race condition if box action continues after the lock expires.
-    const lockCode = new LockCode(randomUUID())
-    const actionContext = { lockCode, request }
-
-    // Prevent syncState cron from running multiple instances of the same box.
+  async syncInstanceState(boxId: string, { force, committed, request, lockWait }: BoxSyncOptions = {}): Promise<void> {
     const lockKey = getStateChangeLockKey(boxId)
-    const acquired = await this.redisLockProvider.lock(lockKey, 30, lockCode)
-    if (!acquired) {
-      return
-    }
+    const lease = lockWait && (await this.redisLockProvider.waitForLease(lockKey, 30, lockWait))
+    // Only the renewable lease wait is outside the ten-second sync budget.
+    const deadline = Date.now() + SYNC_BUDGET_MS
+    const lockCode = new LockCode(lease?.fencingToken ?? randomUUID())
+    if (!lease && !(await this.redisLockProvider.lock(lockKey, 30, lockCode))) return
 
     try {
+      const actionContext = { lockCode, request, leaseSignal: lease?.signal, deadline }
       let { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
       const fenceCommittedCreate = committed?.createJobFence === true && committed.box.state === BoxState.UNKNOWN
       const fenceCommittedDestroy =
         committed?.destroyJobFence === true && ![BoxState.ARCHIVED, BoxState.DESTROYED].includes(committed.box.state)
-      let snapshotUnvalidated = committed !== undefined && !fenceCommittedCreate && !fenceCommittedDestroy
+      let needsRefresh = committed !== undefined && !fenceCommittedCreate && !fenceCommittedDestroy
 
       // Checkpoint import commits its configuration before ordinary lifecycle
       // reconciliation may start or stop the replacement.
       if (checkpointState?.activeJobId) return
 
-      while (new Date().getTime() - startedAt.getTime() <= 10000) {
+      const canContinue = () => !lease?.signal.aborted && Date.now() < deadline
+      while (canContinue()) {
         if (
           [BoxState.DESTROYED, BoxState.RESIZING].includes(box.state) ||
           (box.state === BoxState.ERROR && box.desiredState !== BoxDesiredState.DESTROYED)
@@ -403,8 +409,8 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           break
         }
 
-        if (snapshotUnvalidated) {
-          snapshotUnvalidated = false
+        if (needsRefresh) {
+          needsRefresh = false
           const live = await this.boxRepository.findWithCheckpointState(boxId)
 
           // Checkpoint import commits its configuration before ordinary lifecycle
@@ -434,22 +440,14 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             }
           }
         } catch (error) {
+          if (lease?.signal.aborted) return
+          if (error instanceof BoxJobSnapshotConflictError) {
+            // An unrelated update can advance updatedAt while the Box still needs a job.
+            if (!canContinue() || !(await ownsBoxLock(this.redisLockProvider, boxId, actionContext))) return
+            needsRefresh = true
+            continue
+          }
           if (error instanceof BoxConflictError) {
-            // A job-fenced action INSERTs its job against the committed
-            // snapshot, so a competing commit that lands first (the speculative
-            // finalize moving updatedAt forward) makes the fenced INSERT miss
-            // and surface here as a conflict. Breaking would leave the box
-            // without its job until the slow sync-states fallback; a live read
-            // under the lock re-arms the action with the current row instead —
-            // the same pattern the v0 create fallback uses. Other conflicts,
-            // and non-fenced syncs, keep the break.
-            if (fenceCommittedCreate || fenceCommittedDestroy) {
-              this.logger.warn(`Box ${boxId} lost a job-fenced race during sync, retrying with the live row`)
-              const live = await this.boxRepository.findWithCheckpointState(boxId)
-              if (live.checkpointState?.activeJobId) return
-              box = live.box
-              continue
-            }
             this.logger.warn(`Box ${boxId} was modified by another operation during sync, skipping error transition`)
             break
           }
@@ -493,11 +491,12 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
             runnerReported,
           }
 
+          if (!(await ownsBoxLock(this.redisLockProvider, boxId, actionContext, BoxState.ERROR))) return
           try {
             await this.boxRepository.updateWhere(boxId, {
+              ...syncErrorGuard(this.redisLockProvider, box, actionContext),
               updateData,
               cause: request?.causeFor(box),
-              whereCondition: { state: box.state, desiredState: box.desiredState, pending: box.pending },
             })
           } catch (conflict) {
             if (!(conflict instanceof BoxConflictError)) throw conflict
@@ -526,8 +525,23 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
         }
       }
     } finally {
-      await this.redisLockProvider.unlock(lockKey)
+      if (lease) await lease.release()
+      else await this.redisLockProvider.releaseLease(lockKey, lockCode)
     }
+  }
+
+  @OnEvent(BoxEvents.STATE_UPDATED)
+  @TrackJobExecution()
+  private async handleCheckpointRestored(event: BoxStateUpdatedEvent) {
+    if (
+      event.cause?.reason !== 'checkpoint_restored' ||
+      event.oldState !== BoxState.RESTORING ||
+      event.newState !== BoxState.STOPPED
+    )
+      return
+
+    // The restore notification must survive contention with the CREATED handler.
+    await this.syncInstanceState(event.box.id, { lockWait: AbortSignal.timeout(30_000) })
   }
 
   @OnAsyncEvent({

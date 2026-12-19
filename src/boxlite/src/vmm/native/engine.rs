@@ -1,23 +1,28 @@
 //! Native - VMM implementation on `boxlite-vmm`.
 //!
-//! `create` translates the `InstanceSpec` into a `VmConfig`; `enter` builds
-//! the VM and runs it until the guest resets or powers off.
+//! `create` translates the `InstanceSpec` into a `VmConfig`; `run` builds the
+//! VM, registers its control object and runs it until the guest resets, powers
+//! off, or a stop request ends it.
 
-use std::{fs::File, io, path::PathBuf, time::Duration};
+use std::{fs::File, io, path::PathBuf, sync::Arc, time::Duration};
 
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::rootfs::guest::Strategy;
 use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::vmm::controller::mount_control::Registry;
-use crate::vmm::vmm_socket::{self, ControlError, ControlOp, ControlReply, ControlResponse};
 use crate::vmm::{
-    DiskFormat, InstanceSpec, Vmm, VmmConfig, VmmInstance, VmmKind, engine::VmmInstanceImpl,
-    guest_args, registry::EngineFactoryRegistration,
+    ControlMount, DiskFormat, InstanceSpec, MountRegistration, MountRequestId, RunContext,
+    VmControl, VmExitReason, VmInstance, Vmm, VmmConfig, VmmError, VmmInstance, VmmKind, VmmResult,
+    guest_args,
+    lifecycle::{VmRegistration, VmRun},
+    registry::EngineFactoryRegistration,
 };
+use boxlite_shared::constants::mount_tags::AGGREGATE;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_vmm::{
-    DiskConfig, FsConfig, FsShareConfig, NetConfig, Vm, VmConfig, VmControl, VsockConfig,
+    DiskConfig, FsConfig, FsShareConfig, NetConfig, Vm, VmConfig, VmExit, VsockConfig,
 };
+use parking_lot::{Mutex, MutexGuard};
 
 /// The command line when the box brings no custom one: the virtio console, a
 /// reset on panic and on `reboot`, as the VMM's own boot tests use.
@@ -34,17 +39,31 @@ impl Native {
     }
 }
 
-/// A configured native VM, ready to run on `enter`.
+/// A configured native VM, ready to run.
 struct NativeVmmInstance {
     config: VmConfig,
     console: Option<PathBuf>,
-    /// Where the host reaches this VM's control channel.
-    vmm_socket_path: PathBuf,
 }
 
-impl VmmInstanceImpl for NativeVmmInstance {
-    fn enter(self: Box<Self>) -> BoxliteResult<()> {
-        let sink: Box<dyn io::Write + Send> = match &self.console {
+impl VmInstance for NativeVmmInstance {
+    fn create(spec: InstanceSpec) -> VmmResult<Self> {
+        let config = build_config(&spec)?;
+        tracing::info!(
+            vcpus = config.vcpu_count,
+            memory_mib = config.memory_mib,
+            disks = config.disks.len(),
+            kernel = %config.kernel.display(),
+            "native VM configured"
+        );
+        Ok(Self {
+            config,
+            console: spec.console_output,
+        })
+    }
+
+    fn run(self: Box<Self>, ctx: RunContext) -> VmmResult<VmExitReason> {
+        let Self { config, console } = *self;
+        let sink: Box<dyn io::Write + Send> = match &console {
             Some(path) => Box::new(File::create(path).map_err(|error| {
                 BoxliteError::Engine(format!(
                     "cannot open console output {}: {error}",
@@ -53,55 +72,79 @@ impl VmmInstanceImpl for NativeVmmInstance {
             })?),
             None => Box::new(io::sink()),
         };
-        let mut mounts = self.config.vsock.is_some().then(Registry::default);
-        let mut vm = Vm::new(self.config, sink).map_err(map_vmm_error)?;
-        let vm_control = vm.control();
-        if let Err(error) = vmm_socket::serve(&self.vmm_socket_path, move |op, directory| {
-            handle_control_op(&vm_control, mounts.as_mut(), op, directory)
-        }) {
-            tracing::warn!(
-                %error,
-                path = %self.vmm_socket_path.display(),
-                "VMM control socket unavailable"
-            );
-        }
+        let mounts = config
+            .vsock
+            .is_some()
+            .then(|| Mutex::new(Registry::default()));
+        // The creating thread alone owns the VM; the control is its only share.
+        let mut vm = Vm::new(config, sink).map_err(map_vmm_error)?;
+        ctx.register_control(Arc::new(NativeControl {
+            vm: vm.control(),
+            mounts,
+        }))?;
         let exit = vm.run().map_err(map_vmm_error)?;
         tracing::info!(?exit, "native VM ended");
-        Ok(())
+        Ok(match exit {
+            VmExit::StopRequested => VmExitReason::StopRequested,
+            VmExit::GuestShutdown => VmExitReason::GuestShutdown,
+            VmExit::GuestReset => VmExitReason::GuestReset,
+            _ => VmExitReason::Unknown,
+        })
     }
 }
 
-/// How long a grow may wait for the block device's worker.
-const GROW_TIMEOUT: Duration = Duration::from_secs(10);
+/// The engine's control object: the VMM's control and, when the guest has an
+/// agent bridge, the exports of its aggregate filesystem.
+struct NativeControl {
+    vm: boxlite_vmm::VmControl,
+    mounts: Option<Mutex<Registry>>,
+}
 
-/// Serves host requests against this VM and its mount records.
-fn handle_control_op(
-    vm: &VmControl,
-    mounts: Option<&mut Registry>,
-    op: ControlOp,
-    directory: Option<File>,
-) -> ControlResponse {
-    match op {
-        ControlOp::ResizeDisk { block_id, bytes } => vm
-            .resize_disk(&block_id, bytes, GROW_TIMEOUT)
-            .map(ControlReply::DiskSize)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied => {
-                    ControlError::InvalidInput(error.to_string())
-                }
-                _ => ControlError::Failed(error.to_string()),
-            }),
-        ControlOp::Vm { .. } => Err(ControlError::Unsupported(
-            "checkpoint capture is not supported by the native engine".into(),
-        )),
-        op => mounts
-            .ok_or_else(|| ControlError::Unsupported("guest transport is unavailable".into()))?
-            .request(
-                boxlite_shared::constants::mount_tags::AGGREGATE,
-                op,
-                directory,
-            )
-            .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap_or(libc::EIO))),
+/// Without an agent bridge the guest has no transport to mount with.
+const NO_TRANSPORT: &str = "guest transport is unavailable";
+
+impl VmControl for NativeControl {
+    fn stop(&self) -> VmmResult<()> {
+        self.vm.stop();
+        Ok(())
+    }
+
+    fn resize_disk(&self, block_id: &str, bytes: u64, timeout: Duration) -> VmmResult<u64> {
+        self.vm
+            .resize_disk(block_id, bytes, timeout)
+            .map_err(Into::into)
+    }
+
+    fn register_mount(
+        &self,
+        request: MountRegistration,
+        directory: File,
+    ) -> VmmResult<ControlMount> {
+        self.mounts()?
+            .register(AGGREGATE, request, directory)
+            .map_err(Into::into)
+    }
+
+    fn find_registered_mount(&self, request_id: MountRequestId) -> VmmResult<Option<ControlMount>> {
+        Ok(self.mounts()?.find_registered(request_id))
+    }
+
+    fn list_mounts(&self) -> VmmResult<Vec<ControlMount>> {
+        Ok(self.mounts()?.list())
+    }
+
+    fn remove_mount(&self, export: &str) -> VmmResult<()> {
+        self.mounts()?.remove(AGGREGATE, export).map_err(Into::into)
+    }
+}
+
+impl NativeControl {
+    /// The lock covers one record operation and never reaches the VMM or the guest.
+    fn mounts(&self) -> VmmResult<MutexGuard<'_, Registry>> {
+        self.mounts
+            .as_ref()
+            .map(Mutex::lock)
+            .ok_or(VmmError::Unsupported(NO_TRANSPORT))
     }
 }
 
@@ -347,24 +390,26 @@ fn host_cause(error: &dyn std::error::Error) -> Option<io::ErrorKind> {
 
 impl Vmm for Native {
     fn create(&mut self, config: InstanceSpec) -> BoxliteResult<VmmInstance> {
+        if config.engine != VmmKind::Native {
+            return Err(BoxliteError::InvalidArgument(format!(
+                "native received a {:?} spec",
+                config.engine
+            )));
+        }
+        // First: the common checks would report the shared root on its own.
         let requests = unsupported_requests(&config);
         if !requests.is_empty() {
             return Err(unsupported(&requests));
         }
-        let vm_config = build_config(&config)?;
-        tracing::info!(
-            vcpus = vm_config.vcpu_count,
-            memory_mib = vm_config.memory_mib,
-            disks = vm_config.disks.len(),
-            kernel = %vm_config.kernel.display(),
-            "native VM configured"
-        );
-        let paths = crate::vmm::checkpoint::resolve_vmm_paths(&config)?;
-        Ok(VmmInstance::new(Box::new(NativeVmmInstance {
-            config: vm_config,
-            console: config.console_output,
-            vmm_socket_path: paths.vmm_socket_path,
-        })))
+        Ok(VmmInstance::new(VmRun::create(config)?))
+    }
+}
+
+// Register the VM at compile time; the run looks it up by `VmmKind`.
+inventory::submit! {
+    VmRegistration {
+        kind: VmmKind::Native,
+        create: |spec| Ok(Box::new(NativeVmmInstance::create(spec)?)),
     }
 }
 

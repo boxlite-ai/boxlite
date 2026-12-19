@@ -22,6 +22,62 @@ use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+// A fingerprinted record must match both the admitted run and the live process.
+fn reconnect_for_cleanup(
+    config: &BoxConfig,
+    layout: &BoxFilesystemLayout,
+    pid: u32,
+) -> BoxliteResult<Option<crate::vmm::VmHandle>> {
+    use crate::vmm::{VmHandle, VmIdentity};
+    let path = layout.pid_file_path();
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let process = crate::util::PidFileReader::at(path).read()?;
+    if process.pid != pid {
+        return Err(BoxliteError::InvalidState("shim PID changed".into()));
+    }
+    if process.start_time.is_none() {
+        return Ok(None);
+    }
+    // A launcher can exit before the watcher commits its status. Keep its
+    // record for stop_run to verify before reaping any detached descendants.
+    let identity = VmIdentity {
+        box_id: config.id.clone(),
+        layout: layout.clone(),
+        engine: config.engine_kind,
+        process,
+    };
+    if crate::util::process_start_time(pid) != process.start_time
+        && crate::util::is_process_alive(pid)
+    {
+        return Err(BoxliteError::InvalidState("shim identity changed".into()));
+    }
+    Ok(Some(VmHandle::new(
+        identity,
+        ShimHandler::from_pid(pid, config.id.clone()),
+    )))
+}
+
+fn stop_unverified(pid: u32, id: &BoxID) {
+    // SIGTERM triggers shim's graceful shutdown handler (Guest.Shutdown RPC)
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::util::is_process_alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "[boxlite] Shim didn't exit after SIGTERM, force killing: id={id}, pid={pid}"
+            );
+            crate::util::kill_process(pid);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn litebox_from_impl(box_impl: SharedBoxImpl) -> BoxliteResult<LiteBox> {
     // Startup recovery, fresh boot and handle handout share one watcher per run.
     box_impl.watch_running_box()?;
@@ -236,6 +292,41 @@ pub(crate) struct CloneDependency {
 }
 
 impl RuntimeImpl {
+    fn cleanup_handle(
+        &self,
+        config: &BoxConfig,
+        layout: &BoxFilesystemLayout,
+        run: BoxRun,
+    ) -> BoxliteResult<Option<crate::vmm::VmHandle>> {
+        let cached = self
+            .sync_state
+            .read()
+            .unwrap()
+            .active_boxes_by_id
+            .get(&config.id)
+            .and_then(Weak::upgrade);
+        // A missing fingerprint is only a legacy record on first attachment.
+        if let Some(bx) = cached
+            && BoxRun::from_state(&bx.state.read()) == Some(run)
+            && let Some(vm) = bx.live_vm()
+        {
+            vm.verify_for_cleanup(run.pid)?;
+            return Ok(Some(vm));
+        }
+        if let Some(process) = self.watchers.verified_shim(&config.id, run) {
+            let identity = crate::vmm::VmIdentity {
+                box_id: config.id.clone(),
+                layout: layout.clone(),
+                engine: config.engine_kind,
+                process,
+            };
+            let vm = crate::vmm::VmHandle::from_pid(identity);
+            vm.verify_for_cleanup(run.pid)?;
+            return Ok(Some(vm));
+        }
+        reconnect_for_cleanup(config, layout, run.pid)
+    }
+
     // ========================================================================
     // CONSTRUCTION
     // ========================================================================
@@ -1017,7 +1108,9 @@ impl RuntimeImpl {
             let box_id = box_impl.id().to_string();
             async move {
                 let result = if let Some(duration) = timeout_duration {
-                    tokio::time::timeout(duration, box_impl.stop()).await
+                    let deadline = tokio::time::Instant::now() + duration;
+                    tokio::time::timeout_at(deadline, box_impl.stop_with_deadline(Some(deadline)))
+                        .await
                 } else {
                     // Infinite timeout
                     Ok(box_impl.stop().await)
@@ -1137,7 +1230,13 @@ impl RuntimeImpl {
                 continue;
             };
             let pid = run.pid;
-            if self.watchers.exit_observed(&config.id, run) || !crate::util::is_process_alive(pid) {
+            if self.watchers.exit_observed(&config.id, run) {
+                // The watcher owns this wait status and preserves the released PID marker.
+                continue;
+            }
+            if !crate::util::is_process_alive(pid)
+                && self.watchers.verified_shim(&config.id, run).is_none()
+            {
                 continue;
             }
 
@@ -1146,33 +1245,25 @@ impl RuntimeImpl {
                 config.id
             );
 
-            // SIGTERM triggers shim's graceful shutdown handler (Guest.Shutdown RPC)
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-
-            // Wait for shim to finish graceful shutdown (3s guest RPC + margin)
-            let start = std::time::Instant::now();
-            let timeout = std::time::Duration::from_secs(5);
-            loop {
-                if !crate::util::is_process_alive(pid) {
-                    break;
-                }
-                if start.elapsed() > timeout {
-                    eprintln!(
-                        "[boxlite] Shim didn't exit after SIGTERM, force killing: id={}, pid={pid}",
-                        config.id
-                    );
-                    crate::util::kill_process(pid);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-
             let box_layout = self
                 .layout
                 .box_layout(config.id.as_str(), false)
                 .expect("box_layout is infallible");
+
+            let stop = self
+                .cleanup_handle(&config, &box_layout, run)
+                .and_then(|vm| match vm {
+                    Some(vm) => vm.stop_with_timeout(std::time::Duration::from_secs(5)),
+                    None => {
+                        stop_unverified(pid, &config.id);
+                        Ok(())
+                    }
+                });
+            if let Err(error) = stop {
+                self.sync_cleanup_pending.store(true, Ordering::Release);
+                tracing::warn!(%error, box_id = %config.id, "Sync shutdown deferred");
+                continue;
+            }
 
             // The third way a box dies, and it must report the exit code like the
             // other two. `stop()` records it, and so does the live watcher — but
@@ -1526,6 +1617,16 @@ impl RuntimeImpl {
         let mut state = state;
         if state.status.is_active() || state.pid.is_some() {
             if force {
+                // An identity refusal must leave the running box's handles usable.
+                let run = BoxRun::from_state(&state);
+                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
+                let verified = if let Some(run) = run.filter(|_| observed.is_none()) {
+                    let layout = self.layout.box_layout(id.as_str(), false)?;
+                    self.cleanup_handle(&config, &layout, run)?
+                } else {
+                    None
+                };
+
                 // Evict cached handle/token and cancel in-flight exec waiters before
                 // tearing down the VM/shim so transport/Wait failures observe shutdown
                 // cancellation without leaving a cancelled parent token or stale cache
@@ -1549,15 +1650,18 @@ impl RuntimeImpl {
                 // detached box's inner pid-ns tree (inner bwrap + shim + VM) —
                 // which a single-pid kill misses, since #851 stopped tying
                 // detached boxes to the launcher's lifetime.
-                let run = BoxRun::from_state(&state);
-                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
                 let stopped = if observed.is_some() {
                     crate::jailer::reap_box(id);
                     true
                 } else if let Some(pid) = state.pid {
                     tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
-                    let mut handler = ShimHandler::from_pid(pid, config.id.clone());
-                    handler.stop().is_ok()
+                    if let Some(vm) = verified {
+                        vm.stop_with_timeout(std::time::Duration::from_secs(2))?;
+                        true
+                    } else {
+                        let mut handler = ShimHandler::from_pid(pid, config.id.clone());
+                        handler.stop().is_ok()
+                    }
                 } else {
                     false
                 };
@@ -2597,6 +2701,7 @@ impl Drop for RuntimeImpl {
 
 #[cfg(test)]
 mod tests {
+    mod vm_cleanup;
     mod watcher_recovery;
 
     use super::*;

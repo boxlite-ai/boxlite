@@ -15,7 +15,7 @@ export class AddBoxUsageArchiveBoxIndex1795651200000 implements MigrationInterfa
       INDEX_NAME,
     ])
     // Interrupted concurrent builds leave invalid indexes that IF NOT EXISTS would skip.
-    if (existing?.indisvalid === false) await queryRunner.query(`DROP INDEX CONCURRENTLY ${INDEX_NAME}`)
+    if (existing?.indisvalid === false) await queryRunner.query(`DROP INDEX CONCURRENTLY IF EXISTS ${INDEX_NAME}`)
     await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${INDEX_NAME}
       ON box_usage_periods_archive ("boxId", "organizationId", "endAt")`)
   }

@@ -8,7 +8,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AuditLogsView } from './AuditLogs'
+import { AuditLogsView, auditPageCount } from './AuditLogs'
 
 const state = vi.hoisted(() => ({
   status: 'ready' as 'loading' | 'ready' | 'error',
@@ -450,5 +450,18 @@ describe('AuditLogsView', () => {
     )
     await act(async () => viewButton.click())
     expect(document.body.textContent).toContain('evt-kbd-1')
+  })
+})
+
+describe('auditPageCount', () => {
+  it('keeps one extra page beyond the pinned total while hasMore', () => {
+    expect(auditPageCount(true, 400, 399)).toBe(401)
+    expect(auditPageCount(true, 400, 400)).toBe(402)
+    expect(auditPageCount(true, 400, 0)).toBe(400)
+  })
+
+  it('returns the exact page count without hasMore', () => {
+    expect(auditPageCount(false, 400, 399)).toBe(400)
+    expect(auditPageCount(false, 1, 0)).toBe(1)
   })
 })

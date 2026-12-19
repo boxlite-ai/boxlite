@@ -66,7 +66,7 @@ export class CustomDomainWorkflowService {
       // Completed setup never needs an idle-time DNS/TLS refresh to remain routable.
       if (row.phase === 'ready' && row.confirmed_at) return
       const grant = await this.subscriptions.refresh(organizationId)
-      requireDomainSubscription(grant.status)
+      requireDomainSubscription(grant)
       if (action === 'prepare') {
         if (row.confirmed_at || row.provider_state.authorizationRecord) return
         let result = await this.provider.reconcile(row, 'prepare', abort.signal)

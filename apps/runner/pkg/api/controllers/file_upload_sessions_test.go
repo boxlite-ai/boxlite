@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -51,6 +52,75 @@ func appendUploadChunk(t *testing.T, s *fileUploadSession, offset uint64, chunk 
 		t.Fatalf("finishAppend(%d): %v", offset, err)
 	}
 	return next
+}
+
+func TestUploadCancelledAppendCanRetryAtSameOffset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var copied bytes.Buffer
+		s := newFileUploadSessionWithClock(t.Context(), uploadOwner{}, func(_ context.Context, src io.Reader) error {
+			_, err := copied.ReadFrom(src)
+			return err
+		}, nil)
+		offset := appendUploadChunk(t, s, 0, []byte("first"))
+		synctest.Wait() // The copy worker is waiting for the next chunk.
+		ctx, cancel := context.WithCancel(t.Context())
+		if err := s.beginAppend(ctx, offset); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if got, err := s.finishAppend(ctx, []byte("discard")); !errors.Is(err, context.Canceled) || got != offset {
+			t.Fatalf("cancelled append advanced offset: %d, %v", got, err)
+		}
+		if err := s.beginAppend(ctx, offset); !errors.Is(err, context.Canceled) {
+			t.Fatalf("already cancelled append: %v", err)
+		}
+		total := appendUploadChunk(t, s, offset, []byte("second"))
+		if err := s.complete(t.Context(), total); err != nil || copied.String() != "firstsecond" {
+			t.Fatalf("retry copied %q: %v", copied.String(), err)
+		}
+	})
+}
+
+func TestUploadBoxStopsDuringAppend(t *testing.T) {
+	box, stop := context.WithCancel(t.Context())
+	defer stop()
+	s := newFileUploadSession(t.Context(), uploadOwner{}, nil)
+	// Model the interval before bindTarget's asynchronous callback runs.
+	s.box = fileUploadTarget{lifetime: box}
+	if err := s.beginAppend(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	if offset, err := s.finishAppend(t.Context(), []byte("late")); !errors.Is(err, errUploadState) || offset != 0 {
+		t.Fatalf("append to stopped Box: %d, %v", offset, err)
+	}
+	class, _ := uploadErrorDetails(context.Cause(s.ctx))
+	if s.state != uploadCancelled || class.status != http.StatusConflict || class.code != "box_stopped" {
+		t.Fatalf("unexpected cancellation: %s, %+v", s.state, class)
+	}
+}
+
+func TestUploadCancelledCompletionWaitDoesNotCancelCopy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		s := newFileUploadSession(t.Context(), uploadOwner{}, func(_ context.Context, src io.Reader) error {
+			<-release
+			_, err := io.Copy(io.Discard, src)
+			return err
+		})
+		total := appendUploadChunk(t, s, 0, []byte("chunk"))
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := s.complete(ctx, total)
+		close(release)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("completion wait: %v", err)
+		}
+		synctest.Wait()
+		if err := s.complete(t.Context(), total); err != nil || s.state != uploadCompleted {
+			t.Fatalf("retry after completed copy: %s, %v", s.state, err)
+		}
+	})
 }
 
 func waitForSessionCondition(t *testing.T, s *fileUploadSession, timeout time.Duration, pred func() bool) {

@@ -216,6 +216,10 @@ impl Vcpu for Cpu {
 }
 
 impl X86Vcpu for Cpu {
+    fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        panic!("unexpected vCPU detach")
+    }
+
     fn set_cpu_features(
         &mut self,
         _: &[X86CpuidEntry],

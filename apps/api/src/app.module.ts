@@ -126,7 +126,7 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
     }),
     ServeStaticModule.forRoot({
       rootPath: join(__dirname, '..', 'dashboard'),
-      exclude: ['/api/{*path}'],
+      exclude: ['/api/{*path}', '/ph-proxy/{*path}'],
       renderPath: '/',
       serveStaticOptions: {
         // Disable serve-static's own default Cache-Control; setHeaders applies a

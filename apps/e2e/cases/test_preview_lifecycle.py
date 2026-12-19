@@ -33,10 +33,9 @@ async def test_preview_private_authorizes_before_waking(rt, image, transport, au
         while True:
             reply = await access(tunnel.uri(), transport, headers)
             if not auto_resume:
-                # The proxy keeps the API's refusal instead of rewriting it into a 503.
                 assert reply.status == 409, reply.body[:200]
                 if transport == "http":
-                    assert json.loads(reply.body)["code"] == "invalid_state", reply.body[:200]
+                    assert json.loads(reply.body)["code"] == "stopped", reply.body[:200]
                 assert (await box.info()).state.status == "stopped"
                 await box.start()
                 break

@@ -27,7 +27,7 @@ export class AddBoxCreationQuotaIndex1795478400000 implements MigrationInterface
     if (target.exists) {
       if (target.valid) return
       // An interrupted concurrent build leaves an invalid index under the same name.
-      await runner.query(`DROP INDEX CONCURRENTLY ${target.indexName}`)
+      await runner.query(`DROP INDEX CONCURRENTLY IF EXISTS ${target.indexName}`)
     }
     await runner.query(`CREATE INDEX CONCURRENTLY ${INDEX_NAME}
       ON ${target.tableName} USING btree ("organizationId")
@@ -36,7 +36,7 @@ export class AddBoxCreationQuotaIndex1795478400000 implements MigrationInterface
 
   async down(runner: QueryRunner): Promise<void> {
     const target = await this.inspectIndex(runner)
-    if (target.exists) await runner.query(`DROP INDEX CONCURRENTLY ${target.indexName}`)
+    if (target.exists) await runner.query(`DROP INDEX CONCURRENTLY IF EXISTS ${target.indexName}`)
   }
 
   private excludedStateLiterals(stateType: string): string[] {

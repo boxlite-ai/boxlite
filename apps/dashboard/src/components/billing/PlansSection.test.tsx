@@ -16,7 +16,7 @@ const state = vi.hoisted(() => ({
     data: [
       { id: 'payg', name: 'NoSubscription', priceMonthlyCents: 0, selfServe: true },
       { id: 'team', name: 'Team', priceMonthlyCents: 10000, selfServe: true },
-      { id: 'starter', name: 'Go', priceMonthlyCents: 500, selfServe: true },
+      { id: 'starter', name: 'Starter', priceMonthlyCents: 1000, selfServe: true },
     ],
   },
   subscription: { isLoading: false, isError: false, refetch: vi.fn(), data: null },
@@ -27,7 +27,7 @@ const state = vi.hoisted(() => ({
     error: null as Error | null,
     refetch: vi.fn(),
     data: [
-      { name: 'Go', eligible: true, durationSeconds: 259200 },
+      { name: 'Starter', eligible: true, durationSeconds: 259200 },
       { name: 'Team', eligible: false, durationSeconds: 0 },
       { name: 'Enterprise', eligible: false, durationSeconds: 0 },
     ],

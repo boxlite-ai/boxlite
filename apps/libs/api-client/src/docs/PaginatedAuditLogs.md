@@ -9,6 +9,7 @@ Name | Type | Description | Notes
 **total** | **number** |  | [default to undefined]
 **page** | **number** |  | [default to undefined]
 **totalPages** | **number** |  | [default to undefined]
+**hasMore** | **boolean** | True when more matching rows exist than the capped total reports; total is exact when this is false or absent | [optional] [default to undefined]
 **nextToken** | **string** | Token for next page in cursor-based pagination | [optional] [default to undefined]
 
 ## Example
@@ -21,6 +22,7 @@ const instance: PaginatedAuditLogs = {
     total,
     page,
     totalPages,
+    hasMore,
     nextToken,
 };
 ```
