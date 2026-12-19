@@ -57,6 +57,8 @@ use {
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 use super::controller::mount_control::{ControlMount, MountRequestId};
+#[cfg(target_os = "macos")]
+use crate::util::suppress_sigpipe;
 mod transport;
 
 const RESIZE_PATH: &str = "/v1/resize-disk";
@@ -307,8 +309,9 @@ fn serve_until(
         std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
+    // Configure the listener before accept.
     #[cfg(target_os = "macos")]
-    transport::suppress_sigpipe(&listener)?;
+    suppress_sigpipe(&listener)?;
     restrict_to_owner(path)?;
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -814,7 +817,7 @@ fn exchange_blocking_http(
                 identity.verify().map_err(io::Error::other)?;
             }
             #[cfg(target_os = "macos")]
-            transport::suppress_sigpipe(&stream)?;
+            suppress_sigpipe(&stream)?;
             transport::prepare_stream(&stream)?;
             let stream = tokio::net::UnixStream::from_std(stream)?;
             let (stream, received) = transport::AncillaryIo::new(stream, directory);

@@ -442,8 +442,19 @@ channel cache so the next service interface lookup lazily establishes a fresh
 transport connection (for example, after a VM restore invalidates the previous
 channel). Existing interface handles keep their channel and in-flight RPCs are
 not replayed; when no channel is cached and no connect is in flight, `reset` is
-an immediate no-op. Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection`
-for delayed-listener, timeout, channel-reset, and permanent-error regressions.
+an immediate no-op.
+
+The guest connection and the gvproxy control client both write through
+`NoSigpipeUnixStream` (`src/boxlite/src/util/unix_stream.rs`). A vectored write on
+a Unix socket is a `writev`, which raises `SIGPIPE` once the peer has closed, and
+a host that embeds `libboxlite` behind a Go or CGO runtime keeps that signal
+lethal on threads it does not own: the process ends with no panic. On Linux each
+write is instead a `sendmsg` with `MSG_NOSIGNAL`; on macOS the socket carries
+`SO_NOSIGPIPE`. A closed peer is therefore an `EPIPE` error on the writing task.
+
+Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection` for
+delayed-listener, timeout, channel-reset, permanent-error, and closed-peer-write
+regressions.
 
 ### Guest agent
 

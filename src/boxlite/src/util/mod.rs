@@ -2,6 +2,7 @@ mod binary_finder;
 mod diagnostic;
 pub(crate) mod pid_file;
 pub mod process;
+mod unix_stream;
 
 pub(crate) use binary_finder::configured_runtime_dirs;
 pub use binary_finder::{RuntimeBinaryFinder, find_binary};
@@ -10,6 +11,9 @@ pub(crate) use diagnostic::HostDiagnostic;
 pub(crate) use diagnostic::assert_client_safe;
 pub use pid_file::{PidFileReader, PidRecord, ProcessIdentity};
 pub(crate) use pid_file::{PidFileWriter, ShimPidRecord};
+pub(crate) use unix_stream::NoSigpipeUnixStream;
+#[cfg(target_os = "macos")]
+pub(crate) use unix_stream::suppress_sigpipe;
 
 use std::path::PathBuf;
 use std::process::Command;
