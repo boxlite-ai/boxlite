@@ -4,6 +4,7 @@ import { CapacityPolicy } from './capacity'
 import { AllocationRow, ExecutionJournal } from './execution/journal'
 import { ExecutionScope, object, positive, retryCapacity, scopeKey } from './execution/model'
 import { GitHubRequestError } from './github'
+import { parseJitRunnerName } from './jit-runner-name'
 import { parseResourceLabels, selectRunnerLabels } from './resource-labels'
 import { ScaleSetDiagnostics, ScaleSetEvent, ScaleSetFailure } from './scale-set-diagnostics'
 import {
@@ -501,7 +502,9 @@ export class ScaleSetController {
     return inspection
   }
   private async recordWork(set: number, runner: SetMessage['worked'][number]): Promise<void> {
-    const key = 'worker/' + runner.name.slice(7)
+    const id = parseJitRunnerName(runner.name)
+    if (!id) return
+    const key = 'worker/' + id
     const allocation = await this.journal.allocation(this.lease, key)
     if (!allocation) return
     const { value, record } = allocation

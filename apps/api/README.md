@@ -3096,6 +3096,32 @@ providing the callback forces fresh Box creation.
 Cleanup uses the known original Box ID and scope, even after admission is revoked.
 A missing ownership record is an error.
 
+For a signed job assignment, the webhook checks the original allocation, JIT
+name, runner ID and installation before saving the repository, run, job and
+runner IDs in that Box's ledger. Releasing the allocation removes the live
+worker. The job endpoint can still report the original Box ID from the ledger
+and job observation, even if the completion event omits the runner.
+
+If two Boxes claim one job, or two jobs in one run claim the same runner,
+the job endpoint returns the job status with a null Box ID. The runner list
+also leaves the disputed job ID null. Both checks include released Boxes and
+Boxes outside the requested page or name filter.
+
+The first assignment requires a live allocation. After cleanup, a signed
+event matching the original binding, JIT name, runner ID, repository ID and
+run ID can still mark a competing job on the same ledger. A completion
+that omits the runner or names a different one cannot erase that conflict.
+
+Changing the private repository setting advances the connection generation
+for new work. A signed event can still identify an existing runner or record
+a conflict from an earlier generation of the same connection. The App,
+installation, GitHub account, BoxLite organization and actor must still match.
+
+For an organization installation, a queued job must belong to the current
+repository catalog. It can use a sibling's verified repository name across
+policy changes only for the same connection, repository ID and run ID.
+The queued job keeps a null Box ID.
+
 For a created Box, the native adapter
 requires the original ID and organization on a row in the `DESTROYED` state
 before returning physical capacity. A missing row leaves destruction unconfirmed.

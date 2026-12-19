@@ -154,7 +154,7 @@ class CliBinaryMakeTest(unittest.TestCase):
         test = self.assert_cli_path(calls)
         self.assertEqual(test["args"], [
             "llvm-cov", "nextest", "--no-report", "--no-tests=fail", "--profile", "ci",
-            "-p", "boxlite-cli", "--bins", "--test", "auth", "--test", "ssh_cloud",
+            "-p", "boxlite-cli", "--bins", "--test", "auth", "--test", "ci_list", "--test", "ssh_cloud",
             "--test", "custom_kernel_rc", "--test", "checkpoint", "--test", "api",
             "--test", "app_manage", "--test", "app_workload", "-E",
             "test(~ssh with spaces)", "--", "--skip", "::vm_install::",
