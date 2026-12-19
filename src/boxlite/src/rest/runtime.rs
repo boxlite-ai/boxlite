@@ -540,10 +540,11 @@ impl RuntimeBackend for RestRuntime {
                 .await?;
         }
 
-        if let Some(ref box_name) = name {
+        if let Some(box_name) = &name {
             let path = format!("/boxes/{box_name}");
             match self.client.get::<BoxResponse>(&path).await {
-                Ok(response) => {
+                // The server can also resolve this path as a box ID or prefix.
+                Ok(response) if response.name.as_ref() == Some(box_name) => {
                     if options.has_named_secrets() {
                         return Err(BoxliteError::Unsupported(
                             "cannot verify named secret bindings on an existing box".into(),
@@ -574,7 +575,7 @@ impl RuntimeBackend for RestRuntime {
                     let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
                     return Ok((litebox_from_rest(rest_box), false));
                 }
-                Err(BoxliteError::NotFound(_)) => {}
+                Ok(_) | Err(BoxliteError::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -1932,6 +1933,29 @@ mod tests {
             assert!(matches!(error, BoxliteError::Unsupported(_)), "{error:?}");
             assert_eq!(server.await.unwrap(), ["GET /v1/config HTTP/1.1"]);
         }
+    }
+
+    #[tokio::test]
+    async fn get_or_create_allows_name_matching_id_prefix() {
+        const EXISTING: &str = r#"{"box_id":"c4abcdefghij","name":"other","privileged":false,"status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine","cpus":1,"memory_mib":512}"#;
+        const CREATED: &str = r#"{"box_id":"xy1234567890","name":"c4","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine","cpus":1,"memory_mib":512}"#;
+        let (port, server) = json_server(vec![EXISTING, CREATED]).await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+
+        let (named, created) = RuntimeBackend::get_or_create(
+            &runtime,
+            BoxOptions::default().into_entries(),
+            Some("c4".into()),
+        )
+        .await
+        .unwrap();
+        assert!(created, "adopted ID {} by prefix", named.id());
+        assert_eq!(named.name(), Some("c4"));
+        assert_eq!(
+            server.await.unwrap(),
+            ["GET /v1/boxes/c4 HTTP/1.1", "POST /v1/boxes HTTP/1.1"]
+        );
     }
 
     #[tokio::test]

@@ -603,11 +603,9 @@ impl RuntimeImpl {
         }
 
         loop {
-            // Check DB for existing name — use lookup_box to get full (config, state)
-            // so we can build the LiteBox directly without a second lookup
-            if let Some(ref name) = name {
+            if let Some(name) = &name {
                 let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
-                if let Some((config, state)) = self.box_manager.lookup_box(name)? {
+                if let Some((config, state)) = self.box_manager.box_by_name(name)? {
                     if reuse_existing {
                         let Some(adopted) = self.adopt_existing_box_if_epoch(
                             &options,
@@ -649,17 +647,10 @@ impl RuntimeImpl {
                 )
                 .await
             {
-                // TOCTOU race recovery: lookup_box (line ~268) and add_box are
-                // separate non-atomic operations. Between them, another concurrent
-                // caller can complete the full create path and persist first:
-                //
-                //   Task A: lookup("w") → None     Task B: lookup("w") → None
-                //   Task A: add_box() → Ok         Task B: add_box() → Err (duplicate)
-                //
-                // When reuse_existing=true, recover by re-reading the winner's box.
-                if reuse_existing && let Some(ref name) = name {
+                // A concurrent creator may have claimed this name since the initial lookup.
+                if reuse_existing && let Some(name) = &name {
                     let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
-                    if let Some((config, state)) = self.box_manager.lookup_box(name)? {
+                    if let Some((config, state)) = self.box_manager.box_by_name(name)? {
                         let Some(adopted) = self.adopt_existing_box_if_epoch(
                             &options,
                             config,
@@ -2801,6 +2792,64 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("cpus {cpus:?} must be accepted: {error}"));
         }
+    }
+
+    fn seed_box_with_c4_prefix(runtime: &RuntimeImpl) {
+        let id = BoxID::parse("c4abcdefghij").unwrap();
+        let config = BoxConfig {
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+            id,
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::parse(&"a".repeat(ContainerID::FULL_LENGTH)).unwrap(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: Default::default(),
+        };
+        runtime
+            .box_manager
+            .add_box(&config, &BoxState::new())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_or_create_allows_name_matching_id_prefix() {
+        let (runtime, _dir) = create_test_runtime();
+        seed_box_with_c4_prefix(&runtime);
+        let (named, created) = runtime
+            .get_or_create(BoxOptions::default(), Some("c4".into()))
+            .await
+            .unwrap();
+        assert!(created, "adopted ID {} by prefix", named.id());
+        assert_eq!(named.name(), Some("c4"));
+
+        let (reused, created) = runtime
+            .get_or_create(BoxOptions::default(), Some("c4".into()))
+            .await
+            .unwrap();
+        assert!(!created);
+        assert_eq!(reused.id(), named.id());
+        assert!(matches!(
+            runtime.create(BoxOptions::default(), Some("c4".into())).await,
+            Err(BoxliteError::InvalidArgument(message)) if message == "box with name 'c4' already exists"
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_or_create_preserves_persist_error_for_name_matching_id_prefix() {
+        let (runtime, _dir) = create_test_runtime();
+        seed_box_with_c4_prefix(&runtime);
+        let options = BoxOptions {
+            volumes: vec![VolumeSpec::managed_volume("missing", "/data")],
+            ..Default::default()
+        };
+        let error = runtime
+            .get_or_create(options, Some("c4".into()))
+            .await
+            .err()
+            .expect("ID prefix adoption hid a missing volume");
+        assert!(matches!(error, BoxliteError::NotFound(message) if message == "volume missing"));
     }
 
     /// Reuse ignores general options, cpus included. A box persisted with more
