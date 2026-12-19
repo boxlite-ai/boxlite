@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -105,6 +106,18 @@ func run() int {
 		}
 		defer telemetry.ShutdownTracer(logger, tp)
 	}
+
+	// b2000 benchmark POC: boxes probe the host alias host.boxlite.internal,
+	// which gvproxy forwards to host loopback, so the sink must be bound here
+	// before anything advertises READY. No switch: this listener always runs
+	// on this branch, and a bind failure is fatal because every box probe
+	// would fail against a silent skip.
+	sinkServer, err := startBenchmarkSink(logger)
+	if err != nil {
+		logger.Error("Failed to start benchmark sink", "error", err)
+		return 2
+	}
+	defer sinkServer.Close()
 
 	boxliteClient, err := blclient.NewClient(ctx, buildBoxliteClientConfig(cfg, logger))
 	if err != nil {
@@ -249,12 +262,13 @@ func run() int {
 		}
 
 		executorService, err = executor.NewExecutor(intake, &executor.ExecutorConfig{
-			Logger:            logger,
-			Backend:           boxBackend,
-			Collector:         metricsCollector,
-			ArchiveStore:      archiveStore(cfg, logger),
-			MigrateWorkDir:    migrationWorkDir(cfg, boxliteClient.HomeDir()),
-			CheckpointWorkDir: filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
+			Logger:                       logger,
+			Backend:                      boxBackend,
+			Collector:                    metricsCollector,
+			ArchiveStore:                 archiveStore(cfg, logger),
+			MigrateWorkDir:               migrationWorkDir(cfg, boxliteClient.HomeDir()),
+			CheckpointWorkDir:            filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
+			DirectCreateJobCacheCapacity: cfg.DirectCreateJobCacheCapacity,
 		})
 		if err != nil {
 			logger.Error("Failed to create executor service", "error", err)
@@ -365,6 +379,33 @@ func run() int {
 		logger.Info("Shutdown complete")
 		return 143
 	}
+}
+
+// benchmarkSinkAddr is fixed by the b2000 workload contract: the probe URL
+// http://host.boxlite.internal:60000/ping passes only with a two-byte "ok".
+const benchmarkSinkAddr = "127.0.0.1:60000"
+
+// startBenchmarkSink binds the benchmark probe endpoint on host loopback and
+// serves GET /ping -> 200 "ok" until the returned server is closed. It is
+// deliberately flag-free, config-free and count-free.
+func startBenchmarkSink(logger *slog.Logger) (*http.Server, error) {
+	listener, err := net.Listen("tcp4", benchmarkSinkAddr)
+	if err != nil {
+		return nil, err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok"))
+	})
+	server := &http.Server{Handler: mux}
+	logger.Info("Benchmark sink listening", "addr", listener.Addr().String())
+	go func() { _ = server.Serve(listener) }()
+	return server, nil
 }
 
 // startAfterIntakeReady runs start — the healthcheck loop and the job poller —

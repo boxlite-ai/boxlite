@@ -288,6 +288,8 @@ describe('Box volume attachment permission guard', () => {
 })
 
 describe('BoxliteBoxController creation diagnostics', () => {
+  afterEach(() => jest.restoreAllMocks())
+
   it('logs non-sensitive context when an admitted Box fails while starting', async () => {
     const failure = new BoxReadinessError(
       { errorReason: 'runner has not declared filestore', failureCode: 'engine_unavailable' },
@@ -364,7 +366,11 @@ describe('BoxliteBoxController creation diagnostics', () => {
   // Pin the C1 anchor: the create snapshot must be marked freshFromInsert so
   // the waiter skips its post-subscribe cached re-read. Dropping the flag
   // would silently restore a guaranteed cache-miss read on every create.
-  it('hands the create snapshot to the waiter as a freshFromInsert box', async () => {
+  it.each([30, 120])('hands a fresh create snapshot to the waiter with a %i second budget', async (seconds) => {
+    const env = { ...process.env }
+    delete env.BOX_CREATE_WAIT_SECONDS
+    if (seconds === 120) env.BOX_CREATE_WAIT_SECONDS = '120'
+    jest.replaceProperty(process, 'env', env)
     const boxService = {
       create: jest.fn().mockResolvedValue({ id: 'box-1', state: 'creating' }),
     }
@@ -381,6 +387,7 @@ describe('BoxliteBoxController creation diagnostics', () => {
     await expect(controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user())).rejects.toBeDefined()
 
     expect(boxStateWaiter.waitForStarted).toHaveBeenCalledTimes(1)
+    expect(boxStateWaiter.waitForStarted.mock.calls[0][2]).toBe(seconds)
     const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]
     expect(initialBox).toMatchObject({ id: 'box-1', freshFromInsert: true })
   })
@@ -391,6 +398,7 @@ describe('BoxliteBoxController creation diagnostics', () => {
   // it. The snapshot must stay unmarked so the post-subscribe re-read — not
   // the 2s backstop — surfaces that failure.
   it('hands the checkpoint snapshot to the waiter unmarked so the re-read runs', async () => {
+    jest.replaceProperty(process, 'env', { ...process.env, BOX_CREATE_WAIT_SECONDS: '120' })
     const boxStateWaiter = { waitForStarted: jest.fn().mockRejectedValue(new Error('stop')) }
     const checkpointRecoverService = {
       createBox: jest.fn().mockResolvedValue({ id: 'box-9', state: BoxState.RESTORING }),
@@ -407,6 +415,7 @@ describe('BoxliteBoxController creation diagnostics', () => {
     await expect(controller.createBox(auth, { checkpoint_id: 'cp-1' } as any, Context.user())).rejects.toBeDefined()
 
     expect(boxStateWaiter.waitForStarted).toHaveBeenCalledTimes(1)
+    expect(boxStateWaiter.waitForStarted.mock.calls[0][2]).toBe(30)
     const initialBox = boxStateWaiter.waitForStarted.mock.calls[0][4]
     expect(initialBox).toMatchObject({ id: 'box-9', state: BoxState.RESTORING })
     expect(initialBox).not.toHaveProperty('freshFromInsert')
@@ -458,6 +467,7 @@ describe('BoxliteBoxController deferred admission race', () => {
     const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
     return {
       boxService,
+      boxStateWaiter,
       create: () => controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user()),
     }
   }
@@ -473,7 +483,8 @@ describe('BoxliteBoxController deferred admission race', () => {
   }
 
   it('reports the persisted failure when an abort artifact lands before the admitted guard 409', async () => {
-    const { create, boxService } = makeDeferredHarness({
+    jest.replaceProperty(process, 'env', { ...process.env, BOX_CREATE_WAIT_SECONDS: '120' })
+    const { create, boxService, boxStateWaiter } = makeDeferredHarness({
       finalize: deferredConflict(new BoxConflictError()),
       waitForStarted: abortFailure,
       persistedRow: { state: BoxState.ERROR, errorReason: 'runner exploded during pull' },
@@ -481,6 +492,15 @@ describe('BoxliteBoxController deferred admission race', () => {
 
     const error = (await create().catch((failure: unknown) => failure)) as HttpException
 
+    expect(boxStateWaiter.waitForStarted).toHaveBeenCalledWith(
+      'box-1',
+      'org-1',
+      120,
+      undefined,
+      expect.objectContaining({ freshFromInsert: true, admitted: true }),
+      expect.any(AbortSignal),
+      'create',
+    )
     expect(error).toBeInstanceOf(BoxReadinessError)
     expect(error).not.toBeInstanceOf(BoxConflictError)
     expect(error.getResponse()).toMatchObject({

@@ -52,6 +52,25 @@ function makeService() {
 }
 
 describe('SpeculativeCreateAdmissionService', () => {
+  it('passes the count-only mode only for Stage, without dropping token accounting', async () => {
+    const env = jest.replaceProperty(process, 'env', { ...process.env, K_SERVICE: 'boxlite-app-stage-api' })
+    try {
+      const { service, redis } = makeService()
+      redis.eval.mockResolvedValue([1, 2001])
+      const work = await service.start({ id: 'org-1' } as any)
+      const [, , key, , , mode, token] = redis.eval.mock.calls[0]
+      expect(mode).toBe('count-only')
+      await work.done()
+      expect(redis.zrem).toHaveBeenCalledWith(key, token)
+      env.replaceValue({ ...process.env, K_SERVICE: 'boxlite-app-prod-api' })
+      redis.eval.mockResolvedValue([0, 2])
+      await expect(service.start({ id: 'org-1' } as any)).rejects.toThrow('Too many speculative')
+      expect(redis.eval.mock.calls[1][5]).toBe('2')
+    } finally {
+      env.restore()
+    }
+  })
+
   it('marks the in-flight Commerce reads handled before awaiting Redis admission', async () => {
     // A fast-failing Commerce read rejects while the Redis admission below is
     // still in flight. An unhandled rejection here would take the replica
@@ -88,6 +107,22 @@ describe('SpeculativeCreateAdmissionService', () => {
     expect(quota.trackCommitted).toHaveBeenCalledWith('org-1', 'box-1')
     expect(repository.findOne).not.toHaveBeenCalled()
     expect(eventEmitter.emitAsync).toHaveBeenCalledWith(BoxEvents.ADMITTED, expect.anything())
+  })
+
+  it('keeps counting after 1000 Boxes without reserving a plan slot for unlimited organizations', async () => {
+    const { service, commerce, quota, repository } = makeService()
+    const active = new Set(Array.from({ length: 1000 }, (_, i) => `box-${i + 1}`))
+    commerce.resolveMaxCreatedBoxes.mockResolvedValue(undefined)
+    quota.trackCommitted.mockImplementation(async (_org: string, id: string) => { active.add(id) })
+    const box = { id: 'box-1001', organizationId: 'org-1' }
+    repository.transitionCreationAdmission.mockResolvedValue({ ...box, creationAdmission: BoxCreationAdmission.ADMITTED })
+    const work = await service.start({ id: box.organizationId } as any)
+    await service.finalize(box, work, { cpu: 1, mem: 0.25, disk: 4 })
+    await work.done()
+    expect(quota.reserveExisting).not.toHaveBeenCalled()
+    expect(quota.trackCommitted).toHaveBeenCalledTimes(1)
+    expect(quota.trackCommitted).toHaveBeenCalledWith('org-1', 'box-1001')
+    expect(active.size).toBe(1001)
   })
 
   it('rejects commercial per-box limits before reserving quota', async () => {

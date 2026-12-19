@@ -145,6 +145,22 @@ func TestGetConfigReportsDomainDiscoveryFailure(t *testing.T) {
 	}
 }
 
+func TestBenchmarkRunnerLimits(t *testing.T) {
+	cleanConfig(t)
+	t.Setenv("BOXLITE_API_URL", "https://api.example.test")
+	t.Setenv("BOXLITE_RUNNER_TOKEN", "test-runner")
+	t.Setenv("RUNNER_DOMAIN", "127.0.0.1")
+	t.Setenv("DIRECT_CREATE_JOB_CACHE_CAPACITY", "2048")
+	t.Setenv("POLL_LIMIT", "100")
+	got, err := GetConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DirectCreateJobCacheCapacity != 2048 || got.PollLimit != 100 || got.HealthcheckInterval != 30*time.Second {
+		t.Fatalf("capacity=%d poll=%d heartbeat=%v", got.DirectCreateJobCacheCapacity, got.PollLimit, got.HealthcheckInterval)
+	}
+}
+
 func TestTheRegistryProxyLoginDefaultsToTheRunnersOwnKey(t *testing.T) {
 	config := &Config{ApiToken: "runner-key", RegistryProxyHost: "registry-proxy.example"}
 

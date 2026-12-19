@@ -119,7 +119,8 @@ export const runnerFleetFrom = ({
   app: string
   stage: string
 }): RunnerSlot[] => {
-  const raw = optional(environment, 'RUNNERS') ?? '1'
+  // B2000 measures one host, including when deploying only the runner component.
+  const raw = stage === 'stage' ? '1' : optional(environment, 'RUNNERS') ?? '1'
   if (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > MAX_RUNNERS) {
     throw new StackEnvError(`RUNNERS must be a whole number from 1 to ${MAX_RUNNERS}; got ${JSON.stringify(raw)}`)
   }
@@ -282,6 +283,16 @@ const channels = ({
   home: Cloud
 }) => {
   const api = apiEnvironmentFrom({ environment, declaration, region, stage, home })
+  const benchmark = stage === 'stage' && home === 'gcp'
+  if (benchmark) {
+    api.environment.BOX_CREATION_QUOTA_REDIS_ENABLED = 'true'
+    api.environment.BOX_CREATE_WAIT_SECONDS = '120'
+    // The b2000 benchmark's database pool ceiling, matching the hand-applied
+    // Cloud Run configuration this branch encodes (see `benchmarkSizingFor` in
+    // `stack/providers/gcp/api.ts`). Set after `apiEnvironmentFrom` so it
+    // overrides whatever the stage store delivered, like the two keys above.
+    api.environment.DB_POOL_MAX = '25'
+  }
   // Invocation metadata bypasses stored stage groups, like the image tag.
   const generationKey = environment.CI_SCHEDULER_GENERATION === undefined ? 'GITHUB_RUN_ID' : 'CI_SCHEDULER_GENERATION'
   const generation = environment[generationKey]
@@ -304,6 +315,14 @@ const channels = ({
     ...Object.keys(runner.addresses),
     ...Object.keys(runner.addresses).map((name) => `${name}_ARN`),
   ])
+  if (benchmark) {
+    // Boot and in-place updates both consume the same validated runner environment.
+    runner.values.BOXLITE_RUNNER_ENV = JSON.stringify({
+      ...JSON.parse(runner.values.BOXLITE_RUNNER_ENV || '{}'),
+      DIRECT_CREATE_JOB_CACHE_CAPACITY: '2048',
+      POLL_LIMIT: '100',
+    })
+  }
   return {
     apiEnvironment: api.environment,
     filestoreProjects: api.filestoreProjects,

@@ -37,6 +37,7 @@ export type DeployedResource = {
   outputs?: { name?: string; location?: string; revisionId?: string; attachedDisks?: unknown }
   inputs?: {
     attachedDisks?: unknown
+    machineType?: string
     metadata?: unknown
     metadataStartupScript?: unknown
     zone?: string
