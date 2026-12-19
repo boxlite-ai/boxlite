@@ -22,7 +22,6 @@ import {
   UseGuards,
   UsePipes,
   Logger,
-  Res,
   Req,
   BadRequestException,
   Optional,
@@ -32,7 +31,7 @@ import { BoxConflictError } from '../box/errors/box-conflict.error'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
-import { Request, Response } from 'express'
+import { Request } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
@@ -536,6 +535,13 @@ export class BoxliteBoxController {
     }
   }
 
+  // Express also matches HEAD against GET, so register the explicit HEAD route first.
+  @Head(':boxId')
+  @HttpCode(204)
+  async headBox(@AuthContext() authContext: OrganizationAuthContext, @Param('boxId') boxId: string): Promise<void> {
+    await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+  }
+
   @Get(':boxId')
   @ApiResponse({
     status: 200,
@@ -561,20 +567,6 @@ export class BoxliteBoxController {
     @Param('boxId') boxId: string,
   ): Promise<BoxUsageDto> {
     return this.boxUsageService.getUsage(boxId, authContext.organizationId)
-  }
-
-  @Head(':boxId')
-  async headBox(
-    @AuthContext() authContext: OrganizationAuthContext,
-    @Param('boxId') boxId: string,
-    @Res() res: Response,
-  ) {
-    try {
-      await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
-      res.status(204).end()
-    } catch {
-      res.status(404).end()
-    }
   }
 
   @Delete(':boxId')

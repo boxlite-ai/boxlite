@@ -610,6 +610,41 @@ denied-write assertions must pass; credential metadata alone is not acceptance.
 time, no quota probing, no deliberate error storms. Mark a new case
 `@pytest.mark.smoke` only if it stays inside that budget.
 
+### Box API coverage on dev and stage
+
+Run focused cases from the repository root with the E2E Python environment
+active and an isolated dev profile configured as described above.
+
+```bash
+BOXLITE_E2E_SKIP_PATH_VERIFY=1 make test:rest:e2e AUTH=api-key FILTER='test_box_observations or test_reattach_live_execution or test_checkpoint_inventory_tracks_archive'
+```
+
+The tests create and remove real Boxes. Keep them outside the production
+smoke selection. The path verification flag skips the local runner journal
+check when the runner is remote.
+
+| Case | What the test observes |
+| --- | --- |
+| `test_box_exists_by_id_and_name` | HEAD returns 204 by ID and name, then 404 after deletion. A successful GET cannot satisfy this check. |
+| `test_archived_box_usage_survives_delete` | The guest starts in the requested directory. The test waits up to 135 seconds for the minute-based archive job and compares allocations before and after deletion. |
+| `test_live_execution_inventory_and_status` | Two commands wait on stdin while the test compares the live list with individual execution status and exit codes. Listing a stopped Box must leave it stopped. |
+| `test_reattach_live_execution` | The first WebSocket closes while the command waits. A new SDK attachment receives the subsequent output and exit status. |
+| `test_checkpoint_inventory_tracks_archive` | The SDK lists a ready archive exactly once and omits it after removal. The separate restore test verifies the contents of a copy. |
+
+The saved SSH listener test needs OpenSSH and ssh-keygen. It uses an SDK
+forwarder on loopback, so the CLI forwarding case can run independently.
+The domain claim test reuses the dedicated, already held
+`BOXLITE_E2E_DOMAIN`. It checks ownership and the platform suffix before
+repeating the claim. Never supply a customer hostname.
+
+Agent control error cases need no model credential. For live OpenCode
+controls, set `BOXLITE_E2E_AGENT_SECRET` to the **name** of an organization
+secret supplying OPENAI_API_KEY. This opts into billable model calls.
+The test answers a free-text question, checks the resulting file, sends
+steering input, interrupts a running turn and starts another turn.
+A steering receipt confirms acceptance only. Inspect skipped cases in
+the JUnit report separately from successful calls.
+
 ### What a green run does not cover
 
 Two limits worth knowing before reading a green dev run as proof:
