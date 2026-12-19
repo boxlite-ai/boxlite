@@ -79,7 +79,7 @@ func (e *Executions) List(ctx context.Context) ([]ExecutionInfo, error) {
 // remain available while another handle consumes output. Close only releases
 // the recovered handle and does not terminate the process.
 func (e *Executions) Get(ctx context.Context, executionID string) (*Execution, error) {
-	return e.box.recoverExecution(ctx, executionID, nil, controlExecution)
+	return e.box.recoverExecution(ctx, executionID, nil, false)
 }
 
 // Attach opens live stdin/output streams for an existing execution.
@@ -88,25 +88,11 @@ func (e *Executions) Get(ctx context.Context, executionID string) (*Execution, e
 // process launch options do not apply to an already-running execution.
 // Closing this handle releases its reader without killing the process.
 func (e *Executions) Attach(ctx context.Context, executionID string, opts *ExecutionOptions) (*Execution, error) {
-	return e.box.recoverExecution(ctx, executionID, opts, attachExecution)
+	return e.box.recoverExecution(ctx, executionID, opts, true)
 }
 
-// AttachMain opens the main command's streams. On a configured box this
-// boots the guest but leaves init waiting for Start, even for short commands.
-func (b *Box) AttachMain(ctx context.Context, opts *ExecutionOptions) (*Execution, error) {
-	return b.recoverExecution(ctx, "", opts, attachMain)
-}
-
-type executionMode int
-
-const (
-	controlExecution executionMode = iota
-	attachExecution
-	attachMain
-)
-
-func (b *Box) recoverExecution(ctx context.Context, executionID string, opts *ExecutionOptions, mode executionMode) (*Execution, error) {
-	if mode != attachMain && (strings.IndexByte(executionID, 0) >= 0 || executionID == "") {
+func (b *Box) recoverExecution(ctx context.Context, executionID string, opts *ExecutionOptions, attach bool) (*Execution, error) {
+	if strings.IndexByte(executionID, 0) >= 0 || executionID == "" {
 		return nil, &Error{Code: ErrInvalidArgument, Message: "execution ID must be nonempty and NUL-free"}
 	}
 	if b == nil {
@@ -125,20 +111,14 @@ func (b *Box) recoverExecution(ctx context.Context, executionID string, opts *Ex
 	if err != nil {
 		return nil, err
 	}
-	var id *C.char
-	if mode != attachMain {
-		id = C.CString(executionID)
-		defer C.free(unsafe.Pointer(id))
-	}
+	id := C.CString(executionID)
+	defer C.free(unsafe.Pointer(id))
 	var handle *C.CExecutionHandle
 	var cerr C.CBoxliteError
 	var code C.enum_BoxliteErrorCode
-	switch mode {
-	case attachMain:
-		code = C.boxlite_box_attach_main(boxHandle, &handle, &cerr)
-	case attachExecution:
+	if attach {
 		code = C.boxlite_box_executions_attach(boxHandle, id, &handle, &cerr)
-	case controlExecution:
+	} else {
 		code = C.boxlite_box_executions_get(boxHandle, id, &handle, &cerr)
 	}
 	unlock()
@@ -149,7 +129,7 @@ func (b *Box) recoverExecution(ctx context.Context, executionID string, opts *Ex
 		C.boxlite_execution_free(handle)
 		return nil, err
 	}
-	if mode != controlExecution {
+	if attach {
 		cfg := ExecutionOptions{}
 		if opts != nil {
 			cfg = *opts

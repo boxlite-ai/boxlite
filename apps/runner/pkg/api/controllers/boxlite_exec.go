@@ -17,7 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-var execManager = boxlite.DefaultExecManager
+var execManager = boxlite.NewExecManager()
 
 var getExecutionBox = func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
 	r, err := runner.GetInstance(nil)

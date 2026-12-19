@@ -234,22 +234,6 @@ func TestRunnerClientCreateOptionsAndFailedStart(t *testing.T) {
 		starts.Add(1)
 		http.NotFound(w, r)
 	})
-	// Create attaches the main command before start so its first output
-	// is kept for a short init.
-	mux.HandleFunc("GET /v1/boxes/native/attach", func(w http.ResponseWriter, r *http.Request) {
-		upgrader := websocket.Upgrader{}
-		conn, err := upgrader.Upgrade(w, r, http.Header{"X-Boxlite-Execution-Id": {"main"}})
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer conn.Close()
-		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
-				return
-			}
-		}
-	})
 	c := checkpointRESTClient(t, mux.ServeHTTP)
 	enabled := true
 	id, version, err := c.Create(ctx, dto.CreateBoxDTO{
