@@ -27,7 +27,7 @@ use tempfile::TempDir;
 use crate::{TEST_IMAGES, TEST_SHUTDOWN_TIMEOUT, test_registries};
 
 const READY_MARKER_FILE: &str = ".ready";
-const WARM_CACHE_VERSION: &str = "v3-python-alpine-bases";
+const WARM_CACHE_VERSION: &str = "v4-python-alpine-per-test-bases";
 
 /// Cleanup handle for per-test resources linked into a home directory.
 ///
@@ -175,11 +175,23 @@ impl SharedResources {
         resources.clear_ready_marker();
 
         // Ephemeral short-path home for warm-up runtime (macOS 104-char socket limit).
-        // Symlinks {images,rootfs,bases,tmp} → target/boxlite-test/ so data persists.
+        // Symlinks {images,rootfs,tmp} → target/boxlite-test/ so data persists.
+        // Bases live in a per-warm-up subdir, like any per-test home.
+        let warm_bases_dir = dir.join("bases");
+        if let Ok(entries) = std::fs::read_dir(&warm_bases_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
         let warm_home = TempDir::new_in("/tmp").expect("create warm home");
-        for name in ["images", "rootfs", "bases", "tmp"] {
+        for name in ["images", "rootfs", "tmp"] {
             symlink_or_exists(&dir.join(name), &warm_home.path().join(name), name);
         }
+        let _warm_bases = tempfile::tempdir_in(&warm_bases_dir).expect("create warm bases dir");
+        symlink_or_exists(_warm_bases.path(), &warm_home.path().join("bases"), "bases");
 
         // Pull images and warm rootfs on a dedicated thread.
         // #[tokio::test] already has a Tokio runtime; creating another inside

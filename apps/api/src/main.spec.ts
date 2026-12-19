@@ -49,18 +49,6 @@ jest.mock('./boxlite-rest/boxlite-ws-proxy.service', () => ({ BoxliteWsProxyServ
 jest.mock('./cloud-app/cloud-app.service', () => ({ CloudAppService: class {} }))
 jest.mock('./cloud-app/cloud-app-websocket', () => ({ CloudAppWebsocket: class {} }))
 jest.mock('./mcp/mcp.controller', () => ({ mcpStrategy: {} }))
-// The proxy controller's decorators and the relay's AuthGuard need the real
-// Nest Logger, which this spec mocks with a plain object; main only needs
-// the proxy's route list.
-jest.mock('./analytics/posthog-proxy.controller', () => ({
-  POSTHOG_PROXY_ROUTES: [
-    'ph-proxy/e',
-    'ph-proxy/i/v0/e',
-    'ph-proxy/batch',
-    'ph-proxy/flags',
-    'ph-proxy/array/:token/config',
-  ],
-}))
 jest.mock('./mcp/mcp-auth-metadata', () => ({ MCP_ROOT_ROUTES: [] }))
 jest.mock('./box/controllers/secret-credential.controller', () => ({
   SECRET_CREDENTIAL_PATH: 'internal/v1/credentials/introspect',
@@ -161,8 +149,7 @@ describe('API bootstrap listener', () => {
     } finally {
       server.close()
     }
-    // The first bootstrap also loads and transpiles main's module graph.
-  }, 20_000)
+  })
 
   it.each([
     [undefined, undefined],
@@ -182,14 +169,7 @@ describe('API bootstrap listener', () => {
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
     expect(httpServer.listeners('request')).toHaveLength(1)
     expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
-      exclude: [
-        'internal/v1/credentials/introspect',
-        'ph-proxy/e',
-        'ph-proxy/i/v0/e',
-        'ph-proxy/batch',
-        'ph-proxy/flags',
-        'ph-proxy/array/:token/config',
-      ],
+      exclude: ['internal/v1/credentials/introspect'],
     })
     expect(service.query).toHaveBeenCalledTimes(2)
     expect(service.query).toHaveBeenCalledWith('SELECT 1')

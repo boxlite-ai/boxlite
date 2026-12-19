@@ -389,6 +389,10 @@ fn write_local(
     cx: &mut Context<'_>,
     slices: &[io::IoSlice<'_>],
 ) -> Poll<io::Result<usize>> {
+    if slices.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+
     #[cfg(target_os = "linux")]
     {
         crate::util::poll_send_nosignal(stream, cx, slices)

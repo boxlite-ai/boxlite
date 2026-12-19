@@ -32,6 +32,7 @@ DETAIL = f"{COLLECTION}/by-target?{urlencode({'target': TARGET})}"
 START = f"{BOX_PATH}/start"
 BOX_INFO = {
     "box_id": BOX,
+    "name": BOX,
     "status": "running",
     "image": "alpine:latest",
     "cpus": 1,

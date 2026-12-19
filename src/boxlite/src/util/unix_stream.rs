@@ -124,6 +124,10 @@ impl AsyncWrite for NoSigpipeUnixStream {
         cx: &mut Context<'_>,
         slices: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if slices.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
         #[cfg(target_os = "linux")]
         {
             poll_send_nosignal(&mut self.get_mut().stream, cx, slices)
