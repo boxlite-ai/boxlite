@@ -420,7 +420,7 @@ mod tests {
         let home1 = tempfile::tempdir().expect("create home 1");
         let home2 = tempfile::tempdir().expect("create home 2");
         let linked1 = resources.link_into(home1.path());
-        let linked2 = resources.link_into(home2.path());
+        let _linked2 = resources.link_into(home2.path());
 
         let bases1 = home1.path().join("bases");
         let bases2 = home2.path().join("bases");
