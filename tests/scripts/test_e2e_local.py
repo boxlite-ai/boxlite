@@ -24,14 +24,14 @@ class LocalE2ETest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name) / "state"
-        self.state.mkdir()
+        self.state.mkdir(mode=0o700)
         self.patcher = patch.object(local, "STATE", self.state)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
 
     def test_teardown_rejects_symlinked_boxes_without_deleting_target(self):
         home = self.state / "runtime"
-        home.mkdir()
+        home.mkdir(mode=0o700)
         outside = self.state / "projects"
         important = outside / "important"
         important.mkdir(parents=True)
@@ -57,7 +57,7 @@ class LocalE2ETest(unittest.TestCase):
 
     def test_runtime_setup_rejects_symlinked_boxes(self):
         home = self.state / "runtime"
-        home.mkdir()
+        home.mkdir(mode=0o700)
         outside = self.state / "projects"
         outside.mkdir()
         (home / "boxes").symlink_to(outside, target_is_directory=True)
@@ -237,12 +237,15 @@ class LocalE2ETest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "requires Linux /proc process identities")
     def test_start_reaps_only_unrecoverable_box_processes(self):
         home = self.state / "runtime"
+        home.mkdir(mode=0o700)
         boxes = home / "boxes"
+        boxes.mkdir(mode=0o700)
         processes = {}
         try:
             for name in ("lost", "recoverable", "legacy", "padded", "stale", "garbled"):
                 box = boxes / name
-                (box / "bin").mkdir(parents=True)
+                box.mkdir(mode=0o700)
+                (box / "bin").mkdir()
                 binary = box / "bin/boxlite-shim"
                 binary.symlink_to(sys.executable)
                 process = subprocess.Popen(
@@ -289,7 +292,9 @@ class LocalE2ETest(unittest.TestCase):
         home = self.state / "runtime"
         shim = str(home / "shims/0123456789abcdef/boxlite-shim")
         recoverable = home / "boxes/recoverable"
-        recoverable.mkdir(parents=True)
+        home.mkdir(mode=0o700)
+        recoverable.parent.mkdir(mode=0o700)
+        recoverable.mkdir(mode=0o700)
         (recoverable / "shim.pid").write_text("101\n42\n")
         argv = {101: [shim], 102: [shim]}
         if use_bwrap_parent:
