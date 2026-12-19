@@ -1,0 +1,20 @@
+name: boxlite-nfs
+
+services:
+  ganesha:
+    build: .
+    # Ganesha VFS opens files by handle on the Linux volume.
+    cap_add: [DAC_READ_SEARCH]
+    ports:
+      - "127.0.0.1:2049:2049/tcp"
+    volumes:
+      - data:/export
+    healthcheck:
+      # RPC universal address: 127.0.0.1, port 8 * 256 + 1. No rpcbind daemon.
+      test: ["CMD", "rpcinfo", "-a", "127.0.0.1.8.1", "-T", "tcp", "100003", "4"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  data:
