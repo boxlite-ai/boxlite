@@ -4,7 +4,6 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { setTimeout as delay } from 'node:timers/promises'
 import { AnalyticsConsentService } from '../analytics/services/analytics-consent.service'
 import { ProductAnalyticsConsent1795420800000 } from '../migrations/pre-deploy/1795420800000-product-analytics-consent-migration'
 import Redis from 'ioredis'
@@ -182,13 +181,18 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
         client,
         new TypedConfigService(new ConfigService(configuration)),
       )
+      // Product analytics stays on unless a subject turns it off, so the
+      // first dispatch caches a creator who allows it, and only the opt-out
+      // of the creator the move installs can show that it is rechecked.
       await consent.decide(SOCIAL, true)
-      await delay(3)
+      await consent.decide(PRIMARY, false)
       const subjects = { users: [], organizations: [org] }
       const send = jest.fn(async () => {})
       expect(await consent.dispatch(subjects, new Date(), send)).toBe(true)
       await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
-      expect(await consent.dispatch(subjects, new Date(), send)).toBe(false)
+      const onSkip = jest.fn()
+      expect(await consent.dispatch(subjects, new Date(), send, onSkip)).toBe(false)
+      expect(onSkip.mock.calls).toEqual([['consent_declined']])
       expect(send).toHaveBeenCalledTimes(1)
     } finally {
       client.disconnect()
