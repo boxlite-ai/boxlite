@@ -171,6 +171,7 @@ fn send_msg(socket: RawFd, slices: &[IoSlice<'_>]) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::slice;
 
     use super::*;
