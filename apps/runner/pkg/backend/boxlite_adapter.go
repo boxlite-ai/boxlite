@@ -32,6 +32,14 @@ func (a *BoxliteAdapter) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (s
 	return a.client.Create(ctx, boxDto)
 }
 
+// PendingImageReport exposes what the box's create resolved its image to,
+// while the report is still owed. The CREATE_BOX completion callback reads it
+// so the control plane can pin the build even when the box dies before the
+// BoxSync tick delivers it; the tick remains the delivery path it always was.
+func (a *BoxliteAdapter) PendingImageReport(boxId string) (blclient.PulledImage, bool) {
+	return a.client.PendingImageReport(boxId)
+}
+
 func (a *BoxliteAdapter) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
 	return a.client.Start(ctx, boxId, authToken, metadata)
 }

@@ -24,6 +24,9 @@ import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxMigrationJobReceiver, isMigrationJobType } from './box-migration-job-receiver.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
+import { CuratedImagePinService } from '../../image/services/curated-image-pin.service'
+import { isSha256Digest } from '../../image/utils/image-ref.util'
+import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { CheckpointJobReceiver, isCheckpointJobType } from './checkpoint-job-receiver.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -43,13 +46,17 @@ export class JobStateHandlerService {
     private readonly checkpointJobReceiver: CheckpointJobReceiver,
     @Optional() private readonly imageResolver?: ImageResolverService,
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
+    @Optional() private readonly curatedImagePins?: CuratedImagePinService,
   ) {}
 
   /**
    * Handle job completion and update entity state accordingly.
    * Called when a job status is updated to COMPLETED or FAILED.
+   * reportedImageDigest, when present, is the digest the runner's create
+   * resolved (a CREATE_BOX terminal callback). It is delivery-scoped — the job
+   * row never stores it — and is consumed by the create-completion handler.
    */
-  async handleJobCompletion(job: Job): Promise<void> {
+  async handleJobCompletion(job: Job, reportedImageDigest?: string): Promise<void> {
     if (job.status !== JobStatus.COMPLETED && job.status !== JobStatus.FAILED) {
       return
     }
@@ -74,7 +81,7 @@ export class JobStateHandlerService {
 
     switch (job.type) {
       case JobType.CREATE_BOX:
-        if (!(await this.handleCreateBoxJobCompletion(job))) return
+        if (!(await this.handleCreateBoxJobCompletion(job, reportedImageDigest))) return
         break
       case JobType.START_BOX:
         await this.handleStartBoxJobCompletion(job)
@@ -114,7 +121,7 @@ export class JobStateHandlerService {
    * holds it now, and deleting it would let a second one in.
    */
   @WithInstrumentation('box.create_job_completion')
-  private async handleCreateBoxJobCompletion(job: Job): Promise<boolean> {
+  private async handleCreateBoxJobCompletion(job: Job, reportedImageDigest?: string): Promise<boolean> {
     const boxId = job.resourceId
     if (!boxId) return false
     let needsCompensation = false
@@ -137,10 +144,12 @@ export class JobStateHandlerService {
           // compensation's REJECTED gate filters boxes that were never
           // rejected, so arm the trigger and let the gate decide.
           needsCompensation = true
-          return await this.handleUnmatchedCreateBoxCompletion(job, updateData)
+          return await this.handleUnmatchedCreateBoxCompletion(job, updateData, reportedImageDigest)
         }
         applied = true
         needsCompensation = box.creationAdmission !== BoxCreationAdmission.ADMITTED
+
+        await this.pinCreatedBoxImage(box, reportedImageDigest)
 
         if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
           recordBoxJobOutcome('box.create', job.status, box, job)
@@ -230,6 +239,36 @@ export class JobStateHandlerService {
   }
 
   /**
+   * Pins, for the runner that just created the box, the digest its image
+   * resolved to. This is the second delivery channel for that digest: the
+   * runner also carries it on the BoxSync tick's owed-image report, but that
+   * tick only fires for a box still STARTED after ten seconds, so a short-lived
+   * box (burst tests, ephemeral runs) would otherwise never pin its build and
+   * every later creation would re-check the registry manifest.
+   *
+   * Same posture as ImageRegistrarService.onBoxStarted's curated arm: the ref
+   * comes from this box's row (not the runner's payload), a digest of any other
+   * shape than sha256 is refused, and first-write-wins keeps a bad report from
+   * displacing an existing pin. A failure is logged and dropped — the box is
+   * already STARTED here and the tick remains the retry channel.
+   */
+  private async pinCreatedBoxImage(box: Box, digest: string | undefined): Promise<void> {
+    if (!digest || !box.runnerId || boxImageIsOrgOwned(box)) return
+    if (!isSha256Digest(digest)) {
+      this.logger.warn(`Refusing to pin image ${box.image} for runner ${box.runnerId}: digest is not sha256`)
+      return
+    }
+    try {
+      await this.curatedImagePins?.remember(box.runnerId, box.image, digest)
+      this.logger.debug(`Pinned image ${box.image} for runner ${box.runnerId} from the create completion`)
+    } catch (error) {
+      this.logger.warn(
+        `Failed to pin image ${box.image} for runner ${box.runnerId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  /**
    * The completion whitelist only matches a pending, pre-STARTED box. A box
    * that moved on while the runner still held the job needs a second look
    * before the completion is dropped: three shapes are recoverable, everything
@@ -240,13 +279,18 @@ export class JobStateHandlerService {
    * decision for it.
    */
   @WithInstrumentation('box.create_job_completion_cold_path')
-  private async handleUnmatchedCreateBoxCompletion(job: Job, updateData: Partial<Box>): Promise<boolean> {
+  private async handleUnmatchedCreateBoxCompletion(
+    job: Job,
+    updateData: Partial<Box>,
+    reportedImageDigest?: string,
+  ): Promise<boolean> {
     const boxId = job.resourceId
     const box = await this.boxRepository.findOne({ where: { id: boxId }, cache: false })
     if (!box) {
       this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
       return false
     }
+    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
 
     // A stalled start completed the box before this CREATE_BOX job finished.
     // The state write already happened, so only the reported metadata may be
@@ -263,6 +307,7 @@ export class JobStateHandlerService {
           if (!(error instanceof BoxConflictError)) throw error
         }
       }
+      if (!runnerMismatch) await this.pinCreatedBoxImage(box, reportedImageDigest)
       if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, box, job)
       }
@@ -272,7 +317,6 @@ export class JobStateHandlerService {
     // A startup timeout marked the box ERROR without cancelling its
     // still-PENDING job, and the runner finished that job late. Recover the row
     // with completion's statement machinery so the STARTED usage period opens.
-    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
     if (
       box.state === BoxState.ERROR &&
       box.desiredState === BoxDesiredState.STARTED &&
@@ -288,6 +332,7 @@ export class JobStateHandlerService {
         return false
       }
       this.logger.warn(`Recovered box ${boxId} from a create timeout its CREATE_BOX job ${job.id} outlived`)
+      await this.pinCreatedBoxImage(recovered, reportedImageDigest)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }
@@ -329,6 +374,7 @@ export class JobStateHandlerService {
         return false
       }
       this.logger.warn(`Recovered box ${boxId} from a reconciliation error its CREATE_BOX job ${job.id} outlived`)
+      await this.pinCreatedBoxImage(recovered, reportedImageDigest)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }

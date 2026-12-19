@@ -42,8 +42,9 @@ function updateRunnerJobStatus(
   status: JobStatus,
   errorMessage?: string,
   resultMetadata?: string,
+  reportedImageDigest?: string,
 ): Promise<Job> {
-  return service.updateRunnerJobStatus(jobId, runnerId, status, errorMessage, resultMetadata)
+  return service.updateRunnerJobStatus(jobId, runnerId, status, errorMessage, resultMetadata, reportedImageDigest)
 }
 
 function makeService(returnedRows: Array<Partial<Job> & { previousStatus?: JobStatus }>, storedJob: Job | null) {
@@ -135,6 +136,10 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(sql).toContain('version=j.version+1')
     expect(sql).toContain('RETURNING j.*')
     expect(sql).toContain('AS "previousStatus"')
+    // The runner-reported digest rides the batch input as its own column and
+    // returns with the row for the completion dispatch to pin.
+    expect(sql).toContain('"reportedImageDigest" text')
+    expect(sql).toContain('v."reportedImageDigest" AS "reportedImageDigest"')
     expect(sql).toContain('pg_input_is_valid')
     expect(params).toHaveLength(1)
     expect(JSON.parse(params[0])).toEqual([
@@ -144,6 +149,7 @@ describe('JobService.updateRunnerJobStatus', () => {
         status: JobStatus.COMPLETED,
         errorMessage: null,
         resultMetadata: '{"exitCode":0}',
+        reportedImageDigest: null,
         now: expect.any(String),
       },
     ])
@@ -151,6 +157,55 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.findBy).not.toHaveBeenCalled()
     expect(entityManager.findOne).not.toHaveBeenCalled()
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(updated)
+  })
+
+  // The digest is the callback pin channel's load-bearing value: a batch row
+  // carrying one must reach the completion dispatch as the second argument,
+  // and the batch input must carry the digest as a non-null column. A
+  // regression in either would silently disable callback pins behind a fully
+  // green suite — the SQL `toContain` assertions above only pin the column
+  // names, not the value flow.
+  it('dispatches a reported digest to the completion handler with the returned row', async () => {
+    const storedJob = makeJob(JobStatus.IN_PROGRESS)
+    const digest = 'sha256:' + 'a'.repeat(64)
+    const returnedRow = {
+      ...makeJob(JobStatus.COMPLETED),
+      status: JobStatus.COMPLETED,
+      version: 2,
+      reportedImageDigest: digest,
+    }
+    const { entityManager, jobRepository, jobStateHandlerService, service } = makeService([returnedRow], storedJob)
+
+    const updated = await updateRunnerJobStatus(
+      service,
+      storedJob.id,
+      storedJob.runnerId,
+      JobStatus.COMPLETED,
+      '',
+      '{"exitCode":0}',
+      digest,
+    )
+
+    expect(updated).toBeInstanceOf(Job)
+    const [sql, params] = jobRepository.query.mock.calls[0]
+    expect(sql).toContain('RETURNING j.*')
+    expect(JSON.parse(params[0])).toEqual([
+      {
+        jobId: storedJob.id,
+        runnerId: storedJob.runnerId,
+        status: JobStatus.COMPLETED,
+        errorMessage: null,
+        resultMetadata: '{"exitCode":0}',
+        reportedImageDigest: digest,
+        now: expect.any(String),
+      },
+    ])
+    await new Promise(setImmediate)
+    expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: storedJob.id, reportedImageDigest: digest }),
+      digest,
+    )
+    expect(entityManager.findOne).not.toHaveBeenCalled()
   })
 
   // The idempotent success branch stays: a runner that retries its terminal

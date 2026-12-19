@@ -10,7 +10,7 @@ import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
-import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 
 describe('JobStateHandlerService migration job routing', () => {
@@ -450,5 +450,168 @@ describe('JobStateHandlerService CREATE_BOX compensation trigger', () => {
 
     expect(h.creationCompensation.onCreateSettled).toHaveBeenCalledTimes(1)
     expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
+  })
+})
+
+// The completion callback carries the digest a runner's create resolved, so a
+// box that dies before the BoxSync tick can still pin its build. Same posture
+// as ImageRegistrarService.onBoxStarted's curated arm: ref from the box row,
+// sha256-shape refusal, first-write-wins upstream. Failure to pin never
+// touches the completion itself — the box is STARTED and the tick stays the
+// retry channel.
+describe('JobStateHandlerService CREATE_BOX completion image pin', () => {
+  const digest = 'sha256:' + 'a'.repeat(64)
+
+  function makePinService(completedBox: Record<string, unknown>) {
+    const boxRepository = {
+      findOne: jest.fn().mockResolvedValue(null),
+      update: jest.fn().mockResolvedValue(undefined),
+      failCreateBox: jest.fn(),
+      completeCreateBox: jest.fn().mockResolvedValue(completedBox),
+    } as any
+    const curatedImagePins = { remember: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobStateHandlerService(
+      boxRepository,
+      { unlock: jest.fn().mockResolvedValue(undefined) } as any,
+      { handleJobCompletion: jest.fn() } as any,
+      { reasonFor: jest.fn(), isImageRelatedFailure: jest.fn().mockReturnValue(false) } as any,
+      { handleJobCompletion: jest.fn() } as any,
+      undefined,
+      undefined,
+      curatedImagePins as any,
+    )
+    return { service, boxRepository, curatedImagePins }
+  }
+
+  const create = () =>
+    new Job({
+      id: 'job-1',
+      type: JobType.CREATE_BOX,
+      status: JobStatus.COMPLETED,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+    })
+
+  const box = {
+    id: 'box-1',
+    organizationId: 'org-1',
+    runnerId: 'runner-1',
+    image: 'ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0',
+    imageIsOrgOwned: false,
+    creationAdmission: 'admitted',
+    state: 'started',
+    desiredState: 'started',
+  }
+
+  it('pins the resolved digest for the creating runner', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
+  it('pins nothing when the callback carries no digest', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create())
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('pins nothing for an org-owned image', async () => {
+    const h = makePinService({ ...box, imageIsOrgOwned: true })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('pins nothing for a box without a runner', async () => {
+    const h = makePinService({ ...box, runnerId: null })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('refuses a digest of any shape other than sha256', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create(), 'not-a-digest')
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+    // The completion itself still applied: the box is STARTED regardless.
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the completion applied when the pin write fails', async () => {
+    const h = makePinService(box)
+    h.curatedImagePins.remember = jest.fn().mockRejectedValue(new Error('redis down'))
+
+    await expect(h.service.handleJobCompletion(create(), digest)).resolves.toBeUndefined()
+
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
+
+  // pinCreatedBoxImage runs before the unassigned-organization guard: warm-pool
+  // stock boxes are the main source of curated creations, so they pin like any
+  // other box. This test locks that order — moving the pin inside the guard
+  // would silently stop warm-pool pins behind a green suite.
+  it('pins warm-pool boxes too', async () => {
+    const h = makePinService({ ...box, organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
+  it('pins nothing on a FAILED callback even when it carries a digest', async () => {
+    const h = makePinService(box)
+    h.boxRepository.findOne = jest.fn().mockResolvedValue(box)
+
+    await h.service.handleJobCompletion(
+      new Job({
+        id: 'job-1',
+        type: JobType.CREATE_BOX,
+        status: JobStatus.FAILED,
+        runnerId: 'runner-1',
+        resourceType: ResourceType.BOX,
+        resourceId: 'box-1',
+      }),
+      digest,
+    )
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  // A box recovered from a create timeout was stuck ERROR for the whole
+  // activity window; its digest used to be dropped here, leaving only the tick
+  // as the pin channel. The recovery arms now pin with the row already in hand.
+  it('pins on the cold path when the completion recovers a create timeout', async () => {
+    const h = makePinService(null)
+    h.boxRepository.findOne = jest.fn().mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'org-1',
+      runnerId: 'runner-1',
+      image: box.image,
+      imageIsOrgOwned: false,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+    })
+    h.boxRepository.recoverFromCreateTimeout = jest.fn().mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'org-1',
+      runnerId: 'runner-1',
+      image: box.image,
+      imageIsOrgOwned: false,
+    })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.boxRepository.recoverFromCreateTimeout).toHaveBeenCalledTimes(1)
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
   })
 })

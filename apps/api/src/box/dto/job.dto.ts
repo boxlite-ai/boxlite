@@ -207,4 +207,17 @@ export class UpdateJobStatusDto {
   @IsOptional()
   @IsString()
   resultMetadata?: string
+
+  @ApiPropertyOptional({
+    description:
+      'Image the runner resolved while creating this box. The control plane pins that build for the reporting runner, so later creations of the same reference skip the registry manifest check. Omitted by runners that do not report it and by failed creates.',
+    example: { digest: 'sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08' },
+    type: 'object',
+    additionalProperties: true,
+  })
+  @IsOptional()
+  @IsObject()
+  reportedImage?: {
+    digest?: string
+  }
 }
