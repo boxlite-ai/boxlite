@@ -119,6 +119,7 @@ impl ExperimentalFeatures {
 pub struct RuntimeBuilder {
     options: BoxliteOptions,
     features: ExperimentalFeatures,
+    sdk: crate::telemetry::Sdk,
 }
 
 impl RuntimeBuilder {
@@ -127,6 +128,7 @@ impl RuntimeBuilder {
         Self {
             options,
             features: ExperimentalFeatures::default(),
+            sdk: crate::telemetry::Sdk::Rust,
         }
     }
 
@@ -142,9 +144,16 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Identify the local runtime's binding for usage reporting.
+    #[doc(hidden)]
+    pub fn with_sdk(mut self, sdk: crate::telemetry::Sdk) -> Self {
+        self.sdk = sdk;
+        self
+    }
+
     /// Construct the local runtime with the selected capabilities.
     pub fn build(self) -> BoxliteResult<BoxliteRuntime> {
-        BoxliteRuntime::new_with_experimental_features(self.options, self.features)
+        BoxliteRuntime::new_with_experimental_features(self.options, self.features, self.sdk)
     }
 
     /// Construct without host validation for tests that never start a VM.

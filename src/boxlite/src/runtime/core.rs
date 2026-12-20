@@ -17,6 +17,7 @@ use crate::runtime::rt_impl::{LocalRuntime, RuntimeImpl};
 use crate::runtime::signal_handler::install_signal_handler;
 use crate::runtime::types::BoxInfo;
 use crate::runtime::volumes::VolumeBackend;
+use crate::telemetry::{Kind, Sdk};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 #[cfg(feature = "rest")]
@@ -106,9 +107,10 @@ impl BoxliteRuntime {
     pub(crate) fn new_with_experimental_features(
         options: BoxliteOptions,
         features: ExperimentalFeatures,
+        sdk: Sdk,
     ) -> BoxliteResult<Self> {
         let local = LocalRuntime(RuntimeImpl::new_with_experimental_features(
-            options, features,
+            options, features, sdk,
         )?);
         Ok(Self::from_local(local))
     }
@@ -128,7 +130,9 @@ impl BoxliteRuntime {
         features: ExperimentalFeatures,
     ) -> BoxliteResult<Self> {
         Ok(Self::from_local(LocalRuntime(RuntimeImpl::initialize(
-            options, features,
+            options,
+            features,
+            |_| Default::default(),
         )?)))
     }
 
@@ -234,8 +238,15 @@ impl BoxliteRuntime {
     /// let same_runtime = BoxliteRuntime::default_runtime();
     /// ```
     pub fn default_runtime() -> &'static Self {
+        Self::default_runtime_for(Sdk::Rust)
+    }
+
+    #[doc(hidden)]
+    pub fn default_runtime_for(sdk: Sdk) -> &'static Self {
         let rt = DEFAULT_RUNTIME.get_or_init(|| {
-            Self::with_defaults()
+            crate::experimental::RuntimeBuilder::new(BoxliteOptions::default())
+                .with_sdk(sdk)
+                .build()
                 .unwrap_or_else(|e| panic!("Failed to initialize BoxliteRuntime:\n\n{e}"))
         });
 
@@ -311,7 +322,14 @@ impl BoxliteRuntime {
     /// }
     /// ```
     pub fn init_default_runtime(options: BoxliteOptions) -> BoxliteResult<()> {
-        let runtime = Self::new(options)?;
+        Self::init_default_runtime_for(options, Sdk::Rust)
+    }
+
+    #[doc(hidden)]
+    pub fn init_default_runtime_for(options: BoxliteOptions, sdk: Sdk) -> BoxliteResult<()> {
+        let runtime = crate::experimental::RuntimeBuilder::new(options)
+            .with_sdk(sdk)
+            .build()?;
         DEFAULT_RUNTIME
             .set(runtime)
             .map_err(|_| BoxliteError::Internal(
@@ -337,8 +355,19 @@ impl BoxliteRuntime {
     ) -> BoxliteResult<LiteBox> {
         // Reject incompatible option combinations at the create boundary (fail
         // here, not at start), uniformly for the local and REST backends.
-        options.sanitize_create()?;
-        self.backend.create(options.into_entries(), name).await
+        let result = match options.sanitize_create() {
+            Ok(()) => self.backend.create(options.into_entries(), name).await,
+            Err(error) => Err(error),
+        };
+        if let Some(telemetry) = self.backend.telemetry() {
+            telemetry.record(
+                Kind::Create,
+                result.as_ref().ok().map(LiteBox::id),
+                result.is_ok(),
+                None,
+            );
+        }
+        result
     }
 
     /// Get an existing box by name, or create a new one if it doesn't exist.
@@ -352,10 +381,22 @@ impl BoxliteRuntime {
         options: CreateBoxOptions<impl Into<SecretBindings>>,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
-        options.sanitize_create()?;
-        self.backend
-            .get_or_create(options.into_entries(), name)
-            .await
+        let result = match options.sanitize_create() {
+            Ok(()) => {
+                self.backend
+                    .get_or_create(options.into_entries(), name)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Some(telemetry) = self.backend.telemetry() {
+            match &result {
+                Ok((_, false)) => {}
+                Ok((bx, true)) => telemetry.record(Kind::Create, Some(bx.id()), true, None),
+                Err(_) => telemetry.record(Kind::Create, None, false, None),
+            }
+        }
+        result
     }
 
     /// Get a handle to an existing box by ID or name.
@@ -390,6 +431,12 @@ impl BoxliteRuntime {
     /// Remove a box completely by ID or name.
     pub async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
         self.backend.remove(id_or_name, force).await
+    }
+
+    /// The local server's lifecycle sweep reached the auto-delete deadline.
+    #[doc(hidden)]
+    pub async fn remove_expired(&self, id: &str) -> BoxliteResult<()> {
+        self.backend.remove_expired(id).await
     }
 
     /// Import a box from a `.boxlite` archive.
@@ -621,6 +668,103 @@ mod tests {
         })
         .expect("local runtime");
         (runtime, temp_dir)
+    }
+
+    fn reporting_runtime(
+        home: &TempDir,
+        receiver: &crate::telemetry::receiver::Receiver,
+    ) -> BoxliteRuntime {
+        let local = RuntimeImpl::initialize(
+            BoxliteOptions {
+                home_dir: home.path().into(),
+                ..Default::default()
+            },
+            ExperimentalFeatures::default(),
+            |path| receiver.start(path, Sdk::Serve),
+        )
+        .unwrap();
+        BoxliteRuntime::from_local(LocalRuntime(local))
+    }
+
+    #[tokio::test]
+    async fn telemetry_removes_ephemeral_box_during_recovery() {
+        let home = TempDir::new_in("/tmp").unwrap();
+        let receiver = crate::telemetry::receiver::Receiver::bind().await;
+        let reference = {
+            let runtime = reporting_runtime(&home, &receiver);
+            let options = BoxOptions {
+                rootfs: crate::RootfsSpec::Image("alpine:latest".into()),
+                auto_delete: Some(1),
+                ..Default::default()
+            };
+            runtime.create(options, None).await.unwrap();
+            let request = receiver.next().await;
+            let reference = request.body["events"][0]["box_ref"].clone();
+            request.accept().await;
+            runtime.shutdown(None).await.unwrap();
+            reference
+        };
+        let runtime = reporting_runtime(&home, &receiver);
+        assert!(runtime.list_info().await.unwrap().is_empty());
+        let request = receiver.next().await;
+        let event = &request.body["events"][0];
+        assert_eq!(event["event"], "box.remove");
+        assert_eq!(event["trigger"], "auto");
+        assert_eq!(event["box_ref"], reference);
+        request.accept().await;
+        runtime.shutdown(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn telemetry_counts_committed_creates_and_omits_names_and_raw_ids() {
+        let home = TempDir::new_in("/tmp").unwrap();
+        let receiver = crate::telemetry::receiver::Receiver::bind().await;
+        let runtime = reporting_runtime(&home, &receiver);
+        let name = "private-customer-box";
+        let options = || BoxOptions {
+            rootfs: crate::RootfsSpec::Image("private-image:latest".into()),
+            auto_delete: Some(0),
+            ..Default::default()
+        };
+        let (bx, created) = runtime
+            .get_or_create(options(), Some(name.into()))
+            .await
+            .unwrap();
+        assert!(created);
+        let request = receiver.next().await;
+        assert_eq!(request.body["sdk"], "serve");
+        let first = &request.body["events"][0];
+        assert_eq!(first["event"], "box.create");
+        assert_eq!(first["success"], true);
+        let reference = first["box_ref"].clone();
+        assert!(reference.is_string());
+        for value in [name, "private-image", bx.id().as_str()] {
+            assert!(!request.body.to_string().contains(value));
+        }
+
+        let (_, created) = runtime
+            .get_or_create(options(), Some(name.into()))
+            .await
+            .unwrap();
+        assert!(!created);
+        assert!(runtime.create(options(), Some(name.into())).await.is_err());
+        bx.stop().await.unwrap();
+        bx.stop().await.unwrap();
+        runtime.remove(name, false).await.unwrap();
+        request.accept().await;
+        let next = receiver.next().await;
+        let events = next.body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["event"], "box.create");
+        assert_eq!(events[0]["success"], false);
+        assert!(events[0].get("box_ref").is_none());
+        assert_eq!(events[1]["event"], "box.remove");
+        assert_eq!(events[1]["box_ref"], reference);
+        assert_eq!(events[1]["trigger"], "requested");
+        assert!(!next.body.to_string().contains(name));
+        next.accept().await;
+        runtime.shutdown(None).await.unwrap();
+        receiver.idle().await;
     }
 
     #[tokio::test]

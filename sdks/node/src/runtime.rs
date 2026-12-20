@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder};
+use boxlite::telemetry::Sdk;
 use boxlite::{BoxArchive, BoxliteOptions, BoxliteRuntime};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -45,6 +46,7 @@ impl JsBoxlite {
         // Executable-owned logging init (the library no longer auto-installs a subscriber).
         let _ = boxlite::init_logging_for(&core_opts.home_dir);
         let runtime = RuntimeBuilder::new(core_opts)
+            .with_sdk(Sdk::Node)
             .with_features(features)
             .build()
             .map_err(map_err)?;
@@ -69,7 +71,7 @@ impl JsBoxlite {
         // subscriber). The default runtime uses `BoxliteOptions::default()`, so
         // we mirror its home_dir for the log location.
         let _ = boxlite::init_logging_for(&BoxliteOptions::default().home_dir);
-        let runtime = BoxliteRuntime::default_runtime();
+        let runtime = BoxliteRuntime::default_runtime_for(Sdk::Node);
         Ok(Self {
             runtime: Arc::new(runtime.clone()),
         })
@@ -92,7 +94,7 @@ impl JsBoxlite {
     pub fn init_default(options: JsOptions) -> Result<()> {
         let core_opts = js_options_into_core(options)?;
         let _ = boxlite::init_logging_for(&core_opts.home_dir);
-        BoxliteRuntime::init_default_runtime(core_opts).map_err(map_err)
+        BoxliteRuntime::init_default_runtime_for(core_opts, Sdk::Node).map_err(map_err)
     }
 
     /// Create a runtime that connects to a remote BoxLite REST backend.

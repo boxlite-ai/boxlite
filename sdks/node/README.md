@@ -67,6 +67,9 @@ with an unsupported-operation error.
 
 ## Installation
 
+Local usage reporting is on by default. Call `setTelemetryEnabled(false)`
+before using BoxLite to disable it for this process. See [what is sent and how to opt out](../../docs/concepts/telemetry.md).
+
 ```bash
 npm install @boxlite-ai/boxlite
 ```

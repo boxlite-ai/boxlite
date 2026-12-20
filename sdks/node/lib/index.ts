@@ -102,6 +102,11 @@ class BoxliteWithBagRest extends (nativeBoxlite as unknown as {
 }
 
 export const JsBoxlite = BoxliteWithBagRest as unknown as BoxliteConstructor;
+
+/** Control local usage reporting for this process. A disabled home stays disabled. */
+export function setTelemetryEnabled(enabled: boolean): void {
+  getNativeModule().setTelemetryEnabled(enabled);
+}
 export { BoxliteRestOptions } from "./options.js";
 export type * from "./agents.js";
 export type { CopyOptions } from "./copy.js";

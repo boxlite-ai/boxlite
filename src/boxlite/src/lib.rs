@@ -21,6 +21,9 @@ pub mod net;
 pub mod pipeline;
 pub mod runtime;
 pub mod system_check;
+#[doc(hidden)]
+pub mod telemetry;
+pub use telemetry::set_telemetry_enabled;
 pub mod util;
 pub mod vmm;
 

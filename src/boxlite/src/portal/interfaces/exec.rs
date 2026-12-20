@@ -34,6 +34,37 @@ pub struct ExecComponents {
     pub(crate) output_drops: OutputDrops,
 }
 
+// A new guest execution owns one completion, even if its stream falls back to
+// Wait. Attach and reconnect only observe an existing execution.
+struct ExitSink {
+    tx: mpsc::UnboundedSender<ExecResult>,
+    execution: Option<crate::telemetry::Execution>,
+}
+
+impl ExitSink {
+    fn existing(tx: mpsc::UnboundedSender<ExecResult>) -> Self {
+        Self {
+            tx,
+            execution: None,
+        }
+    }
+
+    fn exited(&mut self, status: WaitResponse) {
+        let result = ExecProtocol::map_wait_response(status);
+        if let Some(execution) = self.execution.take() {
+            execution.completed(result.exit_code);
+        }
+        let _ = self.tx.send(result);
+    }
+
+    fn cancelled(&self) {
+        let _ = self.tx.send(ExecResult {
+            exit_code: -1,
+            error_message: None,
+        });
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct OutputDrops {
     pub stdout: Arc<AtomicBool>,
@@ -94,7 +125,7 @@ impl ExecutionInterface {
         ExecProtocol::spawn_wait(
             self.client.clone(),
             execution_id.to_owned(),
-            tx,
+            ExitSink::existing(tx),
             shutdown,
             None,
         );
@@ -110,6 +141,15 @@ impl ExecutionInterface {
         &mut self,
         command: BoxCommand,
         shutdown_token: CancellationToken,
+    ) -> BoxliteResult<ExecComponents> {
+        self.exec_observed(command, shutdown_token, || None).await
+    }
+
+    pub(crate) async fn exec_observed(
+        &mut self,
+        command: BoxCommand,
+        shutdown_token: CancellationToken,
+        accepted: impl FnOnce() -> Option<crate::telemetry::Execution>,
     ) -> BoxliteResult<ExecComponents> {
         // Create channels
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -142,12 +182,16 @@ impl ExecutionInterface {
 
         tracing::debug!(execution_id = %execution_id, "spawning background streams");
 
+        if stream.is_some() && execution_id.is_empty() {
+            return Err(BoxliteError::Internal(
+                "ExecStream started without an execution ID".into(),
+            ));
+        }
+        let result_tx = ExitSink {
+            tx: result_tx,
+            execution: accepted(),
+        };
         let output_drops = if let Some(stream) = stream {
-            if execution_id.is_empty() {
-                return Err(BoxliteError::Internal(
-                    "ExecStream started without an execution ID".into(),
-                ));
-            }
             let stdout = OutputTracker::new(stdout_tx);
             let stderr = OutputTracker::new(stderr_tx);
             let output_drops = OutputDrops {
@@ -290,7 +334,7 @@ impl ExecutionInterface {
         ExecProtocol::spawn_wait(
             self.client.clone(),
             execution_id.clone(),
-            result_tx,
+            ExitSink::existing(result_tx),
             shutdown_token,
             stdin_rx,
         );
@@ -461,7 +505,7 @@ impl ExecProtocol {
         execution_id: &str,
         mut stream: Streaming<ExecStreamResponse>,
         output: (OutputTracker, OutputTracker),
-        result_tx: mpsc::UnboundedSender<ExecResult>,
+        mut result_tx: ExitSink,
         shutdown_token: &CancellationToken,
     ) {
         let mut output = Some(output);
@@ -471,11 +515,11 @@ impl ExecProtocol {
                 biased;
                 _ = shutdown_token.cancelled() => {
                     if !exit_seen {
-                        Self::send_shutdown_result(&result_tx);
+                        result_tx.cancelled();
                     }
                     break (None, false);
                 }
-                _ = result_tx.closed(), if output.is_none() => break (None, false),
+                _ = result_tx.tx.closed(), if output.is_none() => break (None, false),
                 _ = async {
                     if let Some((stdout, stderr)) = &output {
                         stdout.stream.tx.closed().await;
@@ -505,13 +549,13 @@ impl ExecProtocol {
                     }
                     Some(ExecStreamEvent::ProcessExited(status)) => {
                         if !exit_seen {
-                            let _ = result_tx.send(Self::map_wait_response(status));
+                            result_tx.exited(status);
                             exit_seen = true;
                         }
                     }
                     Some(ExecStreamEvent::Exit(status)) => {
                         if !exit_seen {
-                            let _ = result_tx.send(Self::map_wait_response(status));
+                            result_tx.exited(status);
                         }
                         break (None, false);
                     }
@@ -528,7 +572,7 @@ impl ExecProtocol {
                 Ok(None) => {
                     if shutdown_token.is_cancelled() {
                         if !exit_seen {
-                            Self::send_shutdown_result(&result_tx);
+                            result_tx.cancelled();
                         }
                         break (None, false);
                     }
@@ -540,7 +584,7 @@ impl ExecProtocol {
                 Err(error) => {
                     if shutdown_token.is_cancelled() {
                         if !exit_seen {
-                            Self::send_shutdown_result(&result_tx);
+                            result_tx.cancelled();
                         }
                         break (None, false);
                     }
@@ -762,7 +806,7 @@ impl ExecProtocol {
     fn spawn_wait(
         client: ExecutionClient<Channel>,
         execution_id: String,
-        result_tx: mpsc::UnboundedSender<ExecResult>,
+        result_tx: ExitSink,
         shutdown_token: CancellationToken,
         stdin_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
     ) {
@@ -784,7 +828,7 @@ impl ExecProtocol {
     async fn wait_for_exit(
         mut client: ExecutionClient<Channel>,
         execution_id: &str,
-        result_tx: mpsc::UnboundedSender<ExecResult>,
+        result_tx: ExitSink,
         shutdown_token: &CancellationToken,
     ) {
         let wait_fut = client.wait(WaitRequest {
@@ -796,7 +840,7 @@ impl ExecProtocol {
     async fn wait_for_exit_future<F>(
         wait_fut: F,
         execution_id: &str,
-        result_tx: mpsc::UnboundedSender<ExecResult>,
+        mut result_tx: ExitSink,
         shutdown_token: &CancellationToken,
     ) where
         F: std::future::Future<Output = Result<tonic::Response<WaitResponse>, tonic::Status>>,
@@ -806,32 +850,25 @@ impl ExecProtocol {
             _ = shutdown_token.cancelled() => {
                 // Preserve the shutdown sentinel used by the main-session
                 // exit-file fallback when the guest connection closes.
-                Self::send_shutdown_result(&result_tx);
+                result_tx.cancelled();
                 return;
             }
-            _ = result_tx.closed() => return,
+            _ = result_tx.tx.closed() => return,
             result = wait_fut => result,
         };
 
         match result {
             Ok(resp) => {
-                let _ = result_tx.send(Self::map_wait_response(resp.into_inner()));
+                result_tx.exited(resp.into_inner());
             }
             Err(error) => {
                 if shutdown_token.is_cancelled() {
-                    Self::send_shutdown_result(&result_tx);
+                    result_tx.cancelled();
                 } else {
                     tracing::warn!(%execution_id, %error, "Wait failed");
                 }
             }
         }
-    }
-
-    fn send_shutdown_result(result_tx: &mpsc::UnboundedSender<ExecResult>) {
-        let _ = result_tx.send(ExecResult {
-            exit_code: -1,
-            error_message: None,
-        });
     }
 
     async fn send_stdin(

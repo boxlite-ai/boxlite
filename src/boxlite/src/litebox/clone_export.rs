@@ -73,6 +73,18 @@ impl BoxImpl {
         count: usize,
         names: Vec<String>,
     ) -> BoxliteResult<Vec<crate::LiteBox>> {
+        self.clone_copies(count, names).await.inspect_err(|_| {
+            self.runtime
+                .telemetry
+                .record(crate::telemetry::Kind::Clone, None, false, None);
+        })
+    }
+
+    async fn clone_copies(
+        &self,
+        count: usize,
+        names: Vec<String>,
+    ) -> BoxliteResult<Vec<crate::LiteBox>> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -192,6 +204,12 @@ impl BoxImpl {
                     )
                     .await?;
 
+                rt.telemetry.record(
+                    crate::telemetry::Kind::Clone,
+                    Some(litebox.id()),
+                    true,
+                    None,
+                );
                 clones.push(litebox);
             }
 

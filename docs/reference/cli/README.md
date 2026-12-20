@@ -38,6 +38,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
   - [`boxlite inspect`](#boxlite-inspect)
   - [`boxlite cp`](#boxlite-cp)
   - [`boxlite info`](#boxlite-info)
+  - [`boxlite telemetry`](#boxlite-telemetry)
   - [`boxlite logs`](#boxlite-logs)
   - [`boxlite stats`](#boxlite-stats)
   - [`boxlite network tunnel`](#boxlite-network-tunnel)
@@ -872,6 +873,23 @@ System-wide runtime information: version, home dir, virtualization status, OS/ar
 Output fields: `version`, `homeDir`, `virtualization` (`available` or `unavailable: <reason>`), `os`, `arch`, `boxesTotal`, `boxesRunning`, `boxesStopped`, `boxesConfigured`, `imagesCount`.
 
 ---
+
+### `boxlite telemetry`
+
+Manage [local usage reporting](../../concepts/telemetry.md) without starting a runtime or
+contacting a server. Reporting is enabled by default. The setting applies to local SDKs, the CLI
+and `boxlite serve` sharing this home. Choose the home with the usual `--home`, `BOXLITE_HOME` or
+`--config` options.
+
+| Command | Effect |
+| --- | --- |
+| `boxlite telemetry status` | Display the home and the saved or default setting. SDK process switches are private to each process. |
+| `boxlite telemetry preview` | Print a sample JSON request with fixed example values. |
+| `boxlite telemetry disable` | Save `{"enabled":false}` in the home's `telemetry.json`. |
+| `boxlite telemetry enable` | Allow reporting for this home when the process also permits it. |
+
+An unreadable preference pauses reporting. `status` returns an error until the file is readable
+or you replace it with `enable` or `disable`.
 
 ### `boxlite logs`
 

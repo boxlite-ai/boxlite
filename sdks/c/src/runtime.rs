@@ -18,6 +18,7 @@ use boxlite::runtime::BoxliteRuntime;
 use boxlite::runtime::options::{
     BoxliteOptions, ImageRegistry, ImageRegistryAuth, RegistryTransport,
 };
+use boxlite::telemetry::Sdk;
 
 use crate::error::{BoxliteErrorCode, FFIError, error_to_code, null_pointer_error, write_error};
 use crate::event_queue::{CRuntimeShutdownCb, EventQueue, RuntimeEvent, push_event};
@@ -91,6 +92,13 @@ pub struct BoxliteImageRegistry {
     pub bearer_token: *const c_char,
 }
 
+/// Control local usage reporting for this process. Zero disables reporting.
+/// A nonzero value enables it only where the home preference permits it.
+#[unsafe(no_mangle)]
+pub extern "C" fn boxlite_set_telemetry_enabled(enabled: c_int) {
+    boxlite::set_telemetry_enabled(enabled != 0);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn boxlite_version() -> *const c_char {
     version()
@@ -105,6 +113,7 @@ pub unsafe extern "C" fn boxlite_runtime_new(
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     runtime_new(
+        Sdk::C,
         home_dir,
         image_registries,
         image_registries_count,
@@ -127,6 +136,28 @@ pub unsafe extern "C" fn boxlite_runtime_new_experimental(
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     runtime_new(
+        Sdk::C,
+        home_dir,
+        image_registries,
+        image_registries_count,
+        features,
+        out_runtime,
+        out_error,
+    )
+}
+
+/// Go binding entry point. Arguments and ownership match boxlite_runtime_new_experimental.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_go_runtime_new(
+    home_dir: *const c_char,
+    image_registries: *const BoxliteImageRegistry,
+    image_registries_count: c_int,
+    features: *const c_char,
+    out_runtime: *mut *mut CBoxliteRuntime,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    runtime_new(
+        Sdk::Go,
         home_dir,
         image_registries,
         image_registries_count,
@@ -210,6 +241,7 @@ pub unsafe extern "C" fn boxlite_runtime_drain(
 }
 
 unsafe fn runtime_new(
+    sdk: Sdk,
     home_dir: *const c_char,
     image_registries: *const BoxliteImageRegistry,
     image_registries_count: c_int,
@@ -274,7 +306,9 @@ unsafe fn runtime_new(
 
         // Unit tests exercise FFI validation and lifecycle without a hypervisor.
         // The exported library keeps host validation for C integration tests.
-        let builder = RuntimeBuilder::new(options).with_features(features);
+        let builder = RuntimeBuilder::new(options)
+            .with_sdk(sdk)
+            .with_features(features);
         #[cfg(test)]
         let runtime_result = builder.build_for_test();
         #[cfg(not(test))]

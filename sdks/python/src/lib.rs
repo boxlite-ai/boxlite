@@ -56,8 +56,15 @@ use crate::ssh::{PySshAccount, PySshCaConfig, PySshConfig, PySshHandle, PySshSta
 use crate::volumes::{PyVolumeHandle, PyVolumeInfo};
 use pyo3::prelude::*;
 
+/// Control local usage reporting for this process. A disabled home stays disabled.
+#[pyfunction]
+fn set_telemetry_enabled(enabled: bool) {
+    boxlite::set_telemetry_enabled(enabled);
+}
+
 #[pymodule(name = "boxlite")]
 fn boxlite_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(set_telemetry_enabled, m)?)?;
     m.add_class::<PyOptions>()?;
     m.add_class::<PyImageRegistry>()?;
     m.add_class::<PyBoxOptions>()?;

@@ -64,7 +64,13 @@ where
 // ============================================================================
 
 #[derive(Parser, Debug)]
-#[command(name = "boxlite", author, version, about = "BoxLite CLI")]
+#[command(
+    name = "boxlite",
+    author,
+    version,
+    about = "BoxLite CLI",
+    after_help = "Local usage reporting is on by default. Run 'boxlite telemetry --help' for details or 'boxlite telemetry disable' to opt out."
+)]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Global options")]
     pub global: GlobalFlags,
@@ -420,6 +426,32 @@ const COMMAND_SCOPES: &[CommandScope] = &[
         name: "info",
         globals: LOCAL_GLOBALS,
         children: &[],
+    },
+    CommandScope {
+        name: "telemetry",
+        globals: LOCAL_GLOBALS,
+        children: &[
+            CommandScope {
+                name: "enable",
+                globals: LOCAL_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "disable",
+                globals: LOCAL_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "status",
+                globals: LOCAL_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "preview",
+                globals: LOCAL_GLOBALS,
+                children: &[],
+            },
+        ],
     },
     CommandScope {
         name: "logs",
@@ -869,6 +901,10 @@ pub enum Commands {
     /// Display system-wide runtime information
     Info(crate::commands::info::InfoArgs),
 
+    /// Manage local usage reporting (enabled by default)
+    #[command(subcommand, after_help = crate::commands::telemetry::NOTICE)]
+    Telemetry(crate::commands::telemetry::Action),
+
     /// Show logs from a box
     Logs(crate::commands::logs::LogsArgs),
 
@@ -1171,10 +1207,14 @@ impl GlobalFlags {
         &self,
         options: BoxliteOptions,
     ) -> anyhow::Result<BoxliteRuntime> {
-        RuntimeBuilder::new(options)
-            .with_features(self.experimental_features.clone())
+        self.runtime_builder(options)
+            .with_sdk(boxlite::telemetry::Sdk::Cli)
             .build()
             .map_err(Into::into)
+    }
+
+    pub(crate) fn runtime_builder(&self, options: BoxliteOptions) -> RuntimeBuilder {
+        RuntimeBuilder::new(options).with_features(self.experimental_features.clone())
     }
 
     /// Whether this invocation talks to a server rather than the embedded
@@ -2073,6 +2113,11 @@ mod tests {
         ),
         (&["boxlite", "images"], 1, LOCAL_WITHOUT_REGISTRY),
         (&["boxlite", "info"], 1, LOCAL_WITHOUT_REGISTRY),
+        (
+            &["boxlite", "telemetry", "status"],
+            2,
+            LOCAL_WITHOUT_REGISTRY,
+        ),
         (&["boxlite", "logs", "box"], 1, LOCAL_WITHOUT_REGISTRY),
         (&["boxlite", "pull", "alpine"], 1, LOCAL_WITH_REGISTRY),
         (&["boxlite", "serve"], 1, LOCAL_WITH_REGISTRY),

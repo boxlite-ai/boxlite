@@ -211,7 +211,14 @@ impl LocalSnapshotBackend {
 #[async_trait::async_trait]
 impl crate::runtime::backend::SnapshotBackend for LocalSnapshotBackend {
     async fn create(&self, options: SnapshotOptions, name: &str) -> BoxliteResult<SnapshotInfo> {
-        self.snapshot_create(name, options).await
+        let result = self.snapshot_create(name, options).await;
+        self.inner.runtime.telemetry.record(
+            crate::telemetry::Kind::Snapshot,
+            Some(self.inner.id()),
+            result.is_ok(),
+            None,
+        );
+        result
     }
 
     async fn list(&self) -> BoxliteResult<Vec<SnapshotInfo>> {

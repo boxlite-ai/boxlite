@@ -37,6 +37,10 @@ use super::id::BoxID;
 )]
 #[async_trait]
 pub(crate) trait RuntimeBackend: Send + Sync {
+    fn telemetry(&self) -> Option<&crate::telemetry::Telemetry> {
+        None
+    }
+
     async fn create(
         &self,
         options: CreateBoxOptions,
@@ -60,6 +64,10 @@ pub(crate) trait RuntimeBackend: Send + Sync {
     async fn metrics(&self) -> BoxliteResult<RuntimeMetrics>;
 
     async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()>;
+
+    async fn remove_expired(&self, id: &str) -> BoxliteResult<()> {
+        self.remove(id, false).await
+    }
 
     async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()>;
 
