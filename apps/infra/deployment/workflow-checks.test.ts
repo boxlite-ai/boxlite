@@ -20,6 +20,37 @@ const picomatch = createRequire(import.meta.url)('picomatch') as (pattern: strin
 const workflow = (name: string): any => loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows', name), 'utf8'))
 const matches = (pattern: string, path: string) => picomatch(pattern, { dot: true })(path)
 
+test('author review limits delegation to BoxLite and fails closed when the membership App fails', () => {
+  const { steps } = workflow('author-review.yml').jobs.acknowledgment
+  const app = steps.find((step: any) => step.id === 'membership')
+  const gate = steps.find((step: any) => step.run?.includes('pr-author-review.sh'))
+  assert.equal(app['continue-on-error'], true)
+  assert.equal(app.with['permission-members'], 'read')
+  assert.equal(gate.env.GH_TOKEN, '${{ github.token }}')
+  assert.equal(gate.env.PR_REVIEW_MEMBERS_TOKEN, '${{ steps.membership.outputs.token }}')
+  const parse = (text: string) => new Parser(new Lexer(text).lex().tokens, ['github', 'vars', 'steps'], []).parse()
+  const mint = parse(app.if)
+  const allowed = parse(gate.env.PR_REVIEW_ALLOWED_ORG.slice(3, -2).trim())
+  const base = 'boxlite-ai/boxlite'
+  for (const [repository, event, client, outcome, token, shouldMint, org] of [
+    [base, 'issue_comment', '', 'skipped', '', false, 'boxlite-ai'],
+    [base, 'issue_comment', 'app', 'success', 'issued', true, 'boxlite-ai'],
+    [base, 'pull_request_target', 'app', 'failure', '', true, ''],
+    [base, 'issue_comment', 'app', 'success', '', true, ''],
+    [base, 'merge_group', 'app', 'skipped', '', false, ''],
+    ['fork/boxlite', 'issue_comment', '', 'skipped', '', false, ''],
+    ['fork/boxlite', 'issue_comment', 'app', 'success', 'issued', false, ''],
+  ] as const) {
+    const context = JSON.parse(JSON.stringify({
+      github: { repository, event_name: event },
+      vars: { PR_REVIEW_APP_CLIENT_ID: client },
+      steps: { membership: { outcome, outputs: { token } } },
+    }), data.reviver)
+    assert.equal(new Evaluator(mint, context).evaluate().coerceString(), String(shouldMint))
+    assert.equal(new Evaluator(allowed, context).evaluate().coerceString(), org)
+  }
+})
+
 function matrixRunner(selection: string, os: string, inputs = new data.Dictionary()) {
   const osEntry = { key: 'os', value: new data.StringData(os) }
   const context = new data.Dictionary(

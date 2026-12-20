@@ -25,7 +25,7 @@ concurrency:
 
 env:
   # Reviewed agent-tooling implementation; never float privileged workflow code.
-  AGENT_TOOLING_REV: dbd3c454bb7764f4453807b72162ea57d2ddb4e9
+  AGENT_TOOLING_REV: 257e22e818b3c5aa0fa64ee038ef0ed6a34e73e2
 
 jobs:
   acknowledgment:
@@ -44,9 +44,29 @@ jobs:
           path: .agent-tooling-src
           persist-credentials: false
           fetch-depth: 1
-      - name: Reconcile author acknowledgment
+      - name: Read organization membership with a dedicated App
+        id: membership
+        if: >-
+          github.repository == 'boxlite-ai/boxlite' &&
+          github.event_name != 'merge_group' &&
+          vars.PR_REVIEW_APP_CLIENT_ID != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PR_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PR_REVIEW_APP_PRIVATE_KEY }}
+          permission-members: read
+      - name: Reconcile review acknowledgment
         env:
           GH_TOKEN: ${{ github.token }}
+          # Failed App setup must leave the author path open without falling back to association.
+          PR_REVIEW_ALLOWED_ORG: >-
+            ${{ github.repository == 'boxlite-ai/boxlite' &&
+                (vars.PR_REVIEW_APP_CLIENT_ID == '' ||
+                 (steps.membership.outcome == 'success' && steps.membership.outputs.token != '')) &&
+                'boxlite-ai' || '' }}
+          PR_REVIEW_MEMBERS_TOKEN: ${{ steps.membership.outputs.token }}
         run: |
           result=0
           bash .agent-tooling-src/plugins/boxlite-agent-tooling/scripts/pr-author-review.sh "$GITHUB_EVENT_PATH" || result=$?
