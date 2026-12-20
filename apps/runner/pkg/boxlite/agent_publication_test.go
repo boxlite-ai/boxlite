@@ -3,8 +3,10 @@
 package boxlite
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -73,5 +75,35 @@ func TestDirectInstallationRejectsUnsafeDirectories(t *testing.T) {
 				t.Fatal("unsafe installation accepted")
 			}
 		})
+	}
+}
+
+func TestDirectInstallationRejectsUnresolvableParent(t *testing.T) {
+	client := &Client{testAgentRoot: t.TempDir()}
+	parent := filepath.Join(client.testAgentRoot, "opt")
+	if err := os.Symlink(parent, parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.planAgentMounts(nil); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("expected a symlink loop error, got %v", err)
+	}
+}
+
+func TestDirectInstallationRejectsUnreadableRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read directories without read permission")
+	}
+	client := &Client{testAgentRoot: t.TempDir()}
+	root := filepath.Dir(installOpenCodeFixture(t, client.testAgentRoot))
+	if err := os.Chmod(root, 0100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(root, 0755); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := client.planAgentMounts(nil); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected a directory read error, got %v", err)
 	}
 }

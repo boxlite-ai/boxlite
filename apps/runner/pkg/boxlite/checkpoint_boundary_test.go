@@ -476,3 +476,38 @@ func TestCheckpointClientExportThroughNativeREST(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyAgentImportRequiresDestinationInstallation(t *testing.T) {
+	path := legacyAgentArchive(t, t.TempDir())
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected native import: %s %s", r.Method, r.URL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"missing"}}`)
+	})
+	client.testAgentRoot = t.TempDir()
+	source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
+	recovery := nativeCheckpointRecovery{client: client, target: "target"}
+	for _, kind := range []string{"migration", "checkpoint"} {
+		t.Run(kind, func(t *testing.T) {
+			var err error
+			if kind == "migration" {
+				err = client.ImportBox(t.Context(), "target", path)
+			} else {
+				_, err = recovery.Import(t.Context(), source, map[string]string{"BOXLITE_BOX_ID": "target"}, "target")
+			}
+			if err == nil || !strings.Contains(err.Error(), "requires a destination installation") {
+				t.Fatalf("expected missing destination installation, got %v", err)
+			}
+			if len(client.boxes) != 0 {
+				t.Fatal("failed import published a Box")
+			}
+			files, err := os.ReadDir(filepath.Dir(path))
+			if err != nil || len(files) != 1 || files[0].Name() != filepath.Base(path) {
+				t.Fatalf("unexpected archive directory after failure: %v, %v", files, err)
+			}
+		})
+	}
+}

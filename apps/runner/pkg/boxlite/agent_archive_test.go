@@ -59,3 +59,18 @@ func TestLegacyAgentArchiveScope(t *testing.T) {
 		t.Fatal("changed source archive")
 	}
 }
+
+func TestLegacyAgentArchiveRejectsMalformedManifest(t *testing.T) {
+	client := &Client{testAgentRoot: t.TempDir()}
+	for name, input := range map[string]string{
+		"truncated":   `{"box_options":{"volumes":[{"host_path":"/opt/boxlite/agents/.bundles/`,
+		"bad options": `{"box_options":[".bundles/"]}`,
+		"bad volumes": `{"box_options":{"volumes":{"host_path":".bundles/"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if data, err := client.rebindAgentBundle([]byte(input)); err == nil || data != nil {
+				t.Fatalf("malformed manifest produced %q, error %v", data, err)
+			}
+		})
+	}
+}
