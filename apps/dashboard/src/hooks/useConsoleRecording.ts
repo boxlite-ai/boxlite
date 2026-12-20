@@ -21,7 +21,7 @@ export function useConsoleRecording(organizationId: string, enabledFrom: string 
   const latestToken = useRef(token)
   latestToken.current = token
   // When recording stops, posthog-js returns to the first-party proxy.
-  const host = settings?.host && posthogProxy(apiUrl)
+  const host = settings?.host && posthogProxy()
   const active = !!(posthog && host && enabledFrom)
 
   useEffect(() => {

@@ -1917,7 +1917,9 @@ The API checks the saved user and creator grants against each event's original t
 
 ### First-party PostHog proxy
 
-`/ph-proxy/*` on the API origin, outside the `/api` prefix, carries the Console's posthog-js traffic to PostHog. It mirrors a reverse proxy, so ad blockers that drop the PostHog host don't drop `$identify`.
+`/ph-proxy/*` on the Console origin (for example `https://app.boxlite.ai/ph-proxy`), outside the `/api` prefix, carries the Console's posthog-js traffic to PostHog. It mirrors a reverse proxy, so ad blockers that drop the PostHog host don't drop `$identify`.
+
+The Console must call it on its own origin. The public API host prefixes every path with `/api`, so `/ph-proxy` there returns 404. In local development, the dashboard's Vite server forwards `/ph-proxy` to the API, like `/api`.
 
 | Path | Upstream |
 | --- | --- |
