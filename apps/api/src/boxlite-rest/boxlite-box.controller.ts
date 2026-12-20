@@ -9,6 +9,7 @@ import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
 import {
   Controller,
+  ExecutionContext,
   Get,
   Post,
   Put,
@@ -714,6 +715,16 @@ export class BoxliteBoxController {
   }
 
   @Put(':boxId/network/outbound')
+  // Replay fingerprints omit headers. Check preconditions before interceptors run.
+  @UseGuards({
+    canActivate(context: ExecutionContext) {
+      const { headers } = context.switchToHttp().getRequest<Request>()
+      if ('if-match' in headers || 'x-boxlite-outbound-revision' in headers) {
+        throw new BadRequestException('Conditional outbound updates are unsupported')
+      }
+      return true
+    },
+  })
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @ApiResponse({ status: 200, type: OutboundNetworkSpecDto })
   @Audit({

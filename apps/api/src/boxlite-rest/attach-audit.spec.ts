@@ -188,6 +188,24 @@ describe('attach audit over real WebSocket connections', () => {
     runnerWs.close()
   })
 
+  it('links main attach and detach to the execution returned by the Runner', async () => {
+    runnerWs.once('headers', (headers) => headers.push('X-BoxLite-Execution-Id: main-id'))
+    const client = new WebSocket(`${base}/api/v1/boxes/public-name/attach`, {
+      headers: { authorization: 'Bearer key-secret' },
+    })
+    clients.push(client)
+    await once(client, 'open')
+    await until(() => attached()[0]?.statusCode === 101)
+    expect(upgrades[0].url).toBe('/v1/boxes/canonical-box/attach')
+    expect(attached()[0].metadata?.executionId).toBe('main-id')
+    client.close()
+    await until(() => detached().length === 1)
+    expect(detached()[0].metadata).toMatchObject({
+      executionId: 'main-id',
+      connectionId: attached()[0].metadata?.connectionId,
+    })
+  })
+
   it.each(['key', 'jwt', 'ticket'])(
     'records %s identity, canonical box and lifecycle without credentials or frames',
     async (mode) => {

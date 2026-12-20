@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { guestFile, guestToolPolicy } from './guest-tools.ts'
 import { gzipSync } from 'node:zlib'
 import codex from '../runner-codex/codex.json' with { type: 'json' }
 import { artifactFetchCommand } from './runner-binary.ts'
@@ -12,7 +12,7 @@ export const CODEX_ARTIFACT = {
 
 const files = ['common.sh', 'setup.sh', 'start.sh', 'LICENSE', 'NOTICE'].map(name => {
   const source = name.endsWith('.sh') ? name : `codex.${name}`
-  const bytes = readFileSync(new URL(`../runner-codex/${source}`, import.meta.url))
+  const bytes = guestFile('codex', source)
   return { name, hash: createHash('sha256').update(bytes).digest('hex'), bytes: gzipSync(bytes).toString('base64') }
 })
 
@@ -21,7 +21,9 @@ const files = ['common.sh', 'setup.sh', 'start.sh', 'LICENSE', 'NOTICE'].map(nam
 export function renderStagedCodexPolicy(bucket: string) {
   const url = `gs://${bucket}/${CODEX_ARTIFACT.prefix}/${CODEX_ARTIFACT.name}`
   const fetch = artifactFetchCommand({ artifact: { transport: 'gcs' }, url, destination: '$work/archive' })
-  const sums = [{ name: 'bin/codex', hash: codex.executableSha256 }, ...files]
+  const tools = guestToolPolicy(bucket, 'codex', '$work/bundle')
+  const sums = [{ name: 'bin/codex', hash: codex.executableSha256 }, ...files,
+    ...tools.assets.map(({ manifest }) => ({ name: manifest.file, hash: manifest.sha256 }))]
     .map(({ name, hash }) => `${hash}  ${name}`).join('\n')
   // A script-only rollout must preserve every directory bound by existing Boxes.
   const digest = createHash('sha256').update('host-owned-v1').update(codex.packageSha256).update(sums).digest('hex')
@@ -37,7 +39,8 @@ export function renderStagedCodexPolicy(bucket: string) {
   for file in codex-package.json common.sh setup.sh start.sh LICENSE NOTICE; do
     [ -f "$file" ] && [ ! -L "$file" ] || exit 1
   done
-  for exe in bin/codex bin/codex-code-mode-host bin/codex-exec-server codex-resources/bwrap codex-path/rg; do
+  [ -f busybox ] && [ ! -L busybox ] || exit 1
+  for exe in busybox bin/codex bin/codex-code-mode-host bin/codex-exec-server codex-resources/bwrap codex-path/rg; do
     [ -x "$exe" ] || exit 1
   done
   # The pinned tree digest covers every packaged file, including nested libraries and notices.
@@ -71,6 +74,7 @@ if ! verify '${release}' 2>/dev/null; then
   printf '%s  %s\\n' '${codex.archiveSha256}' "$work/archive" | sha256sum --check --status
   mkdir "$work/bundle"
   tar --no-same-owner -xzf "$work/archive" -C "$work/bundle"
+  ${tools.install}
   ${unpack}
   chmod 0755 "$work/bundle"
   chmod -R a+rX,go-w "$work/bundle"

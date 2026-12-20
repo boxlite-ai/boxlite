@@ -748,3 +748,104 @@ async fn detach_option_is_stored_in_box_config() {
     // Cleanup
     runtime.remove(box_id.as_str(), true).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_boot_and_stop_keep_guests_isolated() {
+    use boxlite::BoxCommand;
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let left = runtime.create(common::alpine_opts(), None).await.unwrap();
+    let right = runtime.create(common::alpine_opts(), None).await.unwrap();
+    tokio::try_join!(left.start(), right.start()).unwrap();
+    let shell = |script| BoxCommand::new("sh").arg("-c").arg(script);
+    let (a, b) = tokio::try_join!(
+        left.exec(shell("echo left >/tmp/owner; exit 17")),
+        right.exec(shell("echo right >/tmp/owner; exit 23")),
+    )
+    .unwrap();
+    let (a, b) = tokio::try_join!(a.wait(), b.wait()).unwrap();
+    assert_eq!((a.exit_code, b.exit_code), (17, 23));
+    let (left_check, right_check) = tokio::try_join!(
+        left.exec(shell("test \"$(cat /tmp/owner)\" = left")),
+        right.exec(shell("test \"$(cat /tmp/owner)\" = right")),
+    )
+    .unwrap();
+    let (a, b) = tokio::try_join!(left_check.wait(), right_check.wait()).unwrap();
+    assert_eq!((a.exit_code, b.exit_code), (0, 0));
+    left.stop().await.unwrap();
+    let check = right
+        .exec(shell("test \"$(cat /tmp/owner)\" = right"))
+        .await
+        .unwrap();
+    assert_eq!(check.wait().await.unwrap().exit_code, 0);
+    right.stop().await.unwrap();
+    for handle in [&left, &right] {
+        let id = handle.id().as_str();
+        assert_eq!(
+            runtime.get_info(id).await.unwrap().unwrap().status,
+            BoxStatus::Stopped
+        );
+        runtime.remove(id, false).await.unwrap();
+    }
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "krun")]
+#[tokio::test]
+async fn sdk_stop_after_reconnected_krun_exit_skips_guest_timeout() {
+    if std::env::var("BOXLITE_TEST_ENGINE").as_deref() == Ok("native") {
+        return;
+    }
+    use boxlite::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+    use boxlite::util::PidFileReader;
+    use boxlite::vmm::{VmHandle, VmIdentity, VmmKind};
+    use std::time::Duration;
+
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = boxlite::BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = runtime.create(common::alpine_opts(), None).await.unwrap();
+    handle.start().await.unwrap();
+    let box_id = handle.id().clone();
+    let layout = BoxFilesystemLayout::new(
+        home.path.join("boxes").join(box_id.as_str()),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    );
+    let process = PidFileReader::at(layout.pid_file_path()).read().unwrap();
+    let attached = VmHandle::reconnect(VmIdentity {
+        box_id: box_id.clone(),
+        layout,
+        engine: VmmKind::Libkrun,
+        process,
+    })
+    .await
+    .unwrap();
+    attached.stop().await.unwrap();
+    attached.wait_exit().await.unwrap();
+
+    // The original SDK handle still has a cached session for the dead guest.
+    tokio::time::timeout(Duration::from_secs(5), handle.stop())
+        .await
+        .expect("SDK cleanup waited for a guest that already exited")
+        .unwrap();
+    let info = runtime.get_info(box_id.as_str()).await.unwrap().unwrap();
+    assert_eq!(info.status, BoxStatus::Stopped);
+    runtime.remove(box_id.as_str(), false).await.unwrap();
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+}

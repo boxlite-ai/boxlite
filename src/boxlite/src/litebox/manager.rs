@@ -70,8 +70,8 @@ impl BoxManager {
         base_disk_id: Option<&crate::BaseDiskID>,
     ) -> BoxliteResult<()> {
         // Check name uniqueness if name is set
-        if let Some(ref name) = config.name
-            && self.lookup_box_id(name)?.is_some()
+        if let Some(name) = &config.name
+            && self.box_by_name(name)?.is_some()
         {
             return Err(BoxliteError::InvalidState(format!(
                 "box with name '{}' already exists",
@@ -122,9 +122,16 @@ impl BoxManager {
         self.store.load(id.as_str())
     }
 
-    /// Lookup a box by ID prefix or name.
-    ///
-    /// Tries exact name match first, then ID prefix match.
+    /// Only an exact name can reserve a name or identify a box for reuse.
+    pub(crate) fn box_by_name(&self, name: &str) -> BoxliteResult<Option<(BoxConfig, BoxState)>> {
+        Ok(self
+            .store
+            .list_all()?
+            .into_iter()
+            .find(|(config, _)| config.name.as_deref() == Some(name)))
+    }
+
+    /// Look up a box by exact ID, then exact name, then unambiguous ID prefix.
     pub fn lookup_box(&self, id_or_name: &str) -> BoxliteResult<Option<(BoxConfig, BoxState)>> {
         // First try exact ID match
         if let Some(result) = self.store.load(id_or_name)? {
@@ -202,37 +209,15 @@ impl BoxManager {
         self.store.update_disk_size(id.as_str(), disk_size_gb)
     }
 
+    #[cfg(test)]
     pub fn save_outbound(
         &self,
         id: &BoxID,
         policy: &crate::runtime::options::OutboundNetworkConfig,
     ) -> BoxliteResult<()> {
-        self.store.update_outbound(id.as_str(), policy)
-    }
-
-    pub(crate) fn outbound_control(
-        &self,
-        id: &BoxID,
-    ) -> BoxliteResult<Option<super::box_impl::outbound::OutboundControl>> {
-        self.store.outbound_control(id.as_str())
-    }
-
-    pub(crate) fn outbound_state(
-        &self,
-        id: &BoxID,
-    ) -> BoxliteResult<(BoxState, Option<super::box_impl::outbound::OutboundControl>)> {
-        self.store.outbound_state(id.as_str())
-    }
-
-    pub(crate) async fn save_outbound_control(
-        &self,
-        id: &BoxID,
-        control: Option<&super::box_impl::outbound::OutboundControl>,
-        policy: Option<&crate::runtime::options::OutboundNetworkConfig>,
-    ) -> BoxliteResult<()> {
         self.store
-            .save_outbound_control(id.as_str(), control, policy)
-            .await
+            .save_policy(id.as_str(), policy, None)
+            .map_err(|error| error.error())
     }
 
     /// Load box state from the database.
@@ -361,6 +346,29 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn add_box_allows_name_matching_id_prefix() {
+        let manager = BoxManager::new(create_test_store());
+        let original = create_test_config("c4abcdefghij");
+        let state = BoxState::new();
+        manager.add_box(&original, &state).unwrap();
+        assert_eq!(manager.lookup_box("c4").unwrap().unwrap().0.id, original.id);
+        assert_eq!(manager.lookup_box_id("c4").unwrap().unwrap(), original.id);
+
+        let mut named = create_test_config("xy1234567890");
+        named.name = Some("c4".into());
+        manager.add_box(&named, &state).unwrap();
+        assert_eq!(manager.lookup_box_id("c4").unwrap().unwrap(), named.id);
+        assert_eq!(manager.lookup_box_id("c4a").unwrap().unwrap(), original.id);
+
+        let mut duplicate = create_test_config("zz1234567890");
+        duplicate.name = named.name;
+        assert!(matches!(
+            manager.add_box(&duplicate, &state),
+            Err(BoxliteError::InvalidState(message)) if message == "box with name 'c4' already exists"
+        ));
     }
 
     #[test]

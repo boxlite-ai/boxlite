@@ -6,7 +6,7 @@ import { AnalyticsService } from './analytics.service'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { recordBusinessEvent } from '../../common/utils/business-event.util'
 
-it('sends no analytics request for an organization without a creator grant', async () => {
+it('sends no analytics request when the member or creator turned analytics off', async () => {
   let requests = 0
   const server = createServer((req, res) => {
     requests++

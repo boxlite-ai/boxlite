@@ -55,6 +55,29 @@ func TestOutboundModeNICFailureDoesNotConfirmReadback(t *testing.T) {
 	}
 }
 
+func TestOutboundModeRetryAfterFailedEnable(t *testing.T) {
+	cfg := testGvproxyConfig()
+	tap := startNetwork(t, []string{cfg.HostIP})
+	upstream, port := listenUDP(t)
+	probe := func() { tap.send(t, udpFrame(t, cfg.HostIP, port, []byte(probePayload))) }
+	probe()
+	receivePolicyProbe(t, upstream, []byte(probePayload))
+	replacePolicy(t, tap, `{"mode":"disabled"}`, http.StatusOK)
+	tap.policy.nic += 1000
+	replacePolicy(t, tap, `{"mode":"enabled"}`, http.StatusInternalServerError)
+	probe()
+	assertDatagramDropped(t, upstream, "UDP during failed enable")
+	response := httptest.NewRecorder()
+	tap.policy.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/network/outbound", nil))
+	if response.Code != http.StatusServiceUnavailable || response.Body.String() != "outbound policy application is uncertain\n" {
+		t.Fatalf("failed enable: %d %s", response.Code, response.Body)
+	}
+	tap.policy.nic -= 1000
+	replacePolicy(t, tap, `{"mode":"enabled"}`, http.StatusOK)
+	probe()
+	receivePolicyProbe(t, upstream, []byte(probePayload))
+}
+
 func TestOutboundModeNICFailureBlocksTCP(t *testing.T) {
 	cfg := testGvproxyConfig()
 	tap := startNetwork(t, []string{cfg.HostIP})

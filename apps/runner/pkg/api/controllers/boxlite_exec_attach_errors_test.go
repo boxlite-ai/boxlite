@@ -100,7 +100,7 @@ func TestBoxliteAttachRecoverableFrameErrors(t *testing.T) {
 		me := &boxlite.ManagedExec{ID: "live", Done: make(chan struct{}), ExitCode: 17}
 		me.SetExecHandle(handle)
 		me.MarkConnected()
-		go runAttachLoop(t.Context(), server, pipeAttachExec{managedExecAttach{me}, false}, "box", me.ID)
+		go runAttachLoop(t.Context(), server, pipeAttachExec{managedExecAttach{me}, false}, "box", me.ID, false)
 
 		for _, tc := range []struct {
 			kind          int
@@ -143,7 +143,7 @@ func TestBoxliteAttachStalledDrain(t *testing.T) {
 		me := &boxlite.ManagedExec{ID: "stalled", Done: make(chan struct{})}
 		me.MarkConnected()
 		close(me.Done)
-		go runAttachLoop(t.Context(), server, pipeAttachExec{managedExecAttach{me}, true}, "box", me.ID)
+		go runAttachLoop(t.Context(), server, pipeAttachExec{managedExecAttach{me}, true}, "box", me.ID, false)
 		_, data, err := client.ReadMessage()
 		var closeErr *websocket.CloseError
 		if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseInternalServerErr || closeErr.Text != "pump drain timed out" {
@@ -163,7 +163,7 @@ func TestBoxliteAttachLostExitFrame(t *testing.T) {
 		me := &boxlite.ManagedExec{ID: "lost-exit", Done: make(chan struct{})}
 		me.MarkConnected()
 		close(me.Done)
-		go runAttachLoop(t.Context(), server, pipeAttachExec{managedExecAttach{me}, false}, "box", me.ID)
+		go runAttachLoop(t.Context(), server, pipeAttachExec{managedExecAttach{me}, false}, "box", me.ID, false)
 		synctest.Wait() // The exit frame cannot finish until the client reads.
 		client.Close()
 	})

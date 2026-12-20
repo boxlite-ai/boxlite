@@ -27,7 +27,7 @@ use hyper::header::{CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(test)]
 use tokio::time::timeout;
 
 #[cfg(any(
@@ -57,6 +57,8 @@ use {
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 use super::controller::mount_control::{ControlMount, MountRequestId};
+#[cfg(target_os = "macos")]
+use crate::util::suppress_sigpipe;
 mod transport;
 
 const RESIZE_PATH: &str = "/v1/resize-disk";
@@ -68,8 +70,7 @@ const MOUNT_PATH: &str = "/v1/mount-control";
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(super) const MAX_MOUNT_BODY: usize = 64 * 1024;
 const HTTP_BUFFER: usize = 8192;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(any(
     test,
     feature = "krun",
@@ -115,6 +116,7 @@ pub(crate) enum VmCommand {
     Pause,
     Save,
     Resume,
+    Stop,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -123,6 +125,7 @@ enum VmCommandOp {
     Pause,
     Save,
     Resume,
+    Stop,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,6 +140,7 @@ impl From<VmCommandWire> for VmCommand {
             VmCommandOp::Pause => Self::Pause,
             VmCommandOp::Save => Self::Save,
             VmCommandOp::Resume => Self::Resume,
+            VmCommandOp::Stop => Self::Stop,
         }
     }
 }
@@ -147,6 +151,7 @@ impl From<VmCommand> for VmCommandWire {
             VmCommand::Pause => VmCommandOp::Pause,
             VmCommand::Save => VmCommandOp::Save,
             VmCommand::Resume => VmCommandOp::Resume,
+            VmCommand::Stop => VmCommandOp::Stop,
         };
         Self { op }
     }
@@ -158,6 +163,7 @@ pub(crate) enum VmReply {
     Paused,
     Saved,
     Resumed,
+    StopRequested,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -166,6 +172,7 @@ enum VmReplyStatus {
     Paused,
     Saved,
     Resumed,
+    StopRequested,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,6 +187,7 @@ impl From<VmReplyWire> for VmReply {
             VmReplyStatus::Paused => Self::Paused,
             VmReplyStatus::Saved => Self::Saved,
             VmReplyStatus::Resumed => Self::Resumed,
+            VmReplyStatus::StopRequested => Self::StopRequested,
         }
     }
 }
@@ -190,6 +198,7 @@ impl From<VmReply> for VmReplyWire {
             VmReply::Paused => VmReplyStatus::Paused,
             VmReply::Saved => VmReplyStatus::Saved,
             VmReply::Resumed => VmReplyStatus::Resumed,
+            VmReply::StopRequested => VmReplyStatus::StopRequested,
         };
         Self { status }
     }
@@ -224,6 +233,20 @@ pub(crate) enum ControlOp {
     RemoveMount {
         export: String,
     },
+}
+
+impl ControlOp {
+    pub(super) fn supported_by(&self, caps: &super::EngineCapabilities) -> bool {
+        match self {
+            Self::Vm { .. } => true,
+            Self::ResizeDisk { .. } => caps.disk_resize,
+            #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+            Self::RegisterMount { .. }
+            | Self::ListMounts
+            | Self::FindRegisteredMount { .. }
+            | Self::RemoveMount { .. } => caps.hot_mounts,
+        }
+    }
 }
 
 /// The shim's answer.
@@ -268,44 +291,62 @@ pub(crate) enum ControlError {
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
+pub(super) mod dispatch;
+
+#[cfg(test)]
 pub(crate) fn serve(
     path: &Path,
+    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+) -> io::Result<()> {
+    serve_until(path, std::future::pending::<()>(), handle)
+}
+
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn serve_until(
+    path: &Path,
+    mut closed: impl Future + Unpin + Send + 'static,
     handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
         std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
+    // Configure the listener before accept.
     #[cfg(target_os = "macos")]
-    transport::suppress_sigpipe(&listener)?;
+    suppress_sigpipe(&listener)?;
     restrict_to_owner(path)?;
+    listener.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let listener = {
+        let _guard = runtime.enter();
+        tokio::net::UnixListener::from_std(listener)?
+    };
     // SAFETY: `geteuid` has no preconditions.
     let owner = unsafe { libc::geteuid() };
-    let (ready, started) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("vmm-control".into())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build();
-            match runtime {
-                Ok(runtime) => {
-                    let _ = ready.send(Ok(()));
-                    serve_connections(
-                        &runtime,
-                        listener.incoming(),
-                        owner,
-                        handle,
-                        std::thread::sleep,
-                    );
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
-                }
-            }
+            let incoming = std::iter::from_fn(|| {
+                runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = &mut closed => None,
+                        result = listener.accept() => {
+                            Some(result.and_then(|(stream, _)| stream.into_std()))
+                        }
+                    }
+                })
+            });
+            serve_connections(&runtime, incoming, owner, handle, std::thread::sleep);
         })?;
-    started.recv().map_err(io::Error::other)?
+    Ok(())
 }
 
 #[cfg(any(
@@ -645,13 +686,17 @@ fn reply_status(reply: &ControlResponse) -> StatusCode {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(test)]
 async fn request_resize(path: &Path, block_id: &str, bytes: u64) -> io::Result<ControlResponse> {
     let body = serde_json::to_vec(&ResizeDiskRequest {
         block_id: block_id.into(),
         bytes,
     })?;
-    let stream = tokio::net::UnixStream::connect(path).await?;
+    // The shim closes the socket once it has replied; a write that races that
+    // close must fail instead of raising `SIGPIPE`.
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .and_then(crate::util::NoSigpipeUnixStream::new)?;
     exchange_http(TokioIo::new(stream), RESIZE_PATH, body, MAX_BODY).await
 }
 
@@ -717,6 +762,26 @@ pub(crate) fn exchange(
     directory: Option<&File>,
     timeout: Duration,
 ) -> io::Result<ControlResponse> {
+    exchange_checked(path, op, directory, timeout, None)
+}
+
+pub(super) fn exchange_for_run(
+    identity: &super::VmIdentity,
+    op: ControlOp,
+    directory: Option<&File>,
+    timeout: Duration,
+) -> io::Result<ControlResponse> {
+    let path = identity.layout.sockets().vmm_sock();
+    exchange_checked(&path, op, directory, timeout, Some(identity))
+}
+
+fn exchange_checked(
+    path: &Path,
+    op: ControlOp,
+    directory: Option<&File>,
+    timeout: Duration,
+    identity: Option<&super::VmIdentity>,
+) -> io::Result<ControlResponse> {
     let deadline = std::time::Instant::now() + timeout;
     let (route, body, max_body) = match op {
         ControlOp::ResizeDisk { block_id, bytes } => (
@@ -732,7 +797,7 @@ pub(crate) fn exchange(
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         op => (MOUNT_PATH, serde_json::to_vec(&op)?, MAX_MOUNT_BODY),
     };
-    exchange_blocking_http(path, route, body, max_body, directory, deadline)
+    exchange_blocking_http(path, route, body, max_body, directory, deadline, identity)
 }
 
 fn exchange_blocking_http(
@@ -742,6 +807,7 @@ fn exchange_blocking_http(
     max_body: usize,
     directory: Option<&File>,
     deadline: std::time::Instant,
+    identity: Option<&super::VmIdentity>,
 ) -> io::Result<ControlResponse> {
     // Linux nonblocking connect fails immediately on a full listener backlog.
     #[cfg(target_os = "linux")]
@@ -755,8 +821,13 @@ fn exchange_blocking_http(
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             #[cfg(not(target_os = "linux"))]
             let stream = tokio::net::UnixStream::connect(path).await?.into_std()?;
+            // A replacement shim may bind the same path after the first check.
+            // Once connected, rebinding cannot redirect this stream.
+            if let Some(identity) = identity {
+                identity.verify().map_err(io::Error::other)?;
+            }
             #[cfg(target_os = "macos")]
-            transport::suppress_sigpipe(&stream)?;
+            suppress_sigpipe(&stream)?;
             transport::prepare_stream(&stream)?;
             let stream = tokio::net::UnixStream::from_std(stream)?;
             let (stream, received) = transport::AncillaryIo::new(stream, directory);
@@ -796,48 +867,6 @@ pub(crate) fn request(
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         ControlError::Mount(errno) => BoxliteError::Engine(format!("mount control errno {errno}")),
     })
-}
-
-/// Request an absolute disk capacity through the native shim's host-only channel.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) async fn grow_disk(
-    path: &Path,
-    block_id: &str,
-    bytes: u64,
-) -> boxlite_shared::BoxliteResult<()> {
-    // The worker waits up to ten seconds; allow the bounded exchange to outlast it.
-    let response = timeout(CLIENT_TIMEOUT, request_resize(path, block_id, bytes))
-        .await
-        .map_err(|_| {
-            BoxliteError::Engine(
-                "disk resize completion is unknown: reply timed out; retry the target".into(),
-            )
-        })?
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-                BoxliteError::Unsupported(
-                    "shim has no disk control channel; restart with the current runtime".into(),
-                )
-            }
-            _ => BoxliteError::Engine(format!(
-                "disk resize completion is unknown: {error}; retry the target. \
-                 If the shim is older than the runtime, restart the box with matching versions."
-            )),
-        })?;
-    match response {
-        Ok(ControlReply::DiskSize(actual)) if actual == bytes => Ok(()),
-        Ok(ControlReply::DiskSize(actual)) => Err(BoxliteError::Engine(format!(
-            "disk resize completion is unknown: shim reported {actual} disk bytes, requested {bytes}; retry the target"
-        ))),
-        Err(ControlError::Unsupported(message)) => Err(BoxliteError::Unsupported(message)),
-        Err(ControlError::InvalidInput(message)) => Err(BoxliteError::InvalidArgument(message)),
-        Err(ControlError::Failed(message)) => Err(BoxliteError::Engine(format!(
-            "disk resize completion is unknown: {message}; query allocation or retry the target"
-        ))),
-        _ => Err(BoxliteError::Engine(
-            "disk resize completion is unknown: unexpected shim reply; retry the target".into(),
-        )),
-    }
 }
 
 #[cfg(test)]

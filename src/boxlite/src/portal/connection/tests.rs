@@ -1,12 +1,14 @@
 use super::super::GuestSession;
-use super::{Connection, connect_unix};
+use super::{Connection, connect_unix, connect_with_retry};
 use boxlite_shared::{
     BoxTransport, Ssh, SshClient, SshControlRequest, SshControlResponse, SshServer,
 };
+use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -357,4 +359,72 @@ async fn unix_connect_cancellation_stops_waiting() {
             .is_err(),
         "a cancelled connection must not retry when the socket appears"
     );
+}
+
+/// Every slice of a vectored write through the guest connection reaches the
+/// peer in order.
+#[tokio::test]
+async fn vectored_writes_reach_the_peer_in_slice_order() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("box.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (client, accepted) = tokio::join!(connect_with_retry(&path), listener.accept());
+    let mut client = client.unwrap();
+    let mut peer = accepted.unwrap().0;
+
+    let sent = client
+        .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+        .await
+        .unwrap();
+    let mut received = vec![0u8; sent];
+    peer.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, b"hello world");
+}
+
+/// A guest agent that closes its socket must fail the host's next vectored
+/// write with `EPIPE`. The plain `writev` underneath raises `SIGPIPE`, which a
+/// Go or CGO host keeps lethal on a thread it does not own, so the process ends
+/// with no panic. The check therefore runs in a child of this test binary.
+#[cfg(target_os = "linux")]
+mod closed_peer {
+    use super::connect_with_retry;
+    use crate::util::sigpipe_child;
+    use std::io::IoSlice;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    const VECTORED_WRITE_TEST: &str =
+        "portal::connection::tests::closed_peer::vectored_write_to_closed_peer_returns_epipe";
+
+    #[tokio::test]
+    async fn vectored_write_to_closed_peer_returns_epipe() {
+        if !sigpipe_child::is_child() {
+            let status = sigpipe_child::exit_status(VECTORED_WRITE_TEST);
+            assert_eq!(
+                status.code(),
+                Some(sigpipe_child::PASSED),
+                "child ended: {status}"
+            );
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("box.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (client, accepted) = tokio::join!(connect_with_retry(&path), listener.accept());
+        let mut client = client.unwrap();
+
+        // The guest agent closes its end. EOF shows the close has completed.
+        drop(accepted.unwrap().0);
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+
+        sigpipe_child::arm_sigpipe();
+
+        let error = client
+            .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+            .await
+            .expect_err("a closed peer rejects the write");
+        assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
+        std::process::exit(sigpipe_child::PASSED);
+    }
 }

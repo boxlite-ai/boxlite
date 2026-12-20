@@ -252,23 +252,18 @@ impl BoxWatchers {
         true
     }
 
-    pub(crate) fn exit_observed(&self, id: &BoxID, run: BoxRun) -> bool {
-        self.with_exit_observation(id, run, |observed| observed)
+    /// The watcher outlives individual SDK handles. A later PID file must
+    /// never replace an admitted fingerprint for the same run.
+    pub(crate) fn verified_shim(&self, id: &BoxID, run: BoxRun) -> Option<PidRecord> {
+        let shim = self.registry.lock().runs.get(&(id.clone(), run))?.shim;
+        shim.start_time.map(|_| shim)
     }
 
-    /// A committed-row read can inspect the exit marker and the durable run
-    /// together, even if the watcher finishes reporting the exit concurrently.
-    pub(crate) fn with_exit_observation<T>(
-        &self,
-        id: &BoxID,
-        run: BoxRun,
-        check: impl FnOnce(bool) -> T,
-    ) -> T {
+    pub(crate) fn exit_observed(&self, id: &BoxID, run: BoxRun) -> bool {
         let registry = self.registry.lock();
         let key = (id.clone(), run);
-        let observed = registry.runs.get(&key).is_some_and(|run| run.exit_seen)
-            || registry.observed_exits.contains_key(&key);
-        check(observed)
+        registry.runs.get(&key).is_some_and(|run| run.exit_seen)
+            || registry.observed_exits.contains_key(&key)
     }
 
     /// A missing or superseded row can settle a report without a stop commit.
@@ -374,7 +369,20 @@ struct WatchRegistration {
 
 impl Drop for WatchRegistration {
     fn drop(&mut self) {
-        self.watchers.registry.lock().runs.remove(&self.key);
+        let mut registry = self.watchers.registry.lock();
+        // Runtime shutdown can cancel observation before the stop commits.
+        // Keep the identity until synchronous cleanup has had its turn.
+        if !registry.runs.get(&self.key).is_some_and(|run| {
+            !run.exit_seen
+                && run.shim.start_time.is_some()
+                && run
+                    .shutdown
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+        }) {
+            registry.runs.remove(&self.key);
+        }
+        drop(registry);
         self.done.cancel();
     }
 }

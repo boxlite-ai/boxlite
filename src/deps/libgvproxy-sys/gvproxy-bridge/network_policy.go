@@ -36,7 +36,6 @@ type nicOperations interface {
 // Forwarders capture immutable snapshots, so established flows keep their policy and transport.
 type outboundPolicyController struct {
 	mu        sync.Mutex
-	writes    sync.Map // candidate revision -> in-flight versioned write
 	active    atomic.Pointer[outboundSnapshot]
 	config    *types.Configuration
 	guestIP   string
@@ -46,7 +45,7 @@ type outboundPolicyController struct {
 	transport egressTransport
 }
 
-func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, initialRevision string, transport egressTransport) (*outboundPolicyController, error) {
+func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
 	s, err := stackOf(vn)
 	if err != nil {
 		return nil, err
@@ -59,16 +58,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	for id := range nics {
 		p.nic = id
 	}
-	if initialRevision == "" {
-		initialRevision, err = newOutboundRevision()
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !validOutboundRevision(initialRevision) {
-		return nil, fmt.Errorf("invalid initial outbound revision")
-	}
-	snapshot, err := p.compile(initial, initialRevision)
+	snapshot, err := p.compile(initial)
 	if err != nil {
 		return nil, err
 	}
@@ -100,8 +90,8 @@ func (p *outboundPolicyController) newDialer(filter *AllowNetFilter) (*egressDia
 	return dialer, nil
 }
 
-func (p *outboundPolicyController) apply(policy outboundPolicy, revision string) error {
-	candidate, err := p.compile(policy, revision)
+func (p *outboundPolicyController) apply(policy outboundPolicy) error {
+	candidate, err := p.compile(policy)
 	if err != nil {
 		return err
 	}
@@ -126,30 +116,17 @@ func (p *outboundPolicyController) apply(policy outboundPolicy, revision string)
 }
 
 func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == outboundStatusPath {
-		p.serveStatus(w, r)
-		return
-	}
-	if r.URL.Path == outboundSnapshotPath {
-		if r.Method != http.MethodPut {
-			w.Header().Set("Allow", "PUT")
-			http.Error(w, "PUT required", http.StatusMethodNotAllowed)
-			return
-		}
-		if len(r.Header.Values(outboundRevisionHeader)) == 0 {
-			http.Error(w, "snapshot replacement requires a candidate revision", http.StatusBadRequest)
-			return
-		}
-	} else if r.URL.Path != "/network/outbound" {
+	if r.URL.Path != "/network/outbound" {
 		http.NotFound(w, r)
-		return
-	} else if len(r.Header.Values(outboundRevisionHeader)) != 0 {
-		http.Error(w, "coordinator metadata requires the snapshot resource", http.StatusBadRequest)
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
 	case http.MethodPut:
+		if len(r.Header.Values("If-Match")) != 0 || len(r.Header.Values("X-Boxlite-Outbound-Revision")) != 0 {
+			http.Error(w, "conditional outbound updates are unsupported", http.StatusBadRequest)
+			return
+		}
 		var policy outboundPolicy
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 		decoder.DisallowUnknownFields()
@@ -165,30 +142,13 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if r.URL.Path == outboundSnapshotPath {
-			candidate, err := requestedOutboundCandidate(r)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			if _, running := p.writes.LoadOrStore(candidate, struct{}{}); running {
-				http.Error(w, "candidate write in progress", http.StatusServiceUnavailable)
-				return
-			}
-			defer p.writes.Delete(candidate)
-		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if r.Context().Err() != nil {
 			http.Error(w, "outbound request canceled", http.StatusServiceUnavailable)
 			return
 		}
-		revision, status, err := revisionForOutboundUpdate(r, p.active.Load().revision)
-		if err != nil {
-			http.Error(w, err.Error(), status)
-			return
-		}
-		if err := p.apply(policy, revision); err != nil {
+		if err := p.apply(policy); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -203,7 +163,6 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("ETag", outboundETag(snapshot.revision))
 	_ = json.NewEncoder(w).Encode(snapshot.policy)
 }
 

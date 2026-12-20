@@ -1,18 +1,18 @@
 //! Persistent mounts of a box, host directories and managed volumes: admission,
 //! then the change.
 //!
-//! Every operation first requires the `native-vmm` experimental opt-in and
-//! the native engine, so an unsupported box is refused before anything is
-//! opened or registered. A change then runs against the lifecycle it is
-//! admitted to: a stopped box only commits a declaration for its next start;
-//! a running one records `Preparing` or `Detaching`, delivers through the shim
-//! and the guest, and commits the confirmation. Queries only read the store,
-//! on the blocking pool: no lifecycle lock, no shim or guest exchange.
-//! Nothing here starts or restarts the box.
+//! Every operation first requires the `native-vmm` experimental opt-in and an
+//! engine that declares run-time mounts, so an unsupported box is refused
+//! before anything is opened or registered. A change then runs against the
+//! lifecycle it is admitted to: a stopped box only commits a declaration for
+//! its next start; a running one records `Preparing` or `Detaching`, delivers
+//! through the shim's `VmHandle` and the guest, and commits the
+//! confirmation. Queries only read the store, on the blocking pool: no
+//! lifecycle lock, no shim or guest exchange. Nothing here starts or restarts
+//! the box.
 
 use std::fs::File;
 use std::future::Future;
-use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -29,8 +29,7 @@ use crate::lock::OwnedLockGuard;
 use crate::portal::interfaces::ContainerInterface;
 use crate::runtime::id::BoxID;
 use crate::runtime::types::BoxStatus;
-use crate::vmm::VmmKind;
-use crate::vmm::controller::mount_control::{MountControlClient, MountRequestId};
+use crate::vmm::{MountRegistration, MountRequestId, VmHandle, VmmError, VmmResult};
 use crate::volumes::LocalVolumeStore;
 
 /// How long one guest mount or detach may take before its outcome is unknown.
@@ -44,8 +43,8 @@ struct Running {
     id: BoxID,
     /// The run every store write must still name.
     run: BoxRun,
-    /// Where the shim takes mount control.
-    control: PathBuf,
+    /// Control of the admitted run's shim. It refuses a shim that is not that run.
+    vm: VmHandle,
     guest: ContainerInterface,
     container_id: String,
     /// The box's lifecycle lock, held until the change ends: no start or stop
@@ -64,23 +63,18 @@ impl Running {
         })
     }
 
-    /// One blocking shim exchange, on the blocking pool.
-    async fn control<T: Send + 'static>(
+    /// One exchange with the shim of the admitted run.
+    async fn control<T>(
         &self,
         step: &'static str,
-        request: impl FnOnce(&MountControlClient) -> io::Result<T> + Send + 'static,
+        request: impl Future<Output = VmmResult<T>>,
     ) -> BoxliteResult<T> {
-        let client = MountControlClient::new(&self.control);
-        tokio::task::spawn_blocking(move || request(&client))
-            .await
-            .map_err(|error| BoxliteError::Internal(format!("{step} task: {error}")))?
-            .map_err(|error| shim_error(step, error))
+        request.await.map_err(|error| shim_error(step, error))
     }
 
     /// Retire the export at the shim. One that is already gone stays gone.
     async fn retire(&self, export: &str) -> BoxliteResult<()> {
-        let export = export.to_owned();
-        self.control("retire the export", move |client| client.remove(&export))
+        self.control("retire the export", self.vm.remove_mount(export))
             .await
     }
 
@@ -109,9 +103,10 @@ impl Running {
     /// The export the shim registered for `request_id`, if any.
     async fn registered_export(&self, request_id: MountRequestId) -> BoxliteResult<Option<String>> {
         let record = self
-            .control("find the registration", move |client| {
-                client.find_registered(request_id)
-            })
+            .control(
+                "find the registration",
+                self.vm.find_registered_mount(request_id),
+            )
             .await?;
         Ok(record.map(|record| record.export))
     }
@@ -425,18 +420,32 @@ fn refusal(error: &BoxliteError) -> bool {
 
 /// A failed shim exchange. Refusals keep their category; everything else is a
 /// transport failure, whose outcome may be unknown.
-fn shim_error(step: &str, error: io::Error) -> BoxliteError {
-    let message = format!("{step}: {error}");
-    match error.raw_os_error() {
-        Some(libc::EBUSY) => BoxliteError::InvalidState(message),
-        Some(libc::EINVAL) => BoxliteError::InvalidArgument(message),
-        Some(libc::ENOSPC) => BoxliteError::ResourceExhausted(message),
-        None => match error.kind() {
-            io::ErrorKind::Unsupported => BoxliteError::Unsupported(message),
-            io::ErrorKind::InvalidInput => BoxliteError::InvalidArgument(message),
-            _ => BoxliteError::Storage(message),
-        },
-        _ => BoxliteError::Storage(message),
+fn shim_error(step: &str, error: VmmError) -> BoxliteError {
+    match error {
+        VmmError::Io(error) => {
+            let message = format!("{step}: {error}");
+            match error.raw_os_error() {
+                Some(libc::EBUSY) => BoxliteError::InvalidState(message),
+                Some(libc::EINVAL) => BoxliteError::InvalidArgument(message),
+                Some(libc::ENOSPC) => BoxliteError::ResourceExhausted(message),
+                _ => BoxliteError::Storage(message),
+            }
+        }
+        // No shim listens at the control socket.
+        VmmError::Unavailable(error) => BoxliteError::Storage(format!("{step}: {error}")),
+        VmmError::Unsupported(reason) => BoxliteError::Unsupported(format!("{step}: {reason}")),
+        VmmError::Runtime(BoxliteError::InvalidArgument(message)) => {
+            BoxliteError::InvalidArgument(format!("{step}: {message}"))
+        }
+        // The admitted run's shim is gone. Nothing reached the one that took its place.
+        VmmError::Runtime(BoxliteError::InvalidState(message)) => {
+            BoxliteError::Stopped(format!("{step}: {message}"))
+        }
+        VmmError::Runtime(BoxliteError::Engine(message)) => {
+            BoxliteError::Storage(format!("{step}: {message}"))
+        }
+        VmmError::Runtime(error) => error,
+        VmmError::Worker(error) => BoxliteError::Internal(format!("{step} task: {error}")),
     }
 }
 
@@ -512,12 +521,13 @@ fn require_disjoint_source(
 
 impl BoxImpl {
     /// Admission shared by every mount operation: the `native-vmm`
-    /// experimental opt-in and the native engine. Neither starts the box.
+    /// experimental opt-in and an engine that mounts at run time. Neither
+    /// starts the box.
     fn require_runtime_mounts(&self) -> BoxliteResult<()> {
         self.runtime
             .experimental_features
             .require(ExperimentalFeature::NativeVmm)?;
-        if self.config.engine_kind != VmmKind::Native {
+        if !VmHandle::engine_capabilities(self.config.engine_kind).hot_mounts {
             return Err(BoxliteError::Unsupported(format!(
                 "runtime directory mounts need the native VMM; box {} runs {:?}",
                 self.id(),
@@ -671,7 +681,7 @@ impl BoxImpl {
             store: self.runtime.box_manager.store().clone(),
             id: self.id().clone(),
             run,
-            control: self.layout.sockets().vmm_sock(),
+            vm: live.vm.clone(),
             _lifecycle: lifecycle,
             guest,
             container_id: self.container_id().to_owned(),
@@ -799,13 +809,17 @@ impl BoxImpl {
             })
         })
         .await?;
+        let registration = MountRegistration {
+            source: request.source.clone(),
+            target: target.clone(),
+            read_only: request.read_only,
+            request_id,
+        };
         let registered = run
-            .control("register the directory", {
-                let (target, source) = (target.clone(), request.source.clone());
-                move |client| {
-                    client.register(source, target, directory, request.read_only, request_id)
-                }
-            })
+            .control(
+                "register the directory",
+                run.vm.register_mount(registration, directory),
+            )
             .await;
         let export = match registered {
             Ok(record) => record.export,
@@ -816,6 +830,7 @@ impl BoxImpl {
                     Ok(Some(export)) => export,
                     // Nothing was registered, so nothing is mounted.
                     Ok(None) => return Err(run.settle(&target, request_id, error)),
+                    Err(stopped @ BoxliteError::Stopped(_)) => return Err(stopped),
                     // The shim cannot say: the entry stays listed for a remove.
                     Err(_) => return Err(error),
                 }
@@ -907,18 +922,22 @@ impl BoxImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::litebox::box_impl::ChildGuard;
     use crate::litebox::mounts::tests::Fixture;
     use crate::litebox::state::{BoxState, BoxStatus};
+    use crate::vmm::VmmKind;
+    use std::io;
     use tonic::transport::Endpoint;
 
     const WORK: &str = "/work";
 
-    /// A change on a running box whose shim and guest are never reached.
-    async fn running(fx: &Fixture, state: &BoxState) -> Running {
-        let endpoint = Endpoint::from_shared("http://127.0.0.1:1")
-            .unwrap()
-            .connect_lazy();
-        Running {
+    async fn running(fx: &Fixture, state: &BoxState) -> (Running, ChildGuard) {
+        let layout = fx.handle().layout.clone();
+        layout.prepare().unwrap();
+        let (child, vm) = crate::vmm::controller::stand_in_shim(&layout, &fx.id, VmmKind::Native);
+        let guest =
+            ContainerInterface::new(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
+        let run = Running {
             store: fx.runtime.box_manager.store().clone(),
             volumes: fx.runtime.local_volume_store.clone(),
             id: fx.id.clone(),
@@ -926,8 +945,8 @@ mod tests {
                 pid: state.pid.expect("the fixture gives a running box a pid"),
                 started_at: state.started_at,
             },
-            control: PathBuf::new(),
-            guest: ContainerInterface::new(endpoint),
+            vm,
+            guest,
             container_id: fx.config.container.id.to_string(),
             _lifecycle: OwnedLockGuard::new_async(
                 fx.runtime
@@ -936,7 +955,8 @@ mod tests {
                     .unwrap(),
             )
             .await,
-        }
+        };
+        (run, ChildGuard(child))
     }
 
     #[tokio::test]
@@ -965,7 +985,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            let run = running(&fx, &state).await;
+            let (run, _shim) = running(&fx, &state).await;
             let refused = run.refused(
                 WORK,
                 request_id,
@@ -1032,7 +1052,7 @@ mod tests {
                 let volumes = &fx.runtime.local_volume_store;
                 let volume = volumes.create(Some("data")).unwrap();
                 let mut state = fx.runtime.box_manager.update_box(&fx.id).unwrap();
-                let run = running(&fx, &state).await;
+                let (run, _shim) = running(&fx, &state).await;
                 let request_id = [9; 16];
                 run.update(|mounts| {
                     mounts.progress.insert(
@@ -1132,5 +1152,56 @@ mod tests {
             Err(BoxliteError::InvalidState(_))
         ));
         assert_eq!(volumes.get(&volume.id).unwrap().id, volume.id);
+    }
+
+    #[test]
+    fn mount_errors_preserve_refusal_and_transport_categories() {
+        let error = |errno| shim_error("register", io::Error::from_raw_os_error(errno).into());
+        assert!(matches!(error(libc::EBUSY), BoxliteError::InvalidState(_)));
+        assert!(matches!(
+            error(libc::EINVAL),
+            BoxliteError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            error(libc::ENOSPC),
+            BoxliteError::ResourceExhausted(_)
+        ));
+        assert!(matches!(error(libc::EACCES), BoxliteError::Storage(_)));
+    }
+
+    #[tokio::test]
+    async fn admission_refuses_unsupported_engines_before_the_source_is_opened() {
+        let mut fx = Fixture::new(BoxStatus::Stopped);
+        let mut request = fx.request();
+        request.source = fx.source.join("missing");
+        fx.config.engine_kind = VmmKind::Libkrun;
+        for refused in [
+            matches!(
+                fx.handle().mount_add(request.clone()).await,
+                Err(BoxliteError::Unsupported(_))
+            ),
+            matches!(
+                fx.handle().mount_remove(Path::new(WORK)).await,
+                Err(BoxliteError::Unsupported(_))
+            ),
+            matches!(
+                fx.handle().mount_list().await,
+                Err(BoxliteError::Unsupported(_))
+            ),
+        ] {
+            assert!(
+                refused,
+                "an engine without run-time mounts refuses the operation"
+            );
+        }
+        // The same request on an engine that mounts at run time opens the
+        // source, and reports the missing directory.
+        fx.config.engine_kind = VmmKind::Native;
+        let error = fx.handle().mount_add(request).await.unwrap_err();
+        assert!(matches!(error, BoxliteError::NotFound(_)), "{error}");
+        assert!(
+            fx.handle().mount_list().await.unwrap().is_empty(),
+            "nothing was saved"
+        );
     }
 }

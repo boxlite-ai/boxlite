@@ -414,6 +414,8 @@ pub struct JsSecret {
     /// Placeholder string visible to the guest.
     pub placeholder: Option<String>,
     /// Required, non-empty header-name to template map.
+    // Route omitted headers through the same map validation as explicit null.
+    #[serde(default)]
     #[napi(ts_type = "Record<string, string>")]
     pub headers: serde_json::Value,
 }

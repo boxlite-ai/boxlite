@@ -12,6 +12,11 @@ use crate::error::{Error, Result};
 /// count also stays well under the 254 xAPIC ids an x86 MP table can list.
 pub(crate) const MAX_VCPUS: u8 = 64;
 
+#[cfg(any(test, target_arch = "x86_64"))]
+pub(crate) fn cpu_mask(count: u8) -> u64 {
+    u64::MAX >> (u64::BITS - u32::from(count))
+}
+
 /// Bytes of the command line the kernel copies, NUL included
 /// (`COMMAND_LINE_SIZE` in `arch/x86/include/asm/setup.h`).
 pub(crate) const MAX_CMDLINE_BYTES: usize = 2048;

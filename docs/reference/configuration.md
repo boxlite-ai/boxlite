@@ -336,11 +336,11 @@ disk_size_gb=100    # At least 100 GiB
 - Copy-on-write (thin provisioned)
 - Deleted when box is removed
 
-### `working_dir: str`
+### `working_dir: str | None`
 
 Working directory for command execution inside the box.
 
-**Default:** `"/root"`
+**Default:** `None`. BoxLite uses the image's `WORKDIR` or `/` if the image specifies none.
 
 **Example:**
 ```python
@@ -349,8 +349,9 @@ working_dir="/home/user/project"
 ```
 
 **Notes:**
-- Directory must exist in the container image
-- Commands execute with this as `$PWD`
+- At container startup, BoxLite creates missing directories as the container user, requesting mode `0755` subject to the umask and filesystem ACLs. Existing permissions and ownership stay unchanged.
+- Startup fails if the user cannot enter the directory or create a missing component. For example, a non-root user can typically create `/tmp/project` but cannot create `/workspace` under a root-owned `0755` directory.
+- A working directory specified for an individual command must already exist.
 
 ### `env: List[Tuple[str, str]]`
 

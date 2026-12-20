@@ -61,7 +61,19 @@ services:
     volumes:
       - rustfs:/data
 
+  # Stands in for the deployed stage's checkpoint archive bucket. -public-host makes
+  # the advertised host match the published port, so clients can read archives back.
+  gcs:
+    image: ${GCS_IMAGE:?}
+    command: ["-scheme", "http", "-port", "4444", "-backend", "filesystem", "-filesystem-root", "/data",
+              "-public-host", "127.0.0.1:${GCS_PORT:-34444}"]
+    ports:
+      - "127.0.0.1:${GCS_PORT:-34444}:4444"
+    volumes:
+      - gcs:/data
+
 volumes:
   postgres:
   registry:
   rustfs:
+  gcs:

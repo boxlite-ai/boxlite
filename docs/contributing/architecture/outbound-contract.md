@@ -1,12 +1,10 @@
 # Outbound connection and replacement contract
 
 This is the shared implementation contract for destination policy, upstream transport, and complete outbound replacement.
-It does not advertise proxy, deny-rule, IPv6, or revision support before the corresponding backend implements and reports that capability.
+It does not advertise proxy, deny-rule or IPv6 support before the corresponding backend implements and reports that capability.
 
 The [design rationale](https://github.com/boxlite-ai/boxlite/issues/2715) explains the foundation.
 [Shared examples](../../../tests/fixtures/outbound/contract-v1.json) supply inputs for each implementation layer.
-
-The Cloud sections describe the contract implemented in [Cloud control #2825](https://github.com/boxlite-ai/boxlite/pull/2825). At the Runtime layer the hosted outbound PUT still forwards an unversioned request to Runner.
 
 ## Connection ownership
 
@@ -35,7 +33,6 @@ The proxy endpoint is not the business destination and cannot substitute for it 
 | Approved candidate | Literal IP that passed candidate checks; a connector must not resolve the business hostname again. |
 | Connection address | Literal socket destination after the applicable NAT mapping; distinct from the policy address. |
 | Port and protocol | Actual business destination port and transport protocol, independent of an upstream proxy's listening port. |
-| Policy revision | Identity of the captured complete policy, when the revision protocol is supported. |
 | Registration revision | Separate identity of the selected proxy registration, when proxy routing is supported; never a credential. |
 
 Ordinary TCP, hostname-inspected TCP, and secrets MITM must use the same selected transport after their applicable checks.
@@ -57,7 +54,6 @@ Configure resolver and transport seams before installing the forwarder. Policy r
 
 Initial unrestricted TCP also installs this boundary; unrestricted UDP delegates to the upstream forwarder.
 Address setup and controlled hostname resolution each use a bounded setup context, including candidate retries and MITM redials.
-The connector carries the captured policy revision; revisioned publication uses the control resources below.
 
 The guest-stack transport tests consume the shared NAT and hostname examples, relay HTTP/TLS bytes to test-owned listeners, and verify refused targets never enter the connector.
 The MITM test uses an isolated test CA in a subprocess so production certificate verification remains active; a wrong upstream certificate must receive no HTTP request.
@@ -71,430 +67,173 @@ An omitted `allow_net` has the existing empty-list meaning; disabled mode reject
 This foundation preserves the current rule grammar and does not increase rule limits or enable IPv6 forwarding.
 
 Configuration contains user policy only.
-Revisions, application status, platform constraints, and proxy authentication material belong outside the public policy object.
+Application status, platform constraints, and proxy authentication material belong outside the public policy object.
+
 The future public proxy reference belongs at `network.outbound.proxy`; a Box selects at most one registration.
 Proxy credentials use a separate host-only channel and do not enter Guest configuration, ordinary Box options, or exports.
 
-| Replacement input | Required behavior |
-| --- | --- |
-| Public Cloud mode/allowlist update | Submit the whole policy, subject to pending-attempt recovery. |
-| Internal versioned request | Use a dedicated snapshot write resource with an expected revision. An unsupported peer rejects the request before application. |
-| Unsupported deny, proxy, or IPv6 input | Reject before application; parsing or retaining a field is not capability delivery. |
-| Omitted future protection while it is active | Reject the incomplete replacement rather than clearing the protection. |
-| Explicit empty deny list | Clears user denies once that feature is supported; does not clear platform constraints. |
-| Explicit null proxy | Clears the user binding once supported; does not bypass destination policy. |
+## Ordinary replacement
 
-Future disabled configurations may retain supported deny or proxy settings, but those settings cannot enable traffic.
-Their omission and clearing rules remain effective while the NIC is disabled.
+Read saved policy through Box details. Cloud reads PostgreSQL through its ID and
+name caches. Local SDKs and Serve read SQLite without starting a VM.
 
-## Revisions and acknowledgements
+For a running Box, send the whole policy via the outbound PUT. Cloud rejects
+`If-Match` and `X-Boxlite-Outbound-Revision` before replay lookup, even when an
+idempotency key matches an earlier request. Runner, Serve, the reference server
+and gvproxy also reject those conditions with HTTP 400.
 
-A revision is an opaque, Box-scoped token; clients compare for equality rather than ordering tokens or interpreting timestamps.
-Existing records receive a documented initial token when revision support is introduced.
-Each successful change receives a fresh token, including restoration after a failed persistence attempt.
+When Cloud submits a replacement, the Runner invokes the same Runtime code as
+Serve and embedded callers. Before sending the PUT, the Runtime transfers the
+lifecycle lock to a task that finishes the local write even if its caller
+disconnects. This guarantee lasts only while the Runtime is running.
 
-One trusted coordinator creates the candidate token once and propagates it unchanged through API, Runner, Runtime, and gvproxy.
-The complete snapshot includes normalized policy and the selected route identity, including a registration revision when applicable.
-Internal metadata does not become an extra field accepted by strict policy decoders.
+Handles recovered from a running Box retain the original PID, Box start time
+and any process fingerprint in the shim PID file. Before contacting the proxy,
+the Runtime compares the Box run with SQLite and checks the live process.
 
-| Boundary | Contract |
-| --- | --- |
-| Public Cloud policy read | Read the saved policy from Box details. |
-| Public Cloud replacement | Submit a whole-policy PUT. A request with `If-Match` or an internal candidate header receives 400 before application. |
-| Runtime conditional replacement | Compare the expected revision with durable policy under the Box operation lock. Require matching, confirmed live and durable snapshots with no unresolved attempt before dispatch. |
-| Trusted Runtime recovery | Verify the current boot identity under the Box operation lock. Compare the expected revision with the observed active revision, which may be pending or uncertain. |
-| Applied acknowledgement | Identify the exact installed candidate; missing, malformed, stale, or mismatched identity is not success. |
-| Live status | Distinguish persisted revision, observed applied revision when available, and an explicit application state. |
-| Old backend | Return unsupported when the dedicated snapshot write resource is unavailable. Keep the versioned request off the legacy PUT path, where an old handler may ignore revision metadata. |
+A missing or mismatched original PID cannot be repaired by refreshing a handle.
+Release stale handles before looking up a restarted Box again.
 
-The conditional cases in this shared contract describe callers that supply an expected revision.
+The [PID decoder](https://github.com/boxlite-ai/boxlite/pull/590) treats a
+missing, blank or nonnumeric fingerprint as absent, including a blank line
+before a capability. Without an original fingerprint, a live matching PID
+and unchanged Box start time cannot exclude PID reuse.
 
-Where a status resource is exposed, use it for application metadata.
-A stored policy or a successful HTTP status alone does not prove that the matching snapshot is live.
-Confirmed application describes the control-plane snapshot; it is not an Internet-connectivity probe.
+As in [exit observation](https://github.com/boxlite-ai/boxlite/pull/3314),
+an original fingerprint must still match the OS even if the PID file changes.
+The watcher can recognize an exit while a replacement lives. Outbound updates
+reject a changed process before reading or writing its policy.
 
-Example: connection A captures `rev-a`, which permits `api.example.com` through direct transport.
-A conditional replacement installs `rev-b`, which permits only `updates.example.com`.
-Later `api.example.com` connections are rejected before dialing, while A retains its original snapshot.
-
-Once `rev-b` is settled, an internal Runner snapshot request with expected revision `rev-a` receives 412 before application.
-
-## Application and recovery
-
-Reuse the Runtime Box operation lock and the Cloud Box row lock. Before dispatch, persist the complete pending candidate, its expected revision and its ownership separately from the last committed policy.
-
-Only the active reservation authorizes dispatch or initiates restoration. Retain superseded reservations as recovery evidence until exact completion or a fence establishes their outcome.
-
-Cloud commits the reservation before reacquiring the Box row lock in a second transaction. Under that lock, verify the exact reservation and assigned Runner before dispatch. Hold the lock through the remote CAS, any readback used to confirm application, and the transaction that writes the policy and revision.
-
-To authorize compensation, read the live predecessor through the assigned Runner under the dispatch lock before sending the CAS. Read the boot identity when the Runner reports it. Missing proof leaves compensation unavailable.
-
-Runtime can admit a trusted recovery write while the observed active snapshot is pending or uncertain. It passes the same expected revision to gvproxy for comparison under the backend lock. Confirm the outcome only after the exact candidate is live and durable.
-
-When Runtime reattaches a surviving gvproxy, observe its active snapshot without reseeding it. When Runtime starts a fresh gvproxy, seed it from Runtime's committed policy and revision. Retain unresolved intent in both cases and reject requests carrying a previous boot identity.
-
-Validate and compile the entire candidate before publishing it for new flows.
-
-### Bridge snapshot publication
-
-The bridge installs its TCP and UDP handlers once, before attaching the guest.
-An atomic pointer publishes the complete immutable policy, filter, dialer, and application state; a TCP flow keeps the snapshot captured at entry, including while resolution is paused.
-The gVisor IPv4 input/forward gate reads the same snapshot before registered endpoint delivery.
-Enabled traffic continues through the existing filter-table chains, including the embedded DNS service.
-
-Disabling publishes a rejecting snapshot before NIC suspension; enabling retains that gate until the NIC has enabled successfully.
-NIC errors retain the disabled gate and mark application uncertain.
-An enabled-to-enabled replacement publishes the compiled snapshot once in confirmed state.
-Policy GET returns 503 while application is pending or uncertain, and successful GET/PUT retain the existing policy JSON shape.
-The separate status resource reports the observed snapshot identity and application state without changing the policy body.
-
-The registered-DNS regression fixture binds native gVisor UDP/TCP endpoints on port 5353 and forwards received DNS messages to a test-owned host listener.
-It exercises endpoint demultiplexing without replacing the global mode gate, and includes a new query on an established TCP DNS connection.
-Controlled NIC pauses separately verify the interval before suspension and the interval after enabling but before policy publication.
-
-### Bridge revision protocol
-
-| Control resource | Contract |
-| --- | --- |
-| `GET /network/outbound` | Existing policy JSON plus a strong ETag; 503 while application is pending or uncertain. |
-| `PUT /network/outbound` | Existing complete policy replacement, optional HTTP `If-Match`; the bridge chooses a fresh revision. |
-| `PUT /network/outbound/snapshot` | Version-required internal replacement; one strong expected revision in `If-Match` and a fresh candidate in `X-Boxlite-Outbound-Revision`. |
-| `GET /network/outbound/status` | Policy, observed `revision`, `application_state`, and capabilities including `revision-v1`; no persistence or Internet-connectivity claim. |
-
-Version-aware clients use the dedicated snapshot resource and never fall back to legacy PUT.
-An old handler may ignore extra headers on its existing resource; a new resource makes unsupported peers reject the operation before application, including after a capability-probe/backend-restart race.
-Coordinator headers on the legacy resource are rejected rather than silently ignored.
-
-For a snapshot initialized as `initial`, this request returns policy JSON with `ETag: "rev-b"` only after NIC suspension succeeds:
-
-```http
-PUT /network/outbound/snapshot
-If-Match: "initial"
-X-Boxlite-Outbound-Revision: rev-b
-Content-Type: application/json
-
-{"mode":"disabled"}
-```
-
-A stale expected revision returns 412 without application.
-Candidate metadata requires a single strong expected token; missing, empty, ambiguous, oversized, reserved, or current candidate identities are rejected.
-Trusted coordinators allocate fresh candidate IDs once and propagate them unchanged; the bridge does not keep a historical ID registry.
-Legacy conditional requests use HTTP strong comparison, including tag lists and wildcard matching.
-
-Startup wire metadata may supply `outbound_revision` to restore an existing identity.
-Without a seed, the bridge generates a fresh 128-bit token for that startup, avoiding an initial-token reset across unseeded restarts.
-Internal identities use 1–128 ASCII letters, digits, hyphens, or underscores; clients treat them as opaque values.
-The public Rust `GvproxyConfig` shape remains unchanged; restoring Runtime-owned revisions belongs to its private bootstrap metadata path.
-
-A matching status revision is not an acknowledgement while `application_state` is `pending` or `uncertain`.
-This capability describes the gvproxy control boundary; Runtime persistence and Cloud/Runner propagation require their own completed implementation and verification.
-
-### Runtime control client
-
-`NetworkBackend::outbound_snapshot` reads the backend's policy identity and installation phase.
-It requires the `revision-v1` capability and rejects invalid tokens, policies, or phases.
-An observed `pending` or `uncertain` phase remains visible to the caller; an identity match alone does not establish completion.
-
-`replace_outbound_snapshot` sends an `OutboundReplacement` to the dedicated snapshot resource.
-The validated operation keeps expected and candidate revisions separate from user policy JSON.
-It returns `Applied` only for HTTP 200 with exactly one matching strong ETag and the complete matching policy response.
-Missing, weak, duplicate, or different acknowledgements produce an error with an uncertain application outcome.
-HTTP 412 returns `PreconditionFailed`, a must-use outcome that does not represent successful application.
-Unsupported backends return an explicit error; the versioned operation never falls back to the existing unconditional setter.
-
-The existing setters and public configuration structs retain their signatures and wire shapes.
-Backends inherit unsupported defaults for the added methods, so an existing custom implementation still compiles.
-These methods verify the Runtime-to-gvproxy control boundary, independently of durable recovery or Cloud/Runner propagation.
-
-### Runtime pending attempts and persistence
-
-Runtime replacement uses the existing Box operation lock, including its disk refresh and VM-handle identity checks.
-Control metadata lives under `outbound_control` in the stored state JSON; public `BoxState` and user policy structs keep their existing fields.
-Records without control metadata use the initial token `initial`.
-Lifecycle state writes preserve both the latest policy and its control metadata, including when a handle holds an older state copy.
-
-Before contacting the backend, Runtime durably records the expected live revision and the complete candidate.
-Only a matching ACK or a matching `confirmed` readback permits policy and revision to be committed together.
-For example, after an ambiguous attempt from `rev-a` to `rev-b`, observing `rev-a` does not clear the pending attempt.
-Observing `rev-b` while pending does not confirm completion either.
-A later mutating operation may finish persistence once `rev-b` and its policy are confirmed; a persisted-policy read performs no such reconciliation.
-
-If Runtime cannot persist an applied candidate supplied by a trusted coordinator, it retains the candidate for reconciliation and reports uncertainty.
-
-Runtime can restore a standalone replacement only after confirming exact application and then failing to persist the candidate locally. The confirmed live predecessor must match the durable snapshot before dispatch. If a capacity fence advances only the revision, its confirmed effective policy and applicable route must still match that predecessor.
-
-Under the Runtime operation lock, compare against the acknowledged candidate revision and restore the predecessor with a fresh revision.
-
-```mermaid
-flowchart LR
-    A[Confirmed application and failed SQLite write] --> B{Standalone write with a matching confirmed predecessor?}
-    B -->|Yes, with policy preserved| C{Can SQLite durably reserve restoration?}
-    C -->|Yes| E[Conditionally apply restoration]
-    C -->|Writer busy| D
-    B -->|Trusted write or missing proof| D[Retain pending intent and report uncertainty]
-```
-
-Runtime checks write syntax and size before reserving a restoration. If it cannot send the previous policy, it keeps the applied candidate's recovery record.
-
-After restoration to `rev-c`, an internal request carrying `If-Match: "rev-a"` still fails its precondition.
-A rejected restoration or failed restoration persistence leaves explicit uncertainty and the durable pending evidence.
-
-An ambiguous timeout never causes an unchecked replay or compensation.
-A newly requested unconditional complete replacement may use the observed revision for a fresh CAS, fencing a queued older request once acknowledged.
-
-`NetworkHandle::outbound_snapshot` reads persisted policy and identity without claiming live confirmation.
-`replace_outbound_snapshot` applies a trusted coordinator's validated candidate and returns the explicit precondition outcome.
-The existing unconditional setter retains its old-backend path only while no versioned control metadata exists.
-A versioned call, or a Box already using versioned state, cannot silently fall back to that path.
-
-Durable-control tests use the real Runtime operation lock and SQLite database with controlled backend replies.
-They cover lost ACKs, pending readback, late requests, competing writers, failed pending writes, fresh restoration identities, stale compensation, and restoration persistence failure.
-These tests exercise the new revision protocol; the existing unversioned setter's compatibility behavior is covered separately.
-
-### Runtime readback and coordinator recovery
-
-`NetworkHandle::outbound_status` compares a durable snapshot with the backend's observed snapshot and installation phase.
-It reports `persisted`, optional `observed`, overall `application_state`, optional `pending_revision`, and optional `observation_error` outside user policy JSON.
-The durable policy, revision, pending attempts, and VM identity come from one SQLite row version.
-Neither this status call nor `outbound_snapshot` acquires the mutating Box operation lock, so reads remain available during a pending update.
-Both calls leave pending records and policy unchanged.
-
-Both calls read committed state through a separate SQLite connection. Status discards a backend reply when its VM run changed or the watcher observed its exit, including before the stop state commits.
+Updating a recovered Box uses its network socket directly. It preserves
+the guest's health status and consecutive failure count.
 
 ```mermaid
 sequenceDiagram
-    participant R as Runtime status
-    participant S as SQLite
+    participant C as Cloud API
+    participant R as Runner
+    participant B as Runtime
     participant G as gvproxy
-    participant W as Exit watcher
-    R->>S: Read committed policy and run A
-    R->>G: Read live policy
-    W->>W: Record exit of run A
-    G-->>R: Return observation
-    R->>W: Check run A under watcher lock
-    W-->>R: Exit known even if stop write is pending
-    Note over R,S: Return uncertain without the live observation
+    participant S as SQLite
+    C->>C: Lock Box row in PostgreSQL
+    C->>R: Replace policy
+    R->>B: update_outbound
+    activate B
+    B->>B: Lock lifecycle and check running Box
+    B->>G: Read installed policy
+    B->>G: Apply replacement
+    alt Applied
+        G-->>B: Success
+    else Missing reply after dispatch
+        B->>G: Read installed policy once
+        G-->>B: Matching mode and ordered allowlist
+    end
+    B->>S: One autocommit UPDATE
+    alt Save confirmed
+        S-->>B: Saved
+    else Save definitely failed and prior rules are writable
+        B->>G: Attempt one restoration
+    else Result unknown
+        B->>B: Report uncertainty without rollback
+    end
+    B->>B: Release lifecycle lock
+    B-->>R: Result
+    deactivate B
+    R-->>C: Result
+    opt Runner confirmed success
+        C->>C: Update Box row
+        alt Statement failed
+            C->>R: Attempt to restore prior saved policy
+        else Statement succeeded
+            C->>C: Commit and invalidate lookups
+        end
+    end
 ```
 
-Revisioned outbound persistence uses short asynchronous retries for SQLite writer contention, with a 100 ms budget per ledger or policy write. The Box operation lock remains held, and cancellation during the wait preserves the last committed record.
+An explicit proxy rejection ends the update. After a lost PUT reply, the client
+checks the installed mode and complete ordered allowlist once. A mismatch,
+unavailable response or failed read stops the update before persistence.
 
-Budget expiry before dispatch rejects an update whose reservation could not be stored. After acknowledgement, a failed policy write follows the existing recovery path, preserving the last durable intent if restoration cannot be reserved. Legacy unversioned writes still handle persistence errors immediately.
+Outbound update preflight and persistence run on blocking workers. Box details
+still refresh the saved policy synchronously. After SQLite reports a busy
+writer, the Runtime closes that connection.
 
-On a recovered running Box, outbound replacement uses the VM's existing network control socket without attaching the guest lifecycle.
+It reads the committed row independently only with a known PID and a prior
+saved override distinct from the request. The run, control evidence and prior
+override must all match to confirm that the write did not take effect.
 
-Overall `confirmed` requires an exact policy/revision match, a confirmed backend phase, and no durable pending attempt.
-A pending backend phase remains `pending`; any mismatch or unresolved attempt is `uncertain`.
+Confirmed non-application or a failure before statement execution permits one
+attempt to restore the previous live policy. Startup rules may exceed the
+64 KiB write limit or use a spelling outside the write grammar. Reading
+installed rules uses a bound derived from trusted startup configuration.
 
-Backend observation has a ten-second bound. The response limit is the larger of 256 KiB and the encoded size bound of the startup allowlist.
+A failed confirmation or ambiguous execution result can leave live and saved
+rules different. A late request or compensation can overwrite another update.
+Do not infer rollback from a timeout or replay a pending write on restart.
 
-Failed observations preserve durable intent and include a diagnostic.
-An unsupported backend returns an explicit unsupported error.
+Cloud invalidates lookup keys after success or an unknown commit. Only confirmed
+rows supply timestamps for admission cache updates. A failed cache delete can
+leave old details visible until the 10-second cache entry expires.
 
-A stopped Box returns uncertainty without starting a VM; a handle from an older VM epoch cannot query through its cached backend.
-A newly acquired running handle can read the existing control socket without booting or attaching the guest.
+### Traffic during a change
 
-After coordinator loss, a surviving backend can report an earlier confirmed candidate even if a newer update is unresolved. Status reports the latest pending revision.
+The bridge publishes immutable policy, filter and dialer state together. The
+input and forward gates cover established traffic and registered DNS sockets.
+Disable closes the gate before suspending the NIC and enable opens it only
+after the NIC is ready.
 
-Recovery verifies that queued successors cannot apply to the earlier candidate. It then settles that candidate and evaluates the caller's precondition.
+While a change is pending or uncertain, GET returns 503. Only the exact
+`outbound policy application is uncertain` response after a NIC failure
+permits a fresh replacement without a known predecessor. The gate stays
+closed until a successful enable.
 
-On a verified fresh VM run, the coordinator drops requests bound to the previous VM and retains untagged records until exact readback resolves them.
+## Backend migration
 
-At 16 outstanding writes, a complete update can reserve one extra revision carrying the current effective policy. Readback of that revision proves earlier requests against its predecessor cannot apply. The requested update can then proceed.
+Rust 0.16.4 callers must migrate to [ordinary updates](../../guides/networking.md#migrating-rust-callers-from-0164).
+Implement `BoxNetworkBackend::update_outbound` and the lower-level
+`NetworkBackend::outbound` and `set_outbound` hooks. Remove implementations
+of the snapshot, status, recovery-status and conditional replacement methods.
 
-Some installed allowlists exceed the 64 KiB gvproxy write limit. In that case the extra revision carries the caller's valid complete policy, allowing the coordinator to replace the large snapshot without sending it back.
+Use the ordinary gvproxy constructors without a revision seed. Replace
+`OutboundRevision`, `OutboundSnapshot`, `OutboundReplacement` and their status
+and outcome types with policy configuration and ordinary operation results.
 
-A retry keeps the reserved revision and checks its own expected revision and ownership before dispatch. Its normalized effective payload, including any applicable route and registration revision, must match the observed or requested payload. Preserve mismatched or stale records until readback or a verified fence establishes their outcome.
+Pause updates before upgrading. Use the revision-aware Runtime to reconcile
+pending attempts against the intended policy. Confirm an installed candidate
+only if recognized and no successor can still take effect.
 
-gvproxy admits one versioned write per candidate revision at a time, including queued writes.
+Verify the saved policy and absence of pending attempts, then drain old
+writers before changing binaries. The next successful save retires settled
+metadata. A reattached Box with pending attempts allows inspection and stop
+but blocks replacement.
 
-Status preserves stored hostname spellings accepted by the startup matcher, including a trailing root dot or a host/port rule. New writes still use the strict replacement grammar. For example, an installed `api.example.com.:443` can be read unchanged and replaced with a valid policy.
+If reconciliation fails, keep the evidence intact. Only proceed with a cold
+start if the last saved policy is acceptable and the old writer has exited.
+The worker can retire pending attempts only when they all identify the same
+valid process and that PID is absent.
 
-An active recovery record may contain multiple candidates or VM metadata. Before downgrading the Runtime, quiesce updates and use the compatible Runtime to settle all pending records.
-
-Recovery acceptance uses real SQLite storage and a real gvproxy instance over its Unix control socket.
-A test-only cancellation point stops the coordinator after a matching backend ACK and before durable commit, then reacquires the Box handle with the backend surviving or restarting.
-The VM and guest session remain test fixtures; this checks the control and persistence boundary, rather than an operating-system process crash or guest-VM boot.
-Run these checks with real dependencies:
-
-```sh
-make test:unit:rust FILTER=outbound_recovery RUST_UNIT_CORE_ARGS='-p boxlite --all-features --lib'
-```
-
-### Runtime bootstrap identity
-
-New and restarted VMs receive the persisted revision alongside their persisted policy.
-Records without control metadata use `initial`.
-An unresolved pending candidate is not replayed at startup: the committed policy and revision seed the backend, and the pending record remains available for reconciliation.
-Reattaching to a surviving backend does not replace its live identity.
-
-The revision travels in a private field of the existing stdin launch message, then in the private JSON object passed to gvproxy.
-`InstanceSpec`, `NetworkBackendSpec`, `GvproxyConfig`, and `BoxState` keep their public fields.
-The existing `GvproxyInstance::from_config` constructor remains available; the explicit revision constructor restores a coordinator-owned identity.
-The shim validates the optional token before starting the backend; absent metadata preserves the legacy launch contract.
-
-The shared `bootstrap-v1.json` example passes through the production launch encoder, shim parser, and gvproxy JSON encoder.
-Real-library tests create gvproxy with a restored revision, verify live readback and conditional replacement, reject a stale replacement, and repeat after backend restart.
-These checks exercise the Rust/Go control boundary without requiring a guest VM.
-
-Run the bootstrap checks with real dependencies, because stub mode cannot link the shim or gvproxy FFI:
-
-```sh
-make test:unit:rust FILTER=outbound_bootstrap RUST_UNIT_CORE_ARGS='-p boxlite-shim --bin boxlite-shim'
-make test:unit:rust FILTER=outbound_bootstrap RUST_UNIT_CORE_ARGS='-p boxlite --all-features --lib'
-```
-
-Install stable TCP and UDP entry points before guest traffic starts, with one shared snapshot reference.
-Enabled-to-enabled replacement publishes that reference once; delayed setup, retries, and MITM upstream sockets retain their flow's captured snapshot.
-
-Disabled mode rejects new flows independently of the empty allowlist.
-A mode gate before IP endpoint demultiplexing also covers registered services such as DNS, which bypass default transport handlers.
-This gate uses the same snapshot and leaves enabled-mode DNS behavior unchanged.
-Packets arriving under disabled mode cannot start new DNS forwarding; work accepted before publication retains established-work semantics.
-
-To disable, publish the candidate with the disabled gate and mark it `pending` before suspending the NIC.
-To enable, keep the previous disabled snapshot and its revision while the NIC enables.
-
-On failure, keep the disabled snapshot and report its revision as `uncertain`. The internal recovery CAS checks that active revision under the backend lock.
-
-Only an exact snapshot and revision with application state `confirmed` can substitute for a matching acknowledgement.
-Compilation failure before publication preserves the previous confirmed snapshot.
-An acknowledgement timeout needs bounded readback because the original request can still apply after an observation of its expected revision.
-
-Cloud reconciles pending work with bounded readback before evaluating a new write. Finalize a confirmed candidate and clear its history only when no unfenced successor can still apply against its revision.
-
-An unresolved attempt blocks conditional reconciliation. If there is no safe dispatch, Cloud returns a conflict. Internal Runner dispatch uses its own expected revision.
-
-An unconditional complete replacement may reserve a fresh candidate against a usable observed live revision even when an unfenced successor blocks settlement. Preserve unresolved earlier reservations, including their full candidates and ownership. Reject the request when restoration needs reconciliation, attempt capacity is exhausted, or live observation is unusable.
-
-A timed-out dispatch can finish after its Cloud row lock has been released. Keep its reservation until exact confirmation or a fence proves it can no longer apply.
-
-A verified replacement boot fences requests scoped to the previous boot.
-
-A different live revision fences a revision-only request only if the expected revision cannot become active again. A surviving backend must retain the successor, and fresh startup must load its confirmed durable snapshot. If the successor exists only in the live backend, fresh startup can restore the previous committed revision.
-
-| Order after Cloud observes `rev-a` and reserves `rev-c` | Required result |
-| --- | --- |
-| `rev-c` wins the CAS against `rev-a` | Confirm and persist `rev-c`. A delayed `rev-b` CAS against `rev-a` is stale. |
-| Delayed `rev-b` wins first | The `rev-c` CAS fails and Cloud returns a conflict without publishing `rev-c`. If `rev-c` meets the fresh-refusal rule below, retire it and retain `rev-b` for reconciliation. |
-
-Cloud can retire a candidate on an explicit comparison refusal only on the first dispatch of a reservation made by that invocation. Under the Box row lock, the coordinator must have verified the reservation and assigned Runner. Require a readable live observation, with neither snapshot nor any pending record identifying the candidate.
-
-Keep the reservation if a previously dispatched candidate is refused or readback is unavailable. Also keep it if status identifies the candidate as persisted, observed, or pending. Retain every earlier attempt that can still apply.
-
-To recover a Cloud publication failure, exit the failed transaction before taking a new primary transaction and row lock. If the COMMIT result is unknown, use a bounded durable read before deciding whether to restore. Keep an already committed candidate.
-
-For revisioned writes, compare the full applicable snapshot: revision, normalized effective policy, and selected route identity with its registration revision when represented. The existing unversioned backend path keeps its policy-only behavior.
-
-| Restoration authority | Required confirmation immediately before dispatch |
-| --- | --- |
-| Standalone Runtime | The confirmed live backend matches Runtime's committed snapshot. |
-| Cloud with a revision-only Runner | Runner's durable and confirmed live snapshots both match Cloud's saved, non-initial predecessor. |
-| Cloud with a boot-aware Runner | Runner's durable and confirmed live snapshots match each other at the expected revision in the required boot. That snapshot supplies the restoration payload. |
-
-Before recording restoration, Cloud verifies separately that its saved predecessor, pending owner, and assigned Runner are unchanged. Commit the restoration intent with a fresh revision and the acknowledged candidate as its expected revision. Retain the acknowledged candidate's reservation and any unfenced successor.
-
-For example, Cloud has saved `rev-a` and its boot-aware Runner confirms `rev-b` immediately before applying `rev-c`. If Cloud still holds `rev-a` under the same reservation after publication fails, restore the payload of `rev-b` using `rev-c` as the expected revision. After exact confirmation and publication, Cloud and Runner hold that payload at the fresh restoration revision.
-
-Reacquire the Box row lock and verify the restoration reservation and assigned Runner before dispatch. Hold the lock through the restore CAS, any confirmation readback, and final persistence. Unavailable durable state, changed ownership, or unconfirmed restoration leaves the result uncertain.
-
-If a timed-out successor wins the CAS against the acknowledged revision, keep its evidence and the acknowledged reservation after the restoration is refused. If the restoration wins, retain the competing record until it is fenced, then settle the restoration with exact live and durable confirmation.
-
-See [Runtime pending attempts and persistence](#runtime-pending-attempts-and-persistence) for local restoration and [Runtime readback](#runtime-readback-and-coordinator-recovery) for retries at capacity.
-
-The crash check covers both a surviving gvproxy and a backend restarted from the prior committed policy.
-
-## Application and recovery timing
-
-The coordinator records durable intent before dispatch. The backend marks NIC transitions pending and publishes an enabled-to-enabled replacement once in confirmed state.
-This sequence follows a Cloud replacement from the coordinator through gvproxy.
+Unknown or conflicting identities, damaged records and live or reused PIDs
+block the operation. Preserve the database and journal files and restore
+only a verified matching backup offline if the record cannot be reconciled.
 
 ```mermaid
 sequenceDiagram
-    participant C as Coordinator
-    participant R as Assigned Runner
-    participant T as Runtime
-    participant S as gvproxy
-    participant N as Guest NIC
-    participant D as Persistence
-    C->>C: Validate complete candidate
-    C->>D: Commit expected revision, complete candidate and owner
-    C->>D: Reacquire Box row lock and verify reservation and Runner
-    Note over C,D: Retain the lock through CAS, readback, and final persistence
-    C->>R: Read predecessor under the dispatch lock
-    R->>T: Read outbound status
-    T->>S: Read active snapshot and application state
-    S-->>T: Observed backend status
-    T-->>R: Persisted and observed policy with boot identity when available
-    R-->>C: Pre-dispatch status
-    Note over C,R: Missing confirmation rules out compensation
-    C->>R: Request replacement with expected revision and boot identity when supported
-    R->>T: Apply through Runtime control
-    T->>S: Compare and replace active snapshot
-    S->>S: Check revision and compile candidate
-    alt Disable
-        S->>S: Publish disabled snapshot as pending
-        S->>N: Suspend NIC
-    else Enable
-        S->>S: Mark NIC transition pending
-        Note over S,N: Keep disabled snapshot during NIC enabling
-        S->>N: Enable NIC
-    else Enabled-to-enabled replacement
-        S->>S: Publish candidate once in confirmed state
-    end
-    alt Mode transition fails
-        Note over C,N: Keep the disabled gate and report its revision as uncertain
-    else Publication or transition succeeds
-        opt Enabling
-            S->>S: Publish enabled candidate after NIC enabling succeeds
-        end
-        alt Exact candidate application confirmed
-            S-->>T: Exact acknowledgement or matching confirmed readback
-            T-->>R: Confirmed application and Runtime persistence
-            R-->>C: Confirmed candidate
-            C->>D: Persist candidate
-            alt Persistence succeeds
-                Note over C,D: Application and persistence confirmed
-            else Publication fails or COMMIT reply is lost
-                C->>D: Read durable state under a fresh primary transaction and lock
-                alt Candidate already committed
-                    Note over C,D: Keep committed candidate
-                else Failed publication with matching owner and confirmed predecessor
-                    Note over C,R: Require the predecessor evidence for this Runner protocol
-                    C->>D: Commit fresh restoration intent and retain predecessor evidence
-                    C->>D: Reacquire row lock and verify restoration and Runner
-                    Note over C,D: Retain the lock through restore, readback, and persistence
-                    C->>R: Restore against the acknowledged revision, with boot identity when supported
-                    R->>T: Apply restoration through Runtime control
-                    T->>S: Compare and apply restoration
-                    C->>D: Finalize after exact restoration confirmation
-                else Required restoration proof is missing
-                    Note over C,D: Preserve uncertainty
-                end
-            end
-        else Application unresolved
-            C->>R: Bounded status read after acknowledgement timeout
-            R-->>C: Expected revision observed through Runtime; application may still be running
-            Note over C,R: Old-revision readback cannot prove rejection while request can still apply
-            Note over C,R: Remain uncertain until request completion or fencing is established
-            Note over C,D: Preserve uncertainty; no blind replay or compensation
-        end
+    participant S as Startup task
+    participant W as Blocking worker
+    participant R as Retry
+    S->>W: Hand off armed context and share of lifecycle lock
+    W->>W: Check pending evidence in SQLite
+    alt Preflight failed
+        W->>W: Record cause and clean up before releasing worker share
+        W-->>S: Return original error
+    else Caller receives ready result
+        W-->>S: Take context while still holding caller share
+        S->>S: Initialize VM and persist state
+        S->>S: Disarm guard only after success
+    else Caller cancels before receipt
+        W-->>S: Ready result retains context and worker share
+        S->>W: Queue discarded result for blocking cleanup
+        Note over W,R: Worker share prevents retry during cleanup
+        W->>W: Save Failed and refresh cache only on success
+        W-->>R: Release last share after cleanup
     end
 ```
-
-## Shared examples and evidence
-
-`tests/fixtures/outbound/contract-v1.json` separates current policy examples from versioned replacement and connection-boundary examples.
-The versioned cases are implementation targets; the fixture file does not enable a backend capability.
-Runtime, Runner, Cloud, and forwarding tests should consume the applicable cases through their real production boundaries.
-
-| Boundary | Required evidence |
-| --- | --- |
-| Destination and transport | Allowed ordinary, hostname, and MITM flows reach the selected connector; rejected targets never reach it. |
-| NAT and controlled DNS | Pre-NAT checks, approved literal dialing, candidate changes, cancellation, and setup budgets retain their contract. |
-| Replacement | Exercise both orders of competing CAS operations and reject a stale restoration. |
-| Cloud ownership | Exercise owner changes before dispatch and a concurrent writer during CAS, readback, and persistence. |
-| Mode transitions | TCP/UDP and registered DNS stay gated during paused NIC transitions and after injected NIC failures; enabled controls still succeed. |
-| Acknowledgement | Missing or mismatched acknowledgement cannot appear as confirmed success. |
-| Recovery | Exercise conditional and trusted recovery admission, delayed application, and both gvproxy restart paths. Compare applicable routes even when rule lists match. |
-| Attempt ownership | Exercise refusal after a first dispatch and after a retry, persistence failure for each owner, and replay of saved capacity attempts with current and stale preconditions. |
-| Compatibility | Existing mode/allowlist clients retain their documented behavior; unsupported extensions and old backends fail explicitly. |

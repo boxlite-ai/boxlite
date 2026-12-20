@@ -22,6 +22,62 @@ use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+// A fingerprinted record must match both the admitted run and the live process.
+fn reconnect_for_cleanup(
+    config: &BoxConfig,
+    layout: &BoxFilesystemLayout,
+    pid: u32,
+) -> BoxliteResult<Option<crate::vmm::VmHandle>> {
+    use crate::vmm::{VmHandle, VmIdentity};
+    let path = layout.pid_file_path();
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let process = crate::util::PidFileReader::at(path).read()?;
+    if process.pid != pid {
+        return Err(BoxliteError::InvalidState("shim PID changed".into()));
+    }
+    if process.start_time.is_none() {
+        return Ok(None);
+    }
+    // A launcher can exit before the watcher commits its status. Keep its
+    // record for stop_run to verify before reaping any detached descendants.
+    let identity = VmIdentity {
+        box_id: config.id.clone(),
+        layout: layout.clone(),
+        engine: config.engine_kind,
+        process,
+    };
+    if crate::util::process_start_time(pid) != process.start_time
+        && crate::util::is_process_alive(pid)
+    {
+        return Err(BoxliteError::InvalidState("shim identity changed".into()));
+    }
+    Ok(Some(VmHandle::new(
+        identity,
+        ShimHandler::from_pid(pid, config.id.clone()),
+    )))
+}
+
+fn stop_unverified(pid: u32, id: &BoxID) {
+    // SIGTERM triggers shim's graceful shutdown handler (Guest.Shutdown RPC)
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::util::is_process_alive(pid) {
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "[boxlite] Shim didn't exit after SIGTERM, force killing: id={id}, pid={pid}"
+            );
+            crate::util::kill_process(pid);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn litebox_from_impl(box_impl: SharedBoxImpl) -> BoxliteResult<LiteBox> {
     // Startup recovery, fresh boot and handle handout share one watcher per run.
     box_impl.watch_running_box()?;
@@ -236,6 +292,41 @@ pub(crate) struct CloneDependency {
 }
 
 impl RuntimeImpl {
+    fn cleanup_handle(
+        &self,
+        config: &BoxConfig,
+        layout: &BoxFilesystemLayout,
+        run: BoxRun,
+    ) -> BoxliteResult<Option<crate::vmm::VmHandle>> {
+        let cached = self
+            .sync_state
+            .read()
+            .unwrap()
+            .active_boxes_by_id
+            .get(&config.id)
+            .and_then(Weak::upgrade);
+        // A missing fingerprint is only a legacy record on first attachment.
+        if let Some(bx) = cached
+            && BoxRun::from_state(&bx.state.read()) == Some(run)
+            && let Some(vm) = bx.live_vm()
+        {
+            vm.verify_for_cleanup(run.pid)?;
+            return Ok(Some(vm));
+        }
+        if let Some(process) = self.watchers.verified_shim(&config.id, run) {
+            let identity = crate::vmm::VmIdentity {
+                box_id: config.id.clone(),
+                layout: layout.clone(),
+                engine: config.engine_kind,
+                process,
+            };
+            let vm = crate::vmm::VmHandle::from_pid(identity);
+            vm.verify_for_cleanup(run.pid)?;
+            return Ok(Some(vm));
+        }
+        reconnect_for_cleanup(config, layout, run.pid)
+    }
+
     // ========================================================================
     // CONSTRUCTION
     // ========================================================================
@@ -544,11 +635,9 @@ impl RuntimeImpl {
         }
 
         loop {
-            // Check DB for existing name — use lookup_box to get full (config, state)
-            // so we can build the LiteBox directly without a second lookup
-            if let Some(ref name) = name {
+            if let Some(name) = &name {
                 let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
-                if let Some((config, state)) = self.box_manager.lookup_box(name)? {
+                if let Some((config, state)) = self.box_manager.box_by_name(name)? {
                     if reuse_existing {
                         let Some(adopted) = self.adopt_existing_box_if_epoch(
                             &options,
@@ -590,17 +679,10 @@ impl RuntimeImpl {
                 )
                 .await
             {
-                // TOCTOU race recovery: lookup_box (line ~268) and add_box are
-                // separate non-atomic operations. Between them, another concurrent
-                // caller can complete the full create path and persist first:
-                //
-                //   Task A: lookup("w") → None     Task B: lookup("w") → None
-                //   Task A: add_box() → Ok         Task B: add_box() → Err (duplicate)
-                //
-                // When reuse_existing=true, recover by re-reading the winner's box.
-                if reuse_existing && let Some(ref name) = name {
+                // A concurrent creator may have claimed this name since the initial lookup.
+                if reuse_existing && let Some(name) = &name {
                     let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
-                    if let Some((config, state)) = self.box_manager.lookup_box(name)? {
+                    if let Some((config, state)) = self.box_manager.box_by_name(name)? {
                         let Some(adopted) = self.adopt_existing_box_if_epoch(
                             &options,
                             config,
@@ -772,30 +854,60 @@ impl RuntimeImpl {
     {
         tracing::trace!(id_or_name = %id_or_name, "RuntimeInnerImpl::get called");
 
+        let parsed_id = BoxID::parse(id_or_name);
+
         loop {
             // Check in-memory cache first (for boxes created but not yet persisted)
-            let observed_epoch = {
+            let (cached_by_name, observed_epoch) = {
                 let sync = self.sync_state.read().unwrap();
 
                 // Try as BoxID first
-                if let Some(box_id) = BoxID::parse(id_or_name)
-                    && let Some(weak) = sync.active_boxes_by_id.get(&box_id)
+                if let Some(box_id) = &parsed_id
+                    && let Some(weak) = sync.active_boxes_by_id.get(box_id)
                     && let Some(strong) = weak.upgrade()
                 {
                     tracing::trace!(box_id = %box_id, "Found box in cache by ID");
                     return Ok(Some(litebox_from_impl(strong)?));
                 }
 
-                // Try as name
-                if let Some(weak) = sync.active_boxes_by_name.get(id_or_name)
-                    && let Some(strong) = weak.upgrade()
+                // Try as name. An exact ID outranks a box merely named like it.
+                let cached = sync
+                    .active_boxes_by_name
+                    .get(id_or_name)
+                    .and_then(|weak| weak.upgrade());
+                if parsed_id.is_none()
+                    && let Some(strong) = cached
                 {
                     tracing::trace!(name = %id_or_name, "Found box in cache by name");
                     return Ok(Some(litebox_from_impl(strong)?));
                 }
-
-                sync.removal_epoch
+                (cached, sync.removal_epoch)
             };
+
+            if let Some(strong) = cached_by_name {
+                // Only reached when `parsed_id` is `Some(box_id)`: the ID missed
+                // the cache but a live box carries it as a name. A persisted box
+                // with that exact ID still wins.
+                let box_id = parsed_id.clone().expect("cached-by-name implies parsed ID");
+                let this = Arc::clone(self);
+                let db_result =
+                    tokio::task::spawn_blocking(move || this.box_manager.box_by_id(&box_id))
+                        .await
+                        .map_err(|e| {
+                            BoxliteError::Internal(format!("spawn_blocking failed: {}", e))
+                        })??;
+
+                if let Some((config, state)) = db_result {
+                    post_lookup().await;
+                    let Some((box_impl, _)) =
+                        self.try_get_or_create_box_impl_if_epoch(config, state, observed_epoch)
+                    else {
+                        continue;
+                    };
+                    return Ok(Some(litebox_from_impl(box_impl)?));
+                }
+                return Ok(Some(litebox_from_impl(strong)?));
+            }
 
             // Fall back to DB lookup (for persisted boxes) - run on blocking thread pool
             let this = Arc::clone(self);
@@ -845,21 +957,43 @@ impl RuntimeImpl {
     /// Checks in-memory cache first (for boxes not yet persisted), then database.
     pub async fn get_info(self: &Arc<Self>, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>> {
         // Check in-memory cache first (for boxes created but not yet persisted)
+        let parsed_id = BoxID::parse(id_or_name);
+        let mut cached_by_name_only = false;
         let cached_box = {
             let sync = self.sync_state.read().unwrap();
 
             // Try as BoxID first
-            if let Some(box_id) = BoxID::parse(id_or_name)
-                && let Some(weak) = sync.active_boxes_by_id.get(&box_id)
-                && let Some(strong) = weak.upgrade()
-            {
-                Some(strong)
-            } else if let Some(weak) = sync.active_boxes_by_name.get(id_or_name) {
-                weak.upgrade()
-            } else {
-                None
+            let by_id = parsed_id
+                .as_ref()
+                .and_then(|box_id| sync.active_boxes_by_id.get(box_id))
+                .and_then(|weak| weak.upgrade());
+            match by_id {
+                Some(strong) => Some(strong),
+                None => {
+                    // An exact ID outranks a box merely named like it.
+                    let cached = sync
+                        .active_boxes_by_name
+                        .get(id_or_name)
+                        .and_then(|weak| weak.upgrade());
+                    cached_by_name_only = cached.is_some();
+                    cached
+                }
             }
         };
+
+        if cached_by_name_only && let Some(box_id) = &parsed_id {
+            let this = Arc::clone(self);
+            let box_id = box_id.clone();
+            let db_result =
+                tokio::task::spawn_blocking(move || this.box_manager.box_by_id(&box_id))
+                    .await
+                    .map_err(|e| {
+                        BoxliteError::Internal(format!("spawn_blocking failed: {}", e))
+                    })??;
+            if let Some((config, state)) = db_result {
+                return Ok(Some(BoxInfo::new(&config, &state)));
+            }
+        }
 
         if let Some(box_impl) = cached_box {
             box_impl.refresh_network_policy()?;
@@ -1017,7 +1151,9 @@ impl RuntimeImpl {
             let box_id = box_impl.id().to_string();
             async move {
                 let result = if let Some(duration) = timeout_duration {
-                    tokio::time::timeout(duration, box_impl.stop()).await
+                    let deadline = tokio::time::Instant::now() + duration;
+                    tokio::time::timeout_at(deadline, box_impl.stop_with_deadline(Some(deadline)))
+                        .await
                 } else {
                     // Infinite timeout
                     Ok(box_impl.stop().await)
@@ -1137,7 +1273,13 @@ impl RuntimeImpl {
                 continue;
             };
             let pid = run.pid;
-            if self.watchers.exit_observed(&config.id, run) || !crate::util::is_process_alive(pid) {
+            if self.watchers.exit_observed(&config.id, run) {
+                // The watcher owns this wait status and preserves the released PID marker.
+                continue;
+            }
+            if !crate::util::is_process_alive(pid)
+                && self.watchers.verified_shim(&config.id, run).is_none()
+            {
                 continue;
             }
 
@@ -1146,33 +1288,25 @@ impl RuntimeImpl {
                 config.id
             );
 
-            // SIGTERM triggers shim's graceful shutdown handler (Guest.Shutdown RPC)
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-
-            // Wait for shim to finish graceful shutdown (3s guest RPC + margin)
-            let start = std::time::Instant::now();
-            let timeout = std::time::Duration::from_secs(5);
-            loop {
-                if !crate::util::is_process_alive(pid) {
-                    break;
-                }
-                if start.elapsed() > timeout {
-                    eprintln!(
-                        "[boxlite] Shim didn't exit after SIGTERM, force killing: id={}, pid={pid}",
-                        config.id
-                    );
-                    crate::util::kill_process(pid);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-
             let box_layout = self
                 .layout
                 .box_layout(config.id.as_str(), false)
                 .expect("box_layout is infallible");
+
+            let stop = self
+                .cleanup_handle(&config, &box_layout, run)
+                .and_then(|vm| match vm {
+                    Some(vm) => vm.stop_with_timeout(std::time::Duration::from_secs(5)),
+                    None => {
+                        stop_unverified(pid, &config.id);
+                        Ok(())
+                    }
+                });
+            if let Err(error) = stop {
+                self.sync_cleanup_pending.store(true, Ordering::Release);
+                tracing::warn!(%error, box_id = %config.id, "Sync shutdown deferred");
+                continue;
+            }
 
             // The third way a box dies, and it must report the exit code like the
             // other two. `stop()` records it, and so does the live watcher — but
@@ -1200,24 +1334,33 @@ impl RuntimeImpl {
     ///
     /// Checks in-memory cache first (for boxes not yet persisted), then database.
     fn resolve_id(&self, id_or_name: &str) -> BoxliteResult<BoxID> {
+        let parsed_id = BoxID::parse(id_or_name);
         // Check in-memory cache first
-        {
+        let cached_by_name = {
             let sync = self.sync_state.read().unwrap();
 
             // Try as BoxID first
-            if let Some(box_id) = BoxID::parse(id_or_name)
-                && let Some(weak) = sync.active_boxes_by_id.get(&box_id)
+            if let Some(box_id) = &parsed_id
+                && let Some(weak) = sync.active_boxes_by_id.get(box_id)
                 && weak.upgrade().is_some()
             {
-                return Ok(box_id);
+                return Ok(box_id.clone());
             }
 
-            // Try as name
-            if let Some(weak) = sync.active_boxes_by_name.get(id_or_name)
-                && let Some(strong) = weak.upgrade()
-            {
-                return Ok(strong.id().clone());
+            // Try as name. An exact ID outranks a box merely named like it.
+            sync.active_boxes_by_name
+                .get(id_or_name)
+                .and_then(|weak| weak.upgrade())
+        };
+
+        if let Some(strong) = cached_by_name {
+            if let Some(box_id) = &parsed_id {
+                // Outside the lock: the DB lookup must not run under `sync_state`.
+                if self.box_manager.has_box(box_id)? {
+                    return Ok(box_id.clone());
+                }
             }
+            return Ok(strong.id().clone());
         }
 
         // Fall back to DB lookup
@@ -1526,6 +1669,16 @@ impl RuntimeImpl {
         let mut state = state;
         if state.status.is_active() || state.pid.is_some() {
             if force {
+                // An identity refusal must leave the running box's handles usable.
+                let run = BoxRun::from_state(&state);
+                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
+                let verified = if let Some(run) = run.filter(|_| observed.is_none()) {
+                    let layout = self.layout.box_layout(id.as_str(), false)?;
+                    self.cleanup_handle(&config, &layout, run)?
+                } else {
+                    None
+                };
+
                 // Evict cached handle/token and cancel in-flight exec waiters before
                 // tearing down the VM/shim so transport/Wait failures observe shutdown
                 // cancellation without leaving a cancelled parent token or stale cache
@@ -1549,15 +1702,18 @@ impl RuntimeImpl {
                 // detached box's inner pid-ns tree (inner bwrap + shim + VM) —
                 // which a single-pid kill misses, since #851 stopped tying
                 // detached boxes to the launcher's lifetime.
-                let run = BoxRun::from_state(&state);
-                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
                 let stopped = if observed.is_some() {
                     crate::jailer::reap_box(id);
                     true
                 } else if let Some(pid) = state.pid {
                     tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
-                    let mut handler = ShimHandler::from_pid(pid, config.id.clone());
-                    handler.stop().is_ok()
+                    if let Some(vm) = verified {
+                        vm.stop_with_timeout(std::time::Duration::from_secs(2))?;
+                        true
+                    } else {
+                        let mut handler = ShimHandler::from_pid(pid, config.id.clone());
+                        handler.stop().is_ok()
+                    }
                 } else {
                     false
                 };
@@ -2597,6 +2753,7 @@ impl Drop for RuntimeImpl {
 
 #[cfg(test)]
 mod tests {
+    mod vm_cleanup;
     mod watcher_recovery;
 
     use super::*;
@@ -2738,6 +2895,64 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("cpus {cpus:?} must be accepted: {error}"));
         }
+    }
+
+    fn seed_box_with_c4_prefix(runtime: &RuntimeImpl) {
+        let id = BoxID::parse("c4abcdefghij").unwrap();
+        let config = BoxConfig {
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+            id,
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::parse(&"a".repeat(ContainerID::FULL_LENGTH)).unwrap(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: Default::default(),
+        };
+        runtime
+            .box_manager
+            .add_box(&config, &BoxState::new())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_or_create_allows_name_matching_id_prefix() {
+        let (runtime, _dir) = create_test_runtime();
+        seed_box_with_c4_prefix(&runtime);
+        let (named, created) = runtime
+            .get_or_create(BoxOptions::default(), Some("c4".into()))
+            .await
+            .unwrap();
+        assert!(created, "adopted ID {} by prefix", named.id());
+        assert_eq!(named.name(), Some("c4"));
+
+        let (reused, created) = runtime
+            .get_or_create(BoxOptions::default(), Some("c4".into()))
+            .await
+            .unwrap();
+        assert!(!created);
+        assert_eq!(reused.id(), named.id());
+        assert!(matches!(
+            runtime.create(BoxOptions::default(), Some("c4".into())).await,
+            Err(BoxliteError::InvalidArgument(message)) if message == "box with name 'c4' already exists"
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_or_create_preserves_persist_error_for_name_matching_id_prefix() {
+        let (runtime, _dir) = create_test_runtime();
+        seed_box_with_c4_prefix(&runtime);
+        let options = BoxOptions {
+            volumes: vec![VolumeSpec::managed_volume("missing", "/data")],
+            ..Default::default()
+        };
+        let error = runtime
+            .get_or_create(options, Some("c4".into()))
+            .await
+            .err()
+            .expect("ID prefix adoption hid a missing volume");
+        assert!(matches!(error, BoxliteError::NotFound(message) if message == "volume missing"));
     }
 
     /// Reuse ignores general options, cpus included. A box persisted with more
@@ -4819,6 +5034,48 @@ mod tests {
             value["options"][field] = serde_json::Value::Null;
             serde_json::from_value::<BoxConfig>(value.clone()).unwrap();
         }
+    }
+
+    /// A box whose *name* equals another box's ID must not shadow a lookup by
+    /// that exact ID.
+    #[tokio::test]
+    async fn persisted_exact_id_takes_precedence_over_cached_box_name() {
+        let (runtime, _dir) = create_test_runtime();
+        let box_a = runtime.create(BoxOptions::default(), None).await.unwrap();
+        let box_a_id = box_a.id().clone();
+        drop(box_a);
+
+        let box_b = runtime
+            .create(BoxOptions::default(), Some(box_a_id.to_string()))
+            .await
+            .unwrap();
+        let box_b_id = box_b.id().clone();
+
+        assert_eq!(
+            runtime
+                .get_info(box_a_id.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            box_a_id
+        );
+        let fetched = runtime.get(box_a_id.as_str()).await.unwrap().unwrap();
+        assert_eq!(fetched.id(), &box_a_id);
+        drop(fetched);
+
+        runtime.remove(box_a_id.as_str(), true).unwrap();
+        assert!(
+            !runtime.box_manager.has_box(&box_a_id).unwrap(),
+            "remove must target box A"
+        );
+        assert!(runtime.box_manager.has_box(&box_b_id).unwrap());
+        let now_b = runtime
+            .get(box_a_id.as_str())
+            .await
+            .unwrap()
+            .expect("name falls through to the live box B");
+        assert_eq!(now_b.id(), &box_b_id);
     }
 }
 

@@ -116,6 +116,15 @@ const activityHeaders = { 'X-BoxLite-Source': 'dashboard' }
 class ReauthenticationStartError extends BoxliteError {}
 
 export class ApiClient {
+  public async getOrganizationReferralCount(organizationId: string, signal?: AbortSignal): Promise<number> {
+    const { data } = await this.http.get<{ count: number }>(
+      `/organizations/${encodeURIComponent(organizationId)}/referrals/count`,
+      { ...this.v1Config(), signal },
+    )
+    if (!Number.isSafeInteger(data?.count) || data.count < 0) throw new BoxliteError('Invalid referral count')
+    return data.count
+  }
+
   public async claimCoupon(
     organizationId: string,
     claim: { eventId: string; couponCode: string },

@@ -12,10 +12,7 @@ use crate::portal::interfaces::ContainerRootfsInitConfig;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{MountSpec, VolumeSpec};
 use crate::runtime::rt_impl::SharedRuntimeImpl;
-use crate::vmm::{
-    PreparedKernel,
-    controller::{SharedVmmHandler, VmmHandler},
-};
+use crate::vmm::{PreparedKernel, VmHandle};
 use crate::volumes::{ContainerMount, GuestVolumeManager, VolumeShare, classify_volume_share};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::io;
@@ -364,7 +361,7 @@ pub struct PreparedBootAssets {
 /// RAII guard for cleanup on initialization failure.
 ///
 /// On drop (when armed):
-///   1. stops the VM handler if started,
+///   1. stops the VM this start created, if one was started,
 ///   2. preserves on-disk diagnostic files (intentional — line 201 comment),
 ///   3. marks the box as `Failed` with `error_reason` so the record survives
 ///      for retry/inspection (canonical pattern: Daytona ERROR, Kata startVM
@@ -378,7 +375,9 @@ pub struct CleanupGuard {
     runtime: SharedRuntimeImpl,
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
-    handler: Option<SharedVmmHandler>,
+    /// The VM this start created. Only a new VM is rolled back: an adopted
+    /// `Running` box disarms the guard before it touches the existing VM.
+    vm: Option<VmHandle>,
     box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
     resolved_image: Option<crate::images::ResolvedImage>,
     armed: bool,
@@ -395,7 +394,7 @@ impl CleanupGuard {
             runtime,
             box_id,
             layout: None,
-            handler: None,
+            vm: None,
             box_state: None,
             resolved_image: None,
             armed: true,
@@ -417,9 +416,9 @@ impl CleanupGuard {
         self.layout = Some(layout);
     }
 
-    /// Register handler for cleanup on failure.
-    pub fn set_handler(&mut self, handler: Box<dyn VmmHandler>) {
-        self.handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
+    /// Register the VM for cleanup on failure.
+    pub fn set_vm(&mut self, vm: VmHandle) {
+        self.vm = Some(vm);
     }
 
     /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
@@ -436,16 +435,14 @@ impl CleanupGuard {
         self.resolved_image = resolved_image;
     }
 
-    /// Hand the live state its controller while retaining rollback authority.
-    pub fn handler(&self) -> Option<SharedVmmHandler> {
-        self.handler.clone()
+    /// The VM this start created, while the guard still holds rollback authority.
+    pub fn vm(&self) -> Option<&VmHandle> {
+        self.vm.as_ref()
     }
 
-    /// Get the PID of the VM subprocess, if a handler is registered.
-    pub fn handler_pid(&self) -> Option<u32> {
-        self.handler
-            .as_ref()
-            .map(|h| h.lock().unwrap_or_else(|e| e.into_inner()).pid())
+    /// Get the PID of the VM subprocess, if one is registered.
+    pub fn vm_pid(&self) -> Option<u32> {
+        self.vm.as_ref().map(VmHandle::pid)
     }
 
     /// Disarm the guard (call on success).
@@ -469,11 +466,11 @@ impl Drop for CleanupGuard {
 
         tracing::warn!(box_id = %self.box_id, reason = %reason, "Box initialization failed, cleaning up");
 
-        // Stop handler if started
-        if let Some(handler) = &self.handler
-            && let Err(e) = handler.lock().unwrap_or_else(|e| e.into_inner()).stop()
+        // Stop the VM this start created
+        if let Some(vm) = &self.vm
+            && let Err(e) = vm.rollback_start()
         {
-            tracing::warn!("Failed to stop handler during cleanup: {}", e);
+            tracing::warn!("Failed to stop VM during cleanup: {}", e);
         }
 
         // DON'T cleanup filesystem - preserve diagnostic files for debugging
@@ -535,7 +532,6 @@ impl Drop for CleanupGuard {
 /// Tasks read from config/runtime and write to Option fields.
 pub struct InitPipelineContext {
     pub outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
-    pub outbound_revision: Option<crate::net::OutboundRevision>,
     pub config: BoxConfig,
     pub runtime: SharedRuntimeImpl,
     pub guard: CleanupGuard,
@@ -544,6 +540,7 @@ pub struct InitPipelineContext {
     pub never_started: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
+    pub verified_shim: Option<crate::util::PidRecord>,
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
@@ -567,6 +564,8 @@ pub struct InitPipelineContext {
     pub declared: Option<crate::db::Mounts>,
     /// The mounts a new VM confirmed at start, published with its live state.
     pub confirmed: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
+    /// Bound before VM start and consumed by the guest-connect task.
+    pub ready_listener: Option<tokio::net::UnixListener>,
     pub guest_session: Option<GuestSession>,
     /// The box's one network backend (set by vmm_spawn on first start/restart, or
     /// by vmm_attach on reattach; moved into LiveState for runtime control).
@@ -593,13 +592,13 @@ impl InitPipelineContext {
         let guard = CleanupGuard::new(runtime.clone(), config.id.clone());
         Self {
             outbound_policy: None,
-            outbound_revision: None,
             config,
             runtime,
             guard,
             reuse_rootfs,
             never_started: false,
             skip_guest_wait,
+            verified_shim: None,
             layout: None,
             boot_assets: None,
             container_image_config: None,
@@ -612,6 +611,7 @@ impl InitPipelineContext {
             container_mounts: None,
             declared: None,
             confirmed: std::collections::BTreeMap::new(),
+            ready_listener: None,
             guest_session: None,
             network_backend: None,
             published_ports: None,

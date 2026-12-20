@@ -202,23 +202,58 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-The first-visit welcome dialog offers an unchecked PostHog opt-in beside the Terms of Service and Privacy Policy notice. Checking it saves the account's grant and unchecking it withdraws the grant, as the Privacy Preferences switch in Settings does.
+Usage analytics is on by default. Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change it. Each choice covers the signed-in account and organizations it created.
 
-Collection starts after an explicit grant. Earlier visits and interactions are discarded.
+| Switch                                   | Default | Off saves                                                         | On saves                              |
+| ---------------------------------------- | ------- | ----------------------------------------------------------------- | ------------------------------------- |
+| **Usage analytics**                      | On      | `allowed=false`: no PostHog events, no Tag Manager, no recordings | Clears the choice back to the default |
+| **Session recordings and error reports** | Off     | Clears the choice back to the default                             | A grant (`allowed=true`)              |
 
-Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change **Product analytics**. Each choice covers the signed-in account and organizations it created. A member’s interaction also requires the organization creator’s grant. The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
+A member's "off" or the organization creator's "off" stops collection (see the [API contract](../api/README.md#querying-activity-in-posthog)).
+
+#### Joining boxlite.ai visits
+
+boxlite.ai links into the Console with `#bl_ph=<anonymous ID>` once a visitor accepts statistics. Before sign-in, the Console keeps a valid ID for the tab and strips it from the URL, leaving any `bl_referrer` for signup attribution. It keeps the ID only when the referrer is the Console's parent domain, so links from email, other sites or tenant previews can't plant one.
+
+The Console's posthog-js uses the website's project key and `localStorage` persistence. It sets no cookie, because tenant previews on other boxlite.ai subdomains could read a shared one. It stays opted out until the account's choice loads.
+
+| Choice | Console behavior |
+| --- | --- |
+| None or granted | Opts in, calls `identify(sub, {email})`, then `alias(<website ID>)`, merging the website visits into the person |
+| "Off" | Opts out, never identifies and drops the website ID; website visits stay anonymous |
+
+Server events use the same OIDC subject as their distinct ID, so they join that person. Logout calls `posthog.reset()`, so the next sign-in starts from a new anonymous ID.
+
+Only `$identify`, `$create_alias` and `$groupidentify` pass `before_send`. They keep route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
+
+Requests go through the API's first-party `/ph-proxy` (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
+
+The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
 Console analytics sends up to two requests at once and holds up to 16 additional events in memory during rapid interaction. Each queued event keeps its original page and occurrence time. A full queue drops new events. A consent change, an account or organization switch, or leaving the Console clears unsent events.
 
 The Dashboard uses the last confirmed consent while a preference is saving. If the save fails, the preference control shows an error. Once the API confirms a withdrawal, collection stops across the account’s organizations in the Console.
 
-See the [Settings switch](review-assets/product-analytics/settings.png).
+#### Google Tag Manager
+
+When `/config` returns `googleTagManagerId`, the Console loads that container once usage analytics is on. It first pushes Google Consent Mode defaults to `dataLayer`:
+
+| Visitor                                          | Google consent defaults       |
+| ------------------------------------------------ | ----------------------------- |
+| Global Privacy Control on                        | Everything denied             |
+| EEA, UK, Switzerland, Brazil, Crown dependencies | Everything denied             |
+| Canada                                           | Analytics granted, ads denied |
+| Everywhere else                                  | Everything granted            |
+
+Google receives `page_location` as the route template plus `utm_*` parameters, such as `/dashboard/boxes/:boxId?utm_source=x`, and only the referrer's origin. Each route change pushes `console_page_view` with that URL.
+
+Turning usage analytics off pushes an all-denied consent update. Turning it back on takes effect on the next page load.
 
 #### Session recordings and error reports
 
-The same grant covers masked session recordings and unhandled browser errors. The notice is version 2, so a grant saved under version 1 is asked again; a saved refusal still applies.
+Masked session recordings and unhandled browser errors need the **Session recordings and error reports** grant from both the member and the organization creator. The notice is version 2, so a grant saved under version 1 counts as no choice; a saved refusal still applies.
 
-Recording starts only after the API confirms the scoped grant, not on the pending checkbox. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+Recording starts only after the API confirms the scoped grant, not on the pending switch. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
 
 A recording keeps page layout and element attributes:
 
@@ -1795,24 +1830,12 @@ before the session selection rollout. Storage failure keeps a retry action on th
 
 ### Referral links
 
-Organization owners can copy their link from **Organization → General** when
-Billing is configured. The Console reads the organization's code from Billing
-and builds the link on the current Console origin with `referral-code`.
-The copy button copies the full URL, including any part hidden by truncation.
-
-The Console carries `referral-code` through the sign-in return path and checks the
-account before loading organizations. The first account check and any required
-Turnstile registration send `X-BoxLite-Referral-Code`. Commerce resolves the code
-and the API records the inviter on the new user's default organization.
-The Console clears the parameter once the account is confirmed. A temporary
-lookup failure keeps the link available to retry. A rejected code offers a
-choice to continue without the referral.
-
-Referral links include `utm_medium=referral`, `utm_campaign=ambassador-program`,
-and the lowercase code as `utm_content`. Selecting X, YouTube, Discord, LinkedIn,
-Threads, Telegram, or Reddit puts the channel in `utm_source`. The default
-BoxLite choice omits `utm_source`. The channel buttons collapse into a dropdown
-when the link column is narrow.
+In **Organization → General**, the organization's policy determines whether
+the Console shows a referral link and how it generates the link.
+If a link appears, you can choose a sharing channel and copy the full URL.
+The total below the link counts organizations that signed up through your
+organization's referrals. If the total fails to load, you can retry it and
+still copy the link.
 
 ### Local organization review
 

@@ -358,10 +358,8 @@ fn build_path_access(
     }
 
     // User volumes. Directories are shared directly, so grant the VMM access.
-    // Single files are staged under shared_dir (granted above), so they need no
-    // grant here — this also keeps the file's host siblings out of the sandbox.
-    // A managed volume names no host path, so there is nothing to grant; the
-    // local runtime rejects one before boot anyway (`resolve_user_volumes`).
+    // Single files use the system share or a separate staging grant. Never
+    // grant their source directory. Managed grants also come from volume_access.
     for vol in volumes {
         if vol.managed_volume.is_some() && !vol.has_cloud_compat_marker() {
             continue;
@@ -385,11 +383,7 @@ fn build_path_access(
         }
     }
 
-    // Bind mounts from `BoxOptions::mounts`, by the same rules as the user
-    // volumes above: a directory is shared directly(TODO), so the VMM needs
-    // access to it; a single file is staged under shared_dir(TODO), which is
-    // already granted, so its host siblings stay out of the sandbox. A volume
-    // mount names no host path, and the local runtime refuses one before boot.
+    // Typed binds follow the same directory-only rule as user volumes.
     for mount in mounts {
         if mount.mount_type != MountType::Bind {
             continue;
@@ -424,11 +418,13 @@ fn build_path_access(
     Ok(paths)
 }
 
-fn system_ca_paths() -> [PathBuf; 5] {
+fn system_ca_paths() -> [PathBuf; 6] {
     // Directory mounts already expose their bundles. Binding those files again
     // fails with bwrap 0.12+ when the directory supplied a symlink destination.
     [
         PathBuf::from("/etc/ssl/certs"),
+        // NixOS links the bundle outside /etc/ssl/certs via /etc/static.
+        PathBuf::from("/etc/static/ssl/certs/ca-certificates.crt"),
         PathBuf::from("/etc/pki/tls/certs"),
         PathBuf::from("/etc/ca-certificates"),
         PathBuf::from("/etc/ssl/cert.pem"),
@@ -1138,7 +1134,7 @@ mod tests {
         // Arch uses a relative link; RHEL uses an absolute link to the extracted
         // bundle. Also cover regular files and a symlinked source directory.
         let mut failures = Vec::new();
-        for layout in ["regular", "arch", "rhel", "directory-link"] {
+        for layout in ["regular", "arch", "rhel", "nixos", "directory-link"] {
             let dir = tempdir().unwrap();
             let certs = dir.path().join(if layout == "rhel" {
                 "etc/pki/tls/certs"
@@ -1159,6 +1155,7 @@ mod tests {
                 "ca-certificates.crt"
             });
             let target = match layout {
+                "nixos" => dir.path().join("etc/static/ssl/certs/ca-certificates.crt"),
                 "arch" => dir
                     .path()
                     .join("etc/ca-certificates/extracted/tls-ca-bundle.pem"),
@@ -1179,7 +1176,7 @@ mod tests {
                     &bundle,
                 )
                 .unwrap();
-            } else if layout == "rhel" {
+            } else if matches!(layout, "rhel" | "nixos") {
                 std::os::unix::fs::symlink(&target, &bundle).unwrap();
             }
 
@@ -1493,8 +1490,7 @@ mod tests {
 
         let paths = build_path_access(&layout, &volumes, &[]).unwrap();
 
-        // A single file is staged under shared_dir, so it must not widen path
-        // access to the file or its parent (which would expose host siblings).
+        // Granting the source parent would expose host siblings.
         assert!(
             paths.iter().all(|p| p.path != file && p.path != parent),
             "single-file volume must not grant its host file or parent dir"
