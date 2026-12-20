@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"strings"
@@ -19,10 +20,14 @@ import (
 
 var execManager = boxlite.NewExecManager()
 
+// lookupRunner is how a handler reaches the runner. A test swaps it to
+// drive a refusal through a handler without a live instance.
+var lookupRunner = func() (*runner.Runner, error) { return runner.GetInstance(nil) }
+
 var getExecutionBox = func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
-	r, err := runner.GetInstance(nil)
+	r, err := lookupRunner()
 	if err != nil {
-		return nil, err
+		return nil, runnerLookupError{err}
 	}
 	return r.Boxlite.GetBox(ctx.Request.Context(), boxID)
 }
@@ -145,6 +150,7 @@ const (
 func BoxliteExec(ctx *gin.Context) {
 	var req ExecRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
+		logExecStartRefused(ctx.Request.Context(), ctx.Param("boxId"), "decode", http.StatusBadRequest, "invalid_request")
 		respondError(ctx, http.StatusBadRequest, fmt.Sprintf("invalid request: %s", err), "InvalidArgumentError", "invalid_argument")
 		return
 	}
@@ -157,12 +163,17 @@ func BoxliteExec(ctx *gin.Context) {
 	boxID := ctx.Param("boxId")
 	bx, err := lookupExecutionBox(ctx, boxID)
 	if err != nil {
-		respondExecError(ctx, err)
+		class := classifyExecError(err)
+		logExecStartRefused(ctx.Request.Context(), boxID, execLookupStage(err), class.status, class.code)
+		writeExecError(ctx, err, class)
 		return
 	}
 	execId, err := startAsyncExec(ctx.Request.Context(), bx, boxID, startOptionsFrom(req))
 	if err != nil {
-		respondExecError(ctx, fmt.Errorf("exec failed: %w", err))
+		err = fmt.Errorf("exec failed: %w", err)
+		class := classifyExecError(err)
+		logExecStartRefused(ctx.Request.Context(), boxID, "start", class.status, class.code)
+		writeExecError(ctx, err, class)
 		return
 	}
 
@@ -289,6 +300,35 @@ func startOptionsFrom(req ExecRequest) boxlite.StartOptions {
 		startOpts.Timeout = time.Duration(*req.TimeoutSeconds * float64(time.Second))
 	}
 	return startOpts
+}
+
+// runnerLookupError says the runner lookup itself failed, before any Box was
+// asked for, so a refused start can name the stage. It keeps the cause's
+// text, which the error response repeats.
+type runnerLookupError struct{ cause error }
+
+func (e runnerLookupError) Error() string { return e.cause.Error() }
+
+func (e runnerLookupError) Unwrap() error { return e.cause }
+
+// execLookupStage names the lookup a refused start failed at.
+func execLookupStage(err error) string {
+	var lookupErr runnerLookupError
+	if errors.As(err, &lookupErr) {
+		return "runner"
+	}
+	return "box_lookup"
+}
+
+// logExecStartRefused records why POST /exec created no execution. stage is
+// where the handler gave up and reason a fixed word. The line carries no
+// error text at any status: a start failure reports what the guest said,
+// which can quote an environment value or container init output. ctx is the
+// request context, which carries the trace: a gin.Context hides its values
+// from context.Context callers unless ContextWithFallback is on.
+func logExecStartRefused(ctx context.Context, boxId, stage string, status int, reason string) {
+	slog.WarnContext(ctx, "boxlite exec start refused",
+		"boxId", boxId, "stage", stage, "status", status, "reason", reason)
 }
 
 // allowedExecSignals is the whitelist of POSIX signal numbers callers may
