@@ -419,7 +419,12 @@ async fn ssh_local_connect_enable_and_restart() {
     // Fail after generating the first key: no incomplete directory is published.
     let bin = tempfile::tempdir().unwrap();
     let keygen = bin.path().join("ssh-keygen");
-    std::fs::write(&keygen, "#!/bin/sh\nfor arg do :; done\ncase \"$arg\" in */host_key) exit 1;; esac\nexec /usr/bin/ssh-keygen \"$@\"\n").unwrap();
+    // This directory is first on PATH; take the real ssh-keygen from the rest of it.
+    std::fs::write(
+        &keygen,
+        "#!/bin/sh\nfor arg do :; done\ncase \"$arg\" in */host_key) exit 1;; esac\nreal=$(PATH=${PATH#*:} command -v ssh-keygen)\nexec \"$real\" \"$@\"\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&keygen, std::fs::Permissions::from_mode(0o700)).unwrap();
     let failed = ctx
         .new_cmd()

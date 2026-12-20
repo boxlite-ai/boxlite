@@ -790,10 +790,19 @@ function cliUnitTests(runner: 'cargo' | 'nextest', exitCode = 0) {
     const log = join(directory, 'cargo.log')
     const binary = join(directory, 'boxlite')
     writeFileSync(binary, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-    for (const tool of ['bash', 'jq', 'mktemp', 'rm']) {
+    let make: string
+    // GNU Make 4.4 resolves its recipe shell by name through this same PATH.
+    for (const tool of ['bash', 'sh', 'jq', 'mktemp', 'rm']) {
       const found = spawnSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', tool], { encoding: 'utf8' })
       assert.equal(found.status, 0, `${tool} is required for the real CLI build wrapper`)
       symlinkSync(found.stdout.trim(), join(directory, tool))
+    }
+    {
+      // PATH stays limited to this directory, so the build runs under the make the
+      // developer's environment provides, not a distribution-specific path.
+      const found = spawnSync('/bin/sh', ['-c', 'command -v make'], { encoding: 'utf8' })
+      assert.equal(found.status, 0, 'make is required for the real CLI build wrapper')
+      make = found.stdout.trim()
     }
     writeFileSync(join(directory, 'cargo'), `#!/bin/sh
 if [ "$1" = build ]; then
@@ -815,7 +824,7 @@ exit "$CARGO_STATUS"
       writeFileSync(join(directory, 'cargo-nextest'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
     }
     // Isolate tool discovery so an installed nextest cannot hide the fallback.
-    const result = spawnSync('/usr/bin/make', [
+    const result = spawnSync(make, [
       '-f', join(REPO_ROOT, 'make/test.mk'), 'test:unit:cli',
       'NEXTEST_PROFILE=ci', `SCRIPT_DIR=${join(REPO_ROOT, 'scripts')}`,
     ], {
@@ -1075,8 +1084,10 @@ fi
           BOXLITE_HOST_SCCACHE_DIR: sharedCache ? '/runner cache/sccache' : '',
           BOXLITE_HOST_SCCACHE_BIN: source === 'host' ? '/runner tools/sccache' : '',
         }
+        // No stdin pipe: it makes the shell read the login profile, which
+        // replaces the restricted PATH under test.
         const result = spawnSync('bash', ['-e', '-c', relocate(config['before-all'].join('\n'))], {
-          cwd: directory, env, encoding: 'utf8', timeout: 10_000,
+          cwd: directory, env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'],
         })
         assert.equal(result.status, 0, result.stderr)
         const calls = readFileSync(trace, 'utf8')
@@ -1100,7 +1111,7 @@ fi
         }
         if (!installSucceeds) assert.match(result.stdout, /WARNING: sccache not available/)
         const stop = spawnSync('bash', ['-e', '-c', relocate(config.linux['before-test'] ?? '')], {
-          cwd: directory, env, encoding: 'utf8', timeout: 10_000,
+          cwd: directory, env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'],
         })
         assert.equal(stop.status, 0, 'the pass-through fallback must tolerate server shutdown')
         if (installSucceeds) assert.match(readFileSync(trace, 'utf8'), source === 'host' ? /host-wrapper --stop-server\n$/ : /installed-wrapper --stop-server\n$/)

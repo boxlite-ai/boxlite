@@ -97,8 +97,8 @@ function buildMaliciousOciLayout(layoutDir: string): void {
 
   // The exact PoC shape: symlink pointing to /tmp + a file path that
   // dereferences through it. We aim the escape at /tmp/boxlite_host_escape_node
-  // (distinct from the Python test's /tmp/boxlite_host_escape so the two
-  // tests don't share state).
+  // (distinct from the Go test's /tmp/boxlite_host_escape_go so the two tests
+  // don't share state).
   const payload = Buffer.from(
     `===== BOXLITE NODE SDK SYMLINK ESCAPE PoC =====\nTarget: ${TARGET_FILE}\n`,
   );

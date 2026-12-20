@@ -57,6 +57,8 @@ use {
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 use super::controller::mount_control::{ControlMount, MountRequestId};
+#[cfg(target_os = "macos")]
+use crate::util::suppress_sigpipe;
 mod transport;
 
 const RESIZE_PATH: &str = "/v1/resize-disk";
@@ -313,8 +315,9 @@ fn serve_until(
         std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
+    // Configure the listener before accept.
     #[cfg(target_os = "macos")]
-    transport::suppress_sigpipe(&listener)?;
+    suppress_sigpipe(&listener)?;
     restrict_to_owner(path)?;
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -689,7 +692,11 @@ async fn request_resize(path: &Path, block_id: &str, bytes: u64) -> io::Result<C
         block_id: block_id.into(),
         bytes,
     })?;
-    let stream = tokio::net::UnixStream::connect(path).await?;
+    // The shim closes the socket once it has replied; a write that races that
+    // close must fail instead of raising `SIGPIPE`.
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .and_then(crate::util::NoSigpipeUnixStream::new)?;
     exchange_http(TokioIo::new(stream), RESIZE_PATH, body, MAX_BODY).await
 }
 
@@ -820,7 +827,7 @@ fn exchange_blocking_http(
                 identity.verify().map_err(io::Error::other)?;
             }
             #[cfg(target_os = "macos")]
-            transport::suppress_sigpipe(&stream)?;
+            suppress_sigpipe(&stream)?;
             transport::prepare_stream(&stream)?;
             let stream = tokio::net::UnixStream::from_std(stream)?;
             let (stream, received) = transport::AncillaryIo::new(stream, directory);

@@ -28,20 +28,79 @@ repo root instead. It needs [flakes enabled](https://wiki.nixos.org/wiki/Flakes)
 is community-maintained, and is verified on x86_64 NixOS only.
 
 ```bash
+# Initialize this checkout's missing submodules, including new worktrees.
+nix develop -c make setup:submodules
 nix develop -c make cli
+nix develop -c make test:unit:vmm
+nix develop -c make test:unit:scripts test:vmm:boot test:apps:infra
+nix develop -c make test:unit:guest
+nix develop -c make test:unit:rust FILTER=jailer
 ```
 
+Use the ordinary shell for builds and managed E2E. When `/bin/bash` is absent,
+the shell directs Make to the flake's Bash. Managed services need the host's
+mounts and FUSE helper. Finish builds before starting integration tests so they
+can stage a consistent set of guest artifacts.
+
+The shell's `make` runs `test*` targets through `boxlite-fhs` by itself, except
+`test:e2e*`. Hooks that call `make test...` get the same environment. Prefix a
+command with `boxlite-fhs` only when you run something other than `make`.
+
+`boxlite-fhs` runs a command in a private mount namespace on Linux hosts that
+allow unprivileged user namespaces. It supplies `/bin` and `/usr/bin` for
+fixtures that use absolute paths or replace `PATH`. Static shell tools also work
+inside the jailer's nested sandbox. Guest SSH tests see an empty login home and
+Bash for the current account in `/etc/passwd`. The wrapper also isolates temporary
+files, masks the system Bash startup file and lets Make resolve `cc` on `PATH`.
+The command retains access to the worktree and host devices, so use it only for
+trusted commands. Jailer tests compare the thread's seccomp state before and
+after empty or rejected filters, including when a parent already filters it.
+
+For automatic loading with nix-direnv, put `use flake` in a local `.envrc` and
+run `direnv allow` in each trusted worktree. Then omit `nix develop -c` above.
+`boxlite-fhs` maps only the current UID. Use that UID for named ACL entries
+when testing inheritance inside the namespace.
+
+For outbound HTTPS with secret injection, the sandbox reads the NixOS CA
+bundle through `/etc/static/ssl/certs/ca-certificates.crt`. The jailer mounts
+that file read-only when present, without exposing the rest of `/etc/static`.
+
 - `flake.lock` pins nixpkgs (`nixos-26.05`), so every host gets the same gcc,
-  musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin.
+  musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin. Go is `go_1_25`,
+  the minor version that `apps/go.work` and CI use.
 - Rust is not pinned by Nix: rustup follows `rust-toolchain.toml`, as on CI.
+  Run `rustup component add llvm-tools-preview` before collecting coverage.
+  `cargo-nextest` and `cargo-llvm-cov` come from the dev shell.
 - musl comes from `pkgsCross.musl64` as `x86_64-linux-musl-*` and `musl-gcc` on
   `PATH`; static glibc is on `LIBRARY_PATH` only. Adding either as a shell
   package breaks dynamic host links.
 - `BOXLITE_LIBRESOLV_DIR` points `libgvproxy-sys` at a directory holding
   `libresolv.a`, for hosts without `/usr/lib/<triple>` or `/usr/lib64`.
-- CI checks it: the `nix` job in `.github/workflows/test.yml` runs this command
-  with `--ignore-environment` on Ubuntu and boots a box when build inputs
-  change. A red `nix` job does not block merge yet, but a change to build
+- `clang-tools` supplies `clang-tidy` and `clang-format` with the system include
+  paths, so `make lint:c` resolves libc headers on a host without `/usr/include`.
+  `jq`, `ripgrep` and the `prek` hook runner are also supplied by the shell.
+  Release workflow tests use the supplied `zip`, `unzip` and Perl's `shasum`.
+  `util-linux` provides `flock` for deployment locking tests and `unshare`.
+- Native guest tests use the shell's `libseccomp`; the musl guest build still
+  builds its own static target library. Java 21 supports API client generation,
+  and `golangci-lint` supports the Go CI lint command.
+- The shell includes the Docker client and Compose; the container engine runs on
+  the host. For rootless Podman, set
+  `DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"` before initial E2E
+  setup. See [local E2E prerequisites](../../../apps/e2e/README.md#managed-local-e2e-preferred)
+  for FUSE configuration and the single-stack reservation shared by worktrees.
+  On NixOS, enable `programs.fuse.userAllowOther = true;` in the host configuration
+  and activate it before running volume tests; entering the dev shell does not
+  change `/etc/fuse.conf` or device permissions.
+  Managed E2E volume writes run as guest GID 1000, and unprivileged libkrun
+  virtio-fs returns `EPERM` when the host primary GID differs, as it does for
+  NixOS `isNormalUser = true` accounts, which default to `users` (GID 100). Run
+  `make test:e2e` with primary GID 1000, such as a NixOS user configuration
+  whose primary group has that GID, or through `/run/wrappers/bin/sg <group>`.
+- CI checks it: the `nix` job in `.github/workflows/test.yml` checks C lint and
+  formatting, script, boot, infrastructure and guest tests in the clean dev
+  shell. It also builds the CLI, checks CI tools and boots a box when build inputs change.
+  A red `nix` job does not block merge yet, but a change to build
   scripts, Make recipes, or `-sys` crates that breaks the shell should fix
   `flake.nix` too. Ubuntu has `/usr/lib`, so CI misses a regression that breaks
   only on NixOS, such as a lost `BOXLITE_LIBRESOLV_DIR`.

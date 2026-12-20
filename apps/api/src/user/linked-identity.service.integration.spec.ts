@@ -186,6 +186,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       // of the creator the move installs can show that it is rechecked.
       await consent.decide(SOCIAL, true)
       await consent.decide(PRIMARY, false)
+      await delay(3)
       const subjects = { users: [], organizations: [org] }
       const send = jest.fn(async () => {})
       expect(await consent.dispatch(subjects, new Date(), send)).toBe(true)

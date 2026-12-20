@@ -24,7 +24,7 @@ const SENTINEL = "TESTKEY-NODE-REST-LEAK-SENTINEL";
 
 const BOX_JSON = {
   box_id: BOX,
-  name: null,
+  name: BOX,
   status: "running",
   created_at: "2026-07-14T00:00:00Z",
   updated_at: "2026-07-14T00:00:00Z",
