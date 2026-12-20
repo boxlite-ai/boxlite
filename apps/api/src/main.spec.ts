@@ -53,13 +53,7 @@ jest.mock('./mcp/mcp.controller', () => ({ mcpStrategy: {} }))
 // Nest Logger, which this spec mocks with a plain object; main only needs
 // the proxy's route list.
 jest.mock('./analytics/posthog-proxy.controller', () => ({
-  POSTHOG_PROXY_ROUTES: [
-    'ph-proxy/e',
-    'ph-proxy/i/v0/e',
-    'ph-proxy/batch',
-    'ph-proxy/flags',
-    'ph-proxy/array/:token/config',
-  ],
+  POSTHOG_PROXY_ROUTES: ['ingest/e', 'ingest/i/v0/e', 'ingest/batch', 'ingest/flags', 'ingest/array/:token/config'],
 }))
 jest.mock('./mcp/mcp-auth-metadata', () => ({ MCP_ROOT_ROUTES: [] }))
 jest.mock('./box/controllers/secret-credential.controller', () => ({
@@ -184,11 +178,11 @@ describe('API bootstrap listener', () => {
     expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
       exclude: [
         'internal/v1/credentials/introspect',
-        'ph-proxy/e',
-        'ph-proxy/i/v0/e',
-        'ph-proxy/batch',
-        'ph-proxy/flags',
-        'ph-proxy/array/:token/config',
+        'ingest/e',
+        'ingest/i/v0/e',
+        'ingest/batch',
+        'ingest/flags',
+        'ingest/array/:token/config',
       ],
     })
     expect(service.query).toHaveBeenCalledTimes(2)

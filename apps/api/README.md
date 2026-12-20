@@ -1917,19 +1917,19 @@ The API checks the saved user and creator grants against each event's original t
 
 ### First-party PostHog proxy
 
-`/ph-proxy/*` on the Console origin (for example `https://app.boxlite.ai/ph-proxy`), outside the `/api` prefix, carries the Console's posthog-js traffic to PostHog. It mirrors a reverse proxy, so ad blockers that drop the PostHog host don't drop `$identify`.
+`/ingest/*` on the Console origin (for example `https://app.boxlite.ai/ingest`), outside the `/api` prefix, carries the Console's posthog-js traffic to PostHog. It mirrors a reverse proxy, so ad blockers that drop the PostHog host don't drop `$identify`. The name follows PostHog's proxy docs, which advise against paths such as `/ph` or `/posthog` that blockers match.
 
-The Console must call it on its own origin. The public API host prefixes every path with `/api`, so `/ph-proxy` there returns 404. In local development, the dashboard's Vite server forwards `/ph-proxy` to the API, like `/api`.
+The Console must call it on its own origin. The public API host prefixes every path with `/api`, so `/ingest` there returns 404. In local development, the dashboard's Vite server forwards `/ingest` to the API, like `/api`.
 
 | Path | Upstream |
 | --- | --- |
-| `POST /ph-proxy/e`, `/i/v0/e`, `/batch`, `/flags` | The regional ingestion host for `POSTHOG_HOST` |
-| `GET /ph-proxy/array/<project key>/config` | The regional asset host, for the configured key only |
+| `POST /ingest/e`, `/i/v0/e`, `/batch`, `/flags` | The regional ingestion host for `POSTHOG_HOST` |
+| `GET /ingest/array/<project key>/config` | The regional asset host, for the configured key only |
 | Anything else, including recordings (`/s`) | 404, nothing forwarded |
 
 The proxy needs no credentials. Browsers whose account saved "off" opt out before sending.
 
-It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation.
+It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation. It returns PostHog's status and `Retry-After`, so posthog-js backs off when rate-limited.
 
 ### Console recordings relay
 

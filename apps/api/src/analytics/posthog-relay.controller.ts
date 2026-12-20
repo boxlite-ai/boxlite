@@ -150,7 +150,10 @@ function discard(req: Request, res: Response, status: number) {
 }
 
 /** Streams the request body upstream, stopping at {@link relayBodyLimitBytes}. */
-export async function forward(req: Request, url: string): Promise<{ status: number; type: string; body: Buffer }> {
+export async function forward(
+  req: Request,
+  url: string,
+): Promise<{ status: number; type: string; body: Buffer; retryAfter?: string }> {
   let size = 0
   const limited = new Transform({
     transform(chunk: Buffer, _encoding, done) {
@@ -168,7 +171,8 @@ export async function forward(req: Request, url: string): Promise<{ status: numb
       signal: AbortSignal.timeout(relayTimeoutMs),
     } as RequestInit)
     const type = upstream.headers.get('content-type') ?? 'application/json'
-    return { status: upstream.status, type, body: Buffer.from(await upstream.arrayBuffer()) }
+    const retryAfter = upstream.headers.get('retry-after') ?? undefined
+    return { status: upstream.status, type, body: Buffer.from(await upstream.arrayBuffer()), retryAfter }
   } catch {
     req.unpipe(limited)
     req.resume()

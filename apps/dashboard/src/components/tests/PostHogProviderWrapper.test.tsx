@@ -29,7 +29,7 @@ describe('PostHogProviderWrapper', () => {
     act(() => root.render(<PostHogProviderWrapper>child</PostHogProviderWrapper>))
     act(() => root.unmount())
 
-    expect(providerOptions.current?.api_host).toBe('https://app.boxlite.ai/ph-proxy')
+    expect(providerOptions.current?.api_host).toBe('https://app.boxlite.ai/ingest')
     expect(providerOptions.current?.ui_host).toBe('https://us.posthog.com')
   })
 })

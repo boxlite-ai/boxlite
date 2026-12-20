@@ -24,11 +24,11 @@ export function allowIdentity(allowed: boolean) {
 }
 
 /**
- * The first-party `/ph-proxy` on the Console's own origin, which forwards posthog-js to PostHog.
+ * The first-party `/ingest` on the Console's own origin, which forwards posthog-js to PostHog.
  * Not the API host: it prefixes every path with `/api`, where the proxy does not exist.
  */
 export function posthogProxy(): string {
-  return globalThis.location.origin + '/ph-proxy'
+  return globalThis.location.origin + '/ingest'
 }
 
 /** A page URL reduced to its origin and Console route template, such as `/dashboard/boxes/:boxId`. */

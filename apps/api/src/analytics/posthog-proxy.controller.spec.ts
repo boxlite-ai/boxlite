@@ -10,18 +10,19 @@ import { relayBodyLimitBytes } from './posthog-relay.controller'
 
 describe('PostHog first-party proxy', () => {
   const received: { method: string; url: string; headers: IncomingHttpHeaders; body: Buffer }[] = []
+  let reply: { status: number; headers: Record<string, string> } = { status: 200, headers: {} }
   const upstream = createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => chunks.push(chunk))
     req.on('end', () => {
       received.push({ method: req.method ?? '', url: req.url ?? '', headers: req.headers, body: Buffer.concat(chunks) })
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"status":1}')
+      res.writeHead(reply.status, { 'Content-Type': 'application/json', ...reply.headers }).end('{"status":1}')
     })
   })
   let app: INestApplication
   let base: string
   const post = (path: string, body: BodyInit, headers: Record<string, string> = {}) =>
-    fetch(`${base}/ph-proxy/${path}`, {
+    fetch(`${base}/ingest/${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain', ...headers },
       body,
@@ -47,6 +48,7 @@ describe('PostHog first-party proxy', () => {
   })
   beforeEach(() => {
     received.length = 0
+    reply = { status: 200, headers: {} }
   })
   afterAll(async () => {
     await app?.close()
@@ -63,6 +65,7 @@ describe('PostHog first-party proxy', () => {
         'X-Forwarded-For': '203.0.113.9',
       })
       expect(res.status).toBe(200)
+      expect(res.headers.get('retry-after')).toBeNull()
       expect(received).toHaveLength(1)
       expect(received[0]).toMatchObject({ method: 'POST', url: `/${path}/?ip=0&compression=gzip-js`, body })
       expect(received[0].headers['content-type']).toBe('text/plain')
@@ -73,9 +76,9 @@ describe('PostHog first-party proxy', () => {
   )
 
   it('serves remote config only for the configured project', async () => {
-    expect((await fetch(`${base}/ph-proxy/array/phc_project/config`)).status).toBe(200)
+    expect((await fetch(`${base}/ingest/array/phc_project/config`)).status).toBe(200)
     expect(received.map(({ url }) => url)).toEqual(['/array/phc_project/config?ip=0'])
-    expect((await fetch(`${base}/ph-proxy/array/phc_other/config`)).status).toBe(404)
+    expect((await fetch(`${base}/ingest/array/phc_other/config`)).status).toBe(404)
     expect(received).toHaveLength(1)
   })
 
@@ -83,8 +86,15 @@ describe('PostHog first-party proxy', () => {
     for (const path of ['s', 'decide', 'api/projects', '../flags']) {
       expect((await post(`${path}/`, 'x')).status).toBe(404)
     }
-    expect((await fetch(`${base}/api/ph-proxy/e/`, { method: 'POST', body: 'x' })).status).toBe(404)
+    expect((await fetch(`${base}/api/ingest/e/`, { method: 'POST', body: 'x' })).status).toBe(404)
     expect(received).toHaveLength(0)
+  })
+
+  it('passes PostHog rate limits back with their Retry-After', async () => {
+    reply = { status: 429, headers: { 'Retry-After': '30' } }
+    const res = await post('batch/', 'x')
+    expect(res.status).toBe(429)
+    expect(res.headers.get('retry-after')).toBe('30')
   })
 
   it('refuses a declared body over the limit without forwarding', async () => {

@@ -226,7 +226,7 @@ Server events use the same OIDC subject as their distinct ID, so they join that 
 
 Only `$identify`, `$create_alias` and `$groupidentify` pass `before_send`. They keep route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
 
-Requests go through the first-party `/ph-proxy` on the Console's own origin (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
+Requests go through the first-party `/ingest` on the Console's own origin (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
 
 The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
