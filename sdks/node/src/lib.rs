@@ -28,6 +28,12 @@ mod ssh;
 mod util;
 mod volumes;
 
+/// Control local Box usage reporting in this process.
+#[napi_derive::napi]
+pub fn set_telemetry_enabled(enabled: bool) {
+    boxlite::set_telemetry_enabled(enabled);
+}
+
 // Re-export all public types
 pub use advanced_options::{JsAdvancedBoxOptions, JsContainerCapabilities, JsSecurityOptions};
 pub use box_handle::JsBox;

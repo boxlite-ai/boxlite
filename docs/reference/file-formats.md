@@ -52,8 +52,14 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 ├── logs/                      # Daily logs: boxlite.log.*, serve.log.*
 ├── tmp/                       # Temporary files for disk images being built
 ├── credentials.toml           # Credentials from boxlite auth login
+├── telemetry.json             # Optional local reporting preference
+├── telemetry.sqlite3          # Installation ID, local box references and pending events
 └── .lock                      # Runtime lock file (prevents multiple instances)
 ```
+
+[Local usage reporting](../concepts/telemetry.md) uses a separate database. The CLI creates
+`telemetry.json` when you save a preference with `boxlite telemetry enable` or
+`boxlite telemetry disable`. SDK switches only affect the calling process.
 
 Named volumes keep resource identity outside `_data`, so guest writes cannot alter their own id or
 creation metadata. Box configuration stores only the canonical volume id and mount declaration, not

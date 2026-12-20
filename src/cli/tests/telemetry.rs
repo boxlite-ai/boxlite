@@ -1,0 +1,116 @@
+//! Management works offline, including when a server owns the runtime home.
+use assert_cmd::Command;
+use predicates::str::contains;
+use std::fs;
+use std::path::Path;
+use tempfile::tempdir;
+
+fn cli(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_boxlite"));
+    command
+        .env("BOXLITE_HOME", home)
+        .env("BOXLITE_REST_URL", "http://127.0.0.1:1")
+        .arg("telemetry");
+    command
+}
+
+#[test]
+fn telemetry_setting_is_per_home_and_survives_new_processes() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("one");
+    let other = dir.path().join("two");
+    cli(&home)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("enabled (default)"));
+    assert!(!home.exists());
+    for _ in 0..2 {
+        cli(&other)
+            .arg("disable")
+            .arg("--home")
+            .arg(&home)
+            .assert()
+            .success();
+    }
+    cli(&home)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("disabled (user setting)"));
+    cli(&other)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("enabled (default)"));
+    assert_eq!(
+        fs::read_to_string(home.join("telemetry.json")).unwrap(),
+        r#"{"enabled":false}"#
+    );
+    cli(&home).arg("enable").assert().success();
+    cli(&home)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("enabled (user setting)"));
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+}
+
+#[test]
+fn telemetry_preview_is_offline_and_contains_only_examples() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("not-created");
+    let preview = || {
+        let result = cli(&home).arg("preview").assert().success();
+        serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
+    };
+    let body = preview();
+    assert_eq!(body["events"][0]["event"], "box.start");
+    assert_eq!(body, preview());
+    assert!(!home.exists());
+}
+
+#[test]
+fn telemetry_reports_a_broken_preference_and_can_replace_it() {
+    let home = tempdir().unwrap();
+    let file = home.path().join("telemetry.json");
+    fs::write(&file, "invalid json").unwrap();
+    cli(home.path())
+        .arg("status")
+        .assert()
+        .failure()
+        .stderr(contains("paused"));
+    cli(home.path()).arg("disable").assert().success();
+    assert_eq!(fs::read_to_string(file).unwrap(), r#"{"enabled":false}"#);
+}
+
+#[test]
+fn telemetry_uses_config_home_and_preserves_an_unreplaceable_setting() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("from-config");
+    let config = dir.path().join("boxlite.json");
+    fs::write(&config, serde_json::json!({"home_dir":home}).to_string()).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_boxlite"))
+        .env_remove("BOXLITE_HOME")
+        .arg("--config")
+        .arg(config)
+        .args(["telemetry", "disable"])
+        .assert()
+        .success();
+    cli(&home)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("disabled (user setting)"));
+
+    let broken = dir.path().join("blocked");
+    let original = broken.join("telemetry.json");
+    fs::create_dir_all(&original).unwrap();
+    cli(&broken)
+        .arg("enable")
+        .assert()
+        .failure()
+        .stderr(contains("saving telemetry preference"));
+    assert!(original.is_dir());
+    assert_eq!(fs::read_dir(&broken).unwrap().count(), 1);
+}

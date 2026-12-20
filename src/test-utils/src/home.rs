@@ -49,15 +49,7 @@ impl PerTestBoxHome {
     /// Triggers `SharedResources::global()` initialization if needed
     /// (image pull, rootfs warm-up). This is the primary constructor.
     pub fn new() -> Self {
-        let cache = SharedResources::global();
-        let temp = TempDir::new_in("/tmp").expect("create temp dir");
-        let path = temp.path().to_path_buf();
-        let linked = cache.link_into(&path);
-        Self {
-            path,
-            _temp: temp,
-            _cache: Some(linked),
-        }
+        Self::new_in("/tmp")
     }
 
     /// Create a per-test home without warm cache.
@@ -65,13 +57,7 @@ impl PerTestBoxHome {
     /// For non-VM tests (locking behavior, config validation, shutdown tests).
     /// Does not trigger image pulls or rootfs builds.
     pub fn isolated() -> Self {
-        let temp = TempDir::new_in("/tmp").expect("create temp dir");
-        let path = temp.path().to_path_buf();
-        Self {
-            path,
-            _temp: temp,
-            _cache: None,
-        }
+        Self::isolated_in("/tmp")
     }
 
     /// Create a per-test home under a specific base directory.
@@ -79,20 +65,16 @@ impl PerTestBoxHome {
     /// Useful for tests that need short Unix socket paths (macOS 104-char limit).
     pub fn new_in(base: &str) -> Self {
         let cache = SharedResources::global();
-        let temp = TempDir::new_in(base).expect("create temp dir");
-        let path = temp.path().to_path_buf();
-        let linked = cache.link_into(&path);
-        Self {
-            path,
-            _temp: temp,
-            _cache: Some(linked),
-        }
+        let mut home = Self::isolated_in(base);
+        home._cache = Some(cache.link_into(&home.path));
+        home
     }
 
     /// Create an isolated home under a specific base directory.
     pub fn isolated_in(base: &str) -> Self {
         let temp = TempDir::new_in(base).expect("create temp dir");
         let path = temp.path().to_path_buf();
+        boxlite::telemetry::set_preference(&path, false).expect("disable test reporting");
         Self {
             path,
             _temp: temp,

@@ -80,10 +80,12 @@ try:
         TunnelOptions,
         VolumeHandle,
         VolumeInfo,
+        set_telemetry_enabled,
     )
 
     __all__ = [  # noqa: RUF022 - grouped by API area, not alphabetical
         # Core Rust API
+        "set_telemetry_enabled",
         "Options",
         "AdvancedBoxOptions",
         "ContainerCapabilities",

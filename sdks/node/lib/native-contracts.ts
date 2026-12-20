@@ -916,6 +916,7 @@ export interface JsBoxliteConstructor {
 }
 
 export interface NativeModule {
+  setTelemetryEnabled(enabled: boolean): void;
   Agents: new () => Agents;
   JsBoxlite: JsBoxliteConstructor;
   JsBoxTunnel: {

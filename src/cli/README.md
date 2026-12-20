@@ -90,6 +90,12 @@ Actions; running jobs use ordinary Box management commands.
 
 ## Installation
 
+**Local usage reporting is on by default.** Run `boxlite telemetry disable` to opt out for this
+home, or `boxlite telemetry preview` to see an offline example. BoxLite sends random IDs, SDK and
+version, OS, architecture, time zone and timed operation results to `opensource.telemetry.boxlite.ai`
+to measure usage and reliability. Unsent events expire after 24 hours. The proposed receiver
+retention is 30 days. [What is collected and how to opt out](../../docs/concepts/telemetry.md).
+
 ### One-line install (Linux & macOS Apple Silicon)
 
 ```bash

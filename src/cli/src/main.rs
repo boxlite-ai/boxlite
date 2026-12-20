@@ -33,7 +33,10 @@ fn main() {
         process::exit(0);
     }
 
-    if !matches!(cli.command, cli::Commands::App(_) | cli::Commands::Api(_)) {
+    if !matches!(
+        cli.command,
+        cli::Commands::App(_) | cli::Commands::Api(_) | cli::Commands::Telemetry(_)
+    ) {
         cli.global.experimental_features = match cli::experimental_features_from_env() {
             Ok(features) => features,
             Err(error) => {
@@ -154,6 +157,9 @@ async fn run_cli(mut cli: Cli) -> i32 {
         cli::Commands::Images(args) => commands::images::execute(args, &global).await.map(|_| 0),
         cli::Commands::Inspect(args) => commands::inspect::execute(args, &global).await.map(|_| 0),
         cli::Commands::Cp(args) => commands::cp::execute(args, &global).await.map(|_| 0),
+        cli::Commands::Telemetry(action) => {
+            commands::telemetry::execute(action, &global).map(|_| 0)
+        }
         cli::Commands::Info(args) => commands::info::execute(args, &global).await.map(|_| 0),
         cli::Commands::Logs(args) => commands::logs::execute(args, &global).await.map(|_| 0),
         cli::Commands::Stats(args) => commands::stats::execute(args, &global).await.map(|_| 0),

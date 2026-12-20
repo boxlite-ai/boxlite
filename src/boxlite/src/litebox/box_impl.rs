@@ -38,6 +38,7 @@ use crate::portal::GuestSession;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::BoxStatus;
+use crate::telemetry::{Kind, Trigger};
 use crate::vmm::VmHandle;
 use crate::{BoxID, BoxInfo};
 
@@ -361,6 +362,9 @@ impl BoxImpl {
             state,
             lifecycle.id(),
         )?;
+        self.runtime
+            .telemetry
+            .record(Kind::Remove, Some(self.id()), true, Some(Trigger::Auto));
         self.auto_removed.store(true, Ordering::Release);
         Ok(())
     }
@@ -411,7 +415,14 @@ impl BoxImpl {
     /// A Running VM may still have an unstarted container; this starts its main command once.
     pub(crate) async fn start(&self) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.start_inner(t0).await {
+        match self.start_inner(t0).await.inspect_err(|_| {
+            self.runtime.telemetry.record(
+                Kind::Start,
+                Some(self.id()),
+                false,
+                Some(Trigger::Explicit),
+            );
+        }) {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -463,8 +474,9 @@ impl BoxImpl {
         // Hold `_op_lock` (returned on success or already-running) until the
         // background start check completes; on build failure or cancellation
         // `CleanupGuard`/`CleanupPayload` retains it until rollback finishes.
-        let (live, started_here, _op_lock) =
-            self.ensure_booted_with_start_locked(true, op_lock).await?;
+        let (live, started_here, _op_lock) = self
+            .ensure_booted_with_start_locked(true, op_lock, Trigger::Explicit)
+            .await?;
         if started_here || self.is_started() {
             return Ok(started_here);
         }
@@ -627,6 +639,14 @@ impl BoxImpl {
     }
 
     pub(crate) async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
+        self.exec_inner(command).await.inspect_err(|_| {
+            self.runtime
+                .telemetry
+                .record(Kind::Exec, Some(self.id()), false, None);
+        })
+    }
+
+    async fn exec_inner(&self, command: BoxCommand) -> BoxliteResult<Execution> {
         use boxlite_shared::constants::executor as executor_const;
 
         // Check if box is stopped before proceeding (via stop(), runtime shutdown, or force remove)
@@ -666,7 +686,9 @@ impl BoxImpl {
 
         let mut exec_interface = live.guest_session.execution().await?;
         let result = exec_interface
-            .exec(command, self.exec_shutdown_token.clone())
+            .exec_observed(command, self.exec_shutdown_token.clone(), || {
+                self.runtime.telemetry.accepted(self.id())
+            })
             .await;
 
         // Instrument metrics
@@ -1016,7 +1038,31 @@ impl BoxImpl {
     }
 
     pub(crate) async fn stop(&self) -> BoxliteResult<()> {
-        self.stop_with_deadline(None).await
+        self.stop_with_deadline(None).await.inspect_err(|_| {
+            self.runtime.telemetry.record(
+                Kind::Stop,
+                Some(self.id()),
+                false,
+                Some(self.stop_trigger()),
+            );
+        })
+    }
+
+    fn stop_trigger(&self) -> Trigger {
+        if self.runtime.shutdown_token.is_cancelled() {
+            Trigger::Shutdown
+        } else {
+            Trigger::Requested
+        }
+    }
+
+    fn auto_remove(&self) -> BoxliteResult<()> {
+        self.runtime.remove_box_locked(self.id(), false)?;
+        self.runtime
+            .telemetry
+            .record(Kind::Remove, Some(self.id()), true, Some(Trigger::Auto));
+        self.auto_removed.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Stop the box, finishing VM teardown within `deadline` when one is set.
@@ -1134,8 +1180,7 @@ impl BoxImpl {
                 remove_pid_file();
             }
             if self.config.options.removes_on_stop() && !self.auto_removed.load(Ordering::Acquire) {
-                self.runtime.remove_box_locked(self.id(), false)?;
-                self.auto_removed.store(true, Ordering::Release);
+                self.auto_remove()?;
             }
             return Ok(());
         }
@@ -1272,8 +1317,7 @@ impl BoxImpl {
             self.runtime.watchers.begin_cancel(self.id(), run)
         });
         if matches!(commit, StopCommit::Remove) {
-            self.runtime.remove_box_locked(self.id(), false)?;
-            self.auto_removed.store(true, Ordering::Release);
+            self.auto_remove()?;
         }
         if let Some(exit) = watcher_exit {
             exit.wait().await;
@@ -1360,6 +1404,15 @@ impl BoxImpl {
                 self.runtime.box_manager.add_box(&self.config, &state)?;
                 true
             };
+            if current.status.is_active() && state.status == BoxStatus::Stopped {
+                let trigger = match reason {
+                    StopReason::Requested => self.stop_trigger(),
+                    StopReason::Exited { .. } => Trigger::Exited,
+                };
+                self.runtime
+                    .telemetry
+                    .record(Kind::Stop, Some(self.id()), true, Some(trigger));
+            }
             *current = state;
             (remove_checkpoint, row_exists)
         };
@@ -1676,7 +1729,9 @@ impl BoxImpl {
         let live = {
             let op_lock = self.enter_implicit_boot(check_exec_token).await?;
             self.ensure_usable_without_rerunning_main("use")?;
-            let (live, _, _op_lock) = self.ensure_booted_with_start_locked(true, op_lock).await?;
+            let (live, _, _op_lock) = self
+                .ensure_booted_with_start_locked(true, op_lock, Trigger::Implicit)
+                .await?;
             live
         };
         self.ensure_container_started(live).await?;
@@ -1698,7 +1753,9 @@ impl BoxImpl {
     /// longer Running means the VM behind it is dead.
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
         let op_lock = self.enter_implicit_boot(true).await?;
-        let (live, _, _op_lock) = self.ensure_booted_with_start_locked(false, op_lock).await?;
+        let (live, _, _op_lock) = self
+            .ensure_booted_with_start_locked(false, op_lock, Trigger::Implicit)
+            .await?;
         Ok(live)
     }
 
@@ -1722,6 +1779,7 @@ impl BoxImpl {
         &self,
         start_container: bool,
         op_lock: OwnedLockGuard,
+        trigger: Trigger,
     ) -> BoxliteResult<(&LiveState, bool, Option<OwnedLockGuard>)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
@@ -1738,9 +1796,20 @@ impl BoxImpl {
         let live = self
             .live
             .get_or_try_init(|| async {
-                let (live, container_started, returned_lock) = self
+                let boot = self.state.read().status != BoxStatus::Running;
+                let result = self
                     .init_live_state(true, start_container, op_lock.take())
-                    .await?;
+                    .await;
+                // A recovered VM also initializes this cell, but did not boot here.
+                if boot && (result.is_ok() || matches!(trigger, Trigger::Implicit)) {
+                    self.runtime.telemetry.record(
+                        Kind::Start,
+                        Some(self.id()),
+                        result.is_ok(),
+                        Some(trigger),
+                    );
+                }
+                let (live, container_started, returned_lock) = result?;
                 started_here = container_started;
                 op_lock = returned_lock;
                 Ok::<_, BoxliteError>(live)
@@ -2669,7 +2738,13 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         mut command: BoxCommand,
         max_output_bytes: Option<usize>,
     ) -> BoxliteResult<SyncExecResult> {
-        let (timeout, limit) = command.sync_exec_limits(max_output_bytes)?;
+        let (timeout, limit) = command
+            .sync_exec_limits(max_output_bytes)
+            .inspect_err(|_| {
+                self.runtime
+                    .telemetry
+                    .record(Kind::Exec, Some(self.id()), false, None);
+            })?;
         // Let the host deadline fire first, but keep a guest fallback on cancellation.
         command.timeout = Some(timeout + Duration::from_secs(5));
         let mut execution = None;

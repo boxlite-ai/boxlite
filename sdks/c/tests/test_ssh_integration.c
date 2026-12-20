@@ -322,6 +322,7 @@ static void remove_tree(const char *path) {
 }
 
 int main(void) {
+  boxlite_set_telemetry_enabled(0);
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("=== BoxLite C SDK: SSH integration (real VM) ===\n");
 

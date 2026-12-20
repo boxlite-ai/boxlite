@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder};
+use boxlite::telemetry::Sdk;
 use boxlite::{BoxArchive, BoxliteOptions, BoxliteRuntime};
 use pyo3::prelude::*;
 
@@ -29,6 +30,7 @@ impl PyBoxlite {
         // Executable-owned logging init (the library no longer auto-installs a subscriber).
         let _ = boxlite::init_logging_for(&core_opts.home_dir);
         let runtime = RuntimeBuilder::new(core_opts)
+            .with_sdk(Sdk::Python)
             .with_features(features)
             .build()
             .map_err(map_err)?;
@@ -44,7 +46,7 @@ impl PyBoxlite {
         // subscriber). The default runtime uses `BoxliteOptions::default()`, so
         // we mirror its home_dir for the log location.
         let _ = boxlite::init_logging_for(&BoxliteOptions::default().home_dir);
-        let runtime = BoxliteRuntime::default_runtime();
+        let runtime = BoxliteRuntime::default_runtime_for(Sdk::Python);
         Ok(Self {
             runtime: Arc::new(runtime.clone()),
         })
@@ -74,7 +76,7 @@ impl PyBoxlite {
     fn init_default(options: PyOptions) -> PyResult<()> {
         let core_opts = options.into_core()?;
         let _ = boxlite::init_logging_for(&core_opts.home_dir);
-        BoxliteRuntime::init_default_runtime(core_opts).map_err(map_err)
+        BoxliteRuntime::init_default_runtime_for(core_opts, Sdk::Python).map_err(map_err)
     }
 
     #[pyo3(signature = (options, name=None))]

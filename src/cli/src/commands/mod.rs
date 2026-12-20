@@ -29,5 +29,6 @@ pub mod ssh;
 pub mod start;
 pub mod stats;
 pub mod stop;
+pub mod telemetry;
 pub mod top;
 pub mod volume;
