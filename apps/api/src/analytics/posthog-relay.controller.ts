@@ -79,6 +79,7 @@ export class PostHogRelayController {
     const host = this.requireHost()
     await this.consent.requireMember(actor.userId, org)
     const upstream = await forward(req, `${posthogUpstream(host, 'api')}/flags/${query(req)}`)
+    passRetryAfter(res, upstream)
     res.status(upstream.status).type(upstream.type).send(upstream.body)
   }
 
@@ -113,7 +114,9 @@ export class PostHogRelayController {
       { users: [actor.userId], organizations: [org] },
       new Date(),
       async () => {
-        res.status((await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)).status).end()
+        const upstream = await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)
+        passRetryAfter(res, upstream)
+        res.status(upstream.status).end()
       },
       undefined,
       'granted',
@@ -147,6 +150,11 @@ export function query(req: Request): string {
 function discard(req: Request, res: Response, status: number) {
   req.resume()
   res.status(status).end()
+}
+
+/** Returns PostHog's `Retry-After` to the browser; posthog-js backs off on a 429 by it. */
+export function passRetryAfter(res: Response, upstream: { retryAfter?: string }) {
+  if (upstream.retryAfter) res.setHeader('Retry-After', upstream.retryAfter)
 }
 
 /** Streams the request body upstream, stopping at {@link relayBodyLimitBytes}. */

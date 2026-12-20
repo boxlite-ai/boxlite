@@ -3,7 +3,14 @@ import { Controller, Get, NotFoundException, Param, Post, Req, Res } from '@nest
 import { ApiExcludeController } from '@nestjs/swagger'
 import type { Request, Response } from 'express'
 import { TypedConfigService } from '../config/typed-config.service'
-import { forward, posthogUpstream, query, relayBodyLimitBytes, relayTimeoutMs } from './posthog-relay.controller'
+import {
+  forward,
+  passRetryAfter,
+  posthogUpstream,
+  query,
+  relayBodyLimitBytes,
+  relayTimeoutMs,
+} from './posthog-relay.controller'
 
 const capturePaths = ['e', 'i/v0/e', 'batch'] as const
 
@@ -42,8 +49,7 @@ export class PostHogProxyController {
     }
     const path = req.path.replace(/^\/ingest\//i, '').replace(/\/$/, '')
     const upstream = await forward(req, `${posthogUpstream(host, 'api')}/${path}/${query(req)}`)
-    // posthog-js backs off on a 429 by this header.
-    if (upstream.retryAfter) res.setHeader('Retry-After', upstream.retryAfter)
+    passRetryAfter(res, upstream)
     res.status(upstream.status).type(upstream.type).send(upstream.body)
   }
 
