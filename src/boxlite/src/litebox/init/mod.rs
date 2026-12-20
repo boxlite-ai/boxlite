@@ -41,7 +41,7 @@ pub(crate) use crate::litebox::box_impl::LiveState;
 
 /// What a completed build hands back.
 ///
-/// Retains `guard` (with the VMM handler still inside) until the caller finishes
+/// Retains `guard` (with the VM handle still inside) until the caller finishes
 /// post-build persistence and calls [`Self::disarm_into_live_state`]. On a
 /// fresh start or restart, any failure or early drop before that point drops
 /// the armed guard and stops the VM (including detached shims whose workload
@@ -75,8 +75,8 @@ impl BuiltBox {
         metrics: BoxMetricsStorage,
         container_started: bool,
     ) -> BoxliteResult<Self> {
-        if ctx.guard.handler_pid().is_none() {
-            return Err(BoxliteError::Internal("handler was not set".into()));
+        if ctx.guard.vm().is_none() {
+            return Err(BoxliteError::Internal("VM handle was not set".into()));
         }
 
         // Get guest_session from GuestConnectTask
@@ -114,9 +114,9 @@ impl BuiltBox {
         let network = ctx.network_backend.take();
         let published_ports = ctx.published_ports.take();
 
-        // Transfer the guard (with handler still inside) out of context only
-        // after all fallible extractions succeed, replacing ctx.guard with a
-        // disarmed placeholder.
+        // Transfer the guard (with the VM handle still inside) out of context
+        // only after all fallible extractions succeed, replacing ctx.guard with
+        // a disarmed placeholder.
         let mut placeholder = types::CleanupGuard::new(ctx.runtime.clone(), ctx.config.id.clone());
         placeholder.disarm();
         let guard = std::mem::replace(&mut ctx.guard, placeholder);
@@ -141,14 +141,17 @@ impl BuiltBox {
         self.guard.set_last_error(err);
     }
 
+    pub(crate) fn vm(&self) -> &crate::vmm::VmHandle {
+        self.guard
+            .vm()
+            .expect("BuiltBox holds the VM handle until disarm")
+    }
+
     pub(crate) fn disarm_into_live_state(mut self) -> LiveState {
-        let handler = self
-            .guard
-            .handler()
-            .expect("BuiltBox holds handler until disarm");
+        let vm = self.vm().clone();
         self.guard.disarm();
         LiveState::new(
-            handler,
+            vm,
             self.guest_session,
             self.network,
             self.published_ports,
@@ -402,14 +405,15 @@ impl BoxBuilder {
         // A new VM boots under the effective directory declarations. They are
         // read here, under the lifecycle admission of this start, and every
         // task of the pipeline then sees the same options.
-        let declared =
-            if status != BoxStatus::Running && config.engine_kind == crate::vmm::VmmKind::Native {
-                let declared = runtime.box_manager.store().mounts(config.id.as_str())?;
-                declared.apply_to_boot(&mut config.options)?;
-                Some(declared)
-            } else {
-                None
-            };
+        let declared = if status != BoxStatus::Running
+            && crate::vmm::VmHandle::engine_capabilities(config.engine_kind).persisted_mounts
+        {
+            let declared = runtime.box_manager.store().mounts(config.id.as_str())?;
+            declared.apply_to_boot(&mut config.options)?;
+            Some(declared)
+        } else {
+            None
+        };
 
         let mut ctx = InitPipelineContext::new(
             config,
@@ -418,6 +422,11 @@ impl BoxBuilder {
             skip_guest_wait,
             state.resolved_image.clone(),
         );
+        if status == BoxStatus::Running
+            && let Some(run) = crate::litebox::box_impl::BoxRun::from_state(&state)
+        {
+            ctx.verified_shim = runtime.watchers.verified_shim(&ctx.config.id, run);
+        }
         ctx.never_started = state.started_at.is_none();
         ctx.declared = declared;
         if let Some(box_state) = box_state {
@@ -495,7 +504,7 @@ impl BoxBuilder {
 
             metrics.log_init_stages();
 
-            // Start guards remain armed (with handler ownership) through the
+            // Start guards remain armed (with the VM handle) through the
             // caller's DB persist; the Running adoption guard was disarmed
             // before pipeline work.
             BuiltBox::from_context(&mut ctx, status, metrics, started.load(Ordering::Relaxed))

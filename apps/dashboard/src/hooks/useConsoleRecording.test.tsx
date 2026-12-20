@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url": "https://console.test/"}
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -10,7 +11,7 @@ const auth = { user: { access_token: 'first' } as { access_token: string } | und
 vi.mock('posthog-js/react', () => ({ usePostHog: () => posthog }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => auth }))
 vi.mock('./useConfig', () => ({
-  useConfig: () => ({ apiUrl: 'https://console.test/api', posthog: { host: 'https://us.posthog.com' } }),
+  useConfig: () => ({ apiUrl: 'https://api.console.test/api', posthog: { host: 'https://us.posthog.com' } }),
 }))
 vi.mock('posthog-js/dist/posthog-recorder', () => ({}))
 vi.mock('posthog-js/dist/exception-autocapture', () => ({}))
@@ -21,7 +22,7 @@ function Console({ enabledFrom }: { enabledFrom: string | null }) {
 }
 
 describe('useConsoleRecording', () => {
-  const relay = 'https://console.test/api/analytics/organizations/org-1/posthog'
+  const relay = 'https://api.console.test/api/analytics/organizations/org-1/posthog'
   let container: HTMLDivElement
   let root: Root
   const render = async (enabledFrom: string | null) => {
@@ -59,7 +60,7 @@ describe('useConsoleRecording', () => {
     await render('2026-12-12T00:00:00.000Z')
     await render(null)
     expect(posthog.set_config).toHaveBeenLastCalledWith(
-      expect.objectContaining({ api_host: 'https://console.test/ph-proxy', request_headers: {} }),
+      expect.objectContaining({ api_host: 'https://console.test/ingest', request_headers: {} }),
     )
     expect(posthog.opt_out_capturing).not.toHaveBeenCalled()
   })

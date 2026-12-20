@@ -4,7 +4,17 @@ use boxlite_shared::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
 
 use super::BoxResources;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::vmm::{VmHandle, VmmError};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::{io, time::Duration};
+
 const ONLINE_GROW_MAX_GB: u64 = 1024;
+
+/// How long LiteBox waits for the shim's disk reply. The device works on its
+/// own budget, so giving up here never cancels a growth that has begun.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Absolute targets. An omitted disk size queries the current allocation.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -58,7 +68,7 @@ impl super::box_impl::BoxImpl {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     async fn resize_native(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
-        if self.config.engine_kind != crate::vmm::VmmKind::Native {
+        if !VmHandle::engine_capabilities(self.config.engine_kind).disk_resize {
             return Err(BoxliteError::Unsupported(
                 "online disk resize requires the native VMM".into(),
             ));
@@ -69,8 +79,6 @@ impl super::box_impl::BoxImpl {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     async fn resize_admitted(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
-        use std::time::Duration;
-
         let live = self.existing_live_state_locked().await?;
         let current = BoxResources::from_disk(&self.layout.disk_path())?;
         if options.disk_size_gb.is_none() {
@@ -80,7 +88,7 @@ impl super::box_impl::BoxImpl {
         let bytes = target.disk_size_gb * (1 << 30);
 
         // An equal target repeats device confirmation and completes pending steps.
-        crate::vmm::vmm_socket::grow_disk(&self.layout.sockets().vmm_sock(), "vda", bytes).await?;
+        grow_disk(&live.vm, bytes).await?;
 
         let filesystem = tokio::time::timeout(Duration::from_secs(60), async {
             live.guest_session
@@ -107,6 +115,56 @@ impl super::box_impl::BoxImpl {
                 ))
             })?;
         Ok(target)
+    }
+}
+
+/// Grow the root disk of `vm`'s run to `bytes` and confirm the capacity the
+/// shim reports. The shim's reply is the only confirmation: without it the
+/// capacity is unknown, and the same target may be requested again.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn grow_disk(vm: &VmHandle, bytes: u64) -> BoxliteResult<()> {
+    let actual = vm
+        .resize_disk(bytes, REPLY_TIMEOUT)
+        .await
+        .map_err(unconfirmed_resize)?;
+    if actual == bytes {
+        return Ok(());
+    }
+    Err(BoxliteError::Engine(format!(
+        "disk resize completion is unknown: shim reported {actual} disk bytes, requested {bytes}; retry the target"
+    )))
+}
+
+/// Why the shim did not confirm the requested capacity. Only a shim without a
+/// control channel, or one that refused the request, is known to have left the
+/// disk alone; every other outcome may have grown it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn unconfirmed_resize(error: VmmError) -> BoxliteError {
+    let unknown = |reason: String| {
+        BoxliteError::Engine(format!(
+            "disk resize completion is unknown: {reason}; retry the target"
+        ))
+    };
+    match error {
+        VmmError::Unavailable(_) => BoxliteError::Unsupported(
+            "shim has no disk control channel; restart with the current runtime".into(),
+        ),
+        VmmError::Unsupported(reason) => BoxliteError::Unsupported(reason.into()),
+        // The device stopped before or during the growth.
+        VmmError::Runtime(BoxliteError::Engine(reason)) => BoxliteError::Engine(format!(
+            "disk resize completion is unknown: {reason}; query allocation or retry the target"
+        )),
+        // The shim judged the request invalid, or the run it belongs to is gone.
+        VmmError::Runtime(error) => error,
+        VmmError::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
+            unknown("reply timed out".into())
+        }
+        VmmError::Worker(error) => unknown(error.to_string()),
+        // An older shim speaks another protocol on the same socket path.
+        VmmError::Io(error) => BoxliteError::Engine(format!(
+            "disk resize completion is unknown: {error}; retry the target. \
+             If the shim is older than the runtime, restart the box with matching versions."
+        )),
     }
 }
 
@@ -165,5 +223,79 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<ResizeOptions>(body).is_err());
         }
+    }
+}
+
+/// The grow against a stand-in shim, through the handle.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod shim_tests {
+    use super::*;
+    use crate::runtime::id::BoxIDMint;
+    use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+    use crate::vmm::vmm_socket::{self, ControlError};
+    use crate::vmm::{VmHandle, VmmKind};
+    use boxlite_shared::BoxliteError::{Engine, Unsupported};
+
+    use crate::litebox::box_impl::ChildGuard;
+
+    fn stand_in() -> (tempfile::TempDir, BoxFilesystemLayout, ChildGuard, VmHandle) {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let id = BoxIDMint::mint();
+        let layout = BoxFilesystemLayout::new(
+            home.path().join(id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let (child, vm) = crate::vmm::controller::stand_in_shim(&layout, &id, VmmKind::Native);
+        (home, layout, ChildGuard(child), vm)
+    }
+
+    #[test]
+    fn device_timeout_leaves_capacity_unknown() {
+        let error = unconfirmed_resize(io::Error::from(io::ErrorKind::TimedOut).into());
+        assert!(
+            matches!(error, Engine(message) if message.contains("reply timed out")
+            && message.contains("retry the target"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shim_without_resize_support_refuses_growth() {
+        let (_home, layout, _shim, vm) = stand_in();
+        vmm_socket::serve(&layout.sockets().vmm_sock(), |_, _| {
+            Err(ControlError::Unsupported("old engine".into()))
+        })
+        .unwrap();
+        assert!(matches!(grow_disk(&vm, 4096).await, Err(Unsupported(_))));
+        layout.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_grow_reports_uncertainty_to_a_framed_shim() {
+        use tokio::io::AsyncReadExt;
+
+        let (_home, layout, _shim, vm) = stand_in();
+        let listener = tokio::net::UnixListener::bind(layout.sockets().vmm_sock()).unwrap();
+        // A shim of an older runtime reads a frame length where the host
+        // writes its request, then closes.
+        let old_peer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let length = stream.read_u32_le().await.unwrap();
+            assert_eq!(length, u32::from_le_bytes(*b"POST"));
+            assert!(length > 4096);
+        };
+        let (reply, ()) = tokio::time::timeout(REPLY_TIMEOUT, async {
+            tokio::join!(grow_disk(&vm, 4096), old_peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            reply,
+            Err(Engine(message)) if message.contains("completion is unknown")
+                && message.contains("retry the target")
+                && message.contains("matching versions")
+        ));
+        let _ = layout.cleanup();
     }
 }

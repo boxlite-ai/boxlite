@@ -1,7 +1,7 @@
 //! Task: VMM Spawn - Build config and start the boxlite-shim subprocess.
 //!
 //! Builds VMM InstanceSpec from prepared components, then spawns a new VM
-//! subprocess and returns a handler for runtime operations.
+//! subprocess and returns its handle for runtime operations.
 
 use super::guest_connect::bind_ready_listener;
 use super::guest_entrypoint::GuestEntrypointBuilder;
@@ -19,8 +19,8 @@ use crate::runtime::options::{BoxOptions, NetworkSpec};
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::ContainerID;
 use crate::util::find_binary;
-use crate::vmm::controller::{ShimController, VmmController, VmmHandler};
-use crate::vmm::{Entrypoint, InstanceSpec, PreparedKernel, VmmKind};
+use crate::vmm::controller::ShimController;
+use crate::vmm::{Entrypoint, InstanceSpec, PreparedKernel, VmHandle, VmmKind};
 use crate::volumes::{
     ContainerMount, ContainerVolumeManager, GuestVolumeManager, stage_single_file,
 };
@@ -120,12 +120,12 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             .network_backend_spec
             .as_ref()
             .and_then(|s| s.ca_cert_pem.clone());
-        let handler = spawn_vm(&box_id, instance_spec, &inputs)
+        let vm = spawn_vm(&box_id, instance_spec, &inputs)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
         let mut ctx = ctx.lock().await;
-        ctx.guard.set_handler(handler);
+        ctx.guard.set_vm(vm);
         ctx.ready_listener = Some(ready_listener);
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
@@ -540,18 +540,25 @@ fn warn_cpus_beyond_guest_kernel(options: &BoxOptions) {
     }
 }
 
-/// Spawn VM subprocess and return handler.
+/// Spawn the VM subprocess and return its handle. Both engines start through
+/// `VmHandle::start`, which records the identity stop and recovery verify.
 async fn spawn_vm(
     box_id: &BoxID,
     config: InstanceSpec,
     inputs: &VmmSpawnInputs,
-) -> BoxliteResult<Box<dyn VmmHandler>> {
+) -> BoxliteResult<VmHandle> {
     #[cfg(test)]
-    if let Ok(result) = tests::START_VM.try_with(|start| start(box_id, &config)) {
-        return result;
+    if let Ok(result) = tests::START_VM.try_with(|start| start(&config)) {
+        result?;
+        return Ok(VmHandle::from_pid(crate::vmm::VmIdentity {
+            box_id: box_id.clone(),
+            layout: inputs.layout.clone(),
+            engine: inputs.engine_kind,
+            process: crate::util::PidRecord::current(),
+        }));
     }
 
-    let mut controller = ShimController::new(
+    let controller = ShimController::new(
         find_binary("boxlite-shim")?,
         inputs.engine_kind,
         box_id.clone(),
@@ -559,12 +566,7 @@ async fn spawn_vm(
         inputs.layout.clone(),
     )?;
 
-    if inputs.engine_kind == VmmKind::Libkrun {
-        return Ok(Box::new(
-            crate::vmm::VmHandle::start(&controller, config).await?,
-        ));
-    }
-    controller.start(&config).await
+    Ok(VmHandle::start(&controller, config).await?)
 }
 
 #[cfg(test)]
@@ -574,7 +576,7 @@ mod tests {
     use crate::runtime::options::{PortProtocol, PortSpec};
 
     tokio::task_local! {
-        pub(super) static START_VM: fn(&BoxID, &InstanceSpec) -> BoxliteResult<Box<dyn VmmHandler>>;
+        pub(super) static START_VM: fn(&InstanceSpec) -> BoxliteResult<()>;
     }
 
     #[tokio::test(start_paused = true)]
@@ -585,15 +587,12 @@ mod tests {
         let result = async {
             START_VM
                 .scope(
-                    |id, spec| {
+                    |spec| {
                         let BoxTransport::Unix { socket_path } = &spec.ready_transport else {
                             panic!()
                         };
                         drop(std::os::unix::net::UnixStream::connect(socket_path).unwrap());
-                        Ok(Box::new(crate::vmm::controller::ShimHandler::from_pid(
-                            std::process::id(),
-                            id.clone(),
-                        )))
+                        Ok(())
                     },
                     Box::new(VmmSpawnTask).run(ctx.clone()),
                 )
@@ -619,7 +618,7 @@ mod tests {
         };
         let result = START_VM
             .scope(
-                |_, _| Err(BoxliteError::Engine("simulated fail".into())),
+                |_| Err(BoxliteError::Engine("simulated fail".into())),
                 Box::new(VmmSpawnTask).run(ctx.clone()),
             )
             .await;

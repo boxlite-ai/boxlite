@@ -1370,7 +1370,8 @@ fn parity_acl(mask: u16) -> Vec<u8> {
     // Linux POSIX ACL xattr v2: tag:u16, permissions:u16, id:u32.
     for (tag, permissions, id) in [
         (0x01_u16, 7_u16, u32::MAX),
-        (0x02, 5, ctx().uid.checked_add(1).unwrap()),
+        // The named entry must use a mapped UID even in a single-user namespace.
+        (0x02, 5, ctx().uid),
         (0x04, 5, u32::MAX),
         (0x10, mask, u32::MAX),
         (0x20, 0, u32::MAX),

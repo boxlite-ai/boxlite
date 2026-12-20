@@ -28,12 +28,14 @@ describe('PostHog relay', () => {
       },
     ),
   }
+  let rateLimited = false
   const upstream = createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => chunks.push(chunk))
     req.on('end', () => {
       received.push({ url: req.url ?? '', headers: req.headers, body: Buffer.concat(chunks) })
-      if (req.url?.startsWith('/array/') || req.url?.startsWith('/flags/'))
+      if (rateLimited) res.writeHead(429, { 'Retry-After': '30' }).end()
+      else if (req.url?.startsWith('/array/') || req.url?.startsWith('/flags/'))
         res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":1}')
       else res.writeHead(200).end('{"status":1}')
     })
@@ -93,6 +95,7 @@ describe('PostHog relay', () => {
   })
   beforeEach(() => {
     granted = true
+    rateLimited = false
     received.length = 0
     dispatched.length = 0
   })
@@ -181,6 +184,13 @@ describe('PostHog relay', () => {
     const res = await post(`${org}/posthog/s/`, stream)
     expect(res.status).toBe(413)
     expect(received.every((r) => r.body.length <= relayBodyLimitBytes)).toBe(true)
+  })
+
+  it.each(['s', 'e', 'flags'])('passes a PostHog rate limit on %s back with its Retry-After', async (path) => {
+    rateLimited = true
+    const res = await post(`${org}/posthog/${path}/`, '{}', { 'Content-Type': 'application/json' })
+    expect(res.status).toBe(429)
+    expect(res.headers.get('retry-after')).toBe('30')
   })
 
   it('relays flags for members without consent or credentials', async () => {

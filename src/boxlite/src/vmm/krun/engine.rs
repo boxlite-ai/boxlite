@@ -7,7 +7,6 @@ use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::vmm::{
     InstanceSpec, RunContext, VmExitReason, VmInstance, Vmm, VmmConfig, VmmInstance, VmmKind,
     VmmResult,
-    engine::VmmInstanceImpl,
     lifecycle::{VmRegistration, VmRun},
 };
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -40,12 +39,6 @@ impl VmInstance for KrunVmmInstance {
     }
 }
 
-impl VmmInstanceImpl for VmRun {
-    fn enter(self: Box<Self>) -> BoxliteResult<()> {
-        self.run().map(|_| ()).map_err(Into::into)
-    }
-}
-
 impl Vmm for Krun {
     fn create(&mut self, config: InstanceSpec) -> BoxliteResult<VmmInstance> {
         if config.engine != VmmKind::Libkrun {
@@ -54,8 +47,7 @@ impl Vmm for Krun {
                 config.engine
             )));
         }
-        let run = VmRun::create(config)?;
-        Ok(VmmInstance::new(Box::new(run)))
+        Ok(VmmInstance::new(VmRun::create(config)?))
     }
 }
 

@@ -9,7 +9,7 @@ use std::{
 use crate::{
     BoxID,
     runtime::layout::{BoxFilesystemLayout, FilesystemLayout},
-    util::{PidFileReader, PidRecord, ProcessMonitor},
+    util::{PidRecord, ProcessMonitor},
     vmm::{InstanceSpec, VmHandle, VmIdentity, VmmKind, VmmResult},
 };
 
@@ -87,6 +87,15 @@ impl ShimHandler {
         }
     }
 
+    pub(in crate::vmm) fn rollback_start(&mut self, run: &VmIdentity) -> BoxliteResult<()> {
+        // The child handle remains authoritative if publication of shim.pid failed.
+        if self.process.is_some() {
+            self.stop()
+        } else {
+            self.stop_run(run, Duration::from_secs(2))
+        }
+    }
+
     pub(in crate::vmm) fn stop_run(
         &mut self,
         run: &VmIdentity,
@@ -95,16 +104,9 @@ impl ShimHandler {
         if self.stopped {
             return Ok(());
         }
-        let reader = PidFileReader::at(run.layout.pid_file_path());
-        let check_record = || {
-            if reader.read()? != run.process {
-                return Err(BoxliteError::InvalidState("shim identity changed".into()));
-            }
-            Ok(())
-        };
-        check_record()?;
+        run.verify_for_cleanup(self.pid)?;
         self.graceful_stop(run.process.start_time, timeout)?;
-        check_record()?;
+        run.check_record()?;
         crate::jailer::reap_box(&self.box_id);
         self.stopped = true;
         Ok(())
@@ -406,8 +408,19 @@ impl VmHandle {
                 start_time: crate::util::process_start_time(pid),
             },
         };
-        if let Err(error) = identity.verify() {
+        if let Err(error) = identity.verify_strict() {
+            let exited = !crate::util::is_process_alive(pid);
             tokio::task::spawn_blocking(move || handler.stop()).await??;
+            if exited {
+                let report = crate::litebox::CrashReport::from_exit_file(
+                    &ctx.layout.exit_file_path(),
+                    &ctx.layout.console_output_path(),
+                    &ctx.layout.stderr_file_path(),
+                    ctx.box_id.as_str(),
+                    None,
+                );
+                return Err(report.into_start_error().into());
+            }
             return Err(error.into());
         }
         tracing::debug!(pid, "VmHandle started shim");

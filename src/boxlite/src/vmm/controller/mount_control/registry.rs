@@ -1,5 +1,6 @@
 use super::{ControlMount, MountRequestId};
-use crate::vmm::vmm_socket::{ControlOp, ControlReply, MAX_MOUNT_BODY};
+use crate::vmm::MountRegistration;
+use crate::vmm::vmm_socket::MAX_MOUNT_BODY;
 use boxlite_shared::constants::normalize_target;
 use boxlite_vmm::lookup_aggregate;
 use std::fs::File;
@@ -48,101 +49,100 @@ fn record_cost(mount: &ControlMount) -> io::Result<usize> {
 }
 
 impl Registry {
-    pub(crate) fn request(
+    /// Publishes `directory` as one export for `request`. The descriptor
+    /// closes when the request is refused.
+    pub(crate) fn register(
         &mut self,
         tag: &str,
-        request: ControlOp,
-        directory: Option<File>,
-    ) -> io::Result<ControlReply> {
+        request: MountRegistration,
+        directory: File,
+    ) -> io::Result<ControlMount> {
         let filesystem = lookup_aggregate(tag)?;
-        match request {
-            ControlOp::RegisterMount {
-                source,
-                target,
-                read_only,
-                request_id,
-            } => {
-                let directory = directory.ok_or_else(|| errno(libc::EINVAL))?;
-                if source.is_empty() || source.len() > MAX_PATH_BYTES || source.contains('\0') {
-                    return Err(errno(libc::EINVAL));
-                }
-                if target.len() > MAX_PATH_BYTES {
-                    return Err(errno(libc::EINVAL));
-                }
-                let target = normalize_target(&target).ok_or_else(|| errno(libc::EINVAL))?;
-                // One request registers one export: a retry must not publish a second.
-                if self
-                    .mounts
-                    .iter()
-                    .any(|entry| entry.request_id == request_id)
-                {
-                    return Err(errno(libc::EBUSY));
-                }
-                // One export per target: the guest would mount a second over the first.
-                if self.mounts.iter().any(|entry| entry.mount.target == target) {
-                    return Err(errno(libc::EBUSY));
-                }
-                let next = self
-                    .next
-                    .checked_add(1)
-                    .ok_or_else(|| errno(libc::EOVERFLOW))?;
-                let mount = ControlMount {
-                    export: format!("mount-{next}"),
-                    source,
-                    target,
-                    read_only,
-                };
-                // Empty List envelope plus the serialized record.
-                let cost = record_cost(&mount)?;
-                let envelope = br#"{"Ok":{"mounts":[]}}"#.len();
-                if self.list_bytes + cost + envelope > MAX_MOUNT_BODY {
-                    return Err(errno(libc::ENOSPC));
-                }
-                // Reserve memory before publication so the remaining record insertion
-                // cannot fail after register_fd has taken ownership.
-                self.mounts
-                    .try_reserve(1)
-                    .map_err(|_| errno(libc::ENOMEM))?;
-                self.next = next;
-                filesystem.register_fd(mount.export.clone(), directory, read_only)?;
-                self.mounts.push(RegisteredMount {
-                    mount: mount.clone(),
-                    request_id,
-                    cost,
-                });
-                self.list_bytes += cost;
-                Ok(ControlReply::MountRegistered(mount))
-            }
-            ControlOp::ListMounts => Ok(ControlReply::Mounts(
-                self.mounts
-                    .iter()
-                    .map(|entry| entry.mount.clone())
-                    .collect(),
-            )),
-            ControlOp::FindRegisteredMount { request_id } => {
-                let mount = self
-                    .mounts
-                    .iter()
-                    .find(|entry| entry.request_id == request_id)
-                    .map(|entry| entry.mount.clone());
-                Ok(ControlReply::RegisteredMount(mount))
-            }
-            ControlOp::RemoveMount { export } => {
-                // An export that is already gone stays gone, so a retry after a
-                // lost reply finishes.
-                let Some(index) = self
-                    .mounts
-                    .iter()
-                    .position(|entry| entry.mount.export == export)
-                else {
-                    return Ok(ControlReply::MountUpdated);
-                };
-                filesystem.remove(&export)?;
-                self.list_bytes -= self.mounts.remove(index).cost;
-                Ok(ControlReply::MountUpdated)
-            }
-            ControlOp::ResizeDisk { .. } => unreachable!("disk resize is dispatched by the VMM"),
-            ControlOp::Vm { .. } => Err(errno(libc::EOPNOTSUPP)),
+        let MountRegistration {
+            source,
+            target,
+            read_only,
+            request_id,
+        } = request;
+        if source.is_empty() || source.len() > MAX_PATH_BYTES || source.contains('\0') {
+            return Err(errno(libc::EINVAL));
         }
+        if target.len() > MAX_PATH_BYTES {
+            return Err(errno(libc::EINVAL));
+        }
+        let target = normalize_target(&target).ok_or_else(|| errno(libc::EINVAL))?;
+        // One request registers one export: a retry must not publish a second.
+        if self
+            .mounts
+            .iter()
+            .any(|entry| entry.request_id == request_id)
+        {
+            return Err(errno(libc::EBUSY));
+        }
+        // One export per target: the guest would mount a second over the first.
+        if self.mounts.iter().any(|entry| entry.mount.target == target) {
+            return Err(errno(libc::EBUSY));
+        }
+        let next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| errno(libc::EOVERFLOW))?;
+        let mount = ControlMount {
+            export: format!("mount-{next}"),
+            source,
+            target,
+            read_only,
+        };
+        // Empty List envelope plus the serialized record.
+        let cost = record_cost(&mount)?;
+        let envelope = br#"{"Ok":{"mounts":[]}}"#.len();
+        if self.list_bytes + cost + envelope > MAX_MOUNT_BODY {
+            return Err(errno(libc::ENOSPC));
+        }
+        // Reserve memory before publication so the remaining record insertion
+        // cannot fail after register_fd has taken ownership.
+        self.mounts
+            .try_reserve(1)
+            .map_err(|_| errno(libc::ENOMEM))?;
+        self.next = next;
+        filesystem.register_fd(mount.export.clone(), directory, read_only)?;
+        self.mounts.push(RegisteredMount {
+            mount: mount.clone(),
+            request_id,
+            cost,
+        });
+        self.list_bytes += cost;
+        Ok(mount)
+    }
+
+    /// The export registered under `request_id`, if any.
+    pub(crate) fn find_registered(&self, request_id: MountRequestId) -> Option<ControlMount> {
+        self.mounts
+            .iter()
+            .find(|entry| entry.request_id == request_id)
+            .map(|entry| entry.mount.clone())
+    }
+
+    pub(crate) fn list(&self) -> Vec<ControlMount> {
+        self.mounts
+            .iter()
+            .map(|entry| entry.mount.clone())
+            .collect()
+    }
+
+    /// Retires an export. An export that is already gone stays gone, so a
+    /// retry after a lost reply finishes.
+    pub(crate) fn remove(&mut self, tag: &str, export: &str) -> io::Result<()> {
+        let filesystem = lookup_aggregate(tag)?;
+        let Some(index) = self
+            .mounts
+            .iter()
+            .position(|entry| entry.mount.export == export)
+        else {
+            return Ok(());
+        };
+        filesystem.remove(export)?;
+        self.list_bytes -= self.mounts.remove(index).cost;
+        Ok(())
     }
 }

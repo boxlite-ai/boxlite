@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::util::NoSigpipeUnixStream;
 use boxlite_shared::{BoxTransport, BoxliteError, BoxliteResult};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
@@ -86,13 +87,17 @@ async fn connect_unix(socket_path: &Path) -> BoxliteResult<Channel> {
     Ok(channel)
 }
 
-async fn connect_with_retry(socket_path: &Path) -> io::Result<UnixStream> {
+/// Connect once the guest listener exists.
+///
+/// The stream reports a guest agent that closed its end as `EPIPE`, so a pending
+/// HTTP/2 write cannot raise `SIGPIPE` on the thread that owns the runtime.
+async fn connect_with_retry(socket_path: &Path) -> io::Result<NoSigpipeUnixStream> {
     // Guest readiness can precede libkrun's host listener. Tonic's connect
     // timeout bounds this entire future, including every asynchronous backoff.
     let mut retry_delay = INITIAL_CONNECT_RETRY_DELAY;
     loop {
         match UnixStream::connect(socket_path).await {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => return NoSigpipeUnixStream::new(stream),
             Err(error)
                 if matches!(
                     error.kind(),

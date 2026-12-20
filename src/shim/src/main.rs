@@ -228,9 +228,7 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
     // Owned by the shim so detached Boxes keep synchronizing after creator exit.
     timesync::spawn(engine_kind, transport.clone());
 
-    // Install SIGTERM handler for graceful shutdown (all boxes, detached or not).
-    // When SIGTERM is received: Guest.Shutdown() RPC (flush qcow2) → re-raise SIGTERM.
-    install_graceful_shutdown_handler(transport);
+    install_graceful_shutdown_handler(transport, instance.stop_callback());
 
     // Start parent watchdog if detach=false.
     // The parent holds the write end of a pipe (fd 3 in this process).
@@ -258,22 +256,18 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
     }
 }
 
-/// Timeout for graceful shutdown before force kill (in seconds).
+/// Time for an accepted engine stop to finish before re-raising SIGTERM.
 const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
 /// Timeout for guest RPC shutdown (filesystem sync) in seconds.
 const GUEST_SHUTDOWN_TIMEOUT_SECS: u64 = 3;
 
-/// Install SIGTERM handler for graceful VM shutdown.
-///
-/// Uses `signal-hook` to catch SIGTERM in a dedicated thread.
-/// When received: Guest.Shutdown() RPC (flush qcow2) → re-raise SIGTERM.
-///
-/// This ensures any SIGTERM source (runtime shutdown, watchdog, systemd, manual kill)
-/// triggers a graceful guest shutdown with filesystem sync. Without this handler,
-/// SIGTERM would immediately kill the process, risking qcow2 COW disk buffer loss
-/// and ext4 filesystem corruption on next restart.
-fn install_graceful_shutdown_handler(transport: boxlite_shared::BoxTransport) {
+/// Give the guest a bounded flush window before stopping the engine. This
+/// thread remains independent of both the control socket and the watchdog.
+fn install_graceful_shutdown_handler(
+    transport: boxlite_shared::BoxTransport,
+    stop: impl FnOnce() -> bool + Send + 'static,
+) {
     use signal_hook::consts::signal::SIGTERM;
     use signal_hook::iterator::Signals;
 
@@ -303,19 +297,13 @@ fn install_graceful_shutdown_handler(transport: boxlite_shared::BoxTransport) {
                 let session = boxlite::GuestSession::new(transport);
                 let result = rt.block_on(async {
                     tokio::time::timeout(Duration::from_secs(GUEST_SHUTDOWN_TIMEOUT_SECS), async {
-                        match session.guest().await {
-                            Ok(mut guest) => {
-                                let _ = guest.shutdown().await;
-                            }
-                            Err(e) => {
-                                tracing::debug!("Could not connect to guest for shutdown: {e}");
-                            }
-                        }
+                        session.guest().await?.shutdown().await
                     })
                     .await
                 });
                 match result {
-                    Ok(()) => tracing::info!("Guest shutdown completed (filesystems synced)"),
+                    Ok(Ok(())) => tracing::info!("Guest shutdown completed (filesystems synced)"),
+                    Ok(Err(error)) => tracing::warn!(%error, "Guest shutdown failed"),
                     Err(_) => tracing::warn!(
                         timeout_secs = GUEST_SHUTDOWN_TIMEOUT_SECS,
                         "Guest shutdown timed out"
@@ -325,12 +313,61 @@ fn install_graceful_shutdown_handler(transport: boxlite_shared::BoxTransport) {
             Err(e) => tracing::warn!("Failed to build tokio runtime for guest shutdown: {e}"),
         }
 
+        if stop() {
+            // Returning from the VM ends the process, including this thread.
+            // Detached shims have no parent watchdog to enforce the deadline.
+            thread::sleep(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS));
+            tracing::warn!("VM did not exit after accepting shutdown");
+        }
+
         // Re-raise SIGTERM with default handler for correct exit status (128+15=143)
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::raise(libc::SIGTERM);
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn detached_sigterm_uses_registered_control_or_falls_back() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    const MODE: &str = "BOXLITE_TEST_SHIM_SIGNAL";
+    if let Ok(mode) = std::env::var(MODE) {
+        let transport = boxlite_shared::BoxTransport::unix("/dev/null/absent.sock".into());
+        let accepted = mode == "accepted";
+        let (tx, rx) = std::sync::mpsc::channel();
+        install_graceful_shutdown_handler(transport, move || {
+            tx.send(()).unwrap();
+            mode != "unavailable"
+        });
+        // SAFETY: raise the handled signal only in this isolated subprocess.
+        unsafe { libc::raise(libc::SIGTERM) };
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if !accepted {
+            thread::park_timeout(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS + 2));
+            panic!("detached shim failed to terminate");
+        }
+        return;
+    }
+
+    for mode in ["accepted", "unavailable", "stalled"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "detached_sigterm_uses_registered_control_or_falls_back",
+            ])
+            .env(MODE, mode)
+            .status()
+            .unwrap();
+        if mode == "accepted" {
+            assert!(status.success());
+        } else {
+            assert_eq!(status.signal(), Some(libc::SIGTERM), "{mode}");
+        }
+    }
 }
 
 /// Start a watchdog thread that detects parent death via pipe POLLHUP.
@@ -370,7 +407,7 @@ fn start_parent_watchdog() {
             libc::kill(self_pid as i32, libc::SIGTERM);
         }
 
-        // Safety net: wait for handler to complete, then force kill
+        // Bound parent-death cleanup even if the signal thread stalls.
         thread::sleep(Duration::from_secs(
             GUEST_SHUTDOWN_TIMEOUT_SECS + GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
         ));

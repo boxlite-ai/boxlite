@@ -1,12 +1,12 @@
 //! Task: VMM Attach - Attach to an existing running VM process.
 //!
-//! Creates a handler for an already-running VM subprocess by PID. Used
-//! for reconnecting to detached boxes.
+//! Attaches to an already-running VM subprocess by PID. Used for
+//! reconnecting to detached boxes.
 //!
 //! Identity is read from the canonical PID file (`shim.pid`) and verified
 //! via start-time fingerprint. `state.pid` from the DB is a cache that
 //! could lag (PID reuse, external kill); the file + ProcessIdentity is
-//! the trust anchor.
+//! the trust anchor. Both engines attach through `VmHandle::attach`.
 //!
 //! Crash enrichment: when ProcessIdentity is Absent AND the shim left a
 //! parseable exit file behind, the error carries the formatted
@@ -20,8 +20,7 @@ use crate::pipeline::PipelineTask;
 use crate::runtime::options::NetworkSpec;
 use crate::runtime::rt_impl::stash_exit_file;
 use crate::util::PidFileReader;
-use crate::vmm::controller::ShimHandler;
-use crate::vmm::{ExitInfo, VmHandle, VmIdentity, VmmKind};
+use crate::vmm::{ExitInfo, VmHandle, VmIdentity};
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -33,7 +32,7 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (runtime, config_id, engine, network, outbound_policy) = {
+        let (runtime, config_id, engine, network, outbound_policy, verified_shim) = {
             let ctx = ctx.lock().await;
             // Reattach still owns a control backend for the box's live gvproxy.
             let network = match &ctx.config.options.network {
@@ -50,6 +49,7 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
                 ctx.config.engine_kind,
                 network,
                 ctx.outbound_policy.clone(),
+                ctx.verified_shim,
             )
         };
 
@@ -59,6 +59,9 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
 
         let process = match PidFileReader::at(&pid_file).live_shim() {
             Some(shim) => {
+                if verified_shim.is_some_and(|expected| expected != shim.identity()) {
+                    return Err(BoxliteError::InvalidState("shim identity changed".into()));
+                }
                 // Live shim wins — archive any prior-lifecycle exit file
                 // so a future crash gets the canonical slot.
                 if exit_file.exists() {
@@ -101,21 +104,13 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
         };
 
         let pid = process.pid;
-        let handler: Box<dyn crate::vmm::controller::VmmHandler> =
-            if engine == VmmKind::Libkrun && process.start_time.is_some() {
-                Box::new(
-                    VmHandle::reconnect(VmIdentity {
-                        box_id: config_id,
-                        layout: layout.clone(),
-                        engine,
-                        process,
-                    })
-                    .await?,
-                )
-            } else {
-                // Native and legacy PID-only records use the original attachment contract.
-                Box::new(ShimHandler::from_pid(pid, config_id))
-            };
+        // Recovery also accepts the PID-only record of a shim older than start-time fingerprints.
+        let vm = VmHandle::attach(VmIdentity {
+            box_id: config_id,
+            layout: layout.clone(),
+            engine,
+            process,
+        })?;
 
         // The box's one network backend on the reattach path: control over the
         // live gvproxy. No wire spec is produced on reattach; PortPublishTask
@@ -140,7 +135,7 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
         let mut ctx = ctx.lock().await;
         ctx.guard.set_layout(layout.clone());
         ctx.layout = Some(layout);
-        ctx.guard.set_handler(handler);
+        ctx.guard.set_vm(vm);
         ctx.network_backend = network_backend;
 
         tracing::info!(

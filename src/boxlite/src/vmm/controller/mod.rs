@@ -6,11 +6,11 @@
 //!
 //! ## Architecture
 //!
-//! - **VmmController**: Spawning operations (creates VmmHandler)
-//! - **VmmHandler**: Runtime operations on running VM (stop, metrics, etc.)
+//! - **ShimController**: Spawning operations, returning a `VmHandle`
+//! - **VmHandle**: Runtime operations on a running VM (stop, metrics, devices)
 //!
 //! This separation enables:
-//! - Reconnection to existing VMs (VmmHandler::attach)
+//! - Reconnection to existing VMs (`VmHandle::attach`, `VmHandle::reconnect`)
 //! - Clear lifecycle boundaries (spawn vs runtime)
 //! - Caller-controlled GuestSession creation
 
@@ -24,12 +24,64 @@ mod spawn;
 pub mod watchdog;
 
 use crate::vmm::InstanceSpec;
+#[cfg(test)]
+use crate::{
+    BoxID,
+    runtime::layout::BoxFilesystemLayout,
+    util::{PidFileWriter, PidRecord, ShimPidRecord},
+    vmm::{VmHandle, VmIdentity, VmmKind},
+};
 use boxlite_shared::BoxliteResult;
-pub(crate) use handler::SharedVmmHandler;
 pub use handler::VmmHandler;
 pub use shim::{ShimController, ShimHandler};
 #[cfg(test)]
 pub(crate) use spawn::{SpawnedChild, SpawnedShim};
+
+/// Start a stand-in shim for lifecycle tests: `sleep`, recorded in the box's
+/// `shim.pid` the way a spawn records a shim, with the handle recovery attaches.
+///
+/// The returned child is the caller's to keep alive or reap.
+#[cfg(test)]
+pub(crate) fn stand_in_shim(
+    layout: &BoxFilesystemLayout,
+    box_id: &BoxID,
+    engine: VmmKind,
+) -> (std::process::Child, VmHandle) {
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn stand-in shim");
+    let vm = attach_stand_in_shim(&child, layout, box_id, engine);
+    (child, vm)
+}
+
+/// Record `shim` in the box's `shim.pid` and attach to it as recovery does.
+#[cfg(test)]
+pub(crate) fn attach_stand_in_shim(
+    shim: &std::process::Child,
+    layout: &BoxFilesystemLayout,
+    box_id: &BoxID,
+    engine: VmmKind,
+) -> VmHandle {
+    let pid = shim.id();
+    let start_time = crate::util::process_start_time(pid).expect("OS reports start_time");
+    let process = PidRecord {
+        pid,
+        start_time: Some(start_time),
+    };
+    std::fs::create_dir_all(layout.root()).expect("create box home");
+    PidFileWriter::at(&layout.pid_file_path())
+        .expect("create PID writer")
+        .write_shim(&ShimPidRecord::with_runtime_port_control(process))
+        .expect("write shim.pid");
+    VmHandle::attach(VmIdentity {
+        box_id: box_id.clone(),
+        layout: layout.clone(),
+        engine,
+        process,
+    })
+    .expect("attach stand-in shim")
+}
 
 /// Raw metrics collected from Box processes.
 #[derive(Clone, Debug, Default)]

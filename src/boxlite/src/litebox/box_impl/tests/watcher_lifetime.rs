@@ -218,47 +218,48 @@ async fn watcher_reaping_after_reattached_stop_escalates() {
 }
 
 #[tokio::test]
-async fn watcher_shutdown_keeps_released_pid_out_of_later_stop() {
-    struct ReleasedShim(u32);
-    impl VmmHandler for ReleasedShim {
-        fn stop(&mut self) -> BoxliteResult<()> {
-            panic!("stop signalled a shim after its exit was observed")
-        }
-        fn pid(&self) -> u32 {
-            self.0
-        }
-        fn is_running(&self) -> bool {
-            false
-        }
-        fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-            Ok(VmmMetrics::default())
-        }
-    }
-
-    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-    let bx = &fixture.box_impl;
-    let child = ChildGuard(
-        std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap(),
-    );
-    let pid = child.0.id();
-    {
-        let mut state = bx.state.write();
-        state.pid = Some(pid);
-        bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
-    }
-    *bx.live.get().unwrap().handler.lock().unwrap() = Box::new(ReleasedShim(pid));
+async fn watcher_shutdown_keeps_released_shim_out_of_later_stop() {
+    let (_home, runtime) = runtime_for_watcher();
+    let (mut child, id, pid) = running_box_with_standin(&runtime, false, 7, vec![]);
+    let (config, state) = runtime
+        .box_manager
+        .box_by_id(&id)
+        .expect("load box")
+        .expect("box exists");
+    let bx = Arc::new(BoxImpl::new(
+        config,
+        state,
+        runtime.clone(),
+        runtime.shutdown_token.child_token(),
+    ));
+    assert!(bx.set_live_for_test(LiveState::new(
+        crate::vmm::controller::attach_stand_in_shim(&child.0, &bx.layout, &id, VmmKind::Libkrun,),
+        GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        None,
+        None,
+        BoxMetricsStorage::new(),
+        Disk::new(
+            bx.layout.disks_dir().join("container.qcow2"),
+            DiskFormat::Qcow2,
+            true,
+        ),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    )));
     bx.watch_running_box().unwrap();
-    let db = reject_shim_exit(&bx.runtime, bx.id(), pid).await;
-    bx.runtime.shutdown(Some(1)).await.unwrap();
+    let db = reject_shim_exit(&runtime, &id, pid).await;
+    runtime.shutdown(Some(1)).await.unwrap();
     db.execute_batch("DROP TRIGGER reject_exit").unwrap();
 
     bx.stop().await.unwrap();
     assert_eq!(
-        bx.runtime.box_manager.update_box(bx.id()).unwrap().status,
+        runtime.box_manager.update_box(&id).unwrap().status,
         BoxStatus::Stopped
+    );
+    assert_eq!(
+        child.0.try_wait().unwrap_err().raw_os_error(),
+        Some(libc::ECHILD)
     );
 }
 
