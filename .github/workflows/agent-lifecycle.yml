@@ -1,0 +1,68 @@
+name: Agent lifecycle E2E
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/agent-lifecycle.yml'
+      - 'apps/e2e/local.py'
+      - 'apps/e2e/dual_runner.py'
+      - 'apps/e2e/prepare_agents.sh'
+      - 'apps/e2e/cases/test_checkpoints.py'
+      - 'apps/runner/pkg/boxlite/**'
+      - 'apps/infra/mdeploy/runner-codex/**'
+      - 'apps/infra/mdeploy/runner-opencode/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-lifecycle-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  transfers:
+    # systemd units, /dev/kvm and FUSE belong exclusively to this disposable VM.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 5287de273e99bd4364c44357d6d70a3e35e3db26
+          path: target/legacy
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/runner/go.mod
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Prepare the host and volume driver
+        run: |
+          test -c /dev/kvm && test -c /dev/fuse
+          sudo chmod a+rw /dev/kvm
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          BOXLITE_SETUP_MODE=build SKIP_INSTALL_GO=1 SKIP_INSTALL_NODEJS=1 bash scripts/setup/setup-ubuntu.sh
+          corepack enable
+          curl -fsSL --retry 3 https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb -o /tmp/mount-s3.deb
+          echo '090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  /tmp/mount-s3.deb' | sha256sum -c -
+          sudo apt-get install -y /tmp/mount-s3.deb busybox-static redis-tools postgresql-client libfuse2t64
+          echo user_allow_other | sudo tee -a /etc/fuse.conf
+      - name: Upgrade, restore and drain
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: make test:e2e:dual-runner
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agent-lifecycle-junit
+          path: target/e2e/agent-lifecycle.xml
+          if-no-files-found: error

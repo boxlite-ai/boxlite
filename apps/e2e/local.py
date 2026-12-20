@@ -676,7 +676,7 @@ def reap_unrecoverable_boxes():
             raise Failure("unrecoverable box processes survived startup cleanup")
 
 
-def start(env):
+def start(env, *, start_runner=None):
     """Restart host services after reaping only unrecoverable owned guests."""
     stop_host()
     reap_unrecoverable_boxes()
@@ -690,6 +690,9 @@ def start(env):
             ("registry-proxy", "REGISTRY_PROXY", "/health"),
             ("runner", "RUNNER", "/"),
             ("proxy", "PROXY", "/health")):
+        if name == "runner" and start_runner is not None:
+            start_runner()
+            continue
         start_process(
             name, [STATE / "bin" / name], STATE,
             f"{endpoint(port)}{health}", env, 90)

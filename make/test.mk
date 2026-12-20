@@ -1112,3 +1112,16 @@ test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE
 	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image target/x86_64-unknown-linux-gnu/debug/examples/nested_linux "$(VMM_KERNEL)"
 	@cargo test -p boxlite --features native --test native_nested --no-run
 	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" timeout 180s cargo test -p boxlite --features native --test native_nested -- --ignored --test-threads=1 --nocapture
+
+.PHONY: test\:e2e\:dual-runner
+test\:e2e\:dual-runner:
+	@test "$$RUNNER_ENVIRONMENT" = github-hosted && test "$$GITHUB_ACTIONS" = true
+	$(MAKE) test:e2e:deps test:e2e:deps:apps
+	$(MAKE) runtime:debug
+	$(MAKE) SETUP_DONE=1 test:e2e:build:python dev:go
+	$(MAKE) test:e2e:build:runner test:e2e:build:proxies
+	@mkdir -p target/legacy/target
+	@ln -s "$(PROJECT_ROOT)/target/debug" target/legacy/target/debug
+	$(MAKE) -C target/legacy test:e2e:build:runner E2E_STATE_DIR="$(PROJECT_ROOT)/target/legacy/target/e2e"
+	@bash apps/e2e/prepare_agents.sh "$(E2E_STATE_DIR)"
+	@"$(E2E_PYTHON)" apps/e2e/dual_runner.py

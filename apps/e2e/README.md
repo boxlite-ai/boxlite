@@ -889,3 +889,30 @@ has ten minutes to move the stopped Box. The test starts the same Box on the
 destination, checks the Agent mount and marker, and verifies user volume
 identity, data and write access for the volume case. The suite leaves supplied
 Boxes and checkpoints in place. The environment owner handles drain and cleanup.
+
+### Dual Runner CI
+
+The Agent lifecycle E2E workflow runs on a disposable Ubuntu VM for pull
+requests that touch the selected Runner, installation and checkpoint paths.
+After the workflow lands on the default branch, it can also run on demand
+from Actions → Agent lifecycle E2E → Run workflow. Choose the revision to
+test. The job builds that revision and the pinned bundle-era Runner against
+one native SDK. It never connects to a deployed stage.
+
+The job runs `make test:e2e:dual-runner` on a fresh GitHub-hosted machine
+with KVM, FUSE, Docker Compose and systemd. The two services have separate
+VM homes and private mounts at `/opt/boxlite`. They share the checkout's
+local API, database, S3 storage and checkpoint emulator.
+
+1. Runner A captures an agent-free disk, then installs historical releases
+   and creates the bundle-based fixtures. The upgrade keeps A's snapshots.
+2. Runner B starts with only the current tools. Before each transfer the
+   suite excludes the source from local scheduling. A restore on the wrong
+   Runner fails immediately. The tests check actual placement and guest data.
+3. The migration cases stop each source Box and drain A. The API's normal
+   migration worker moves it to B. The volume case checks data and writes.
+
+Download `agent-lifecycle-junit` to inspect the baseline and seven transfer
+cases. A missing or skipped required case fails the job. Only the disposable
+job controls scheduling. Running the ordinary cloud suite retains its existing
+opt-in fixtures and bounded retries.
