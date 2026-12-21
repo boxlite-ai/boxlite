@@ -196,12 +196,13 @@ late metadata update onto its own replacement; uploads keep earlier writes after
 a conflict. Request paths follow image directory symlinks such as
 `/lib -> /usr/lib`.
 
-REST runtimes negotiate chunked upload sessions via `/v1/config`
-(`file_upload_chunks_enabled`). When supported, host-to-box uploads stream in
-server-sized chunks and forward `overwrite=false`; when the capability is
-absent or the server returns `501`, `overwrite=true` falls back to
-`PUT /files` while `overwrite=false` is refused as unsupported so older runners
-never silently replace files.
+Before a host-to-box upload, REST runtimes probe `GET /v1/config` for
+`file_upload_chunks_enabled` and cache the response per client. When supported,
+host-to-box uploads stream in server-sized chunks and forward `overwrite=false`;
+when `/v1/config` returns `404`, the capability is absent or `false`, or the
+server returns `501`, `overwrite=true` falls back to `PUT /files` while
+`overwrite=false` is refused as unsupported so older runners never silently
+replace files.
 REST copy-out currently extracts with overwrite enabled and does not enforce
 `CopyOptions::no_overwrite()`.
 
