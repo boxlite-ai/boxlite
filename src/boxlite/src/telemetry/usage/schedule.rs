@@ -1,0 +1,160 @@
+//! Per-client first use and a single shared periodic deadline. The parent
+//! registers work. Only the uploader consumes a slot, immediately before HTTP.
+use super::{
+    counts::{Context, digest},
+    state::{self, State},
+};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use std::io;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Active {
+    pub day: NaiveDate,
+    #[serde(flatten)]
+    pub context: Context,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Slot {
+    context: Context,
+    destination: String,
+    attempted: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Schedule {
+    day: NaiveDate,
+    slots: Vec<Slot>,
+    interval: u8,
+    next: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Due {
+    First(Active),
+    Periodic,
+}
+
+impl State {
+    pub fn schedule(&self, now: DateTime<Utc>, hours: u8) -> io::Result<Schedule> {
+        let old = state::read::<Schedule>(&self.root.join("schedule.json"))?;
+        if let Some(old) = old {
+            if old.day > now.date_naive() {
+                return Err(io::Error::other("UTC clock moved backwards"));
+            }
+            if old.day == now.date_naive() {
+                return Ok(old);
+            }
+        }
+        Ok(Schedule {
+            day: now.date_naive(),
+            slots: Vec::new(),
+            interval: hours,
+            next: now + Duration::hours(hours.into()),
+        })
+    }
+}
+
+impl Schedule {
+    pub fn register(&mut self, state: &State, endpoint: &str, context: &Context) -> io::Result<()> {
+        if self.slots.iter().any(|s| s.context.sdk == context.sdk) {
+            return Ok(());
+        }
+        self.slots.push(Slot {
+            context: context.clone(),
+            destination: digest(endpoint.as_bytes()),
+            attempted: false,
+        });
+        self.store(state)
+    }
+
+    pub fn due(&self, now: DateTime<Utc>, endpoint: &str) -> Option<Due> {
+        if self.day != now.date_naive() {
+            return None;
+        }
+        let dest = digest(endpoint.as_bytes());
+        if let Some(slot) = self
+            .slots
+            .iter()
+            .find(|s| !s.attempted && s.destination == dest)
+        {
+            return Some(Due::First(Active {
+                day: self.day,
+                context: slot.context.clone(),
+            }));
+        }
+        (!self.slots.is_empty() && self.next <= now).then_some(Due::Periodic)
+    }
+
+    pub fn claim(
+        &mut self,
+        state: &State,
+        now: DateTime<Utc>,
+        endpoint: &str,
+    ) -> io::Result<Option<Due>> {
+        let Some(task) = self.due(now, endpoint) else {
+            return Ok(None);
+        };
+        match &task {
+            Due::First(active) => {
+                let slot = self
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.context.sdk == active.context.sdk)
+                    .ok_or_else(|| io::Error::other("unknown first use"))?;
+                slot.attempted = true;
+            }
+            Due::Periodic => self.next = now + Duration::hours(self.interval.into()),
+        }
+        self.store(state)?;
+        Ok(Some(task))
+    }
+
+    fn store(&self, state: &State) -> io::Result<()> {
+        state::save(&state.root.join("schedule.json"), self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::{Sdk, usage::counts::Backend};
+    #[test]
+    fn only_one_first_per_client_and_one_shared_timer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::acquire(&tmp.path().join("root")).unwrap();
+        let now = DateTime::UNIX_EPOCH;
+        for sdk in [Sdk::Cli, Sdk::Python, Sdk::Node, Sdk::C, Sdk::Go, Sdk::Rust] {
+            let mut schedule = state.schedule(now, 6).unwrap();
+            for backend in [Backend::Local, Backend::Cloud] {
+                schedule
+                    .register(&state, "one", &Context::new(sdk, backend).unwrap())
+                    .unwrap();
+            }
+            assert!(schedule.due(now, "two").is_none());
+            assert!(matches!(
+                schedule.claim(&state, now, "one").unwrap(),
+                Some(Due::First(_))
+            ));
+            assert!(state.schedule(now, 6).unwrap().due(now, "one").is_none());
+        }
+        let later = now + Duration::hours(6);
+        let mut s = state.schedule(later, 6).unwrap();
+        assert!(matches!(
+            s.claim(&state, later, "one").unwrap(),
+            Some(Due::Periodic)
+        ));
+        assert!(s.due(later, "one").is_none());
+        let tomorrow = now + Duration::days(1);
+        assert!(s.due(tomorrow, "one").is_none());
+        let mut next = state.schedule(tomorrow, 24).unwrap();
+        next.register(
+            &state,
+            "one",
+            &Context::new(Sdk::Python, Backend::Cloud).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(next.due(tomorrow, "one"), Some(Due::First(_))));
+    }
+}

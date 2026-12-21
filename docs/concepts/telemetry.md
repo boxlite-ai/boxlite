@@ -255,3 +255,7 @@ during recovery. The client caps each active segment at 16 MiB.
 At UTC midnight the next write selects a new series. Pending days remain
 eligible regardless of time offline. Acknowledging a snapshot of 100
 while the live count reaches 120 leaves 120 eligible for the next upload.
+
+First use requests bypass the interval. With a six-hour period, Python
+at 09:00 and CLI at 10:00 each trigger a first-use request. The next
+shared snapshot is due at 15:00 UTC.
