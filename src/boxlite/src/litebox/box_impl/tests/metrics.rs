@@ -1,4 +1,4 @@
-//! Unit tests for BoxImpl::metrics() collection, guest CPU percentage forwarding,
+//! Unit tests for BoxImpl::metrics() collection, host CPU accounting,
 //! non-waking state checks, legacy guest degradation, and gvproxy stats mapping.
 
 use super::*;
@@ -27,14 +27,12 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 struct MockMetricsGuest {
-    windows: Arc<Mutex<Vec<u64>>>,
     responses: Arc<Mutex<VecDeque<Result<GetMetricsResponse, Status>>>>,
 }
 
 impl MockMetricsGuest {
     fn new(responses: Vec<Result<GetMetricsResponse, Status>>) -> Self {
         Self {
-            windows: Default::default(),
             responses: Arc::new(Mutex::new(responses.into())),
         }
     }
@@ -90,9 +88,8 @@ impl Guest for MockMetricsGuest {
     }
     async fn get_metrics(
         &self,
-        request: Request<GetMetricsRequest>,
+        _: Request<GetMetricsRequest>,
     ) -> Result<Response<GetMetricsResponse>, Status> {
-        self.windows.lock().push(request.into_inner().cpu_window);
         match self.responses.lock().pop_front() {
             Some(Ok(resp)) => Ok(Response::new(resp)),
             Some(Err(status)) => Err(status),
@@ -321,10 +318,7 @@ async fn metrics_combines_sources_without_deriving_cpu_from_raw_counters() {
     assert_eq!(first.network_tcp_errors, Some(0));
 
     let second = bx.metrics().await.expect("second metrics call succeeds");
-    assert_eq!(
-        second.cpu_percent, None,
-        "only the guest can report CPU percent"
-    );
+    assert_eq!(second.cpu_percent, None, "no host counter for the dummy VM");
     assert_eq!(second.memory_bytes, Some(50 * 1024 * 1024));
     assert_eq!(second.memory_total_bytes, Some(512 * 1024 * 1024));
 
@@ -423,18 +417,11 @@ async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
 }
 
 #[tokio::test]
-async fn forwards_guest_percent_and_changes_window_on_resume() {
-    let guest = MockMetricsGuest::new(
-        [Some(37.5), Some(0.0), None, Some(20.0)]
-            .into_iter()
-            .map(|cpu_percent| GetMetricsResponse {
-                cpu_percent,
-                ..Default::default()
-            })
-            .map(Ok)
-            .collect(),
-    );
-    let windows = guest.windows.clone();
+async fn ignores_guest_cpu_even_when_it_reports_a_percentage() {
+    let guest = MockMetricsGuest::new(vec![Ok(GetMetricsResponse {
+        cpu_percent: Some(37.5),
+        ..Default::default()
+    })]);
     let tmp = TempDir::new_in("/tmp").unwrap();
     let (session, server) = spawn_guest(tmp.path(), guest).await;
     let live = LiveState::new(
@@ -450,14 +437,10 @@ async fn forwards_guest_percent_and_changes_window_on_resume() {
     );
     let bx = make_box_impl(&tmp, BoxStatus::Running, BoxOptions::default(), Some(live));
 
-    assert_eq!(bx.metrics().await.unwrap().cpu_percent, Some(37.5));
-    assert_eq!(bx.metrics().await.unwrap().cpu_percent, Some(0.0));
-    bx.reset_cpu_window();
-    assert_eq!(bx.metrics().await.unwrap().cpu_percent, None);
-    assert_eq!(bx.metrics().await.unwrap().cpu_percent, Some(20.0));
-    let windows = windows.lock();
-    assert_eq!(windows[0], windows[1]);
-    assert_ne!(windows[1], windows[2]);
-    assert_eq!(windows[2], windows[3]);
+    assert_eq!(
+        bx.metrics().await.unwrap().cpu_percent,
+        None,
+        "first host read has no baseline"
+    );
     server.abort();
 }

@@ -2269,7 +2269,7 @@ paths:
       summary: Get per-box metrics
       description: |
         Returns resource usage and execution metrics for a running box.
-        Includes guest CPU, memory, disk (Disk rootfs strategy only), host
+        Includes host CPU, guest memory and disk (Disk rootfs strategy only), host
         gvproxy network stats, and stage-level boot timing. Never starts or
         resumes a non-running box.
       tags: [Metrics]
@@ -5092,7 +5092,7 @@ components:
         cpu_percent:
           type: [number, "null"]
           format: float
-          description: Container CPU usage percentage (0.0 - 100.0) normalized by effective CPU quota; null when baseline or cgroup accounting is unavailable
+          description: Host CPU time charged to the Box as a percentage of its CPU budget (0.0 - 100.0). Null when the baseline or host counter is unavailable.
         memory_bytes:
           type: [integer, "null"]
           description: Guest memory usage in bytes (MemTotal - MemAvailable from /proc/meminfo); null when guest metrics are unavailable

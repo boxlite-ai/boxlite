@@ -321,18 +321,14 @@ message ResizeFilesystemResponse {}
 message GetMetricsRequest {
   // Optional explicit container_id; empty selects the sole container.
   optional string container_id = 1;
-  // Opaque sampling window shared by reads until resume or reattachment.
-  fixed64 cpu_window = 2;
+  reserved 2;
 }
 
 message GetMetricsResponse {
-  // Container cgroup v2 cpu.stat usage_usec; absent if cgroup or running container is unavailable.
+  // CPU fields are kept for interoperability with earlier guests. Hosts ignore them.
   optional uint64 cpu_usage_usec = 1;
-  // Container cgroup v2 cpu.max quota in microseconds; absent if unlimited ("max") or unavailable.
   optional int64 cpu_quota_us = 2;
-  // Container cgroup v2 cpu.max period in microseconds; absent if unavailable.
   optional uint64 cpu_period_us = 3;
-  // Number of online CPUs visible to the guest.
   uint32 cpu_count = 4;
   // Guest memory usage in bytes (MemTotal - MemAvailable from /proc/meminfo).
   optional uint64 memory_used_bytes = 5;
@@ -344,7 +340,7 @@ message GetMetricsResponse {
   optional uint64 disk_total_bytes = 8;
   // Guest CLOCK_MONOTONIC timestamp in nanoseconds at collection time.
   uint64 collected_at_monotonic_ns = 9;
-  // Quota-normalized usage since the previous sample in this window, if available.
+  // Legacy guest CPU percentage. Host accounting is authoritative.
   optional float cpu_percent = 10;
 }
 

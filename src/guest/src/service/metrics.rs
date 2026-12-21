@@ -1,137 +1,27 @@
-//! Guest resource metrics collection.
-//!
-//! Reads container cgroup v2 CPU accounting, guest `/proc/meminfo`, and
-//! `statvfs` on the container's `shared_rootfs` mount (Disk rootfs strategy
-//! only). Never sleeps and never falls back to host-wide `/proc/stat` or
-//! guest `/`.
+//! Guest memory and Disk rootfs metrics.
 
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::container::cpu_metrics::CpuSampler;
 use boxlite_shared::GetMetricsResponse;
-use std::sync::{Arc, Mutex};
 
-const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-const MEMINFO_PATH: &str = "/proc/meminfo";
-
-/// Inputs selected from the container registry before running blocking I/O.
-#[derive(Debug, Clone)]
-pub(super) struct MetricsTarget {
-    pub cpu: Option<Arc<Mutex<CpuSampler>>>,
-    pub cpu_window: u64,
-    pub container_id: Option<String>,
-    pub container_running: bool,
-    pub disk_rootfs: Option<PathBuf>,
+pub(super) fn collect_metrics(disk_rootfs: Option<&Path>) -> GetMetricsResponse {
+    collect_metrics_from(disk_rootfs, Path::new("/proc/meminfo"))
 }
 
-/// Collect a snapshot using the standard guest sysfs/procfs paths.
-pub(super) fn collect_metrics(target: &MetricsTarget) -> GetMetricsResponse {
-    collect_metrics_from(target, Path::new(CGROUP_ROOT), Path::new(MEMINFO_PATH))
-}
-
-fn collect_metrics_from(
-    target: &MetricsTarget,
-    cgroup_root: &Path,
-    meminfo_path: &Path,
-) -> GetMetricsResponse {
-    // Serialize the cgroup read and baseline update without holding the container lock.
-    let mut sampler = target
-        .cpu
-        .as_ref()
-        .map(|cpu| cpu.lock().unwrap_or_else(|e| e.into_inner()));
-    let (cpu_usage_usec, cpu_quota_us, cpu_period_us) =
-        match (&target.container_id, target.container_running) {
-            (Some(id), true) => {
-                let dir = cgroup_root.join(format!("boxlite:{id}"));
-                let usage = read_cgroup_cpu_usage_usec(&dir);
-                let (quota, period) = read_cgroup_cpu_max(&dir);
-                (usage, quota, period)
-            }
-            _ => (None, None, None),
-        };
-
-    let collected_at_monotonic_ns = read_monotonic_ns();
-    let cpu_count = online_cpu_count();
-    let cpu_percent = sampler.as_mut().and_then(|cpu| {
-        cpu.observe(
-            target.cpu_window,
-            cpu_usage_usec,
-            collected_at_monotonic_ns,
-            (cpu_quota_us, cpu_period_us),
-            cpu_count,
-        )
-    });
-    drop(sampler);
-
-    let (memory_used_bytes, memory_total_bytes) = read_meminfo(meminfo_path);
-    let (disk_used_bytes, disk_total_bytes) = match &target.disk_rootfs {
-        Some(path) => match read_disk_statvfs(path) {
-            Some((used, total)) => (Some(used), Some(total)),
-            None => (None, None),
-        },
-        None => (None, None),
-    };
-
+fn collect_metrics_from(disk_rootfs: Option<&Path>, meminfo: &Path) -> GetMetricsResponse {
+    let (memory_used_bytes, memory_total_bytes) = read_meminfo(meminfo);
+    let (disk_used_bytes, disk_total_bytes) = disk_rootfs.and_then(read_disk_statvfs).unzip();
     GetMetricsResponse {
-        cpu_usage_usec,
-        cpu_quota_us,
-        cpu_period_us,
-        cpu_count,
-        cpu_percent,
         memory_used_bytes,
         memory_total_bytes,
         disk_used_bytes,
         disk_total_bytes,
-        collected_at_monotonic_ns,
+        collected_at_monotonic_ns: read_monotonic_ns(),
+        ..Default::default()
     }
-}
-
-/// Read `usage_usec` from `<cgroup_dir>/cpu.stat`.
-///
-/// Returns `None` when the cgroup or field is absent — never falls back to `/proc/stat`.
-pub(super) fn read_cgroup_cpu_usage_usec(cgroup_dir: &Path) -> Option<u64> {
-    let text = fs::read_to_string(cgroup_dir.join("cpu.stat")).ok()?;
-    parse_cpu_stat_usage_usec(&text)
-}
-
-fn parse_cpu_stat_usage_usec(text: &str) -> Option<u64> {
-    for line in text.lines() {
-        let mut parts = line.split_ascii_whitespace();
-        if parts.next() == Some("usage_usec") {
-            return parts.next()?.parse::<u64>().ok();
-        }
-    }
-    None
-}
-
-/// Read `(quota_us, period_us)` from `<cgroup_dir>/cpu.max`.
-///
-/// `"max <period>"` yields `(None, Some(period))`.
-pub(super) fn read_cgroup_cpu_max(cgroup_dir: &Path) -> (Option<i64>, Option<u64>) {
-    let Ok(text) = fs::read_to_string(cgroup_dir.join("cpu.max")) else {
-        return (None, None);
-    };
-    parse_cpu_max(&text)
-}
-
-fn parse_cpu_max(text: &str) -> (Option<i64>, Option<u64>) {
-    let mut parts = text.split_ascii_whitespace();
-    let Some(quota_raw) = parts.next() else {
-        return (None, None);
-    };
-    let period = parts
-        .next()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&p| p > 0);
-    let quota = if quota_raw == "max" {
-        None
-    } else {
-        quota_raw.parse::<i64>().ok().filter(|&q| q > 0)
-    };
-    (quota, period)
 }
 
 /// Read `(memory_used_bytes, memory_total_bytes)` from `/proc/meminfo`.
@@ -196,12 +86,6 @@ pub(super) fn read_disk_statvfs(path: &Path) -> Option<(u64, u64)> {
     Some((used, total))
 }
 
-fn online_cpu_count() -> u32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(u32::MAX as usize) as u32)
-        .unwrap_or(1)
-}
-
 fn read_monotonic_ns() -> u64 {
     let mut ts = nix::libc::timespec {
         tv_sec: 0,
@@ -224,24 +108,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_cgroup_cpu_stat_and_max() {
-        assert_eq!(
-            parse_cpu_stat_usage_usec("usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n"),
-            Some(123_456)
-        );
-        assert_eq!(parse_cpu_stat_usage_usec("user_usec 100\n"), None);
-        assert_eq!(parse_cpu_stat_usage_usec("usage_usec invalid\n"), None);
-
-        assert_eq!(
-            parse_cpu_max("50000 100000\n"),
-            (Some(50_000), Some(100_000))
-        );
-        assert_eq!(parse_cpu_max("max 100000\n"), (None, Some(100_000)));
-        assert_eq!(parse_cpu_max("0 100000\n"), (None, Some(100_000)));
-        assert_eq!(parse_cpu_max(""), (None, None));
-    }
-
-    #[test]
     fn parses_meminfo_total_minus_available() {
         let sample = "\
 MemTotal:       1006632 kB
@@ -262,75 +128,19 @@ Buffers:          10000 kB
     }
 
     #[test]
-    fn collect_metrics_respects_missing_cgroup_stopped_container_and_disk_strategy() {
+    fn collect_metrics_reports_memory_independently_of_disk() {
         let root = tempfile::tempdir().unwrap();
-        let cgroup_root = root.path().join("cgroup");
-        let cgroup_dir = cgroup_root.join("boxlite:c1");
-        fs::create_dir_all(&cgroup_dir).unwrap();
-        fs::write(cgroup_dir.join("cpu.stat"), "usage_usec 42000\n").unwrap();
-        fs::write(cgroup_dir.join("cpu.max"), "50000 100000\n").unwrap();
-
         let meminfo = root.path().join("meminfo");
         fs::write(&meminfo, "MemTotal: 2048 kB\nMemAvailable: 512 kB\n").unwrap();
-
-        let disk_dir = root.path().join("shared_rootfs");
-        fs::create_dir_all(&disk_dir).unwrap();
-
-        // Running container with Disk strategy reports CPU, memory, and disk.
-        let mut target = MetricsTarget {
-            container_id: Some("c1".into()),
-            container_running: true,
-            disk_rootfs: Some(disk_dir.clone()),
-            cpu: Some(Default::default()),
-            cpu_window: 1,
-        };
-        let running = collect_metrics_from(&target, &cgroup_root, &meminfo);
-        assert_eq!(running.cpu_percent, None);
-        assert_eq!(running.cpu_usage_usec, Some(42_000));
-        assert_eq!(running.cpu_quota_us, Some(50_000));
-        assert_eq!(running.cpu_period_us, Some(100_000));
-        assert_eq!(running.memory_used_bytes, Some(1536 * 1024));
-        assert_eq!(running.memory_total_bytes, Some(2048 * 1024));
-        assert!(running.disk_total_bytes.is_some());
-        assert!(running.disk_used_bytes.is_some());
-        assert!(running.collected_at_monotonic_ns > 0);
-        assert!(running.cpu_count >= 1);
-        let idle = collect_metrics_from(&target, &cgroup_root, &meminfo);
-        assert_eq!(idle.cpu_percent, Some(0.0));
-        target.cpu_window += 1;
-        let resumed = collect_metrics_from(&target, &cgroup_root, &meminfo);
-        assert_eq!(resumed.cpu_percent, None);
-
-        // Stopped container omits CPU; non-Disk strategy omits all disk fields.
-        let stopped_non_disk = collect_metrics_from(
-            &MetricsTarget {
-                container_id: Some("c1".into()),
-                container_running: false,
-                disk_rootfs: None,
-                ..target.clone()
-            },
-            &cgroup_root,
-            &meminfo,
-        );
-        assert_eq!(stopped_non_disk.cpu_usage_usec, None);
-        assert_eq!(stopped_non_disk.cpu_quota_us, None);
-        assert_eq!(stopped_non_disk.cpu_period_us, None);
-        assert_eq!(stopped_non_disk.disk_used_bytes, None);
-        assert_eq!(stopped_non_disk.disk_total_bytes, None);
-        assert_eq!(stopped_non_disk.memory_used_bytes, Some(1536 * 1024));
-
-        // Missing cgroup omits CPU rather than falling back to /proc/stat.
-        let missing_cgroup = collect_metrics_from(
-            &MetricsTarget {
-                container_id: Some("missing".into()),
-                container_running: true,
-                disk_rootfs: None,
-                ..target
-            },
-            &cgroup_root,
-            &meminfo,
-        );
-        assert_eq!(missing_cgroup.cpu_usage_usec, None);
-        assert_eq!(missing_cgroup.cpu_percent, None);
+        let sample = collect_metrics_from(Some(root.path()), &meminfo);
+        assert_eq!(sample.memory_used_bytes, Some(1536 * 1024));
+        assert_eq!(sample.memory_total_bytes, Some(2048 * 1024));
+        assert!(sample.disk_total_bytes.is_some());
+        assert!(sample.disk_used_bytes.is_some());
+        assert!(sample.collected_at_monotonic_ns > 0);
+        let no_disk = collect_metrics_from(None, &meminfo);
+        assert_eq!(no_disk.disk_used_bytes, None);
+        assert_eq!(no_disk.disk_total_bytes, None);
+        assert_eq!(no_disk.memory_used_bytes, sample.memory_used_bytes);
     }
 }

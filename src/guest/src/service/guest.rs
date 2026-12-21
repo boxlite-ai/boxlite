@@ -3,7 +3,7 @@
 //! Handles guest initialization and management (Bootstrap, Init, Ping,
 //! Shutdown, Quiesce, Thaw, SyncClock and ResizeFilesystem RPCs).
 
-use crate::service::metrics::{collect_metrics, MetricsTarget};
+use crate::service::metrics::collect_metrics;
 use crate::service::server::GuestServer;
 use boxlite_shared::{
     container_init_response, guest_init_response, Container as ContainerService, GetMetricsRequest,
@@ -422,51 +422,26 @@ impl GuestService for GuestServer {
         request: Request<GetMetricsRequest>,
     ) -> Result<Response<GetMetricsResponse>, Status> {
         let request = request.into_inner();
-        let cpu_window = request.cpu_window;
         let requested_id = request.container_id.filter(|id| !id.is_empty());
-
         let selected = {
             let containers = self.containers.lock().await;
             match requested_id {
-                Some(id) => containers.get(&id).cloned().map(|c| (id, c)),
-                None if containers.len() == 1 => containers
-                    .iter()
-                    .next()
-                    .map(|(id, c)| (id.clone(), c.clone())),
+                Some(id) => containers.get(&id).cloned(),
+                None if containers.len() == 1 => containers.values().next().cloned(),
                 None => None,
             }
         };
-
-        let (container_id, running_override, disk_rootfs, cpu) = match selected {
-            Some((id, container_arc)) => {
-                let container = container_arc.lock().await;
-                (
-                    Some(id),
-                    container.test_running_override(),
-                    container.disk_rootfs().map(std::path::Path::to_path_buf),
-                    Some(container.cpu_metrics.clone()),
-                )
-            }
-            None => (None, None, None, None),
+        let disk_rootfs = match selected {
+            Some(container) => container
+                .lock()
+                .await
+                .disk_rootfs()
+                .map(std::path::Path::to_path_buf),
+            None => None,
         };
-
-        let response = tokio::task::spawn_blocking(move || {
-            let container_running = match (&container_id, running_override) {
-                (_, Some(running)) => running,
-                (Some(id), None) => crate::container::Container::is_running_by_id(id),
-                (None, None) => false,
-            };
-            let target = MetricsTarget {
-                cpu,
-                cpu_window,
-                container_id,
-                container_running,
-                disk_rootfs,
-            };
-            collect_metrics(&target)
-        })
-        .await
-        .map_err(|error| Status::internal(format!("metrics task failed: {error}")))?;
+        let response = tokio::task::spawn_blocking(move || collect_metrics(disk_rootfs.as_deref()))
+            .await
+            .map_err(|error| Status::internal(format!("metrics task failed: {error}")))?;
         Ok(Response::new(response))
     }
 }
@@ -900,7 +875,7 @@ mod tests {
             .into_inner();
         assert!(with_disk.disk_total_bytes.is_some());
         assert!(with_disk.disk_used_bytes.is_some());
-        // Stopped container omits CPU usage.
+        // CPU accounting belongs to the host.
         assert_eq!(with_disk.cpu_usage_usec, None);
     }
 }

@@ -64,7 +64,7 @@ async def test_box_metrics_count_the_execs_that_ran(box):
 
 
 @pytest.mark.asyncio
-async def test_box_metrics_track_guest_cpu_memory_and_disk(box):
+async def test_box_metrics_track_host_cpu_and_guest_memory_and_disk(box):
     async with asyncio.timeout(30):
         before = await box.metrics()
         assert before.memory_bytes is not None and before.memory_total_bytes is not None

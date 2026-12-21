@@ -14,8 +14,8 @@ RuntimeMetrics (host-side atomic counters)
   - total_exec_errors
 
 BoxMetrics (per-Box live snapshot)
+  ├─ Host CPU accounting → cpu_percent
   ├─ Guest GetMetrics RPC (vsock:2695, 2s timeout)
-  │    ├─ cpu_percent          ← container cgroup v2 cpu.stat delta ÷ effective CPU quota
   │    ├─ memory_bytes         ← guest /proc/meminfo (MemTotal - MemAvailable)
   │    ├─ memory_total_bytes   ← guest /proc/meminfo (MemTotal)
   │    └─ disk_{used,total}_bytes ← statvfs on shared_rootfs (Disk strategy only)
@@ -30,17 +30,15 @@ BoxMetrics (per-Box live snapshot)
 ## Collection semantics
 
 - **Read-only, never wakes boxes**: `metrics()` attaches only to a box whose status is `Running` (via `existing_live_state()`). Querying a `Configured`, `Stopped`, or `Paused` box returns `InvalidState` (`409 Conflict` over HTTP) without starting or resuming the VM.
-- **CPU percentage**: The guest keeps one previous valid sample per container. Each request reads `cpu.stat` and the guest monotonic clock without sleeping. The guest divides CPU time used by the time available under `cpu.max`, falling back to the configured quota (including `max_cpu_time`) and then the online CPU count. Single-shot `boxlite stats` samples twice (~250 ms apart) to show instantaneous CPU%; `boxlite stats -s` uses its 1-second refresh interval. Missing cgroup v2 controllers leave `cpu_percent` absent (`N/A`) rather than falling back to guest-wide `/proc/stat`.
+- **CPU percentage** measures the CPU time charged to the Box on the host between two valid reads, divided by elapsed time and effective cores, capped at 100%. Single-shot `boxlite stats` retries after about 250 ms when the first read has no percentage.
 - **Memory**: Measured inside the guest from `/proc/meminfo` as `memory_bytes = MemTotal - MemAvailable` and `memory_total_bytes = MemTotal`, excluding reclaimable page cache while accounting for guest kernel and container memory.
 - **Disk**: Measured via `statvfs` on the container's `shared_rootfs` mount only for the `Disk` rootfs strategy. Non-`Disk` strategies leave `disk_used_bytes` and `disk_total_bytes` absent (`N/A`).
 - **Network direction**: `network_bytes_sent` preserves host-to-guest semantics (Box RX), and `network_bytes_received` preserves guest-to-host semantics (Box TX). CLI `boxlite stats` displays them as `Net RX` and `Net TX`.
-- **Nullability and legacy guest degradation**: Missing metrics (`None` / JSON `null` / `N/A`) are strictly distinguished from genuine `0` readings across Rust, C (`boxlite_box_metrics_v2` / `CBoxMetricsV2.valid_mask`), Go (`BoxMetrics.*Valid` and nullable disk pointers), Python, Node.js, `boxlite serve`, and Runner HTTP responses. Legacy guests that return `UNIMPLEMENTED` for `GetMetrics` degrade CPU, memory, and disk to `N/A` while keeping host network metrics available.
+- **Nullability and legacy guest degradation**: Missing metrics (`None` / JSON `null` / `N/A`) are strictly distinguished from genuine `0` readings across Rust, C (`boxlite_box_metrics_v2` / `CBoxMetricsV2.valid_mask`), Go (`BoxMetrics.*Valid` and nullable disk pointers), Python, Node.js, `boxlite serve`, and Runner HTTP responses. Legacy guests that return `UNIMPLEMENTED` for `GetMetrics` leave memory and disk unavailable. Host CPU and network metrics can still be collected.
 
 ## How a read works
 
-The host checks that the Box is running before contacting either source.
-It collects both snapshots concurrently so a slow network query does not
-delay the start of guest sampling.
+The host checks that the Box is running, then reads CPU time, guest resources and network statistics concurrently.
 
 ```mermaid
 flowchart LR
@@ -48,16 +46,25 @@ flowchart LR
     state -->|No| reject["HTTP 409"]
     state -->|Yes| guest["Guest.GetMetrics"]
     state -->|Yes| net["gvproxy /stats"]
-    guest -->|CPU percentage, memory, disk| result["BoxMetrics"]
+    guest -->|Memory, disk| result["BoxMetrics"]
+    state -->|Yes| cpu["Host CPU time"]
+    cpu -->|CPU percentage| result
     net -->|Network| result
     host["Host counters and timings"] --> result
 ```
 
-The host sends a sampling window ID with each read and changes it before
-resuming the VM or when attaching a new live handle. The guest returns no
-percentage on the first valid read in a window. The host ignores CPU results
-from a previous window. If a guest returns only raw counters, CPU remains
-unavailable while memory and disk readings still work.
+On Linux, the host checks that the recorded PID belongs to the Box cgroup
+and reads its cumulative `cpu.stat` usage. This includes vCPU execution and
+work charged to shim and device threads in that group. I/O wait and work
+charged elsewhere do not count. The denominator uses `cpu.max` when finite
+and the configured CPU count otherwise. Missing Box accounting yields `N/A`.
+On macOS, the host reads the shim process's user and system CPU time and
+uses the configured CPU count.
+
+Each live Box shares a baseline across callers. The first read after start,
+reattachment or resume establishes the baseline and returns no percentage.
+The host discards late samples from earlier windows. Idle intervals report
+0%. A change in effective cores also starts a new interval.
 
 For example, 62.5 ms of CPU time in 250 ms with a 0.5-core
 quota uses 50% of the available 125 ms. A missing sample leaves the last
@@ -72,7 +79,7 @@ alone cannot detect a missing Guest RPC because the host maintains them.
 
 | Source | Workload | Expected change |
 | --- | --- | --- |
-| Container CPU | Hash a buffer continuously after the guest signals readiness | At least one sampling window reports CPU above 0% and at most 100% |
+| Host Box CPU | Hash a buffer continuously after the guest signals readiness | At least one sampling window reports CPU above 0% and at most 100% |
 | Guest memory | Keep 64 MiB of touched memory alive | Used memory grows by at least 32 MiB |
 | Disk rootfs | Write and sync a 16 MiB temporary file under `/workspace` | Used space grows by at least 8 MiB |
 | gvproxy | Complete an outbound HTTP request from a separate Box | Both byte counters increase |
@@ -84,7 +91,7 @@ after sampling. The memory and disk thresholds allow for background changes.
 Both capacities must stay constant, and usage must stay within each capacity.
 
 Run on the [local E2E stack](../../apps/e2e/README.md) with the current SDK,
-Runner and Guest, cgroup v2 CPU accounting, disk-backed storage and outbound
+Runner and Guest, host Box CPU accounting, disk-backed storage and outbound
 access to the suite's `BOXLITE_E2E_EGRESS_ALLOWED_URL` probe.
 
 ```sh

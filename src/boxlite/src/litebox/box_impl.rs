@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::stream::BoxStream;
@@ -41,6 +41,7 @@ use crate::runtime::types::BoxStatus;
 use crate::vmm::{CheckpointTarget, VmHandle, VmmError};
 use crate::{BoxID, BoxInfo};
 
+mod host_cpu;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod mounts;
 mod operations;
@@ -104,7 +105,7 @@ pub(crate) struct LiveState {
 
     // Metrics
     metrics: BoxMetricsStorage,
-    cpu_window: AtomicU64,
+    cpu: Mutex<host_cpu::CpuSampler>,
 
     // Disk resources (kept for lifecycle management)
     _container_rootfs_disk: Disk,
@@ -147,7 +148,7 @@ impl LiveState {
             network: network.map(Arc::from),
             published_ports,
             metrics,
-            cpu_window: AtomicU64::new(rand::random()),
+            cpu: Mutex::default(),
             _container_rootfs_disk: container_rootfs_disk,
             guest_rootfs_disk,
             #[cfg(target_os = "linux")]
@@ -906,10 +907,10 @@ impl BoxImpl {
         }
     }
 
-    /// Start a fresh guest sampling window even if the thaw RPC is skipped.
+    /// Invalidate in-flight host samples before resuming the VM.
     pub(super) fn reset_cpu_window(&self) {
         if let Some(live) = self.live.get() {
-            live.cpu_window.fetch_add(1, Ordering::Relaxed);
+            live.cpu.lock().reset();
         }
     }
 
@@ -926,11 +927,12 @@ impl BoxImpl {
 
         let guest_session = live.guest_session.clone();
         let container_id = self.config.container.id.as_str().to_string();
-        let cpu_window = live.cpu_window.load(Ordering::Relaxed);
+        let cpu_window = live.cpu.lock().window;
+        let cpu_fut = host_cpu::sample(&live.vm, self.id(), &self.config.options);
         let guest_fut = async move {
             match tokio::time::timeout(METRICS_SOURCE_TIMEOUT, async {
                 let mut guest = guest_session.guest().await?;
-                guest.get_metrics(Some(container_id), cpu_window).await
+                guest.get_metrics(Some(container_id)).await
             })
             .await
             {
@@ -962,13 +964,13 @@ impl BoxImpl {
             }
         };
 
-        let (guest_metrics, net_stats) = tokio::join!(guest_fut, net_fut);
+        let (guest_metrics, net_stats, cpu) = tokio::join!(guest_fut, net_fut, cpu_fut);
 
-        let mut sample = LiveMetricsSample::default();
+        let mut sample = LiveMetricsSample {
+            cpu_percent: cpu.and_then(|reading| live.cpu.lock().observe(cpu_window, reading)),
+            ..Default::default()
+        };
         if let Some(gm) = guest_metrics {
-            if live.cpu_window.load(Ordering::Relaxed) == cpu_window {
-                sample.cpu_percent = gm.cpu_percent;
-            }
             sample.memory_bytes = gm.memory_used_bytes;
             sample.memory_total_bytes = gm.memory_total_bytes;
             sample.disk_used_bytes = gm.disk_used_bytes;

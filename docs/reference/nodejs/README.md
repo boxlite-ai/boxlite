@@ -1101,7 +1101,7 @@ Per-box resource metrics.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `cpuPercent` | `number \| undefined` | Container CPU usage (0.0-100.0) |
+| `cpuPercent` | `number \| undefined` | Box CPU usage on the host (0.0-100.0) |
 | `memoryBytes` | `number \| undefined` | Guest memory usage in bytes (`MemTotal - MemAvailable`) |
 | `memoryTotalBytes` | `number \| undefined` | Guest total memory in bytes (`MemTotal`) |
 | `diskUsedBytes` | `number \| undefined` | Container root disk usage in bytes (Disk strategy only) |

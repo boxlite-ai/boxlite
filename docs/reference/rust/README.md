@@ -1712,7 +1712,7 @@ println!("Memory: {:?} bytes", metrics.memory_bytes());
 | `bytes_received_total` | `u64` | Bytes received (stdout/stderr) |
 | `total_create_duration_ms` | `Option<u128>` | Total init time |
 | `guest_boot_duration_ms` | `Option<u128>` | Guest boot time |
-| `cpu_percent` | `Option<f32>` | Container CPU usage (0–100) |
+| `cpu_percent` | `Option<f32>` | Box CPU usage on the host (0–100) |
 | `memory_bytes` | `Option<u64>` | Guest memory usage (`MemTotal - MemAvailable`) |
 | `memory_total_bytes` | `Option<u64>` | Guest total memory (`MemTotal`) |
 | `disk_used_bytes` | `Option<u64>` | Container root disk usage (Disk strategy only) |

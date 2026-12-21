@@ -159,7 +159,7 @@ pub struct BoxMetrics {
     pub total_create_duration_ms: Option<u128>,
     /// Guest connection duration during a cold boot (milliseconds), absent on reattach.
     pub guest_boot_duration_ms: Option<u128>,
-    /// CPU usage percent (0.0-100.0)
+    /// Host CPU time charged to this Box as a percentage of its CPU budget (0.0-100.0)
     pub cpu_percent: Option<f32>,
     /// Memory usage in bytes (`MemTotal - MemAvailable` from guest `/proc/meminfo`)
     pub memory_bytes: Option<u64>,
@@ -281,9 +281,9 @@ impl BoxMetrics {
         self.guest_boot_duration_ms
     }
 
-    /// CPU usage percent (0.0-100.0).
+    /// Host CPU time charged to this Box as a percentage of its CPU budget (0.0-100.0).
     ///
-    /// Returns None if box not started or guest CPU baseline/cgroup accounting is unavailable.
+    /// Returns None if box not started or host CPU baseline or accounting is unavailable.
     pub fn cpu_percent(&self) -> Option<f32> {
         self.cpu_percent
     }
