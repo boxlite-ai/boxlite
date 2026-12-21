@@ -127,7 +127,10 @@ pub trait LockManager: Send + Sync {
     /// # Safety
     ///
     /// This method is only safe to call when holding the runtime lock, which
-    /// ensures no other process can be using these locks.
+    /// ensures no other process can be using these locks, and when no thread
+    /// of this process is allocating: `FileLockManager` creates a lock file
+    /// after reserving its ID, so a clear in between would orphan that file.
+    /// Startup recovery runs before the runtime serves any request.
     fn clear_all_locks(&self) -> BoxliteResult<()>;
 
     /// Free a lock, allowing it to be reallocated.

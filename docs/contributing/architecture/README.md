@@ -124,12 +124,22 @@ pending waiter releases only its own admission, not the current owner's lock.
 Dropping an acquired guard releases its lock; process exit also releases file
 locks when the last owning descriptor closes.
 
+Lock IDs are reserved in the manager's in-memory set under its allocation lock,
+and the lock file is created outside that lock; a failed or panicking creation
+removes the reservation. A slow disk therefore delays only the allocator that
+pays it instead of queueing every concurrent create behind the allocation lock.
+`FileLockManager` tests inject a 200 ms creation latency and assert that 14
+concurrent allocators finish in under half the serialized time; a 64-thread
+allocate/free race checks that live IDs stay unique and match the lock files on
+disk.
+
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
-checks. Blocking tests acknowledge a failed acquisition before checking that the
-waiter cannot acquire until release. Cancellation checks probe read and write
-exclusion before releasing the owner. Reexecuted child processes independently
-open the manager and verify shared readers, writer exclusion, and exit release;
-control messages and deadlines bound the scenario, and cleanup kills/reaps children.
+checks, including the ID reservation checks. Blocking tests acknowledge a failed
+acquisition before checking that the waiter cannot acquire until release.
+Cancellation checks probe read and write exclusion before releasing the owner.
+Reexecuted child processes independently open the manager and verify shared
+readers, writer exclusion, and exit release; control messages and deadlines bound
+the scenario, and cleanup kills/reaps children.
 
 The errno fixtures exercise real fatal kernel errors. Separate child-process tests
 interrupt blocking read/write acquisition with handled signals without `SA_RESTART`,
