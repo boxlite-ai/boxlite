@@ -159,6 +159,7 @@ def base_env():
         "CHECKPOINTS_ENABLED": "true",
         "CHECKPOINT_ARCHIVE_PREFIX": f"gs://{CHECKPOINT_BUCKET}/checkpoints/",
         "STORAGE_EMULATOR_HOST": endpoint("GCS"),
+        "FILE_UPLOAD_CHUNKS_ENABLED": os.environ.get("FILE_UPLOAD_CHUNKS_ENABLED", "true"),
         "BOXLITE_E2E_API_URL": api, "BOXLITE_E2E_ADMIN_KEY": credentials["ADMIN_KEY"],
         "BOXLITE_E2E_API_KEY": credentials["ADMIN_KEY"],
         "BOXLITE_REST_URL": api, "BOXLITE_HOME": str(STATE / "client-home"),

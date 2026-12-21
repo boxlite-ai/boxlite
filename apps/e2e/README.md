@@ -239,6 +239,25 @@ from the printed preview URL.
 
 The test removes the Box using the ID printed by the example.
 
+### Streaming copy and chunked uploads
+
+`cases/test_streaming_cp.py` exercises the streaming `cp` chain across the
+Python SDK (`Box.open_copy_in`, `Box.copy_out_stream`, and `SimpleBox` bound to
+the REST runtime), the `boxlite cp` CLI, the API Proxy's five
+`/v1/boxes/{box_id}/file-uploads` endpoints, and the MCP `tools/list` boundary.
+
+| Scenario | Verified contract |
+| --- | --- |
+| Capability check | `GET /v1/config` reports `capabilities.file_upload_chunks_enabled: true`. |
+| Multi-chunk transfer | A `2 MiB + 321 KiB + 137 B` deterministic payload crosses three 1 MiB chunks in both directions with matching size and SHA-256 across SDK, `SimpleBox`, and CLI. |
+| Early close & abort | Early `copy_out_stream.close()` / `aclose()`, `DELETE` cancellation, and `open_copy_in` `abort()` leave the Box healthy. Cancellation and abort checks send less than one 512-byte tar header because streamed extraction does not roll back already-written entries. |
+| Overwrite protection | `overwrite=False` refuses conflicts on SDK streaming upload (`AlreadyExistsError`) and CLI host-to-box `--no-overwrite`, keeping original guest bytes. CLI box-to-host `--no-overwrite` exits non-zero and preserves the local file. |
+| Hosted upload sessions | Verifies `Location`/`upload_url`, `Upload-Offset`, `Cache-Control: no-store`, `409 upload_offset_mismatch` recovery, completion to `completed`, `DELETE` cancellation to `cancelled` (subsequent `PATCH`/`complete` return `409`), and absence of the five session `operationId`s in MCP `tools/list`. |
+
+The managed local launcher enables the API Proxy flag via
+`FILE_UPLOAD_CHUNKS_ENABLED` (defaulting to `true`; override in the environment
+to test the disabled path).
+
 ### Existing coverage
 
 CLI cases invoke detached workloads as `boxlite run -d IMAGE sleep 300`.
@@ -1008,6 +1027,7 @@ apps/e2e/
     ├── test_network_egress.py       # Outbound policy: block-all, allow_net
     ├── test_exec_*.py               # Exec stdout, attach, timeout
     ├── test_copy_roundtrip.py       # Copy in/out
+    ├── test_streaming_cp.py         # Streaming cp, chunked upload sessions, --no-overwrite, MCP boundary
     ├── test_cli_entry.py            # CLI smoke (run, exec, whoami)
     ├── test_cli_detach_recovery.py  # CLI detach + reattach
     ├── test_node_entry.py           # Node SDK smoke
