@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -358,5 +359,182 @@ func TestEgressDialer_ResolverErrorMeansNoDial(t *testing.T) {
 	}
 	if len(rec.dialed) != 0 {
 		t.Fatalf("must not dial, got %v", rec.dialed)
+	}
+}
+
+func TestDNSPositiveCache_HitExpireAndSkipErrors(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	calls := 0
+	var nextIPs []net.IP
+	var nextErr error
+
+	cache := newDNSPositiveCache(func(context.Context, string) ([]net.IP, error) {
+		calls++
+		return nextIPs, nextErr
+	}, 20*time.Second, 2)
+	cache.now = func() time.Time { return now }
+
+	// 1. Positive result is cached and cloned defensively.
+	nextIPs = []net.IP{net.ParseIP("198.51.100.10")}
+	ips1, err := cache.lookup(context.Background(), "Registry.Example.Test")
+	if err != nil || len(ips1) != 1 || ips1[0].String() != "198.51.100.10" {
+		t.Fatalf("first lookup = (%v, %v)", ips1, err)
+	}
+	ips1[0][len(ips1[0])-1] ^= 0xff    // mutating IP bytes must not poison cache
+	ips1[0] = net.ParseIP("127.0.0.1") // mutating returned slice must not poison cache
+
+	now = now.Add(10 * time.Second)
+	ips2, err := cache.lookup(context.Background(), "registry.example.test")
+	if err != nil || len(ips2) != 1 || ips2[0].String() != "198.51.100.10" {
+		t.Fatalf("cached lookup = (%v, %v)", ips2, err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected cache hit (calls=1), got %d", calls)
+	}
+
+	// 2. Expiration triggers a fresh lookup.
+	now = now.Add(11 * time.Second)
+	nextIPs = []net.IP{net.ParseIP("198.51.100.11")}
+	ips3, err := cache.lookup(context.Background(), "registry.example.test")
+	if err != nil || len(ips3) != 1 || ips3[0].String() != "198.51.100.11" {
+		t.Fatalf("post-expiry lookup = (%v, %v)", ips3, err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected fresh lookup after expiry (calls=2), got %d", calls)
+	}
+
+	// 3. Errors and empty results are never cached.
+	nextIPs = nil
+	nextErr = errors.New("SERVFAIL")
+	if _, err := cache.lookup(context.Background(), "fail.example.test"); err == nil {
+		t.Fatal("expected error from failing lookup")
+	}
+	if _, err := cache.lookup(context.Background(), "fail.example.test"); err == nil {
+		t.Fatal("expected error on retry")
+	}
+	if calls != 4 {
+		t.Fatalf("errors must not be cached (calls=4), got %d", calls)
+	}
+
+	nextErr = nil
+	nextIPs = []net.IP{}
+	if ips, err := cache.lookup(context.Background(), "empty.example.test"); err != nil || len(ips) != 0 {
+		t.Fatalf("empty lookup = (%v, %v)", ips, err)
+	}
+	if _, err := cache.lookup(context.Background(), "empty.example.test"); err != nil {
+		t.Fatalf("empty retry = %v", err)
+	}
+	if calls != 6 {
+		t.Fatalf("empty results must not be cached (calls=6), got %d", calls)
+	}
+
+	// 4. Capacity bound (maxEntries=2) evicts the earliest-expiring entry.
+	// registry.example.test was inserted at t=21s (expires t=41s).
+	now = now.Add(1 * time.Second) // t=22s -> expires t=42s
+	nextIPs = []net.IP{net.ParseIP("198.51.100.12")}
+	if _, err := cache.lookup(context.Background(), "two.example.test"); err != nil {
+		t.Fatalf("lookup two: %v", err)
+	}
+	now = now.Add(1 * time.Second) // t=23s -> expires t=43s
+	nextIPs = []net.IP{net.ParseIP("198.51.100.13")}
+	if _, err := cache.lookup(context.Background(), "three.example.test"); err != nil {
+		t.Fatalf("lookup three: %v", err)
+	}
+	if len(cache.entries) != 2 {
+		t.Fatalf("cache size = %d, want 2", len(cache.entries))
+	}
+	if _, evicted := cache.entries["registry.example.test"]; evicted {
+		t.Fatalf("expected earliest-expiring entry registry.example.test to be evicted; entries=%v", cache.entries)
+	}
+	if _, ok := cache.entries["two.example.test"]; !ok {
+		t.Fatalf("expected two.example.test to remain cached; entries=%v", cache.entries)
+	}
+	if _, ok := cache.entries["three.example.test"]; !ok {
+		t.Fatalf("expected three.example.test to remain cached; entries=%v", cache.entries)
+	}
+}
+
+func TestDNSPositiveCache_SSRFCheckRunsOnCachedAnswer(t *testing.T) {
+	var resolveCalls int
+	baseResolve := staticResolve("127.0.0.1")
+	cache := newDNSPositiveCache(func(ctx context.Context, host string) ([]net.IP, error) {
+		resolveCalls++
+		return baseResolve(ctx, host)
+	}, 20*time.Second, 16)
+	d, rec := newTestEgressDialer(t, testFilter("api.example.test"), cache.lookup)
+
+	for i := 0; i < 2; i++ {
+		if _, err := d.DialHost(context.Background(), egressTarget{Hostname: "api.example.test", Port: 443}); err == nil {
+			t.Fatalf("attempt %d: loopback must still be refused on cached DNS answer", i)
+		}
+	}
+	if resolveCalls != 1 {
+		t.Fatalf("resolver calls = %d, want 1 (second attempt must hit cache)", resolveCalls)
+	}
+	if len(rec.dialed) != 0 {
+		t.Fatalf("must not dial refused cached address, got %v", rec.dialed)
+	}
+}
+
+func TestDNSPositiveCache_ConcurrentLookupAndEviction(t *testing.T) {
+	const (
+		maxEntries = 4
+		goroutines = 16
+		iterations = 50
+		hostCount  = 12
+	)
+
+	var mu sync.Mutex
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	cache := newDNSPositiveCache(func(_ context.Context, host string) ([]net.IP, error) {
+		var idx byte
+		if _, err := fmt.Sscanf(host, "host-%d.example.test", &idx); err != nil {
+			return nil, fmt.Errorf("unexpected host %q: %w", host, err)
+		}
+		return []net.IP{net.IPv4(198, 51, 100, idx+1)}, nil
+	}, 5*time.Second, maxEntries)
+	cache.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(50 * time.Millisecond)
+		return now
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				hIdx := (id + i) % hostCount
+				host := fmt.Sprintf("host-%d.example.test", hIdx)
+				ips, err := cache.lookup(context.Background(), host)
+				if err != nil {
+					errCh <- fmt.Errorf("lookup %s: %w", host, err)
+					return
+				}
+				want := net.IPv4(198, 51, 100, byte(hIdx+1)).String()
+				if len(ips) != 1 || ips[0].String() != want {
+					errCh <- fmt.Errorf("lookup %s = %v, want %s", host, ips, want)
+					return
+				}
+				// Mutate returned IP bytes to verify isolation under concurrent reads.
+				ips[0][len(ips[0])-1] ^= 0xff
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	cache.mu.Lock()
+	size := len(cache.entries)
+	cache.mu.Unlock()
+	if size > maxEntries {
+		t.Fatalf("cache size = %d, want <= %d", size, maxEntries)
 	}
 }
