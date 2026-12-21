@@ -72,7 +72,8 @@ type RunnersAPI interface {
 	RunnerHealthcheck(ctx context.Context) RunnersAPIRunnerHealthcheckRequest
 
 	// RunnerHealthcheckExecute executes the request
-	RunnerHealthcheckExecute(r RunnersAPIRunnerHealthcheckRequest) (*http.Response, error)
+	//  @return RunnerHealthcheckResponse
+	RunnerHealthcheckExecute(r RunnersAPIRunnerHealthcheckRequest) (*RunnerHealthcheckResponse, *http.Response, error)
 }
 
 // RunnersAPIService RunnersAPI service
@@ -388,7 +389,7 @@ func (r RunnersAPIRunnerHealthcheckRequest) RunnerHealthcheck(runnerHealthcheck 
 	return r
 }
 
-func (r RunnersAPIRunnerHealthcheckRequest) Execute() (*http.Response, error) {
+func (r RunnersAPIRunnerHealthcheckRequest) Execute() (*RunnerHealthcheckResponse, *http.Response, error) {
 	return r.ApiService.RunnerHealthcheckExecute(r)
 }
 
@@ -408,16 +409,18 @@ func (a *RunnersAPIService) RunnerHealthcheck(ctx context.Context) RunnersAPIRun
 }
 
 // Execute executes the request
-func (a *RunnersAPIService) RunnerHealthcheckExecute(r RunnersAPIRunnerHealthcheckRequest) (*http.Response, error) {
+//  @return RunnerHealthcheckResponse
+func (a *RunnersAPIService) RunnerHealthcheckExecute(r RunnersAPIRunnerHealthcheckRequest) (*RunnerHealthcheckResponse, *http.Response, error) {
 	var (
 		localVarHTTPMethod   = http.MethodPost
 		localVarPostBody     interface{}
 		formFiles            []formFile
+		localVarReturnValue  *RunnerHealthcheckResponse
 	)
 
 	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "RunnersAPIService.RunnerHealthcheck")
 	if err != nil {
-		return nil, &GenericOpenAPIError{error: err.Error()}
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
 	}
 
 	localVarPath := localBasePath + "/runners/healthcheck"
@@ -426,7 +429,7 @@ func (a *RunnersAPIService) RunnerHealthcheckExecute(r RunnersAPIRunnerHealthche
 	localVarQueryParams := url.Values{}
 	localVarFormParams := url.Values{}
 	if r.runnerHealthcheck == nil {
-		return nil, reportError("runnerHealthcheck is required and must be specified")
+		return localVarReturnValue, nil, reportError("runnerHealthcheck is required and must be specified")
 	}
 
 	// to determine the Content-Type header
@@ -439,7 +442,7 @@ func (a *RunnersAPIService) RunnerHealthcheckExecute(r RunnersAPIRunnerHealthche
 	}
 
 	// to determine the Accept header
-	localVarHTTPHeaderAccepts := []string{}
+	localVarHTTPHeaderAccepts := []string{"application/json"}
 
 	// set Accept header
 	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
@@ -450,19 +453,19 @@ func (a *RunnersAPIService) RunnerHealthcheckExecute(r RunnersAPIRunnerHealthche
 	localVarPostBody = r.runnerHealthcheck
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
-		return nil, err
+		return localVarReturnValue, nil, err
 	}
 
 	localVarHTTPResponse, err := a.client.callAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
-		return localVarHTTPResponse, err
+		return localVarReturnValue, localVarHTTPResponse, err
 	}
 
 	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
 	localVarHTTPResponse.Body.Close()
 	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
 	if err != nil {
-		return localVarHTTPResponse, err
+		return localVarReturnValue, localVarHTTPResponse, err
 	}
 
 	if localVarHTTPResponse.StatusCode >= 300 {
@@ -470,8 +473,17 @@ func (a *RunnersAPIService) RunnerHealthcheckExecute(r RunnersAPIRunnerHealthche
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
 		}
-		return localVarHTTPResponse, newErr
+		return localVarReturnValue, localVarHTTPResponse, newErr
 	}
 
-	return localVarHTTPResponse, nil
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
 }
