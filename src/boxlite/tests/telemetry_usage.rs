@@ -94,7 +94,18 @@ fn child(root: &Path, listener: &TcpListener, test: &str) -> Command {
     cmd
 }
 
+fn drain(state: &Path) {
+    until(|| {
+        (!fs::read_dir(state)
+            .ok()?
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("w1-")))
+        .then_some(())
+    });
+}
+
 fn advance_deadline(state: &Path) {
+    drain(state);
     let path = state.join("schedule.json");
     let mut schedule: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     schedule["next"] = serde_json::json!(Utc::now() - chrono::Duration::seconds(1));
@@ -145,7 +156,7 @@ fn detached_upload() {
     );
     assert!(!state.exists());
     assert!(launch("cloud").status().unwrap().success());
-    assert!(state.join("schedule.json").is_file());
+    until(|| state.join("schedule.json").is_file().then_some(()));
     let first = receive(&listener, "503 Unavailable");
     assert_eq!(first["active_today"]["backend"], "cloud");
     assert_eq!(first["pending_days"], serde_json::json!([]));
@@ -203,6 +214,7 @@ fn detached_upload() {
 
     // Stage a real unconfirmed increment as a four-day-old journal.
     assert!(launch("python").status().unwrap().success());
+    drain(&state);
     let old = Utc::now().date_naive() - chrono::Duration::days(4);
     let old_dir = dest.join(old.to_string());
     fs::rename(&today, &old_dir).unwrap();
@@ -321,6 +333,7 @@ fn recording_does_not_wait_for_the_uploaders_state_lock() {
             .unwrap()
             .success()
     );
+    drain(&state);
     let recorded = state.join("pending").exists();
     lock.unlock().unwrap();
     assert!(

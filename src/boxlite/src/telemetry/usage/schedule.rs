@@ -84,11 +84,7 @@ impl State {
 
 impl Schedule {
     pub fn register(&mut self, state: &State, endpoint: &str, context: &Context) -> io::Result<()> {
-        if self
-            .slots
-            .iter()
-            .any(|s| s.context.first_key() == context.first_key())
-        {
+        if self.known(context) {
             return Ok(());
         }
         self.slots.push(Slot {

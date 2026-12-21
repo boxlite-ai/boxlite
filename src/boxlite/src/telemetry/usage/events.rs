@@ -67,30 +67,34 @@ impl State {
         if !dir.try_exists()? {
             fs::create_dir_all(&dir)?;
         }
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
         for _ in 0..2 {
             let mut file = fs::OpenOptions::new()
+                .read(true)
                 .append(true)
                 .create(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)?;
-            file.lock_shared()?;
+            file.lock()?;
             // A sender may have sealed this inode while we opened it.
             let meta = file.metadata()?;
             if !path.symlink_metadata().is_ok_and(|m| m.ino() == meta.ino()) {
                 continue;
             }
             let current = meta.len();
+            let mut last = [b'\n'];
+            if current > 0 {
+                file.read_exact_at(&mut last, current - 1)?;
+            }
+            if last[0] != b'\n' {
+                line.insert(0, b'\n');
+            }
             if current + line.len() as u64 > LOCAL_LIMIT {
                 return self.exhausted();
             }
             self.reserve_append(current, line.len() as u64)?;
-            // One O_APPEND write keeps concurrent records contiguous.
-            if file.write(&line)? == line.len() {
-                return Ok(());
-            }
-            return self.exhausted();
+            return file.write_all(&line);
         }
         Err(io::Error::other("journal rotated during append"))
     }
@@ -167,5 +171,34 @@ mod tests {
         let size = serde_json::to_vec(&selected).unwrap().len();
         assert_eq!(sample(&paths, size).unwrap().len(), 2);
         assert!(sample(&paths, size - 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_writers_keep_one_reference_and_complete_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let ctx = Context::new(Sdk::Go, Backend::Cloud).unwrap();
+        let write = || {
+            let state = State::producer(&root).unwrap();
+            state.identity().unwrap();
+            let id = state.reference("cloud", "box").unwrap();
+            for _ in 0..32 {
+                let event = Event::new(Kind::Exec, true, None, Some(id));
+                state.append("url", &ctx, event).unwrap();
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(write);
+            }
+        });
+        let state = State::acquire(&root).unwrap();
+        let batch = state
+            .pending("url", chrono::Utc::now().date_naive())
+            .unwrap();
+        let events = sample(&batch.journals, LIMIT).unwrap();
+        assert_eq!(events.len(), 16 * 32);
+        let reference = events[0].event.box_ref;
+        assert!(events.iter().all(|item| item.event.box_ref == reference));
     }
 }

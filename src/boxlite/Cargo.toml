@@ -37,6 +37,7 @@ embedded-runtime = []                                        # Embed runtime bin
 test-support = []                                            # Expose internal constructors for cross-crate tests
 
 [dependencies]
+socket2 = "0.6"
 boxlite-shared.workspace = true
 boxlite-vmm = { workspace = true, optional = true }
 
