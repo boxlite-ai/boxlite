@@ -53,11 +53,10 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 ├── tmp/                       # Temporary files for disk images being built
 ├── credentials.toml           # Credentials from boxlite auth login
 ├── telemetry.json             # Optional local reporting preference
-├── telemetry.sqlite3          # Installation ID, local box references and pending events
 └── .lock                      # Runtime lock file (prevents multiple instances)
 ```
 
-[Local usage reporting](../concepts/telemetry.md) uses a separate database. The CLI creates
+[Local usage reporting](../concepts/telemetry.md) uses user-scoped mmap and JSONL files. The CLI creates
 `telemetry.json` when you save a preference with `boxlite telemetry enable` or
 `boxlite telemetry disable`. Its optional `endpoint` field sets a full HTTP or HTTPS receiver URL
 for this home. The default uses HTTPS. HTTP sends events in cleartext.

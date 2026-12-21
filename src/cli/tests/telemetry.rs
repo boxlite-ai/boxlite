@@ -9,6 +9,10 @@ fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_boxlite"));
     command
         .env("BOXLITE_HOME", home)
+        .env("XDG_STATE_HOME", home.with_extension("state"))
+        .env("HOME", home.with_extension("user"))
+        .env_remove("DO_NOT_TRACK")
+        .env_remove("BOXLITE_TELEMETRY")
         .env_remove("BOXLITE_TELEMETRY_URL")
         .env("BOXLITE_REST_URL", "http://127.0.0.1:1")
         .arg("telemetry");
@@ -16,7 +20,7 @@ fn cli(home: &Path) -> Command {
 }
 
 #[test]
-fn telemetry_setting_is_per_home_and_survives_new_processes() {
+fn telemetry_setting_survives_new_processes_and_isolates_users() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("one");
     let other = dir.path().join("two");
@@ -26,11 +30,12 @@ fn telemetry_setting_is_per_home_and_survives_new_processes() {
         .success()
         .stdout(contains("enabled (default)"))
         .stdout(contains(
-            "https://opensource.telemetry.boxlite.ai/v1/events (default)",
+            "https://telemetry.boxlite.ai/v1/sdk-usage (default)",
         ));
     assert!(!home.exists());
     for _ in 0..2 {
-        cli(&other)
+        cli(&home)
+            .env("BOXLITE_HOME", &other)
             .arg("disable")
             .arg("--home")
             .arg(&home)
@@ -185,6 +190,8 @@ fn telemetry_uses_config_home_and_preserves_an_unreplaceable_setting() {
     let config = dir.path().join("boxlite.json");
     fs::write(&config, serde_json::json!({"home_dir":home}).to_string()).unwrap();
     Command::new(env!("CARGO_BIN_EXE_boxlite"))
+        .env("XDG_STATE_HOME", home.with_extension("state"))
+        .env("HOME", home.with_extension("user"))
         .env_remove("BOXLITE_HOME")
         .arg("--config")
         .arg(config)
@@ -207,4 +214,18 @@ fn telemetry_uses_config_home_and_preserves_an_unreplaceable_setting() {
         .stderr(contains("saving telemetry preference"));
     assert!(original.is_dir());
     assert_eq!(fs::read_dir(&broken).unwrap().count(), 1);
+}
+
+#[test]
+fn telemetry_disable_covers_other_homes_for_the_same_user() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("home-a");
+    let b = dir.path().join("home-b");
+    cli(&a).arg("disable").assert().success();
+    cli(&a)
+        .env("BOXLITE_HOME", &b)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("disabled (user setting)"));
 }

@@ -3638,7 +3638,6 @@ impl super::backend::RuntimeBackend for LocalRuntime {
 
     async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()> {
         self.0.shutdown(timeout).await?;
-        self.0.telemetry.finish();
         Ok(())
     }
 
@@ -3652,7 +3651,6 @@ impl super::backend::RuntimeBackend for LocalRuntime {
 
     fn shutdown_sync(&self) {
         self.0.shutdown_sync();
-        self.0.telemetry.finish();
     }
 }
 

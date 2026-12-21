@@ -69,7 +69,7 @@ where
     author,
     version,
     about = "BoxLite CLI",
-    after_help = "Local usage reporting is on by default. Run 'boxlite telemetry --help' for details or 'boxlite telemetry disable' to opt out."
+    after_help = "Usage reporting is on by default. Run 'boxlite telemetry --help' for details or 'boxlite telemetry disable' to opt out."
 )]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Global options")]

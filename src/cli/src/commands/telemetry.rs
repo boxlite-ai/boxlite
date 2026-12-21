@@ -3,23 +3,18 @@ use anyhow::Context;
 use boxlite::telemetry;
 
 pub const NOTICE: &str = concat!(
-    "Local usage reporting is on by default. Run 'boxlite telemetry disable' to opt out for this home.\n\n",
-    "To measure usage and reliability, BoxLite sends random installation, box and event IDs, ",
-    "SDK, version, OS, architecture, time zone, operation times, triggers, results, execution ",
-    "durations and exit codes to opensource.telemetry.boxlite.ai by default. The receiver can infer ",
-    "country from the connection IP. Commands, arguments and output stay local.\n\n",
-    "Set BOXLITE_TELEMETRY_URL or the endpoint field in the home's telemetry.json to a full ",
-    "HTTP or HTTPS URL. The environment takes precedence. Run 'boxlite telemetry status' to check it. ",
-    "Use HTTP only for trusted local debugging because it sends events in cleartext.\n\n",
-    "Unsent events expire after 24 hours. The proposed retention period for event details ",
-    "on the receiver is 30 days.",
+    "BoxLite reports daily usage and sampled Box operations by default to telemetry.boxlite.ai ",
+    "or your configured receiver. The same random user UUID covers local and Cloud clients. ",
+    "The service stores full exit IP, country, subdivision, city and city coordinates without a fixed expiry. ",
+    "Commands, arguments and output stay local. Use BOXLITE_TELEMETRY=off, DO_NOT_TRACK=1 or ",
+    "'boxlite telemetry disable' to opt out. See 'boxlite telemetry preview' for an example."
 );
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {
-    /// Enable reporting for the selected BoxLite home
+    /// Enable reporting for this user and selected home
     Enable,
-    /// Disable reporting for all local runtimes using this home
+    /// Disable reporting across this user’s CLI and SDKs
     Disable,
     /// Show the home preference, effective endpoint and their sources
     Status,
@@ -46,6 +41,7 @@ pub fn execute(action: Action, global: &GlobalFlags) -> anyhow::Result<()> {
     } else {
         let enabled = matches!(action, Action::Enable);
         telemetry::set_preference(&home, enabled)
+            .and_then(|_| telemetry::usage::set_user_preference(enabled))
             .with_context(|| format!("saving telemetry preference in {}", home.display()))?;
         (Some(enabled), None)
     };

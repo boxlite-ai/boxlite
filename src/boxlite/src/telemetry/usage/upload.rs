@@ -45,14 +45,9 @@ pub(crate) fn allowed(home: &Path) -> io::Result<Option<config::Settings>> {
     if config::disabled_by_environment().is_some() || !*crate::telemetry::PROCESS.borrow() {
         return Ok(None);
     }
-    let mut settings = config::settings(home)?;
+    let settings = config::settings(home)?;
     if settings.enabled == Some(false) {
         return Ok(None);
-    }
-    if settings.source == "default" {
-        settings.endpoint = "https://telemetry.boxlite.ai/v1/sdk-usage"
-            .parse()
-            .map_err(io::Error::other)?;
     }
     Ok(Some(settings))
 }

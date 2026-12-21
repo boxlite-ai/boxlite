@@ -408,7 +408,13 @@ impl BoxliteRuntime {
                 None,
             );
         }
-        result.map(|bx| bx.with_usage(&self.usage))
+        result.map(|bx| {
+            self.usage.count(&["box.create"]);
+            if self.usage.remote() {
+                self.usage.trace(Kind::Create, bx.id(), true, None);
+            }
+            bx.with_usage(&self.usage)
+        })
     }
 
     /// Persist a replacement under a trusted Runner key. Never adopt by name.
@@ -450,7 +456,14 @@ impl BoxliteRuntime {
                 Err(_) => telemetry.record(Kind::Create, None, false, None),
             }
         }
-        result.map(|(bx, c)| (bx.with_usage(&self.usage), c))
+        result.map(|(bx, created)| {
+            self.usage
+                .count(&[if created { "box.create" } else { "box.reuse" }]);
+            if created && self.usage.remote() {
+                self.usage.trace(Kind::Create, bx.id(), true, None);
+            }
+            (bx.with_usage(&self.usage), created)
+        })
     }
 
     /// Get a handle to an existing box by ID or name.
@@ -753,7 +766,7 @@ mod tests {
                 ..Default::default()
             },
             ExperimentalFeatures::default(),
-            |path| receiver.start(path, Sdk::Serve),
+            |path| receiver.start(path, Sdk::Python),
         )
         .unwrap();
         BoxliteRuntime::from_local(LocalRuntime(local))
@@ -773,7 +786,6 @@ mod tests {
             runtime.create(options, None).await.unwrap();
             let request = receiver.next().await;
             let reference = request.body["events"][0]["box_ref"].clone();
-            request.accept().await;
             runtime.shutdown(None).await.unwrap();
             reference
         };
@@ -784,7 +796,6 @@ mod tests {
         assert_eq!(event["event"], "box.remove");
         assert_eq!(event["trigger"], "auto");
         assert_eq!(event["box_ref"], reference);
-        request.accept().await;
         runtime.shutdown(None).await.unwrap();
     }
 
@@ -805,7 +816,7 @@ mod tests {
             .unwrap();
         assert!(created);
         let request = receiver.next().await;
-        assert_eq!(request.body["sdk"], "serve");
+        assert_eq!(request.body["events"][0]["sdk"], "python");
         let first = &request.body["events"][0];
         assert_eq!(first["event"], "box.create");
         assert_eq!(first["success"], true);
@@ -824,18 +835,14 @@ mod tests {
         bx.stop().await.unwrap();
         bx.stop().await.unwrap();
         runtime.remove(name, false).await.unwrap();
-        request.accept().await;
         let next = receiver.next().await;
         let events = next.body["events"].as_array().unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["event"], "box.create");
-        assert_eq!(events[0]["success"], false);
-        assert!(events[0].get("box_ref").is_none());
-        assert_eq!(events[1]["event"], "box.remove");
-        assert_eq!(events[1]["box_ref"], reference);
-        assert_eq!(events[1]["trigger"], "requested");
+        // A failed create has no Box identity, so it cannot join a trace group.
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "box.remove");
+        assert_eq!(events[0]["box_ref"], reference);
+        assert_eq!(events[0]["trigger"], "requested");
         assert!(!next.body.to_string().contains(name));
-        next.accept().await;
         runtime.shutdown(None).await.unwrap();
         receiver.idle().await;
     }

@@ -938,16 +938,16 @@ Output fields: `version`, `homeDir`, `virtualization` (`available` or `unavailab
 ### `boxlite telemetry`
 
 Manage [local usage reporting](../../concepts/telemetry.md) without starting a runtime or
-contacting a server. Reporting is enabled by default. The setting applies to local SDKs, the CLI
-and `boxlite serve` sharing this home. Choose the home with the usual `--home`, `BOXLITE_HOME` or
+contacting a server. Reporting is enabled by default. The user preference covers CLI and SDK calls across homes and backends.
+A disabled home also suppresses reporting. Choose the home with the usual `--home`, `BOXLITE_HOME` or
 `--config` options.
 
 | Command | Effect |
 | --- | --- |
 | `boxlite telemetry status` | Display the home, reporting switch, effective endpoint and their sources. SDK process switches are private to each process. |
 | `boxlite telemetry preview` | Print a sample JSON request with fixed example values. |
-| `boxlite telemetry disable` | Set `enabled` to `false` in the home's `telemetry.json`, preserving the saved endpoint. |
-| `boxlite telemetry enable` | Allow reporting for this home when the process also permits it. |
+| `boxlite telemetry disable` | Disable reporting for this user and home and remove pending batches. |
+| `boxlite telemetry enable` | Enable reporting for this user and home if the process permits it. |
 
 To [choose the receiver](../../concepts/telemetry.md#choose-the-receiver), set
 `BOXLITE_TELEMETRY_URL` or save an `endpoint` in `telemetry.json`. Supply a full URL with its
