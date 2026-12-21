@@ -186,6 +186,59 @@ impl BoxStore {
         Self::write_state(&conn, box_id, state, None)
     }
 
+    /// Atomically consume a pending memory checkpoint restore latch for `box_id`
+    /// and bind it to `shim_pid` before the shim reads its launch config.
+    ///
+    /// Temporarily raises SQLite `PRAGMA synchronous=FULL` (restored to `NORMAL`
+    /// on drop) and runs inside an `IMMEDIATE` transaction so power loss cannot
+    /// roll back consumption and concurrent starts cannot consume twice.
+    #[allow(dead_code, reason = "called by VmmSpawnTask in checkpoint restore PR")]
+    pub fn consume_memory_restore(&self, box_id: &str, shim_pid: u32) -> BoxliteResult<BoxState> {
+        struct SyncFullGuard<'a>(parking_lot::MutexGuard<'a, rusqlite::Connection>);
+        impl Drop for SyncFullGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.execute_batch("PRAGMA synchronous=NORMAL;");
+            }
+        }
+
+        let mut guard = SyncFullGuard(self.db.conn());
+        db_err!(guard.0.execute_batch("PRAGMA synchronous=FULL;"))?;
+
+        let tx = db_err!(
+            guard
+                .0
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        )?;
+        let json: Option<String> = db_err!(
+            tx.query_row(
+                "SELECT json FROM box_state WHERE id = ?1",
+                params![box_id],
+                |row| row.get(0),
+            )
+            .optional()
+        )?;
+        let Some(json) = json else {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        };
+        let mut state: BoxState = serde_json::from_str(&json)
+            .map_err(|e| BoxliteError::Database(format!("Failed to deserialize state: {e}")))?;
+
+        if !state.pending_memory_restore || state.status.is_active() || state.pid.is_some() {
+            return Err(BoxliteError::InvalidState(
+                "memory restore already consumed".into(),
+            ));
+        }
+
+        state.pending_memory_restore = false;
+        state.set_pid(Some(shim_pid));
+        state.started_at = None;
+        state.rootfs_initialized = Some(true);
+
+        Self::write_state(&tx, box_id, &state, None)?;
+        db_err!(tx.commit())?;
+        Ok(state)
+    }
+
     /// Write the lifecycle state, keeping what the row holds besides it: the
     /// runtime overrides, and the directory mounts unless `mounts` replaces
     /// them. A handle that read an older state cannot replace them with its
@@ -1711,5 +1764,103 @@ mod tests {
             store.update_memory_resize_for_startup("missing-box", resize_state),
             Err(BoxliteError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn test_consume_memory_restore_latch_and_pragma_restore() {
+        let (store, _dir) = create_test_db();
+        let sync_mode = || -> i64 {
+            store
+                .db
+                .conn()
+                .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        // Missing box returns NotFound and restores synchronous=NORMAL (1).
+        assert!(matches!(
+            store.consume_memory_restore("missing", 42),
+            Err(BoxliteError::NotFound(_))
+        ));
+        assert_eq!(sync_mode(), 1);
+
+        // First consume succeeds and keeps Configured status unchanged.
+        let config = create_test_config(TEST_ID_1);
+        let mut state = BoxState::new();
+        state.status = BoxStatus::Configured;
+        state.pending_memory_restore = true;
+        state.started_at = Some(chrono::Utc::now());
+        store.save(&config, &state).unwrap();
+
+        let consumed = store
+            .consume_memory_restore(config.id.as_str(), 777)
+            .unwrap();
+        assert_eq!(sync_mode(), 1);
+        assert_eq!(consumed.status, BoxStatus::Configured);
+        assert!(!consumed.pending_memory_restore);
+        assert_eq!(consumed.pid, Some(777));
+        assert_eq!(consumed.started_at, None);
+        assert_eq!(consumed.rootfs_initialized, Some(true));
+
+        let persisted = store.load_state(config.id.as_str()).unwrap().unwrap();
+        assert_eq!(persisted.status, BoxStatus::Configured);
+        assert!(!persisted.pending_memory_restore);
+        assert_eq!(persisted.pid, Some(777));
+        assert_eq!(persisted.started_at, None);
+        assert_eq!(persisted.rootfs_initialized, Some(true));
+
+        // Second consume is rejected.
+        let err = store
+            .consume_memory_restore(config.id.as_str(), 888)
+            .unwrap_err();
+        assert!(matches!(err, BoxliteError::InvalidState(_)), "{err:?}");
+        assert!(err.to_string().contains("memory restore already consumed"));
+        assert_eq!(sync_mode(), 1);
+
+        // Non-pending box is rejected.
+        let config2 = create_test_config(TEST_ID_2);
+        let state2 = BoxState::new();
+        store.save(&config2, &state2).unwrap();
+        let err = store
+            .consume_memory_restore(config2.id.as_str(), 999)
+            .unwrap_err();
+        assert!(matches!(err, BoxliteError::InvalidState(_)), "{err:?}");
+        assert_eq!(sync_mode(), 1);
+
+        // Active status or pre-existing PID is rejected even if pending is true.
+        for (status, pid) in [
+            (BoxStatus::Running, None),
+            (BoxStatus::Paused, None),
+            (BoxStatus::Configured, Some(123)),
+            (BoxStatus::Failed, Some(456)),
+        ] {
+            let mut bad = BoxState::new();
+            bad.status = status;
+            bad.pending_memory_restore = true;
+            bad.pid = pid;
+            store.update_state(config2.id.as_str(), &bad).unwrap();
+            let err = store
+                .consume_memory_restore(config2.id.as_str(), 1000)
+                .unwrap_err();
+            assert!(
+                matches!(err, BoxliteError::InvalidState(_)),
+                "status={status:?} pid={pid:?} err={err:?}"
+            );
+            assert_eq!(sync_mode(), 1);
+        }
+
+        // Failed + pending=true + pid=None is allowed and keeps Failed status.
+        let mut retry = BoxState::new();
+        retry.status = BoxStatus::Failed;
+        retry.pending_memory_restore = true;
+        store.update_state(config2.id.as_str(), &retry).unwrap();
+        let retried = store
+            .consume_memory_restore(config2.id.as_str(), 1001)
+            .unwrap();
+        assert_eq!(retried.status, BoxStatus::Failed);
+        assert!(!retried.pending_memory_restore);
+        assert_eq!(retried.pid, Some(1001));
+        assert_eq!(retried.rootfs_initialized, Some(true));
+        assert_eq!(sync_mode(), 1);
     }
 }

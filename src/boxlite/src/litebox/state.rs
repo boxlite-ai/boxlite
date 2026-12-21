@@ -321,6 +321,16 @@ pub struct BoxState {
     /// Serde default keeps existing DB rows readable without migration.
     #[serde(default)]
     pub resolved_image: Option<crate::images::ResolvedImage>,
+    /// Whether the next start should restore staged VM checkpoint state.
+    /// Cleared atomically by `BoxStore::consume_memory_restore` before the
+    /// shim reads its launch configuration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_memory_restore: bool,
+    /// Whether the container disk has been initialized in this box or supplied
+    /// by clone or import. `None` indicates legacy rows created before this
+    /// flag existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rootfs_initialized: Option<bool>,
 }
 
 /// Health status of a box.
@@ -424,6 +434,8 @@ impl BoxState {
             exit_code: None,
             started_at: None,
             resolved_image: None,
+            pending_memory_restore: false,
+            rootfs_initialized: None,
         }
     }
 
@@ -443,6 +455,7 @@ impl BoxState {
     pub fn mark_started(&mut self) {
         let now = Utc::now();
         self.started_at = Some(now);
+        self.rootfs_initialized = Some(true);
         self.last_updated = now;
     }
 
@@ -452,12 +465,13 @@ impl BoxState {
     /// matching Running transition—for example, when a crash occurs between the
     /// shim writing its PID file and this row being saved. A `started_at` written
     /// for the PID we are replacing cannot describe the adopted one, so recovery
-    /// clears it. This keeps the PID and timestamp safe to read together as one
-    /// snapshot.
+    /// clears it, and clears `pending_memory_restore` because the restored shim
+    /// is already running so later stop/start cold restarts normally.
     pub fn adopt_recovered_shim(&mut self, pid: u32) {
         if self.pid != Some(pid) {
             self.started_at = None;
         }
+        self.pending_memory_restore = false;
         self.set_pid(Some(pid));
         self.set_status(BoxStatus::Running);
     }

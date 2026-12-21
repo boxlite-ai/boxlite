@@ -43,6 +43,43 @@ impl BoxImpl {
         .map_err(|error| BoxliteError::Internal(format!("copy options task: {error}")))?
     }
 
+    /// Refuse offline disk mutations while a memory checkpoint restore is
+    /// pending, the box is paused, or a non-`Running` box still has a live or
+    /// unverified-live shim PID.
+    pub(crate) fn ensure_disk_mutable(&self) -> BoxliteResult<()> {
+        let state = self.state.read();
+        if state.pending_memory_restore {
+            return Err(BoxliteError::InvalidState(
+                "cannot mutate disk while a memory checkpoint restore is pending".into(),
+            ));
+        }
+        if state.status == BoxStatus::Paused {
+            return Err(BoxliteError::InvalidState(
+                "cannot mutate disk while box is paused; stop the box first".into(),
+            ));
+        }
+        if state.status != BoxStatus::Running {
+            match crate::util::PidFileReader::at(self.config.box_home.join("shim.pid"))
+                .inspect_for_pid(state.pid)
+            {
+                crate::util::PausedShimState::Exited => {}
+                crate::util::PausedShimState::Live(_) => {
+                    return Err(BoxliteError::InvalidState(
+                        "cannot mutate disk while shim process is alive; stop the box first".into(),
+                    ));
+                }
+                crate::util::PausedShimState::UnverifiedLive => {
+                    return Err(BoxliteError::InvalidState(
+                        "cannot mutate disk while recorded shim PID is alive without verified \
+                         identity; stop the box first"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a copy that cannot boot before the caller changes any disk.
     async fn check_copy_options(&self) -> BoxliteResult<()> {
         self.options_for_copy().await.map(drop)
@@ -107,6 +144,7 @@ impl BoxImpl {
 
             let layer = self
                 .with_operation(async {
+                    self.ensure_disk_mutable()?;
                     let status = self.state.read().status;
                     let base_manager = &rt.base_disk_mgr;
                     match status {
