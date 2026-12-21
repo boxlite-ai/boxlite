@@ -6,7 +6,8 @@ use std::{fs, io, path::PathBuf, time::Duration};
 use boxlite_shared::{BoxTransport, errors::BoxliteError};
 
 use super::engine::{
-    build_cmdline, build_config, map_vmm_error, needs_vsock_bridge, unsupported_requests,
+    build_cmdline, build_config, map_control_error, map_vm_status, map_vmm_error,
+    needs_vsock_bridge, unsupported_requests,
 };
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::jailer::SecurityOptions;
@@ -530,6 +531,49 @@ fn host_causes_and_configuration_bounds_map_to_typed_errors() {
     );
 }
 
+#[test]
+fn native_control_maps_vm_status_and_control_errors() {
+    use crate::vmm::{VmStatus, VmmError};
+    use boxlite_vmm::{ControlReason, Error, VmStatus as NativeStatus};
+
+    assert_eq!(map_vm_status(NativeStatus::Created), VmStatus::Created);
+    assert_eq!(map_vm_status(NativeStatus::Running), VmStatus::Running);
+    assert_eq!(map_vm_status(NativeStatus::Pausing), VmStatus::Pausing);
+    assert_eq!(map_vm_status(NativeStatus::Paused), VmStatus::Paused);
+    assert_eq!(map_vm_status(NativeStatus::Stopping), VmStatus::Stopping);
+    assert_eq!(map_vm_status(NativeStatus::Exited), VmStatus::Exited);
+
+    for reason in [ControlReason::Unsupported, ControlReason::UnsupportedDevice] {
+        assert!(matches!(
+            map_control_error(Error::Control {
+                operation: "request_pause",
+                reason,
+            }),
+            VmmError::Unsupported("request_pause")
+        ));
+    }
+    assert!(matches!(
+        map_control_error(Error::Control {
+            operation: "wait_paused",
+            reason: ControlReason::DeadlineTimeout,
+        }),
+        VmmError::Io(error) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    for reason in [ControlReason::InvalidState, ControlReason::TerminalOutcome] {
+        assert!(matches!(
+            map_control_error(Error::Control {
+                operation: "resume",
+                reason,
+            }),
+            VmmError::Runtime(BoxliteError::InvalidState(_))
+        ));
+    }
+    assert!(matches!(
+        map_control_error(Error::InvalidVcpuCount(0)),
+        VmmError::Runtime(BoxliteError::InvalidArgument(_))
+    ));
+}
+
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
 async fn boots_the_m1_initramfs_through_the_shim() {
@@ -661,4 +705,101 @@ async fn grows_a_disk_through_the_shim_control_socket() {
     assert_eq!(exit, ProcessExit::Code(0), "console:\n{console}");
     assert!(console.contains("GROW_AFTER 4096"), "console:\n{console}");
     assert_eq!(fs::metadata(&disk).unwrap().len(), 2 << 20);
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL, VMM_DISK_GROW_INIT and a boxlite-shim built with native"]
+async fn pauses_and_resumes_through_the_shim_control_socket() {
+    use crate::vmm::vmm_socket::{
+        ControlError, ControlOp, ControlReply, VmCommand, VmReply, exchange,
+    };
+
+    let test_box = TestBox::new();
+    let kernel = fs::read(std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL")).unwrap();
+    let init =
+        fs::read(std::env::var_os("VMM_DISK_GROW_INIT").expect("set VMM_DISK_GROW_INIT")).unwrap();
+    let archive = m1_initramfs::newc_archive("init", &init);
+    let prepared = test_box.stage_kernel(&kernel, Some(&archive));
+    fs::create_dir_all(test_box.layout.disks_dir()).unwrap();
+    let disk = test_box.layout.disk_path();
+    fs::File::create(&disk).unwrap().set_len(1 << 20).unwrap();
+    let mut spec = test_box.spec(Some(prepared));
+    spec.block_devices.add(BlockDevice {
+        block_id: "vda".to_string(),
+        disk_path: disk,
+        read_only: false,
+        format: DiskFormat::Raw,
+    });
+
+    let mut controller = ShimController::new(
+        find_binary("boxlite-shim").unwrap(),
+        VmmKind::Native,
+        test_box.box_id.clone(),
+        BoxOptions::default(),
+        test_box.layout.clone(),
+    )
+    .unwrap();
+    let handler = controller.start(&spec).await.unwrap();
+    let started = std::time::Instant::now();
+    while !test_box.console().contains("GROW_BEFORE") {
+        assert!(
+            started.elapsed() < SHIM_TIMEOUT && handler.is_running(),
+            "console:\n{}\nexit: {:?}",
+            test_box.console(),
+            fs::read_to_string(test_box.layout.exit_file_path())
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let path = test_box.layout.sockets().vmm_sock();
+    let send = |op| {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            exchange(&path, op, None, Duration::from_secs(15)).unwrap()
+        })
+    };
+    assert_eq!(
+        send(ControlOp::Vm {
+            command: VmCommand::Pause,
+        })
+        .await
+        .unwrap(),
+        Ok(ControlReply::Vm(VmReply::Paused))
+    );
+    assert!(matches!(
+        send(ControlOp::Vm {
+            command: VmCommand::Pause,
+        })
+        .await
+        .unwrap(),
+        Err(ControlError::Failed(_))
+    ));
+    assert_eq!(
+        send(ControlOp::Vm {
+            command: VmCommand::Resume,
+        })
+        .await
+        .unwrap(),
+        Ok(ControlReply::Vm(VmReply::Resumed))
+    );
+    assert_eq!(
+        send(ControlOp::Vm {
+            command: VmCommand::Stop,
+        })
+        .await
+        .unwrap(),
+        Ok(ControlReply::Vm(VmReply::StopRequested))
+    );
+    let exit = tokio::time::timeout(
+        SHIM_TIMEOUT,
+        ProcessMonitor::new(handler.pid()).wait_for_exit(),
+    )
+    .await
+    .expect("the shim exits within the timeout");
+    assert_eq!(
+        exit,
+        ProcessExit::Code(0),
+        "console:\n{}",
+        test_box.console()
+    );
 }

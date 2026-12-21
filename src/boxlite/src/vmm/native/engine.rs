@@ -12,8 +12,8 @@ use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::vmm::controller::mount_control::Registry;
 use crate::vmm::{
     ControlMount, DiskFormat, InstanceSpec, MountRegistration, MountRequestId, RunContext,
-    VmControl, VmExitReason, VmInstance, Vmm, VmmConfig, VmmError, VmmInstance, VmmKind, VmmResult,
-    guest_args,
+    VmControl, VmExitReason, VmInstance, VmStatus, Vmm, VmmConfig, VmmError, VmmInstance, VmmKind,
+    VmmResult, guest_args,
     lifecycle::{VmRegistration, VmRun},
     registry::EngineFactoryRegistration,
 };
@@ -104,6 +104,19 @@ struct NativeControl {
 const NO_TRANSPORT: &str = "guest transport is unavailable";
 
 impl VmControl for NativeControl {
+    fn status(&self) -> VmmResult<VmStatus> {
+        Ok(map_vm_status(self.vm.status()))
+    }
+
+    fn pause(&self, timeout: Duration) -> VmmResult<()> {
+        self.vm.request_pause().map_err(map_control_error)?;
+        self.vm.wait_paused(timeout).map_err(map_control_error)
+    }
+
+    fn resume(&self) -> VmmResult<()> {
+        self.vm.resume().map_err(map_control_error)
+    }
+
     fn stop(&self) -> VmmResult<()> {
         self.vm.stop();
         Ok(())
@@ -327,6 +340,40 @@ pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String
         parts.extend(args);
     }
     parts.join(" ")
+}
+
+pub(crate) fn map_vm_status(status: boxlite_vmm::VmStatus) -> VmStatus {
+    match status {
+        boxlite_vmm::VmStatus::Created => VmStatus::Created,
+        boxlite_vmm::VmStatus::Running => VmStatus::Running,
+        boxlite_vmm::VmStatus::Pausing => VmStatus::Pausing,
+        boxlite_vmm::VmStatus::Paused => VmStatus::Paused,
+        boxlite_vmm::VmStatus::Stopping => VmStatus::Stopping,
+        boxlite_vmm::VmStatus::Exited => VmStatus::Exited,
+        _ => VmStatus::Exited,
+    }
+}
+
+/// Maps `boxlite-vmm` control errors onto the shared `VmmError` surface so
+/// unsupported devices, deadlines, and invalid lifecycle states stay distinct.
+pub(crate) fn map_control_error(error: boxlite_vmm::Error) -> VmmError {
+    use boxlite_vmm::{ControlReason, Error};
+
+    match &error {
+        Error::Control {
+            operation,
+            reason: ControlReason::Unsupported | ControlReason::UnsupportedDevice,
+        } => VmmError::Unsupported(operation),
+        Error::Control {
+            reason: ControlReason::DeadlineTimeout,
+            ..
+        } => io::Error::new(io::ErrorKind::TimedOut, error.to_string()).into(),
+        Error::Control {
+            reason: ControlReason::InvalidState | ControlReason::TerminalOutcome,
+            ..
+        } => BoxliteError::InvalidState(error.to_string()).into(),
+        _ => map_vmm_error(error).into(),
+    }
 }
 
 /// `Unsupported` or `PermissionDenied` host causes become `Unsupported`, the

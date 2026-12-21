@@ -134,10 +134,11 @@ filesystems. The SDK allows ten seconds for this step and proceeds with
 process cleanup even if the RPC fails or times out. A guest reply alone
 does not establish that the VM has exited.
 
-After guest shutdown succeeds, Native accepts Stop on `vmm.sock`. The host
-reserves part of the remaining shutdown budget for signals and reaping.
-Without a guest acknowledgment, including synchronous cleanup, the host
-uses SIGTERM so the shim can request a guest flush before stopping the VM.
+After guest shutdown succeeds, engines that declare
+`EngineCapabilities::control_stop` (Linux x86-64 Native) accept Stop on
+`vmm.sock`. The host reserves part of the remaining shutdown budget for signals
+and reaping. Without a guest acknowledgment, including synchronous cleanup, the
+host uses SIGTERM so the shim can request a guest flush before stopping the VM.
 The shim can stop its registered control directly even when a device request
 occupies the listener. A detached shim enforces its own exit deadline.
 
@@ -880,9 +881,10 @@ exercise the same restore paths under coverage.
   `vmm_socket::exchange` and `exchange_for_run` use `exchange_blocking_http` to send `ControlOp`
   requests with a whole-exchange deadline across Unix platforms. The
   `vmm_socket::request` wrapper is compiled only for tests.
-  The dispatcher routes Stop to the registered Native control. Native returns
-  `Unsupported` for Pause, Save and Resume. Mount and resize requests are
-  admitted independently at both ends of the socket.
+  The dispatcher routes Stop, Pause and Resume to the registered Native control
+  (`NativeControl::status` also reports the live `VmStatus`). Save still returns
+  `Unsupported`. Mount and resize requests are admitted independently at both
+  ends of the socket.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,

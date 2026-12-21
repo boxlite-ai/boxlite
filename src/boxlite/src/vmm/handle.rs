@@ -175,7 +175,7 @@ impl VmHandle {
         remaining: Option<Duration>,
     ) -> boxlite_shared::BoxliteResult<()> {
         let started = tokio::time::Instant::now();
-        if self.run.identity.engine == VmmKind::Native {
+        if Self::engine_capabilities(self.run.identity.engine).control_stop {
             // The reply only acknowledges submission. Reserve time for launcher
             // cleanup even when a device operation blocks the serial listener.
             let limit = Duration::from_secs(10);

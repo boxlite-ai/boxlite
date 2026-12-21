@@ -111,14 +111,6 @@ pub enum VmmKind {
 
 impl VmmKind {
     /// Stable lowercase identifier for checkpoint metadata and diagnostics.
-    #[cfg_attr(
-        not(any(
-            test,
-            feature = "krun",
-            all(feature = "native", target_os = "linux", target_arch = "x86_64")
-        )),
-        allow(dead_code, reason = "only the engine lifecycle reads it")
-    )]
     pub(crate) fn as_checkpoint_engine_id(self) -> &'static str {
         match self {
             VmmKind::Libkrun => "libkrun",
@@ -130,11 +122,10 @@ impl VmmKind {
     /// Host checkpoint platform identifier when this engine supports full
     /// memory checkpoints on the current host, or `None` otherwise.
     ///
-    /// Fail-closed until libkrun checkpoint wiring is enabled in a later PR.
+    /// Fail-closed until engine checkpoint wiring is enabled in a later PR.
     pub(crate) fn memory_checkpoint_platform(self) -> Option<&'static str> {
-        match self {
-            VmmKind::Libkrun | VmmKind::Firecracker | VmmKind::Native => None,
-        }
+        let _ = self;
+        None
     }
 
     /// Validate that full memory checkpoint (`action` = `"export"` or `"restore"`)
@@ -144,9 +135,16 @@ impl VmmKind {
         action: &str,
         nested_virtualization: bool,
     ) -> BoxliteResult<&'static str> {
-        if self != VmmKind::Libkrun {
+        let caps = EngineCapabilities::for_engine(self);
+        let supported = match action {
+            "export" => caps.checkpoint_export,
+            "restore" => caps.checkpoint_restore,
+            _ => false,
+        };
+        if !supported {
             return Err(BoxliteError::Unsupported(format!(
-                "full memory checkpoint {action} requires the libkrun engine"
+                "full memory checkpoint {action} is not supported by the {} engine",
+                self.as_checkpoint_engine_id()
             )));
         }
         let platform = self.memory_checkpoint_platform().ok_or_else(|| {

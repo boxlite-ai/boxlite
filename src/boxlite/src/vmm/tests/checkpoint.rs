@@ -60,9 +60,10 @@ fn vmm_kind_memory_checkpoint_fail_closed_and_engine_id() {
                 assert!(
                     matches!(
                         kind.validate_memory_checkpoint(action, nested),
-                        Err(BoxliteError::Unsupported(_))
+                        Err(BoxliteError::Unsupported(ref msg))
+                            if msg.contains(kind.as_checkpoint_engine_id())
                     ),
-                    "expected Unsupported for {kind:?} action={action} nested={nested}"
+                    "expected Unsupported naming engine for {kind:?} action={action} nested={nested}"
                 );
             }
         }

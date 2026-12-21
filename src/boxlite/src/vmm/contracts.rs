@@ -32,9 +32,9 @@ impl InstanceSpec {
             Strategy::Disk { .. } if caps.disk_rootfs => Ok(()),
             Strategy::Disk { .. } => Err(VmmError::Unsupported("disk rootfs")),
             _ if caps.shared_rootfs => Ok(()),
-            _ if self.engine == VmmKind::Native && self.kernel.is_none() => Err(
-                VmmError::Unsupported("booting without advanced.kernel and a virtio-fs root"),
-            ),
+            _ if !caps.builtin_kernel && self.kernel.is_none() => Err(VmmError::Unsupported(
+                "booting without advanced.kernel and a virtio-fs root",
+            )),
             _ => Err(VmmError::Unsupported("shared rootfs")),
         }
     }
@@ -54,6 +54,8 @@ pub struct EngineCapabilities {
     pub builtin_kernel: bool,
     pub disk_rootfs: bool,
     pub shared_rootfs: bool,
+    /// Stop requests can be sent over the shim's `vmm.sock` control listener.
+    pub control_stop: bool,
     pub clock_sync: bool,
     pub nested_virtualization: bool,
     pub disk_resize: bool,
@@ -84,6 +86,7 @@ impl EngineCapabilities {
             },
             VmmKind::Native => Self {
                 disk_rootfs: linux_x86,
+                control_stop: linux_x86,
                 clock_sync: linux_x86,
                 aggregate_mounts: linux_x86,
                 persisted_mounts: linux_x86,
