@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	api "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -59,11 +60,10 @@ func TestHealthcheckLearnCuratedImageRefs(t *testing.T) {
 		}
 	})
 
-	// A control plane predating the handback answers with an empty body; the
-	// generated client cannot parse that into the response model, so Execute
-	// errors on a 2xx — the tolerance branch treats it as success without
-	// refs instead of failing the healthcheck on every tick.
-	t.Run("tolerates an empty body from an older control plane", func(t *testing.T) {
+	// A control plane predating the handback answers with an empty body: the
+	// generated client decodes no payload, so Execute succeeds with none and
+	// the payload guard keeps the previous list instead of failing the tick.
+	t.Run("keeps the previous list when an older control plane answers empty", func(t *testing.T) {
 		s := newCuratedRefsService(t, func() (int, string) { return 200, "" })
 		seed(s)
 
@@ -140,6 +140,18 @@ func newCuratedRefsService(t *testing.T, body func() (int, string)) *Service {
 		WindowSize:                         1,
 		CPUUsageSnapshotInterval:           time.Second,
 		AllocatedResourcesSnapshotInterval: time.Minute,
+	})
+	// Prime the CPU ring on virtual time so Collect succeeds on its first
+	// attempt; on an empty ring every sendHealthcheck below would burn
+	// Collect's full 30-second retry budget. The native runtime stays
+	// outside the bubble (same as healthcheck_send_test.go).
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		collector.Start(ctx)
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
 	})
 	var attempt atomic.Int32
 	cfg := api.NewConfiguration()

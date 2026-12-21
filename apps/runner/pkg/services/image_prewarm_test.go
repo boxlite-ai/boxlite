@@ -144,6 +144,61 @@ func TestImagePrewarmStopsWhenContextCancelled(t *testing.T) {
 	}
 }
 
+// Cancelling while the wait loop is still polling for the first list ends the
+// prewarm with zero pulls; deadline expiry of the same loop is covered by
+// TestImagePrewarmExitsQuietlyWithoutRefs.
+func TestImagePrewarmStopsWhileWaitingForRefs(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cache := &recordingCache{}
+
+	StartImagePrewarm(ctx, ImagePrewarmConfig{
+		Refs:        func() []string { return nil },
+		Cache:       cache,
+		WaitForRefs: 10 * time.Second,
+		MaxJitter:   time.Millisecond,
+		PullTimeout: time.Second,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	if got := cache.pulledRefs(); len(got) != 0 {
+		t.Fatalf("pulls = %v after cancel while waiting for refs, want none", got)
+	}
+}
+
+// Cancelling while a pull is in flight ends the run: the in-flight pull sees
+// the caller's cancellation and no further ref is attempted.
+func TestImagePrewarmStopsWhenCancelledDuringPull(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cache := &blockingCache{block: "ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0"}
+	firstInFlight := make(chan struct{})
+	cache.onFirstPull = func() {
+		cancel()
+		close(firstInFlight)
+	}
+
+	StartImagePrewarm(ctx, ImagePrewarmConfig{
+		Refs: func() []string {
+			return []string{cache.block, "ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0"}
+		},
+		Cache:       cache,
+		WaitForRefs: time.Second,
+		MaxJitter:   time.Millisecond,
+		PullTimeout: time.Minute,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	<-firstInFlight
+	// Give the loop a moment to observe the cancellation and wind down.
+	time.Sleep(50 * time.Millisecond)
+	if got := cache.pulledRefs(); len(got) != 1 || got[0] != cache.block {
+		t.Fatalf("pulls = %v, want only the in-flight ref before cancellation ended the run", got)
+	}
+}
+
 // A pull that exceeds its deadline gives up on waiting and moves to the next
 // ref — the fake blocks until its context is cancelled, which is exactly what
 // the deadline does, and the run continues instead of wedging.
@@ -214,4 +269,34 @@ func (c slowThenCache) PullImage(ctx context.Context, ref string) (string, error
 	}
 	c.onPull(ref)
 	return "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", nil
+}
+
+// blockingCache records every PullImage in call order and blocks the block
+// ref until its pull context is cancelled, invoking onFirstPull just before
+// blocking.
+type blockingCache struct {
+	onFirstPull func()
+	block       string
+	mu          sync.Mutex
+	pulls       []string
+}
+
+func (c *blockingCache) PullImage(ctx context.Context, ref string) (string, error) {
+	c.mu.Lock()
+	c.pulls = append(c.pulls, ref)
+	c.mu.Unlock()
+	if ref == c.block {
+		if c.onFirstPull != nil {
+			c.onFirstPull()
+		}
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	return fakePrewarmDigest, nil
+}
+
+func (c *blockingCache) pulledRefs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.pulls...)
 }

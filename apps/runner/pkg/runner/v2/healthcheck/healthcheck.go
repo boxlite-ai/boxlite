@@ -194,11 +194,11 @@ func (s *Service) sendHealthcheck(ctx context.Context) error {
 	req := s.client.RunnersAPI.RunnerHealthcheck(reqCtx).RunnerHealthcheck(*healthcheck)
 	payload, resp, err := req.Execute()
 	if err != nil {
-		// A 2xx answer that failed to parse is an older control plane: the
-		// response predates the curated-image handback (empty body), so the
-		// health was recorded but there is nothing to learn. Failing every
-		// tick against such a deployment would only add noise — treat it as
-		// success without refs and let the caller's own warn be the trace.
+		// A 2xx answer whose body does not decode (a truncated or non-JSON
+		// body, such as a gateway error page) still means the health was
+		// recorded server-side, so treat the tick as success without refs
+		// instead of failing every tick against such a deployment. An empty
+		// body decodes cleanly to no payload and skips this branch entirely.
 		if resp != nil && resp.StatusCode < 300 {
 			s.log.DebugContext(reqCtx, "Healthcheck response carried no parseable curated image list", "status", resp.StatusCode)
 			return nil

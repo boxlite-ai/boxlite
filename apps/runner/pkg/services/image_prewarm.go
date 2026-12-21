@@ -44,8 +44,11 @@ type ImagePrewarmConfig struct {
 	// PullTimeout bounds how long the prewarm waits for one image pull
 	// (default 10m; curated layers can be large and a cold scratch disk is
 	// slow). Expiry gives up on waiting, not on the download itself: the
-	// native pull keeps running and its layers still land in the cache, so a
-	// timed-out ref is at worst slower than hoped, never lost.
+	// context never reaches the native pull, so the download keeps running
+	// and its layers still land in the cache — a timed-out ref is at worst
+	// slower than hoped, never lost. One consequence: the sequential-pull
+	// bound holds only while no wait times out, since timed-out downloads
+	// keep running alongside the later refs.
 	PullTimeout time.Duration
 }
 
