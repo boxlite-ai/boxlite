@@ -280,6 +280,8 @@ pub struct Call {
     pub trace: Option<Trace>,
     #[prost(bool, tag = "10")]
     pub cancel: bool,
+    #[prost(message, optional, tag = "11")]
+    pub inventory: Option<InventoryRequest>,
 }
 #[derive(Clone, PartialEq, Eq, Message)]
 #[prost(skip_debug)]
@@ -296,6 +298,8 @@ pub struct Reply {
     pub request_id: u64,
     #[prost(uint32, tag = "6")]
     pub server_error: u32,
+    #[prost(message, optional, tag = "7")]
+    pub inventory: Option<InventoryPage>,
 }
 #[derive(Clone, PartialEq, Eq, Message)]
 
@@ -315,3 +319,42 @@ macro_rules! opaque_debug {
  )*};
 }
 opaque_debug!(Call, Item, Event, RegisterRunner, Reply);
+
+/// Prototype inventory extension. A cursor is scoped to one Runner scan.
+#[derive(Clone, PartialEq, Eq, Message)]
+#[prost(skip_debug)]
+pub struct InventoryRequest {
+    #[prost(string, optional, tag = "1")]
+    pub cursor: Option<String>,
+    #[prost(uint32, tag = "2")]
+    pub limit: u32,
+}
+#[derive(Clone, PartialEq, Eq, Message)]
+#[prost(skip_debug)]
+pub struct InventoryPage {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: Vec<InventoryEntry>,
+    #[prost(string, optional, tag = "2")]
+    pub next_cursor: Option<String>,
+    #[prost(string, tag = "3")]
+    pub runner_id: String,
+    #[prost(uint64, tag = "4")]
+    pub host_epoch: u64,
+    #[prost(uint64, tag = "5")]
+    pub stream_epoch: u64,
+}
+#[derive(Clone, PartialEq, Eq, Message)]
+#[prost(skip_debug)]
+pub struct InventoryEntry {
+    #[prost(message, optional, tag = "1")]
+    pub reservation: Option<ReservationRef>,
+    #[prost(uint64, tag = "2")]
+    pub accepted_seq: u64,
+    #[prost(string, tag = "3")]
+    pub state: String,
+    #[prost(string, optional, tag = "4")]
+    pub instance_id: Option<String>,
+    #[prost(uint64, optional, tag = "5")]
+    pub run_epoch: Option<u64>,
+}
+opaque_debug!(InventoryRequest, InventoryPage, InventoryEntry);

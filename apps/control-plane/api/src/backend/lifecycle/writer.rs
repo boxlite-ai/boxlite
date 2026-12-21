@@ -1,0 +1,332 @@
+//! An admitted result outlives its HTTP waiter. Only database work holds a pool lease.
+use super::{
+    ApiError, Database, Event, Item, ReservationRef, RunnerResult, STALE, UNAVAILABLE, UNKNOWN,
+    Value, bigint, binding, receipt, verify_stored,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cp_database::BatchPolicy;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+
+type Key = (String, String);
+type Outcome = Result<Value, ApiError>;
+const BUSY: ApiError = ApiError::new(503, "commit_queue_full");
+const CLOSED: ApiError = ApiError::new(503, "commit_queue_closed");
+
+struct Creation {
+    binding: ReservationRef,
+    hash: String,
+    terminal: RunnerResult,
+    digest: String,
+    proof: Vec<u8>,
+    response: Value,
+    run_epoch: i64,
+}
+
+impl Creation {
+    fn new(item: &Item, event: &Event, body: &Value) -> Result<Self, ApiError> {
+        let r = binding(item)?;
+        let terminal = receipt(&event.result_bytes)?;
+        if event.org_id != r.org_id
+            || event.operation_id != r.operation_id
+            || event.attempt_no != r.attempt_no
+            || terminal.kind != event.status
+            || terminal.org_id != r.org_id
+            || terminal.operation_id != r.operation_id
+            || terminal.attempt_no != r.attempt_no
+            || terminal.box_id != r.box_id
+            || terminal.runner_id != r.runner_id
+            || terminal.host_epoch != r.host_epoch
+            || terminal.hold_id != r.hold_id
+            || r.hold_id.is_empty()
+            || r.attempt_no == 0
+            || r.box_id.len() != 12
+            || !r.box_id.bytes().all(|b| b.is_ascii_alphanumeric())
+            || uuid::Uuid::parse_str(&r.org_id).is_err()
+            || uuid::Uuid::parse_str(&r.runner_id).is_err()
+        {
+            return Err(UNKNOWN);
+        }
+        let response = if terminal.kind == "FAILED" {
+            json!({"error":"startup_failed"})
+        } else if body["box_id"] == r.box_id {
+            body.clone()
+        } else {
+            return Err(UNKNOWN);
+        };
+        let proof = serde_json::to_vec(
+            &json!({"result":STANDARD.encode(&event.result_bytes),"body":response}),
+        )
+        .map_err(|_| UNKNOWN)?;
+        Ok(Self {
+            binding: r.clone(),
+            hash: item.request_hash.clone(),
+            run_epoch: bigint(terminal.run_epoch.unwrap_or_default())?,
+            terminal,
+            digest: format!("{:x}", Sha256::digest(&event.result_bytes)),
+            proof,
+            response,
+        })
+    }
+
+    fn key(&self) -> Key {
+        (
+            self.binding.org_id.clone(),
+            self.binding.operation_id.clone(),
+        )
+    }
+}
+
+struct Job {
+    row: Creation,
+    reply: oneshot::Sender<Outcome>,
+}
+
+#[derive(Clone)]
+pub struct Writer {
+    ingress: Arc<Mutex<Option<mpsc::Sender<Job>>>>,
+    task: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>,
+    max_wait: Duration,
+}
+
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer")
+            .field("max_wait", &self.max_wait)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Writer {
+    /// Build one queue per dispatcher group. Every row binds thirteen PG parameters.
+    pub fn new(db: Database, policy: BatchPolicy, bound: usize) -> Result<Self, ApiError> {
+        if !(1..=u16::MAX as usize / 13).contains(&policy.max_rows)
+            || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&bound)
+        {
+            return Err(ApiError::new(500, "invalid_commit_limits"));
+        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| UNAVAILABLE)?;
+        let (tx, mut rx) = mpsc::channel::<Job>(bound);
+        let task = runtime.spawn(async move {
+            while let Ok(Some(jobs)) = policy.next(&mut rx).await {
+                let rows: Vec<_> = jobs.iter().map(|j| &j.row).collect();
+                tracing::debug!(rows = rows.len(), "lifecycle commit batch");
+                let replies = commit(&db, &rows).await;
+                for (job, reply) in jobs.into_iter().zip(replies) {
+                    // A disconnected caller can recover the same operation from the primary.
+                    let _ = job.reply.send(reply);
+                }
+            }
+        });
+        Ok(Self {
+            ingress: Arc::new(Mutex::new(Some(tx))),
+            task: Arc::new(tokio::sync::Mutex::new(Some(task))),
+            max_wait: policy.max_wait,
+        })
+    }
+
+    /// Limit time waiting for queue space. Once admitted, cancellation cannot cancel a commit.
+    pub async fn persist(&self, item: &Item, event: &Event, body: &Value) -> Outcome {
+        let sender = self
+            .ingress
+            .lock()
+            .map_err(|_| CLOSED)?
+            .clone()
+            .ok_or(CLOSED)?;
+        let permit = tokio::time::timeout(self.max_wait, sender.reserve_owned())
+            .await
+            .map_err(|_| BUSY)?
+            .map_err(|_| CLOSED)?;
+        let row = Creation::new(item, event, body)?;
+        let (reply, result) = oneshot::channel();
+        drop(permit.send(Job { row, reply }));
+        result.await.unwrap_or(Err(UNKNOWN))
+    }
+
+    /// Stop accepting from all clones and drain admitted work. The caller owns the pool.
+    pub async fn close(&self) {
+        self.ingress.lock().expect("commit sender lock").take();
+        let mut task = self.task.lock().await;
+        if let Some(handle) = task.as_mut() {
+            if handle.await.is_err() {
+                tracing::error!("lifecycle writer aborted");
+            }
+            task.take();
+        }
+    }
+}
+
+pub async fn persist(db: &Database, item: &Item, event: &Event, body: &Value) -> Outcome {
+    let row = Creation::new(item, event, body)?;
+    commit(db, &[&row]).await.pop().ok_or(UNKNOWN)?
+}
+
+pub(super) async fn readback(
+    db: &Database,
+    requests: &[&ReservationRef],
+) -> Result<HashMap<Key, PgRow>, ApiError> {
+    if requests.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (orgs, ops): (Vec<_>, Vec<_>) = requests
+        .iter()
+        .map(|r| (r.org_id.as_str(), r.operation_id.as_str()))
+        .unzip();
+    let rows=sqlx::query("SELECT org_id::text,operation_id,box_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
+        creation_response,runner_id::text,owner_version,box_version,instance_id,run_epoch,state,
+        EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
+            AND i.target_version>b.box_version) AS superseded
+        FROM box_lifecycle b WHERE (org_id,operation_id) IN
+            (SELECT org::uuid,op FROM unnest($1::text[],$2::text[]) AS wanted(org,op))")
+        .bind(orgs).bind(ops).fetch_all(db.pool()).await.map_err(|_|UNAVAILABLE)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ((row.get("org_id"), row.get("operation_id")), row))
+        .collect())
+}
+
+enum Failure {
+    RejectedRow,
+    Unavailable,
+}
+
+/// Isolate a constraint failure only after a confirmed rollback. Never split an ambiguous commit.
+async fn commit(db: &Database, rows: &[&Creation]) -> Vec<Outcome> {
+    match write(db, rows).await {
+        Ok(replies) => replies,
+        Err(Failure::RejectedRow) if rows.len() > 1 => {
+            let mut replies = Vec::with_capacity(rows.len());
+            for row in rows {
+                let result = write(db, &[*row])
+                    .await
+                    .ok()
+                    .and_then(|mut batch| batch.pop())
+                    .unwrap_or(Err(UNAVAILABLE));
+                replies.push(result);
+            }
+            replies
+        }
+        Err(_) => vec![Err(UNAVAILABLE); rows.len()],
+    }
+}
+
+async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failure> {
+    let mut tx = db.begin().await.map_err(|_| Failure::Unavailable)?;
+    // Every writer locks the same org/box before checking early Stop/Delete intents.
+    // Sort first so overlapping batches acquire these locks in the same order.
+    let mut locks: Vec<_> = rows
+        .iter()
+        .map(|row| format!("{}:{}", row.binding.org_id, row.binding.box_id))
+        .collect();
+    locks.sort_unstable();
+    locks.dedup();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended(k,0)) FROM unnest($1::text[]) AS keys(k)",
+    )
+    .bind(locks)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| Failure::Unavailable)?;
+    let mut insert=QueryBuilder::<Postgres>::new("INSERT INTO box_lifecycle
+        (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
+         creation_response,region_id,runner_id,owner_version,box_version,run_epoch,instance_id,state,
+         created_at,updated_at) ");
+    insert.push_values(rows, |mut values, row| {
+        let r = &row.binding;
+        values
+            .push_bind(&r.box_id)
+            .push_bind(&r.org_id)
+            .push_unseparated("::text::uuid")
+            .push_bind(&r.operation_id)
+            .push_bind(&row.hash)
+            .push_bind(i64::from(r.attempt_no))
+            .push_bind(&row.terminal.result_id)
+            .push_bind(&row.digest)
+            .push_bind(&row.proof)
+            .push_bind(&r.region_id)
+            .push_bind(&r.runner_id)
+            .push_unseparated("::text::uuid")
+            .push("1")
+            .push("1")
+            .push_bind(row.run_epoch)
+            .push_bind(&row.terminal.instance_id)
+            .push_bind(&row.terminal.kind)
+            .push("now()")
+            .push("now()");
+    });
+    insert.push(
+        " ON CONFLICT (org_id,operation_id) DO NOTHING
+        RETURNING org_id::text,operation_id, EXISTS(SELECT FROM box_lifecycle_intent i
+            WHERE i.org_id=box_lifecycle.org_id AND i.box_id=box_lifecycle.box_id
+            AND i.target_version>box_lifecycle.box_version) AS superseded",
+    );
+    let inserted = match insert.build().fetch_all(&mut *tx).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tx.rollback().await.map_err(|_| Failure::Unavailable)?;
+            return Err(
+                if error
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .is_some_and(|c| c.starts_with("23"))
+                {
+                    Failure::RejectedRow
+                } else {
+                    Failure::Unavailable
+                },
+            );
+        }
+    };
+    let mut confirmed: HashMap<Key, bool> = match db.commit(tx).await {
+        Ok(()) => inserted
+            .into_iter()
+            .map(|row| {
+                (
+                    (row.get("org_id"), row.get("operation_id")),
+                    row.get("superseded"),
+                )
+            })
+            .collect(),
+        Err(cp_database::Error::UnknownWrite(_)) => HashMap::new(),
+        Err(_) => return Err(Failure::Unavailable),
+    };
+    // RETURNING is unordered. Consume each unique winner once; a second copy in this
+    // batch must still compare its own fingerprint with the authoritative row.
+    let mut missing = Vec::new();
+    let mut replies = Vec::with_capacity(rows.len());
+    let mut positions = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        match confirmed.remove(&row.key()) {
+            Some(false) => replies.push(Ok(row.response.clone())),
+            Some(true) => replies.push(Err(STALE)),
+            None => {
+                positions.push(index);
+                missing.push(&row.binding);
+                replies.push(Err(UNKNOWN));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let saved = readback(db, &missing).await;
+        for index in positions {
+            let row = rows[index];
+            replies[index] = saved
+                .as_ref()
+                .ok()
+                .and_then(|records| records.get(&row.key()))
+                .ok_or(UNKNOWN)
+                .and_then(|stored| verify_stored(stored, &row.binding, &row.hash));
+        }
+    }
+    Ok(replies)
+}

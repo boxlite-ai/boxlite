@@ -1,4 +1,4 @@
-CP_MEMBERS := cp-contracts cp-common cp-database cp-valkey cp-storage cp-http cp-pubsub cp-rpc cp-runner cp-api cp-bench cp-autoscaler
+CP_MEMBERS := cp-audit cp-contracts cp-common cp-database cp-valkey cp-storage cp-http cp-pubsub cp-rpc cp-runner cp-api cp-bench cp-autoscaler
 CP_PACKAGES := $(if $(CRATE),-p $(CRATE),-p 'cp-*')
 .PHONY: cp-test cp-fmt cp-lint cp-build cp-run
 cp-test:
@@ -25,3 +25,4 @@ cp-autoscaler:
 	cargo run -p cp-autoscaler
 include make/cp-bench.mk
 include make/cp-ci.mk
+include make/cp-peers.mk

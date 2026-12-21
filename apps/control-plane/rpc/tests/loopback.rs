@@ -166,3 +166,50 @@ async fn frames_deadline_and_reconnection() -> io::Result<()> {
     pool.close().await;
     replacement.shutdown().await
 }
+
+#[tokio::test]
+async fn query_requires_each_original_attempt_exactly_once() -> io::Result<()> {
+    let server = Server::bind(
+        LOCAL.parse().unwrap(),
+        Config::default(),
+        |call| async move {
+            let reply = match call.method() {
+                Method::GetResults => {
+                    let first = &call.items[0].reservation.as_ref().unwrap().operation_id;
+                    let other = if first == "a" { "b" } else { first };
+                    Reply {
+                        events: vec![event(other, "EXPIRED"), event(first, "UNKNOWN")],
+                        ..Default::default()
+                    }
+                }
+                Method::ReportCapacity => Reply {
+                    capacity_ack: Some(CapacityAck::default()),
+                    ..Default::default()
+                },
+                _ => Reply {
+                    error: "stale_control".into(),
+                    ..Default::default()
+                },
+            };
+            Ok(reply)
+        },
+    )
+    .await?;
+    let pool = Pool::new(Default::default())?;
+    let link = pool.connection(server.addr()).await?;
+    let result = link.get_results(vec![item("a"), item("b")]).await?;
+    assert_eq!(result, [event("a", "UNKNOWN"), event("b", "EXPIRED")]);
+    assert!(link.get_results(vec![item("c"), item("d")]).await.is_err());
+    assert!(link.get_results(vec![item("b"), item("b")]).await.is_err());
+    assert!(
+        link.report_capacity(CapacityBatch {
+            runner_id: "r7".into(),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    assert!(link.control(Control::default()).await.is_err());
+    pool.close().await;
+    server.shutdown().await
+}

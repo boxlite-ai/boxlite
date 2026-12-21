@@ -6,6 +6,7 @@ on:
       - 'apps/control-plane/**'
       - 'apps/autoscaler/**'
       - 'apps/otel-collector/**'
+      - 'apps/infra/clickhouse/**'
       - 'openapi/**'
       - 'sdks/**'
       - 'src/**'
@@ -56,7 +57,7 @@ jobs:
       - name: CI-2 Check dependency boundaries and isolated library builds
         run: make cp-deps
       - name: CI-3 Check contract compatibility and historical fixtures
-        run: make cp-compat
+        run: make cp-compat cp-peers
       - name: CI-4 Exercise isolated local services
         run: make cp-local-check
       - name: Preserve integration evidence

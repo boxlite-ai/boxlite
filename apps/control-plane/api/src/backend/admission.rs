@@ -140,6 +140,8 @@ async fn organization(
         "busy" => Err(ApiError::new(409, "idempotency_in_progress")),
         "quota" | "full" => Err(ApiError::new(429, "resource_exhausted")),
         "failed" => Err(ApiError::new(503, "startup_failed")),
+        "timeout" => Err(ApiError::new(408, "queue_timeout")),
+        "cancelled" => Err(ApiError::new(409, "queue_cancelled")),
         _ => reply
             .strip_prefix("replay:")
             .ok_or(UNKNOWN)
@@ -261,6 +263,8 @@ pub async fn enqueue(
         || op.hold_id.is_some()
         || op.quota_hold_id.is_some()
         || op.runner_id.is_some()
+        || op.target_region_id.is_some()
+        || op.attempt_no != 0
     {
         return Err(INVALID);
     }
@@ -268,12 +272,56 @@ pub async fn enqueue(
     op.phase = "queued".into();
     op.op_rev = 1;
     op.enqueued_ms = Some(start);
-    op.deadline_ms = Some(
-        queue_deadline(start, remaining_ms, reserve_ms)
-            .ok_or(ApiError::new(408, "queue_timeout"))?,
-    );
+    // Let the script replay a previous result even when the new budget is zero.
+    let budget = queue_deadline(start, remaining_ms, reserve_ms).unwrap_or(start);
+    op.deadline_ms = Some(op.deadline_ms.unwrap_or(budget).min(budget));
     op.pod_uid = Some(pod.into());
     organization(cache, &op, "enqueue", keyed, "", pod).await
+}
+
+/// Retry a declined binding only after the host has durably closed it and
+/// the quota script has recorded a refund. The original Pod keeps its deadline.
+/// The supplied budget applies to requests that have never waited before.
+pub async fn requeue(
+    cache: &Valkey,
+    previous: &Item,
+    pod: &str,
+    release_revision: u64,
+    remaining_ms: u64,
+    reserve_ms: u64,
+) -> Result<()> {
+    let mut op = operation(previous)?;
+    let r = binding(previous)?;
+    let mut closed = hold(r)?;
+    closed.insert("state".into(), "closed".into());
+    // A missing record, a different generation, or an ambiguous response
+    // requires reconciliation. Only a terminal refusal is safe across slots.
+    const VERIFY: &str = concat!(
+        include_str!("core.lua"),
+        r#"
+        local record = read(KEYS[1])
+        for k,v in pairs(cjson.decode(ARGV[1])) do
+            if record[k] ~= v then return 'unknown' end
+        end
+        if record.accepted_seq then return 'unknown' end
+        return 'closed'
+        "#
+    );
+    let proof = run(
+        cache,
+        VERIFY,
+        &[Key::Hold(&r.runner_id, &r.operation_id, r.attempt_no)],
+        &[json!(closed).to_string()],
+    )
+    .await?;
+    if proof != "closed" {
+        return Err(UNKNOWN);
+    }
+    op.op_rev = release_revision;
+    let start = now();
+    op.deadline_ms = Some(queue_deadline(start, remaining_ms, reserve_ms).unwrap_or(start));
+    organization(cache, &op, "requeue", false, "", pod).await?;
+    Ok(())
 }
 
 pub async fn cancel(cache: &Valkey, op: &CreateOperation, pod: &str) -> Result<()> {
@@ -333,7 +381,10 @@ pub async fn apply(cache: &Valkey, batch: &CapacityBatch) -> Result<CapacityAck>
     if batch.events.is_empty() || batch.events.len() > 512 {
         return Err(INVALID);
     }
-    let mut keys = vec![Key::Ledger(&batch.runner_id)];
+    let mut keys = vec![
+        Key::Ledger(&batch.runner_id),
+        Key::Uncovered(&batch.runner_id),
+    ];
     let mut args=vec![json!({"runner_id":batch.runner_id,"host_epoch":batch.host_epoch.to_string(),
         "ledger_epoch":batch.ledger_epoch.to_string(),"stream_epoch":batch.stream_epoch.to_string()}).to_string()];
     for event in &batch.events {

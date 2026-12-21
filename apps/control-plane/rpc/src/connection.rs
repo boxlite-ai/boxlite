@@ -5,7 +5,10 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use cp_contracts::rpc::{Call, CapacityAck, Event, Item, Method, Reply};
+use cp_contracts::rpc::{
+    Call, CapacityAck, Event, InventoryPage, InventoryRequest, Item, Method, RegisterReply,
+    RegisterRunner, Reply,
+};
 use tarpc::{client, context};
 use tokio::{
     net::TcpStream,
@@ -210,7 +213,7 @@ impl Connection {
     pub async fn call(&self, request: Call) -> io::Result<Reply> {
         let slots = match request.method() {
             Method::Events => &self.event_slot,
-            Method::GetResults => &self.query_slot,
+            Method::GetResults | Method::ListInventory => &self.query_slot,
             _ => &self.user_slots,
         };
         let mut ctx = context::current();
@@ -227,6 +230,75 @@ impl Connection {
             Ok(reply)
         })
         .await?
+    }
+
+    /// Registration travels from Runner to API. Never advance capacity on registration alone.
+    pub async fn register(&self, request: RegisterRunner) -> io::Result<RegisterReply> {
+        let stream = request.stream_epoch;
+        let ceiling = request.event_seq;
+        let floor = request.acked_seq;
+        let reply = self
+            .call(Call {
+                method: Method::Register as i32,
+                register: Some(request),
+                ..Default::default()
+            })
+            .await?;
+        let grant = reply.register.ok_or(io::ErrorKind::InvalidData)?;
+        if !reply.error.is_empty()
+            || grant.runner_id.is_empty()
+            || grant.region_id.is_empty()
+            || grant.host_epoch == 0
+            || grant.ledger_epoch == 0
+            || grant.control_rev == 0
+            || grant.capacity_ack.as_ref().is_some_and(|a| {
+                a.runner_id != grant.runner_id
+                    || a.stream_epoch != stream
+                    || a.host_epoch != grant.host_epoch
+                    || a.ledger_epoch != grant.ledger_epoch
+                    || a.applied_through > ceiling
+                    || a.applied_through < floor
+            })
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(grant)
+    }
+
+    /// Scan one Runner's live inventory in durable acceptance order. Start over if
+    /// a continuation is rejected after a restart, epoch change or cursor eviction.
+    pub async fn list_inventory(
+        &self,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> io::Result<InventoryPage> {
+        let reply = self
+            .call(Call {
+                method: Method::ListInventory as i32,
+                inventory: Some(InventoryRequest { cursor, limit }),
+                ..Default::default()
+            })
+            .await?;
+        let page = reply.inventory.ok_or(io::ErrorKind::InvalidData)?;
+        if !reply.error.is_empty()
+            || page.entries.len() > limit as usize
+            || page.runner_id.is_empty()
+            || page.host_epoch == 0
+            || page.stream_epoch == 0
+            || page
+                .entries
+                .windows(2)
+                .any(|w| w[1].accepted_seq <= w[0].accepted_seq)
+            || page.entries.iter().any(|e| {
+                e.accepted_seq == 0
+                    || !e.reservation.as_ref().is_some_and(|r| {
+                        r.runner_id == page.runner_id && r.stream_epoch == page.stream_epoch
+                    })
+            })
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(page)
     }
 
     /// Deliver each attempt's ACK (if observed) and terminal event in input order.

@@ -30,7 +30,7 @@ make cp-local-down
 ```
 
 Set `CP_GROUP` on both startup and integration to provision only one group. Other choices
-are `database`, `valkey`, `pubsub`, and the default `all`. Set a distinct `CP_RUN_DIR` for
+are `database`, `valkey`, `pubsub`, `clickhouse`, and the default `all`. Set a distinct `CP_RUN_DIR` for
 another session. The runner refuses to replace an active project. After an interruption,
 run `make cp-local-down` using the same directory. The command scopes cleanup to the
 generated project name and its volumes, then removes the temporary password and endpoints.
@@ -45,4 +45,15 @@ generated project name and its volumes, then removes the temporary password and 
 Host mappings use loopback and fixed per-run ports so Envoy restarts preserve the client
 endpoint. The collector forwards to a dedicated temporary listener on the host. The local
 suite uses neither production credentials nor live cloud services. Managed failover, IAM,
-ClickStack queries and VM performance need separate validation.
+HyperDX UI queries and VM performance need separate validation.
+
+## Local service coverage
+
+Use `make cp-local-up CP_GROUP=clickhouse`, then
+`make cp-integration CP_GROUP=clickhouse` and `make cp-local-down`.
+The project starts ClickHouse and a second Collector with a database exporter.
+Tests query logs, spans and gauges using a temporary local user. The API group
+also checks the original SDK trace through that database and audit redelivery
+through the official emulator. Commerce, GCS and Cloud Logging use loopback
+protocol servers. The full suite repeats admission, alignment, entitlement
+cache and creation checks against the separate Redis Cluster through Envoy.

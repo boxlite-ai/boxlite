@@ -161,6 +161,7 @@ fn host_and_operation_slots_are_independent() {
     for k in [
         Snapshot("r7"),
         Ledger("r7"),
+        Uncovered("r7"),
         Hold("r7", "op", 1),
         AutoStop("r7"),
     ] {

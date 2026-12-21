@@ -28,3 +28,7 @@ CREATE TABLE IF NOT EXISTS executions (
     instance TEXT NOT NULL, id TEXT NOT NULL, output BLOB NOT NULL,
     PRIMARY KEY(instance,id)
 ) STRICT;
+
+-- Keyset pagination also checks the single acceptance per stream position.
+CREATE UNIQUE INDEX IF NOT EXISTS acceptance_order
+ON attempts(accepted_seq) WHERE ack IS NOT NULL;

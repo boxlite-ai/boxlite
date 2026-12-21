@@ -34,14 +34,6 @@ fn order(id: &str) -> Item {
     }
 }
 
-fn rpc(method: Method, item: Item) -> Call {
-    Call {
-        method: method as i32,
-        items: vec![item],
-        ..Default::default()
-    }
-}
-
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let addr: SocketAddr = ([127, 0, 0, 1], 0).into();
@@ -77,18 +69,9 @@ async fn main() -> io::Result<()> {
         payload: b"hello".to_vec(),
         ..Default::default()
     };
-    assert_eq!(
-        link.call(rpc(Method::Exec, session.clone())).await?.events[0].payload,
-        b"hello"
-    );
-    assert_eq!(
-        link.call(rpc(Method::Stop, session.clone())).await?.events[0].status,
-        "STOPPED"
-    );
-    assert_eq!(
-        link.call(rpc(Method::Stop, session)).await?.events[0].status,
-        "STOPPED"
-    );
+    assert_eq!(link.exec(session.clone()).await?.payload, b"hello");
+    assert_eq!(link.stop(session.clone()).await?.status, "STOPPED");
+    assert_eq!(link.stop(session).await?.status, "STOPPED");
     assert_eq!(runner.progress().await?.event_seq, 4);
     println!("A ACK STARTED, B ACK FAILED, exec hello, stop once");
     server.shutdown().await?;
@@ -98,6 +81,26 @@ async fn main() -> io::Result<()> {
     let restarted = Runner::open(&file, Settings::default()).await?;
     let server = restarted.serve(addr).await?;
     let link = pool.connection(server.addr()).await?;
+    let drain = Control {
+        runner_id: "r7".into(),
+        host_epoch: 1,
+        control_rev: 2,
+        draining: true,
+    };
+    link.control(drain.clone()).await?;
+    assert!(
+        link.control(Control {
+            draining: false,
+            ..drain
+        })
+        .await
+        .is_err()
+    );
+    assert!(restarted.progress().await?.draining);
+    assert_eq!(
+        link.get_results(vec![first.clone()]).await?[0].result_bytes,
+        *raw
+    );
     let replay = link.create(vec![first], None).await?;
     assert_eq!(replay[0][1].result_bytes, *raw);
     let api = Server::bind(addr, Config::default(), |call| async move {

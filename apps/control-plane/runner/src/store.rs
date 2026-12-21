@@ -1,3 +1,4 @@
+mod inventory;
 use super::{Progress, Settings};
 use cp_contracts::rpc::*;
 use prost::Message;
@@ -13,6 +14,7 @@ use uuid::Uuid;
 type Result<T> = io::Result<T>;
 
 pub(crate) struct Store {
+    cursors: inventory::Cursors,
     db: Connection,
     settings: Settings,
 }
@@ -185,7 +187,11 @@ impl Store {
         if !valid {
             return Err(invalid());
         }
-        Ok(Self { db: conn, settings })
+        Ok(Self {
+            db: conn,
+            settings,
+            cursors: inventory::Cursors::default(),
+        })
     }
 
     pub(crate) fn control(&mut self, control: Control) -> Result<bool> {
@@ -510,6 +516,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn idle_restart_replays_a_lost_capacity_reply_and_drains_the_tail() -> Result<()> {
+        use crate::Runner;
+        use cp_rpc::Server;
+        use std::{
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("backlog.sqlite");
+        {
+            let mut store = Store::open(&file, Settings::default())?;
+            for n in 1..=513 {
+                assert!(store.admit(&item(&n.to_string()))?.1);
+                if matches!(n, 16 | 17 | 512 | 513) {
+                    let piggyback = store.batch(16)?;
+                    assert_eq!(piggyback.events.len(), 16);
+                    assert_eq!(piggyback.events[15].event_seq, 16);
+                    assert_eq!(store.batch(512)?.events.len(), n.min(512));
+                }
+            }
+        }
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let calls = observed.clone();
+        let api = Server::bind(
+            ([127, 0, 0, 1], 0).into(),
+            Default::default(),
+            move |call| {
+                let calls = calls.clone();
+                async move {
+                    let batch = call.capacity_batch.unwrap();
+                    let sequences = batch.events.iter().map(|e| e.event_seq).collect::<Vec<_>>();
+                    let applied_through = *sequences.last().unwrap();
+                    let mut calls = calls.lock().unwrap();
+                    calls.push(sequences);
+                    // The API applied the first batch but its acknowledgement never arrived.
+                    if calls.len() == 1 {
+                        return Ok(Reply::default());
+                    }
+                    Ok(Reply {
+                        capacity_ack: Some(CapacityAck {
+                            runner_id: batch.runner_id,
+                            host_epoch: batch.host_epoch,
+                            ledger_epoch: batch.ledger_epoch,
+                            stream_epoch: batch.stream_epoch,
+                            applied_through,
+                        }),
+                        ..Default::default()
+                    })
+                }
+            },
+        )
+        .await?;
+        let runner = Runner::open(
+            &file,
+            Settings {
+                report_to: Some(api.addr()),
+                retry: Duration::from_millis(20),
+                ..Default::default()
+            },
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runner.progress().await.unwrap().acked_seq < 513 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        runner.shutdown().await;
+        api.shutdown().await?;
+        let prefix = (1..=512).collect::<Vec<_>>();
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [prefix.clone(), prefix, vec![513]]
+        );
+        Ok(())
+    }
+
     #[test]
     fn atomic_acceptance_replay_expiry_and_ack_boundaries() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -613,6 +697,42 @@ mod tests {
         late.control_rev = 3;
         assert_eq!(store.admit(&late)?.0[0].status, "REJECTED");
         assert_eq!(store.progress()?.event_seq, 0);
+        Ok(())
+    }
+    #[test]
+    fn inventory_preserves_pending_and_expired_evidence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("db");
+        let mut store = Store::open(&path, Settings::default())?;
+        let a = item("a");
+        let b = item("b");
+        store.admit(&a)?;
+        store.admit(&b)?;
+        store.finish(b.reservation.as_ref().unwrap(), false)?;
+        store
+            .db
+            .execute("UPDATE attempts SET expires=1 WHERE op='b'", [])
+            .map_err(db)?;
+        assert_eq!(store.cleanup()?, 1);
+        drop(store);
+        let mut store = Store::open(
+            &path,
+            Settings {
+                host_epoch: 2,
+                ..Default::default()
+            },
+        )?;
+        let page = store.inventory(InventoryRequest {
+            limit: 2,
+            cursor: None,
+        })?;
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].state, "ACK");
+        assert!(page.entries[0].instance_id.is_none());
+        assert_eq!(page.entries[1].state, "STARTED");
+        assert!(page.entries[1].instance_id.is_some());
+        assert_eq!(store.get(&b)?.status, "EXPIRED");
+        assert_eq!(store.progress()?.event_seq, 2);
         Ok(())
     }
 }

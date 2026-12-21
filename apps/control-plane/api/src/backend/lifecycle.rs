@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, postgres::PgRow};
 
+mod writer;
+pub use writer::{Writer, persist};
+
 const UNKNOWN: ApiError = ApiError::new(422, "creation_result_unknown");
 const UNAVAILABLE: ApiError = ApiError::new(503, "database_unavailable");
 const STALE: ApiError = ApiError::new(409, "stale_box_version");
@@ -41,8 +44,12 @@ fn receipt(bytes: &[u8]) -> Result<RunnerResult, ApiError> {
     Ok(r)
 }
 
-fn verify_stored(row: PgRow, item: &Item) -> Result<Value, ApiError> {
-    if row.get::<&str, _>("request_hash") != item.request_hash {
+fn verify_stored(
+    row: &PgRow,
+    request: &ReservationRef,
+    request_hash: &str,
+) -> Result<Value, ApiError> {
+    if row.get::<&str, _>("request_hash") != request_hash {
         return Err(ApiError::new(409, "idempotency_request_mismatch"));
     }
     if row.get::<bool, _>("superseded") {
@@ -55,7 +62,6 @@ fn verify_stored(row: PgRow, item: &Item) -> Result<Value, ApiError> {
         .map_err(|_| UNKNOWN)?;
     let original = receipt(&raw)?;
     let body = &stored["body"];
-    let request = binding(item)?;
     if original.org_id != request.org_id
         || original.operation_id != request.operation_id
         || original.box_id != row.get::<&str, _>("box_id")
@@ -83,88 +89,10 @@ fn verify_stored(row: PgRow, item: &Item) -> Result<Value, ApiError> {
 /// Read only on a targeted conflict or recovery path. Absence does not authorize a new attempt.
 pub async fn lookup(db: &Database, item: &Item) -> Result<Option<Value>, ApiError> {
     let r = binding(item)?;
-    let row = sqlx::query(
-        "SELECT box_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
-        creation_response,runner_id::text,owner_version,box_version,instance_id,run_epoch,state,
-        EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
-            AND i.target_version>b.box_version) AS superseded
-        FROM box_lifecycle b WHERE org_id=$1::text::uuid AND operation_id=$2",
-    )
-    .bind(&r.org_id)
-    .bind(&r.operation_id)
-    .fetch_optional(db.pool())
-    .await
-    .map_err(|_| UNAVAILABLE)?;
-    row.map(|row| verify_stored(row, item)).transpose()
-}
-
-pub async fn persist(
-    db: &Database,
-    item: &Item,
-    event: &Event,
-    body: &Value,
-) -> Result<Value, ApiError> {
-    let r = binding(item)?;
-    let terminal = receipt(&event.result_bytes)?;
-    if event.org_id != r.org_id
-        || event.operation_id != r.operation_id
-        || event.attempt_no != r.attempt_no
-        || terminal.kind != event.status
-        || terminal.org_id != r.org_id
-        || terminal.operation_id != r.operation_id
-        || terminal.attempt_no != r.attempt_no
-        || terminal.box_id != r.box_id
-        || terminal.runner_id != r.runner_id
-        || terminal.host_epoch != r.host_epoch
-        || terminal.hold_id != r.hold_id
-        || r.hold_id.is_empty()
-        || r.attempt_no == 0
-    {
-        return Err(UNKNOWN);
-    }
-    let response = if terminal.kind == "FAILED" {
-        json!({"error":"startup_failed"})
-    } else if body["box_id"] == r.box_id {
-        body.clone()
-    } else {
-        return Err(UNKNOWN);
-    };
-    // Keep the byte-exact proof alongside the response, even after a stop or deletion.
-    let stored =
-        serde_json::to_vec(&json!({"result":STANDARD.encode(&event.result_bytes),"body":response}))
-            .map_err(|_| UNKNOWN)?;
-    let mut tx = db.begin().await.map_err(|_| UNAVAILABLE)?;
-    // Early Stop/Delete writers use this same transaction lock before allocating a target version.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("{}:{}", r.org_id, r.box_id))
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| UNAVAILABLE)?;
-    let row=sqlx::query("INSERT INTO box_lifecycle
-        (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
-         creation_response,region_id,runner_id,owner_version,box_version,run_epoch,instance_id,state,
-         created_at,updated_at)
-        VALUES ($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10::text::uuid,1,1,$11,$12,$13,now(),now())
-        ON CONFLICT (org_id,operation_id) DO NOTHING
-        RETURNING EXISTS(SELECT FROM box_lifecycle_intent i
-            WHERE i.org_id=box_lifecycle.org_id AND i.box_id=box_lifecycle.box_id
-            AND i.target_version>box_lifecycle.box_version) AS superseded")
-        .bind(&r.box_id).bind(&r.org_id).bind(&r.operation_id).bind(&item.request_hash)
-        .bind(i64::from(r.attempt_no)).bind(&terminal.result_id)
-        .bind(format!("{:x}",Sha256::digest(&event.result_bytes))).bind(stored)
-        .bind(&r.region_id).bind(&r.runner_id).bind(bigint(terminal.run_epoch.unwrap_or_default())?)
-        .bind(&terminal.instance_id).bind(&terminal.kind)
-        .fetch_optional(&mut *tx).await.map_err(|_|UNAVAILABLE)?;
-    match db.commit(tx).await {
-        Ok(()) if row.is_some() => {
-            if row.is_some_and(|row| row.get("superseded")) {
-                return Err(STALE);
-            }
-            Ok(response)
-        }
-        Ok(()) | Err(cp_database::Error::UnknownWrite(_)) => lookup(db, item).await?.ok_or(UNKNOWN),
-        Err(_) => Err(UNAVAILABLE),
-    }
+    let rows = writer::readback(db, &[r]).await?;
+    rows.get(&(r.org_id.clone(), r.operation_id.clone()))
+        .map(|row| verify_stored(row, r, &item.request_hash))
+        .transpose()
 }
 
 /// Only the current committed owner may authorize a new access.

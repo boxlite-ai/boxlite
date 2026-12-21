@@ -5,6 +5,7 @@ import platform
 
 HERE = Path(__file__).resolve().parent
 IMAGES = {
+    "clickhouse": "clickhouse/clickhouse-server:25.8.4.13",
     "db": "postgres:16.9-alpine",
     "valkey": "valkey/valkey:9.1.0",
     "redis": "redis:8.2.1-alpine",
@@ -13,8 +14,9 @@ IMAGES = {
     "pubsub": "gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:ddf9865dc8322104d50cf7b59988ca53c08c0953cee082d0536f35df51a90d38",
 }
 GROUPS = {
-    "all": {"db", "valkey", "redis", "collector", "pubsub"},
-    "api": {"db", "valkey", "pubsub"},
+    "all": {"db", "valkey", "redis", "collector", "pubsub", "clickhouse"},
+    "api": {"db", "valkey", "pubsub", "clickhouse"},
+    "clickhouse": {"clickhouse"},
     "runner": {"valkey", "pubsub"},
     "autoscaler": {"db", "valkey"},
     "telemetry": {"collector"},
@@ -31,6 +33,24 @@ def service(kind, port, **kwargs):
 def compose_spec(group, password, sink_port, seeds):
     components = GROUPS[group]
     services = {}
+    if "clickhouse" in components:
+        services["clickhouse"] = service("clickhouse", 8123, environment={
+            "CLICKHOUSE_USER": "cp_test", "CLICKHOUSE_PASSWORD": password,
+            "CLICKHOUSE_DB": "otel",
+        }, healthcheck={"test": ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"],
+                         "interval": "2s", "timeout": "2s", "retries": 40})
+        config = (HERE.parent / "common/examples/clickhouse.yaml").read_text()
+        services["otel-db"] = service(
+            "collector", 4318,
+            command=["--config=env:CP_LOCAL_CONFIG"],
+            depends_on={"clickhouse": {"condition": "service_healthy"}},
+            environment={
+                "CP_LOCAL_CONFIG": config.replace("$", "$$"),
+                "CLICKHOUSE_ENDPOINT": "tcp://clickhouse:9000",
+                "CLICKHOUSE_DATABASE": "otel", "CLICKHOUSE_USERNAME": "cp_test",
+                "CLICKHOUSE_PASSWORD": password,
+            },
+        )
     if "db" in components:
         services["db"] = service("db", 5432, environment={
             "POSTGRES_USER": "cp", "POSTGRES_DB": "cp", "POSTGRES_PASSWORD": password,

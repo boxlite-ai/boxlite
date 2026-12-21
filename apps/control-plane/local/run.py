@@ -69,6 +69,10 @@ def local_daemon():
 def read_endpoints(path):
     values = json.loads(path.read_text())
     forms = {
+        "CP_OTLP_CLICKHOUSE_URL": r"http://127[.]0[.]0[.]1:[0-9]+",
+        "CP_CLICKHOUSE_URL": r"http://127[.]0[.]0[.]1:[0-9]+",
+        "CP_CLICKHOUSE_USER": "cp_test",
+        "CP_CLICKHOUSE_PASSWORD": "[0-9a-f]{32}",
         "CP_DATABASE_URL": r"postgres://cp:[a-f0-9]{32}@127[.]0[.]0[.]1:[0-9]+/cp",
         "CP_VALKEY_URL": r"redis://127[.]0[.]0[.]1:[0-9]+",
         "CP_REDIS_URL": r"redis://127[.]0[.]0[.]1:[0-9]+",
@@ -177,6 +181,14 @@ class Project:
             self.compose("exec", "-T", "db", "psql", "-X", "-v", "ON_ERROR_STOP=1",
                          "-1", "-U", "cp", "-d", "cp", stdin=migration)
             endpoints["CP_DATABASE_URL"] = f"postgres://cp:{password}@{LOOPBACK}:{port}/cp"
+        if "clickhouse" in components:
+            url = f"http://{LOOPBACK}:{self.port('clickhouse', 8123)}"
+            await_ready("clickhouse", lambda: check_http(f"{url}/ping"))
+            collector = self.port("otel-db", 4318)
+            await_ready("otel-db", lambda: socket.create_connection((LOOPBACK, collector), 2).close() is None)
+            endpoints["CP_OTLP_CLICKHOUSE_URL"] = f"http://{LOOPBACK}:{collector}"
+            endpoints.update(CP_CLICKHOUSE_URL=url, CP_CLICKHOUSE_USER="cp_test",
+                             CP_CLICKHOUSE_PASSWORD=password)
         if "pubsub" in components:
             host = f"{LOOPBACK}:{self.port('pubsub', 8085)}"
             await_ready("pubsub", lambda: check_http(f"http://{host}/v1/projects/cp-local/topics"))
@@ -209,7 +221,8 @@ class Project:
                and key not in {"DATABASE_URL", "REDIS_URL", "PUBSUB_EMULATOR_HOST", "MAKEFLAGS", "MAKEOVERRIDES"}}
         endpoints = read_endpoints(self.settings)
         required = {"db": "CP_DATABASE_URL", "valkey": "CP_VALKEY_URL", "redis": "CP_REDIS_URL",
-                    "pubsub": "PUBSUB_EMULATOR_HOST", "collector": "CP_OTLP_URL"}
+                    "pubsub": "PUBSUB_EMULATOR_HOST", "collector": "CP_OTLP_URL",
+                    "clickhouse": "CP_CLICKHOUSE_URL"}
         if any(required[c] not in endpoints for c in groups):
             raise RuntimeError("Incomplete local endpoint settings")
         env.update(endpoints)
@@ -238,6 +251,9 @@ class Project:
 
         if check:
             run("cp-test", need_test=True)
+        if GROUP == "clickhouse":
+            integration_test("api", "clickhouse")
+            integration_test("api", "collector")
         if "db" in groups:
             integration_test("database", "postgres")
         for backend in sorted(groups & {"redis", "valkey"}):
@@ -246,8 +262,14 @@ class Project:
                 integration_test("valkey", "cluster", {
                     "CP_VALKEY_URL": env[f"CP_{backend.upper()}_URL"], "CP_RESTART_DIR": str(sync),
                 })
+        if GROUP == "all":
+            print("Business scripts through Envoy → Redis", flush=True)
+            for test in ("admission", "alignment", "commerce", "flow"):
+                integration_test("api", test, {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
         if "pubsub" in groups:
             integration_test("pubsub", "emulator")
+        if GROUP in ("all", "runner"):
+            integration_test("runner", "clients")
         for example in ("runner", "autoscaler", "telemetry", "api"):
             if GROUP in ("all", example):
                 run(f"cp-{example}", need_test=example == "api")

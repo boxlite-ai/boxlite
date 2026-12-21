@@ -1,7 +1,10 @@
 //! Dispatcher for a selected, authenticated local Runner.
 //! The caller owns identity, authorization, immutable request context and candidate selection.
 pub mod admission;
+pub mod alignment;
 pub mod lifecycle;
+pub mod registration;
+use cp_common::telemetry::{Outcome, Stage, Telemetry};
 
 use crate::ApiError;
 use cp_contracts::{rpc::*, runner::RunnerInfo};
@@ -18,6 +21,8 @@ type Result<T> = std::result::Result<T, ApiError>;
 #[derive(Clone)]
 pub struct Dispatch {
     pub db: Database,
+    pub writer: lifecycle::Writer,
+    pub telemetry: Option<Telemetry>,
     pub cache: Arc<Valkey>,
     pub pool: Arc<Pool>,
     pub host: RunnerInfo,
@@ -25,6 +30,27 @@ pub struct Dispatch {
 }
 
 impl Dispatch {
+    async fn measured<T>(
+        &self,
+        item: &Item,
+        stage: Stage,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let span = self
+            .telemetry
+            .as_ref()
+            .map(|t| t.start(stage, Some(&item.traceparent)));
+        let result = work.await;
+        if let Some(span) = span {
+            span.finish(if result.is_ok() {
+                Outcome::Ok
+            } else {
+                Outcome::Error
+            });
+        }
+        result
+    }
+
     async fn connection(&self) -> Result<Arc<cp_rpc::Connection>> {
         let addr = self.host.rpc_addr.parse().map_err(|_| UNKNOWN)?;
         self.pool.connection(addr).await.map_err(|_| UNKNOWN)
@@ -43,12 +69,37 @@ impl Dispatch {
         {
             return Err(ApiError::new(422, "unsupported_runner"));
         }
-        if let Some(previous) = admission::reserve(&self.cache, item, keyed).await? {
+        if let Some(previous) = self
+            .measured(
+                item,
+                Stage::Reserve,
+                admission::reserve(&self.cache, item, keyed),
+            )
+            .await?
+        {
             return Ok(previous);
         }
-        let link = self.connection().await?;
+        let link = self
+            .measured(item, Stage::PoolWait, self.connection())
+            .await?;
         let ack = self.capacity.lock().await.clone();
-        let Ok(mut results) = link.create(vec![item.clone()], ack).await else {
+        let rpc = self
+            .telemetry
+            .as_ref()
+            .map(|t| t.start(Stage::Rpc, Some(&item.traceparent)));
+        let mut outgoing = item.clone();
+        if let Some(span) = &rpc {
+            outgoing.traceparent = span.traceparent();
+        }
+        let response = link.create(vec![outgoing], ack).await;
+        if let Some(span) = rpc {
+            span.finish(if response.is_ok() {
+                Outcome::Ok
+            } else {
+                Outcome::Error
+            });
+        }
+        let Ok(mut results) = response else {
             return self.recover(item, body).await;
         };
         let mut events = results.pop().ok_or(UNKNOWN)?;
@@ -83,28 +134,34 @@ impl Dispatch {
         if let Some(saved) = lifecycle::lookup(&self.db, item).await? {
             return self.complete(item, saved).await;
         }
-        let result = self.call(Method::GetResults, item.clone()).await?;
+        let result = self
+            .measured(
+                item,
+                Stage::Replay,
+                self.call(Method::GetResults, item.clone()),
+            )
+            .await?;
         self.commit(item, &result, body).await
     }
 
     async fn call(&self, method: Method, item: Item) -> Result<Event> {
-        let mut reply = self
-            .connection()
-            .await?
-            .call(Call {
-                method: method as i32,
-                items: vec![item],
-                ..Default::default()
-            })
-            .await
-            .map_err(|_| UNKNOWN)?;
-        if !reply.error.is_empty() || reply.events.len() != 1 {
-            return Err(UNKNOWN);
+        let link = self.connection().await?;
+        match method {
+            Method::GetResults => link
+                .get_results(vec![item])
+                .await
+                .map_err(|_| UNKNOWN)?
+                .pop()
+                .ok_or(UNKNOWN),
+            Method::Exec => link.exec(item).await.map_err(|_| UNKNOWN),
+            Method::Stop => link.stop(item).await.map_err(|_| UNKNOWN),
+            _ => Err(ApiError::new(400, "invalid_method")),
         }
-        reply.events.pop().ok_or(UNKNOWN)
     }
     async fn commit(&self, item: &Item, event: &Event, body: &Value) -> Result<Value> {
-        let saved = lifecycle::persist(&self.db, item, event, body).await?;
+        let saved = self
+            .measured(item, Stage::Commit, self.writer.persist(item, event, body))
+            .await?;
         self.complete(item, saved).await
     }
     async fn complete(&self, item: &Item, saved: Value) -> Result<Value> {

@@ -1,4 +1,5 @@
 //! Runner integration with a durable local attempt journal and a simulated runtime.
+pub mod heartbeat;
 mod store;
 use cp_common::telemetry::{Outcome, Stage, Telemetry};
 
@@ -151,16 +152,11 @@ impl Runner {
         if batch.events.is_empty() {
             return Ok(false);
         }
-        let reply = pool
+        let ack = pool
             .connection(target)
             .await?
-            .call(Call {
-                method: Method::ReportCapacity as i32,
-                capacity_batch: Some(batch),
-                ..Default::default()
-            })
+            .report_capacity(batch)
             .await?;
-        let ack = reply.capacity_ack.ok_or(io::ErrorKind::InvalidData)?;
         self.access(move |db| db.confirm(ack)).await
     }
 
@@ -280,13 +276,24 @@ impl Runner {
                 }
             }
             Method::GetResults | Method::Exec | Method::Stop => {
+                let telemetry = self.0.settings.telemetry.clone();
                 reply.events = self
                     .access(move |db| {
                         call.items
                             .iter()
                             .map(|item| {
                                 if method == Method::GetResults {
-                                    db.get(item)
+                                    let span = telemetry
+                                        .as_ref()
+                                        .map(|t| t.start(Stage::Replay, Some(&item.traceparent)));
+                                    let result = db.get(item);
+                                    if let Some(span) = span {
+                                        span.finish(match &result {
+                                            Ok(event) => replay_outcome(&event.status),
+                                            Err(_) => Outcome::Error,
+                                        });
+                                    }
+                                    result
                                 } else {
                                     db.operate(item, method == Method::Stop)
                                 }
@@ -297,6 +304,10 @@ impl Runner {
                 if method == Method::Stop {
                     self.0.notify.notify_one();
                 }
+            }
+            Method::ListInventory => {
+                let request = call.inventory.ok_or(io::ErrorKind::InvalidInput)?;
+                reply.inventory = Some(self.access(move |db| db.inventory(request)).await?);
             }
             Method::Control => {
                 let control = call.control.ok_or(io::ErrorKind::InvalidInput)?;
@@ -316,18 +327,29 @@ impl Runner {
             .ok_or(io::ErrorKind::InvalidInput)?;
         let fail = item.payload == b"fail";
         let trace = item.traceparent.clone();
-        let span = self
-            .0
-            .settings
-            .telemetry
-            .as_ref()
-            .map(|t| t.start(Stage::Start, Some(&trace)));
-        let (events, start) = self.access(move |db| db.admit(&item)).await?;
-        let outcome = match events.first().map(|e| e.status.as_str()) {
-            Some("REJECTED" | "CONFLICT") => Outcome::Rejected,
-            _ if fail => Outcome::Error,
-            _ => Outcome::Ok,
+        let telemetry = self.0.settings.telemetry.as_ref();
+        let accept = telemetry.map(|t| t.start(Stage::Accept, Some(&trace)));
+        let admission = self.access(move |db| db.admit(&item)).await;
+        if let Some(span) = accept {
+            let outcome = match &admission {
+                Err(_) => Outcome::Error,
+                Ok((_, true)) => Outcome::Ok,
+                Ok((events, false)) if events.first().is_some_and(|e| e.status == "ACK") => {
+                    Outcome::Retry
+                }
+                Ok(_) => Outcome::Rejected,
+            };
+            span.finish(outcome);
+        }
+        let (events, start) = admission?;
+        // A duplicate admission only requeues the stored bytes. It must not
+        // count as another runtime startup or extend the original result TTL.
+        let replay = if !start && events.first().is_some_and(|e| e.status == "ACK") {
+            telemetry.map(|t| t.start(Stage::Replay, Some(&trace)))
+        } else {
+            None
         };
+        let outcome = events.last().map(|e| replay_outcome(&e.status));
         for mut event in events {
             if event.status == "ACK" {
                 let mut next = self.0.cooldown.lock().await;
@@ -354,19 +376,37 @@ impl Runner {
             event.traceparent = trace.clone();
             enqueue(&tx, event);
         }
+        if let Some(span) = replay {
+            span.finish(outcome.unwrap_or(Outcome::Error));
+        }
         if start {
+            let span = telemetry.map(|t| t.start(Stage::Start, Some(&trace)));
             sleep(self.0.settings.startup).await;
-            let mut terminal = self.access(move |db| db.finish(&reservation, fail)).await?;
+            let result = self.access(move |db| db.finish(&reservation, fail)).await;
+            if let Some(span) = span {
+                span.finish(if fail || result.is_err() {
+                    Outcome::Error
+                } else {
+                    Outcome::Ok
+                });
+            }
+            let mut terminal = result?;
             terminal.traceparent = trace;
             enqueue(&tx, terminal);
             if fail {
                 self.0.notify.notify_one();
             }
         }
-        if let Some(span) = span {
-            span.finish(outcome);
-        }
         Ok(())
+    }
+}
+
+fn replay_outcome(status: &str) -> Outcome {
+    match status {
+        "ACK" => Outcome::Retry,
+        "CONFLICT" => Outcome::Rejected,
+        "UNKNOWN" | "EXPIRED" => Outcome::Error,
+        _ => Outcome::Ok,
     }
 }
 

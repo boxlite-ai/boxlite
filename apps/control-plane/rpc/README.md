@@ -17,3 +17,17 @@ write on a new connection.
 `Server::shutdown` to close the listener and `Pool::close` to release pending
 calls and sockets. Run `make cp-test CRATE=cp-rpc` to exercise multiplexing,
 mixed results, limits, cancellation and reconnects.
+
+For failure recovery, call `connection.list_inventory(cursor, limit).await`
+on the original Runner with a page size from 1 through 512. Start with
+`None`. Reuse only the returned cursor on that same Runner incarnation.
+The Runner keeps at most 1,024 opaque continuations in memory. Check the
+Runner ID and host and stream epochs on every page. If a continuation was
+evicted or the process restarted, discard the partial scan and start over.
+
+Use `Connection::register` and `report_capacity` toward the API.
+Toward a Runner use `create`, `get_results`, `exec`, `stop`, `control`
+and `list_inventory`. The connection manages the events poll for create.
+The query helper returns events in input order and rejects missing, duplicate
+or unrelated attempts. Treat UNKNOWN and EXPIRED as unresolved.
+See [the Runner example](../runner/examples/runner.rs) for a complete session.

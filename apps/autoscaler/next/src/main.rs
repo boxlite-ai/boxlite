@@ -1,4 +1,5 @@
 //! Fixed-clock simulation. Only the fixture producer writes Valkey.
+mod handoff;
 use cp_autoscaler::{Sample, Waiting, assess, effective};
 use cp_contracts::{
     config::PoolConfig,
@@ -193,46 +194,6 @@ async fn read(
     }
     Ok((cfg, samples, waiting, grant))
 }
-trait Cloud {
-    fn provision(&mut self, id: &str, count: u32);
-}
-#[derive(Default)]
-struct FakeCloud(Vec<String>);
-impl Cloud for FakeCloud {
-    fn provision(&mut self, id: &str, count: u32) {
-        assert_eq!(count, 1);
-        self.0.push(id.into());
-    }
-}
-struct Lease {
-    leader: u32,
-}
-async fn reconcile(
-    db: &Database,
-    lease: &Lease,
-    pod: u32,
-    cloud: &mut impl Cloud,
-    id: &str,
-    count: u32,
-) -> Result<()> {
-    if lease.leader != pod {
-        return Ok(());
-    }
-    sqlx::query("INSERT INTO scaling_plan(plan_id,request_id,region_id,target_count,status,revision) VALUES ($1,$1,'us-east5',$2,'pending',1) ON CONFLICT(plan_id) DO NOTHING").bind(id).bind(i64::from(count)).execute(db.pool()).await?;
-    let (request, saved, status): (String, i64, String) =
-        sqlx::query_as("SELECT request_id,target_count,status FROM scaling_plan WHERE plan_id=$1")
-            .bind(id)
-            .fetch_one(db.pool())
-            .await?;
-    if saved != i64::from(count) {
-        return Err("plan changed".into());
-    }
-    if status == "pending" && lease.leader == pod {
-        cloud.provision(&request, count);
-        sqlx::query("UPDATE scaling_plan SET status='delivered',revision=revision+1 WHERE plan_id=$1 AND revision=1").bind(id).execute(db.pool()).await?;
-    }
-    Ok(())
-}
 fn endpoint(name: &str, scheme: &str) -> Result<String> {
     let raw = std::env::var(name)?;
     let u = url::Url::parse(&raw).map_err(|_| io::Error::other("invalid local URL"))?;
@@ -289,18 +250,7 @@ async fn main() -> Result<()> {
             &Default::default(),
         )
         .await?;
-        let mut lease = Lease { leader: 1 };
-        let mut cloud = FakeCloud::default();
-        for pod in [2, 1, 2] {
-            reconcile(&db, &lease, pod, &mut cloud, &env, cap.missing_hosts).await?;
-            if pod == 1 {
-                lease.leader = 2;
-            }
-        }
-        assert_eq!(cloud.0, [env]);
-        println!(
-            "Valkey data verified, PG plan reused across lease transfer, one simulated delivery"
-        );
+        handoff::exercise(&db, &env, &region.region_id, cap.missing_hosts).await?;
         db.close().await?;
     }
     Ok(())

@@ -51,3 +51,21 @@ See the [check matrix](ci/README.md) and [benchmark instructions](bench/README.m
 The integration suite covers the public boundaries. A production scheduler,
 inventory reconciliation, real identity checks, durable business event
 consumers and native VM qualification require separate work.
+
+## Service adapters and working examples
+
+| Caller | Start here | Local verification |
+| --- | --- | --- |
+| API server | [HttpServer::bind and Backend](api/README.md) | [Rust REST client and WebSocket](api/tests/http.rs) |
+| API and Runner | [Pool::connection and Server::bind](rpc/README.md) | [Two versions in separate processes](ci/peers/README.md) |
+| API | [Commerce::new and shared cache](api/COMMERCE.md) | [Plans, entitlements and metering](api/tests/commerce.rs) |
+| API | [Lifecycle writer](api/src/backend/lifecycle/writer.rs) | [Late acknowledgement and partial conflicts](api/tests/batch.rs) |
+| API and audit worker | [PendingAudit](api/AUDIT.md) and [Cloud Logging](consumers/audit/README.md) | [Broker redelivery after a failed log write](api/tests/audit.rs) |
+| Runner | [Heartbeat, storage and usage publication](runner/README.md) | [Real adapters on local endpoints](runner/tests/clients.rs) |
+| Telemetry producer | [Telemetry::init](common/README.md) | [OTLP Collector to local ClickHouse](api/tests/collector.rs) |
+| Operator | [ClickHouse reader](api/CLICKHOUSE.md) | [Read back a trace from an SDK creation](api/tests/flow.rs) |
+
+The eight libraries own shared protocols, transport and process primitives.
+The service modules own credentials policy, business requests and lifecycle
+decisions. The audit worker is a separate consumer. Inject a credential
+provider when constructing clients and stop work before closing their pools.
