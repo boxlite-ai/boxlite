@@ -6,6 +6,15 @@
   "implicitDependencies": ["shared-contracts"],
   "tags": [],
   "targets": {
+    "test": {
+      "inputs": [
+        "default",
+        "^default",
+        {
+          "runtime": "node dashboard/scripts/hash-artwork.mjs"
+        }
+      ]
+    },
     "build": {
       "configurations": {
         "production": {

@@ -19,7 +19,26 @@ Scout is the cyan cube with two upright eyes. The outer cube represents the host
 
 The single-ink symbol and lockups use 0.65 px dashed rear edges and a solid 1 px front frame.
 The first dash starts partway through the pattern so each rear edge has a gap even at 24 px.
-Check the fine lines at the final size before printing or engraving.
+
+## Single-ink printing
+
+Use the [files ending in `-print.svg`](print/) for printing or engraving. Use the [single-ink references](one-ink/) on screen.
+
+Print strokes scale with the artwork. The [black symbol](print/boxlite-icon-black-print.svg) has a 1 px front frame at 84 × 96 px.
+
+Ask your printer for the minimum line width. For a **0.10 mm** limit, use these minimum widths for the full SVG, keeping its proportions.
+
+| Artwork | Thinnest stroke | Minimum width |
+| --- | --- | ---: |
+| [Symbol](print/boxlite-icon-black-print.svg) | Rear dashes, 0.65 px | 13 mm |
+| [Horizontal lockup](print/boxlite-lockup-black-print.svg) | Rear dashes, 0.65 px | 47 mm |
+| [Stacked lockup](print/boxlite-lockup-stacked-black-print.svg) | Rear dashes, 0.65 px | 25 mm |
+| [Frameless face](print/boxlite-favicon-black-print.svg) | Scout outline, 1 px | 2 mm |
+
+Multiply the declared SVG width by the printer’s limit and divide by the thinnest stroke, then round up.
+For the horizontal lockup, 304 px × 0.10 mm ÷ 0.65 px gives 46.77 mm, or 47 mm.
+
+These widths cover stroke thickness alone. Proof the eyes and gaps at the final size, especially for white ink and engraving.
 
 ## Choosing a size
 
@@ -49,6 +68,9 @@ Edit the joined top, outline, eyes and single-ink rear edges in [Scout’s maste
 The [light](masters/glass-light.svg) and [dark](masters/glass-dark.svg) glass layers add reflections and rear edges behind that drawing.
 The horizontal and stacked lockups use the paths from the [light](boxlite-word.svg) and [dark](boxlite-word-dark.svg) wordmarks.
 
+Use unitless, nonnegative decimals for stroke widths and dash offsets. Separate dash lengths with single spaces, as in `stroke-dasharray="4 2"`.
+The exporter rejects unsupported lengths to prevent mixed units in print files.
+
 Use the SVGs for flexible sizes. The PNGs preserve the intended frame at the layout sizes below. White-background variants end in `-onwhite.png`.
 
 | Source | Layout in CSS pixels | Export |
@@ -64,6 +86,7 @@ Use the SVGs for flexible sizes. The PNGs preserve the intended frame at the lay
 From the repository root, use Node.js 22+ and Inkscape 1.4.3 to render into an empty directory.
 
 ```sh
+node --test assets/logo/tests/strokes.test.mjs
 out="$(mktemp -d)"
 node assets/logo/export.mjs "$out"
 ```

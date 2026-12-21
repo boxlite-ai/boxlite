@@ -627,10 +627,14 @@ stack and `https://dev.boxlite.ai` do. A public API host such as
 `https://api.boxlite.ai` serves every path under `/api`, so `/ingest` returns
 404 there and posthog-js identity calls fail.
 
-The `test` target is inferred by `@nx/vite` from the `test` block in
-`vite.config.mts`. Removing that block removes the target, and with it every
-signal CI has about this app — see [the workflows
-README](../../.github/workflows/README.md) for how its coverage is reported.
+`@nx/vite` infers the test command from the `test` block in `vite.config.mts`.
+Keep that block for [CI coverage](../../.github/workflows/README.md).
+
+The [dashboard test inputs](project.json) run a [Node script](scripts/hash-artwork.mjs) to track artwork outside the Nx workspace.
+It hashes sorted paths and contents for the [logo kit](../../assets/logo/README.md), its export scripts, the CLI logo and both CLI favicons.
+Adding, renaming, changing or removing artwork invalidates the cached result without relying on shell globs or system checksum tools.
+
+Run `make test:apps:dashboard FILTER='BoxLite artwork'` from the repository root to check those files.
 
 ## Creation can finish before startup
 
