@@ -749,7 +749,7 @@ fn validate_checkpoint_regular_file(label: &str, path: &std::path::Path) -> Boxl
 
 /// Synchronously commit the single-use DB restore latch before the shim reads
 /// its launch configuration from stdin.
-pub(in crate::litebox::init) fn deliver_restore_permit(
+pub(in crate::litebox) fn deliver_restore_permit(
     runtime: &SharedRuntimeImpl,
     box_id: &BoxID,
     layout: &BoxFilesystemLayout,

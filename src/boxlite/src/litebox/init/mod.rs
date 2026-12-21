@@ -150,16 +150,16 @@ impl BuiltBox {
         self.guard.is_checkpoint_restore_spawned()
     }
 
-    #[allow(dead_code, reason = "called by commit_built_box in restore commit PR")]
     pub(crate) fn confirm_restore(
         &self,
         layout: &crate::runtime::layout::BoxFilesystemLayout,
+        pid: u32,
     ) -> BoxliteResult<()> {
         let disks =
             self.guard.checkpoint_disks.as_ref().ok_or_else(|| {
                 BoxliteError::InvalidState("missing restore disk generation".into())
             })?;
-        disks.confirm(layout, self.vm().pid())
+        disks.confirm(layout, pid)
     }
 
     pub(crate) fn disarm_into_live_state(
@@ -203,6 +203,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use tasks::PortPublishTask;
+#[cfg(test)]
+pub(in crate::litebox) use tasks::deliver_restore_permit;
 use tasks::{
     BootAssetsTask, FilesystemTask, GuestConnectTask, GuestRootfsTask, InitCtx, VmmAttachTask,
 };

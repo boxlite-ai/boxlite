@@ -308,6 +308,29 @@ Once final teardown completes, the watcher can reap an observed child even if a 
 Exit writes use a short-lived SQLite connection with a zero busy timeout so metadata
 queries remain available while another writer holds a transaction.
 
+After `BoxImpl::commit_built_box` confirms the pinned restore generation and
+checks that the durable DB row matches the current shim PID with
+`pending_memory_restore` cleared, it persists `Running`, arms the watcher,
+disarms the cleanup guard, and calls `finish_checkpoint_restore`.
+`finish_checkpoint_restore` sets the `container_start` latch to skip
+`Container.Start`, emits `on_box_started`, and deletes `checkpoint/state` and
+`checkpoint/memory` while keeping `checkpoint/guest-rootfs.ext4` until `stop()`.
+If runtime shutdown cancels a non-detached checkpoint restore before disarm,
+`commit_built_box` aborts while the cleanup guard is still armed so the restored
+VM is stopped instead of committed `Running`. If initialization fails, `BoxImpl`
+reloads the persisted `BoxState` after guard cleanup so the handle reflects any
+latch or fencing transition.
+
+Stopping or force-removing a `Paused` restore box classifies `shim.pid` via
+`PidFileReader`: a verified live shim is stopped through `VmHandle`, a record
+with a `start_time` that no longer matches a live process (dead, zombie, or
+reused PID) proceeds directly to cleanup without signalling the unrelated
+process, and a missing or corrupt `shim.pid` alongside a live recorded PID is
+refused before mutating tokens, caches, or `checkpoint/`. `finish_stop` clears
+`pending_memory_restore` and deletes the entire `checkpoint/` directory on a
+non-`Configured` stop after persisting the DB state; a box that stays
+`Configured` keeps its staged checkpoint.
+
 After committing `Stopped`, the watcher releases the lifecycle lock. For automatic
 removal, cleanup takes the disk lock, then reacquires the lifecycle lock using the
 same handle. Other operations holding that lock delay deletion until they release it.
