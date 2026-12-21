@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 const repo = join(__dirname, '../../../../..')
@@ -71,6 +71,31 @@ describe('BoxLite artwork across placements', () => {
       expect(Number(rear?.getAttribute('stroke-width'))).toBeLessThan(1)
       expect(svg.documentElement.outerHTML).not.toMatch(/opacity|gradient|url\(/i)
     }
+  })
+
+  it.each(list(join(kit, 'one-ink'), /\.svg$/))('preserves the printed stroke lengths of %s', (file) => {
+    const screen = read(file)
+    const print = read(join(kit, 'print', basename(file))).documentElement
+    for (const name of ['width', 'height', 'viewBox']) {
+      expect(print.getAttribute(name)).toBe(screen.documentElement.getAttribute(name))
+    }
+    const [, , width, height] = print.getAttribute('viewBox')?.split(' ').map(Number) ?? []
+    const scale = Math.min(Number(print.getAttribute('width')) / width, Number(print.getAttribute('height')) / height)
+    const strokes = print.querySelectorAll('path[stroke]')
+    const originals = screen.querySelectorAll('path[stroke]')
+    expect(strokes).toHaveLength(originals.length)
+    strokes.forEach((path, index) => {
+      const original = originals[index]
+      expect(path.getAttribute('d')).toBe(original.getAttribute('d'))
+      expect(path.getAttribute('stroke')).toBe(original.getAttribute('stroke'))
+      for (const name of ['stroke-width', 'stroke-dasharray', 'stroke-dashoffset']) {
+        const expected = original.getAttribute(name)?.split(' ').map(Number) ?? []
+        const lengths = path.getAttribute(name)?.split(' ').map(Number) ?? []
+        expect(lengths).toHaveLength(expected.length)
+        lengths.forEach((value, i) => expect(value * scale, name).toBeCloseTo(expected[i], 5))
+      }
+    })
+    expect(print.querySelector('[vector-effect]')).toBeNull()
   })
 
   it.each(['', '-dark'])('includes both flat lockups in the kit for theme "%s"', (suffix) => {

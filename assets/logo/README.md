@@ -19,7 +19,14 @@ Scout is the cyan cube with two upright eyes. The outer cube represents the host
 
 The single-ink symbol and lockups use 0.65 px dashed rear edges and a solid 1 px front frame.
 The first dash starts partway through the pattern so each rear edge has a gap even at 24 px.
-Check the fine lines at the final size before printing or engraving.
+
+## Single-ink printing
+
+Use the [print SVGs](print/) for printing or engraving. Each file has the same name and ink as its [screen reference](one-ink/).
+The print copies use ordinary SVG strokes so tools that ignore non-scaling strokes preserve the intended weights at the declared size.
+
+For example, the [black symbol](print/boxlite-icon-black.svg) has a 1 px front frame at 84 × 96 px.
+Doubling the print size doubles the frame, dashes and gaps. Check the fine lines at the final physical size.
 
 ## Choosing a size
 

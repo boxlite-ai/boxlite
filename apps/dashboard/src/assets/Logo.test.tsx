@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { Logo, LogoText } from './Logo'
+import { TemplateIcon } from '@/components/first-run/TemplateIcon'
 
 const dashboard = join(__dirname, '../..')
 const repo = join(dashboard, '../..')
@@ -82,6 +83,19 @@ describe('BoxLite artwork', () => {
       const frame = svg.querySelector('[stroke][stroke-width="1"]')
       expect(frame?.getAttribute('vector-effect')).toBe('non-scaling-stroke')
       expect(svg.querySelectorAll('#scout-eyes rect')).toHaveLength(2)
+    }
+  })
+
+  it('uses decorative Scout symbols for both themes of the computer-use template', () => {
+    const html = renderToStaticMarkup(<TemplateIcon id="computer-use" />)
+    const images = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('img')
+    expect(Array.from(images, (img) => img.getAttribute('src'))).toEqual([
+      artwork['./boxlite-icon-on-light.svg'],
+      artwork['./boxlite-icon-on-dark.svg'],
+    ])
+    for (const image of images) {
+      expect(image.getAttribute('alt')).toBe('')
+      expect(image.getAttribute('aria-hidden')).toBe('true')
     }
   })
 

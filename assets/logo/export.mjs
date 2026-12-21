@@ -20,15 +20,22 @@ function source(name) {
   return readFileSync(join(import.meta.dirname, name + '.svg'), 'utf8')
 }
 
-// Inkscape needs stroke widths in viewBox units. Convert at the intended
-// layout size so a one-pixel frame spans four image pixels in a 4× PNG.
-function render(svg, width, height, density, background) {
+// Convert CSS pixels to drawing units at the intended size for renderers
+// that scale strokes with the artwork. Dash spacing uses the same units.
+function fixedStrokes(svg, width, height) {
   const [, , vw, vh] = svg.match(/viewBox="([^"]+)"/)[1].split(' ').map(Number)
   const scale = Math.min(width / vw, height / vh)
+  const drawingUnits = pixels => String(Number((pixels / scale).toFixed(7)))
   const input = svg.replace(/<path [^>]*vector-effect="non-scaling-stroke"[^>]*>/g, path =>
     path.replace(' vector-effect="non-scaling-stroke"', '')
-      .replace(/stroke-width="([\d.]+)"/, (_, n) => `stroke-width="${Number((n / scale).toFixed(7))}"`))
+      .replace(/stroke-(?:width|dasharray|dashoffset)="[\d. ]+"/g, attribute =>
+        attribute.replace(/[\d.]+/g, drawingUnits)))
   if (input.includes('non-scaling-stroke')) throw new Error('Unsupported non-scaling element')
+  return input
+}
+
+function render(svg, width, height, density, background) {
+  const input = fixedStrokes(svg, width, height)
   return execFileSync('inkscape', [
     '--pipe', '--export-type=png', '--export-filename=-',
     '--export-width=' + width * density, '--export-height=' + height * density,
@@ -84,7 +91,11 @@ for (const mode of ['light', 'dark']) {
   const light = mode === 'light'
   const suffix = light ? '' : '-dark'
   const ink = light ? '#000000' : '#FFFFFF'
-  const print = (kind, svg) => write(`assets/logo/one-ink/boxlite-${kind}-${light ? 'black' : 'white'}.svg`, svg)
+  function singleInk(kind, drawing, width, height) {
+    const file = `boxlite-${kind}-${light ? 'black' : 'white'}.svg`
+    write('assets/logo/one-ink/' + file, drawing)
+    write('assets/logo/print/' + file, fixedStrokes(drawing, width, height))
+  }
   const outline = (drawing) => panels(drawing, 'none', 'none').replaceAll(/#[0-9a-f]{6}/gi, ink)
   const style = light ? '' : `<style>${darkSymbol}</style>`
   const flat = style + host + frame + face
@@ -97,7 +108,7 @@ for (const mode of ['light', 'dark']) {
   write(`apps/dashboard/src/assets/boxlite-on-${mode}.svg`, svg(531, 201, '-64.4 -70.91 374.65881 141.82', flat + horizontal))
   kit('boxlite-symbol' + suffix, symbol, 48, 48)
   write(`assets/logo/boxlite-word${suffix}.png`, render(word, 600, 130.5, 4))
-  print('favicon', svg(16, 16, faceBox, outline(tab)))
+  singleInk('favicon', svg(16, 16, faceBox, outline(tab)), 16, 16)
   for (const [kind, width, height, box, text] of [
     ['icon', 84, 96, '-47.301 -54 94.603 108', ''],
     ['lockup', 304, 96, lockupBox, horizontal],
@@ -106,7 +117,7 @@ for (const mode of ['light', 'dark']) {
     const layout = mark => svg(width, height, box, mark + text)
     if (text) kit('boxlite-flat-' + kind + suffix, layout(flat), width, height)
     kit('boxlite-' + kind + suffix, layout(glass), width, height, light && kind !== 'lockup-stacked')
-    print(kind, outline(layout(rear + frame + solid)))
+    singleInk(kind, outline(layout(rear + frame + solid)), width, height)
   }
   const banner = svg(560, 142, '-136.92 -66 520.2 132', glass + horizontal)
   write(`assets/logo/sources/banner-${mode}.svg`, banner)
