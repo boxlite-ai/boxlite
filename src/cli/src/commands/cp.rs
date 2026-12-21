@@ -10,7 +10,7 @@ pub struct CpArgs {
     #[arg(long, default_value_t = false)]
     pub follow_symlinks: bool,
 
-    /// Do not overwrite existing files (local runtime only)
+    /// Do not overwrite existing files (host-to-box over REST requires server support; box-to-host is local runtime only)
     #[arg(long, default_value_t = false)]
     pub no_overwrite: bool,
 
@@ -27,7 +27,7 @@ pub async fn execute(args: CpArgs, global: &GlobalFlags) -> Result<()> {
     let rt = global.create_runtime()?;
 
     let direction = parse_direction(&args.src, &args.dst)?;
-    args.require_supported_backend(global.targets_rest()?)?;
+    args.require_supported_backend(global.targets_rest()?, &direction)?;
 
     let opts = CopyOptions {
         follow_symlinks: args.follow_symlinks,
@@ -93,11 +93,20 @@ pub async fn execute(args: CpArgs, global: &GlobalFlags) -> Result<()> {
 }
 
 impl CpArgs {
-    fn require_supported_backend(&self, targets_rest: bool) -> Result<()> {
-        if targets_rest && (self.follow_symlinks || self.no_overwrite) {
+    fn require_supported_backend(&self, targets_rest: bool, direction: &Direction) -> Result<()> {
+        if !targets_rest {
+            return Ok(());
+        }
+        if self.follow_symlinks {
             anyhow::bail!(
-                "--follow-symlinks and --no-overwrite are supported only by the embedded local \
-                 runtime; the REST copy protocol does not carry these options"
+                "--follow-symlinks is supported only by the embedded local runtime; \
+                 the REST copy protocol does not carry this option"
+            );
+        }
+        if self.no_overwrite && matches!(direction, Direction::BoxToHost { .. }) {
+            anyhow::bail!(
+                "--no-overwrite for box-to-host copies is supported only by the embedded local \
+                 runtime; the REST copy protocol does not carry this option"
             );
         }
         Ok(())
@@ -180,16 +189,55 @@ mod tests {
     }
 
     #[test]
-    fn rest_copy_rejects_every_option_the_protocol_would_discard() {
-        assert!(args().require_supported_backend(true).is_ok());
+    fn rest_copy_rejects_unsupported_options() {
+        let box_to_host = parse_direction("box:/src", "/dst").unwrap();
+        let host_to_box = parse_direction("/src", "box:/dst").unwrap();
+
+        assert!(args().require_supported_backend(true, &box_to_host).is_ok());
+        assert!(args().require_supported_backend(true, &host_to_box).is_ok());
 
         let mut follow = args();
         follow.follow_symlinks = true;
-        assert!(follow.require_supported_backend(true).is_err());
+        let err = follow
+            .require_supported_backend(true, &box_to_host)
+            .unwrap_err();
+        assert!(err.to_string().contains("--follow-symlinks"));
+        let err = follow
+            .require_supported_backend(true, &host_to_box)
+            .unwrap_err();
+        assert!(err.to_string().contains("--follow-symlinks"));
+        assert!(
+            follow
+                .require_supported_backend(false, &box_to_host)
+                .is_ok()
+        );
+        assert!(
+            follow
+                .require_supported_backend(false, &host_to_box)
+                .is_ok()
+        );
 
         let mut overwrite = args();
         overwrite.no_overwrite = true;
-        assert!(overwrite.require_supported_backend(true).is_err());
+        assert!(
+            overwrite
+                .require_supported_backend(true, &host_to_box)
+                .is_ok()
+        );
+        let err = overwrite
+            .require_supported_backend(true, &box_to_host)
+            .unwrap_err();
+        assert!(err.to_string().contains("box-to-host"));
+        assert!(
+            overwrite
+                .require_supported_backend(false, &box_to_host)
+                .is_ok()
+        );
+        assert!(
+            overwrite
+                .require_supported_backend(false, &host_to_box)
+                .is_ok()
+        );
     }
 
     #[test]
