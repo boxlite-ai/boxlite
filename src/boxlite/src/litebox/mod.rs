@@ -239,7 +239,7 @@ impl LiteBox {
 
     /// Manage persistent host directories without starting the box. See [`MountHandle`].
     pub fn mount(&self) -> MountHandle {
-        MountHandle::new(Arc::clone(&self.box_backend))
+        MountHandle::new(Arc::clone(&self.box_backend)).with_usage(&self.usage)
     }
 
     /// Attach to a session in the box.
@@ -364,17 +364,18 @@ impl LiteBox {
             Arc::clone(&self.box_backend),
             Arc::clone(&self.network_backend),
         )
+        .with_usage(&self.usage)
     }
 
     /// Get a network handle for raw tunnel operations.
     pub fn network(&self) -> NetworkHandle {
-        NetworkHandle::new(Arc::clone(&self.network_backend))
+        NetworkHandle::new(Arc::clone(&self.network_backend)).with_usage(&self.usage)
     }
 
     /// Create an SSH control handle without starting the box.
     /// Only `configure()` may implicitly start it; see [`SshHandle`].
     pub fn ssh(&self) -> SshHandle {
-        SshHandle::new(Arc::clone(&self.box_backend))
+        SshHandle::new(Arc::clone(&self.box_backend)).with_usage(&self.usage)
     }
 
     /// Get a snapshot handle for snapshot operations.

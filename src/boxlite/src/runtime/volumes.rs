@@ -45,13 +45,22 @@ pub(crate) trait VolumeBackend: Send + Sync {
 /// Obtained via [`BoxliteRuntime::volumes()`](crate::BoxliteRuntime::volumes).
 #[derive(Clone)]
 pub struct VolumeHandle {
+    usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn VolumeBackend>,
 }
 
 impl VolumeHandle {
+    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
+        self.usage = usage.clone();
+        self
+    }
+
     /// Internal constructor used by `BoxliteRuntime`.
     pub(crate) fn new(backend: Arc<dyn VolumeBackend>) -> Self {
-        Self { backend }
+        Self {
+            usage: Default::default(),
+            backend,
+        }
     }
 
     /// Create a volume, returning its metadata (including the assigned id).
@@ -59,21 +68,33 @@ impl VolumeHandle {
     /// A named volume can be mounted by that name instead of its id. Without
     /// a name the server uses the id, so the volume is still mountable.
     pub async fn create(&self, name: Option<&str>) -> BoxliteResult<VolumeInfo> {
-        self.backend.create_volume(name).await
+        self.backend
+            .create_volume(name)
+            .await
+            .inspect(|_| self.usage.count(&["volume.create"]))
     }
 
     /// List all volumes.
     pub async fn list(&self) -> BoxliteResult<Vec<VolumeInfo>> {
-        self.backend.list_volumes().await
+        self.backend
+            .list_volumes()
+            .await
+            .inspect(|_| self.usage.count(&["volume.list"]))
     }
 
     /// Get metadata for a single volume by id.
     pub async fn get(&self, id: &str) -> BoxliteResult<VolumeInfo> {
-        self.backend.get_volume(id).await
+        self.backend
+            .get_volume(id)
+            .await
+            .inspect(|_| self.usage.count(&["volume.get"]))
     }
 
     /// Remove a volume by id. With `force`, a missing volume is a no-op.
     pub async fn remove(&self, id: &str, force: bool) -> BoxliteResult<()> {
-        self.backend.remove_volume(id, force).await
+        self.backend
+            .remove_volume(id, force)
+            .await
+            .inspect(|_| self.usage.count(&["volume.delete"]))
     }
 }

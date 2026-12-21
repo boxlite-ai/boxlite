@@ -169,11 +169,17 @@ fn untagged(reference: &str) -> &str {
 /// ```
 #[derive(Clone)]
 pub struct ImageHandle {
+    usage: crate::telemetry::usage::Usage,
     manager: Arc<dyn ImageBackend>,
     registry_backend: Option<Arc<dyn super::registries::RegistryBackend>>,
 }
 
 impl ImageHandle {
+    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
+        self.usage = usage.clone();
+        self
+    }
+
     /// Create a new ImageHandle with the given manager.
     ///
     /// This is an internal constructor used by `BoxliteRuntime`.
@@ -182,6 +188,7 @@ impl ImageHandle {
         registry_backend: Option<Arc<dyn super::registries::RegistryBackend>>,
     ) -> Self {
         Self {
+            usage: Default::default(),
             manager,
             registry_backend,
         }
@@ -190,7 +197,7 @@ impl ImageHandle {
     /// Registry logins used by this REST catalog. Local image handles return `Unsupported`.
     pub fn registries(&self) -> BoxliteResult<super::RegistryHandle> {
         match &self.registry_backend {
-            Some(backend) => Ok(super::RegistryHandle::new(Arc::clone(backend))),
+            Some(backend) => Ok(super::RegistryHandle::new(Arc::clone(backend)).with_usage(&self.usage)),
             None => Err(BoxliteError::Unsupported(
                 "registry logins require a REST image catalog; local runtimes use image_registries in their options".into(),
             )),
@@ -216,7 +223,10 @@ impl ImageHandle {
     /// # }
     /// ```
     pub async fn pull(&self, image_ref: &str) -> BoxliteResult<ImageObject> {
-        self.manager.pull_image(image_ref).await
+        self.manager
+            .pull_image(image_ref)
+            .await
+            .inspect(|_| self.usage.count(&["image.pull"]))
     }
 
     /// List all locally cached images.
@@ -239,7 +249,10 @@ impl ImageHandle {
     /// # }
     /// ```
     pub async fn list(&self) -> BoxliteResult<Vec<ImageInfo>> {
-        self.manager.list_images().await
+        self.manager
+            .list_images()
+            .await
+            .inspect(|_| self.usage.count(&["image.list"]))
     }
 
     /// Every build held under an image name, such as `docker.io/library/alpine`.
@@ -247,7 +260,10 @@ impl ImageHandle {
     /// Fails with `NotFound` when nothing is held under it, and with
     /// `InvalidArgument` for a reference that carries a tag or digest.
     pub async fn get(&self, name: &str) -> BoxliteResult<ImageDetail> {
-        self.manager.get_image(checked_name(name)?).await
+        self.manager
+            .get_image(checked_name(name)?)
+            .await
+            .inspect(|_| self.usage.count(&["image.get"]))
     }
 
     /// Stop holding an image name, every tag of it.
@@ -259,12 +275,18 @@ impl ImageHandle {
     /// fails while the registry is unreachable. On a REST runtime the server
     /// refuses while a box can still boot from the image.
     pub async fn remove(&self, name: &str) -> BoxliteResult<()> {
-        self.manager.remove_image(checked_name(name)?).await
+        self.manager
+            .remove_image(checked_name(name)?)
+            .await
+            .inspect(|_| self.usage.count(&["image.delete"]))
     }
 
     /// How many images are held against the allowance. REST runtimes only.
     pub async fn usage(&self) -> BoxliteResult<ImageUsage> {
-        self.manager.image_usage().await
+        self.manager
+            .image_usage()
+            .await
+            .inspect(|_| self.usage.count(&["image.usage"]))
     }
 
     /// Create a catalog alias for a recorded ready build.
@@ -286,6 +308,7 @@ impl ImageHandle {
                 checked_digest(digest)?,
             )
             .await
+            .inspect(|_| self.usage.count(&["image.alias_create"]))
     }
     /// Delete a catalog alias without removing versions or changing existing boxes.
     /// REST runtimes only; an absent alias returns `NotFound`.
@@ -293,6 +316,7 @@ impl ImageHandle {
         self.manager
             .delete_alias(checked_name(name)?, checked_alias(alias)?)
             .await
+            .inspect(|_| self.usage.count(&["image.alias_delete"]))
     }
 }
 

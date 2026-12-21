@@ -9,6 +9,12 @@ mod state;
 mod upload;
 pub use upload::send;
 
+impl std::fmt::Debug for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Usage").finish_non_exhaustive()
+    }
+}
+
 pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
     let state = state::State::acquire(&directory()?)?;
     state::save(&state.root.join("enabled.json"), &enabled)?;

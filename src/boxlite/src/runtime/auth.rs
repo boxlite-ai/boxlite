@@ -75,20 +75,32 @@ pub(crate) trait AuthBackend: Send + Sync {
 /// constructed.
 #[derive(Clone)]
 pub struct AuthHandle {
+    usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn AuthBackend>,
 }
 
 impl AuthHandle {
+    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
+        self.usage = usage.clone();
+        self
+    }
+
     /// Create a new `AuthHandle` with the given backend.
     ///
     /// Internal constructor used by `BoxliteRuntime`.
     pub(crate) fn new(backend: Arc<dyn AuthBackend>) -> Self {
-        Self { backend }
+        Self {
+            usage: Default::default(),
+            backend,
+        }
     }
 
     /// Confirm the active credential and fetch its identity.
     pub async fn whoami(&self) -> BoxliteResult<Principal> {
-        self.backend.whoami().await
+        self.backend
+            .whoami()
+            .await
+            .inspect(|_| self.usage.count(&["auth.whoami"]))
     }
 }
 
