@@ -105,7 +105,7 @@ GO_SDK_COVERAGE_TAGS ?= boxlite_runner
 GO_SDK_KVM_TESTS := ^Test(NestedVirtualizationCreate(Authorization|PersistsAcrossRuntimeReopen)|SSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot)$$
 GO_RUNNER_RUNTIME_TESTS := EmptyInventoryClearsPreviousAllocation|CollectorKeepsLastAllocationWhenRuntimeCloses|InspectRunnerServicesTracksRuntimeHealth|Heartbeat(IncludesMetricsForHealthyRuntime|ReportsRuntimeFailureWithoutMetricsAndRetries)|GetBoxInfoDistinguishesMissingBoxFromUnavailableRuntime
 GO_RUNNER_LIFECYCLE_TESTS := Integration(BoxLifecycle|UploadOverwrite)HTTP|RunnerClientAdapterLifecycle|RunnerStartupWithEmptyRuntime
-GO_RUNNER_ARCHIVE_TESTS := CheckpointNative.*|LegacyAgentNativeDiskTransfer
+GO_RUNNER_ARCHIVE_TESTS := CheckpointNative.*|LegacyAgentNativeDiskTransfer|Migration(DiscardWithKeylessRecovery|Native.*|ReplayWithoutAgents|AgentBinding|DirectAgentSource)
 GO_RUNNER_KVM_TESTS := ^Test($(GO_RUNNER_ARCHIVE_TESTS)|CodexRecoveryConflictKeepsOriginalBox|NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM|$(GO_RUNNER_RUNTIME_TESTS)|$(GO_RUNNER_LIFECYCLE_TESTS))$$
 # Go's reports include every package, including packages with no tests.
 coverage\:go:

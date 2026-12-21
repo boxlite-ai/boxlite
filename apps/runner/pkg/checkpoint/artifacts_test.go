@@ -124,6 +124,45 @@ func (s *migrationStore) Remove(_ context.Context, key string) error {
 	return nil
 }
 
+func TestMigrationRetirementRetriesLocalCleanupBehindFence(t *testing.T) {
+	ctx := t.Context()
+	artifacts := Artifacts{Root: t.TempDir()}
+	store := &migrationStore{}
+	ref := reference()
+	record := mustExport(t, artifacts, ref, captureBytes(t.Name()))
+	if _, err := artifacts.Upload(ctx, record, store); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(artifacts.Root, ref.CheckpointID, ref.ExportJobID)
+	archive := filepath.Join(dir, "archive.boxlite")
+	if err := os.Remove(archive); err != nil {
+		t.Fatal(err)
+	}
+	// A nonempty directory blocks unlink even when tests run as root.
+	child := filepath.Join(archive, "busy")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifacts.RetireMigration(ctx, ref, store, false); err == nil {
+		t.Fatal("reported successful retirement with the local archive still present")
+	}
+	if _, ok := store.uploaded[ref.ArcPath]; ok {
+		t.Error("remote archive was not retired")
+	}
+	if _, err := artifacts.Export(ctx, ref, noCapture(t)); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("failed cleanup permitted another export: %v", err)
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifacts.RetireMigration(ctx, ref, store, false); err != nil {
+		t.Fatalf("cleanup retry: %v", err)
+	}
+	if _, err := os.Lstat(archive); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("archive survived retirement: %v", err)
+	}
+}
+
 func TestMigrationRetirementFencesUploadsAndCleansInterruptedCapture(t *testing.T) {
 	ctx := t.Context()
 	artifacts := Artifacts{Root: filepath.Join(t.TempDir(), "runner[blue")}

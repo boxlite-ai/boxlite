@@ -595,6 +595,9 @@ func TestMigrationCancellationPreservesPublishedDiskAndRejectsConflictingDeliver
 	if _, err := lease.CancelMigration(next, nil); err == nil {
 		t.Fatal("cancellation replaced a corrupt journal")
 	}
+	if err := lease.FinishMigrationRollback(req); err == nil {
+		t.Fatal("rollback completion ignored a corrupt journal")
+	}
 }
 
 func TestMigrationRollbackFencesDelayedCreateBeforeItReachesTheRunner(t *testing.T) {

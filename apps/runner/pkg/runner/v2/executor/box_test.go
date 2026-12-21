@@ -29,12 +29,16 @@ type startErrorBackend struct {
 
 type migrationCheckBackend struct {
 	*fakeBackend
+	sourceErr   error
 	pinnable    bool
 	agentsReady bool
 }
 
 func (b *migrationCheckBackend) MigrationSource(_ context.Context, id string) (string, string, error) {
 	b.calls.record("check:%s", id)
+	if b.sourceErr != nil {
+		return "", "", b.sourceErr
+	}
 	if b.pinnable {
 		return "app@sha256:" + strings.Repeat("a", 64), "required", nil
 	}
@@ -47,6 +51,38 @@ func (b *migrationCheckBackend) CheckMigrationAgents() error {
 		return errors.New("unavailable")
 	}
 	return nil
+}
+
+func TestMigrationProbesRejectInvalidJobsBeforeCallingBackend(t *testing.T) {
+	h := newHarness(t, nil)
+	h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, agentsReady: true, pinnable: true}
+	source := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+	source.ResourceType = "BOX"
+	if _, err := h.executor.exportBox(t.Context(), source); err == nil {
+		t.Error("source check accepted the lifecycle slot")
+	}
+	target := migrateJob(apiclient.JOBTYPE_IMPORT_BOX, `{"checkAgentsFor":"source-check"}`)
+	target.ResourceType, target.ResourceId = "BACKUP", ""
+	if _, err := h.executor.importBox(t.Context(), target); err == nil {
+		t.Error("target check accepted a missing Box ID")
+	}
+	if calls := h.backend.calls.snapshot(); len(calls) != 0 {
+		t.Fatalf("invalid probes reached the backend: %v", calls)
+	}
+}
+
+func TestMigrationFailedImageCheckDoesNotAuthorizeStop(t *testing.T) {
+	h := newHarness(t, nil)
+	failure := errors.New("native lookup unavailable")
+	h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, sourceErr: failure}
+	job := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+	job.ResourceType = "BACKUP"
+	if result, err := h.executor.exportBox(t.Context(), job); result != nil || !errors.Is(err, failure) {
+		t.Fatalf("source check returned %v, %v", result, err)
+	}
+	if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"check:box-1"}) {
+		t.Fatalf("unexpected work after lookup failure: %v", calls)
+	}
 }
 
 func TestMigrationTargetProbeDoesNotRestore(t *testing.T) {

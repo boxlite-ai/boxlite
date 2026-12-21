@@ -70,6 +70,13 @@ func TestRunnerClientAdapterLifecycle(t *testing.T) {
 	if stat, err := os.Stat(capture.ArchivePath); err != nil || stat.Size() == 0 {
 		t.Fatalf("exported archive = %v, %v", stat, err)
 	}
+	if pin, mounts, err := a.MigrationSource(ctx, id); err == nil || pin != "" || mounts != "" {
+		t.Fatalf("running preflight accepted a stopped source: %q %q %v", pin, mounts, err)
+	}
+	migration, err := a.ExportMigration(ctx, id, t.TempDir())
+	if err != nil || migration.SourceNativeID != capture.SourceNativeID || migration.PinnedImage != image || migration.RequiresAgents {
+		t.Fatalf("migration did not capture the same stopped disk: %+v, %v", migration, err)
+	}
 	if err := a.RetireCheckpointTarget(ctx, id); err != nil {
 		t.Fatal(err)
 	}

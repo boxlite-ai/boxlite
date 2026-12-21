@@ -94,6 +94,9 @@ func TestMigrationAgentMount(t *testing.T) {
 	})
 	installOpenCodeFixture(t, client.testAgentRoot)
 	t.Run("missing Codex", func(t *testing.T) {
+		if err := client.CheckMigrationAgents(); err == nil {
+			t.Fatal("target probe accepted an incomplete Agent installation")
+		}
 		if _, err := client.checkpointImportManifest(data, artifact, env); err == nil {
 			t.Fatal("accepted an incomplete destination Agent installation")
 		}
@@ -105,6 +108,9 @@ func TestMigrationAgentMount(t *testing.T) {
 	pair := func(a, b string) []byte { return manifest("["+a+","+b+"]", "[]") }
 	split := pair(codex, openCode)
 	t.Run("migration requires the destination directory", func(t *testing.T) {
+		if err := client.CheckMigrationAgents(); err != nil {
+			t.Fatalf("target probe rejected installed tools: %v", err)
+		}
 		plan, err := client.planAgentMounts(nil)
 		if err != nil {
 			t.Fatal(err)

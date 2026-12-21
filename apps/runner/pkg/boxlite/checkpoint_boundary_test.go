@@ -299,6 +299,47 @@ func checkpointWireBox(id, name, state, image string) string {
 	return fmt.Sprintf(`{"box_id":%q,"name":%q,"status":%q,"image":%q,"cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`, id, name, state, image)
 }
 
+func TestMigrationPrefersTheBuildRecordedForTheDisk(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("d", 64)
+	info := &sdk.BoxInfo{Image: "registry:5000/app:latest", ResolvedImage: &sdk.ResolvedImage{ManifestDigest: digest}}
+	if pin, err := checkpointImage(info); err != nil || pin != "registry:5000/app@"+digest {
+		t.Fatalf("disk image pin = %q, %v", pin, err)
+	}
+}
+
+func TestMigrationPreflightNeedsTheSameNativeBoxForMounts(t *testing.T) {
+	pin := "app@sha256:" + strings.Repeat("a", 64)
+	// The REST backend can return a Box handle but cannot attest local export mounts.
+	for _, missing := range []string{"source", "native", "local mounts"} {
+		t.Run(missing, func(t *testing.T) {
+			var reads atomic.Int32
+			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("preflight mutated the source: %s", r.Method)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				logicalOrNative := filepath.Base(r.URL.Path)
+				if reads.Add(1) == 2 && logicalOrNative != "native" {
+					t.Errorf("mount check followed %q instead of the original native ID", logicalOrNative)
+				}
+				if logicalOrNative == missing {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"gone"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, checkpointWireBox("native", "source", "running", pin))
+			})
+			image, mounts, err := client.MigrationSource(t.Context(), "source")
+			if err == nil || image != "" || mounts != "" {
+				t.Fatalf("preflight approved an unverifiable source: %q %q %v", image, mounts, err)
+			}
+			if missing == "source" && reads.Load() != 1 || missing != "source" && reads.Load() != 2 {
+				t.Errorf("unexpected lookup count %d", reads.Load())
+			}
+		})
+	}
+}
+
 func TestMigrationImageNeedsTheOriginalDigestOnARunningBox(t *testing.T) {
 	pinned := "alpine@sha256:" + strings.Repeat("b", 64)
 	for _, tc := range []struct{ image, state, want string }{

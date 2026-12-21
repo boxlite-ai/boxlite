@@ -807,6 +807,38 @@ func (r interruptedKeylessRecovery) Import(ctx context.Context, archive *checkpo
 	return "", fmt.Errorf("lost keyless import result")
 }
 
+func TestMigrationNativeReclaimRequiresConfirmedAbsence(t *testing.T) {
+	ctx := t.Context()
+	c := migrationRunner(t)
+	const target = "source"
+	fixture := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64))
+	bx, err := c.runtime.Import(ctx, fixture.Path, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := bx.ID()
+	bx.Close()
+	disk := filepath.Join(c.homeDir, "boxes", id, "disks", "disk.qcow2")
+	if err := c.reclaimMigrationDirectory(ctx, id); err == nil || !strings.Contains(err.Error(), "still exists") {
+		t.Fatalf("reclaimed a registered native disk: %v", err)
+	}
+	if err := c.DiscardMigrationSource(ctx, target, "../"+id); err == nil {
+		t.Error("discard accepted a non-local native ID")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DiscardMigrationSource(ctx, target, id); err == nil {
+		t.Error("discard succeeded while the runtime was unavailable")
+	}
+	if err := c.reclaimMigrationDirectory(ctx, id); err == nil {
+		t.Error("runtime lookup failure permitted physical deletion")
+	}
+	if stat, err := os.Stat(disk); err != nil || stat.Size() == 0 {
+		t.Fatalf("lost the source disk: %v", err)
+	}
+}
+
 func TestMigrationDiscardWithKeylessRecovery(t *testing.T) {
 	ctx := t.Context()
 	a := migrationRunner(t)
@@ -1272,6 +1304,16 @@ func TestMigrationDirectAgentSource(t *testing.T) {
 	defer bx.Close()
 	if required, err := c.migrationRequiresAgents(ctx, bx.ID()); err != nil || !required {
 		t.Fatalf("direct Agent mount rejected at source: required=%v, err=%v", required, err)
+	}
+	recovery := nativeCheckpointRecovery{client: c, migration: true}
+	if err := recovery.verifyMigrationCandidate(ctx, bx); err == nil || !strings.Contains(err.Error(), "differ from the archive") {
+		t.Fatalf("replay accepted a bind absent from the archive: %v", err)
+	}
+	if err := bx.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovery.verifyMigrationCandidate(ctx, bx); err == nil {
+		t.Fatal("replay treated an unreadable mount list as empty")
 	}
 }
 
