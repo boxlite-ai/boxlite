@@ -37,4 +37,5 @@ Compare the [light, dark and single-ink artwork](../../apps/dashboard/review-ass
 - Keep SVG strokes non-scaling. Render the [README banners](../../.github/assets/) at 560×142 CSS pixels with a 2× device scale. The files measure 1120×284 pixels and the frame spans two image pixels.
 - Follow the [login branding guide](../../apps/infra/auth0/branding/README.md#runtime-contract) for the 2× login and invitation images. Preserve published image URLs.
 - Copy [the favicon](boxlite-favicon.svg) to the [dashboard](../../apps/dashboard/public/icon.svg) and [CLI](../../src/cli/web/favicon.svg). The [artwork tests](../../apps/dashboard/src/assets/Logo.test.tsx) compare all three files.
-- Export the light favicon to a transparent ICO at 16, 32 and 48 px. In the dashboard, declare the ICO with `sizes="32x32"` before the adaptive SVG so older browsers have an explicit fallback.
+- Export the light favicon to a transparent ICO at 16, 32 and 48 px. Keep the [dashboard](../../apps/dashboard/public/favicon.ico) and [CLI](../../src/cli/web/favicon.ico) copies identical.
+- Both consoles declare `/favicon.ico` with `sizes="32x32"` before the adaptive SVG so older browsers have an explicit fallback.

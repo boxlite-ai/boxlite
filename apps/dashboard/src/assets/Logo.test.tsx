@@ -44,6 +44,11 @@ describe('BoxLite artwork', () => {
     ])
   })
 
+  it('ships the same ICO fallback in the CLI and dashboard', () => {
+    const cli = join(repo, 'src/cli/web/favicon.ico')
+    expect(readFileSync(cli)).toEqual(readFileSync(join(dashboard, 'public/favicon.ico')))
+  })
+
   it('keeps tab colors independent of the background in every copy', () => {
     const master = join(repo, 'assets/logo/boxlite-favicon.svg')
     const source = readFileSync(master, 'utf8')

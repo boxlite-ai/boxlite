@@ -33,7 +33,7 @@ const SESSION_COOKIE: &str = "boxlite_session";
 const CONTENT_SECURITY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; \
      img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// Every file the console serves: (path under `/ui/`, media type, bytes).
+/// Files under `/ui/` with their relative paths, media types and bytes.
 const ASSETS: &[(&str, &str, &[u8])] = &[
     (
         "app.js",
@@ -107,12 +107,17 @@ impl BrowserSessions {
 /// middleware lets these through: the files hold no data, and sign-in is how
 /// a browser gets credentials in the first place.
 pub(super) fn is_console_path(path: &str) -> bool {
-    path == "/" || path.starts_with("/ui/")
+    matches!(path, "/" | "/favicon.ico") || path.starts_with("/ui/")
 }
 
 /// `GET /`
 pub(super) async fn index() -> Response {
     asset_response("text/html; charset=utf-8", INDEX_HTML)
+}
+
+/// `GET /favicon.ico`
+pub(super) async fn favicon() -> Response {
+    asset_response("image/x-icon", include_bytes!("../../../web/favicon.ico"))
 }
 
 /// `GET /ui/{*file}`
@@ -253,6 +258,8 @@ mod tests {
         assert!(is_console_path("/"));
         assert!(is_console_path("/ui/app.js"));
         assert!(is_console_path("/ui/session"));
+        assert!(is_console_path("/favicon.ico"));
+        assert!(!is_console_path("/favicon.ico/other"));
         assert!(!is_console_path("/v1/boxes"));
         assert!(!is_console_path("/uix"));
     }

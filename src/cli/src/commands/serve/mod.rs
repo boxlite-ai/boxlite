@@ -64,10 +64,9 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = LOCAL_SERVE_HOST.to_string())]
     pub host: String,
 
-    /// Optional expected API key. When set, every route except
-    /// `GET /v1/config` requires `Authorization: Bearer <this>` (constant-time
-    /// match) and returns 401 otherwise. Unset = permissive (accepts any/no
-    /// bearer) — the zero-config local-dev default.
+    /// Require a matching bearer token or console session for API requests.
+    /// `GET /v1/config`, the console page, its assets and sign-in stay public.
+    /// Without a key, local requests need no credentials.
     #[arg(
         long,
         env = "BOXLITE_SERVE_API_KEY",
@@ -2069,6 +2068,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route_layer(middleware::from_fn(mounts::require_enabled))
         // Web console: the page, its files, and browser sign-in
         .route("/", get(web_console::index))
+        .route("/favicon.ico", get(web_console::favicon))
         .route(
             "/ui/session",
             get(web_console::session_status)
@@ -4314,6 +4314,24 @@ mod tests {
         assert!(page.text().await.unwrap().contains("/ui/app.js"));
         let script = reqwest::get(format!("{url}/ui/app.js")).await.unwrap();
         assert_eq!(script.status(), 200);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn console_favicons_load_before_sign_in() {
+        let (url, server) = serve_with_key().await;
+        let ico = reqwest::get(format!("{url}/favicon.ico")).await.unwrap();
+        assert_eq!(ico.status(), StatusCode::OK);
+        assert_eq!(ico.headers()["content-type"], "image/x-icon");
+        assert!(ico.bytes().await.unwrap().starts_with(&[0, 0, 1, 0]));
+
+        let svg = reqwest::get(format!("{url}/ui/favicon.svg")).await.unwrap();
+        assert_eq!(svg.status(), StatusCode::OK);
+        assert_eq!(svg.headers()["content-type"], "image/svg+xml");
+
+        let html = reqwest::get(&url).await.unwrap().text().await.unwrap();
+        let fallback = html.find(r#"href="/favicon.ico" sizes="32x32""#).unwrap();
+        assert!(fallback < html.find(r#"href="/ui/favicon.svg""#).unwrap());
         server.abort();
     }
 

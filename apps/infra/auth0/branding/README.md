@@ -70,3 +70,12 @@ applied, so after changing either, also run `npm run auth0:configure-login`
 with `--replace-link-form` for each tenant, as the
 [operator doc](../../docs/identity-and-mail.md) shows; otherwise the link page
 keeps loading the old file.
+
+## Dashboard rollback
+
+The safest rollback keeps both published logo URLs available.
+Auth0 retains its applied URLs, and sent invitations keep the URL embedded at send time.
+
+- If the rollback drops either logo, first restore the previous `widget.logo_url` and `picture_url` in the branding files. Check that the earlier images load, then [preview, apply and verify the branding](../../docs/identity-and-mail.md#universal-login-branding) for that stage.
+- If the account link Form also changed logos, [replace the Form](../../docs/identity-and-mail.md#account-linking-at-login) using the restored theme. Check the sign-in and account linking screens.
+- Keep serving the original PNG bytes at every URL used in sent invitations, even after restoring Auth0. Check an earlier invitation against the rolled-back dashboard.

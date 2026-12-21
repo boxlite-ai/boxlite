@@ -32,6 +32,9 @@ The 206×64 px image displays at 103×32 CSS pixels, matching the height in the 
 Keep the filename aligned with [Auth0 branding](../auth0/branding/README.md).
 The invitation tests check the URL and confirm that the file exists in the dashboard’s public assets.
 
+Sent invitations retain their image URLs. Before a [dashboard rollback](../auth0/branding/README.md#dashboard-rollback),
+preserve those files and check the logo URLs in Auth0 and the account link Form.
+
 ## Auth0 Bot Detection
 
 Dashboard first checks the local account through `/api/users/me`. An unknown

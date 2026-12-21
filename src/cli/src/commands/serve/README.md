@@ -118,12 +118,12 @@ All paths are relative to the server root (e.g. `http://localhost:8100`).
 | GET    | `/v1/config`         | `config::get_config`  | Capability discovery (always public) |
 | GET    | `/v1/me`             | `me::get_me`          | Identity of the calling credential |
 
-**Auth.** With `--api-key <KEY>` (or `$BOXLITE_SERVE_API_KEY`) set, every
-route except `GET /v1/config` requires `Authorization: Bearer <KEY>`
-(constant-time match) and returns `401` otherwise. Without it the server is
-permissive (accepts any/no bearer) — the zero-config local-dev default. A
-permissive server only binds to loopback: `serve` refuses to start on any
-other `--host` (e.g. `0.0.0.0`) unless an API key is set.
+**Auth.** With `--api-key <KEY>` or `$BOXLITE_SERVE_API_KEY`, protected API routes
+require `Authorization: Bearer <KEY>` (constant-time match) or a valid console session.
+Otherwise they return `401`. The console page, assets including `/favicon.ico`,
+sign-in and `GET /v1/config` stay public.
+
+Without a key, requests need no credentials and `serve` binds only to loopback.
 
 **Browser guard.** Before auth, every route, WebSocket upgrades included,
 passes `BrowserGuard` (`browser_guard.rs`), which answers `403` to:
@@ -146,6 +146,7 @@ binary with `include_bytes!`, so the console needs no build step or network.
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/`, `/ui/{file}` | The page, script, styles, logo and vendored xterm.js; public, with a same-origin `Content-Security-Policy` |
+| GET | `/favicon.ico` | Public fallback for browsers without SVG favicon support |
 | GET | `/ui/session` | `{key_required, signed_in}`, so the page knows whether to show sign-in |
 | POST | `/ui/session` | `{"token": "<api key>"}` returns `Set-Cookie: boxlite_session=…; HttpOnly; SameSite=Strict` |
 | DELETE | `/ui/session` | Sign out |
