@@ -7,7 +7,7 @@ use super::{
     schedule::{Active, Due},
     state::{self, State},
 };
-use crate::telemetry::{config, http};
+use crate::telemetry::{USAGE_VERSION, config, http};
 use chrono::Utc;
 use serde::Serialize;
 use std::{io, path::Path};
@@ -33,7 +33,7 @@ fn batch(id: Uuid, due: &Due, pending: &Pending) -> io::Result<Option<Vec<u8>>> 
         return Ok(None);
     }
     Ok(Some(serde_json::to_vec(&Batch {
-        v: 4,
+        v: USAGE_VERSION,
         installation_id: id,
         active_today,
         pending_days: &pending.series,
