@@ -609,8 +609,10 @@ stack and `https://dev.boxlite.ai` do. A public API host such as
 `@nx/vite` infers the test command from the `test` block in `vite.config.mts`.
 Keep that block for [CI coverage](../../.github/workflows/README.md).
 
-The [dashboard test inputs](project.json) include checksums for the [logo kit](../../assets/logo/README.md) and CLI artwork outside the Nx workspace.
-Changing a shared SVG, PNG or favicon invalidates the local result even when dashboard code is unchanged.
+The [dashboard test inputs](project.json) run a [Node script](scripts/hash-artwork.mjs) to track artwork outside the Nx workspace.
+It hashes sorted paths and contents for the [logo kit](../../assets/logo/README.md), its export scripts, the CLI logo and both CLI favicons.
+Adding, renaming, changing or removing artwork invalidates the cached result without relying on shell globs or system checksum tools.
+
 Run `make test:apps:dashboard FILTER='BoxLite artwork'` from the repository root to check those files.
 
 ## Creation can finish before startup

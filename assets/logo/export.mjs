@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { fixedStrokes } from './strokes.mjs'
 
 if (process.argv.length !== 3) throw new Error('Usage: node assets/logo/export.mjs OUTPUT_DIRECTORY')
 const output = resolve(process.argv[2])
@@ -18,20 +19,6 @@ function write(path, bytes) {
 
 function source(name) {
   return readFileSync(join(import.meta.dirname, name + '.svg'), 'utf8')
-}
-
-// Convert CSS pixels to drawing units at the intended size for renderers
-// that scale strokes with the artwork. Dash spacing uses the same units.
-function fixedStrokes(svg, width, height) {
-  const [, , vw, vh] = svg.match(/viewBox="([^"]+)"/)[1].split(' ').map(Number)
-  const scale = Math.min(width / vw, height / vh)
-  const drawingUnits = pixels => String(Number((pixels / scale).toFixed(7)))
-  const input = svg.replace(/<path [^>]*vector-effect="non-scaling-stroke"[^>]*>/g, path =>
-    path.replace(' vector-effect="non-scaling-stroke"', '')
-      .replace(/stroke-(?:width|dasharray|dashoffset)="[\d. ]+"/g, attribute =>
-        attribute.replace(/[\d.]+/g, drawingUnits)))
-  if (input.includes('non-scaling-stroke')) throw new Error('Unsupported non-scaling element')
-  return input
 }
 
 function render(svg, width, height, density, background) {
@@ -92,9 +79,9 @@ for (const mode of ['light', 'dark']) {
   const suffix = light ? '' : '-dark'
   const ink = light ? '#000000' : '#FFFFFF'
   function singleInk(kind, drawing, width, height) {
-    const file = `boxlite-${kind}-${light ? 'black' : 'white'}.svg`
-    write('assets/logo/one-ink/' + file, drawing)
-    write('assets/logo/print/' + file, fixedStrokes(drawing, width, height))
+    const name = `boxlite-${kind}-${light ? 'black' : 'white'}`
+    write(`assets/logo/one-ink/${name}.svg`, drawing)
+    write(`assets/logo/print/${name}-print.svg`, fixedStrokes(drawing, width, height))
   }
   const outline = (drawing) => panels(drawing, 'none', 'none').replaceAll(/#[0-9a-f]{6}/gi, ink)
   const style = light ? '' : `<style>${darkSymbol}</style>`

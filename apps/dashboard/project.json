@@ -11,7 +11,7 @@
         "default",
         "^default",
         {
-          "runtime": "cksum ../assets/logo/*.svg ../assets/logo/*.png ../assets/logo/*/*.svg ../src/cli/web/logo.svg ../src/cli/web/favicon.svg ../src/cli/web/favicon.ico"
+          "runtime": "node dashboard/scripts/hash-artwork.mjs"
         }
       ]
     },

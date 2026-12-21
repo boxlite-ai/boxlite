@@ -73,29 +73,38 @@ describe('BoxLite artwork across placements', () => {
     }
   })
 
-  it.each(list(join(kit, 'one-ink'), /\.svg$/))('preserves the printed stroke lengths of %s', (file) => {
+  const references = list(join(kit, 'one-ink'), /\.svg$/)
+  const printFile = (file: string) => join(kit, 'print', basename(file, '.svg') + '-print.svg')
+
+  it('gives each print copy a distinct filename', () => {
+    expect(list(join(kit, 'print'), /\.svg$/).sort()).toEqual(references.map(printFile).sort())
+  })
+
+  it.each(references)('preserves the artwork and printed stroke lengths of %s', (file) => {
     const screen = read(file)
-    const print = read(join(kit, 'print', basename(file))).documentElement
+    const print = read(printFile(file)).documentElement
     for (const name of ['width', 'height', 'viewBox']) {
       expect(print.getAttribute(name)).toBe(screen.documentElement.getAttribute(name))
     }
     const [, , width, height] = print.getAttribute('viewBox')?.split(' ').map(Number) ?? []
     const scale = Math.min(Number(print.getAttribute('width')) / width, Number(print.getAttribute('height')) / height)
+    expect(print.querySelector('[vector-effect]')).toBeNull()
     const strokes = print.querySelectorAll('path[stroke]')
     const originals = screen.querySelectorAll('path[stroke]')
     expect(strokes).toHaveLength(originals.length)
     strokes.forEach((path, index) => {
       const original = originals[index]
-      expect(path.getAttribute('d')).toBe(original.getAttribute('d'))
-      expect(path.getAttribute('stroke')).toBe(original.getAttribute('stroke'))
+      original.removeAttribute('vector-effect')
       for (const name of ['stroke-width', 'stroke-dasharray', 'stroke-dashoffset']) {
         const expected = original.getAttribute(name)?.split(' ').map(Number) ?? []
         const lengths = path.getAttribute(name)?.split(' ').map(Number) ?? []
         expect(lengths).toHaveLength(expected.length)
         lengths.forEach((value, i) => expect(value * scale, name).toBeCloseTo(expected[i], 5))
+        path.removeAttribute(name)
+        original.removeAttribute(name)
       }
     })
-    expect(print.querySelector('[vector-effect]')).toBeNull()
+    expect(print.outerHTML).toBe(screen.documentElement.outerHTML)
   })
 
   it.each(['', '-dark'])('includes both flat lockups in the kit for theme "%s"', (suffix) => {

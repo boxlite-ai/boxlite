@@ -55,7 +55,7 @@ describe('BoxLite artwork', () => {
     }
   })
 
-  it('keeps every print vector in a single fixed ink', () => {
+  it('keeps every single-ink screen reference in a fixed ink', () => {
     const directory = join(kit, 'one-ink')
     const files = readdirSync(directory).filter((file) => file.endsWith('.svg'))
     for (const file of files) {
