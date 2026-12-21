@@ -1,16 +1,22 @@
 //! Runtime-owned disk generations for checkpoint restore and capture.
 
-use super::archive::GUEST_ROOTFS_FILENAME;
-use crate::disk::qcow2;
+use super::archive::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME};
+use crate::disk::{Qcow2Helper, constants::filenames::CONTAINER_DISK, qcow2};
 use crate::runtime::layout::{BoxFilesystemLayout, ImageFilesystemLayout, dirs};
 use crate::util::{PidFileReader, PidRecord};
+use crate::vmm::checkpoint::{
+    checkpoint_capture_dir, checkpoint_capture_files, remove_capture_dir_ignore_not_found,
+};
+use crate::vmm::vmm_socket::{self, ControlOp, ControlReply, VmCommand, VmReply};
 use crate::vmm::{CheckpointFiles, DiskFormat, InstanceSpec};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{self, File};
+use std::io::Seek;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+use tokio_util::sync::CancellationToken;
 
 fn invalid() -> BoxliteError {
     BoxliteError::InvalidState("unverified VM checkpoint generation".into())
@@ -244,14 +250,18 @@ pub(crate) struct RunningDisks {
 
 impl RunningDisks {
     pub(crate) fn verify(&self, layout: &BoxFilesystemLayout) -> BoxliteResult<()> {
+        box_paths(layout)?;
         let current = PidFileReader::at(layout.pid_file_path())
             .verified_shim()
             .ok_or_else(invalid)?
             .identity();
-        if current != self.record {
+        if current != self.record
+            || identity(&regular(&layout.disk_path())?)? != identity(&self.disks.vda)?
+            || self.disks.immutable_stamps()? != self.disks.stamps
+        {
             return Err(invalid());
         }
-        self.disks.verify_disk_identities(layout)
+        Ok(())
     }
 
     pub(crate) fn confirm(&self, layout: &BoxFilesystemLayout, pid: u32) -> BoxliteResult<()> {
@@ -259,5 +269,146 @@ impl RunningDisks {
             return Err(invalid());
         }
         self.verify(layout)
+    }
+
+    pub(crate) fn capture(
+        &self,
+        layout: &BoxFilesystemLayout,
+        pid: u32,
+        staging: &Path,
+        cancel: &CancellationToken,
+    ) -> BoxliteResult<()> {
+        let check = || {
+            if cancel.is_cancelled() {
+                return Err(BoxliteError::Stopped("checkpoint cancelled".into()));
+            }
+            self.confirm(layout, pid)
+        };
+        check()?;
+        let socket_path = layout.sockets().vmm_sock();
+        let tmp_dir = layout.tmp_dir();
+        let slot_dir = checkpoint_capture_dir(&tmp_dir);
+        let slot_files = checkpoint_capture_files(&tmp_dir);
+        let mut guard = ResumeGuard {
+            socket_path: socket_path.clone(),
+            slot_dir: slot_dir.clone(),
+            resumed: false,
+        };
+        pause(&socket_path, &mut guard)?;
+        check()?;
+        expect(&socket_path, VmCommand::Save, VmReply::Saved)?;
+        check()?;
+        directory(&tmp_dir)?;
+        directory(&slot_dir)?;
+        let state = regular(&slot_files.state_path)?;
+        let memory = regular(&slot_files.memory_path)?;
+        let state_meta = state.metadata()?;
+        let memory_meta = memory.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let state_id = (state_meta.dev(), state_meta.ino());
+        let memory_id = (memory_meta.dev(), memory_meta.ino());
+        if state_meta.uid() != euid
+            || state_meta.len() == 0
+            || memory_meta.uid() != euid
+            || memory_meta.len() == 0
+            || state_id == memory_id
+        {
+            return Err(invalid());
+        }
+        let top = staging.join("top.qcow2");
+        copy(&self.disks.vda, &top)?;
+        copy(&self.disks.vdb, &staging.join(GUEST_ROOTFS_FILENAME))?;
+        check()?;
+        expect(&socket_path, VmCommand::Resume, VmReply::Resumed)?;
+        guard.resumed = true;
+        remove_capture_dir_ignore_not_found(&slot_dir)?;
+        check()?;
+        // Copy from the descriptors opened while paused so any later path change
+        // cannot substitute a different generation.
+        copy(&state, &staging.join(STATE_FILENAME))?;
+        copy(&memory, &staging.join(MEMORY_FILENAME))?;
+        check()?;
+        Qcow2Helper::flatten_pinned(&top, &self.disks.bases, &staging.join(CONTAINER_DISK))?;
+        fs::remove_file(top)?;
+        check()
+    }
+}
+
+fn copy(mut src: &File, dst: &Path) -> std::io::Result<()> {
+    src.rewind()?;
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
+    if std::io::copy(&mut src, &mut file)? != src.metadata()?.len() {
+        return Err(std::io::Error::other("short checkpoint copy"));
+    }
+    Ok(())
+}
+
+fn send(socket: &Path, command: VmCommand) -> BoxliteResult<VmReply> {
+    match vmm_socket::exchange(
+        socket,
+        ControlOp::Vm { command },
+        None,
+        Duration::from_secs(120),
+    )? {
+        Ok(ControlReply::Vm(reply)) => Ok(reply),
+        Ok(_) => Err(invalid()),
+        Err(error) => Err(BoxliteError::Engine(error.to_string())),
+    }
+}
+
+fn pause(socket: &Path, guard: &mut ResumeGuard) -> BoxliteResult<()> {
+    match vmm_socket::exchange(
+        socket,
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        },
+        None,
+        Duration::from_secs(120),
+    )? {
+        Ok(ControlReply::Vm(VmReply::Paused)) => Ok(()),
+        Ok(_) => Err(invalid()),
+        Err(error) => {
+            // Shim explicitly rejected Pause without entering the paused state.
+            guard.resumed = true;
+            Err(BoxliteError::Engine(error.to_string()))
+        }
+    }
+}
+
+fn expect(socket: &Path, command: VmCommand, expected: VmReply) -> BoxliteResult<()> {
+    if send(socket, command)? != expected {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+struct ResumeGuard {
+    socket_path: PathBuf,
+    slot_dir: PathBuf,
+    resumed: bool,
+}
+
+impl Drop for ResumeGuard {
+    fn drop(&mut self) {
+        if !self.resumed {
+            if let Err(error) = send(&self.socket_path, VmCommand::Resume) {
+                tracing::warn!(
+                    %error,
+                    "failed to best-effort resume VM after checkpoint interruption"
+                );
+            }
+            if let Err(error) = remove_capture_dir_ignore_not_found(&self.slot_dir) {
+                tracing::warn!(
+                    %error,
+                    path = %self.slot_dir.display(),
+                    "failed to clean up checkpoint capture directory"
+                );
+            }
+        }
     }
 }
