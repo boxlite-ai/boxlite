@@ -38,6 +38,7 @@ describe('PostHog relay', () => {
   let app: INestApplication
   let base: string
   let bearer: string
+  const redacted = { 'X-BoxLite-Error-Format': 'redacted-v1' }
   const post = (path: string, body: BodyInit, headers: Record<string, string> = {}) =>
     fetch(`${base}/analytics/organizations/${path}`, {
       method: 'POST',
@@ -118,19 +119,31 @@ describe('PostHog relay', () => {
 
   it.each(['s', 'e'])('rechecks membership and preferences before every %s batch', async (endpoint) => {
     const path = `${org}/posthog/${endpoint}/`
-    expect((await post(path, 'first')).status).toBe(200)
+    expect((await post(path, 'first', redacted)).status).toBe(200)
     consent.consolePreference.mockResolvedValueOnce({ recordingEnabled: false, reportsEnabled: false })
-    expect((await post(path, 'second')).status).toBe(204)
+    expect((await post(path, 'second', redacted)).status).toBe(204)
     consent.consolePreference.mockRejectedValueOnce(new ForbiddenException())
-    expect((await post(path, 'third')).status).toBe(403)
+    expect((await post(path, 'third', redacted)).status).toBe(403)
     consent.consolePreference.mockRejectedValueOnce(new ServiceUnavailableException())
-    expect((await post(path, 'fourth')).status).toBe(503)
+    expect((await post(path, 'fourth', redacted)).status).toBe(503)
     expect(consent.consolePreference).toHaveBeenCalledTimes(4)
     expect(received.map((r) => r.body.toString())).toEqual(['first'])
   })
 
+  it('drops unmarked or unknown error formats even when reports are enabled', async () => {
+    const path = `${org}/posthog/e/?ver=1.373.5`
+    const body = JSON.stringify([{ event: '$exception', properties: { $exception_list: [{ value: 'private' }] } }])
+    expect((await post(path, body)).status).toBe(204)
+    expect((await post(path, body, { 'X-BoxLite-Error-Format': 'unknown' })).status).toBe(204)
+    expect(received).toHaveLength(0)
+  })
+
   it('forwards only known query parameters with known values', async () => {
-    const res = await post(`${org}/posthog/e/?compression=gzip-js&ip=1&_=1&ver=1.373.5&next=//evil.example`, '{}')
+    const res = await post(
+      `${org}/posthog/e/?compression=gzip-js&ip=1&_=1&ver=1.373.5&next=//evil.example`,
+      '{}',
+      redacted,
+    )
     expect(res.status).toBe(200)
     await post(`${org}/posthog/flags/?v=2&only_evaluate_survey_feature_flags=true&compression=evil`, '{}')
     expect(received.map((r) => r.url)).toEqual([
@@ -141,8 +154,9 @@ describe('PostHog relay', () => {
 
   it('forwards an uncompressed JSON batch untouched by the API body parsers', async () => {
     const body = '{"event":"$exception","properties":{"$exception_list":[]}}'
-    const res = await post(`${org}/posthog/e/`, body, { 'Content-Type': 'application/json' })
+    const res = await post(`${org}/posthog/e/`, body, { ...redacted, 'Content-Type': 'application/json' })
     expect(res.status).toBe(200)
+    expect(received[0].headers).not.toHaveProperty('x-boxlite-error-format')
     expect(received.map((r) => [r.url, r.headers['content-type'], r.body.toString()])).toEqual([
       ['/e/?ip=0', 'application/json', body],
     ])
@@ -150,7 +164,7 @@ describe('PostHog relay', () => {
 
   it('drops errors when only recording is enabled', async () => {
     consent.consolePreference.mockResolvedValueOnce({ recordingEnabled: true, reportsEnabled: false })
-    const res = await post(`${org}/posthog/e/`, '{"event":"$exception"}')
+    const res = await post(`${org}/posthog/e/`, '{"event":"$exception"}', redacted)
     expect(res.status).toBe(204)
     expect(consent.consolePreference).toHaveBeenCalledWith('member', org)
     expect(received).toHaveLength(0)
@@ -159,7 +173,7 @@ describe('PostHog relay', () => {
   it('forwards only errors when recording is disabled', async () => {
     const decision = { recordingEnabled: false, reportsEnabled: true }
     consent.consolePreference.mockResolvedValueOnce(decision).mockResolvedValueOnce(decision)
-    expect((await post(`${org}/posthog/e/`, '{"event":"$exception"}')).status).toBe(200)
+    expect((await post(`${org}/posthog/e/`, '{"event":"$exception"}', redacted)).status).toBe(200)
     expect((await post(`${org}/posthog/s/`, '{}')).status).toBe(204)
     expect(received.map((r) => r.url)).toEqual(['/e/?ip=0'])
   })
@@ -199,7 +213,7 @@ describe('PostHog relay', () => {
 
   it.each(['s', 'e', 'flags'])('passes a PostHog rate limit on %s back with its Retry-After', async (path) => {
     rateLimited = true
-    const res = await post(`${org}/posthog/${path}/`, '{}', { 'Content-Type': 'application/json' })
+    const res = await post(`${org}/posthog/${path}/`, '{}', { ...redacted, 'Content-Type': 'application/json' })
     expect(res.status).toBe(429)
     expect(res.headers.get('retry-after')).toBe('30')
   })

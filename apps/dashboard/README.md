@@ -219,6 +219,8 @@ The [API relay](../api/README.md#console-recordings-relay) checks every batch.
 Turning usage back on restores each saved choice. Without a saved choice, the default applies.
 Earlier recording-only withdrawals that deleted the preference row receive the same default.
 
+The upgrade protects existing choices and any switches you save here. Older tabs can still turn collection off. Use the updated Console to turn it back on.
+
 Use these defaults only with synthetic accounts and a local collector pending [release review](../api/README.md#rollout-and-rollback).
 The [proposed Privacy Policy changes](console-privacy-notice.md) cover the four settings, including earlier recording withdrawals that left no saved choice.
 
@@ -285,6 +287,11 @@ The [masking rules](src/lib/replay-masking.ts) protect free text, credentials an
 - Page URLs become route templates such as `https://<console>/dashboard/apps/:appId`. The Console excludes logs, network headers and bodies, the SDK configuration containing relay credentials, and first-visit person properties.
 
 Browser error reports keep standard error types, route templates and the identifiers needed to associate an error with its session. The Console drops error messages, stack traces, breadcrumbs and custom metadata, including those on chained causes.
+
+The Console sends the [error format header](../api/README.md#relay-traffic) with the relay token, including after token refresh.
+Older tabs lack this header, so the upgraded relay discards their error batches.
+
+The sidebar uses fixed width classes because masking removes inline styles. Hover preview keeps the rail at 64px while the panel expands to 224px.
 
 An organization switch, token loss, sign-out or disabling both features clears relay credentials and restores the first-party `/ingest` proxy.
 

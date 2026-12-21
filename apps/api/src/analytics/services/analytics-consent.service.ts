@@ -88,32 +88,55 @@ export class AnalyticsConsentService {
 
   /** Older Consoles combine recording and reports. Null means usage alone. */
   decide(userId: string, allowed: boolean | null) {
-    return this.setPreference(userId, allowed === false ? 'usage' : 'legacy', allowed === true)
+    return this.save(userId, allowed === false ? 'usage' : 'legacy', allowed === true, 'combined')
   }
 
-  async setPreference(userId: string, setting: AnalyticsSetting | 'legacy', enabled: boolean) {
+  setPreference(userId: string, setting: AnalyticsSetting, enabled: boolean) {
+    return this.save(userId, setting, enabled, 'independent')
+  }
+
+  private async save(
+    userId: string,
+    setting: AnalyticsSetting | 'legacy',
+    enabled: boolean,
+    source: 'combined' | 'independent',
+  ) {
     const recording = setting === 'recording' || setting === 'legacy' ? enabled : null
     const reports = setting === 'reports' || setting === 'legacy' ? enabled : null
     const signup = setting === 'signup' || (setting === 'legacy' && !enabled) ? enabled : null
     const allowed = setting === 'usage' && !enabled ? false : reports || null
     // Evaluate against the locked row. Unrelated switches and repeated grants preserve the report time.
     const keepDecision = `($7 IN ('recording', 'signup') OR ($7 = 'reports' AND c.allowed IS FALSE)
+      OR ($7 = 'usage' AND (c.allowed IS FALSE) = (excluded.allowed IS FALSE))
       OR (c.allowed, c.notice_version) IS NOT DISTINCT FROM (excluded.allowed, excluded.notice_version))`
+    // A combined choice can only narrow permissions on upgraded rows or after an independent save.
     const [row]: Decision[] = await this.db.query(
-      `INSERT INTO product_analytics_consent AS c (user_id, allowed, notice_version, recording, reports, signup)
-       VALUES ($1, $2, $3, coalesce($4, true), coalesce($5, true), coalesce($6, true))
+      `INSERT INTO product_analytics_consent AS c
+         (user_id, allowed, notice_version, recording, reports, signup, restrict_legacy_grants)
+       VALUES ($1, $2, $3, coalesce($4, true), coalesce($5, true), coalesce($6, true), $9)
        ON CONFLICT (user_id) DO UPDATE SET
+         restrict_legacy_grants = c.restrict_legacy_grants OR excluded.restrict_legacy_grants,
          recording = coalesce($4, c.recording), reports = coalesce($5, c.reports), signup = coalesce($6, c.signup),
          allowed = CASE WHEN ${keepDecision} THEN c.allowed ELSE excluded.allowed END,
          notice_version = CASE WHEN ${keepDecision} THEN c.notice_version ELSE excluded.notice_version END,
          decided_at = CASE WHEN ${keepDecision} THEN c.decided_at ELSE clock_timestamp() END
        WHERE CASE $7
-         WHEN 'usage' THEN (c.allowed IS FALSE) <> (excluded.allowed IS FALSE)
-         WHEN 'legacy' THEN true
+         WHEN 'usage' THEN true
+         WHEN 'legacy' THEN NOT c.restrict_legacy_grants OR (NOT $8 AND c.allowed IS NOT FALSE)
          ELSE c.allowed IS NOT FALSE OR NOT $8
        END
        RETURNING allowed, recording, reports, signup, notice_version, decided_at`,
-      [userId, allowed, allowed === null ? 0 : analyticsNoticeVersion, recording, reports, signup, setting, enabled],
+      [
+        userId,
+        allowed,
+        allowed === null ? 0 : analyticsNoticeVersion,
+        recording,
+        reports,
+        signup,
+        setting,
+        enabled,
+        source === 'independent',
+      ],
     )
     // A saved preference stands even when best-effort cache invalidation fails.
     if (this.redis.status === 'ready') {
@@ -132,8 +155,8 @@ export class AnalyticsConsentService {
          WHERE u.id = $1 AND u."createdAt" BETWEEN $2 AND CURRENT_TIMESTAMP
            AND $2::timestamptz > CURRENT_TIMESTAMP - INTERVAL '24 hours'
        )
-       INSERT INTO product_analytics_consent AS c (user_id, notice_version, signup_claimed)
-       SELECT $1, 0, true FROM eligible
+       INSERT INTO product_analytics_consent AS c (user_id, notice_version, signup_claimed, restrict_legacy_grants)
+       SELECT $1, 0, true, false FROM eligible
        ON CONFLICT (user_id) DO UPDATE SET signup_claimed = true
        WHERE c.allowed IS NOT FALSE AND c.signup AND NOT c.signup_claimed
        RETURNING (SELECT id FROM eligible) AS id`,

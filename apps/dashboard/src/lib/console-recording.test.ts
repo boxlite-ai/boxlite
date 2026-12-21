@@ -130,7 +130,7 @@ describe('Console recording', () => {
       expect.objectContaining({
         api_host: relay,
         flags_api_host: relay,
-        request_headers: { Authorization: 'Bearer token' },
+        request_headers: { Authorization: 'Bearer token', 'X-BoxLite-Error-Format': 'redacted-v1' },
         disable_session_recording: false,
       }),
     )

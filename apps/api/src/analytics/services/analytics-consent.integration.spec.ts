@@ -16,6 +16,7 @@ import { metrics } from '@opentelemetry/api'
 import { ProductAnalyticsConsent1795420800000 } from '../../migrations/pre-deploy/1795420800000-product-analytics-consent-migration'
 import { AddSignupClaim1795996800000 } from '../../migrations/pre-deploy/1795996800000-add-signup-claim-migration'
 import { AddRecordingPreference1797800000000 } from '../../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
+import { RestrictLegacyGrants1797868800000 } from '../../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
 import { analyticsConsentCacheKey, AnalyticsConsentService } from './analytics-consent.service'
 
 const databaseSuite = process.env.DB_HOST ? describe : describe.skip
@@ -54,6 +55,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       await new ProductAnalyticsConsent1795420800000().up(runner)
       await new AddSignupClaim1795996800000().up(runner)
       await new AddRecordingPreference1797800000000().up(runner)
+      await new RestrictLegacyGrants1797868800000().up(runner)
     } finally {
       await runner.release()
     }
@@ -113,6 +115,9 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
             await db.query("SELECT allowed, notice_version FROM product_analytics_consent WHERE user_id = 'creator'"),
           ).toEqual([{ allowed: null, notice_version: 0 }])
         }
+        const combined = await consent.decide('creator', true)
+        if (setting === 'untouched') expect(combined.allowed).toBe(true)
+        else expect(combined).toEqual(before)
         await consent.decide('creator', null)
         await consent.setPreference('creator', 'signup', true)
         await consent.setPreference('creator', 'recording', true)
@@ -255,11 +260,33 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       signupEnabled: false,
     })
     expect(await consent.decide('member', true)).toMatchObject({
-      allowed: true,
+      allowed: null,
       recording: true,
-      reports: true,
+      reports: false,
       signup: false,
     })
+  })
+
+  it('protects refusals already stored before the upgrade while preserving claim and grant times', async () => {
+    const restriction = new RestrictLegacyGrants1797868800000()
+    const runner = db.createQueryRunner()
+    try {
+      await restriction.down(runner)
+      await runner.query(`INSERT INTO product_analytics_consent
+        (user_id, allowed, notice_version, recording, signup_claimed)
+        VALUES ('member', true, 2, false, true), ('creator', false, 2, true, false)`)
+      const before = await consent.preference('member')
+      await restriction.up(runner)
+      expect((await consent.decide('creator', null)).allowed).toBe(false)
+      expect(await consent.decide('member', true)).toEqual(before)
+      const [member] = await db.query("SELECT signup_claimed FROM product_analytics_consent WHERE user_id = 'member'")
+      expect(member.signup_claimed).toBe(true)
+      await runner.startTransaction()
+      await expect(restriction.down(runner)).rejects.toThrow('preserve saved refusals')
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction()
+      await runner.release()
+    }
   })
 
   it('checks null decisions even without the separate NOT NULL guarantee on notice_version', async () => {
@@ -349,10 +376,39 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     })
     await consent.decide(id, true)
     expect(await consent.consolePreference('member', org)).toMatchObject({
-      recordingEnabled: true,
-      reportsEnabled: true,
+      recordingEnabled: false,
+      reportsEnabled: false,
       signupEnabled: false,
     })
+  })
+
+  it.each(['member', 'creator'])('keeps independent %s refusals when combined writes arrive late', async (id) => {
+    await consent.decide(id, true)
+    const refused = await consent.setPreference(id, 'usage', false)
+    for (const choice of [true, null]) {
+      expect(await consent.decide(id, choice)).toEqual(refused)
+      expect((await consent.consolePreference('member', org)).usage).toBe(false)
+    }
+    await consent.setPreference(id, 'usage', true)
+    const reportsOff = await consent.setPreference(id, 'reports', false)
+    expect(await consent.decide(id, true)).toEqual(reportsOff)
+    expect((await consent.consolePreference('member', org)).reportsEnabled).toBe(false)
+    await consent.setPreference(id, 'reports', true)
+    expect((await consent.consolePreference('member', org)).reportsEnabled).toBe(true)
+  })
+
+  it('keeps combined withdrawals and protects a repeated usage refusal from an older Console', async () => {
+    await consent.decide('member', false)
+    await consent.decide('member', null)
+    expect(await consent.decide('member', true)).toMatchObject({ allowed: true, recording: true, reports: true })
+    await consent.setPreference('member', 'reports', true)
+    expect(await consent.decide('member', null)).toMatchObject({ recording: false, reports: false, signup: false })
+    expect((await consent.decide('member', false)).allowed).toBe(false)
+    expect((await consent.decide('member', true)).allowed).toBe(false)
+
+    const refused = await consent.decide('creator', false)
+    expect(await consent.setPreference('creator', 'usage', false)).toEqual(refused)
+    expect(await consent.decide('creator', null)).toEqual(refused)
   })
 
   it('preserves the reports timestamp until withdrawal and uses a fresh time on regrant', async () => {
@@ -377,7 +433,8 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     await consent.setPreference('member', 'recording', true)
     expect((await consent.consolePreference('member', org)).enabledFrom).toBe(first.decidedAt)
     await consent.setPreference('member', 'recording', false)
-    expect(await consent.decide('member', true)).toEqual(first)
+    expect(await consent.decide('member', true)).toEqual({ ...first, recording: false })
+    expect(await consent.setPreference('member', 'recording', true)).toEqual(first)
     await consent.setPreference('member', 'reports', false)
     expect(await consent.consolePreference('member', org)).toMatchObject({
       recordingEnabled: true,

@@ -55,7 +55,7 @@ describe('useConsoleRecording', () => {
     expect(posthog.set_config).toHaveBeenCalledWith(
       expect.objectContaining({
         api_host: relay,
-        request_headers: { Authorization: 'Bearer first' },
+        request_headers: { Authorization: 'Bearer first', 'X-BoxLite-Error-Format': 'redacted-v1' },
         disable_session_recording: false,
         capture_exceptions: false,
       }),
@@ -63,7 +63,9 @@ describe('useConsoleRecording', () => {
     expect(posthog.opt_in_capturing).toHaveBeenCalledWith({ captureEventName: false })
     auth.user = { access_token: 'second' }
     await render(true)
-    expect(posthog.set_config).toHaveBeenLastCalledWith({ request_headers: { Authorization: 'Bearer second' } })
+    expect(posthog.set_config).toHaveBeenLastCalledWith({
+      request_headers: { Authorization: 'Bearer second', 'X-BoxLite-Error-Format': 'redacted-v1' },
+    })
   })
 
   it('cancels a pending start on withdrawal and stops an active recorder on token loss', async () => {
@@ -91,6 +93,7 @@ describe('useConsoleRecording', () => {
     await vi.dynamicImportSettled()
     expect(posthog.set_config.mock.lastCall?.[0]).toMatchObject({
       api_host: relay,
+      request_headers: { Authorization: 'Bearer first', 'X-BoxLite-Error-Format': 'redacted-v1' },
       disable_session_recording: true,
       capture_exceptions: { capture_unhandled_errors: true },
     })
