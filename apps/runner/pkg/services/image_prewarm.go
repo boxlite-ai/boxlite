@@ -19,6 +19,14 @@ import (
 // completion) already removes the registry manifest check, and this turns the
 // first boxes' layer traffic into a cache hit.
 //
+// A box create arriving while the prewarm is still downloading a tag ref
+// pays the layer fetch again: the prewarm pulls through the runtime's
+// cache-first entry, the create path through its registry-fallback entry,
+// and the two do not share an in-flight download. This is accepted —
+// unifying the entries would couple prewarm to the create flow for a
+// benefit limited to the startup burst, and concurrent downloads stage to
+// separate files and commit atomically, so the cache stays consistent.
+//
 // The list comes from the healthcheck answer, not from local configuration —
 // the control plane owns the effective set, so a runner can never prewarm a
 // ref its deployment stopped serving. Failure is quiet by design: the first
@@ -82,6 +90,7 @@ func StartImagePrewarm(ctx context.Context, cfg ImagePrewarmConfig) {
 	}
 
 	go func() {
+		startedAt := time.Now()
 		deadline := time.After(waitForRefs)
 		var refs []string
 		for {
@@ -92,7 +101,7 @@ func StartImagePrewarm(ctx context.Context, cfg ImagePrewarmConfig) {
 			case <-ctx.Done():
 				return
 			case <-deadline:
-				log.InfoContext(ctx, "No curated image list received; skipping startup image prewarm")
+				log.InfoContext(ctx, "No curated image list received; skipping startup image prewarm", "waited", time.Since(startedAt).Round(time.Second))
 				return
 			case <-time.After(refPollInterval):
 			}
@@ -112,6 +121,11 @@ func StartImagePrewarm(ctx context.Context, cfg ImagePrewarmConfig) {
 
 		pulled := 0
 		for _, ref := range refs {
+			// The native pull never sees this context, so a pull started here
+			// runs to completion even though the caller has stopped waiting.
+			if ctx.Err() != nil {
+				return
+			}
 			pullCtx, cancel := context.WithTimeout(ctx, pullTimeout)
 			digest, err := cfg.Cache.PullImage(pullCtx, ref)
 			cancel()

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -131,6 +132,11 @@ func TestHealthcheckLearnCuratedImageRefs(t *testing.T) {
 
 func newCuratedRefsService(t *testing.T, body func() (int, string)) *Service {
 	t.Helper()
+	return newCuratedRefsServiceWithLog(t, body, slog.New(slog.DiscardHandler))
+}
+
+func newCuratedRefsServiceWithLog(t *testing.T, body func() (int, string), log *slog.Logger) *Service {
+	t.Helper()
 	client := testutil.NewLocalClient(t)
 	t.Cleanup(func() { _ = client.Close() })
 	collector := metrics.NewCollector(metrics.CollectorConfig{
@@ -167,10 +173,64 @@ func newCuratedRefsService(t *testing.T, body func() (int, string)) *Service {
 		}, nil
 	})}
 	return &Service{
-		log:       slog.New(slog.DiscardHandler),
+		log:       log,
 		client:    api.NewAPIClient(cfg),
 		boxlite:   client,
 		collector: collector,
 		timeout:   30 * time.Second,
+	}
+}
+
+type captureHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+
+func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *captureHandler) count(message string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, r := range h.records {
+		if r.Message == message {
+			n++
+		}
+	}
+	return n
+}
+
+// The update log is what makes a curated rotation diagnosable from a runner,
+// so it must fire once per actual change and stay quiet on unchanged ticks.
+func TestHealthcheckLogsCuratedListChanges(t *testing.T) {
+	responses := []string{
+		`{"curatedImageRefs":["a","b"]}`,
+		`{"curatedImageRefs":["a","b"]}`,
+		`{"curatedImageRefs":["a","c"]}`,
+	}
+	var attempt atomic.Int32
+	h := &captureHandler{}
+	s := newCuratedRefsServiceWithLog(t, func() (int, string) {
+		i := min(int(attempt.Add(1)), len(responses))
+		return 200, responses[i-1]
+	}, slog.New(h))
+
+	for range 3 {
+		if err := s.sendHealthcheck(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := h.count("Curated image list updated"); got != 2 {
+		t.Fatalf("update logs = %d, want 2 (first learn plus one rotation), not one per tick", got)
 	}
 }

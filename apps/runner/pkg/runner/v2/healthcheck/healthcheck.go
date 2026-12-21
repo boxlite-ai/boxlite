@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -208,8 +209,17 @@ func (s *Service) sendHealthcheck(ctx context.Context) error {
 
 	if payload != nil && len(payload.CuratedImageRefs) > 0 {
 		s.curatedMu.Lock()
-		s.curatedRefs = payload.CuratedImageRefs
+		changed := !slices.Equal(s.curatedRefs, payload.CuratedImageRefs)
+		if changed {
+			s.curatedRefs = payload.CuratedImageRefs
+		}
 		s.curatedMu.Unlock()
+		if changed {
+			// The list is what startup prewarm consumes, and a rotation that
+			// never surfaces is undiagnosable from the runner side; per-tick
+			// echoes of an unchanged list stay at Debug below.
+			s.log.InfoContext(reqCtx, "Curated image list updated", "refs", len(payload.CuratedImageRefs))
+		}
 		s.log.DebugContext(reqCtx, "Learned curated image list", "refs", len(payload.CuratedImageRefs))
 	}
 

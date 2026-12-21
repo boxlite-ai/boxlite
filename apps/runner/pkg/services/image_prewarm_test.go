@@ -199,6 +199,40 @@ func TestImagePrewarmStopsWhenCancelledDuringPull(t *testing.T) {
 	}
 }
 
+// A cancel landing between two pulls must not start the next native
+// download: the loop re-checks the caller's context before every pull.
+func TestImagePrewarmDoesNotPullAfterCancelBetweenPulls(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cache := &cancellingCache{}
+	firstDone := make(chan struct{})
+	cache.onAfterPull = func() {
+		cancel()
+		close(firstDone)
+	}
+
+	StartImagePrewarm(ctx, ImagePrewarmConfig{
+		Refs: func() []string {
+			return []string{
+				"ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0",
+				"ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0",
+			}
+		},
+		Cache:       cache,
+		WaitForRefs: time.Second,
+		MaxJitter:   time.Millisecond,
+		PullTimeout: time.Minute,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	<-firstDone
+	// Give the loop a moment to reach (or correctly skip) the next ref.
+	time.Sleep(50 * time.Millisecond)
+	if got := cache.doomedRefs(); len(got) != 0 {
+		t.Fatalf("pulls started after cancellation = %v, want none", got)
+	}
+}
+
 // A pull that exceeds its deadline gives up on waiting and moves to the next
 // ref — the fake blocks until its context is cancelled, which is exactly what
 // the deadline does, and the run continues instead of wedging.
@@ -299,4 +333,35 @@ func (c *blockingCache) pulledRefs() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.pulls...)
+}
+
+// cancellingCache records every PullImage in call order and flags a pull
+// entered with an already-cancelled context as doomed — the wasted native
+// download the loop-start guard exists to prevent.
+type cancellingCache struct {
+	onAfterPull func()
+	mu          sync.Mutex
+	pulled      []string
+	doomed      []string
+}
+
+func (c *cancellingCache) PullImage(ctx context.Context, ref string) (string, error) {
+	c.mu.Lock()
+	if ctx.Err() != nil {
+		c.doomed = append(c.doomed, ref)
+		c.mu.Unlock()
+		return "", ctx.Err()
+	}
+	c.pulled = append(c.pulled, ref)
+	c.mu.Unlock()
+	if c.onAfterPull != nil {
+		c.onAfterPull()
+	}
+	return fakePrewarmDigest, nil
+}
+
+func (c *cancellingCache) doomedRefs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.doomed...)
 }
