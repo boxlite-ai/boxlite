@@ -201,6 +201,13 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
         }))
     }
 
+    async fn set_online_cpus(
+        &self,
+        _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetOnlineCpusResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
     async fn resize_filesystem(
         &self,
         _: Request<boxlite_shared::ResizeFilesystemRequest>,

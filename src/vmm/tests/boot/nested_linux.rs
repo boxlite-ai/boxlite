@@ -15,6 +15,7 @@ fn main() {
     let config = VmConfig {
         kernel: "/vmlinux".into(),
         vcpu_count: 2,
+        max_vcpus: 2,
         memory_mib: 192,
         cmdline: "console=ttyS0 quiet reboot=k panic=-1".into(),
         initramfs: Some("/tmp/init.cpio".into()),

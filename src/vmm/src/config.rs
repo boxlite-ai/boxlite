@@ -51,8 +51,11 @@ pub struct DiskConfig {
 /// runtime's `InstanceSpec`, whose `memory_mib` field shares the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmConfig {
-    /// Number of vCPUs, `1..=MAX_VCPUS`.
+    /// Number of vCPUs online at boot, `1..=max_vcpus`.
     pub vcpu_count: u8,
+    /// Number of vCPUs the guest's topology lists, `vcpu_count..=MAX_VCPUS`.
+    /// The rest stay parked, with no thread, until the host grants them.
+    pub max_vcpus: u8,
     /// Require nested KVM on cold boot. Set to false for ordinary guests.
     /// Nested VMs cannot export memory snapshots.
     pub nested_virtualization: bool,
@@ -185,6 +188,22 @@ impl VmConfig {
         self.validate()
     }
 
+    /// Prepend the boot limit before any caller-supplied kernel or init arguments.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn kernel_cmdline(&self) -> Result<std::borrow::Cow<'_, str>> {
+        if self.max_vcpus == self.vcpu_count {
+            return Ok(self.cmdline.as_str().into());
+        }
+        let cmdline = match self.cmdline.as_str() {
+            "" => format!("maxcpus={}", self.vcpu_count),
+            args => format!("maxcpus={} {args}", self.vcpu_count),
+        };
+        if cmdline.len() >= MAX_CMDLINE_BYTES {
+            return Err(Error::InvalidCommandLine("2048 bytes or longer"));
+        }
+        Ok(cmdline.into())
+    }
+
     /// Checks static configuration without calling the host. VM creation
     /// checks host and boot address limits before allocating RAM. The budget
     /// for the `virtio_mmio.device=` arguments that `devices::add_all` prepends is
@@ -192,6 +211,12 @@ impl VmConfig {
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=MAX_VCPUS).contains(&self.vcpu_count) {
             return Err(Error::InvalidVcpuCount(self.vcpu_count));
+        }
+        if !(self.vcpu_count..=MAX_VCPUS).contains(&self.max_vcpus) {
+            return Err(Error::InvalidMaxVcpus {
+                max: self.max_vcpus,
+                online: self.vcpu_count,
+            });
         }
         if self.memory_mib == 0 {
             return Err(Error::InvalidMemorySize(self.memory_mib));
@@ -226,6 +251,7 @@ mod tests {
     fn config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
         VmConfig {
             vcpu_count,
+            max_vcpus: vcpu_count,
             memory_mib,
             kernel: "vmlinux".into(),
             cmdline: "console=ttyS0".into(),
@@ -313,5 +339,45 @@ mod tests {
             assert!(error.source().is_none(), "{config:?}");
         }
         config(1, 1).validate().unwrap();
+    }
+
+    #[test]
+    fn the_maximum_spans_the_online_count_to_max_vcpus() {
+        let with = |online, max_vcpus| VmConfig {
+            max_vcpus,
+            ..config(online, 1)
+        };
+        with(2, 2).validate().unwrap();
+        with(1, MAX_VCPUS).validate().unwrap();
+        for (online, max) in [(2, 1), (1, MAX_VCPUS + 1)] {
+            let error = with(online, max).validate().unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidMaxVcpus { max: m, online: o } if m == max && o == online),
+                "{error:?}"
+            );
+            assert!(error.source().is_none());
+        }
+    }
+
+    #[test]
+    fn only_parked_vcpus_prepend_a_boot_limit() {
+        let mut vm = config(2, 1);
+        vm.cmdline = "console=ttyS0 maxcpus=4 -- init".into();
+        assert_eq!(vm.kernel_cmdline().unwrap(), vm.cmdline);
+        vm.max_vcpus = 4;
+        assert_eq!(
+            vm.kernel_cmdline().unwrap(),
+            "maxcpus=2 console=ttyS0 maxcpus=4 -- init"
+        );
+
+        vm.cmdline.clear();
+        assert_eq!(vm.kernel_cmdline().unwrap(), "maxcpus=2");
+        vm.cmdline = "a".repeat(MAX_CMDLINE_BYTES - "maxcpus=2 ".len() - 1);
+        assert_eq!(vm.kernel_cmdline().unwrap().len(), MAX_CMDLINE_BYTES - 1);
+        vm.cmdline.push('a');
+        assert!(matches!(
+            vm.kernel_cmdline(),
+            Err(Error::InvalidCommandLine(_))
+        ));
     }
 }
