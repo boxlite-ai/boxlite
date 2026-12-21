@@ -111,7 +111,14 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return nil
 	}
 
-	bx, err := c.runtime.Import(ctx, archivePath, boxId)
+	path, err := prepareImportArchive(archivePath, c.rebindAgentBundle)
+	if err != nil {
+		return fmt.Errorf("prepare migration import: %w", err)
+	}
+	if path != archivePath {
+		defer os.Remove(path)
+	}
+	bx, err := c.runtime.Import(ctx, path, boxId)
 	if err != nil {
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)
 	}

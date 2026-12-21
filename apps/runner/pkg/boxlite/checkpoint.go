@@ -84,7 +84,7 @@ func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) e
 }
 
 func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoint.DownloadedArchive, env map[string]string, name string) (string, error) {
-	path, err := checkpointImportArchive(archive, env)
+	path, err := n.client.checkpointImportArchive(archive, env)
 	if err != nil {
 		return "", err
 	}

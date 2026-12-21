@@ -33,7 +33,10 @@ func checkpointDigest(data []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func checkpointSourceFixture(t *testing.T, image string) archiveSource {
+func checkpointSourceFixture(t *testing.T, image string, volumes ...map[string]any) archiveSource {
+	if volumes == nil {
+		volumes = []map[string]any{}
+	}
 	t.Helper()
 	// Empty standalone QCOW2 v2: header, refcount table, refcount block and L1
 	// occupy four clusters; no guest data is allocated. This tests the archive
@@ -57,7 +60,7 @@ func checkpointSourceFixture(t *testing.T, image string) archiveSource {
 		"box_options": map[string]any{
 			"rootfs": map[string]string{"Image": image}, "cpus": 1, "memory_mib": 128,
 			"env":    [][2]string{{"APP_MODE", "captured"}, {"BOXLITE_BOX_ID", "source"}},
-			"detach": true, "auto_delete": 0,
+			"detach": true, "auto_delete": 0, "volumes": volumes,
 		},
 		"guest_disk_checksum": "", "container_disk_checksum": "sha256:" + checkpointDigest(disk),
 		"exported_at": time.Now().UTC().Format(time.RFC3339),
@@ -258,5 +261,66 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 				t.Fatalf("destroy did not resolve mapping: %#v %v", boxes, err)
 			}
 		})
+	}
+}
+
+func TestLegacyAgentNativeDiskTransfer(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)), testAgentRoot: t.TempDir()}
+	defer client.Close()
+	installOpenCodeFixture(t, client.testAgentRoot)
+	image := "example.invalid/app@sha256:" + strings.Repeat("b", 64)
+	seed := checkpointSourceFixture(t, image,
+		map[string]any{"host_path": agentTarget + "/.bundles/" + strings.Repeat("a", 64), "guest_path": agentTarget, "read_only": true},
+		map[string]any{"host_path": "/user", "guest_path": "/workspace", "read_only": false})
+	// Round-trip through the native exporter so both paths see its actual compressed volume representation.
+	original, err := rt.Import(ctx, seed.Path, "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	path, err := original.Export(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ImportBox(ctx, "migrated", path); err != nil {
+		t.Fatal(err)
+	}
+	archive := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: image}}
+	recovery := nativeCheckpointRecovery{client: client, target: "restored"}
+	if _, err := recovery.Import(ctx, archive, map[string]string{"BOXLITE_BOX_ID": "restored"}, "restored"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"migrated", "restored"} {
+		box, err := rt.Get(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer box.Close()
+		exported, err := box.Export(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.Open(exported)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		reader, closeReader, err := checkpointArchiveReader(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeReader()
+		_, manifest, err := readCheckpointManifest(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkImportedAgent(t, manifest, client.testAgentRoot)
 	}
 }

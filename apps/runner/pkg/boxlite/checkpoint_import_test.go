@@ -114,7 +114,7 @@ func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
 				PinnedImage:     "alpine@sha256:" + strings.Repeat("a", 64),
 				MemorySizeBytes: size,
 			}}
-			adapted, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
+			adapted, err := (&Client{}).checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -204,7 +204,7 @@ func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 				PinnedImage:     "alpine@sha256:" + strings.Repeat("a", 64),
 				MemorySizeBytes: tc.size,
 			}}
-			output, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
+			output, err := (&Client{}).checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
 			if tc.wantError == "" {
 				if err != nil || output == "" {
 					t.Fatalf("valid archive rejected: %q %v", output, err)
@@ -391,7 +391,7 @@ func TestCheckpointImportArchiveRejectsDamagedPrefixAndCleansPartialOutput(t *te
 				}
 			}
 			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
-			if output, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"}); err == nil || output != "" {
+			if output, err := (&Client{}).checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"}); err == nil || output != "" {
 				t.Fatalf("damaged archive accepted: %q %v", output, err)
 			}
 			files, err := filepath.Glob(filepath.Join(dir, "import-*.tar"))
@@ -405,7 +405,7 @@ func TestCheckpointImportArchiveRejectsDamagedPrefixAndCleansPartialOutput(t *te
 		})
 	}
 	source := &checkpoint.DownloadedArchive{Path: filepath.Join(t.TempDir(), "missing.boxlite")}
-	if _, err := checkpointImportArchive(source, nil); !os.IsNotExist(err) {
+	if _, err := (&Client{}).checkpointImportArchive(source, nil); !os.IsNotExist(err) {
 		t.Fatalf("missing source: %v", err)
 	}
 }
