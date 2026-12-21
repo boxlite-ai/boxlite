@@ -94,6 +94,13 @@ pub struct BoxliteRuntime {
 // ============================================================================
 
 impl BoxliteRuntime {
+    #[doc(hidden)]
+    pub fn record_sdk_feature(&self, key: &str) {
+        if key.starts_with("sdk.") || key.starts_with("opt.orchestration.") {
+            self.usage.count(&[key]);
+        }
+    }
+
     /// Create a new BoxliteRuntime with the provided options (local backend).
     ///
     /// **Prepare Before Execute**: All setup (filesystem, locks, managers) completes

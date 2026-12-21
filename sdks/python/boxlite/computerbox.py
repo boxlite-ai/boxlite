@@ -10,6 +10,7 @@ import logging
 from typing import TYPE_CHECKING, Optional
 
 from . import constants as const
+from ._usage import usage
 from .errors import ExecError, ParseError, TimeoutError
 from .simplebox import SimpleBox
 
@@ -88,6 +89,11 @@ class ComputerBox(SimpleBox):
             **kwargs,
         )
 
+    @usage("sdk.computerbox.open")
+    async def __aenter__(self):
+        return await super().__aenter__()
+
+    @usage("sdk.computerbox.wait_ready")
     async def wait_until_ready(self, timeout: int = const.DESKTOP_READY_TIMEOUT):
         """
         Wait until the desktop environment is fully loaded and ready.
@@ -133,6 +139,7 @@ class ComputerBox(SimpleBox):
                 logger.error(f"Fatal error in wait_until_ready: {e}")
                 raise
 
+    @usage("sdk.computerbox.screenshot")
     async def screenshot(self) -> dict:
         """
         Capture a screenshot of the desktop.
@@ -229,6 +236,7 @@ print(base64.b64encode(buffer.getvalue()).decode("utf-8"))
                 "left_click_drag()", exec_result.exit_code, exec_result.stderr
             )
 
+    @usage("sdk.computerbox.cursor_position")
     async def cursor_position(self) -> tuple[int, int]:
         """Get the current mouse cursor position. Returns (x, y) tuple."""
         exec_result = await self.exec("xdotool", "getmouselocation", "--shell")
@@ -288,6 +296,7 @@ print(base64.b64encode(buffer.getvalue()).decode("utf-8"))
         if exec_result.exit_code != 0:
             raise ExecError("scroll()", exec_result.exit_code, exec_result.stderr)
 
+    @usage("sdk.computerbox.screen_size")
     async def get_screen_size(self) -> tuple[int, int]:
         """Get the screen resolution. Returns (width, height) tuple."""
         exec_result = await self.exec("xdotool", "getdisplaygeometry")

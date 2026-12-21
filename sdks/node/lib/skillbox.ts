@@ -4,6 +4,7 @@
  * Provides an isolated environment for running Claude Code CLI with skills.
  */
 
+import { usage } from "./usage.js";
 import * as net from "node:net";
 import {
   SimpleBox,
@@ -194,6 +195,7 @@ export class SkillBox extends SimpleBox {
   /**
    * Start the SkillBox (resolves ports and creates the box).
    */
+  @usage("sdk.skillbox.open")
   async start(): Promise<void> {
     if (!this._oauthToken) {
       throw new Error(
@@ -237,6 +239,7 @@ export class SkillBox extends SimpleBox {
    *
    * @param timeout - Maximum time to wait in seconds (default: 60)
    */
+  @usage("sdk.skillbox.wait_ready")
   async waitUntilReady(timeout: number = DESKTOP_READY_TIMEOUT): Promise<void> {
     const startMs = Date.now();
     const expectedSize = `${COMPUTERBOX_DISPLAY_WIDTH}x${COMPUTERBOX_DISPLAY_HEIGHT}`;
@@ -280,6 +283,7 @@ export class SkillBox extends SimpleBox {
    * @param prompt - The message to send to Claude
    * @returns Claude's response text
    */
+  @usage("sdk.skillbox.call")
   async call(prompt: string): Promise<string> {
     if (!this._started) {
       throw new Error("SkillBox not started. Call start() first.");
@@ -305,6 +309,7 @@ export class SkillBox extends SimpleBox {
    * @param skillId - Skill identifier (owner/repo format)
    * @returns True if installation succeeded
    */
+  @usage("sdk.skillbox.install")
   async installSkill(skillId: string): Promise<boolean> {
     if (!this._started) {
       throw new Error("SkillBox not started. Call start() first.");
