@@ -1,4 +1,4 @@
-//! Stateless guest resource metrics collection.
+//! Guest resource metrics collection.
 //!
 //! Reads container cgroup v2 CPU accounting, guest `/proc/meminfo`, and
 //! `statvfs` on the container's `shared_rootfs` mount (Disk rootfs strategy
@@ -10,7 +10,9 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::container::cpu_metrics::CpuSampler;
 use boxlite_shared::GetMetricsResponse;
+use std::sync::{Arc, Mutex};
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const MEMINFO_PATH: &str = "/proc/meminfo";
@@ -18,12 +20,14 @@ const MEMINFO_PATH: &str = "/proc/meminfo";
 /// Inputs selected from the container registry before running blocking I/O.
 #[derive(Debug, Clone)]
 pub(super) struct MetricsTarget {
+    pub cpu: Option<Arc<Mutex<CpuSampler>>>,
+    pub cpu_window: u64,
     pub container_id: Option<String>,
     pub container_running: bool,
     pub disk_rootfs: Option<PathBuf>,
 }
 
-/// Collect a stateless snapshot using the standard guest sysfs/procfs paths.
+/// Collect a snapshot using the standard guest sysfs/procfs paths.
 pub(super) fn collect_metrics(target: &MetricsTarget) -> GetMetricsResponse {
     collect_metrics_from(target, Path::new(CGROUP_ROOT), Path::new(MEMINFO_PATH))
 }
@@ -33,6 +37,11 @@ fn collect_metrics_from(
     cgroup_root: &Path,
     meminfo_path: &Path,
 ) -> GetMetricsResponse {
+    // Serialize the cgroup read and baseline update without holding the container lock.
+    let mut sampler = target
+        .cpu
+        .as_ref()
+        .map(|cpu| cpu.lock().unwrap_or_else(|e| e.into_inner()));
     let (cpu_usage_usec, cpu_quota_us, cpu_period_us) =
         match (&target.container_id, target.container_running) {
             (Some(id), true) => {
@@ -43,6 +52,19 @@ fn collect_metrics_from(
             }
             _ => (None, None, None),
         };
+
+    let collected_at_monotonic_ns = read_monotonic_ns();
+    let cpu_count = online_cpu_count();
+    let cpu_percent = sampler.as_mut().and_then(|cpu| {
+        cpu.observe(
+            target.cpu_window,
+            cpu_usage_usec,
+            collected_at_monotonic_ns,
+            (cpu_quota_us, cpu_period_us),
+            cpu_count,
+        )
+    });
+    drop(sampler);
 
     let (memory_used_bytes, memory_total_bytes) = read_meminfo(meminfo_path);
     let (disk_used_bytes, disk_total_bytes) = match &target.disk_rootfs {
@@ -57,12 +79,13 @@ fn collect_metrics_from(
         cpu_usage_usec,
         cpu_quota_us,
         cpu_period_us,
-        cpu_count: online_cpu_count(),
+        cpu_count,
+        cpu_percent,
         memory_used_bytes,
         memory_total_bytes,
         disk_used_bytes,
         disk_total_bytes,
-        collected_at_monotonic_ns: read_monotonic_ns(),
+        collected_at_monotonic_ns,
     }
 }
 
@@ -254,15 +277,15 @@ Buffers:          10000 kB
         fs::create_dir_all(&disk_dir).unwrap();
 
         // Running container with Disk strategy reports CPU, memory, and disk.
-        let running = collect_metrics_from(
-            &MetricsTarget {
-                container_id: Some("c1".into()),
-                container_running: true,
-                disk_rootfs: Some(disk_dir.clone()),
-            },
-            &cgroup_root,
-            &meminfo,
-        );
+        let mut target = MetricsTarget {
+            container_id: Some("c1".into()),
+            container_running: true,
+            disk_rootfs: Some(disk_dir.clone()),
+            cpu: Some(Default::default()),
+            cpu_window: 1,
+        };
+        let running = collect_metrics_from(&target, &cgroup_root, &meminfo);
+        assert_eq!(running.cpu_percent, None);
         assert_eq!(running.cpu_usage_usec, Some(42_000));
         assert_eq!(running.cpu_quota_us, Some(50_000));
         assert_eq!(running.cpu_period_us, Some(100_000));
@@ -272,6 +295,11 @@ Buffers:          10000 kB
         assert!(running.disk_used_bytes.is_some());
         assert!(running.collected_at_monotonic_ns > 0);
         assert!(running.cpu_count >= 1);
+        let idle = collect_metrics_from(&target, &cgroup_root, &meminfo);
+        assert_eq!(idle.cpu_percent, Some(0.0));
+        target.cpu_window += 1;
+        let resumed = collect_metrics_from(&target, &cgroup_root, &meminfo);
+        assert_eq!(resumed.cpu_percent, None);
 
         // Stopped container omits CPU; non-Disk strategy omits all disk fields.
         let stopped_non_disk = collect_metrics_from(
@@ -279,6 +307,7 @@ Buffers:          10000 kB
                 container_id: Some("c1".into()),
                 container_running: false,
                 disk_rootfs: None,
+                ..target.clone()
             },
             &cgroup_root,
             &meminfo,
@@ -296,10 +325,12 @@ Buffers:          10000 kB
                 container_id: Some("missing".into()),
                 container_running: true,
                 disk_rootfs: None,
+                ..target
             },
             &cgroup_root,
             &meminfo,
         );
         assert_eq!(missing_cgroup.cpu_usage_usec, None);
+        assert_eq!(missing_cgroup.cpu_percent, None);
     }
 }

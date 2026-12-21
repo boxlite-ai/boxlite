@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::stream::BoxStream;
@@ -35,10 +35,7 @@ use crate::lock::{LockGuard, Locker, OwnedLockGuard};
 use crate::metrics::{BoxMetrics, BoxMetricsStorage, LiveMetricsSample};
 use crate::net::NetworkBackend;
 use crate::portal::GuestSession;
-use crate::runtime::constants::vm_defaults::DEFAULT_CPUS;
-use crate::runtime::cpu_count::{CPU_PERIOD_US, CpuCount};
 use crate::runtime::layout::BoxFilesystemLayout;
-use crate::runtime::options::BoxOptions;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::BoxStatus;
 use crate::vmm::{CheckpointTarget, VmHandle, VmmError};
@@ -85,13 +82,6 @@ impl Drop for ChildGuard {
 // LIVE STATE
 // ============================================================================
 
-/// Previous valid guest CPU sample retained per live VM run for delta CPU% calculation.
-#[derive(Clone, Copy, Debug)]
-struct CpuSample {
-    usage_usec: u64,
-    monotonic_ns: u64,
-}
-
 /// Timeout applied independently to guest `GetMetrics` and host `gvproxy /stats`.
 const METRICS_SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -114,7 +104,7 @@ pub(crate) struct LiveState {
 
     // Metrics
     metrics: BoxMetricsStorage,
-    cpu_baseline: Mutex<Option<CpuSample>>,
+    cpu_window: AtomicU64,
 
     // Disk resources (kept for lifecycle management)
     _container_rootfs_disk: Disk,
@@ -157,7 +147,7 @@ impl LiveState {
             network: network.map(Arc::from),
             published_ports,
             metrics,
-            cpu_baseline: Mutex::new(None),
+            cpu_window: AtomicU64::new(rand::random()),
             _container_rootfs_disk: container_rootfs_disk,
             guest_rootfs_disk,
             #[cfg(target_os = "linux")]
@@ -916,10 +906,10 @@ impl BoxImpl {
         }
     }
 
-    /// Drop any retained CPU baseline so the next metrics read establishes a fresh window.
-    pub(super) fn reset_cpu_baseline(&self) {
+    /// Start a fresh guest sampling window even if the thaw RPC is skipped.
+    pub(super) fn reset_cpu_window(&self) {
         if let Some(live) = self.live.get() {
-            *live.cpu_baseline.lock() = None;
+            live.cpu_window.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -936,10 +926,11 @@ impl BoxImpl {
 
         let guest_session = live.guest_session.clone();
         let container_id = self.config.container.id.as_str().to_string();
+        let cpu_window = live.cpu_window.load(Ordering::Relaxed);
         let guest_fut = async move {
             match tokio::time::timeout(METRICS_SOURCE_TIMEOUT, async {
                 let mut guest = guest_session.guest().await?;
-                guest.get_metrics(Some(container_id)).await
+                guest.get_metrics(Some(container_id), cpu_window).await
             })
             .await
             {
@@ -975,13 +966,9 @@ impl BoxImpl {
 
         let mut sample = LiveMetricsSample::default();
         if let Some(gm) = guest_metrics {
-            let cores = effective_cpu_cores(&gm, &self.config.options);
-            sample.cpu_percent = compute_cpu_percent(
-                &live.cpu_baseline,
-                gm.cpu_usage_usec,
-                gm.collected_at_monotonic_ns,
-                cores,
-            );
+            if live.cpu_window.load(Ordering::Relaxed) == cpu_window {
+                sample.cpu_percent = gm.cpu_percent;
+            }
             sample.memory_bytes = gm.memory_used_bytes;
             sample.memory_total_bytes = gm.memory_total_bytes;
             sample.disk_used_bytes = gm.disk_used_bytes;
@@ -2009,6 +1996,8 @@ impl BoxImpl {
         let operation_ms = t_op.elapsed().as_millis() as u64;
 
         // Phase 4: SIGCONT — resume vCPUs (always, even if f() failed)
+        // Invalidate pending reads before the guest can respond or accept new samples.
+        self.reset_cpu_window();
         // SAFETY: Always send SIGCONT — harmless ESRCH if process already dead.
         unsafe {
             libc::kill(pid, libc::SIGCONT);
@@ -2019,8 +2008,6 @@ impl BoxImpl {
             state.force_status(BoxStatus::Running);
             let _ = self.runtime.box_manager.save_box(self.id(), &state);
         }
-        // Reset the CPU delta baseline so metrics never compute rates across a SIGSTOP/SIGCONT pause.
-        self.reset_cpu_baseline();
 
         // Phase 5: Thaw guest I/O (always, best-effort)
         let t_thaw = Instant::now();
@@ -3537,77 +3524,3 @@ mod ssh_tests;
 #[cfg(test)]
 #[path = "box_impl/tests/metrics.rs"]
 mod metrics_tests;
-
-/// Derive effective CPU cores for percentage normalization, preserving fractional quotas.
-fn effective_cpu_cores(
-    guest: &boxlite_shared::GetMetricsResponse,
-    options: &BoxOptions,
-) -> Option<f64> {
-    if let (Some(quota), Some(period)) = (guest.cpu_quota_us, guest.cpu_period_us)
-        && quota > 0
-        && period > 0
-    {
-        return Some(quota as f64 / period as f64);
-    }
-    let cpus = options
-        .cpu_count()
-        .ok()
-        .flatten()
-        .or_else(|| CpuCount::new(f64::from(DEFAULT_CPUS)).ok());
-    if let Some(cpus) = cpus {
-        let max_cpu_time = options.advanced.security.resource_limits.max_cpu_time;
-        let quota = cpus.cfs_quota_us(max_cpu_time);
-        if quota > 0 {
-            return Some(quota as f64 / CPU_PERIOD_US as f64);
-        }
-    }
-    (guest.cpu_count > 0).then_some(f64::from(guest.cpu_count))
-}
-
-/// Compute instantaneous CPU% (0.0–100.0) against the previous valid sample in `baseline`.
-///
-/// Missing samples never clobber an existing baseline. Non-increasing timestamps are ignored
-/// without overwriting the newer baseline. Counter rollbacks reset the baseline and yield `None`.
-fn compute_cpu_percent(
-    baseline: &Mutex<Option<CpuSample>>,
-    usage_usec: Option<u64>,
-    monotonic_ns: u64,
-    effective_cores: Option<f64>,
-) -> Option<f32> {
-    let usage_usec = usage_usec?;
-    if monotonic_ns == 0 {
-        return None;
-    }
-
-    let mut guard = baseline.lock();
-    let prev = match *guard {
-        Some(prev) => prev,
-        None => {
-            *guard = Some(CpuSample {
-                usage_usec,
-                monotonic_ns,
-            });
-            return None;
-        }
-    };
-
-    if monotonic_ns <= prev.monotonic_ns {
-        return None;
-    }
-
-    *guard = Some(CpuSample {
-        usage_usec,
-        monotonic_ns,
-    });
-    drop(guard);
-
-    if usage_usec < prev.usage_usec {
-        return None;
-    }
-
-    let cores = effective_cores.filter(|c| c.is_finite() && *c > 0.0)?;
-    let delta_usec = (usage_usec - prev.usage_usec) as f64;
-    let delta_ns = (monotonic_ns - prev.monotonic_ns) as f64;
-    let pct = (delta_usec * 100_000.0) / (delta_ns * cores);
-    Some(pct.clamp(0.0, 100.0) as f32)
-}

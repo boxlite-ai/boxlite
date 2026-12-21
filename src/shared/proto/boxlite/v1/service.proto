@@ -75,7 +75,7 @@ service Guest {
   // Grow the container root filesystem after its block device has grown.
   rpc ResizeFilesystem(ResizeFilesystemRequest) returns (ResizeFilesystemResponse);
 
-  // Sample live guest resource metrics (stateless, immediate return).
+  // Sample live guest resource metrics (immediate return).
   rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
 }
 
@@ -321,6 +321,8 @@ message ResizeFilesystemResponse {}
 message GetMetricsRequest {
   // Optional explicit container_id; empty selects the sole container.
   optional string container_id = 1;
+  // Opaque sampling window shared by reads until resume or reattachment.
+  fixed64 cpu_window = 2;
 }
 
 message GetMetricsResponse {
@@ -342,6 +344,8 @@ message GetMetricsResponse {
   optional uint64 disk_total_bytes = 8;
   // Guest CLOCK_MONOTONIC timestamp in nanoseconds at collection time.
   uint64 collected_at_monotonic_ns = 9;
+  // Quota-normalized usage since the previous sample in this window, if available.
+  optional float cpu_percent = 10;
 }
 
 // ============================================================================

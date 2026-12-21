@@ -421,10 +421,9 @@ impl GuestService for GuestServer {
         &self,
         request: Request<GetMetricsRequest>,
     ) -> Result<Response<GetMetricsResponse>, Status> {
-        let requested_id = request
-            .into_inner()
-            .container_id
-            .filter(|id| !id.is_empty());
+        let request = request.into_inner();
+        let cpu_window = request.cpu_window;
+        let requested_id = request.container_id.filter(|id| !id.is_empty());
 
         let selected = {
             let containers = self.containers.lock().await;
@@ -438,16 +437,17 @@ impl GuestService for GuestServer {
             }
         };
 
-        let (container_id, running_override, disk_rootfs) = match selected {
+        let (container_id, running_override, disk_rootfs, cpu) = match selected {
             Some((id, container_arc)) => {
                 let container = container_arc.lock().await;
                 (
                     Some(id),
                     container.test_running_override(),
                     container.disk_rootfs().map(std::path::Path::to_path_buf),
+                    Some(container.cpu_metrics.clone()),
                 )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
 
         let response = tokio::task::spawn_blocking(move || {
@@ -457,6 +457,8 @@ impl GuestService for GuestServer {
                 (None, None) => false,
             };
             let target = MetricsTarget {
+                cpu,
+                cpu_window,
                 container_id,
                 container_running,
                 disk_rootfs,
@@ -868,7 +870,7 @@ mod tests {
 
         // No container registered: returns monotonic clock and omits CPU/disk.
         let empty = server
-            .get_metrics(Request::new(GetMetricsRequest { container_id: None }))
+            .get_metrics(Request::new(GetMetricsRequest::default()))
             .await
             .expect("empty guest get_metrics succeeds")
             .into_inner();
@@ -892,7 +894,7 @@ mod tests {
         );
 
         let with_disk = server
-            .get_metrics(Request::new(GetMetricsRequest { container_id: None }))
+            .get_metrics(Request::new(GetMetricsRequest::default()))
             .await
             .expect("disk guest get_metrics succeeds")
             .into_inner();

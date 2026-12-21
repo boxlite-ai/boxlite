@@ -14,7 +14,7 @@ RuntimeMetrics (host-side atomic counters)
   - total_exec_errors
 
 BoxMetrics (per-Box live snapshot)
-  ├─ Guest GetMetrics RPC (vsock:2695, stateless, 2s timeout)
+  ├─ Guest GetMetrics RPC (vsock:2695, 2s timeout)
   │    ├─ cpu_percent          ← container cgroup v2 cpu.stat delta ÷ effective CPU quota
   │    ├─ memory_bytes         ← guest /proc/meminfo (MemTotal - MemAvailable)
   │    ├─ memory_total_bytes   ← guest /proc/meminfo (MemTotal)
@@ -30,7 +30,7 @@ BoxMetrics (per-Box live snapshot)
 ## Collection semantics
 
 - **Read-only, never wakes boxes**: `metrics()` attaches only to a box whose status is `Running` (via `existing_live_state()`). Querying a `Configured`, `Stopped`, or `Paused` box returns `InvalidState` (`409 Conflict` over HTTP) without starting or resuming the VM.
-- **CPU percentage**: The guest RPC is stateless and never sleeps. `BoxImpl` retains the previous valid `(usage_usec, collected_at_monotonic_ns)` sample per live VM run and computes `cpu_percent` normalized by effective fractional CPU quota (`cpu.max` or configured `cpus` / `max_cpu_time`). Quiesce/pause (`SIGSTOP`/`SIGCONT`) resets the baseline on resume so rates are never computed across a pause window. Single-shot `boxlite stats` samples twice (~250 ms apart) to show instantaneous CPU%; `boxlite stats -s` uses its 1-second refresh interval. Missing cgroup v2 controllers leave `cpu_percent` absent (`N/A`) rather than falling back to guest-wide `/proc/stat`.
+- **CPU percentage**: The guest keeps one previous valid sample per container. Each request reads `cpu.stat` and the guest monotonic clock without sleeping. The guest divides CPU time used by the time available under `cpu.max`, falling back to the configured quota (including `max_cpu_time`) and then the online CPU count. Single-shot `boxlite stats` samples twice (~250 ms apart) to show instantaneous CPU%; `boxlite stats -s` uses its 1-second refresh interval. Missing cgroup v2 controllers leave `cpu_percent` absent (`N/A`) rather than falling back to guest-wide `/proc/stat`.
 - **Memory**: Measured inside the guest from `/proc/meminfo` as `memory_bytes = MemTotal - MemAvailable` and `memory_total_bytes = MemTotal`, excluding reclaimable page cache while accounting for guest kernel and container memory.
 - **Disk**: Measured via `statvfs` on the container's `shared_rootfs` mount only for the `Disk` rootfs strategy. Non-`Disk` strategies leave `disk_used_bytes` and `disk_total_bytes` absent (`N/A`).
 - **Network direction**: `network_bytes_sent` preserves host-to-guest semantics (Box RX), and `network_bytes_received` preserves guest-to-host semantics (Box TX). CLI `boxlite stats` displays them as `Net RX` and `Net TX`.
@@ -48,14 +48,18 @@ flowchart LR
     state -->|No| reject["HTTP 409"]
     state -->|Yes| guest["Guest.GetMetrics"]
     state -->|Yes| net["gvproxy /stats"]
-    guest -->|CPU, memory, disk| result["BoxMetrics"]
+    guest -->|CPU percentage, memory, disk| result["BoxMetrics"]
     net -->|Network| result
     host["Host counters and timings"] --> result
 ```
 
-The guest returns cumulative CPU time and a monotonic timestamp. The host
-keeps the previous sample for that VM run, so every client uses the same
-calculation. For example, 62.5 ms of CPU time in 250 ms with a 0.5-core
+The host sends a sampling window ID with each read and changes it before
+resuming the VM or when attaching a new live handle. The guest returns no
+percentage on the first valid read in a window. The host ignores CPU results
+from a previous window. If a guest returns only raw counters, CPU remains
+unavailable while memory and disk readings still work.
+
+For example, 62.5 ms of CPU time in 250 ms with a 0.5-core
 quota uses 50% of the available 125 ms. A missing sample leaves the last
 valid baseline intact. A counter reset or VM resume starts a fresh window.
 

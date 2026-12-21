@@ -4,6 +4,7 @@
 
 use super::capabilities::CapabilitySet;
 use super::command::ContainerCommand;
+use super::cpu_metrics::CpuSampler;
 use super::spec::{ContainerCgroup, ContainerDevices, MountOverride, UserMount};
 use super::stdio::{ContainerStdio, InitIo};
 use super::zygote::{InitBuildSpec, Status, ZYGOTE};
@@ -16,7 +17,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Size init's PTY opens at.
 ///
@@ -55,6 +56,7 @@ pub struct Container {
     rootfs: PathBuf,
     /// Shared rootfs mount path when initialized with the Disk rootfs strategy.
     disk_rootfs: Option<PathBuf>,
+    pub(crate) cpu_metrics: Arc<Mutex<CpuSampler>>,
     env: HashMap<String, String>,
     /// Resolved (uid, gid) from image USER directive, propagated to exec commands.
     user: (u32, u32),
@@ -207,6 +209,9 @@ impl Container {
                 bundle_path: bundle_path.clone(),
                 rootfs: rootfs.into(),
                 disk_rootfs: None,
+                cpu_metrics: Arc::new(Mutex::new(CpuSampler::new(
+                    cgroup.limits.map(|l| (l.cpu_quota_us, l.cpu_period_us)),
+                ))),
                 env: env_map,
                 user: (uid, gid),
                 mount_destinations,
@@ -370,6 +375,7 @@ impl Container {
             init_pid: None,
             rootfs: bundle_path.join("rootfs"),
             disk_rootfs: None,
+            cpu_metrics: Default::default(),
             bundle_path,
             env: HashMap::new(),
             user: (0, 0),
@@ -727,6 +733,7 @@ mod tests {
             bundle_path: root.path().join("bundle"),
             rootfs: root.path().join("bundle/rootfs"),
             disk_rootfs: None,
+            cpu_metrics: Default::default(),
             env: HashMap::new(),
             user: (0, 0),
             mount_destinations: vec!["/data".into(), "/data/oci-child".into(), "/database".into()],

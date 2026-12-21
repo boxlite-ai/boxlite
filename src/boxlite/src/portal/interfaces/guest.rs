@@ -241,16 +241,20 @@ impl GuestInterface {
         Ok(())
     }
 
-    /// Sample stateless guest resource metrics.
+    /// Sample guest resource metrics.
     ///
     /// Returns `Ok(None)` when the guest predates `GetMetrics` (`UNIMPLEMENTED`).
     pub async fn get_metrics(
         &mut self,
         container_id: Option<String>,
+        cpu_window: u64,
     ) -> BoxliteResult<Option<boxlite_shared::GetMetricsResponse>> {
         match self
             .client
-            .get_metrics(boxlite_shared::GetMetricsRequest { container_id })
+            .get_metrics(boxlite_shared::GetMetricsRequest {
+                container_id,
+                cpu_window,
+            })
             .await
         {
             Ok(response) => Ok(Some(response.into_inner())),

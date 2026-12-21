@@ -1,4 +1,4 @@
-//! Unit tests for BoxImpl::metrics() collection, CPU delta normalization,
+//! Unit tests for BoxImpl::metrics() collection, guest CPU percentage forwarding,
 //! non-waking state checks, legacy guest degradation, and gvproxy stats mapping.
 
 use super::*;
@@ -7,10 +7,10 @@ use crate::net::{
     BoxInternalTunnel, DnsZoneSpec, Forward, NetworkBackendSpec, NetworkBackendStats,
     TransportProtocol,
 };
+use crate::runtime::options::BoxOptions;
 use crate::runtime::options::BoxliteOptions;
 use crate::runtime::rt_impl::RuntimeImpl;
 use crate::runtime::types::{BoxState, BoxStatus, ContainerID};
-use crate::{ResourceLimits, SecurityOptions};
 use async_trait::async_trait;
 use boxlite_shared::{
     BoxTransport, GetMetricsRequest, GetMetricsResponse, Guest, GuestBootstrapRequest,
@@ -27,12 +27,14 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 struct MockMetricsGuest {
+    windows: Arc<Mutex<Vec<u64>>>,
     responses: Arc<Mutex<VecDeque<Result<GetMetricsResponse, Status>>>>,
 }
 
 impl MockMetricsGuest {
     fn new(responses: Vec<Result<GetMetricsResponse, Status>>) -> Self {
         Self {
+            windows: Default::default(),
             responses: Arc::new(Mutex::new(responses.into())),
         }
     }
@@ -88,8 +90,9 @@ impl Guest for MockMetricsGuest {
     }
     async fn get_metrics(
         &self,
-        _: Request<GetMetricsRequest>,
+        request: Request<GetMetricsRequest>,
     ) -> Result<Response<GetMetricsResponse>, Status> {
+        self.windows.lock().push(request.into_inner().cpu_window);
         match self.responses.lock().pop_front() {
             Some(Ok(resp)) => Ok(Response::new(resp)),
             Some(Err(status)) => Err(status),
@@ -232,87 +235,6 @@ fn make_box_impl(
     bx
 }
 
-#[test]
-fn compute_cpu_percent_handles_fractional_idle_rollback_and_out_of_order() {
-    let baseline = Mutex::new(None);
-
-    // First sample stores baseline and returns None.
-    assert_eq!(
-        compute_cpu_percent(&baseline, Some(100_000), 1_000_000_000, Some(0.5)),
-        None
-    );
-
-    // 0.5 cores using 62,500 usec over 250 ms = 50.0%.
-    let pct = compute_cpu_percent(&baseline, Some(162_500), 1_250_000_000, Some(0.5)).unwrap();
-    assert!((pct - 50.0).abs() < 0.01, "got {pct}");
-
-    // Valid zero delta yields Some(0.0), not None.
-    assert_eq!(
-        compute_cpu_percent(&baseline, Some(162_500), 1_500_000_000, Some(0.5)),
-        Some(0.0)
-    );
-
-    // Out-of-order / older timestamp is ignored without clobbering newer baseline.
-    assert_eq!(
-        compute_cpu_percent(&baseline, Some(150_000), 1_400_000_000, Some(0.5)),
-        None
-    );
-    assert_eq!(baseline.lock().unwrap().monotonic_ns, 1_500_000_000);
-
-    // Missing usage does not clobber baseline.
-    assert_eq!(
-        compute_cpu_percent(&baseline, None, 1_600_000_000, Some(0.5)),
-        None
-    );
-    assert_eq!(baseline.lock().unwrap().monotonic_ns, 1_500_000_000);
-
-    // Counter rollback yields None and resets baseline to new value.
-    assert_eq!(
-        compute_cpu_percent(&baseline, Some(10_000), 1_750_000_000, Some(0.5)),
-        None
-    );
-    assert_eq!(baseline.lock().unwrap().usage_usec, 10_000);
-
-    // Subsequent sample after rollback succeeds and clamps to 100.0.
-    let clamped = compute_cpu_percent(&baseline, Some(900_000), 2_000_000_000, Some(0.5)).unwrap();
-    assert_eq!(clamped, 100.0);
-}
-
-#[test]
-fn effective_cpu_cores_prefers_guest_quota_then_fractional_options() {
-    let resp = GetMetricsResponse {
-        cpu_quota_us: Some(50_000),
-        cpu_period_us: Some(100_000),
-        cpu_count: 2,
-        ..Default::default()
-    };
-    let opts = BoxOptions {
-        cpus: Some(2.0),
-        ..Default::default()
-    };
-    assert_eq!(effective_cpu_cores(&resp, &opts), Some(0.5));
-
-    // When guest quota is unset ("max"), use host fractional cpus + legacy max_cpu_time cap.
-    let unlimited = GetMetricsResponse {
-        cpu_quota_us: None,
-        cpu_period_us: Some(100_000),
-        cpu_count: 2,
-        ..Default::default()
-    };
-    let mut capped = BoxOptions {
-        cpus: Some(2.0),
-        ..Default::default()
-    };
-    capped.advanced.security = SecurityOptions {
-        resource_limits: ResourceLimits {
-            max_cpu_time: Some(1),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    assert_eq!(effective_cpu_cores(&unlimited, &capped), Some(1.0));
-}
-
 #[tokio::test]
 async fn metrics_refuses_non_running_boxes_without_waking() {
     for status in [BoxStatus::Configured, BoxStatus::Stopped, BoxStatus::Paused] {
@@ -334,7 +256,7 @@ async fn metrics_refuses_non_running_boxes_without_waking() {
 }
 
 #[tokio::test]
-async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
+async fn metrics_combines_sources_without_deriving_cpu_from_raw_counters() {
     let guest = MockMetricsGuest::new(vec![
         Ok(GetMetricsResponse {
             cpu_usage_usec: Some(100_000),
@@ -346,6 +268,7 @@ async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
             disk_used_bytes: Some(100 * 1024 * 1024),
             disk_total_bytes: Some(1024 * 1024 * 1024),
             collected_at_monotonic_ns: 1_000_000_000,
+            ..Default::default()
         }),
         Ok(GetMetricsResponse {
             cpu_usage_usec: Some(162_500),
@@ -357,6 +280,7 @@ async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
             disk_used_bytes: Some(100 * 1024 * 1024),
             disk_total_bytes: Some(1024 * 1024 * 1024),
             collected_at_monotonic_ns: 1_250_000_000,
+            ..Default::default()
         }),
     ]);
     let tmp = TempDir::new_in("/tmp").unwrap();
@@ -397,8 +321,10 @@ async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
     assert_eq!(first.network_tcp_errors, Some(0));
 
     let second = bx.metrics().await.expect("second metrics call succeeds");
-    let cpu = second.cpu_percent.expect("second read computes cpu delta");
-    assert!((cpu - 50.0).abs() < 0.01, "expected ~50%, got {cpu}");
+    assert_eq!(
+        second.cpu_percent, None,
+        "only the guest can report CPU percent"
+    );
     assert_eq!(second.memory_bytes, Some(50 * 1024 * 1024));
     assert_eq!(second.memory_total_bytes, Some(512 * 1024 * 1024));
 
@@ -463,6 +389,7 @@ async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
         disk_used_bytes: None,
         disk_total_bytes: None,
         collected_at_monotonic_ns: 500_000_000,
+        ..Default::default()
     })]);
     let tmp = TempDir::new_in("/tmp").unwrap();
     let (session, server) = spawn_guest(tmp.path(), guest).await;
@@ -496,33 +423,18 @@ async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
 }
 
 #[tokio::test]
-async fn reset_cpu_baseline_prevents_computing_rate_across_pause() {
-    let guest = MockMetricsGuest::new(vec![
-        Ok(GetMetricsResponse {
-            cpu_usage_usec: Some(100_000),
-            cpu_quota_us: Some(100_000),
-            cpu_period_us: Some(100_000),
-            cpu_count: 1,
-            collected_at_monotonic_ns: 1_000_000_000,
-            ..Default::default()
-        }),
-        Ok(GetMetricsResponse {
-            cpu_usage_usec: Some(200_000),
-            cpu_quota_us: Some(100_000),
-            cpu_period_us: Some(100_000),
-            cpu_count: 1,
-            collected_at_monotonic_ns: 2_000_000_000,
-            ..Default::default()
-        }),
-        Ok(GetMetricsResponse {
-            cpu_usage_usec: Some(300_000),
-            cpu_quota_us: Some(100_000),
-            cpu_period_us: Some(100_000),
-            cpu_count: 1,
-            collected_at_monotonic_ns: 2_500_000_000,
-            ..Default::default()
-        }),
-    ]);
+async fn forwards_guest_percent_and_changes_window_on_resume() {
+    let guest = MockMetricsGuest::new(
+        [Some(37.5), Some(0.0), None, Some(20.0)]
+            .into_iter()
+            .map(|cpu_percent| GetMetricsResponse {
+                cpu_percent,
+                ..Default::default()
+            })
+            .map(Ok)
+            .collect(),
+    );
+    let windows = guest.windows.clone();
     let tmp = TempDir::new_in("/tmp").unwrap();
     let (session, server) = spawn_guest(tmp.path(), guest).await;
     let live = LiveState::new(
@@ -538,21 +450,14 @@ async fn reset_cpu_baseline_prevents_computing_rate_across_pause() {
     );
     let bx = make_box_impl(&tmp, BoxStatus::Running, BoxOptions::default(), Some(live));
 
-    // Initial sample establishes a baseline.
+    assert_eq!(bx.metrics().await.unwrap().cpu_percent, Some(37.5));
+    assert_eq!(bx.metrics().await.unwrap().cpu_percent, Some(0.0));
+    bx.reset_cpu_window();
     assert_eq!(bx.metrics().await.unwrap().cpu_percent, None);
-
-    // Simulate pause/resume resetting the baseline.
-    bx.reset_cpu_baseline();
-
-    // First sample after resume re-establishes baseline instead of diffing across the pause.
-    assert_eq!(bx.metrics().await.unwrap().cpu_percent, None);
-
-    // Next sample computes a clean post-resume rate (100_000 usec / 500 ms = 20.0%).
-    let post_resume = bx.metrics().await.unwrap().cpu_percent.unwrap();
-    assert!(
-        (post_resume - 20.0).abs() < 0.01,
-        "expected ~20.0%, got {post_resume}"
-    );
-
+    assert_eq!(bx.metrics().await.unwrap().cpu_percent, Some(20.0));
+    let windows = windows.lock();
+    assert_eq!(windows[0], windows[1]);
+    assert_ne!(windows[1], windows[2]);
+    assert_eq!(windows[2], windows[3]);
     server.abort();
 }

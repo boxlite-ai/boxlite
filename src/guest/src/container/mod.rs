@@ -62,6 +62,8 @@ mod capabilities;
 #[cfg(target_os = "linux")]
 mod command;
 #[cfg(target_os = "linux")]
+pub(crate) mod cpu_metrics;
+#[cfg(target_os = "linux")]
 mod lifecycle;
 #[cfg(target_os = "linux")]
 mod mount_override;
