@@ -153,8 +153,7 @@ export function UsageCostCard() {
             <div className="-mb-px -mr-px grid grid-cols-1 sm:grid-cols-3">
               {RESOURCES.map((resource) => {
                 const resourceCost = totalCost ? totalCost[resource.key] : null
-                const pct =
-                  totalCost && resourceCost !== null ? Math.round(share(resourceCost, totalCost.total)) : null
+                const pct = totalCost && resourceCost !== null ? Math.round(share(resourceCost, totalCost.total)) : null
                 return (
                   <div
                     key={resource.key}

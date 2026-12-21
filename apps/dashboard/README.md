@@ -1162,6 +1162,11 @@ for an exhausted plan with wallet funding. Use `?preview=balance-empty` for exha
 plan allowance, or `?preview=balance-error` for a failed wallet read. These fixtures
 and the sidebar require no backend changes or new endpoints.
 
+Run `make test:apps:dashboard FILTER=UsageCostCard` from the repository root to
+check pricing, missing rates, the date limit and owner access. Keep the component
+import with the other imports. Vitest runs `vi.hoisted` before loading the component
+so the mock factories can share the same query spies and role.
+
 ## Neutral dark surfaces
 
 Dark structural surfaces use zero-saturation gray: page background 4% lightness,
