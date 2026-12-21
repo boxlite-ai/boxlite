@@ -492,7 +492,7 @@ Runs inside the Box, receives commands from host via gRPC.
 **Guest-side modules:**
 
 - `container/`: Builds launch plans and connects process I/O and exit status to guest services.
-- `container/runner/`: Runs inside the single-threaded zygote. Each init or exec takes one successful `clone3` on supported kernels, without an intermediate process. The runner tracks init handles, namespaces, and lifecycle state in memory and manages cgroup v2 placement, resource limits, and teardown. Exec joins init's existing mount namespace without rebuilding its mounts. The guest reaper collects exit status.
+- `container/runner/`: Runs inside the single-threaded zygote. Each init or exec takes one successful `clone3` on supported kernels, without an intermediate process. The runner tracks init handles, namespaces, and lifecycle state in memory and manages cgroup v2 placement, resource limits, and teardown. Exec joins init's existing mount namespace without rebuilding its mounts. When `HOME` is missing or empty, `Command::prepare` populates `HOME` for both init and exec from the container's `/etc/passwd` for the target UID after entering the container rootfs, falling back to `/`. The guest reaper collects exit status.
 - `storage/`: Filesystem mounts and overlayfs management. Writable container
   rootfs COW ext4 disks mount with `commit=60,data=writeback` and fall
   back to default options on `EINVAL`; user block device volumes keep default
