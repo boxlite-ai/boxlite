@@ -600,6 +600,12 @@ deploy without a secret store does.
 (`https://dev.boxlite.ai`) through the same-origin proxy, so the browser never
 makes a CORS-gated request.
 
+The dev server forwards the PostHog proxy, `/ingest`, to the same target. It
+works only when that target serves the Console as well as the API, as the local
+stack and `https://dev.boxlite.ai` do. A public API host such as
+`https://api.boxlite.ai` serves every path under `/api`, so `/ingest` returns
+404 there and posthog-js identity calls fail.
+
 The `test` target is inferred by `@nx/vite` from the `test` block in
 `vite.config.mts`. Removing that block removes the target, and with it every
 signal CI has about this app — see [the workflows
