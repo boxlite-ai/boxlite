@@ -259,3 +259,7 @@ while the live count reaches 120 leaves 120 eligible for the next upload.
 First use requests bypass the interval. With a six-hour period, Python
 at 09:00 and CLI at 10:00 each trigger a first-use request. The next
 shared snapshot is due at 15:00 UTC.
+
+The sender checks the destination and opt-out again before sending.
+Redirects and automatic HTTP retries are disabled. A timeout, lost
+response or non-204 status leaves the snapshot pending.
