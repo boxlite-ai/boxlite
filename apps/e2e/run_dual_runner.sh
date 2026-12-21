@@ -7,6 +7,20 @@ set -euo pipefail
 }
 cd "$(dirname "$0")/../.."
 state=target/e2e
+test -c /dev/fuse
+mode=$(stat -c '%a' /dev/kvm)
+trap 'sudo chmod "$mode" /dev/kvm' EXIT
+sudo chmod a+rw /dev/kvm
+make _ensure-kvm
+
+corepack enable
+make setup:submodules
+curl -fsSL --retry 3 https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb -o /tmp/mount-s3.deb
+echo '090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  /tmp/mount-s3.deb' | sha256sum -c -
+sudo apt-get update -qq -o Acquire::Retries=3
+sudo apt-get install -y --no-install-recommends /tmp/mount-s3.deb busybox-static \
+  libcap-dev meson ninja-build patchelf protobuf-compiler python3-venv
+
 make test:e2e:deps test:e2e:deps:apps
 make test:e2e:build:python test:e2e:build:runner test:e2e:build:proxies
 

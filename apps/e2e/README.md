@@ -917,18 +917,25 @@ Boxes and checkpoints in place. The environment owner handles drain and cleanup.
 
 ### Dual Runner CI
 
-The Linux x64 Go Tests job runs these cases with the existing Runner KVM
-tests whenever the Go suite is selected. The KVM step has a 30-minute
-limit, including up to five minutes for the native Go checks. Compose
-waits for PostgreSQL and Redis using their container health checks.
-Drafts defer Test. Runner A
-starts with the published Linux x64 v0.17.2 binary. Setup verifies the
+The Linux x64 Go Tests job gives native KVM checks five minutes and the
+eleven dual Runner cases a separate 30 minutes. Each step restores the
+original KVM permissions on exit. The `dual_runner` filter in
+`.github/workflows/test.yml` selects the Go prerequisites, Node setup and
+dual Runner cases for Agent installation and delivery, checkpoint and
+migration code, the shared test harness and the Test workflow. Unrelated
+Go and Secret Server changes run the native checks only. Other E2E cases
+do not select this suite. Weekly and manual runs include both steps.
+
+Drafts defer Test. Compose waits for PostgreSQL and Redis using their
+container health checks. Runner A starts with the published Linux x64
+v0.17.2 binary. Setup verifies the
 archive against a pinned SHA-256 digest before extraction and reads the
 matching Agent installation files from a sparse checkout. Both versions
 use the restored debug runtime. Only the current Runner links against
 the job's Go archive.
 
-The KVM step calls `apps/e2e/run_dual_runner.sh` to build the clients and
+The dual Runner step calls `apps/e2e/run_dual_runner.sh` to verify the
+disposable GitHub host before installing dependencies, build the clients and
 services, stage both Agent layouts and launch pytest. The session fixture
 `runner_pair` starts the stack before the REST client reads credentials,
 shares it across the checkpoint cases and tears it down even on failure.

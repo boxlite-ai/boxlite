@@ -121,7 +121,8 @@ jobs:
       rust: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
       python: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.python == 'true' }}
       node: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.node == 'true' }}
-      go: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' }}
+      go: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' || steps.filter.outputs.dual_runner == 'true' }}
+      dual_runner: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.dual_runner == 'true' }}
       api: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.api == 'true' }}
       dashboard: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.dashboard == 'true' }}
       plugins: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.plugins == 'true' }}
@@ -271,6 +272,23 @@ jobs:
               - '.github/ci-config.json'
               - '.github/actions/ci-config/**/!(*.md)'
               - '.github/workflows/test.yml'
+            dual_runner:
+              - '.github/workflows/test.yml'
+              - 'apps/e2e/{compose.yaml,dual_runner.py,local.py,pytest.ini,run_dual_runner.sh}'
+              - 'apps/e2e/cases/{conftest,test_checkpoints}.py'
+              - 'apps/e2e/lib/{e2e_auth,images,path_verification}.py'
+              - 'apps/e2e/sdks/go/restore_codex_test.go'
+              - 'tests/scripts/test_dual_runner.py'
+              - 'apps/infra/mdeploy/runner-{codex,opencode}/**/!(*.md)'
+              - 'apps/infra/mdeploy/stack/runner-{codex,opencode}.ts'
+              - 'apps/runner/pkg/**/{agent*,codex*,opencode*,checkpoint*,migrate*,*archive*}.go'
+              - 'apps/runner/pkg/checkpoint/**/*.go'
+              - 'apps/runner/pkg/boxlite/client.go'
+              - 'apps/api/src/{box,boxlite-rest,config}/**/{*checkpoint*,*migration*,agent-*,runner-proxy-agents*}.ts'
+              - 'src/boxlite/src/agents/**/!(*.md)'
+              - 'src/boxlite/src/**/{checkpoint*,clone_export}.rs'
+              - 'sdks/go/{agents*,checkpoint*}.{go,c,h}'
+              - 'sdks/python/{src/checkpoints.rs,boxlite/sync_api/_checkpoints.py}'
             go:
               - '.github/actions/restore-debug-runtime/**/!(*.md)'
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
@@ -279,9 +297,6 @@ jobs:
               - 'apps/image-service/**/!(*.md)'
               - 'apps/secret-server/**/!(*.md)'
               - 'apps/runner/**/!(*.md)'
-              - 'apps/e2e/**/!(*.md)'
-              - 'apps/infra/mdeploy/runner-codex/**/!(*.md)'
-              - 'apps/infra/mdeploy/runner-opencode/**/!(*.md)'
               - 'apps/go.work'
               - 'apps/go.work.sum'
               - 'Makefile'
@@ -1014,16 +1029,10 @@ jobs:
           GO_COVERAGE_DEFER_KVM: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
         run: make coverage:go
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Run native metadata, SSH usage and Runner lifecycle tests with KVM
+      - name: Run native metadata, SSH usage and runner shutdown tests with KVM
         if: matrix.platform.target == 'linux-x64-gnu'
-        timeout-minutes: 30
+        timeout-minutes: 5
         env:
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_INCREMENTAL: '0'
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS: '1'
           BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST: '1'
         run: |
@@ -1031,19 +1040,21 @@ jobs:
           trap 'sudo chmod "$mode" /dev/kvm' EXIT
           sudo chmod a+rw /dev/kvm
           make _ensure-kvm
-          timeout 5m make _coverage-go-kvm
+          make _coverage-go-kvm
 
-          test -c /dev/fuse
-          corepack enable
-          make setup:submodules
-          curl -fsSL --retry 3 https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb -o /tmp/mount-s3.deb
-          echo '090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  /tmp/mount-s3.deb' | sha256sum -c -
-          sudo apt-get update -qq -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends /tmp/mount-s3.deb busybox-static \
-            libcap-dev meson ninja-build patchelf protobuf-compiler python3-venv
-          bash apps/e2e/run_dual_runner.sh
+      - uses: actions/setup-node@v4
+        if: needs.changes.outputs.dual_runner == 'true'
+        with:
+          node-version: '24'
+      - name: Run dual Runner checkpoint and migration tests
+        if: needs.changes.outputs.dual_runner == 'true'
+        timeout-minutes: 30
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash apps/e2e/run_dual_runner.sh
       - uses: actions/upload-artifact@v4
-        if: always() && hashFiles('target/e2e/agent-lifecycle.xml') != ''
+        if: always() && needs.changes.outputs.dual_runner == 'true' && hashFiles('target/e2e/agent-lifecycle.xml') != ''
         with:
           name: agent-lifecycle-junit
           path: target/e2e/agent-lifecycle.xml

@@ -107,7 +107,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | --- | --- | --- | --- |
 | `config.yml` | `workflow_call` | call-only | Loads `.github/ci-config.json` before build matrices expand |
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language and for the `apps/` workspace, plus the installer smoke test. `Lint (conclusion)` is the required check |
-| `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Linux x64 Go Tests runs [dual Runner cases](../../apps/e2e/README.md#dual-runner-ci) with KVM. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
+| `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Linux x64 Go Tests selects [dual Runner cases](../../apps/e2e/README.md#dual-runner-ci) for Agent, checkpoint, migration, harness and Test workflow changes, plus weekly and manual runs. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
 | `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
