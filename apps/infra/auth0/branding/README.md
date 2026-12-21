@@ -12,9 +12,11 @@ into the dashboard build and Nest serves them through the stack domain.
 
 | Public file                            | Source                                                                  | SHA-256                                                            |
 | -------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `boxlite-light-9e5908b7.png`           | Scout on dark surfaces, 96 px high                                      | `9e5908b79679c5273cc513dcbbb7c127b469b35105a6d6e38cba244baee9ddca` |
+| `boxlite-light-c485e4f9.png`           | Login widget logo, 608×192 px displayed at 96 px high                   | `c485e4f986928cfc9a7189735676fdbebbb5fc7756e4769612ab0e22459eb52a` |
+| `boxlite-light-9e5908b7.png`           | Retained for previously published URLs                                  | `9e5908b79679c5273cc513dcbbb7c127b469b35105a6d6e38cba244baee9ddca` |
 | `boxlite-light-e912d3c8.png`           | Retained for previously published URLs                                  | `e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100` |
-| `boxlite-black-35960e25.png`           | Scout on light surfaces, 32 px high                                     | `35960e25088f61912c03e13e512d8e59ffec76b440cb735a693b9edf64933224` |
+| `boxlite-black-520837fe.png`           | Invitation and tenant logo, 206×64 px displayed at 32 px high           | `520837fea1d56cc2f157336d2f9ad445bc28eb9b24cc09ddbccef10dc8d75030` |
+| `boxlite-black-35960e25.png`           | Retained for previously published URLs                                  | `35960e25088f61912c03e13e512d8e59ffec76b440cb735a693b9edf64933224` |
 | `boxlite-black-3f7875da.png`           | Retained for previously published URLs                                  | `3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656` |
 | `ibm-plex-mono-400-ba204497.woff2`     | `@ibm/plex-mono@2.5.0` `fonts/complete/woff2/IBMPlexMono-Regular.woff2` | `ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350` |
 | `IBM-Plex-OFL-d741e57d.txt`            | `@ibm/plex-mono@2.5.0` `LICENSE.txt` (normalized text)                  | `d741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f` |
@@ -32,8 +34,8 @@ inlines carries a literal fill, not `currentColor`. This one file is wired
 through the connection's `options.icon_url` instead of `branding/theme.json`, so
 the Universal Login command neither reads nor writes it.
 
-The dark login widget uses the light wordmark from `branding/theme.json`
-(`widget.logo_url`). Consent screens, MFA and emails use the dark wordmark
+The dark login widget uses the cyan wordmark from `branding/theme.json`
+(`widget.logo_url`). Consent screens, MFA and emails use the deep cyan wordmark
 from `branding/tenant.json` (`picture_url`, `PATCH tenants/settings`).
 
 ## Runtime contract

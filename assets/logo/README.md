@@ -1,10 +1,10 @@
 ## TL;DR
 
-Use the glass cube for display, the simpler SVGs for dashboard controls and the frameless cube for browser tabs.
+Use the glass logo for display, the simpler framed drawing for navigation and the frameless face for browser tabs.
 
 ## BoxLite logo
 
-The outer cube represents the host. The cyan cube inside it represents a Box. Its upright eyes give Scout a face.
+Scout is BoxLite's mascot, the cyan cube with two upright eyes. The outer cube represents the host and Scout represents the Box running inside it.
 
 | Placement | Light background | Dark background |
 | --- | --- | --- |
@@ -20,17 +20,21 @@ Use the [single-ink SVGs](one-ink/) for solid printing or engraving. Check strok
 
 ## Choosing a size
 
-- For large placements, use the glass logo. The rear edges fade before reaching Scout, and a cyan reflection separates the cube from the floor.
-- For headers, use the [dashboard artwork](../../apps/dashboard/src/assets/Logo.tsx). Its padded wordmark keeps the symbol in place when the sidebar hides the text.
-- For tabs, use the [theme-aware favicon](boxlite-favicon.svg). The inner outline and both eyes remain visible at 16 px.
+Choose by the height of the symbol on screen, excluding padding. Keep the frame at 1 CSS pixel and the inner outline at 1.5 CSS pixels on framed drawings.
 
-The full mark uses a 1 px frame and a 1.5 px inner outline. The frame is gray on white.
-The wordmark and eyes use deep cyan `#003A53` on light surfaces and cyan `#00B0F2` on dark surfaces.
+| Placement | Artwork |
+| --- | --- |
+| Display, from 72 px | Glass. The rear edges fade behind Scout and a faint cyan reflection separates the inner cube from the floor. |
+| Navigation, 24–71 px | [Framed artwork](../../apps/dashboard/src/assets/Logo.tsx) with larger eyes and no glass. Padding keeps the symbol still when the sidebar hides the name. |
+| Small controls, 16–23 px, and browser tabs | [Frameless face](boxlite-favicon.svg). Opaque panels keep the eyes legible when the tab strip and system themes differ. |
+
+Use deep cyan `#003A53` for eyes and lettering on light surfaces and cyan `#00B0F2` on dark surfaces. The light theme uses a gray frame.
+
+Compare the [light, dark and single-ink artwork](../../apps/dashboard/review-assets/scout-comparison.png), [sidebar crops](../../apps/dashboard/review-assets/scout.png) and [small icons on different backgrounds](../../apps/dashboard/review-assets/scout-review.png).
 
 ## Updating exports
 
-Keep SVG strokes non-scaling. Export rasters for their actual display size because shrinking a PNG shrinks the frame too.
-
-1. Check both [README banners](../../.github/assets/) at 560 px wide and both sidebar crops in the [dashboard comparison](../../apps/dashboard/review-assets/scout.png).
-2. Keep the dashboard and CLI favicons in sync with the adaptive SVG. Serve the ICO fallback at `/favicon.ico`. Listing it beside the SVG can make Chrome select the same fixed color in both themes.
-3. Follow the [login branding guide](../../apps/infra/auth0/branding/README.md#runtime-contract) for hash-named files. Preserve URLs in existing invitations.
+- Keep SVG strokes non-scaling. Render the [README banners](../../.github/assets/) at 560×142 CSS pixels with a 2× device scale. The files measure 1120×284 pixels and the frame spans two image pixels.
+- Follow the [login branding guide](../../apps/infra/auth0/branding/README.md#runtime-contract) for the 2× login and invitation images. Preserve published image URLs.
+- Copy [the favicon](boxlite-favicon.svg) to the [dashboard](../../apps/dashboard/public/icon.svg) and [CLI](../../src/cli/web/favicon.svg). The [artwork tests](../../apps/dashboard/src/assets/Logo.test.tsx) compare all three files.
+- Export the light favicon to a transparent ICO at 16, 32 and 48 px. In the dashboard, declare the ICO with `sizes="32x32"` before the adaptive SVG so older browsers have an explicit fallback.

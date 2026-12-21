@@ -25,12 +25,12 @@ Declaring a target does not create tenant resources or apply branding.
 Adding a target changes the catalog-wide source digest; create a fresh preview
 before applying, including when targeting an unchanged dev/prod entry.
 
-Invitation emails reuse the black BoxLite wordmark at
-`<DASHBOARD_URL>/auth0/boxlite-black-35960e25.png`, served by the dashboard's public assets.
-It displays at 32 pixels high with proportional width, matching the Auth0 reset email.
-Keep the asset filename aligned with [Auth0 branding](../auth0/branding/README.md) when updating the logo.
-The invitation email tests check both the branding path and the referenced public file, so a
-branding migration cannot silently leave emails pointing to a deleted asset.
+Invitation emails use the deep cyan BoxLite wordmark from the dashboard at
+`<DASHBOARD_URL>/auth0/boxlite-black-520837fe.png`.
+The 206×64 px image displays at 103×32 CSS pixels, matching the height in the Auth0 reset email.
+
+Keep the filename aligned with [Auth0 branding](../auth0/branding/README.md).
+The invitation tests check the URL and confirm that the file exists in the dashboard’s public assets.
 
 ## Auth0 Bot Detection
 

@@ -347,7 +347,7 @@ test('the checked-in source binds dev to the reviewed stack, issuer, tenant, and
   })
   assert.equal(
     source.theme.widget && (source.theme.widget as JsonObject).logo_url,
-    'https://dev.boxlite.ai/auth0/boxlite-light-9e5908b7.png',
+    'https://dev.boxlite.ai/auth0/boxlite-light-c485e4f9.png',
   )
   const copy = new Map(source.prompts.map((prompt) => [prompt.prompt, prompt.text]))
   assert.deepEqual([...copy.keys()].sort(), ['login', 'login-id', 'signup', 'signup-id'])
@@ -361,7 +361,7 @@ test('the checked-in source binds dev to the reviewed stack, issuer, tenant, and
   ] as const) {
     assert.deepEqual(copy.get(prompt), { [prompt]: text })
   }
-  assert.equal(source.tenant.picture_url, 'https://dev.boxlite.ai/auth0/boxlite-black-35960e25.png')
+  assert.equal(source.tenant.picture_url, 'https://dev.boxlite.ai/auth0/boxlite-black-520837fe.png')
   assert.equal('_comment' in source.theme, false)
   assert.equal('_comment' in source.tenant, false)
 })
@@ -380,12 +380,33 @@ test('the checked-in prod target checks stack identity on the prod API host', as
   assert.deepEqual(calls, ['https://api.boxlite.ai/api/config'])
 })
 
+test('the active mail, login and README logos ship at 2x resolution', async () => {
+  const apps = join(import.meta.dirname, '..', '..')
+  const source = await new FileBrandingSource().load('dev')
+  const widget = source.theme.widget as JsonObject
+  const publicFile = (url: string) => join(apps, 'dashboard', 'public', new URL(url).pathname)
+  const pngSize = (file: string) => {
+    const png = readFileSync(file)
+    assert.equal(png.toString('ascii', 12, 16), 'IHDR', file)
+    return [png.readUInt32BE(16), png.readUInt32BE(20)]
+  }
+
+  assert.deepEqual(pngSize(publicFile(String(source.tenant.picture_url))), [206, 64])
+  assert.deepEqual(pngSize(publicFile(String(widget.logo_url))), [608, 192])
+  for (const mode of ['light', 'dark']) {
+    const banner = join(apps, '..', '.github', 'assets', `boxlite-banner-${mode}.png`)
+    assert.deepEqual(pngSize(banner), [1120, 284], mode)
+  }
+})
+
 test('the dashboard ships only the documented content-addressed Auth0 assets', () => {
   const root = join(import.meta.dirname, '..', '..', 'dashboard', 'public', 'auth0')
   const expectedHashes = {
     'IBM-Plex-OFL-d741e57d.txt': 'd741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f',
+    'boxlite-black-520837fe.png': '520837fea1d56cc2f157336d2f9ad445bc28eb9b24cc09ddbccef10dc8d75030',
     'boxlite-black-35960e25.png': '35960e25088f61912c03e13e512d8e59ffec76b440cb735a693b9edf64933224',
     'boxlite-black-3f7875da.png': '3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656',
+    'boxlite-light-c485e4f9.png': 'c485e4f986928cfc9a7189735676fdbebbb5fc7756e4769612ab0e22459eb52a',
     'boxlite-light-9e5908b7.png': '9e5908b79679c5273cc513dcbbb7c127b469b35105a6d6e38cba244baee9ddca',
     'boxlite-light-e912d3c8.png': 'e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100',
     'github-invertocat-white-ccd84c89.svg': 'ccd84c89b1056345608fc3489357f8acc7397e49a3cdc2d418b6c8016911d47b',

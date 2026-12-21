@@ -1,39 +1,57 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { Logo, LogoText } from './Logo'
 
-function artwork(src: string) {
-  const inline = 'data:image/svg+xml,'
-  if (src.startsWith(inline)) return decodeURIComponent(src.slice(inline.length))
-  const asset = basename(new URL(src).pathname)
-  expect(asset).toMatch(/\.svg$/)
-  return readFileSync(join(__dirname, asset), 'utf8')
+const dashboard = join(__dirname, '../..')
+const repo = join(dashboard, '../..')
+const artwork = import.meta.glob<string>('./boxlite-*.svg', { eager: true, import: 'default' })
+
+function readSvg(file: string) {
+  return new DOMParser().parseFromString(readFileSync(file, 'utf8'), 'image/svg+xml')
 }
 
 describe('BoxLite artwork', () => {
   it.each([
-    ['symbol', <Logo />],
-    ['wordmark', <LogoText />],
-  ] as const)('keeps a one-pixel frame on both themes of the %s', (_, element) => {
+    ['symbol', <Logo />, 'boxlite-icon'],
+    ['wordmark', <LogoText />, 'boxlite'],
+  ] as const)('keeps the one-pixel frame and eyes on both themes of the %s', (_, element, prefix) => {
     const host = document.createElement('div')
     host.innerHTML = renderToStaticMarkup(element)
-    const images = host.querySelectorAll('img')
-    expect(images).toHaveLength(2)
-    for (const image of images) {
-      const svg = new DOMParser().parseFromString(artwork(image.src), 'image/svg+xml')
+    const images = Array.from(host.querySelectorAll('img'), (image) => image.getAttribute('src'))
+    const files = [`./${prefix}-black.svg`, `./${prefix}-light.svg`]
+    expect(images).toEqual(files.map((file) => artwork[file]))
+    for (const file of files) {
+      const svg = readSvg(join(__dirname, file))
       const frame = svg.querySelector('[stroke][stroke-width="1"]')
       expect(frame?.getAttribute('vector-effect')).toBe('non-scaling-stroke')
+      expect(svg.querySelectorAll('#scout-eyes rect')).toHaveLength(2)
     }
   })
 
-  it('offers the theme-aware tab icon without a competing fixed-color icon', () => {
-    const root = join(__dirname, '../..')
-    const html = new DOMParser().parseFromString(readFileSync(join(root, 'index.html'), 'utf8'), 'text/html')
-    const icons = Array.from(html.querySelectorAll('link[rel~="icon"]'), (link) => link.getAttribute('href'))
-    expect(icons).toEqual(['/icon.svg'])
-    expect(readFileSync(join(root, 'public/icon.svg'), 'utf8')).toMatch(/prefers-color-scheme:\s*dark/)
+  it('declares a 32 px ICO fallback before the adaptive favicon', () => {
+    const html = new DOMParser().parseFromString(readFileSync(join(dashboard, 'index.html'), 'utf8'), 'text/html')
+    const icons = Array.from(html.querySelectorAll('link[rel~="icon"]'), (link) => [
+      link.getAttribute('href'),
+      link.getAttribute('sizes'),
+      link.getAttribute('type'),
+    ])
+    expect(icons).toEqual([
+      ['/favicon.ico', '32x32', null],
+      ['/icon.svg', null, 'image/svg+xml'],
+    ])
+  })
+
+  it('keeps tab colors independent of the background in every copy', () => {
+    const master = join(repo, 'assets/logo/boxlite-favicon.svg')
+    const source = readFileSync(master, 'utf8')
+    for (const file of [join(dashboard, 'public/icon.svg'), join(repo, 'src/cli/web/favicon.svg')]) {
+      expect(readFileSync(file, 'utf8')).toBe(source)
+    }
+    expect(source).toMatch(/prefers-color-scheme:\s*dark/)
+    expect(source).not.toContain('fill-opacity')
+    expect(readSvg(master).querySelectorAll('.eyes rect')).toHaveLength(2)
   })
 })
