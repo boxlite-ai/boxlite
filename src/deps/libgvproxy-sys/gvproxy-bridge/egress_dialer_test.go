@@ -428,29 +428,48 @@ func TestDNSPositiveCache_HitExpireAndSkipErrors(t *testing.T) {
 		t.Fatalf("empty results must not be cached (calls=6), got %d", calls)
 	}
 
-	// 4. Capacity bound (maxEntries=2) evicts oldest entry.
+	// 4. Capacity bound (maxEntries=2) evicts the earliest-expiring entry.
+	// registry.example.test was inserted at t=21s (expires t=41s).
+	now = now.Add(1 * time.Second) // t=22s -> expires t=42s
 	nextIPs = []net.IP{net.ParseIP("198.51.100.12")}
 	if _, err := cache.lookup(context.Background(), "two.example.test"); err != nil {
 		t.Fatalf("lookup two: %v", err)
 	}
-	now = now.Add(1 * time.Second)
+	now = now.Add(1 * time.Second) // t=23s -> expires t=43s
 	nextIPs = []net.IP{net.ParseIP("198.51.100.13")}
 	if _, err := cache.lookup(context.Background(), "three.example.test"); err != nil {
 		t.Fatalf("lookup three: %v", err)
 	}
 	if len(cache.entries) != 2 {
-		t.Fatalf("cache size = %d, want <= 2", len(cache.entries))
+		t.Fatalf("cache size = %d, want 2", len(cache.entries))
+	}
+	if _, evicted := cache.entries["registry.example.test"]; evicted {
+		t.Fatalf("expected earliest-expiring entry registry.example.test to be evicted; entries=%v", cache.entries)
+	}
+	if _, ok := cache.entries["two.example.test"]; !ok {
+		t.Fatalf("expected two.example.test to remain cached; entries=%v", cache.entries)
+	}
+	if _, ok := cache.entries["three.example.test"]; !ok {
+		t.Fatalf("expected three.example.test to remain cached; entries=%v", cache.entries)
 	}
 }
 
 func TestDNSPositiveCache_SSRFCheckRunsOnCachedAnswer(t *testing.T) {
-	cache := newDNSPositiveCache(staticResolve("127.0.0.1"), 20*time.Second, 16)
+	var resolveCalls int
+	baseResolve := staticResolve("127.0.0.1")
+	cache := newDNSPositiveCache(func(ctx context.Context, host string) ([]net.IP, error) {
+		resolveCalls++
+		return baseResolve(ctx, host)
+	}, 20*time.Second, 16)
 	d, rec := newTestEgressDialer(t, testFilter("api.example.test"), cache.lookup)
 
 	for i := 0; i < 2; i++ {
 		if _, err := d.DialHost(context.Background(), egressTarget{Hostname: "api.example.test", Port: 443}); err == nil {
 			t.Fatalf("attempt %d: loopback must still be refused on cached DNS answer", i)
 		}
+	}
+	if resolveCalls != 1 {
+		t.Fatalf("resolver calls = %d, want 1 (second attempt must hit cache)", resolveCalls)
 	}
 	if len(rec.dialed) != 0 {
 		t.Fatalf("must not dial refused cached address, got %v", rec.dialed)

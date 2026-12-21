@@ -4,8 +4,8 @@ package main
 //
 // Fork of gvisor-tap-vsock@v0.8.7/pkg/services/forwarder/tcp.go.
 // Two paths:
-//   - Standard: IP/CIDR match or no filter → Accept → Dial → relay
-//   - Inspect:  port 443/80 with hostname rules → Accept → Peek SNI/Host → decide → Dial → relay
+//   - Standard: IP/CIDR match or no filter → Dial (bounded by dialSem) → Accept → relay
+//   - Inspect:  port 443/80 with hostname rules → Accept → Peek SNI/Host → decide → Dial (bounded by dialSem) → relay
 //
 // What the inspect path dials depends on what authorized the connection. An
 // IP/CIDR match dials the address the guest chose (NAT applied, as upstream
@@ -16,6 +16,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -146,16 +147,52 @@ func decideTCPInspectRoute(hostname string, destIP net.IP, destPort uint16,
 
 const (
 	// tcpForwarderMaxInFlight bounds concurrent uncompleted TCP SYN handshakes
-	// queued in gVisor's forwarder. Setting this well above upstream's default
-	// of 10 prevents high-concurrency bursts from silently dropping SYNs.
-	tcpForwarderMaxInFlight = 1024
+	// queued in gVisor's forwarder. Setting this to 320 (256 + 64 headroom over
+	// maxInFlightUpstreamDials) lets bursty SYNs beyond the 256 dial limit enter
+	// the forwarder handler and receive an immediate dialSem RST rather than
+	// being silently dropped with ForwardMaxInFlightDrop, while gVisor still
+	// deduplicates retransmitted SYNs per 4-tuple.
+	tcpForwarderMaxInFlight = 320
 )
 
 // maxInFlightUpstreamDials caps concurrent in-flight upstream dials per
-// forwarder. When all slots are occupied, standardForward rejects additional
-// requests immediately with RST before creating an endpoint so burst traffic
-// cannot accumulate unbounded goroutines, endpoints, or host FDs (EMFILE).
-var maxInFlightUpstreamDials = 512
+// forwarder across standard, inspect-forward, and MITM paths. Keeping
+// tcpForwarderMaxInFlight above this limit reserves headroom for fast-reject
+// RST handling once all 256 dial slots are occupied, preventing unbounded
+// goroutines, endpoints, or host FDs (EMFILE).
+var maxInFlightUpstreamDials = 256
+
+var errUpstreamDialLimitReached = errors.New("TCP forwarder: upstream dial limit reached")
+
+// acquireDialSlot performs a non-blocking acquire on dialSem. The returned
+// release function is idempotent and safe to call eagerly after dial returns
+// alongside a deferred fallback.
+func acquireDialSlot(dialSem chan struct{}, dstIP any, dstPort uint16, hostname string) (func(), bool) {
+	if dialSem == nil {
+		return func() {}, true
+	}
+	select {
+	case dialSem <- struct{}{}:
+		released := false
+		return func() {
+			if !released {
+				<-dialSem
+				released = true
+			}
+		}, true
+	default:
+		fields := logrus.Fields{
+			"dst_ip":   dstIP,
+			"dst_port": dstPort,
+			"limit":    cap(dialSem),
+		}
+		if hostname != "" {
+			fields["hostname"] = hostname
+		}
+		logrus.WithFields(fields).Warn("TCP forwarder: upstream dial limit reached, rejecting connection")
+		return nil, false
+	}
+}
 
 func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	natLock *sync.Mutex, ec2MetadataAccess bool, snapshot snapshotSource,
@@ -194,7 +231,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			standardForward(r, dialer.byAddress(target), dialSem)
 			return
 		case tcpRouteInspect:
-			inspectAndForward(r, target, filter, dialer, ca, secretMatcher)
+			inspectAndForward(r, target, filter, dialer, ca, secretMatcher, dialSem)
 			return
 		default:
 			// No matching rule: block
@@ -207,37 +244,32 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	})
 }
 
-// standardForward accepts the guest connection and releases the forwarder slot
-// before dialing upstream, so slow upstream dials do not stall new SYNs.
-// When dialSem is full, it rejects the request with RST before creating an
-// endpoint so backlogged dials cannot accumulate unbounded goroutines or buffers.
+// standardForward dials upstream before accepting the guest SYN so dial
+// failures return a real RST (ECONNREFUSED) to the guest. The dialSem slot is
+// acquired non-blockingly before dialing and released immediately once dial
+// returns, before endpoint creation or relay begins.
 func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan struct{}) {
-	acquired := false
-	releaseDialSlot := func() {
-		if acquired {
-			<-dialSem
-			acquired = false
-		}
+	releaseDialSlot, ok := acquireDialSlot(dialSem, r.ID().LocalAddress, r.ID().LocalPort, "")
+	if !ok {
+		r.Complete(true)
+		return
 	}
-	if dialSem != nil {
-		select {
-		case dialSem <- struct{}{}:
-			acquired = true
-		default:
-			logrus.WithFields(logrus.Fields{
-				"dst_ip":   r.ID().LocalAddress,
-				"dst_port": r.ID().LocalPort,
-				"limit":    cap(dialSem),
-			}).Warn("TCP forwarder: upstream dial limit reached, rejecting connection")
-			r.Complete(true)
-			return
-		}
-		defer releaseDialSlot()
+	defer releaseDialSlot()
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), upstreamDialTimeout)
+	outbound, err := dial(dialCtx)
+	cancel()
+	releaseDialSlot()
+	if err != nil {
+		logrus.Tracef("outbound dial = %v", err)
+		r.Complete(true)
+		return
 	}
 
 	var wq waiter.Queue
 	ep, tcpErr := r.CreateEndpoint(&wq)
 	if tcpErr != nil {
+		outbound.Close()
 		r.Complete(true)
 		if _, ok := tcpErr.(*tcpip.ErrConnectionRefused); ok {
 			logrus.Debugf("r.CreateEndpoint() = %v", tcpErr)
@@ -247,31 +279,22 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan st
 		return
 	}
 	r.Complete(false)
-	guestConn := gonet.NewTCPConn(&wq, ep)
-
-	dialCtx, cancel := context.WithTimeout(context.Background(), upstreamDialTimeout)
-	outbound, err := dial(dialCtx)
-	cancel()
-	releaseDialSlot()
-	if err != nil {
-		logrus.Tracef("outbound dial = %v", err)
-		guestConn.Close()
-		return
-	}
 
 	remote := tcpproxy.DialProxy{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			return outbound, nil
 		},
 	}
-	remote.HandleConn(guestConn)
+	remote.HandleConn(gonet.NewTCPConn(&wq, ep))
 }
 
 // inspectAndForward: Accept → Peek SNI/Host → decide → Dial → relay.
 // The flow is reversed from upstream because we need to read from the guest
-// before deciding whether, and where, to connect.
+// before deciding whether, and where, to connect. dialSem is only acquired
+// around the upstream dial itself and never held during peek or relay.
 func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
-	filter *AllowNetFilter, dialer *egressDialer, ca *BoxCA, secretMatcher *SecretHostMatcher) {
+	filter *AllowNetFilter, dialer *egressDialer, ca *BoxCA, secretMatcher *SecretHostMatcher,
+	dialSem chan struct{}) {
 	destIP := net.IP(target.PolicyIP.AsSlice())
 	destPort := target.Port
 	// Step 1: Accept TCP from guest first (reversed from upstream)
@@ -330,7 +353,15 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 			"hostname":    hostname,
 			"num_secrets": len(secrets),
 		}).Debug("MITM: intercepting for secret injection")
-		mitmAndForward(bufferedGuest, hostname, dial, ca, secrets)
+		boundedDial := func(ctx context.Context) (net.Conn, error) {
+			releaseDialSlot, ok := acquireDialSlot(dialSem, destIP, destPort, hostname)
+			if !ok {
+				return nil, errUpstreamDialLimitReached
+			}
+			defer releaseDialSlot()
+			return dial(ctx)
+		}
+		mitmAndForward(bufferedGuest, hostname, boundedDial, ca, secrets)
 		return
 	case tcpInspectForward:
 		logrus.WithFields(fields).Debug("allowNet TCP: allowed")
@@ -340,8 +371,16 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 		return
 	}
 
+	releaseDialSlot, ok := acquireDialSlot(dialSem, destIP, destPort, hostname)
+	if !ok {
+		guestConn.Close()
+		return
+	}
+	defer releaseDialSlot()
+
 	// Both bound dialers own the setup deadline, including MITM redials.
 	outbound, err := dial(context.Background())
+	releaseDialSlot()
 	if err != nil {
 		logrus.WithFields(fields).WithField("error", err).Trace("allowNet TCP: upstream dial failed")
 		guestConn.Close()

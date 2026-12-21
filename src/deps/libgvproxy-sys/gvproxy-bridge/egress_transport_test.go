@@ -19,6 +19,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
 type connectionExample struct {
@@ -206,20 +209,24 @@ func TestEgressTransport_GuestFailureDoesNotFallback(t *testing.T) {
 			return nil, errors.New("unexpected direct fallback")
 		},
 	})
-	conn, err := startGuestStack(t, tap, cfg)(cfg.HostIP, 8080)
-	if err != nil {
-		t.Fatalf("guest handshake failed: %v", err)
-	}
-	defer conn.Close()
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	var buf [1]byte
-	_, readErr := conn.Read(buf[:])
-	if readErr == nil {
-		t.Fatal("selected transport failure did not close the guest connection")
-	}
-	var netErr net.Error
-	if errors.As(readErr, &netErr) && netErr.Timeout() {
-		t.Fatalf("guest connection hung until timeout instead of closing cleanly: %v", readErr)
+	// Send exactly one SYN. A TCP client may retransmit before receiving the
+	// rejection under instrumentation, which creates another forwarding attempt.
+	tap.send(t, tcpSynFrame(t, cfg.HostIP, 8080))
+	select {
+	case frame := <-tap.frames:
+		if len(frame) < header.EthernetMinimumSize+header.IPv4MinimumSize+header.TCPMinimumSize {
+			t.Fatalf("truncated rejection frame: %x", frame)
+		}
+		ip := header.IPv4(frame[header.EthernetMinimumSize:])
+		if ip.Protocol() != uint8(tcp.ProtocolNumber) || int(ip.HeaderLength())+header.TCPMinimumSize > len(ip) {
+			t.Fatalf("expected a TCP rejection: %x", frame)
+		}
+		reply := header.TCP(ip[ip.HeaderLength():])
+		if reply.Flags()&header.TCPFlagRst == 0 || reply.DestinationPort() != guestSrcPort || reply.AckNumber() != 1001 {
+			t.Fatalf("expected reset acknowledging the failed SYN: %x", frame)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("selected transport failure did not reject the guest SYN")
 	}
 	if selected.Load() != 1 || direct.Load() != 0 {
 		t.Fatalf("selected=%d direct=%d", selected.Load(), direct.Load())

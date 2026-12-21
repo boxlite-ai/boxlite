@@ -14,11 +14,16 @@ package main
 // leaves the process.
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
+	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -532,4 +537,362 @@ func TestInspectTCP_ResolvableUnlistedNameIsRefused(t *testing.T) {
 	if dialed := rec.snapshot(); len(dialed) != 0 {
 		t.Fatalf("nothing may be dialed for an unlisted name, got %v", dialed)
 	}
+}
+
+// TestInspectAndForward_DialSemBoundsForwardAndReleasesAfterDial verifies that
+// inspectAndForward (for both :443 SNI and :80 Host) shares dialSem: peek does
+// not consume a slot, an in-flight dial occupies a slot and causes concurrent
+// excess dials to fail fast and close cleanly, and relay does not hold the slot.
+func TestInspectAndForward_DialSemBoundsForwardAndReleasesAfterDial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		port uint16
+		send func(net.Conn, string) error
+	}{
+		{
+			name: "https-443",
+			port: 443,
+			send: func(c net.Conn, host string) error {
+				tlsConn := tls.Client(c, &tls.Config{ServerName: host, InsecureSkipVerify: true})
+				_ = tlsConn.SetDeadline(time.Now().Add(200 * time.Millisecond))
+				err := tlsConn.Handshake()
+				_ = c.SetDeadline(time.Time{})
+				// Trigger ClientHello transmission; timeout is expected while upstream dial is paused.
+				if err != nil {
+					var netErr net.Error
+					if errors.As(err, &netErr) && netErr.Timeout() {
+						return nil
+					}
+				}
+				return err
+			},
+		},
+		{
+			name: "http-80",
+			port: 80,
+			send: func(c net.Conn, host string) error {
+				_, err := c.Write([]byte("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n"))
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const host = "allowed.example"
+			restore := maxInFlightUpstreamDials
+			maxInFlightUpstreamDials = 1
+			t.Cleanup(func() { maxInFlightUpstreamDials = restore })
+
+			names := newNameTable(map[string][]string{host: {"198.51.100.1"}})
+			entered := make(chan struct{}, 4)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+			var dialCalls atomic.Int32
+			var relayDone chan struct{}
+			var relayDoneMu sync.Mutex
+
+			cfg := testGvproxyConfig()
+			cfg.AllowNet = []string{host}
+			tap := startNetworkWithSeams(t, cfg, networkSeams{
+				resolve: names.resolve,
+				dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					n := dialCalls.Add(1)
+					if n == 1 {
+						entered <- struct{}{}
+						select {
+						case <-release:
+							c1, c2 := net.Pipe()
+							done := make(chan struct{})
+							relayDoneMu.Lock()
+							relayDone = done
+							relayDoneMu.Unlock()
+							go func() {
+								defer c2.Close()
+								defer close(done)
+								buf := make([]byte, 512)
+								_, _ = c2.Read(buf)
+								_, _ = c2.Write([]byte("relay-ok"))
+								// Keep upstream open while the next connection acquires dialSem.
+								_, _ = io.Copy(io.Discard, c2)
+							}()
+							return c1, nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					entered <- struct{}{}
+					c1, c2 := net.Pipe()
+					go func() {
+						defer c2.Close()
+						_, _ = io.Copy(io.Discard, c2)
+					}()
+					return c1, nil
+				},
+			})
+			guestDial := startGuestStack(t, tap, cfg)
+
+			// 1. Conn #1 stays idle in SNI/Host peek and must NOT consume dialSem.
+			peekConn, err := guestDial(unlistedIP, tc.port)
+			if err != nil {
+				t.Fatalf("peek guest dial: %v", err)
+			}
+			defer peekConn.Close()
+
+			// 2. Conn #2 sends SNI/Host and occupies the sole dialSem slot inside dial().
+			firstConn, err := guestDial(unlistedIP, tc.port)
+			if err != nil {
+				t.Fatalf("first guest dial: %v", err)
+			}
+			defer firstConn.Close()
+			if err := tc.send(firstConn, host); err != nil {
+				t.Fatalf("first send: %v", err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(forwardWindow):
+				t.Fatal("first inspect connection never entered upstream dial; peek may have held dialSem")
+			}
+
+			// 3. Conn #3 must be rejected quickly and closed without invoking dial().
+			thirdConn, err := guestDial(unlistedIP, tc.port)
+			if err != nil {
+				t.Fatalf("third guest dial: %v", err)
+			}
+			defer thirdConn.Close()
+			if tc.port == 80 {
+				if err := tc.send(thirdConn, host); err != nil {
+					t.Fatalf("third send: %v", err)
+				}
+			} else {
+				tlsConn := tls.Client(thirdConn, &tls.Config{ServerName: host, InsecureSkipVerify: true})
+				_ = tlsConn.SetDeadline(time.Now().Add(2 * time.Second))
+				if err := tlsConn.Handshake(); err == nil {
+					t.Fatal("expected rejected TLS connection to fail handshake")
+				}
+			}
+			_ = thirdConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			var one [1]byte
+			_, readErr := thirdConn.Read(one[:])
+			if readErr == nil {
+				t.Fatal("expected rejected connection to be closed")
+			}
+			var netErr net.Error
+			if errors.As(readErr, &netErr) && netErr.Timeout() {
+				t.Fatalf("rejected inspect connection hung until timeout: %v", readErr)
+			}
+			if got := dialCalls.Load(); got != 1 {
+				t.Fatalf("dial calls while saturated = %d, want 1", got)
+			}
+
+			// 4. Release conn #2's dial so it enters active relay; dialSem must be freed immediately.
+			releaseOnce.Do(func() { close(release) })
+			_ = firstConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, len("relay-ok"))
+			if _, err := io.ReadFull(firstConn, buf); err != nil {
+				t.Fatalf("first connection relay read: %v", err)
+			}
+			if string(buf) != "relay-ok" {
+				t.Fatalf("first connection relay payload = %q, want %q", string(buf), "relay-ok")
+			}
+
+			// 5. While conn #2 is still in relay, conn #4 acquires dialSem and dials upstream.
+			fourthConn, err := guestDial(unlistedIP, tc.port)
+			if err != nil {
+				t.Fatalf("fourth guest dial: %v", err)
+			}
+			defer fourthConn.Close()
+			if err := tc.send(fourthConn, host); err != nil {
+				t.Fatalf("fourth send: %v", err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(forwardWindow):
+				t.Fatal("fourth inspect connection could not dial while first was relaying; dialSem leaked")
+			}
+			if got := dialCalls.Load(); got < 2 {
+				t.Fatalf("dial calls after slot release = %d, want >= 2", got)
+			}
+
+			_ = firstConn.Close()
+			relayDoneMu.Lock()
+			done := relayDone
+			relayDoneMu.Unlock()
+			if done != nil {
+				select {
+				case <-done:
+				case <-time.After(forwardWindow):
+					t.Fatal("relay goroutine did not exit after closing guest connection")
+				}
+			}
+		})
+	}
+}
+
+// TestInspectAndForward_MitmUsesDialSemAndReleasesAfterDial verifies that MITM
+// connections do not hold dialSem during SNI peek or client TLS handshake, fail
+// fast with 502 when dialSem is saturated, and release dialSem immediately once
+// the upstream dial returns (before upstream TLS handshake or relay).
+func TestInspectAndForward_MitmUsesDialSemAndReleasesAfterDial(t *testing.T) {
+	const host = "secret.example"
+	restore := maxInFlightUpstreamDials
+	maxInFlightUpstreamDials = 1
+	t.Cleanup(func() { maxInFlightUpstreamDials = restore })
+
+	names := newNameTable(map[string][]string{host: {"198.51.100.1"}})
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	var dialCalls atomic.Int32
+	var blockFirst atomic.Bool
+	blockFirst.Store(true)
+	upstreamClientHello := make(chan struct{}, 1)
+	var helloDone chan struct{}
+	var helloDoneMu sync.Mutex
+	ca := newTestCA(t)
+
+	cfg := testGvproxyConfig()
+	cfg.AllowNet = []string{coveringCIDR}
+	tap := startNetworkWithSeams(t, cfg, networkSeams{
+		ca:            ca,
+		secretMatcher: NewSecretHostMatcher([]SecretConfig{{Name: "k", Hosts: []string{host}, Placeholder: "<S>", Headers: map[string]string{"Authorization": "Bearer {value}"}, Value: "v"}}),
+		resolve:       names.resolve,
+		dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			n := dialCalls.Add(1)
+			if blockFirst.Load() && n == 1 {
+				entered <- struct{}{}
+				select {
+				case <-release:
+					return nil, errors.New("released slot holder")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			if addr == "198.51.100.1:443" {
+				// Return a live pipe that waits for upstream TLS ClientHello so the
+				// test proves boundedDial has already returned and released dialSem
+				// before checking the next dial.
+				c1, c2 := net.Pipe()
+				done := make(chan struct{})
+				helloDoneMu.Lock()
+				helloDone = done
+				helloDoneMu.Unlock()
+				t.Cleanup(func() {
+					_ = c1.Close()
+					_ = c2.Close()
+					<-done
+				})
+				go func() {
+					defer close(done)
+					var buf [1]byte
+					if _, err := c2.Read(buf[:]); err == nil {
+						select {
+						case upstreamClientHello <- struct{}{}:
+						default:
+						}
+					}
+					_, _ = io.Copy(io.Discard, c2)
+				}()
+				return c1, nil
+			}
+			entered <- struct{}{}
+			return nil, errors.New("post-mitm dial completed")
+		},
+	})
+	guestDial := startGuestStack(t, tap, cfg)
+
+	// 1. Occupy the sole dialSem slot BEFORE opening the MITM connection.
+	holderErrCh := make(chan error, 1)
+	go func() {
+		c, dialErr := guestDial(unlistedIP, 8080)
+		if dialErr == nil {
+			_ = c.Close()
+		}
+		holderErrCh <- dialErr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(forwardWindow):
+		t.Fatal("slot-holder dial never entered")
+	}
+
+	// 2. While dialSem is occupied, open MITM conn and complete guest TLS handshake
+	// (proves SNI peek and client TLS handshake do NOT hold dialSem).
+	mitmRaw, err := guestDial(unlistedIP, 443)
+	if err != nil {
+		t.Fatalf("MITM guest dial while saturated: %v", err)
+	}
+	defer mitmRaw.Close()
+	_ = mitmRaw.SetDeadline(time.Now().Add(5 * time.Second))
+	mitmTLS := tls.Client(mitmRaw, &tls.Config{ServerName: host, InsecureSkipVerify: true})
+	if err := mitmTLS.Handshake(); err != nil {
+		t.Fatalf("MITM TLS handshake while saturated: %v", err)
+	}
+
+	// 3. Sending an HTTP request over MITM while dialSem is full must fail fast with 502.
+	req, _ := http.NewRequest("GET", "https://"+host+"/", nil)
+	if err := req.Write(mitmTLS); err != nil {
+		t.Fatalf("write MITM request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(mitmTLS), req)
+	if err != nil {
+		t.Fatalf("read MITM response while saturated: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("MITM status while saturated = %d, want %d", resp.StatusCode, http.StatusBadGateway)
+	}
+	if got := dialCalls.Load(); got != 1 {
+		t.Fatalf("dial calls while saturated = %d, want 1", got)
+	}
+
+	// 4. Release slot holder; next MITM request enters upstream dial and must
+	// have returned & released dialSem by the time upstream receives ClientHello.
+	blockFirst.Store(false)
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case holderErr := <-holderErrCh:
+		if holderErr == nil {
+			t.Fatal("expected slot holder to fail with RST after release")
+		}
+	case <-time.After(forwardWindow):
+		t.Fatal("slot holder did not exit after release")
+	}
+
+	req2, _ := http.NewRequest("GET", "https://"+host+"/after", nil)
+	if err := req2.Write(mitmTLS); err != nil {
+		t.Fatalf("write second MITM request: %v", err)
+	}
+	select {
+	case <-upstreamClientHello:
+	case <-time.After(forwardWindow):
+		t.Fatal("MITM upstream never received ClientHello after slot release")
+	}
+
+	// While MITM's upstream TLS handshake is stalled on the pipe, another dial acquires dialSem.
+	nextDial := make(chan struct{}, 1)
+	go func() {
+		c, dialErr := guestDial(unlistedIP, 8080)
+		if dialErr == nil {
+			_ = c.Close()
+		}
+		nextDial <- struct{}{}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(forwardWindow):
+		t.Fatal("subsequent dial blocked while MITM was post-dial; dialSem was not released when dial returned")
+	}
+	select {
+	case <-nextDial:
+	case <-time.After(forwardWindow):
+		t.Fatal("subsequent dial did not finish after entering dialer")
+	}
+	helloDoneMu.Lock()
+	if helloDone == nil {
+		t.Fatal("expected MITM upstream pipe goroutine to start")
+	}
+	helloDoneMu.Unlock()
 }

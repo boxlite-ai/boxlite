@@ -9,7 +9,8 @@ package main
 // the authorization input: a guest that edits /etc/hosts or hard-codes an
 // attacker's address while presenting an allowed SNI still lands on the real
 // host, and a destination whose address changes after the box started is
-// reached at whatever it resolves to now.
+// reached at its new address once the short positive DNS cache TTL expires
+// (dnsPositiveCacheTTL = 20s; errors and empty answers are never cached).
 //
 // Address-authorized flows retain the guest's pre-NAT policy address and
 // dial the translated address. Both paths enter the same transport boundary.
