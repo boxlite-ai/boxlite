@@ -57,6 +57,48 @@ fn package(source: &Path, destination: &Path) {
     fs::set_permissions(destination, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn package_client() -> (tempfile::TempDir, PathBuf, TcpListener, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let client = root.join("client");
+    package(&env::current_exe().unwrap(), &client);
+    package(
+        Path::new(env!("CARGO_BIN_EXE_boxlite-telemetry-upload")),
+        &root.join("boxlite-telemetry-upload"),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let state = if cfg!(target_os = "macos") {
+        root.join("Library/Application Support/BoxLite/telemetry")
+    } else {
+        root.join("boxlite/telemetry")
+    };
+    (tmp, root, listener, state)
+}
+
+fn child(root: &Path, listener: &TcpListener, test: &str) -> Command {
+    let mut cmd = Command::new(root.join("client"));
+    cmd.stdout(std::process::Stdio::null());
+    cmd.args(["--exact", test])
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_STATE_HOME", root)
+        .env("BOXLITE_TELEMETRY_INTERVAL", "1h")
+        .env(
+            "BOXLITE_TELEMETRY_URL",
+            format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
+        );
+    cmd
+}
+
+fn advance_deadline(state: &Path) {
+    let path = state.join("schedule.json");
+    let mut schedule: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    schedule["next"] = serde_json::json!(Utc::now() - chrono::Duration::seconds(1));
+    fs::write(path, serde_json::to_vec(&schedule).unwrap()).unwrap();
+}
+
 #[test]
 fn detached_upload() {
     if let Some(kind) = env::var_os("BOXLITE_TEST_USAGE_CHILD") {
@@ -72,36 +114,11 @@ fn detached_upload() {
         client.count(&["execution.start"]);
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    let client = root.join("client");
-    package(&env::current_exe().unwrap(), &client);
-    package(
-        Path::new(env!("CARGO_BIN_EXE_boxlite-telemetry-upload")),
-        &root.join("boxlite-telemetry-upload"),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let (_tmp, root, listener, state) = package_client();
     let launch = |kind: &str| {
-        let mut cmd = Command::new(&client);
-        cmd.stdout(std::process::Stdio::null());
-        cmd.args(["--exact", "detached_upload"])
-            .env_clear()
-            .env("HOME", &root)
-            .env("XDG_STATE_HOME", &root)
-            .env("BOXLITE_TEST_USAGE_CHILD", kind)
-            .env("BOXLITE_TELEMETRY_INTERVAL", "1h")
-            .env(
-                "BOXLITE_TELEMETRY_URL",
-                format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
-            );
+        let mut cmd = child(&root, &listener, "detached_upload");
+        cmd.env("BOXLITE_TEST_USAGE_CHILD", kind);
         cmd
-    };
-    let state = if cfg!(target_os = "macos") {
-        root.join("Library/Application Support/BoxLite/telemetry")
-    } else {
-        root.join("boxlite/telemetry")
     };
     assert!(
         launch("python")
@@ -136,10 +153,7 @@ fn detached_upload() {
 
     // Advance the persisted deadline without waiting an hour. The next client
     // observes all increments, including the user whose marker failed.
-    let path = state.join("schedule.json");
-    let mut schedule: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    schedule["next"] = serde_json::json!(Utc::now() - chrono::Duration::seconds(1));
-    fs::write(path, serde_json::to_vec(&schedule).unwrap()).unwrap();
+    advance_deadline(&state);
     assert!(launch("python").status().unwrap().success());
     let counts = receive(&listener, "204 No Content");
     assert!(counts.get("active_today").is_none());
@@ -184,4 +198,88 @@ fn detached_upload() {
     assert_eq!(rows[0]["day"], old.to_string());
     assert_eq!(rows[0]["counts"]["execution.start"], 102);
     until(|| (!old_dir.exists()).then_some(()));
+}
+
+// The URLs select telemetry dimensions. No box API requests leave this test.
+#[test]
+fn client_backend_matrix() {
+    const CLIENTS: [(Sdk, &str); 6] = [
+        (Sdk::Python, "python"),
+        (Sdk::Node, "node"),
+        (Sdk::Go, "go"),
+        (Sdk::Rust, "rust"),
+        (Sdk::C, "c"),
+        (Sdk::Cli, "cli"),
+    ];
+    const BACKENDS: [(Option<&str>, &str); 3] = [
+        (None, "local"),
+        (Some("http://localhost:8100"), "self_hosted"),
+        (Some("https://api.boxlite.ai"), "cloud"),
+    ];
+    if let Ok(index) = env::var("BOXLITE_MATRIX_CLIENT") {
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        let (sdk, _) = CLIENTS[index.parse::<usize>().unwrap()];
+        let first: usize = env::var("BOXLITE_MATRIX_FIRST").unwrap().parse().unwrap();
+        for offset in 0..BACKENDS.len() {
+            let (url, backend) = BACKENDS[(first + offset) % BACKENDS.len()];
+            Usage::new(&home.join(backend), sdk, url).count(&["box.create"]);
+        }
+        return;
+    }
+
+    for (first, (_, initial_backend)) in BACKENDS.iter().enumerate() {
+        let (_tmp, root, listener, state) = package_client();
+        let mut user = None;
+        for (i, (_, name)) in CLIENTS.iter().enumerate() {
+            assert!(
+                child(&root, &listener, "client_backend_matrix")
+                    .env("BOXLITE_MATRIX_CLIENT", i.to_string())
+                    .env("BOXLITE_MATRIX_FIRST", first.to_string())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let body = receive(&listener, "204 No Content");
+            let marker = &body["active_today"];
+            let expected_user = user.get_or_insert_with(|| body["installation_id"].clone());
+            assert!(expected_user.is_string());
+            assert_eq!(&body["installation_id"], expected_user);
+            assert_eq!(marker["backend"], *initial_backend);
+            assert_eq!(marker["sdk"].as_str().unwrap_or("cli"), *name);
+            assert_eq!(marker["source"], if *name == "cli" { "cli" } else { "sdk" });
+            assert_eq!(body["pending_days"], serde_json::json!([]));
+        }
+
+        advance_deadline(&state);
+        let mut sender = Command::new(root.join("boxlite-telemetry-upload"));
+        let mut upload = sender
+            .arg(root.join("local"))
+            .env_clear()
+            .env("HOME", &root)
+            .env("XDG_STATE_HOME", &root)
+            .env(
+                "BOXLITE_TELEMETRY_URL",
+                format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
+            )
+            .spawn()
+            .unwrap();
+        let body = receive(&listener, "204 No Content");
+        assert!(upload.wait().unwrap().success());
+        assert_eq!(body["installation_id"], user.unwrap());
+        assert!(body.get("active_today").is_none());
+        let rows = body["pending_days"].as_array().unwrap();
+        assert_eq!(rows.len(), CLIENTS.len() * BACKENDS.len());
+        for (_, name) in CLIENTS {
+            for (_, backend) in BACKENDS {
+                let row = rows
+                    .iter()
+                    .find(|row| {
+                        row["sdk"].as_str().unwrap_or("cli") == name && row["backend"] == backend
+                    })
+                    .expect("missing client/backend pair");
+                assert_eq!(row["counts"]["box.create"], 1);
+            }
+        }
+        assert!(listener.accept().is_err());
+    }
 }
