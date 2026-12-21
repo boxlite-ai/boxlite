@@ -34,6 +34,8 @@ const TYPEORM_CACHE_KEY_PREFIX = 'typeorm:'
 // expires with the cache TTL.
 const REDIS_DEADLINE_MS = 1000
 
+class RedisDeadlineExceeded extends Error {}
+
 export type ExecAdmissionSnapshot = Pick<
   Box,
   | 'id'
@@ -324,13 +326,14 @@ export class BoxLookupCacheInvalidationService {
     // command instead of N — what a saturated Redis queue actually feels. Redis
     // Cluster rejects it with CROSSSLOT when the keys hash to different slots:
     // the first such failure latches this instance back onto one DEL per key for
-    // the process lifetime, and every other failure just re-issues per key (DEL
-    // is idempotent), which also restores the per-key failure accounting below.
+    // the process lifetime. Other Redis errors permit an idempotent per-key
+    // retry while time remains.
     const keys = cacheIds.map((cacheId) => `${TYPEORM_CACHE_KEY_PREFIX}${cacheId}`)
     // Both attempts share one deadline: against a connected-but-silent Redis
     // the multi-key DEL can burn the whole budget, and a fresh budget for the
     // per-key fallback would double the wait this caller pays.
     const deadline = Date.now() + REDIS_DEADLINE_MS
+    let timedOut = false
     if (keys.length > 1 && this.multiKeyDelSupported) {
       try {
         const deleted = await this.bounded(this.redis.del(...keys), 'Box lookup cache invalidation DEL', deadline)
@@ -339,14 +342,15 @@ export class BoxLookupCacheInvalidationService {
           return
         }
       } catch (error) {
+        timedOut = error instanceof RedisDeadlineExceeded
         if (error instanceof Error && /crossslot|split keyspace/i.test(error.message)) {
           this.multiKeyDelSupported = false
           this.logger.warn('multi-key DEL rejected by the server; latching per-key DEL for the process lifetime')
         }
       }
     }
-    // bounded() limits the wait, but calling exec() already sends the batch.
-    if (Date.now() >= deadline) {
+    // The timer can win before the wall clock reaches the deadline. Calling exec() would send a second batch.
+    if (timedOut || Date.now() >= deadline) {
       this.logger.warn(`${failureMessage}: Box lookup cache invalidation deadline expired before per-key DEL`)
       return
     }
@@ -397,7 +401,10 @@ export class BoxLookupCacheInvalidationService {
   ): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${description} timed out`)), Math.max(deadlineAt - Date.now(), 0))
+      timer = setTimeout(
+        () => reject(new RedisDeadlineExceeded(`${description} timed out`)),
+        Math.max(deadlineAt - Date.now(), 0),
+      )
     })
     operation.catch(() => undefined)
     return Promise.race([operation, deadline]).finally(() => clearTimeout(timer))

@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 /*
  * Copyright 2026 BoxLite AI
  * SPDX-License-Identifier: AGPL-3.0
@@ -268,6 +269,56 @@ describe('BoxLookupCacheInvalidationService', () => {
     await new Promise((resolve) => setImmediate(resolve))
 
     expect(redisDel).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries a Redis error with the local timeout message while time remains', async () => {
+    const { service, redisDel, exec } = makeService()
+    redisDel.mockRejectedValueOnce(new Error('Box lookup cache invalidation DEL timed out'))
+
+    await service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+    expect(exec).toHaveBeenCalledTimes(1)
+    await service.invalidateAndWait({ id: 'box-2', organizationId: 'org-1', name: 'name-2' })
+    expect(redisDel).toHaveBeenCalledTimes(2)
+    expect(exec).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears the timeout when the multi-key delete succeeds first', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, redis, redisDel } = makeService()
+      const pending = Promise.withResolvers<number>()
+      redisDel.mockReturnValueOnce(pending.promise)
+      const settled = service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+      expect(jest.getTimerCount()).toBe(1)
+
+      pending.resolve(1)
+      await settled
+      expect(jest.getTimerCount()).toBe(0)
+      expect(redis.pipeline).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('ignores a late Redis rejection after timeout even if the wall clock lags by a millisecond', async () => {
+    jest.useFakeTimers({ now: 1_000 })
+    try {
+      const { service, redis, redisDel } = makeService()
+      const pending = Promise.withResolvers<number>()
+      redisDel.mockReturnValueOnce(pending.promise)
+      const settled = service.invalidateAndWait({ id: 'box-1', organizationId: 'org-1', name: 'name-1' })
+
+      jest.setSystemTime(999)
+      await jest.advanceTimersByTimeAsync(1_000)
+      await settled
+      pending.reject(new Error('late Redis failure'))
+      // Give unhandled rejections a turn to surface in Jest before the test completes.
+      await jest.advanceTimersByTimeAsync(0)
+      expect(redisDel).toHaveBeenCalledTimes(1)
+      expect(redis.pipeline).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('does not send a fallback pipeline when the multi-key DEL exhausts the deadline', async () => {
