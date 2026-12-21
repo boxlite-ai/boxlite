@@ -831,3 +831,23 @@ async fn stopped_stop_kills_verified_live_checkpoint_shim_and_cleans_checkpoint(
 
     let _ = child.wait();
 }
+
+#[test]
+fn recovery_keeps_remove_on_stop_paused_box_with_unverified_live_pid() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (mut cfg, mut state, layout) = staged_checkpoint(&runtime);
+    cfg.options.auto_delete = Some(0);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    // No shim.pid file on disk.
+    runtime.box_manager.add_box(&cfg, &state).unwrap();
+
+    runtime.recover_boxes().unwrap();
+    assert!(crate::util::is_process_alive(pid));
+    assert!(runtime.box_manager.box_by_id(&cfg.id).unwrap().is_some());
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+}

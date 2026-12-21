@@ -242,10 +242,6 @@ pub(crate) struct RunningDisks {
     record: PidRecord,
 }
 
-#[allow(
-    dead_code,
-    reason = "verified on restore commit and checkpoint capture"
-)]
 impl RunningDisks {
     pub(crate) fn verify(&self, layout: &BoxFilesystemLayout) -> BoxliteResult<()> {
         let current = PidFileReader::at(layout.pid_file_path())
