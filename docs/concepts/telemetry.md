@@ -144,3 +144,85 @@ Disk writes and network requests proceed independently. Each batch gets one writ
 Normal shutdown waits up to **100 ms total** for both, including any requests already in flight.
 A full queue, a forced exit or an unconfirmed upload combined with a failed write can leave gaps.
 Use local audit records when a complete history is required.
+
+## Usage protocol v4
+
+The replacement protocol uses a separate endpoint, `POST /v1/sdk-usage`.
+The existing event sender and its 202 receipt are incompatible with this
+contract. Do not redirect old queues to the new endpoint.
+
+```text
+successful public call ──► daily counts ──► periodic snapshot ─┐
+first active call ───────► active_today + older backlog ─────┼─► 204 after commit
+Box lifecycle ───────────► sampled events ───────────────────┘
+```
+
+The [feature registry](../../src/boxlite/src/telemetry/usage/features.tsv)
+assigns each client feature a permanent one-based line number. Append new
+rows only.
+
+A activates daily usage, Q counts a query, and O counts an explicit
+option of a successful call. Registering a key does not enable collection.
+
+A system user shares one random UUID across backends. Each of CLI, Python,
+Node.js, Go, Rust and C can send one first-use marker per UTC day. A Go call
+through C belongs to Go.
+
+CLI uses `source=cli` and `cli_version`, omitting
+SDK fields. The service counts distinct UUIDs in each requested dimension.
+The following example combines Python Cloud activity with earlier local use.
+
+```json
+{
+  "v": 4,
+  "installation_id": "919b7c32fa584bfeb3ed90f5cf3f07ee",
+  "active_today": {
+    "day": "2026-12-26",
+    "source": "sdk", "sdk": "python", "sdk_version": "0.17",
+    "runtime_version": "0.17", "backend": "cloud", "ci": "no"
+  },
+  "pending_days": [
+    {
+      "day": "2026-12-22",
+      "series_id": "bc7896a249eb413993deb4535af0e5fc",
+      "source": "sdk", "sdk": "python", "sdk_version": "0.17",
+      "runtime_version": "0.17", "backend": "local", "ci": "no",
+      "counts": {
+        "box.create": 1, "opt.create.bind": 1,
+        "execution.start": 5, "opt.exec.async": 5,
+        "file.upload": 1, "snapshot.create": 1,
+        "sdk.codebox.run_script": 2, "box.list": 3
+      }
+    }
+  ],
+  "events": [
+    {
+      "event_id": "0c4ef770-74c3-418a-b33f-c08a48c54d82",
+      "event": "box.exec",
+      "timestamp": "2026-12-22T12:05:00.000Z",
+      "source": "sdk", "sdk": "python", "sdk_version": "0.17",
+      "runtime_version": "0.17", "backend": "local", "ci": "no",
+      "box_ref": "3c6c0bc4-8ddd-419a-966d-850a7e836dda",
+      "success": true
+    }
+  ]
+}
+```
+
+Periodic uploads omit `active_today`. A series belongs to one day and set
+of dimensions. Merge cumulative counts by maximum per UUID, day, series and
+key.
+
+Historical A counts can recover a missed active day. Events never
+activate a user. Deduplicate them by UUID and event ID.
+
+Only box.create, box.start, box.exec, box.exec.completed, box.stop,
+box.remove, box.snapshot.create and box.clone can produce traces.
+Limit the uncompressed UTF-8 events array including punctuation to
+4,194,304 bytes.
+
+Sample whole Box groups within a snapshot using random
+local references. Omit oversized groups. Count successful calls regardless
+of sampling.
+
+Never send resource IDs, arguments, file contents or credentials.
