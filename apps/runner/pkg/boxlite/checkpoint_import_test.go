@@ -24,9 +24,9 @@ func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
 	source := []byte(`{"version":6,"image":"example/app:old","container_disk_checksum":"original","future":"keep","box_options":{"rootfs":{"Image":"example/app:old"},"cpus":1.5,"env":[["APP_MODE","captured"],["BOXLITE_BOX_ID","source"],["BOXLITE_TRACEPARENT","old"]]}}`)
 	image := "example/app:old@sha256:" + strings.Repeat("a", 64)
 	env := map[string]string{"BOXLITE_BOX_ID": "target", "BOXLITE_ORGANIZATION_ID": "org"}
-	var prep checkpointImport
+	var client Client
 	artifact := checkpoint.Artifact{PinnedImage: image}
-	data, err := prep.rewriteManifest(source, artifact, env)
+	data, err := client.checkpointImportManifest(source, artifact, env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,34 +55,27 @@ func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
 		t.Fatalf("source identity survived: %#v", variables)
 	}
 	for _, candidate := range []map[string]string{{}, {"BOXLITE_BOX_ID": "target", "USER_CONFIG": "override"}, {"BOXLITE_BOX_ID": "target\x00invalid"}} {
-		if _, err := prep.rewriteManifest(source, artifact, candidate); err == nil {
+		if _, err := client.checkpointImportManifest(source, artifact, candidate); err == nil {
 			t.Fatal("invalid platform environment accepted")
 		}
 	}
 	for _, data := range [][]byte{[]byte("{"), []byte(`{"box_options":null}`), []byte(`{"box_options":{"env":false}}`)} {
-		if _, err := prep.rewriteManifest(data, artifact, env); err == nil {
+		if _, err := client.checkpointImportManifest(data, artifact, env); err == nil {
 			t.Fatal("uneditable manifest accepted")
 		}
 	}
-	if _, err := prep.rewriteManifest(source, checkpoint.Artifact{PinnedImage: "example/app:moved"}, env); err == nil {
+	if _, err := client.checkpointImportManifest(source, checkpoint.Artifact{PinnedImage: "example/app:moved"}, env); err == nil {
 		t.Fatal("mutable image accepted")
 	}
 }
 
-func installMigrationCodex(t *testing.T, root string) string {
+func installMigrationCodex(t *testing.T, root string) {
 	t.Helper()
-	dir := filepath.Join(root, codexTarget)
-	release := filepath.Join(dir, codexRelease+"-"+strings.Repeat("a", 64))
-	writeAgentFixture(t, release, codexFiles...)
-	if err := os.Symlink(release, filepath.Join(dir, "current")); err != nil {
-		t.Fatal(err)
-	}
-	return release
+	writeAgentFixture(t, filepath.Join(root, codexTarget), "bin/codex")
 }
 
 func TestMigrationAgentMount(t *testing.T) {
 	client := &Client{testAgentRoot: t.TempDir()}
-	prep := checkpointImport{client: client}
 	env := map[string]string{"BOXLITE_BOX_ID": "target"}
 	artifact := checkpoint.Artifact{SourceNativeID: "source", PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}
 	old := filepath.Join(client.testAgentRoot, agentTarget, ".bundles", strings.Repeat("b", 64))
@@ -95,14 +88,14 @@ func TestMigrationAgentMount(t *testing.T) {
 	}
 	data := manifest("["+mount+"]", "[]")
 	t.Run("unprovisioned destination", func(t *testing.T) {
-		if _, err := prep.rewriteManifest(data, artifact, env); err == nil {
-			t.Fatal("accepted migration without a destination bundle")
+		if _, err := client.checkpointImportManifest(data, artifact, env); err == nil {
+			t.Fatal("accepted migration without a destination Agent installation")
 		}
 	})
 	installOpenCodeFixture(t, client.testAgentRoot)
 	t.Run("missing Codex", func(t *testing.T) {
-		if _, err := prep.rewriteManifest(data, artifact, env); err == nil {
-			t.Fatal("accepted an incomplete destination agent bundle")
+		if _, err := client.checkpointImportManifest(data, artifact, env); err == nil {
+			t.Fatal("accepted an incomplete destination Agent installation")
 		}
 	})
 	installMigrationCodex(t, client.testAgentRoot)
@@ -111,23 +104,14 @@ func TestMigrationAgentMount(t *testing.T) {
 	codex, openCode := bind(codexDir, codexTarget), bind(openCodeDir, openCodeTarget)
 	pair := func(a, b string) []byte { return manifest("["+a+","+b+"]", "[]") }
 	split := pair(codex, openCode)
-	t.Run("local bundle only for migration", func(t *testing.T) {
+	t.Run("migration requires the destination directory", func(t *testing.T) {
 		plan, err := client.planAgentMounts(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, tc := range []struct {
-			input          []byte
-			nativeID, want string
-		}{
-			{data, "source", plan.bundle},
-			{data, "", old},
-			{split, "source", plan.bundle},
-			{pair(openCode, codex), "source", plan.bundle},
-		} {
-			rec := artifact
-			rec.SourceNativeID = tc.nativeID
-			out, err := prep.rewriteManifest(tc.input, rec, env)
+		direct := manifest("["+bind(plan.source, agentTarget)+"]", "[]")
+		for _, input := range [][]byte{direct, data, split, pair(openCode, codex)} {
+			out, err := client.checkpointImportManifest(input, artifact, env)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -144,21 +128,21 @@ func TestMigrationAgentMount(t *testing.T) {
 				t.Fatal(err)
 			}
 			v := parsed.Options.Volumes
-			if len(v) != 1 || v[0].Host != tc.want || v[0].Guest != agentTarget || !v[0].ReadOnly {
-				t.Fatalf("got %+v, want read-only mount from %s", v, tc.want)
+			if len(v) != 1 || v[0].Host != plan.source || v[0].Guest != agentTarget || !v[0].ReadOnly {
+				t.Fatalf("got %+v, want read-only mount from %s", v, plan.source)
 			}
 		}
 	})
 	t.Run("ordinary checkpoint keeps separate mounts", func(t *testing.T) {
 		rec := artifact
 		rec.SourceNativeID = ""
-		plain := checkpointImport{client: client}
-		out, err := plain.rewriteManifest(split, rec, env)
-		if err != nil || !bytes.Contains(out, []byte("["+codex+","+openCode+"]")) || plain.agents.codex != "" {
+		out, err := client.checkpointImportManifest(split, rec, env)
+		if err != nil || !bytes.Contains(out, []byte("["+codex+","+openCode+"]")) {
 			t.Fatalf("rewrote ordinary checkpoint mounts: %s, %v", out, err)
 		}
 	})
 	for name, input := range map[string][]byte{
+		"writable direct":   bytes.Replace(manifest("["+bind(filepath.Join(client.testAgentRoot, agentTarget), agentTarget)+"]", "[]"), []byte("true"), []byte("false"), 1),
 		"only Codex":        manifest("["+codex+"]", "[]"),
 		"duplicate tool":    pair(openCode, openCode),
 		"mixed layouts":     pair(mount, openCode),
@@ -182,7 +166,7 @@ func TestMigrationAgentMount(t *testing.T) {
 		"bad mounts":        manifest("[]", `{}`),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := prep.rewriteManifest(input, artifact, env); err == nil {
+			if _, err := client.checkpointImportManifest(input, artifact, env); err == nil {
 				t.Fatal("accepted unsupported migration mount")
 			}
 		})

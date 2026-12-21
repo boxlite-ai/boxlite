@@ -62,14 +62,19 @@ func (c *Client) migrationRequiresAgents(ctx context.Context, native string) (bo
 		return false, err
 	}
 	defer box.Close()
+	binds, err := c.exportedMigrationBinds(ctx, box)
+	return len(binds) > 0, err
+}
+
+func (c *Client) exportedMigrationBinds(ctx context.Context, box *boxlite.Box) ([]migrationBind, error) {
 	options, err := box.Mount().RunnerExportMounts(ctx)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if options["volumes"] == nil || options["mounts"] == nil {
-		return false, fmt.Errorf("missing export mount configuration")
+		return nil, fmt.Errorf("missing export mount configuration")
 	}
-	return c.checkMigrationMounts(options)
+	return c.migrationBinds(options)
 }
 
 func (c *Client) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {

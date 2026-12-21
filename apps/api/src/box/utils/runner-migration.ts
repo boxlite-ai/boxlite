@@ -42,7 +42,7 @@ export function exportBlockReason(box: Box, source: Runner, prefix?: string): st
 export const MOUNT_BLOCK = 'Unsupported source mounts for migration'
 export const IMAGE_BLOCK = 'Cannot pin the original image digest for migration'
 const AGENT_CHECK = 'Checking destination Agent tools for migration'
-const AGENT_BLOCK = 'Destination Agent tools or Codex receipt storage unavailable. Waiting to retry'
+const AGENT_BLOCK = 'Destination Agent tools unavailable. Waiting to retry'
 
 export type SourceCheck = 'checking' | 'blocked' | 'mounts' | 'ready' | 'failed' | { agentsFor: string }
 

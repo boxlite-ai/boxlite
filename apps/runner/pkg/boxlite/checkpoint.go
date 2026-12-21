@@ -131,18 +131,7 @@ func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.Tar
 		}
 	}
 
-	if err := c.reclaimMigrationDirectory(ctx, id); err != nil {
-		return err
-	}
-	return c.removeMigrationReceipt(id)
-}
-
-func (c *Client) removeMigrationReceipt(id string) error {
-	root, _ := c.agentRoot()
-	if err := os.Remove(codexReceipt(root, id)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove migration Codex receipt: %w", err)
-	}
-	return nil
+	return c.reclaimMigrationDirectory(ctx, id)
 }
 
 func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
@@ -191,18 +180,10 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string
 		if info.Name != target || bx.ID() != info.ID || !bx.RunnerMatchesRestore(key) {
 			return nil, fmt.Errorf("cannot verify checkpoint candidate %s for this restore", info.ID)
 		}
-	}
-	if key != "" && n.migration {
-		mounted, err := n.client.migrationRequiresAgents(ctx, info.ID)
-		if err != nil {
-			return nil, err
-		}
-		if mounted != n.requiresAgents {
-			return nil, fmt.Errorf("migration candidate mounts differ from the archive")
-		}
-		root, owner := n.client.agentRoot()
-		if mounted && !hasCodexReceipt(root, owner, info.ID) {
-			return nil, fmt.Errorf("unpublished migration candidate lacks a verified agent bind")
+		if n.migration {
+			if err := n.verifyMigrationCandidate(ctx, bx); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &checkpoint.NativeBox{ID: info.ID, State: string(info.State), PID: info.PID}, nil
@@ -215,6 +196,29 @@ func (c *Client) unpublishedCheckpoint(ctx context.Context, lease *checkpoint.Ta
 	}
 	backend := nativeCheckpointRecovery{client: c, target: req.Target}
 	return backend.Lookup(ctx, req.CandidateName(), req.RestoreKey())
+}
+
+// A source can have an older layout. An interrupted import must already
+// point at the destination directory before replay can publish it.
+func (n nativeCheckpointRecovery) verifyMigrationCandidate(ctx context.Context, bx *boxlite.Box) error {
+	binds, err := n.client.exportedMigrationBinds(ctx, bx)
+	if err != nil {
+		return err
+	}
+	if (len(binds) > 0) != n.requiresAgents {
+		return fmt.Errorf("migration candidate mounts differ from the archive")
+	}
+	if !n.requiresAgents {
+		return nil
+	}
+	plan, err := n.client.prepareMigrationAgents()
+	if err != nil {
+		return err
+	}
+	if len(binds) != 1 || binds[0].Host != plan.source {
+		return fmt.Errorf("migration candidate does not use the destination Agent directory")
+	}
+	return nil
 }
 
 func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) error {
@@ -245,10 +249,5 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 		return "", err
 	}
 	defer bx.Close()
-	if m := prep.agents; m.codex != "" {
-		if err := recordCodexMount(m.root, bx.ID(), m.codex); err != nil {
-			return "", fmt.Errorf("record migration Codex bind: %w", err)
-		}
-	}
 	return bx.ID(), nil
 }

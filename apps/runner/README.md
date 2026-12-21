@@ -1489,45 +1489,46 @@ same mount fields as the importer. Host paths stay local.
 
 `checkpoint-migration` advertises protocol support. For Agent mounts an
 `IMPORT_BOX` probe with `checkAgentsFor` names the source check or export job.
-It prepares the local read-only bundle, tests Codex receipt storage and
-returns `agentsReady`. It downloads no disk and authorizes no Box.
+The destination checks its managed Agent directory, including the Codex
+and OpenCode subdirectories, before returning `agentsReady`. This probe
+downloads no disk and authorizes no Box.
 
 After stop, `EXPORT_BOX` validates the actual source again before capture.
 Its receipt includes the source native ID and sets `requiresAgents` when
-the destination must prepare a bundle.
+the destination must supply the Agent directory.
 
 `IMPORT_BOX` uses
 the checkpoint restore journal in create mode and returns the operation ID,
 sequence and target native ID. Both jobs require the `checkpoint-migration`
 poll capability.
 
-Provision both OpenCode and Codex on the destination. Drain imports recognize
-the read-only `/opt/boxlite/agents` bundle and one older layout with two
-separate read-only mounts under that directory, in either order.
+Provision both OpenCode and Codex on the destination. Drain accepts the
+direct read-only bind of `/opt/boxlite/agents` and older read-only snapshots
+under `.bundles/<64 lowercase hex digits>`. The other supported layout
+uses both of the following read-only local mounts, in either order.
 
 | Host path relative to `/opt/boxlite/agents/` | Guest directory under the same root |
 | --- | --- |
 | `codex/0.177.4/linux-amd64-<64 lowercase hex digits>` | `codex` |
 | `opencode/2.2.2/linux-amd64` | `opencode` |
 
-The pair must be complete and contain only local mounts. Both layouts map
-to one read-only bundle built from the destination's verified releases.
-The guest keeps both tool paths. This rewrite applies only during migration
-and does not update previously imported Boxes or user checkpoints.
+All three layouts use a single read-only bind from the destination's
+`/opt/boxlite/agents` to the same guest path. Only the import copy changes.
+An ordinary disk checkpoint can rebind a snapshot, but keeps separate
+mounts unchanged. Keep old source paths available to Boxes that still
+reference them locally.
 
 ```text
-Verify local releases → rewrite the bind → import → record the native ID → publish
+Check the installation → bind the local directory → import → verify → publish
 ```
 
-An invalid mount or missing tool blocks import. A Box without an Agent mount
-keeps its disk configuration and receives no Codex receipt. A retry cannot
-authorize an unpublished candidate from its name alone. Source cleanup and
-rollback remove the receipt for the discarded native ID.
+A retry checks the operation key, native ID and saved mount configuration
+before publishing an interrupted import. An Agent candidate must already
+use the destination directory and pass the installation checks again.
+Boxes without Agent mounts skip those checks.
 
-After an interruption, only the same operation in the importing phase may
-resume an unpublished candidate. The native name and effective mount
-requirements must match. An Agent candidate still needs a valid Codex receipt.
-A candidate without mounts needs none.
+Cleanup removes only the verified native disk. The shared Agent directory
+stays available for other Boxes.
 
 If runtime removal leaves a disk directory, cleanup retries against the
 captured native ID. A different Box reusing the name keeps its own disk.
