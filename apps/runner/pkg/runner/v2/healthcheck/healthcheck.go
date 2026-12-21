@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -194,14 +195,24 @@ func (s *Service) sendHealthcheck(ctx context.Context) error {
 
 	req := s.client.RunnersAPI.RunnerHealthcheck(reqCtx).RunnerHealthcheck(*healthcheck)
 	payload, resp, err := req.Execute()
+	if hErr := s.handleHealthcheckOutcome(reqCtx, payload, resp, err); hErr != nil {
+		return hErr
+	}
+
+	s.log.DebugContext(reqCtx, "Healthcheck sent successfully")
+	return nil
+}
+
+// handleHealthcheckOutcome applies the response to runner-side learning: the
+// curated handback cache. A 2xx answer whose body does not decode (a
+// truncated or non-JSON body, such as a gateway error page) is tolerated —
+// the health was already recorded server-side, and failing every tick against
+// such a deployment would only add noise. An empty body decodes cleanly to no
+// payload and skips the tolerance branch entirely.
+func (s *Service) handleHealthcheckOutcome(ctx context.Context, payload *apiclient.RunnerHealthcheckResponse, resp *http.Response, err error) error {
 	if err != nil {
-		// A 2xx answer whose body does not decode (a truncated or non-JSON
-		// body, such as a gateway error page) still means the health was
-		// recorded server-side, so treat the tick as success without refs
-		// instead of failing every tick against such a deployment. An empty
-		// body decodes cleanly to no payload and skips this branch entirely.
 		if resp != nil && resp.StatusCode < 300 {
-			s.log.DebugContext(reqCtx, "Healthcheck response carried no parseable curated image list", "status", resp.StatusCode)
+			s.log.DebugContext(ctx, "Healthcheck response carried no parseable curated image list", "status", resp.StatusCode)
 			return nil
 		}
 		return err
@@ -218,12 +229,10 @@ func (s *Service) sendHealthcheck(ctx context.Context) error {
 			// The list is what startup prewarm consumes, and a rotation that
 			// never surfaces is undiagnosable from the runner side; per-tick
 			// echoes of an unchanged list stay at Debug below.
-			s.log.InfoContext(reqCtx, "Curated image list updated", "refs", len(payload.CuratedImageRefs))
+			s.log.InfoContext(ctx, "Curated image list updated", "refs", len(payload.CuratedImageRefs))
 		}
-		s.log.DebugContext(reqCtx, "Learned curated image list", "refs", len(payload.CuratedImageRefs))
+		s.log.DebugContext(ctx, "Learned curated image list", "refs", len(payload.CuratedImageRefs))
 	}
-
-	s.log.DebugContext(reqCtx, "Healthcheck sent successfully")
 	return nil
 }
 
