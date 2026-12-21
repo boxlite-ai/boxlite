@@ -57,6 +57,7 @@ def test_vmm_rejects_invalid_values(invalid):
 def test_simplebox_forwards_advanced_vmm():
     box = SimpleBox(
         image="alpine:latest",
+        runtime=object(),
         advanced=AdvancedBoxOptions(vmm="native"),
     )
     assert box._box_options.advanced.vmm == "native"

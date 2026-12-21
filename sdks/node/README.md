@@ -178,7 +178,7 @@ mount, preserving open descriptors, and fails with code `not_found` for an absen
 The four states are described in the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount).
 
 `SimpleBox.mount` forwards to its existing Box and throws before that Box exists.
-For REST, enable the feature on the server; source paths and managed volumes refer to that server's filesystem and local volume store.
+For REST on a Linux x86_64 server, source paths and managed volumes refer to that server's filesystem and local volume store.
 Mount methods take no `AbortSignal`; abandoning a Promise only stops waiting, so inspect with
 `get` or `list` before retrying.
 

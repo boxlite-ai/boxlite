@@ -300,7 +300,7 @@ The four states are described in the [CLI reference](../../docs/reference/cli/RE
 `SyncBox.mount` provides the same calls without `await`; construct its runtime with
 `SyncBoxlite(Options(), experimental_features=...)`. `SimpleBox.mount` and `SyncSimpleBox.mount`
 forward to their existing Box and raise `RuntimeError` before that Box exists.
-For REST, enable the feature on the server; source paths and managed volumes refer to that server's filesystem and local volume store.
+For REST on a Linux x86_64 server, source paths and managed volumes refer to that server's filesystem and local volume store.
 Cancelling an await only stops waiting, so inspect with `get` or `list` before retrying.
 
 ### Remote BoxLite server (REST)
