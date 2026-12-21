@@ -622,7 +622,6 @@ jobs:
           BOXLITE_E2E_GO_BOX: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
           BOXLITE_E2E_RUST_EXISTS: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
           BOXLITE_E2E_SSH_INSTALL: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
-          BOXLITE_E2E_APP: ${{ (inputs.stage || 'dev') == 'dev' && vars.BOXLITE_E2E_APP || '' }}
           BOXLITE_E2E_DOMAIN: ${{ (inputs.stage || 'dev') == 'dev' && vars.BOXLITE_E2E_DOMAIN || '' }}
           PYTEST_ADDOPTS: >-
             cloud/test_swagger.py

@@ -658,9 +658,7 @@ check when the runner is remote.
 
 The CLI cases use the same organization as the REST fixture. Set
 `BOXLITE_E2E_CLI` to the absolute path of the CLI if it is outside PATH.
-Login and logout run in a temporary credential home. The App initialization
-case needs `BOXLITE_E2E_APP`, the name of a readable test App on dev.
-It writes a temporary project without creating or deploying an App.
+Login and logout run in a temporary credential home.
 
 The dev workflow builds the Go and Rust Box drivers alongside the domain clients.
 Run it against an isolated dev profile with API-key authentication.

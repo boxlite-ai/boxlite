@@ -304,6 +304,7 @@ def test_cli_ssh_install_and_login(ssh_box, cli, keys, ssh_env):
     config.parent.mkdir(mode=0o700)
     original = "Host unrelated\n  HostName reserved.invalid\n"
     config.write_text(original)
+    config.chmod(0o600)
     subprocess.run(
         [cli, "ssh", ssh_box.id, "--install-ssh-config", "--alias", alias],
         env=env, capture_output=True, check=True, timeout=STEP_TIMEOUT,

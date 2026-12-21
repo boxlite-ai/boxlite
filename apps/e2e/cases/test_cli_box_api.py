@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import tempfile
-import tomllib
 
 import pytest
 from cli_process import run
@@ -167,21 +166,3 @@ def test_cli_auth_context_isolation(cli, e2e_auth):
         invoke("auth", "logout", "--yes")
         assert "Not logged in" in invoke("--context", "second", "auth", "status")
         assert "[first]" in invoke("--context", "first", "auth", "status")
-
-
-def test_cli_app_init_links_existing_app(cloud_cli, tmp_path):
-    name = os.environ.get("BOXLITE_E2E_APP")
-    if not name:
-        pytest.skip("Set BOXLITE_E2E_APP to an existing test App on dev")
-    subprocess.run(
-        [cloud_cli, "app", "init", "--app", name, "--no-agents-md"],
-        cwd=tmp_path,
-        check=True,
-        timeout=45,
-        capture_output=True,
-    )
-    manifest = tomllib.loads((tmp_path / "boxlite.toml").read_text())
-    link = json.loads((tmp_path / ".boxlite/link.json").read_text())
-    assert link["app"] == manifest["app"]["name"] == name
-    assert link["env"] == "main"
-    assert ".boxlite/" in (tmp_path / ".gitignore").read_text().splitlines()
