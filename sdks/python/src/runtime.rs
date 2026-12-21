@@ -65,7 +65,7 @@ impl PyBoxlite {
     ///     runtime = boxlite.Boxlite.rest(opts)
     #[staticmethod]
     fn rest(options: PyBoxliteRestOptions) -> PyResult<Self> {
-        let runtime = BoxliteRuntime::rest(options.into()).map_err(map_err)?;
+        let runtime = BoxliteRuntime::rest_for(options.into(), Sdk::Python).map_err(map_err)?;
         Ok(Self {
             runtime: Arc::new(runtime),
         })
