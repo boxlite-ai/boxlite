@@ -5096,12 +5096,12 @@ components:
         memory_bytes:
           type: [integer, "null"]
           description: Guest memory usage in bytes (MemTotal - MemAvailable from /proc/meminfo); null when guest metrics are unavailable
+        memory_total_bytes:
+          type: [integer, "null"]
+          description: Guest total memory in bytes (MemTotal from /proc/meminfo); null when guest metrics are unavailable
         disk_used_bytes:
           type: [integer, "null"]
           description: Container root disk usage in bytes (Disk rootfs strategy only); null for non-Disk strategies or legacy guests
-        disk_available_bytes:
-          type: [integer, "null"]
-          description: Container root disk available bytes for unprivileged users (Disk rootfs strategy only); null for non-Disk strategies or legacy guests
         disk_total_bytes:
           type: [integer, "null"]
           description: Container root disk total capacity in bytes (Disk rootfs strategy only); null for non-Disk strategies or legacy guests

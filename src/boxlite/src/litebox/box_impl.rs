@@ -886,6 +886,13 @@ impl BoxImpl {
         handler.capture_memory_checkpoint(dest_dir)
     }
 
+    /// Drop any retained CPU baseline so the next metrics read establishes a fresh window.
+    pub(super) fn reset_cpu_baseline(&self) {
+        if let Some(live) = self.live.get() {
+            *live.cpu_baseline.lock() = None;
+        }
+    }
+
     pub(crate) async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
         // Check if box is stopped before proceeding (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
@@ -946,8 +953,8 @@ impl BoxImpl {
                 cores,
             );
             sample.memory_bytes = gm.memory_used_bytes;
+            sample.memory_total_bytes = gm.memory_total_bytes;
             sample.disk_used_bytes = gm.disk_used_bytes;
-            sample.disk_available_bytes = gm.disk_available_bytes;
             sample.disk_total_bytes = gm.disk_total_bytes;
         }
         if let Some(net) = net_stats {
@@ -1950,6 +1957,8 @@ impl BoxImpl {
             state.force_status(BoxStatus::Running);
             let _ = self.runtime.box_manager.save_box(self.id(), &state);
         }
+        // Reset the CPU delta baseline so metrics never compute rates across a SIGSTOP/SIGCONT pause.
+        self.reset_cpu_baseline();
 
         // Phase 5: Thaw guest I/O (always, best-effort)
         let t_thaw = Instant::now();

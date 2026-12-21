@@ -47,10 +47,12 @@ type BoxMetrics struct {
 	NetworkTCPConnsValid      bool
 	NetworkTCPErrorsValid     bool
 
+	// Guest total memory in bytes (MemTotal from /proc/meminfo; nil when unavailable).
+	MemoryTotalBytes *uint64
+
 	// Container root disk metrics (Disk rootfs strategy only; nil when unavailable).
-	DiskUsedBytes      *uint64
-	DiskAvailableBytes *uint64
-	DiskTotalBytes     *uint64
+	DiskUsedBytes  *uint64
+	DiskTotalBytes *uint64
 }
 
 // CPUPercentPtr returns a pointer to CPUPercent when present, or nil when unavailable.
@@ -250,13 +252,13 @@ func cBoxMetricsV2ToGo(cm *C.CBoxMetricsV2) BoxMetrics {
 	if out.NetworkTCPErrorsValid {
 		out.NetworkTCPErrors = int(cm.network_tcp_errors)
 	}
+	if has(uint64(C.CBOX_METRICS_VALID_MEMORY_TOTAL_BYTES)) {
+		v := uint64(cm.memory_total_bytes)
+		out.MemoryTotalBytes = &v
+	}
 	if has(uint64(C.CBOX_METRICS_VALID_DISK_USED_BYTES)) {
 		v := uint64(cm.disk_used_bytes)
 		out.DiskUsedBytes = &v
-	}
-	if has(uint64(C.CBOX_METRICS_VALID_DISK_AVAILABLE_BYTES)) {
-		v := uint64(cm.disk_available_bytes)
-		out.DiskAvailableBytes = &v
 	}
 	if has(uint64(C.CBOX_METRICS_VALID_DISK_TOTAL_BYTES)) {
 		v := uint64(cm.disk_total_bytes)

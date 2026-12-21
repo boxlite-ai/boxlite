@@ -62,9 +62,9 @@ pub(crate) struct PyBoxMetrics {
     #[pyo3(get)]
     pub(crate) memory_bytes: Option<u64>,
     #[pyo3(get)]
-    pub(crate) disk_used_bytes: Option<u64>,
+    pub(crate) memory_total_bytes: Option<u64>,
     #[pyo3(get)]
-    pub(crate) disk_available_bytes: Option<u64>,
+    pub(crate) disk_used_bytes: Option<u64>,
     #[pyo3(get)]
     pub(crate) disk_total_bytes: Option<u64>,
     #[pyo3(get)]
@@ -116,8 +116,8 @@ impl From<BoxMetrics> for PyBoxMetrics {
             guest_boot_duration_ms: metrics.guest_boot_duration_ms(),
             cpu_percent: metrics.cpu_percent(),
             memory_bytes: metrics.memory_bytes(),
+            memory_total_bytes: metrics.memory_total_bytes(),
             disk_used_bytes: metrics.disk_used_bytes(),
-            disk_available_bytes: metrics.disk_available_bytes(),
             disk_total_bytes: metrics.disk_total_bytes(),
             network_bytes_sent: metrics.network_bytes_sent(),
             network_bytes_received: metrics.network_bytes_received(),
@@ -137,7 +137,7 @@ impl From<BoxMetrics> for PyBoxMetrics {
 mod tests {
     use super::*;
 
-    fn box_metrics(disk: Option<(u64, u64, u64)>, cpu: Option<f32>) -> BoxMetrics {
+    fn box_metrics(disk: Option<(u64, u64)>, cpu: Option<f32>) -> BoxMetrics {
         BoxMetrics {
             commands_executed_total: 2,
             exec_errors_total: 0,
@@ -147,9 +147,9 @@ mod tests {
             guest_boot_duration_ms: None,
             cpu_percent: cpu,
             memory_bytes: Some(0),
+            memory_total_bytes: Some(512),
             disk_used_bytes: disk.map(|d| d.0),
-            disk_available_bytes: disk.map(|d| d.1),
-            disk_total_bytes: disk.map(|d| d.2),
+            disk_total_bytes: disk.map(|d| d.1),
             network_bytes_sent: Some(0),
             network_bytes_received: None,
             network_tcp_connections: Some(0),
@@ -168,16 +168,15 @@ mod tests {
         let missing = PyBoxMetrics::from(box_metrics(None, None));
         assert_eq!(missing.cpu_percent, None);
         assert_eq!(missing.memory_bytes, Some(0));
+        assert_eq!(missing.memory_total_bytes, Some(512));
         assert_eq!(missing.disk_used_bytes, None);
-        assert_eq!(missing.disk_available_bytes, None);
         assert_eq!(missing.disk_total_bytes, None);
         assert_eq!(missing.network_bytes_sent, Some(0));
         assert_eq!(missing.network_bytes_received, None);
 
-        let populated = PyBoxMetrics::from(box_metrics(Some((10, 90, 100)), Some(0.0)));
+        let populated = PyBoxMetrics::from(box_metrics(Some((10, 100)), Some(0.0)));
         assert_eq!(populated.cpu_percent, Some(0.0));
         assert_eq!(populated.disk_used_bytes, Some(10));
-        assert_eq!(populated.disk_available_bytes, Some(90));
         assert_eq!(populated.disk_total_bytes, Some(100));
     }
 }

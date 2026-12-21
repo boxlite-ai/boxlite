@@ -10,7 +10,7 @@ import (
 )
 
 // ErrBoxNotRunning is returned for a box that is not up by the calls that must
-// not boot it: DialGuestPort and the SSH controls.
+// not boot it: DialGuestPort, BoxMetrics, and the SSH controls.
 var ErrBoxNotRunning = errors.New("box is not running")
 
 // runningBox returns the handle of a running box, or ErrBoxNotRunning.

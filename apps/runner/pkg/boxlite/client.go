@@ -1129,9 +1129,9 @@ func (c *Client) Metrics(ctx context.Context) (*boxlite.RuntimeMetrics, error) {
 	return c.runtime.Metrics(ctx)
 }
 
-// BoxMetrics returns metrics for a specific box.
+// BoxMetrics returns metrics for a running box without waking or leaking handles for inactive boxes.
 func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetrics, error) {
-	bx, err := c.getOrFetchBox(ctx, boxId)
+	bx, err := c.runningBox(ctx, boxId)
 	if err != nil {
 		return nil, err
 	}

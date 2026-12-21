@@ -161,12 +161,12 @@ pub struct BoxMetrics {
     pub guest_boot_duration_ms: Option<u128>,
     /// CPU usage percent (0.0-100.0)
     pub cpu_percent: Option<f32>,
-    /// Memory usage in bytes
+    /// Memory usage in bytes (`MemTotal - MemAvailable` from guest `/proc/meminfo`)
     pub memory_bytes: Option<u64>,
+    /// Guest total memory in bytes (`MemTotal` from guest `/proc/meminfo`)
+    pub memory_total_bytes: Option<u64>,
     /// Container root disk usage in bytes (Disk rootfs strategy only)
     pub disk_used_bytes: Option<u64>,
-    /// Container root disk available bytes (Disk rootfs strategy only)
-    pub disk_available_bytes: Option<u64>,
     /// Container root disk total capacity in bytes (Disk rootfs strategy only)
     pub disk_total_bytes: Option<u64>,
     /// Network bytes sent (host to guest; Box RX)
@@ -198,8 +198,8 @@ pub struct BoxMetrics {
 pub(crate) struct LiveMetricsSample {
     pub cpu_percent: Option<f32>,
     pub memory_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
     pub disk_used_bytes: Option<u64>,
-    pub disk_available_bytes: Option<u64>,
     pub disk_total_bytes: Option<u64>,
     pub network_bytes_sent: Option<u64>,
     pub network_bytes_received: Option<u64>,
@@ -219,8 +219,8 @@ impl BoxMetrics {
             guest_boot_duration_ms: storage.guest_boot_duration_ms,
             cpu_percent: sample.cpu_percent,
             memory_bytes: sample.memory_bytes,
+            memory_total_bytes: sample.memory_total_bytes,
             disk_used_bytes: sample.disk_used_bytes,
-            disk_available_bytes: sample.disk_available_bytes,
             disk_total_bytes: sample.disk_total_bytes,
             network_bytes_sent: sample.network_bytes_sent,
             network_bytes_received: sample.network_bytes_received,
@@ -283,16 +283,23 @@ impl BoxMetrics {
 
     /// CPU usage percent (0.0-100.0).
     ///
-    /// Returns None if box not started or process not found.
+    /// Returns None if box not started or guest CPU baseline/cgroup accounting is unavailable.
     pub fn cpu_percent(&self) -> Option<f32> {
         self.cpu_percent
     }
 
-    /// Memory usage in bytes.
+    /// Memory usage in bytes (`MemTotal - MemAvailable`).
     ///
     /// Returns None if box not started or guest metrics unavailable.
     pub fn memory_bytes(&self) -> Option<u64> {
         self.memory_bytes
+    }
+
+    /// Guest total memory in bytes (`MemTotal`).
+    ///
+    /// Returns None if box not started or guest metrics unavailable.
+    pub fn memory_total_bytes(&self) -> Option<u64> {
+        self.memory_total_bytes
     }
 
     /// Container root disk usage in bytes (Disk rootfs strategy only).
@@ -300,13 +307,6 @@ impl BoxMetrics {
     /// Returns None if guest metrics are unavailable or the rootfs is not disk-backed.
     pub fn disk_used_bytes(&self) -> Option<u64> {
         self.disk_used_bytes
-    }
-
-    /// Container root disk available bytes (Disk rootfs strategy only).
-    ///
-    /// Returns None if guest metrics are unavailable or the rootfs is not disk-backed.
-    pub fn disk_available_bytes(&self) -> Option<u64> {
-        self.disk_available_bytes
     }
 
     /// Container root disk total capacity in bytes (Disk rootfs strategy only).

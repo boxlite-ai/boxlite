@@ -45,12 +45,12 @@ fn collect_metrics_from(
         };
 
     let (memory_used_bytes, memory_total_bytes) = read_meminfo(meminfo_path);
-    let (disk_used_bytes, disk_available_bytes, disk_total_bytes) = match &target.disk_rootfs {
+    let (disk_used_bytes, disk_total_bytes) = match &target.disk_rootfs {
         Some(path) => match read_disk_statvfs(path) {
-            Some((used, available, total)) => (Some(used), Some(available), Some(total)),
-            None => (None, None, None),
+            Some((used, total)) => (Some(used), Some(total)),
+            None => (None, None),
         },
-        None => (None, None, None),
+        None => (None, None),
     };
 
     GetMetricsResponse {
@@ -61,7 +61,6 @@ fn collect_metrics_from(
         memory_used_bytes,
         memory_total_bytes,
         disk_used_bytes,
-        disk_available_bytes,
         disk_total_bytes,
         collected_at_monotonic_ns: read_monotonic_ns(),
     }
@@ -150,8 +149,8 @@ fn parse_meminfo_kb(rest: &str) -> Option<u64> {
     rest.split_ascii_whitespace().next()?.parse::<u64>().ok()
 }
 
-/// Read `(used_bytes, available_bytes, total_bytes)` using GNU `df` semantics on `path`.
-pub(super) fn read_disk_statvfs(path: &Path) -> Option<(u64, u64, u64)> {
+/// Read `(used_bytes, total_bytes)` using GNU `df` semantics on `path`.
+pub(super) fn read_disk_statvfs(path: &Path) -> Option<(u64, u64)> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut vfs: nix::libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c_path` is a valid NUL-terminated path and `vfs` is a valid writable struct.
@@ -168,12 +167,10 @@ pub(super) fn read_disk_statvfs(path: &Path) -> Option<(u64, u64, u64)> {
     }
     let blocks = vfs.f_blocks as u64;
     let bfree = vfs.f_bfree as u64;
-    let bavail = vfs.f_bavail as u64;
 
     let total = blocks.checked_mul(unit)?;
     let used = blocks.saturating_sub(bfree).checked_mul(unit)?;
-    let available = bavail.checked_mul(unit)?;
-    Some((used, available, total))
+    Some((used, total))
 }
 
 fn online_cpu_count() -> u32 {
@@ -273,7 +270,6 @@ Buffers:          10000 kB
         assert_eq!(running.memory_total_bytes, Some(2048 * 1024));
         assert!(running.disk_total_bytes.is_some());
         assert!(running.disk_used_bytes.is_some());
-        assert!(running.disk_available_bytes.is_some());
         assert!(running.collected_at_monotonic_ns > 0);
         assert!(running.cpu_count >= 1);
 
@@ -291,7 +287,6 @@ Buffers:          10000 kB
         assert_eq!(stopped_non_disk.cpu_quota_us, None);
         assert_eq!(stopped_non_disk.cpu_period_us, None);
         assert_eq!(stopped_non_disk.disk_used_bytes, None);
-        assert_eq!(stopped_non_disk.disk_available_bytes, None);
         assert_eq!(stopped_non_disk.disk_total_bytes, None);
         assert_eq!(stopped_non_disk.memory_used_bytes, Some(1536 * 1024));
 

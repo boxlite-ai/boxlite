@@ -244,6 +244,29 @@ impl Container {
         self.status() == Status::Running
     }
 
+    /// Query container running status from the zygote without holding a `Container` lock.
+    ///
+    /// Performs synchronous IPC with the zygote and must be called from a blocking thread.
+    pub fn is_running_by_id(id: &str) -> bool {
+        ZYGOTE
+            .get()
+            .and_then(|zygote| zygote.status(id).ok())
+            .unwrap_or(Status::Stopped)
+            == Status::Running
+    }
+
+    /// Return any unit-test status override without performing zygote IPC.
+    pub fn test_running_override(&self) -> Option<bool> {
+        #[cfg(test)]
+        {
+            self.test_status.map(|status| status == Status::Running)
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
     /// Get container ID
     ///
     /// Returns the unique container identifier.

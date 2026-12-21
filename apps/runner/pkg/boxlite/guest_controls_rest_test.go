@@ -40,6 +40,9 @@ func TestRunnerClientIdleGuestControls(t *testing.T) {
 			if conn, err := c.DialGuestPort(ctx, "public", 80); conn != nil || !errors.Is(err, ErrBoxNotRunning) {
 				t.Errorf("DialGuestPort = %v, %v", conn, err)
 			}
+			if metrics, err := c.BoxMetrics(ctx, "public"); metrics != nil || !errors.Is(err, ErrBoxNotRunning) {
+				t.Errorf("BoxMetrics = %+v, %v", metrics, err)
+			}
 			err = c.SetOutboundNetwork(ctx, "public", sdk.OutboundNetworkSpec{Mode: sdk.NetworkModeDisabled})
 			var cause *sdk.Error
 			if !errors.As(err, &cause) || cause.Code != sdk.ErrInvalidState {

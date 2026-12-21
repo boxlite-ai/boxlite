@@ -13,8 +13,8 @@ func TestBoxMetricsNullabilityHelpers(t *testing.T) {
 		missing.CreateDurationMsPtr() != nil || missing.BootDurationMsPtr() != nil {
 		t.Fatalf("missing metrics must yield nil pointers: %+v", missing)
 	}
-	if missing.DiskUsedBytes != nil || missing.DiskAvailableBytes != nil || missing.DiskTotalBytes != nil {
-		t.Fatalf("missing disk fields must be nil: %+v", missing)
+	if missing.MemoryTotalBytes != nil || missing.DiskUsedBytes != nil || missing.DiskTotalBytes != nil {
+		t.Fatalf("missing memory_total/disk fields must be nil: %+v", missing)
 	}
 
 	zeroU64 := uint64(0)
@@ -35,8 +35,8 @@ func TestBoxMetricsNullabilityHelpers(t *testing.T) {
 		NetworkTCPConnsValid:      true,
 		NetworkTCPErrors:          0,
 		NetworkTCPErrorsValid:     true,
+		MemoryTotalBytes:          &zeroU64,
 		DiskUsedBytes:             &zeroU64,
-		DiskAvailableBytes:        &zeroU64,
 		DiskTotalBytes:            &zeroU64,
 	}
 	if p := zeros.CPUPercentPtr(); p == nil || *p != 0 {
@@ -57,7 +57,13 @@ func TestBoxMetricsNullabilityHelpers(t *testing.T) {
 	if p := zeros.NetworkTCPErrorsPtr(); p == nil || *p != 0 {
 		t.Fatalf("real zero network_tcp_errors lost: %v", p)
 	}
+	if zeros.MemoryTotalBytes == nil || *zeros.MemoryTotalBytes != 0 {
+		t.Fatalf("real zero memory_total_bytes lost: %v", zeros.MemoryTotalBytes)
+	}
 	if zeros.DiskUsedBytes == nil || *zeros.DiskUsedBytes != 0 {
 		t.Fatalf("real zero disk_used_bytes lost: %v", zeros.DiskUsedBytes)
+	}
+	if zeros.DiskTotalBytes == nil || *zeros.DiskTotalBytes != 0 {
+		t.Fatalf("real zero disk_total_bytes lost: %v", zeros.DiskTotalBytes)
 	}
 }

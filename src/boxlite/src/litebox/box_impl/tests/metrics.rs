@@ -341,7 +341,6 @@ async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
             memory_used_bytes: Some(48 * 1024 * 1024),
             memory_total_bytes: Some(512 * 1024 * 1024),
             disk_used_bytes: Some(100 * 1024 * 1024),
-            disk_available_bytes: Some(900 * 1024 * 1024),
             disk_total_bytes: Some(1024 * 1024 * 1024),
             collected_at_monotonic_ns: 1_000_000_000,
         }),
@@ -353,7 +352,6 @@ async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
             memory_used_bytes: Some(50 * 1024 * 1024),
             memory_total_bytes: Some(512 * 1024 * 1024),
             disk_used_bytes: Some(100 * 1024 * 1024),
-            disk_available_bytes: Some(900 * 1024 * 1024),
             disk_total_bytes: Some(1024 * 1024 * 1024),
             collected_at_monotonic_ns: 1_250_000_000,
         }),
@@ -387,8 +385,8 @@ async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
     let first = bx.metrics().await.expect("first metrics call succeeds");
     assert_eq!(first.cpu_percent, None);
     assert_eq!(first.memory_bytes, Some(48 * 1024 * 1024));
+    assert_eq!(first.memory_total_bytes, Some(512 * 1024 * 1024));
     assert_eq!(first.disk_used_bytes, Some(100 * 1024 * 1024));
-    assert_eq!(first.disk_available_bytes, Some(900 * 1024 * 1024));
     assert_eq!(first.disk_total_bytes, Some(1024 * 1024 * 1024));
     assert_eq!(first.network_bytes_sent, Some(1234));
     assert_eq!(first.network_bytes_received, Some(5678));
@@ -399,6 +397,7 @@ async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
     let cpu = second.cpu_percent.expect("second read computes cpu delta");
     assert!((cpu - 50.0).abs() < 0.01, "expected ~50%, got {cpu}");
     assert_eq!(second.memory_bytes, Some(50 * 1024 * 1024));
+    assert_eq!(second.memory_total_bytes, Some(512 * 1024 * 1024));
 
     server.abort();
 }
@@ -438,8 +437,8 @@ async fn metrics_degrades_legacy_guest_to_none_while_keeping_network_stats() {
         .expect("legacy guest must not fail metrics");
     assert_eq!(m.cpu_percent, None);
     assert_eq!(m.memory_bytes, None);
+    assert_eq!(m.memory_total_bytes, None);
     assert_eq!(m.disk_used_bytes, None);
-    assert_eq!(m.disk_available_bytes, None);
     assert_eq!(m.disk_total_bytes, None);
     assert_eq!(m.network_bytes_sent, Some(100));
     assert_eq!(m.network_bytes_received, Some(200));
@@ -459,7 +458,6 @@ async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
         memory_used_bytes: Some(32 * 1024 * 1024),
         memory_total_bytes: Some(512 * 1024 * 1024),
         disk_used_bytes: None,
-        disk_available_bytes: None,
         disk_total_bytes: None,
         collected_at_monotonic_ns: 500_000_000,
     })]);
@@ -483,13 +481,75 @@ async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
         .await
         .expect("network-disabled metrics succeeds");
     assert_eq!(m.memory_bytes, Some(32 * 1024 * 1024));
+    assert_eq!(m.memory_total_bytes, Some(512 * 1024 * 1024));
     assert_eq!(m.disk_used_bytes, None);
-    assert_eq!(m.disk_available_bytes, None);
     assert_eq!(m.disk_total_bytes, None);
     assert_eq!(m.network_bytes_sent, None);
     assert_eq!(m.network_bytes_received, None);
     assert_eq!(m.network_tcp_connections, None);
     assert_eq!(m.network_tcp_errors, None);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn reset_cpu_baseline_prevents_computing_rate_across_pause() {
+    let guest = MockMetricsGuest::new(vec![
+        Ok(GetMetricsResponse {
+            cpu_usage_usec: Some(100_000),
+            cpu_quota_us: Some(100_000),
+            cpu_period_us: Some(100_000),
+            cpu_count: 1,
+            collected_at_monotonic_ns: 1_000_000_000,
+            ..Default::default()
+        }),
+        Ok(GetMetricsResponse {
+            cpu_usage_usec: Some(200_000),
+            cpu_quota_us: Some(100_000),
+            cpu_period_us: Some(100_000),
+            cpu_count: 1,
+            collected_at_monotonic_ns: 2_000_000_000,
+            ..Default::default()
+        }),
+        Ok(GetMetricsResponse {
+            cpu_usage_usec: Some(300_000),
+            cpu_quota_us: Some(100_000),
+            cpu_period_us: Some(100_000),
+            cpu_count: 1,
+            collected_at_monotonic_ns: 2_500_000_000,
+            ..Default::default()
+        }),
+    ]);
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let (session, server) = spawn_guest(tmp.path(), guest).await;
+    let live = LiveState::new(
+        Arc::new(std::sync::Mutex::new(Box::new(DummyHandler))),
+        session,
+        None,
+        None,
+        BoxMetricsStorage::new(),
+        Disk::new(PathBuf::from("/tmp/dummy.qcow2"), DiskFormat::Qcow2, true),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    );
+    let bx = make_box_impl(&tmp, BoxStatus::Running, BoxOptions::default(), Some(live));
+
+    // Initial sample establishes a baseline.
+    assert_eq!(bx.metrics().await.unwrap().cpu_percent, None);
+
+    // Simulate pause/resume resetting the baseline.
+    bx.reset_cpu_baseline();
+
+    // First sample after resume re-establishes baseline instead of diffing across the pause.
+    assert_eq!(bx.metrics().await.unwrap().cpu_percent, None);
+
+    // Next sample computes a clean post-resume rate (100_000 usec / 500 ms = 20.0%).
+    let post_resume = bx.metrics().await.unwrap().cpu_percent.unwrap();
+    assert!(
+        (post_resume - 20.0).abs() < 0.01,
+        "expected ~20.0%, got {post_resume}"
+    );
 
     server.abort();
 }

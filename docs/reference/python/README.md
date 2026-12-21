@@ -1320,8 +1320,8 @@ Per-box resource usage metrics.
 |-------|------|-------------|
 | `cpu_percent` | `float \| None` | Container CPU usage (0–100) |
 | `memory_bytes` | `int \| None` | Guest memory usage in bytes (`MemTotal - MemAvailable`) |
+| `memory_total_bytes` | `int \| None` | Guest total memory in bytes (`MemTotal`) |
 | `disk_used_bytes` | `int \| None` | Container root disk usage in bytes (Disk strategy only) |
-| `disk_available_bytes` | `int \| None` | Container root disk available bytes (Disk strategy only) |
 | `disk_total_bytes` | `int \| None` | Container root disk total bytes (Disk strategy only) |
 | `network_bytes_sent` | `int \| None` | Network bytes sent (host → guest; Box RX) |
 | `network_bytes_received` | `int \| None` | Network bytes received (guest → host; Box TX) |

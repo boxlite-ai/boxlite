@@ -104,15 +104,11 @@ fn format_metrics(metrics: BoxMetrics) -> Vec<StatsPresenter> {
         },
         StatsPresenter {
             metric: "Memory".to_string(),
-            value: format_bytes(metrics.memory_bytes),
+            value: format_usage_pair(metrics.memory_bytes, metrics.memory_total_bytes),
         },
         StatsPresenter {
             metric: "Disk".to_string(),
             value: format_usage_pair(metrics.disk_used_bytes, metrics.disk_total_bytes),
-        },
-        StatsPresenter {
-            metric: "Disk Avail".to_string(),
-            value: format_bytes(metrics.disk_available_bytes),
         },
         StatsPresenter {
             metric: "Commands".to_string(),

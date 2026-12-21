@@ -438,25 +438,33 @@ impl GuestService for GuestServer {
             }
         };
 
-        let target = match selected {
+        let (container_id, running_override, disk_rootfs) = match selected {
             Some((id, container_arc)) => {
                 let container = container_arc.lock().await;
-                MetricsTarget {
-                    container_id: Some(id),
-                    container_running: container.is_running(),
-                    disk_rootfs: container.disk_rootfs().map(std::path::Path::to_path_buf),
-                }
+                (
+                    Some(id),
+                    container.test_running_override(),
+                    container.disk_rootfs().map(std::path::Path::to_path_buf),
+                )
             }
-            None => MetricsTarget {
-                container_id: None,
-                container_running: false,
-                disk_rootfs: None,
-            },
+            None => (None, None, None),
         };
 
-        let response = tokio::task::spawn_blocking(move || collect_metrics(&target))
-            .await
-            .map_err(|error| Status::internal(format!("metrics task failed: {error}")))?;
+        let response = tokio::task::spawn_blocking(move || {
+            let container_running = match (&container_id, running_override) {
+                (_, Some(running)) => running,
+                (Some(id), None) => crate::container::Container::is_running_by_id(id),
+                (None, None) => false,
+            };
+            let target = MetricsTarget {
+                container_id,
+                container_running,
+                disk_rootfs,
+            };
+            collect_metrics(&target)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("metrics task failed: {error}")))?;
         Ok(Response::new(response))
     }
 }
@@ -866,7 +874,6 @@ mod tests {
             .into_inner();
         assert_eq!(empty.cpu_usage_usec, None);
         assert_eq!(empty.disk_used_bytes, None);
-        assert_eq!(empty.disk_available_bytes, None);
         assert_eq!(empty.disk_total_bytes, None);
         assert!(empty.collected_at_monotonic_ns > 0);
 
@@ -891,7 +898,6 @@ mod tests {
             .into_inner();
         assert!(with_disk.disk_total_bytes.is_some());
         assert!(with_disk.disk_used_bytes.is_some());
-        assert!(with_disk.disk_available_bytes.is_some());
         // Stopped container omits CPU usage.
         assert_eq!(with_disk.cpu_usage_usec, None);
     }

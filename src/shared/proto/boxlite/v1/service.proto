@@ -338,12 +338,10 @@ message GetMetricsResponse {
   optional uint64 memory_total_bytes = 6;
   // Container root disk usage in bytes (statfs on shared_rootfs, Disk strategy only).
   optional uint64 disk_used_bytes = 7;
-  // Container root disk available bytes for unprivileged users (Disk strategy only).
-  optional uint64 disk_available_bytes = 8;
   // Container root disk total capacity in bytes (Disk strategy only).
-  optional uint64 disk_total_bytes = 9;
+  optional uint64 disk_total_bytes = 8;
   // Guest CLOCK_MONOTONIC timestamp in nanoseconds at collection time.
-  uint64 collected_at_monotonic_ns = 10;
+  uint64 collected_at_monotonic_ns = 9;
 }
 
 // ============================================================================

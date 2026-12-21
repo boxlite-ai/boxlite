@@ -2,9 +2,14 @@ package controllers
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	runnerboxlite "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/gin-gonic/gin"
 )
 
 func TestBuildBoxMetricsResponseDistinguishesNullZeroAndPositive(t *testing.T) {
@@ -22,8 +27,8 @@ func TestBuildBoxMetricsResponseDistinguishesNullZeroAndPositive(t *testing.T) {
 	for _, field := range []string{
 		"cpu_percent",
 		"memory_bytes",
+		"memory_total_bytes",
 		"disk_used_bytes",
-		"disk_available_bytes",
 		"disk_total_bytes",
 		"network_bytes_sent",
 		"network_bytes_received",
@@ -43,8 +48,8 @@ func TestBuildBoxMetricsResponseDistinguishesNullZeroAndPositive(t *testing.T) {
 		CPUPercentValid:           true,
 		MemoryBytes:               0,
 		MemoryBytesValid:          true,
+		MemoryTotalBytes:          &zero,
 		DiskUsedBytes:             &zero,
-		DiskAvailableBytes:        &zero,
 		DiskTotalBytes:            &zero,
 		NetworkBytesSent:          0,
 		NetworkBytesSentValid:     true,
@@ -65,8 +70,8 @@ func TestBuildBoxMetricsResponseDistinguishesNullZeroAndPositive(t *testing.T) {
 	for _, field := range []string{
 		"cpu_percent",
 		"memory_bytes",
+		"memory_total_bytes",
 		"disk_used_bytes",
-		"disk_available_bytes",
 		"disk_total_bytes",
 		"network_bytes_sent",
 		"network_bytes_received",
@@ -77,5 +82,29 @@ func TestBuildBoxMetricsResponseDistinguishesNullZeroAndPositive(t *testing.T) {
 		if !exists || val != float64(0) {
 			t.Fatalf("zero %s: exists=%v val=%v (json=%s)", field, exists, val, zeroRaw)
 		}
+	}
+}
+
+func TestRespondMetricsErrorMapsNotRunningToConflict(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(w)
+
+	respondMetricsError(ctx, fmt.Errorf("%w: box-1 is stopped", runnerboxlite.ErrBoxNotRunning))
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 (body=%s)", w.Code, w.Body.String())
+	}
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal error body: %v", err)
+	}
+	if payload.Error.Code != "invalid_state" || payload.Error.Type != "InvalidStateError" {
+		t.Fatalf("unexpected error envelope: %+v", payload)
 	}
 }
