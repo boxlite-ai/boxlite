@@ -1,0 +1,69 @@
+name: Control plane
+on:
+  push:
+    branches: [milion-boxes]
+    paths: &affected
+      - 'apps/control-plane/**'
+      - 'apps/autoscaler/**'
+      - 'apps/otel-collector/**'
+      - 'openapi/**'
+      - 'sdks/**'
+      - 'src/**'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'Makefile'
+      - 'make/**'
+      - 'scripts/ci/**'
+      - '.github/workflows/control-plane.yml'
+  pull_request:
+    paths: *affected
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: control-plane-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CP_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the Rust toolchain and local dependencies
+        run: |
+          rustup show active-toolchain
+          rustup component add clippy rustfmt
+          docker compose version
+          sudo apt-get update
+          # The existing REST SDK depends on boxlite-shared's generated guest protocol.
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: CI-1 Build and test control-plane members
+        run: |
+          make cp-fmt CP_FMT_ARGS=--check
+          make cp-build cp-lint cp-test
+          git diff --exit-code -- Cargo.lock
+      - name: CI-2 Check dependency boundaries and isolated library builds
+        run: make cp-deps
+      - name: CI-3 Check contract compatibility and historical fixtures
+        run: make cp-compat
+      - name: CI-4 Exercise isolated local services
+        run: make cp-local-check
+      - name: Preserve integration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: control-plane-local
+          path: target/cp-local/*/tests.log
+          if-no-files-found: ignore
+          retention-days: 7
