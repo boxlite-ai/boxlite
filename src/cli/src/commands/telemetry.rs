@@ -37,6 +37,11 @@ pub fn execute(action: Action, global: &GlobalFlags) -> anyhow::Result<()> {
     let (enabled, endpoint) = if matches!(action, Action::Status) {
         let settings =
             telemetry::settings(&home).context("Telemetry paused (invalid configuration)")?;
+        println!("Usage interval: {}h", settings.interval_hours);
+        if let Some(reason) = settings.disabled_by {
+            println!("Telemetry: disabled ({reason})");
+            return Ok(());
+        }
         (settings.enabled, Some((settings.endpoint, settings.source)))
     } else {
         let enabled = matches!(action, Action::Enable);
