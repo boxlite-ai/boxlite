@@ -5,6 +5,8 @@
 
 use std::{error, fmt, io, path::PathBuf};
 
+use crate::config::BootBlob;
+
 /// Result of a VMM operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -130,9 +132,15 @@ pub enum Error {
     /// they did not stop in time (`TimedOut`).
     VirtioWorker(io::Error),
     /// Opening or loading the kernel image failed.
-    LoadKernel { path: PathBuf, source: io::Error },
+    LoadKernel {
+        artifact: BootBlob,
+        source: io::Error,
+    },
     /// Opening or loading the initramfs failed.
-    LoadInitramfs { path: PathBuf, source: io::Error },
+    LoadInitramfs {
+        artifact: BootBlob,
+        source: io::Error,
+    },
     /// Writing boot data into guest RAM failed.
     WriteBootData {
         what: &'static str,
@@ -232,11 +240,11 @@ impl fmt::Display for Error {
                 write!(f, "virtio device {device}: {reason}")
             }
             Self::VirtioWorker(_) => f.write_str("the virtio workers failed"),
-            Self::LoadKernel { path, .. } => {
-                write!(f, "failed to load the kernel {}", path.display())
+            Self::LoadKernel { artifact, .. } => {
+                write!(f, "failed to load the kernel {artifact}")
             }
-            Self::LoadInitramfs { path, .. } => {
-                write!(f, "failed to load the initramfs {}", path.display())
+            Self::LoadInitramfs { artifact, .. } => {
+                write!(f, "failed to load the initramfs {artifact}")
             }
             Self::WriteBootData { what, .. } => {
                 write!(f, "failed to write the {what} into guest RAM")
@@ -330,9 +338,10 @@ impl From<crate::virtio::worker::PauseError> for Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error as _, io};
+    use std::{error::Error as _, io, path::PathBuf};
 
     use super::Error;
+    use crate::config::BootBlob;
 
     #[test]
     fn keeps_the_host_cause_through_the_hypervisor_error() {
@@ -359,5 +368,42 @@ mod tests {
         };
         assert_eq!(error.to_string(), "virtio device rng: queue failed");
         assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn load_errors_format_paths_and_builtin_artifacts_and_keep_source() {
+        for (error, expected) in [
+            (
+                Error::LoadKernel {
+                    artifact: PathBuf::from("/boot/vmlinux").into(),
+                    source: io::Error::from(io::ErrorKind::NotFound),
+                },
+                "failed to load the kernel /boot/vmlinux",
+            ),
+            (
+                Error::LoadKernel {
+                    artifact: BootBlob::Bytes(b"bad"),
+                    source: io::Error::from(io::ErrorKind::InvalidInput),
+                },
+                "failed to load the kernel <builtin>",
+            ),
+            (
+                Error::LoadInitramfs {
+                    artifact: PathBuf::from("/boot/init.cpio").into(),
+                    source: io::Error::from(io::ErrorKind::NotFound),
+                },
+                "failed to load the initramfs /boot/init.cpio",
+            ),
+            (
+                Error::LoadInitramfs {
+                    artifact: BootBlob::Bytes(b""),
+                    source: io::Error::from(io::ErrorKind::InvalidInput),
+                },
+                "failed to load the initramfs <builtin>",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+            assert!(error.source().is_some());
+        }
     }
 }

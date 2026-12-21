@@ -40,13 +40,19 @@ pub(crate) fn needs_vsock_bridge(guest_args: &[String]) -> bool {
     })
 }
 
-/// Extracts environment variable keys already declared before `--` in a custom
-/// kernel command line, respecting double-quoted tokens containing spaces.
-fn custom_env_keys(custom: &str) -> HashSet<&str> {
+/// Linux kernel command-line ASCII whitespace (matching `isspace` in the C locale).
+fn is_cmdline_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+/// Splits a custom kernel command line on the first unquoted standalone `--`
+/// token into `(kernel_part, init_args, env_keys)`, extracting keys declared
+/// before `--` while respecting double-quoted tokens containing spaces.
+fn parse_custom_cmdline(custom: &str) -> (&str, &str, HashSet<&str>) {
     let mut keys = HashSet::new();
     let mut chars = custom.char_indices().peekable();
     while let Some(&(start, ch)) = chars.peek() {
-        if ch.is_whitespace() {
+        if is_cmdline_space(ch) {
             chars.next();
             continue;
         }
@@ -55,57 +61,87 @@ fn custom_env_keys(custom: &str) -> HashSet<&str> {
         for (idx, c) in chars.by_ref() {
             if c == '"' {
                 in_quotes = !in_quotes;
-            } else if c.is_whitespace() && !in_quotes {
+            } else if is_cmdline_space(c) && !in_quotes {
                 end = idx;
                 break;
             }
         }
         let token = &custom[start..end];
         if token == "--" {
-            break;
+            return (
+                custom[..start].trim_matches(is_cmdline_space),
+                custom[end..].trim_matches(is_cmdline_space),
+                keys,
+            );
         }
         let unquoted = token.strip_prefix('"').unwrap_or(token);
         if let Some((key, _)) = unquoted.split_once('=').filter(|(k, _)| !k.is_empty()) {
             keys.insert(key);
         }
     }
-    keys
+    (custom.trim_matches(is_cmdline_space), "", keys)
 }
 
-/// The kernel command line: the custom or default base, the root disk, the
-/// agent as `init`, its environment as quoted `"KEY=value"` parameters, and
-/// its arguments after `--` with the Unix socket URIs rewritten to the guest's
-/// vsock ports.
+/// The kernel command line: the custom or default base, the root disk or
+/// initramfs `rdinit`, the agent as `init` (for disk rootfs), its environment
+/// as quoted `"KEY=value"` parameters, and its arguments after `--` with the
+/// Unix socket URIs rewritten to the guest's vsock ports.
 pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String {
-    let overridden_keys = custom.map(custom_env_keys).unwrap_or_default();
-    let mut parts = vec![custom.unwrap_or(DEFAULT_CMDLINE).to_string()];
-    if let Strategy::Disk {
-        device_path: Some(device),
-        ..
-    } = &spec.guest_rootfs.strategy
-    {
-        parts.push(format!("root={device} rootfstype=ext4 ro"));
+    let (kernel_part, custom_init_args, mut overridden_keys) = match custom {
+        Some(raw) => parse_custom_cmdline(raw),
+        None => (DEFAULT_CMDLINE, "", HashSet::new()),
+    };
+    let mut parts = Vec::new();
+    if !kernel_part.is_empty() {
+        parts.push(kernel_part.to_string());
     }
-    parts.push(format!("init={}", spec.guest_entrypoint.executable));
+    match spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
+        None => {
+            let has_custom_initramfs = spec
+                .kernel
+                .as_ref()
+                .and_then(|k| k.initramfs.as_ref())
+                .is_some();
+            if !has_custom_initramfs && !overridden_keys.contains("rdinit") {
+                parts.push(format!("rdinit={}", spec.guest_entrypoint.executable));
+            }
+            overridden_keys.insert("rdinit");
+        }
+        Some(Strategy::Disk {
+            device_path: Some(device),
+            ..
+        }) => {
+            parts.push(format!("root={device} rootfstype=ext4 ro"));
+            parts.push(format!("init={}", spec.guest_entrypoint.executable));
+        }
+        Some(_) => {
+            parts.push(format!("init={}", spec.guest_entrypoint.executable));
+        }
+    }
     // Each entry is one quoted parameter, as libkrun writes it, so a space in
-    // a value cannot split off a kernel parameter such as `root=`. The kernel
-    // has no escape for `"`, so an entry holding one is dropped.
+    // a value cannot split off a kernel parameter such as `root=`. Entries
+    // with an empty key, `=` in the key, or `"` in either field are dropped:
+    // the kernel has no escape for `"` and parses the first `=` as the key
+    // delimiter.
     parts.extend(spec.guest_entrypoint.env.iter().filter_map(|(key, value)| {
         if overridden_keys.contains(key.as_str()) {
             return None;
         }
-        if key.contains('"') || value.contains('"') {
+        if key.is_empty() || key.contains('=') || key.contains('"') || value.contains('"') {
             tracing::warn!(
                 env_key = %key,
-                "Skipping env var: the kernel command line cannot quote '\"'"
+                "Skipping env var: invalid key or unquotable '\"' for kernel command line"
             );
             return None;
         }
         Some(format!("\"{key}={value}\""))
     }));
     let args = guest_args::transform_guest_args(spec.guest_entrypoint.args.clone());
-    if !args.is_empty() {
+    if !custom_init_args.is_empty() || !args.is_empty() {
         parts.push("--".to_string());
+        if !custom_init_args.is_empty() {
+            parts.push(custom_init_args.to_string());
+        }
         parts.extend(args);
     }
     parts.join(" ")
@@ -206,13 +242,13 @@ mod tests {
         target_len: usize,
     ) {
         let base_prefix = "console=hvc0 ";
-        spec.kernel.as_mut().unwrap().command_line = Some(base_prefix.to_owned());
+        spec.kernel.as_mut().unwrap().command_line = Some(format!("{base_prefix}a"));
         let current = announced_cmdline_len(spec, include_hotplug);
         assert!(
             target_len >= current,
             "target {target_len} smaller than base {current}"
         );
-        let pad = "a".repeat(target_len - current);
+        let pad = "a".repeat(target_len - current + 1);
         spec.kernel.as_mut().unwrap().command_line = Some(format!("{base_prefix}{pad}"));
         assert_eq!(announced_cmdline_len(spec, include_hotplug), target_len);
     }

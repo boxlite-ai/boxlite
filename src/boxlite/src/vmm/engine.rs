@@ -4,6 +4,15 @@ use super::InstanceSpec;
 use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use boxlite_shared::errors::BoxliteResult;
 
+/// Build-time guest boot assets embedded in the VMM host binary (`boxlite-shim`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuiltinBootAssets {
+    /// Embedded ELF64 guest kernel bytes, when built into the shim.
+    pub kernel: Option<&'static [u8]>,
+    /// Embedded uncompressed `newc` cpio initramfs bytes, when built into the shim.
+    pub initramfs: Option<&'static [u8]>,
+}
+
 /// Configuration options for creating VMM engines.
 ///
 /// This struct contains engine-specific configuration that is needed
@@ -17,6 +26,9 @@ pub struct VmmConfig {
 
     /// Memory in MiB to allocate to Boxes (see vm_defaults::DEFAULT_MEMORY_MIB)
     pub memory_mib: Option<u32>,
+
+    /// Built-in boot assets embedded in the host shim binary.
+    pub builtin_boot_assets: BuiltinBootAssets,
 }
 
 impl Default for VmmConfig {
@@ -24,6 +36,7 @@ impl Default for VmmConfig {
         Self {
             cpus: Some(DEFAULT_CPUS),
             memory_mib: Some(DEFAULT_MEMORY_MIB),
+            builtin_boot_assets: BuiltinBootAssets::default(),
         }
     }
 }
@@ -43,6 +56,12 @@ impl VmmConfig {
     /// Set the memory in MiB
     pub fn with_memory_mib(mut self, memory_mib: u32) -> Self {
         self.memory_mib = Some(memory_mib);
+        self
+    }
+
+    /// Set the built-in boot assets embedded in the shim binary.
+    pub fn with_builtin_boot_assets(mut self, assets: BuiltinBootAssets) -> Self {
+        self.builtin_boot_assets = assets;
         self
     }
 }

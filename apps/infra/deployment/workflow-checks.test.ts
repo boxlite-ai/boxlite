@@ -359,6 +359,25 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
+test('the nix job restores the shared VMM kernel before building the CLI with SKIP_VMM_KERNEL_BUILD', () => {
+  const jobs = workflow('test.yml').jobs
+  const steps = jobs.nix.steps
+  const restoreAt = steps.findIndex((step: any) => step.id === 'vmm-kernel')
+  const buildKernelAt = steps.findIndex((step: any) => step.run?.includes('make vmm:boot:host'))
+  const buildCliAt = steps.findIndex((step: any) => step.name === 'Build the CLI in the dev shell')
+  assert.ok(restoreAt >= 0 && buildKernelAt > restoreAt && buildCliAt > buildKernelAt,
+    'restore or build the host VMM kernel before entering the dev shell')
+  assert.equal(steps[restoreAt].uses, 'actions/cache/restore@v4')
+  assert.equal(steps[restoreAt].with.path, 'target/vmm/boot/x86_64')
+  assert.equal(
+    steps[restoreAt].with.key,
+    jobs['build-test-runtime'].steps.find((step: any) => step.id === 'vmm-kernel').with.key,
+  )
+  assert.equal(steps[buildKernelAt].if, "steps.vmm-kernel.outputs.cache-hit != 'true'")
+  assert.match(steps[buildCliAt].run, /export SKIP_VMM_KERNEL_BUILD=1/)
+  assert.match(steps[buildCliAt].run, /--keep SKIP_VMM_KERNEL_BUILD/)
+})
+
 function workflowExpression(value: string, context: Record<string, unknown>) {
   const expression = value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
   const ast = new Parser(new Lexer(expression).lex().tokens, Object.keys(context), []).parse()

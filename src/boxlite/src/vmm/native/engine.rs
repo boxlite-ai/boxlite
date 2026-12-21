@@ -13,28 +13,32 @@ use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::vmm::controller::mount_control::Registry;
 pub(crate) use crate::vmm::native_cmdline::{build_cmdline, needs_vsock_bridge};
 use crate::vmm::{
-    CheckpointFiles, CheckpointTarget, ControlMount, DiskFormat, InstanceSpec, MemoryStatus,
-    MountRegistration, MountRequestId, RunContext, VmControl, VmExitReason, VmInstance, VmStatus,
-    Vmm, VmmConfig, VmmError, VmmInstance, VmmKind, VmmResult,
-    lifecycle::{VmRegistration, VmRun},
+    BuiltinBootAssets, CheckpointFiles, CheckpointTarget, ControlMount, DiskFormat, InstanceSpec,
+    MemoryStatus, MountRegistration, MountRequestId, RunContext, VmControl, VmExitReason,
+    VmInstance, VmStatus, Vmm, VmmConfig, VmmError, VmmInstance, VmmKind, VmmResult,
+    lifecycle::VmRun,
     registry::EngineFactoryRegistration,
 };
 use boxlite_shared::constants::mount_tags::AGGREGATE;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_vmm::{
-    DiskConfig, FsConfig, FsShareConfig, NetConfig, RestoreConfig, Vm, VmConfig, VmExit,
+    BootBlob, DiskConfig, FsConfig, FsShareConfig, NetConfig, RestoreConfig, Vm, VmConfig, VmExit,
     VsockConfig,
 };
 use parking_lot::{Mutex, MutexGuard};
 
-/// The native engine. Stateless: everything lives in the instance.
+/// The native engine; carries built-in boot asset slices supplied by the shim.
 #[derive(Debug)]
-pub struct Native;
+pub struct Native {
+    builtin_boot_assets: BuiltinBootAssets,
+}
 
 impl Native {
     /// Create the engine; `boxlite-vmm` probes the host in `Vm::new`.
-    pub fn new(_options: VmmConfig) -> BoxliteResult<Self> {
-        Ok(Self)
+    pub fn new(options: VmmConfig) -> BoxliteResult<Self> {
+        Ok(Self {
+            builtin_boot_assets: options.builtin_boot_assets,
+        })
     }
 }
 
@@ -52,8 +56,11 @@ pub(super) struct NativeVmmInstance {
     console: Option<PathBuf>,
 }
 
-impl VmInstance for NativeVmmInstance {
-    fn create(spec: InstanceSpec) -> VmmResult<Self> {
+impl NativeVmmInstance {
+    pub(super) fn create_with_assets(
+        spec: InstanceSpec,
+        builtin_boot_assets: BuiltinBootAssets,
+    ) -> VmmResult<Self> {
         let mode = match spec.checkpoint_restore.clone() {
             Some(files) => {
                 let config = build_restore_config(&spec)?;
@@ -67,12 +74,12 @@ impl VmInstance for NativeVmmInstance {
                 LaunchMode::Restore { files, config }
             }
             None => {
-                let config = build_config(&spec)?;
+                let config = build_config_with(&spec, builtin_boot_assets)?;
                 tracing::info!(
                     vcpus = config.vcpu_count,
                     memory_mib = config.memory_mib,
                     disks = config.disks.len(),
-                    kernel = %config.kernel.display(),
+                    kernel = %config.kernel,
                     "native VM configured"
                 );
                 LaunchMode::Boot(config)
@@ -82,6 +89,12 @@ impl VmInstance for NativeVmmInstance {
             mode,
             console: spec.console_output,
         })
+    }
+}
+
+impl VmInstance for NativeVmmInstance {
+    fn create(spec: InstanceSpec) -> VmmResult<Self> {
+        Self::create_with_assets(spec, BuiltinBootAssets::default())
     }
 
     fn run(self: Box<Self>, ctx: RunContext) -> VmmResult<VmExitReason> {
@@ -240,14 +253,13 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
         if spec.nested_virtualization {
             requests.push("checkpoint restore with nested virtualization");
         }
-    } else {
-        match &spec.kernel {
-            None => requests.push("booting without advanced.kernel"),
-            Some(kernel) if kernel.format != KernelFormat::Elf => requests.push("non-ELF kernels"),
-            Some(_) => {}
-        }
+    } else if matches!(&spec.kernel, Some(kernel) if kernel.format != KernelFormat::Elf) {
+        requests.push("non-ELF kernels");
     }
-    if !matches!(spec.guest_rootfs.strategy, Strategy::Disk { .. }) {
+    if matches!(
+        spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
+        Some(strategy) if !matches!(strategy, Strategy::Disk { .. })
+    ) {
         requests.push("a virtio-fs root");
     }
     if matches!(
@@ -328,21 +340,52 @@ fn should_rebind_fs_roots(spec: &InstanceSpec) -> bool {
 }
 
 /// The VM the spec asks for: resources, disks in attach order, the staged
-/// kernel and the command line.
+/// kernel path or embedded boot bytes, initramfs, and the command line.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
-    let kernel = spec
-        .kernel
-        .as_ref()
-        .ok_or_else(|| unsupported(&["booting without advanced.kernel"]))?;
+    build_config_with(spec, BuiltinBootAssets::default())
+}
+
+pub(crate) fn build_config_with(
+    spec: &InstanceSpec,
+    builtin_boot_assets: BuiltinBootAssets,
+) -> BoxliteResult<VmConfig> {
+    let kernel = match spec.kernel.as_ref() {
+        Some(prepared) => BootBlob::Path(prepared.path.clone()),
+        None => BootBlob::Bytes(builtin_boot_assets.kernel.ok_or_else(|| {
+            BoxliteError::Engine(
+                "missing built-in native guest kernel in boxlite-shim; \
+                 rebuild boxlite-shim on Linux x86_64 with the guest kernel \
+                 (`make vmm:boot:host` or `VMM_KERNEL`) or pass `advanced.kernel`"
+                    .to_string(),
+            )
+        })?),
+    };
+    let explicit_initramfs = spec.kernel.as_ref().and_then(|k| k.initramfs.as_ref());
+    let initramfs = match (explicit_initramfs, &spec.guest_rootfs) {
+        (Some(path), _) => Some(BootBlob::Path(path.clone())),
+        (None, None) => Some(BootBlob::Bytes(builtin_boot_assets.initramfs.ok_or_else(
+            || {
+                BoxliteError::Engine(
+                    "missing built-in native guest initramfs in boxlite-shim; \
+                     rebuild boxlite-shim on Linux x86_64 with the guest binaries \
+                     (boxlite-guest, mke2fs, resize2fs) or pass `advanced.kernel.initramfs`"
+                        .to_string(),
+                )
+            },
+        )?)),
+        (None, Some(_)) => None,
+    };
+    let custom_cmdline = spec.kernel.as_ref().and_then(|k| k.command_line.as_deref());
     let vcpu_count = spec.cpus.unwrap_or(DEFAULT_CPUS);
     Ok(VmConfig {
         vcpu_count,
         max_vcpus: spec.max_cpus.unwrap_or(vcpu_count),
         nested_virtualization: spec.nested_virtualization,
         memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
-        kernel: kernel.path.clone(),
-        cmdline: build_cmdline(spec, kernel.command_line.as_deref()),
-        initramfs: kernel.initramfs.clone(),
+        kernel,
+        cmdline: build_cmdline(spec, custom_cmdline),
+        initramfs,
         disks: build_disks(spec),
         filesystem: Some(build_filesystem(spec)),
         vsock: build_vsock(spec)?,
@@ -482,15 +525,13 @@ impl Vmm for Native {
         if !requests.is_empty() {
             return Err(unsupported(&requests));
         }
-        Ok(VmmInstance::new(VmRun::create(config)?))
-    }
-}
-
-// Register the VM at compile time; the run looks it up by `VmmKind`.
-inventory::submit! {
-    VmRegistration {
-        kind: VmmKind::Native,
-        create: |spec| Ok(Box::new(NativeVmmInstance::create(spec)?)),
+        let builtin_boot_assets = self.builtin_boot_assets;
+        Ok(VmmInstance::new(VmRun::create_with(config, move |spec| {
+            Ok(Box::new(NativeVmmInstance::create_with_assets(
+                spec,
+                builtin_boot_assets,
+            )?))
+        })?))
     }
 }
 

@@ -15,8 +15,8 @@
 #   - boxlite-shim      VM subprocess runner (statically links libkrun + libgvproxy)
 #   - boxlite-guest     Guest agent (Linux binary)
 #   - guest-mke2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
-#   - guest-resize2fs   Guest e2fsprogs tool (static musl, embedded under a distinct name)
-#   - libkrunfw.*       libkrunfw library (dlopen'd at runtime)
+#   - guest-resize2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
+#   - libkrunfw.*          libkrunfw library (dlopen'd at runtime)
 
 set -e
 
@@ -41,8 +41,8 @@ The runtime directory will contain:
   - boxlite-shim      VM subprocess runner (statically links libkrun + libgvproxy)
   - boxlite-guest     Guest agent (Linux binary)
   - guest-mke2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
-  - guest-resize2fs   Guest e2fsprogs tool (static musl, embedded under a distinct name)
-  - libkrunfw.*       libkrunfw library (dlopen'd at runtime)
+  - guest-resize2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
+  - libkrunfw.*          libkrunfw library (dlopen'd at runtime)
 
 Examples:
   # Build release runtime in default location
@@ -216,6 +216,86 @@ build_guest_deps() {
     print_success "Built: $mke2fs_path, $resize2fs_path"
 }
 
+# Verify or build the pinned Linux x86_64 Native VMM guest kernel (ELF64 vmlinux).
+build_vmm_kernel() {
+    if [ "$OS" != "linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+        return 0
+    fi
+
+    echo ""
+    print_section "Checking VMM guest kernel (vmlinux)..."
+
+    local default_kernel="$PROJECT_ROOT/target/vmm/boot/x86_64/vmlinux"
+    local raw_kernel="${VMM_KERNEL:-}"
+    local kernel_path="$default_kernel"
+    if [ -n "$raw_kernel" ]; then
+        if [[ "$raw_kernel" = /* ]]; then
+            kernel_path="$raw_kernel"
+        else
+            kernel_path="$PROJECT_ROOT/$raw_kernel"
+        fi
+    fi
+
+    local is_default=0
+    if [ -z "$raw_kernel" ]; then
+        is_default=1
+    else
+        local norm_kernel norm_default
+        norm_kernel=$(python3 -c 'import os, sys; print(os.path.normpath(sys.argv[1]))' "$kernel_path")
+        norm_default=$(python3 -c 'import os, sys; print(os.path.normpath(sys.argv[1]))' "$default_kernel")
+        if [ "$norm_kernel" = "$norm_default" ]; then
+            is_default=1
+        fi
+    fi
+
+    if [ -f "$kernel_path" ] && [ -s "$kernel_path" ]; then
+        if ! python3 - "$kernel_path" <<'PY'
+import os, struct, sys
+path = sys.argv[1]
+if os.path.getsize(path) < 64:
+    sys.exit(1)
+with open(path, "rb") as f:
+    header = f.read(20)
+if len(header) < 20:
+    sys.exit(1)
+if header[:4] != b"\x7fELF" or header[4] != 2 or header[5] != 1:
+    sys.exit(1)
+if struct.unpack_from("<H", header, 18)[0] != 62:
+    sys.exit(1)
+PY
+        then
+            print_error "VMM kernel is not a valid little-endian x86_64 ELF64 binary: $kernel_path"
+            exit 1
+        fi
+        print_success "Using pre-built VMM kernel: $kernel_path"
+        return 0
+    fi
+
+    if [ -e "$kernel_path" ] || [ -L "$kernel_path" ]; then
+        print_error "VMM kernel path exists but is not a non-empty regular file: $kernel_path"
+        exit 1
+    fi
+
+    if [ "$is_default" -eq 0 ]; then
+        print_error "VMM_KERNEL is set but does not exist: $kernel_path"
+        exit 1
+    fi
+
+    if [ "${SKIP_VMM_KERNEL_BUILD:-0}" = "1" ]; then
+        print_error "SKIP_VMM_KERNEL_BUILD=1 but VMM kernel not found at $kernel_path"
+        print_error "Run 'make vmm:boot:host' first or set VMM_KERNEL to a valid x86_64 ELF64 vmlinux"
+        exit 1
+    fi
+
+    bash "$SCRIPT_BUILD_DIR/build-vmm-boot.sh"
+
+    if [ ! -f "$kernel_path" ] || [ ! -s "$kernel_path" ]; then
+        print_error "Failed to build VMM guest kernel at $kernel_path"
+        exit 1
+    fi
+    print_success "Built: $kernel_path"
+}
+
 # Find and collect FFI libraries
 collect_libraries() {
     echo ""
@@ -241,6 +321,9 @@ assemble_runtime() {
 
     # The libraries are already in place — only the binaries are missing
     mkdir -p "$RUNTIME_LIBS_DIR"
+
+    # Remove standalone boot asset files so incremental builds keep runtime clean.
+    rm -f "$RUNTIME_LIBS_DIR/guest-vmlinux" "$RUNTIME_LIBS_DIR/guest-initramfs.cpio"
 
     print_step "Copying boxlite-shim... "
     cp "$SHIM_BINARY" "$RUNTIME_LIBS_DIR/"
@@ -355,9 +438,10 @@ main() {
     echo ""
 
     detect_platform
-    build_shim
+    build_vmm_kernel
     build_guest
     build_guest_deps
+    build_shim
     collect_libraries
     echo "Destination: $RUNTIME_LIBS_DIR"
 

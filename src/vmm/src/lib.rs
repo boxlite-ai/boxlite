@@ -84,7 +84,7 @@ mod x86_boot_layout;
 
 pub use chipset::{BusKind, Conflict};
 pub use config::{
-    DiskConfig, DiskFormat, FsConfig, FsShareConfig, NetConfig, RestoreConfig, VmConfig,
+    BootBlob, DiskConfig, DiskFormat, FsConfig, FsShareConfig, NetConfig, RestoreConfig, VmConfig,
     VsockConfig,
 };
 pub use control::VmControl;

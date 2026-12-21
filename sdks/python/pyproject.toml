@@ -127,6 +127,13 @@ before-all = ["""
         cp -a ".cache/$GUEST_TARGET" "target/$GUEST_TARGET"
     fi
 
+    if [ -f ".cache/vmm/boot/x86_64/vmlinux" ]; then
+        echo "Restoring VMM boot kernel from .cache/vmm/boot/x86_64/vmlinux"
+        mkdir -p target/vmm/boot/x86_64
+        cp -a ".cache/vmm/boot/x86_64/vmlinux" "target/vmm/boot/x86_64/vmlinux"
+        export SKIP_VMM_KERNEL_BUILD=1
+    fi
+
     # Run setup script (installs dependencies, such as Rust, Make, etc.)
     make setup:build
 

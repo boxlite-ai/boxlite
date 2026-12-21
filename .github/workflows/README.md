@@ -205,7 +205,10 @@ run `make coverage:infra` in a separate, path-filtered job whose failures block
 TypeScript source coverage with c8, and uploads `target/coverage/infra/lcov.info` using OIDC
 under the `infra` flag. These changes cannot select the empty-upload path.
 The `nix` job builds the CLI in the flake dev shell, with the runner's
-environment and Rust homes dropped, and boots `alpine:latest`. It runs when the
+environment and Rust homes dropped, and boots `alpine:latest`. It restores the
+shared `vmm-kernel-*` cache read-only (building it on the host on a miss) and
+forwards `SKIP_VMM_KERNEL_BUILD=1` into the dev shell so the CLI reuses
+`target/vmm/boot/x86_64/vmlinux` without recompiling Linux. It runs when the
 flake or an input of `make cli` changes (Make recipes, build scripts,
 `src/deps/`, `build.rs`, Cargo manifests, the toolchain), or on manual
 dispatch; not weekly, because `flake.lock` pins its inputs. It is not yet in
@@ -611,6 +614,16 @@ Two ordering rules, stated in each action's own header: `sccache` runs after `se
 `build-guest` and `run-in-manylinux` run after both. They are separate actions rather than one
 because sccache is job-scoped — `run-in-manylinux` mounts the sccache binary and reads the
 variables `sccache` exported, long after `build-guest` is done with them.
+
+On Linux x86_64 runners, `build-guest` restores the pinned VMM boot kernel
+(`target/vmm/boot/x86_64/vmlinux`) read-only via `actions/cache/restore` using the shared
+`vmm-kernel-*` Actions cache key maintained by `test.yml`, builds it on the host inside
+the guest build step on a cache miss, stages it at `.cache/vmm/boot/x86_64/vmlinux`, and
+removes `target/vmm/boot`.
+Both `run-in-manylinux` and Python wheel builds (`sdks/python/pyproject.toml`) restore that
+staged file into `target/vmm/boot/x86_64/vmlinux` and export `SKIP_VMM_KERNEL_BUILD=1`.
+In `test.yml`, `build-test-runtime` restores or builds the same kernel cache key for
+`linux-x64-gnu` before assembling `runtime:debug` with `SKIP_VMM_KERNEL_BUILD=1`.
 
 A `uses: ./...` action is resolved from the **checked-out tree**, not from the ref that defines the
 workflow. Jobs that check out a caller-selected commit — `build-c` and `build-runner-binary`, when

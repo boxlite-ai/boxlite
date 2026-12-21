@@ -39,6 +39,15 @@ where
     })
 }
 
+/// Loads an ELF64 kernel directly from an in-memory byte slice using the same
+/// bounds calculation and segment loading path as [`load_elf`].
+pub(crate) fn load_elf_bytes<M>(ram: &M, bytes: &[u8]) -> io::Result<LoadedKernel>
+where
+    M: GuestMemoryBackend,
+{
+    load_elf(ram, &mut io::Cursor::new(bytes))
+}
+
 fn kernel_bounds(kernel: &mut (impl Read + Seek)) -> io::Result<(u64, u64)> {
     const ELF64_HEADER_SIZE: usize = 64;
     const ELF64_PROGRAM_HEADER_SIZE: usize = 56;

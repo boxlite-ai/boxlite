@@ -4,7 +4,8 @@ BoxLite is replacing libkrun and libkrunfw with a virtualization stack it owns:
 
 - a Rust VMM in two crates, `boxlite-hypervisor` and `boxlite-vmm`, linked into
   `boxlite-shim`;
-- a pinned Linux LTS guest kernel, shipped as a file;
+- a pinned Linux LTS guest kernel, embedded into `boxlite-shim` on Linux x86_64
+  (and overridable via a file path);
 - `boxlite-guest` as the guest's PID 1.
 
 This document is the design the VMM milestones build on
@@ -872,9 +873,23 @@ exercise the same restore paths under coverage.
   no kernel or a non-ELF kernel; a virtio-fs root; datagram network backends;
   or nested virtualization on restore). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
-  configuration. On cold boot it takes its kernel from `InstanceSpec.kernel`,
-  preserves disk attach order (`vda` container, `vdb` guest root), and defaults
-  to `console=hvc0`.
+  configuration. On Linux x86_64, `boxlite-shim` embeds both the pinned ELF64
+  guest kernel (sourced from `VMM_KERNEL` or `target/vmm/boot/x86_64/vmlinux`)
+  and the uncompressed `newc` cpio initramfs directly into its `.rodata` section
+  at compile time via `include_bytes!`; neither asset is emitted as a sidecar
+  file in `runtime/` or `shim_cache`, and neither is duplicated into
+  `libboxlite`. `EngineCapabilities` advertises `builtin_kernel` and
+  `builtin_initramfs` as `true` for Native on Linux x86_64 while keeping Libkrun
+  unchanged (`builtin_initramfs: false`). On cold boot, when
+  `InstanceSpec.kernel` (`advanced.kernel`) is unset, the adapter uses the
+  embedded kernel, and an explicit `advanced.kernel` always overrides it. It
+  preserves disk attach order (`vda` container, plus `vdb` read-only guest root
+  only when `InstanceSpec.guest_rootfs` is disk-backed), and defaults to
+  `console=hvc0`. For diskless native boots (`InstanceSpec.guest_rootfs` is
+  `None`), the native engine uses the embedded initramfs (overridable by
+  `kernel.initramfs`) and boots via `rdinit=` (omitted when a custom
+  `kernel.initramfs` is supplied without an explicit `rdinit=`); the runtime
+  init pipeline skips guest rootfs preparation for native boxes.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
@@ -939,15 +954,18 @@ exercise the same restore paths under coverage.
 
 ```text
 Installed shim + libkrunfw → content digest → <home>/shims/<digest>/
-                                                  ├─ read-only → Box A shim
-                                                  └─ read-only → Box B shim
+                                               ├─ read-only → Box A shim
+                                               └─ read-only → Box B shim
 ```
 
 The cache hashes filenames, lengths, and contents in filename order. The
 runtime can reuse a digest in-process when source file metadata matches and the
 timestamps were stable before hashing. A cold start copies into a staging
 directory and renames it into place after writing the completion stamp. Boxes
-using the same shim and firmware share one published directory.
+using the same shim and firmware share one published directory; on Linux x86_64,
+the embedded Native VMM kernel and initramfs live in `boxlite-shim`'s `.rodata`
+and are therefore covered by the shim binary's digest without separate sidecar
+files.
 
 - **Inline hot path.** `ShimController::start` calls `stage_shim_async`,
   which first runs `try_stage_shim_cached` inline on the caller thread without
@@ -980,11 +998,11 @@ from the new VMM.
 
 | Item | libkrun today | New VMM | Milestone |
 | --- | --- | --- | --- |
-| Kernel | libkrunfw: Linux 6.12 with 32 patches, loaded as a shared library | a pinned LTS kernel file with BoxLite's config: `Image` on arm64; `bzImage` or ELF `vmlinux` on x86_64; the native engine takes it from `advanced.kernel` until the runtime bundles it | M1 |
+| Kernel | libkrunfw: Linux 6.12 with 32 patches, loaded as a shared library | a pinned LTS kernel file with BoxLite's config: `Image` on arm64; `bzImage` or ELF `vmlinux` on x86_64. On Linux x86_64, `boxlite-shim` embeds the pinned ELF64 kernel directly into `.rodata` via `include_bytes!` (no sidecar file in `runtime/` or `shim_cache`, not duplicated into `libboxlite`; `EngineCapabilities.builtin_kernel` is `true`), and `advanced.kernel` explicitly overrides it | M1 |
 | PID 1 | `init.krun`, which starts the agent as its child | `boxlite-guest` | M2 |
-| Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | the kernel mounts `/dev/vdb` (ext4) read-only, and the disk reports itself read-only | M2 |
-| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock root=/dev/vdb rootfstype=ext4 ro init=/boxlite/bin/boxlite-guest`, then the agent's environment as quoted `"KEY=value"` parameters (an entry holding `"` is skipped), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
-| Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | unchanged | M2 |
+| Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | uncompressed `newc` cpio initramfs embedded directly into `boxlite-shim`'s `.rodata` via `include_bytes!` on Linux x86_64 (`InstanceSpec.guest_rootfs` is `None`, `EngineCapabilities.builtin_initramfs` is `true`, no sidecar file in `runtime/` or `shim_cache`, not duplicated into `libboxlite`, overridable via `kernel.initramfs`; promoted from initial rootfs and remounted read-only by `boxlite-guest`) or `/dev/vdb` ext4 read-only (`Strategy::Disk`) | M2 |
+| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock` with `rdinit=/boxlite/bin/boxlite-guest` (omitted when a custom `kernel.initramfs` is supplied or custom cmdline sets `rdinit=`) for initramfs roots, or `root=/dev/vdb rootfstype=ext4 ro init=/boxlite/bin/boxlite-guest` for disk roots, then the agent's environment as quoted `"KEY=value"` parameters (entries with an empty key, `=` in the key, or `"` are skipped, and `rdinit` is filtered for initramfs roots), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
+| Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | `vda` container disk (qcow2, read-write); `vdb` guest root (raw, read-only) attached only for disk-backed guest roots | M2 |
 | virtio-fs | one device per share: `BoxLiteShared` (read-write) and one per volume | one device, with each share as an export under it | M2 (SHARED), M3 (volumes) |
 | vsock | guest CID 3; host `box.sock` to guest port 2695 for gRPC, guest to host port 2696 as the ready signal (`src/shared/src/constants.rs:20-26`) | unchanged | M2 |
 | Network | virtio-net to gvproxy in the shim (a stream socket with 4-byte length prefixes on Linux, datagrams with the `VFKT` handshake on macOS), with 192.168.127.2/24 set by the agent | unchanged; no TSI | M2 |
@@ -1094,9 +1112,13 @@ The kernel then boots itself (Linux v6.12):
    `:1580`). The virtio-mmio probe reads each device's magic value and ID
    (`drivers/virtio/virtio_mmio.c:640`, `:656`), and each read is an MMIO exit
    to the VMM's device.
-4. **Root and init.** `prepare_namespace` mounts `/dev/vdb` read-only as `/`
-   (`init/main.c:1593`, `init/do_mounts.c:60-69`), and `kernel_init` executes
-   the `init=` program as PID 1 (`init/main.c:594-605`, `:1509`).
+4. **Root and init.** For diskless initramfs roots, the kernel unpacks the
+   initramfs into rootfs and `kernel_init` executes the `rdinit=` program as
+   PID 1 (`init/main.c:594-605`, `:1509`), which promotes `/` and remounts both
+   the initial and promoted rootfs mounts read-only. For disk-backed roots,
+   `prepare_namespace` mounts `/dev/vdb` read-only as `/` (`init/main.c:1593`,
+   `init/do_mounts.c:60-69`), and `kernel_init` executes the `init=` program as
+   PID 1.
 5. **Agent.** `boxlite-guest` applies its sysctl hardening and forks its zygote
    before any thread (`src/guest/src/main.rs:106-120`). It then serves gRPC on
    vsock port 2695, connects to port 2696 to report ready, and waits for

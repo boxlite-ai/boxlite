@@ -13,8 +13,16 @@
 //! This ensures networking survives detach operations - the gvproxy lives in the
 //! shim subprocess, not the main boxlite process.
 
+mod builtin_assets;
 mod crash_capture;
 mod timesync;
+
+#[cfg(test)]
+#[path = "../build_initramfs.rs"]
+mod build_initramfs;
+#[cfg(test)]
+#[path = "../build_kernel.rs"]
+mod build_kernel;
 
 use std::path::Path;
 use std::thread;
@@ -23,7 +31,7 @@ use std::time::{Duration, Instant};
 use boxlite::vmm::exit_info::ExitErrorKind;
 use boxlite::{
     util,
-    vmm::{self, ExitInfo, InstanceSpec, VmmConfig, controller::watchdog},
+    vmm::{self, BuiltinBootAssets, ExitInfo, InstanceSpec, VmmConfig, controller::watchdog},
 };
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use crash_capture::CrashCapture;
@@ -203,8 +211,11 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
     let transport = config.transport.clone();
     let engine_kind = config.engine;
 
-    // Initialize engine options with defaults
-    let options = VmmConfig::default();
+    // Initialize engine options with boot assets embedded in this shim binary.
+    let options = VmmConfig::default().with_builtin_boot_assets(BuiltinBootAssets {
+        kernel: builtin_assets::BUILTIN_KERNEL,
+        initramfs: builtin_assets::BUILTIN_INITRAMFS,
+    });
 
     // Create engine using inventory pattern (no match statement needed!)
     // Engines auto-register themselves at compile time

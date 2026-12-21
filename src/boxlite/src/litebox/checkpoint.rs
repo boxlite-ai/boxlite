@@ -94,8 +94,8 @@ impl LaunchDisks {
                     || vdb.disk_path != layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME)
             })
             || !matches!(
-                &spec.guest_rootfs.strategy,
-                crate::rootfs::guest::Strategy::Disk { disk_path, .. } if disk_path == &vdb.disk_path
+                spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
+                Some(crate::rootfs::guest::Strategy::Disk { disk_path, .. }) if disk_path == &vdb.disk_path
             )
         {
             return Err(invalid());

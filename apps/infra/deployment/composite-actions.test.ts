@@ -166,6 +166,33 @@ test('every composite action declares a name and description and marks its shell
   }
 })
 
+test('build-guest restores the vmm kernel read-only before building guest artifacts', () => {
+  const steps: any[] = readAction('build-guest').runs.steps ?? []
+  const restoreIndex = steps.findIndex((step) => step.id === 'vmm-kernel')
+  const buildIndex = steps.findIndex((step) => step.run !== undefined)
+  assert.notEqual(restoreIndex, -1, 'build-guest must declare the vmm-kernel restore step')
+  assert.notEqual(buildIndex, -1, 'build-guest must declare its guest build shell step')
+  assert.ok(restoreIndex < buildIndex, 'vmm-kernel restore must run before the guest build step')
+  assert.equal(steps[restoreIndex].uses, 'actions/cache/restore@v4')
+  assert.equal(steps[restoreIndex].with?.path, 'target/vmm/boot/x86_64')
+  assert.match(String(steps[restoreIndex].with?.key), /^vmm-kernel-/)
+  assert.equal(
+    steps.some((step) => String(step.uses ?? '') === 'actions/cache@v4'),
+    false,
+    'build-guest must not write the default-branch cache via actions/cache@v4',
+  )
+  assert.equal(
+    steps.some((step) => step.name === 'Build the VMM boot kernel'),
+    false,
+    'build-guest must not run a separate Build the VMM boot kernel step',
+  )
+  assert.equal(
+    steps.some((step) => step.name === 'Stage the VMM boot kernel'),
+    false,
+    'build-guest must not run a separate Stage the VMM boot kernel step',
+  )
+})
+
 /* ------------------------------------------------------------------ run-in-manylinux */
 
 /** The action's own build.sh assembly, cut at the redirect so the docker run is left out. */

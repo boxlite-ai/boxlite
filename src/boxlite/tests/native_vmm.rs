@@ -1,4 +1,4 @@
-//! Native KVM first-box acceptance: ext4 PID 1 boot, ready notification and exec.
+//! Native KVM first-box acceptance: initramfs PID 1 boot, ready notification and exec.
 //! Run with `make test:integration:vmm:native` on Linux x86_64 with /dev/kvm.
 
 mod common;
@@ -16,12 +16,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-/// Console lines the boot must reach, in order.
+/// Console lines the diskless initramfs boot must reach, in order.
 const PROGRESS: &[&str] = &[
     "virtio_blk virtio0: [vda]",
-    "virtio_blk virtio1: [vdb]",
-    "Mounted root (ext4 filesystem) readonly",
-    "devtmpfs: mounted",
     "Run /boxlite/bin/boxlite-guest as init process",
     "[guest] T+0ms: agent starting",
     "tracing initialized",
@@ -57,7 +54,7 @@ fn assert_in_order(log: &str, steps: &[&str]) {
 
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
-async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
+async fn first_box_runs_boxlite_guest_as_pid_1_on_initramfs() {
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
     let home = PerTestBoxHome::new();
     let runtime = native_runtime(&home);
@@ -104,6 +101,14 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
 
     assert_in_order(&console, PROGRESS);
     assert!(
+        !console.contains("virtio_blk virtio1: [vdb]"),
+        "native initramfs boot must not attach a vdb guest rootfs disk; console:\n{console}"
+    );
+    assert!(
+        !console.contains("Mounted root (ext4 filesystem)"),
+        "native initramfs boot must not mount an ext4 guest root; console:\n{console}"
+    );
+    assert!(
         !console.contains("Unable to mount root fs"),
         "the kernel did not mount the guest root"
     );
@@ -117,6 +122,67 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
         !console.contains("Resizing ext4 filesystem on"),
         "default disk sizing must not resize the mounted root filesystem"
     );
+
+    bx.stop().await.expect("stop the native box");
+    runtime
+        .remove(bx.id().as_str(), true)
+        .await
+        .expect("remove the native box");
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm and a boxlite-shim with embedded boot assets"]
+async fn first_box_boots_from_builtin_kernel_and_initramfs() {
+    let home = PerTestBoxHome::new();
+    let runtime = RuntimeBuilder::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .build()
+    .expect("create the native runtime without custom kernel feature");
+
+    let mut options = common::alpine_opts();
+    options.advanced.vmm = Some(VmmKind::Native);
+    let bx = runtime.create(options, None).await.expect("create the box");
+
+    bx.start()
+        .await
+        .expect("native box must boot from built-in kernel and initramfs");
+    let output = shell_output(&bx, "printf builtin-ok").await;
+    assert_eq!(output, "builtin-ok");
+
+    let console_log = home
+        .path
+        .join("boxes")
+        .join(bx.id().as_str())
+        .join("logs")
+        .join("console.log");
+    let console = std::fs::read_to_string(&console_log)
+        .unwrap_or_else(|e| panic!("read {}: {e}", console_log.display()));
+    println!("--- console.log ---\n{console}");
+
+    assert_in_order(
+        &console,
+        &[
+            "virtio_blk virtio0: [vda]",
+            "Run /boxlite/bin/boxlite-guest as init process",
+        ],
+    );
+    assert!(
+        !console.contains("virtio_blk virtio1: [vdb]"),
+        "native builtin boot must not attach a vdb guest rootfs disk; console:\n{console}"
+    );
+    assert!(
+        !console.contains("Mounted root (ext4 filesystem)"),
+        "native builtin boot must not mount an ext4 guest root; console:\n{console}"
+    );
+    assert!(
+        !console.contains("Unable to mount root fs"),
+        "the kernel did not mount the guest root"
+    );
+    assert!(!console.contains("Failed to connect to notify vsock"));
+    assert!(!console.contains("Kernel panic"), "console:\n{console}");
 
     bx.stop().await.expect("stop the native box");
     runtime
