@@ -773,7 +773,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			startSpan.RecordError(err)
 			startSpan.SetStatus(codes.Error, "box start failed")
 			startSpan.End()
-			return bx.ID(), "", fmt.Errorf("failed to start box: %w", err)
+			return bx.ID(), "", fmt.Errorf("failed to start box: %w", classifyMountStartError(err))
 		}
 		startSpan.End()
 		c.recordPulledImage(ctx, boxDto.Id, bx)
@@ -856,7 +856,7 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 		return "", err
 	}
 	if err := bx.Start(ctx); err != nil {
-		return "", err
+		return "", classifyMountStartError(err)
 	}
 	// The other place a box is first started: one created with SkipStart has
 	// pulled nothing until now.

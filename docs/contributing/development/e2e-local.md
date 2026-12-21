@@ -11,8 +11,9 @@ real microVMs through libkrun — only run on hardware that allows nested virtua
 workflow selects one of two **persistent** VMs: it starts the primary in `us-east5-a`,
 or falls back to `us-east4-a` after the first rejected primary start. The selected
 VM runs tests and is **stopped** (never deleted), preserving its build and image caches.
-One e2e run selects from the pool at a time; newer runs queue behind the active run,
-and GitHub keeps only the newest pending run.
+One e2e run selects from the pool at a time. GitHub keeps only the newest
+pending run in the VM queue. Unlabeled PRs and fork pushes awaiting fresh
+approval use a separate group so they cannot replace an approved run.
 
 ## How it runs
 
@@ -40,10 +41,39 @@ flowchart LR
   quota, network, or metadata errors fail without fallback, as does a boot still pending
   after five minutes.
 - **e2e-tests** — runs on the selected self-hosted runner (`gcp-e2e` and instance-name
-  labels, 50-minute timeout):
-  verifies `/dev/kvm`, installs build dependencies, then runs `make test:integration`.
+  labels). It verifies `/dev/kvm` and installs build dependencies. Core and SDK
+  changes run `make test:integration`. Volume changes select the Filestore suite
+  below. Mixed changes run both. The job timeout is 50 minutes, or 95 minutes
+  when Filestore is selected.
 - **stop-runner** — always runs at the end and stops the VM so it stops costing money,
   except when a `debug` dispatch fails and leaves the VM running for the SSH session.
+
+### Filestore without a cloud instance
+
+The `filestore` suite runs for changes to the local NFS service, volume API,
+Runner volume handling, guest storage and mounts, the Filestore cases, or
+the workflow itself. Both suites use the same `e2e-local` label gate. To run just this
+suite on a trusted branch, select `filestore` under **Run workflow** or run:
+
+```bash
+gh workflow run e2e-local.yml --ref main -f suite=filestore
+```
+
+The VM starts [Ganesha](../../../apps/infra-local/README.md#standalone-nfs)
+on loopback, checks NFSv4.1 reads and writes across a remount, then runs the
+[local API and Runner tests](../../../apps/e2e/README.md#local-nfs-ganesha).
+The job requires at least five lifecycle and twenty distinct Filestore volume
+cases with no skips. The mixed-backend case mounts local RustFS through FUSE,
+not an AWS bucket. Each persistent VM reuses its installed `mount-s3` client.
+Only a VM missing the client downloads and verifies the pinned package.
+Only this step enables real Runner volume cleanup with a 10-second interval.
+The sharing case checks a single hard NFSv4.1 mount and a `0777` data directory.
+It waits out the interval before each destroy, checks that the same mount survives
+the first destroy, then checks that the last destroy releases it before teardown.
+If stack shutdown, mount inspection or unmount fails,
+teardown retains the CI export. Failure uploads use only nextest and run logs;
+disk cleanup excludes Filestore and object-storage mount roots.
+Manual dispatch defaults to the original `integration` suite.
 
 ### Runner registration
 
@@ -79,6 +109,12 @@ debugging. Each VM keeps its own caches, so the first backup run has a cold buil
   A change to this workflow therefore affects pull requests only after it merges. Same-repo
   PRs re-run on every push while labeled; a fork PR runs only the head commit that was
   labeled — after new pushes, remove and re-add the label to approve the new code.
+  The gate checks the current PR against the event before and after selecting
+  suites, using one read-only GitHub request per check. A closed PR, removed label,
+  changed repository, base branch or head commit skips the queued run. API errors
+  fail the gate. A VM starts only if at least one suite was selected. Tests
+  check out the verified commit and can read but not write GitHub Actions caches.
+  This restriction does not change the VM's local build caches.
 - Manual `workflow_dispatch`, with an optional `debug` input that opens an SSH session if the
   tests fail, and a `registries` input: `local` (the default, and what every push and labeled
   PR uses) replays images from the
