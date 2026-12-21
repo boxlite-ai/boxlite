@@ -45,7 +45,7 @@ class Runner:
                     "CHECKPOINTS_ENABLED", "CHECKPOINT_ARCHIVE_PREFIX", "STORAGE_EMULATOR_HOST"):
             values[key] = env[key]
         settings = local.STATE / f"{self.port}.env"
-        with settings.open("w", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+        with open(settings, "w", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
             for key, value in values.items():
                 print(f"{key}={json.dumps(value)}", file=stream)
         log = env["BOXLITE_E2E_RUNNER_LOG"]

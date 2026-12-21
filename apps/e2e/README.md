@@ -892,12 +892,11 @@ Boxes and checkpoints in place. The environment owner handles drain and cleanup.
 
 ### Dual Runner CI
 
-The Agent lifecycle E2E workflow runs on a disposable Ubuntu VM for pull
-requests that touch the selected Runner, installation and checkpoint paths.
-After the workflow lands on the default branch, it can also run on demand
-from Actions → Agent lifecycle E2E → Run workflow. Choose the revision to
-test. The job builds that revision and the pinned bundle-era Runner against
-one native SDK. It never connects to a deployed stage.
+The Test workflow runs these cases inside API Tests after API coverage
+for selected Runner, installation, checkpoint and workflow changes.
+Drafts defer Test. Weekly and manual Test runs include these cases.
+The step reuses the API workspace and builds the current and pinned
+bundle-era Runners against one native SDK. It uses only local services.
 
 The job runs `make test:e2e:dual-runner` on a fresh GitHub-hosted machine
 with KVM, FUSE, Docker Compose and systemd. The two services have separate

@@ -1116,7 +1116,7 @@ test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE
 .PHONY: test\:e2e\:dual-runner
 test\:e2e\:dual-runner:
 	@test "$$RUNNER_ENVIRONMENT" = github-hosted && test "$$GITHUB_ACTIONS" = true
-	$(MAKE) test:e2e:deps test:e2e:deps:apps
+	$(MAKE) test:e2e:deps
 	$(MAKE) runtime:debug
 	$(MAKE) SETUP_DONE=1 test:e2e:build:python dev:go
 	$(MAKE) test:e2e:build:runner test:e2e:build:proxies

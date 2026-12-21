@@ -12,6 +12,19 @@ import dual_runner as dual  # noqa: E402
 
 
 class DualRunnerTest(unittest.TestCase):
+    @patch.object(dual, "sudo")
+    @patch.object(dual.local, "wait_http")
+    @patch.object(dual.local, "request", return_value=[{"name": dual.A, "state": "ready", "id": "a"}])
+    def test_runner_writes_private_service_settings(self, request, wait_http, sudo):
+        from collections import defaultdict
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dual.local, "STATE", Path(tmp)):
+            env = defaultdict(str, BOXLITE_E2E_RUNNER_LOG=str(Path(tmp) / "runner.log"))
+            dual.Runner(dual.A, 38080, "test-key").start(env, "runner")
+            settings = Path(tmp) / "38080.env"
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            self.assertIn('BOXLITE_RUNNER_TOKEN="test-key"', settings.read_text())
+
     def setUp(self):
         self.pair = dual.Placement(SimpleNamespace(id="id-a"), SimpleNamespace(id="id-b"), {})
 
