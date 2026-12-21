@@ -1,0 +1,825 @@
+use super::tests::{
+    ChildGuard, create_test_runtime, running_state, spawn_dummy_process, test_box_config_in_layout,
+    write_pid_file_with_fingerprint,
+};
+use super::*;
+use crate::litebox::archive::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME};
+
+fn write_staged_checkpoint_files(checkpoint_dir: &std::path::Path) {
+    std::fs::create_dir_all(checkpoint_dir).unwrap();
+    std::fs::write(checkpoint_dir.join(STATE_FILENAME), b"state-bytes").unwrap();
+    std::fs::write(checkpoint_dir.join(MEMORY_FILENAME), b"memory-bytes").unwrap();
+    std::fs::write(checkpoint_dir.join(GUEST_ROOTFS_FILENAME), b"guest-bytes").unwrap();
+}
+
+fn staged_checkpoint(runtime: &RuntimeImpl) -> (BoxConfig, BoxState, BoxFilesystemLayout) {
+    let config = test_box_config_in_layout(false, runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    write_staged_checkpoint_files(&layout.checkpoint_dir());
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Configured;
+    state.pending_memory_restore = true;
+    state.rootfs_initialized = Some(true);
+    (config, state, layout)
+}
+
+fn write_mismatched_pid_file(pid_file: &std::path::Path, pid: u32) {
+    if let Some(parent) = pid_file.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let real_start = crate::util::process_start_time(pid).unwrap();
+    let wrong_start = real_start.saturating_add(12_345);
+    std::fs::write(pid_file, format!("{pid}\n{wrong_start}\n")).unwrap();
+}
+
+#[test]
+fn adopt_recovered_shim_clears_pending_memory_restore() {
+    let mut state = BoxState::new();
+    state.pending_memory_restore = true;
+    state.adopt_recovered_shim(4242);
+    assert_eq!(state.status, BoxStatus::Running);
+    assert_eq!(state.pid, Some(4242));
+    assert!(!state.pending_memory_restore);
+}
+
+#[test]
+fn pending_memory_restore_and_rootfs_initialized_serde_roundtrip() {
+    let default_state = BoxState::new();
+    let json = serde_json::to_value(&default_state).unwrap();
+    assert!(json.get("pending_memory_restore").is_none());
+    assert!(json.get("rootfs_initialized").is_none());
+
+    let mut active = BoxState::new();
+    active.pending_memory_restore = true;
+    active.rootfs_initialized = Some(true);
+    let roundtrip: BoxState =
+        serde_json::from_str(&serde_json::to_string(&active).unwrap()).unwrap();
+    assert!(roundtrip.pending_memory_restore);
+    assert_eq!(roundtrip.rootfs_initialized, Some(true));
+}
+
+#[test]
+fn recovery_preserves_unstarted_and_before_write_failed_checkpoints() {
+    let (runtime, _temp) = create_test_runtime();
+
+    // Case #1: Configured + pending=true + pid=None, no shim.pid.
+    let (cfg_unstarted, state_unstarted, layout_unstarted) = staged_checkpoint(&runtime);
+    runtime
+        .box_manager
+        .add_box(&cfg_unstarted, &state_unstarted)
+        .unwrap();
+
+    // Case #2: Failed + pending=true + pid=None, stale dead shim.pid.
+    let (cfg_retry, mut state_retry, layout_retry) = staged_checkpoint(&runtime);
+    state_retry.status = BoxStatus::Failed;
+    std::fs::write(layout_retry.pid_file_path(), "999999\n1\n").unwrap();
+    runtime
+        .box_manager
+        .add_box(&cfg_retry, &state_retry)
+        .unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert!(watchers.is_empty());
+
+    let loaded_unstarted = runtime.box_manager.update_box(&cfg_unstarted.id).unwrap();
+    assert_eq!(loaded_unstarted.status, BoxStatus::Configured);
+    assert!(loaded_unstarted.pending_memory_restore);
+    assert_eq!(loaded_unstarted.pid, None);
+    assert!(
+        layout_unstarted
+            .checkpoint_dir()
+            .join(STATE_FILENAME)
+            .exists()
+    );
+    assert!(
+        layout_unstarted
+            .checkpoint_dir()
+            .join(MEMORY_FILENAME)
+            .exists()
+    );
+
+    let loaded_retry = runtime.box_manager.update_box(&cfg_retry.id).unwrap();
+    assert_eq!(loaded_retry.status, BoxStatus::Failed);
+    assert!(loaded_retry.pending_memory_restore);
+    assert_eq!(loaded_retry.pid, None);
+    assert!(layout_retry.checkpoint_dir().join(STATE_FILENAME).exists());
+    assert!(!layout_retry.pid_file_path().exists());
+}
+
+#[test]
+fn recovery_cleans_delivered_checkpoint_when_shim_died_before_write_all() {
+    let (runtime, _temp) = create_test_runtime();
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    // BeforeWrite committed pending=false and pid=Some(dead_pid).
+    state.pending_memory_restore = false;
+    state.pid = Some(999_999);
+    std::fs::write(layout.pid_file_path(), "999999\n1\n").unwrap();
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert!(watchers.is_empty());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert!(!loaded.pending_memory_restore);
+    assert!(!layout.checkpoint_dir().exists());
+    assert!(!layout.pid_file_path().exists());
+}
+
+#[test]
+fn recovery_fences_live_uncommitted_checkpoint_shim_as_paused() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    state.started_at = Some(chrono::Utc::now());
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert!(
+        watchers.is_empty(),
+        "Paused shim must not get Running watcher"
+    );
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Paused);
+    assert_eq!(loaded.pid, Some(pid));
+    assert_eq!(loaded.started_at, None);
+    assert!(!loaded.pending_memory_restore);
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+    assert!(layout.checkpoint_dir().join(MEMORY_FILENAME).exists());
+    assert!(layout.pid_file_path().exists());
+}
+
+/// Regression for #3482: a dead shim whose PID was reused by an unrelated live
+/// process must not deadlock recovery, keep stale checkpoint state, or kill the
+/// unrelated process.
+#[test]
+fn recovery_cleans_reused_pid_without_deadlock_or_killing_unrelated_process() {
+    let (runtime, _temp) = create_test_runtime();
+
+    for (initial_status, expected_status) in [
+        (BoxStatus::Configured, BoxStatus::Stopped),
+        (BoxStatus::Paused, BoxStatus::Stopped),
+        (BoxStatus::Failed, BoxStatus::Failed),
+    ] {
+        let (pid, child) = spawn_dummy_process();
+        let _child = ChildGuard(child);
+
+        let (config, mut state, layout) = staged_checkpoint(&runtime);
+        state.status = initial_status;
+        state.pending_memory_restore = false;
+        state.pid = Some(pid);
+        write_mismatched_pid_file(&layout.pid_file_path(), pid);
+        runtime.box_manager.add_box(&config, &state).unwrap();
+
+        let watchers = runtime.recover_boxes().unwrap();
+        assert!(watchers.is_empty());
+        assert!(
+            crate::util::is_process_alive(pid),
+            "unrelated reused PID must never be killed"
+        );
+
+        let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+        assert_eq!(loaded.status, expected_status);
+        assert_eq!(loaded.pid, None);
+        assert!(!loaded.pending_memory_restore);
+        assert!(!layout.checkpoint_dir().exists());
+        assert!(!layout.pid_file_path().exists());
+    }
+}
+
+#[test]
+fn recovery_adopts_live_running_checkpoint_and_cleans_stopped_residual() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    // Case #7: Running + live shim + guest-rootfs.ext4 kept until stop().
+    let cfg_running = test_box_config_in_layout(false, &runtime);
+    let layout_running = runtime
+        .layout
+        .box_layout(cfg_running.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(layout_running.checkpoint_dir()).unwrap();
+    std::fs::write(
+        layout_running.checkpoint_dir().join(GUEST_ROOTFS_FILENAME),
+        b"guest",
+    )
+    .unwrap();
+    write_pid_file_with_fingerprint(&layout_running.pid_file_path(), pid);
+    runtime
+        .box_manager
+        .add_box(&cfg_running, &running_state(pid))
+        .unwrap();
+
+    // Case #8: Stopped box after reboot with leftover checkpoint/ and shim.pid.
+    let (cfg_stopped, mut state_stopped, layout_stopped) = staged_checkpoint(&runtime);
+    state_stopped.status = BoxStatus::Stopped;
+    state_stopped.pending_memory_restore = false;
+    std::fs::write(layout_stopped.pid_file_path(), "999999\n1\n").unwrap();
+    runtime
+        .box_manager
+        .add_box(&cfg_stopped, &state_stopped)
+        .unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert_eq!(watchers.len(), 1);
+    assert_eq!(watchers[0].0.id(), &cfg_running.id);
+    assert!(
+        layout_running
+            .checkpoint_dir()
+            .join(GUEST_ROOTFS_FILENAME)
+            .exists()
+    );
+
+    assert!(!layout_stopped.checkpoint_dir().exists());
+    assert!(!layout_stopped.pid_file_path().exists());
+}
+
+#[test]
+fn recovery_refuses_to_mutate_unverified_live_pid_without_shim_pid() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    // No shim.pid file on disk.
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert!(watchers.is_empty());
+    assert!(crate::util::is_process_alive(pid));
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Paused);
+    assert_eq!(loaded.pid, Some(pid));
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+}
+
+/// Regression for #3480: a single box with an unreadable directory must be
+/// logged and skipped without preventing other healthy boxes from recovering.
+#[cfg(unix)]
+#[test]
+fn recovery_isolates_single_box_error_without_blocking_healthy_box() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Skip if running as root (chmod 000 does not deny root).
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    // Broken box: unreadable box_home triggers PermissionDenied on try_exists().
+    let (bad_cfg, mut bad_state, bad_layout) = staged_checkpoint(&runtime);
+    bad_state.pending_memory_restore = false;
+    bad_state.pid = Some(999_999);
+    runtime.box_manager.add_box(&bad_cfg, &bad_state).unwrap();
+    std::fs::set_permissions(&bad_cfg.box_home, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Healthy running box.
+    let ok_cfg = test_box_config_in_layout(false, &runtime);
+    let ok_layout = runtime
+        .layout
+        .box_layout(ok_cfg.id.as_str(), false)
+        .unwrap();
+    write_pid_file_with_fingerprint(&ok_layout.pid_file_path(), pid);
+    runtime
+        .box_manager
+        .add_box(&ok_cfg, &running_state(pid))
+        .unwrap();
+
+    let result = runtime.recover_boxes();
+    // Restore permissions before any assertions so TempDir cleanup always succeeds.
+    let _ = std::fs::set_permissions(&bad_cfg.box_home, std::fs::Permissions::from_mode(0o755));
+
+    let watchers = result.expect("single broken box must not abort runtime recovery");
+    assert_eq!(watchers.len(), 1);
+    assert_eq!(watchers[0].0.id(), &ok_cfg.id);
+    assert!(bad_layout.checkpoint_dir().exists());
+}
+
+#[test]
+fn recovery_skips_orphan_directory_with_live_shim_and_blocks_pending_snapshot() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    // Orphan directory (no DB record) with a live shim.pid.
+    let orphan_id = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
+    let orphan_dir = runtime.layout.boxes_dir().join(orphan_id);
+    std::fs::create_dir_all(&orphan_dir).unwrap();
+    write_pid_file_with_fingerprint(&orphan_dir.join("shim.pid"), pid);
+
+    // Pending restore box with a .snapshot_pending marker.
+    let (cfg, state, layout) = staged_checkpoint(&runtime);
+    let marker = layout.root().join(".snapshot_pending");
+    std::fs::write(
+        &marker,
+        r#"{"snapshot_dir":"/nonexistent","container_disk":"/nonexistent"}"#,
+    )
+    .unwrap();
+    runtime.box_manager.add_box(&cfg, &state).unwrap();
+
+    runtime.recover_boxes().unwrap();
+    assert!(
+        orphan_dir.exists(),
+        "orphan with live shim must not be deleted"
+    );
+    assert!(
+        marker.exists(),
+        "pending restore must skip recover_pending_snapshot"
+    );
+}
+
+#[tokio::test]
+async fn ensure_disk_mutable_blocks_pending_paused_and_uncommitted_live_shim() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    // Pending restore box -> rejected.
+    let (pending_cfg, pending_state, _) = staged_checkpoint(&runtime);
+    let (pending_bx, _) = runtime.get_or_create_box_impl(pending_cfg, pending_state);
+    assert!(matches!(
+        pending_bx.ensure_disk_mutable(),
+        Err(BoxliteError::InvalidState(_))
+    ));
+
+    // Paused box -> rejected.
+    let paused_cfg = test_box_config_in_layout(false, &runtime);
+    let mut paused_state = BoxState::new();
+    paused_state.status = BoxStatus::Paused;
+    let (paused_bx, _) = runtime.get_or_create_box_impl(paused_cfg, paused_state);
+    assert!(matches!(
+        paused_bx.ensure_disk_mutable(),
+        Err(BoxliteError::InvalidState(_))
+    ));
+
+    // Configured box with live shim.pid -> rejected.
+    let live_cfg = test_box_config_in_layout(false, &runtime);
+    write_pid_file_with_fingerprint(&live_cfg.box_home.join("shim.pid"), pid);
+    let (live_bx, _) = runtime.get_or_create_box_impl(live_cfg, BoxState::new());
+    assert!(matches!(
+        live_bx.ensure_disk_mutable(),
+        Err(BoxliteError::InvalidState(_))
+    ));
+
+    // Running box with live shim.pid -> allowed (online clone/snapshot path).
+    let running_cfg = test_box_config_in_layout(false, &runtime);
+    write_pid_file_with_fingerprint(&running_cfg.box_home.join("shim.pid"), pid);
+    let (running_bx, _) = runtime.get_or_create_box_impl(running_cfg, running_state(pid));
+    assert!(running_bx.ensure_disk_mutable().is_ok());
+
+    // Configured + live state.pid + missing shim.pid -> rejected.
+    let unverified_cfg = test_box_config_in_layout(false, &runtime);
+    let mut unverified_state = BoxState::new();
+    unverified_state.status = BoxStatus::Configured;
+    unverified_state.pid = Some(pid);
+    let (unverified_bx, _) = runtime.get_or_create_box_impl(unverified_cfg, unverified_state);
+    assert!(matches!(
+        unverified_bx.ensure_disk_mutable(),
+        Err(BoxliteError::InvalidState(_))
+    ));
+
+    // Failed + live state.pid + corrupt shim.pid -> rejected.
+    let corrupt_cfg = test_box_config_in_layout(false, &runtime);
+    std::fs::create_dir_all(&corrupt_cfg.box_home).unwrap();
+    std::fs::write(corrupt_cfg.box_home.join("shim.pid"), "corrupt\n").unwrap();
+    let mut corrupt_state = BoxState::new();
+    corrupt_state.status = BoxStatus::Failed;
+    corrupt_state.pid = Some(pid);
+    let (corrupt_bx, _) = runtime.get_or_create_box_impl(corrupt_cfg, corrupt_state);
+    assert!(matches!(
+        corrupt_bx.ensure_disk_mutable(),
+        Err(BoxliteError::InvalidState(_))
+    ));
+
+    // Configured / Failed + live state.pid + explicit PID reuse mismatch -> allowed.
+    for status in [BoxStatus::Configured, BoxStatus::Failed] {
+        let reused_cfg = test_box_config_in_layout(false, &runtime);
+        write_mismatched_pid_file(&reused_cfg.box_home.join("shim.pid"), pid);
+        let mut reused_state = BoxState::new();
+        reused_state.status = status;
+        reused_state.pid = Some(pid);
+        let (reused_bx, _) = runtime.get_or_create_box_impl(reused_cfg, reused_state);
+        assert!(
+            reused_bx.ensure_disk_mutable().is_ok(),
+            "explicit PID reuse in status {status} must allow offline disk mutation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn paused_stop_kills_verified_live_shim_and_cleans_checkpoint() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, mut child) = spawn_dummy_process();
+
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let (bx, _) = runtime.get_or_create_box_impl(config.clone(), state);
+    bx.stop().await.expect("stop paused live shim must succeed");
+
+    assert!(
+        !crate::util::is_process_alive(pid),
+        "stop() on Paused box must actually stop the verified live shim"
+    );
+    assert!(!layout.pid_file_path().exists());
+    assert!(!layout.checkpoint_dir().exists());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert!(!loaded.pending_memory_restore);
+
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn paused_stop_refuses_unverified_live_shim_without_mutating_state() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    // Missing shim.pid makes the live DB PID unverified.
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let (bx, _) = runtime.get_or_create_box_impl(config.clone(), state);
+    let err = bx.stop().await.unwrap_err();
+    assert!(matches!(err, BoxliteError::InvalidState(_)));
+    assert!(
+        crate::util::is_process_alive(pid),
+        "refused stop() must not kill an unverified live PID"
+    );
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Paused);
+    assert_eq!(loaded.pid, Some(pid));
+}
+
+#[tokio::test]
+async fn paused_stop_cleans_reused_pid_without_killing_unrelated_process() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    write_mismatched_pid_file(&layout.pid_file_path(), pid);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let (bx, _) = runtime.get_or_create_box_impl(config.clone(), state);
+    bx.stop()
+        .await
+        .expect("stop on provably reused PID must succeed");
+
+    assert!(
+        crate::util::is_process_alive(pid),
+        "unrelated reused PID must never be killed"
+    );
+    assert!(!layout.pid_file_path().exists());
+    assert!(!layout.checkpoint_dir().exists());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert!(!loaded.pending_memory_restore);
+}
+
+#[test]
+fn recovery_persists_legacy_lock_id_on_unverified_live_pid_and_handles_dead_shim_pid() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    // Legacy row (lock_id = None), live DB PID A, shim.pid points to dead PID B.
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    assert!(state.lock_id.is_none());
+    std::fs::write(layout.pid_file_path(), "999999\n1\n").unwrap();
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert!(watchers.is_empty());
+    assert!(crate::util::is_process_alive(pid));
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Paused);
+    assert_eq!(loaded.pid, Some(pid));
+    assert!(
+        loaded.lock_id.is_some(),
+        "newly allocated legacy lock_id must be persisted before early return"
+    );
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+    assert!(layout.pid_file_path().exists());
+}
+
+#[tokio::test]
+async fn failed_stop_refuses_unverified_live_shim_without_mutating_state() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let config = test_box_config_in_layout(false, &runtime);
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Failed;
+    state.pid = Some(pid);
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    // Missing shim.pid makes the live DB PID unverified.
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let (bx, _) = runtime.get_or_create_box_impl(config.clone(), state);
+    let err = bx.stop().await.unwrap_err();
+    assert!(matches!(err, BoxliteError::InvalidState(_)));
+    assert!(
+        crate::util::is_process_alive(pid),
+        "refused stop() on Failed box must not kill an unverified live PID"
+    );
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Failed);
+    assert_eq!(loaded.pid, Some(pid));
+}
+
+#[test]
+fn recovery_settles_non_checkpoint_running_box_with_missing_or_corrupt_pid_file() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let missing_cfg = test_box_config_in_layout(true, &runtime);
+    runtime
+        .box_manager
+        .add_box(&missing_cfg, &running_state(pid))
+        .unwrap();
+
+    let corrupt_cfg = test_box_config_in_layout(true, &runtime);
+    let corrupt_layout = runtime
+        .layout
+        .box_layout(corrupt_cfg.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(corrupt_layout.root()).unwrap();
+    std::fs::write(corrupt_layout.pid_file_path(), "not-a-valid-pid").unwrap();
+    runtime
+        .box_manager
+        .add_box(&corrupt_cfg, &running_state(pid))
+        .unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert!(watchers.is_empty());
+
+    let missing_loaded = runtime.box_manager.update_box(&missing_cfg.id).unwrap();
+    assert_eq!(missing_loaded.status, BoxStatus::Stopped);
+
+    let corrupt_loaded = runtime.box_manager.update_box(&corrupt_cfg.id).unwrap();
+    assert_eq!(corrupt_loaded.status, BoxStatus::Stopped);
+    assert!(!corrupt_layout.pid_file_path().exists());
+}
+
+#[test]
+fn shutdown_sync_refuses_to_signal_unverified_checkpoint_and_paused_boxes() {
+    let (runtime, _temp) = create_test_runtime();
+    let (ckpt_pid, ckpt_child) = spawn_dummy_process();
+    let _ckpt_child = ChildGuard(ckpt_child);
+    let (paused_pid, paused_child) = spawn_dummy_process();
+    let _paused_child = ChildGuard(paused_child);
+
+    // Non-detached Running box with checkpoint/ and missing shim.pid (UnverifiedLive).
+    let (ckpt_cfg, mut ckpt_state, ckpt_layout) = staged_checkpoint(&runtime);
+    ckpt_state.status = BoxStatus::Running;
+    ckpt_state.pending_memory_restore = false;
+    ckpt_state.pid = Some(ckpt_pid);
+    runtime.box_manager.add_box(&ckpt_cfg, &ckpt_state).unwrap();
+
+    // Non-detached Paused box with live state.pid and missing shim.pid.
+    let paused_cfg = test_box_config_in_layout(false, &runtime);
+    let mut paused_state = BoxState::new();
+    paused_state.status = BoxStatus::Paused;
+    paused_state.pid = Some(paused_pid);
+    runtime
+        .box_manager
+        .add_box(&paused_cfg, &paused_state)
+        .unwrap();
+
+    runtime.shutdown_sync();
+
+    assert!(
+        crate::util::is_process_alive(ckpt_pid),
+        "shutdown_sync must not signal an unverified checkpoint PID"
+    );
+    assert!(
+        crate::util::is_process_alive(paused_pid),
+        "shutdown_sync must not signal a Paused box PID"
+    );
+    assert!(ckpt_layout.checkpoint_dir().join(STATE_FILENAME).exists());
+    assert_eq!(
+        runtime.box_manager.update_box(&ckpt_cfg.id).unwrap().status,
+        BoxStatus::Running
+    );
+    assert_eq!(
+        runtime
+            .box_manager
+            .update_box(&paused_cfg.id)
+            .unwrap()
+            .status,
+        BoxStatus::Paused
+    );
+}
+
+#[test]
+fn recovery_phase1_and_phase15_protect_unverified_live_pid_with_dead_shim_pid() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid_a, child_a) = spawn_dummy_process();
+    let _child_a = ChildGuard(child_a);
+
+    // Phase 1: auto_delete=Some(1), DB PID A is alive, shim.pid points to dead PID B.
+    let mut auto_rm_cfg = test_box_config_in_layout(false, &runtime);
+    auto_rm_cfg.options.auto_delete = Some(1);
+    assert!(auto_rm_cfg.options.removes_on_stop());
+    let auto_rm_layout = runtime
+        .layout
+        .box_layout(auto_rm_cfg.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(auto_rm_layout.root()).unwrap();
+    std::fs::write(auto_rm_layout.pid_file_path(), "999999\n1\n").unwrap();
+    let mut auto_rm_state = BoxState::new();
+    auto_rm_state.status = BoxStatus::Failed;
+    auto_rm_state.pid = Some(pid_a);
+    runtime
+        .box_manager
+        .add_box(&auto_rm_cfg, &auto_rm_state)
+        .unwrap();
+
+    // Phase 1.5: no checkpoint/ and non-Paused status, DB PID A is alive,
+    // shim.pid points to dead PID B, .snapshot_pending marker present.
+    let snap_cfg = test_box_config_in_layout(false, &runtime);
+    let snap_layout = runtime
+        .layout
+        .box_layout(snap_cfg.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(snap_layout.root()).unwrap();
+    std::fs::write(snap_layout.pid_file_path(), "999999\n1\n").unwrap();
+    let marker = snap_layout.root().join(".snapshot_pending");
+    std::fs::write(
+        &marker,
+        r#"{"snapshot_dir":"/nonexistent","container_disk":"/nonexistent"}"#,
+    )
+    .unwrap();
+    let mut snap_state = BoxState::new();
+    snap_state.status = BoxStatus::Failed;
+    snap_state.pending_memory_restore = false;
+    snap_state.pid = Some(pid_a);
+    runtime.box_manager.add_box(&snap_cfg, &snap_state).unwrap();
+
+    runtime.recover_boxes().unwrap();
+
+    assert!(
+        auto_rm_layout.root().exists(),
+        "Phase 1 must not remove auto_remove box dir with unverified live DB PID"
+    );
+    assert!(
+        runtime
+            .box_manager
+            .box_by_id(&auto_rm_cfg.id)
+            .unwrap()
+            .is_some(),
+        "Phase 1 must not remove auto_remove DB record with unverified live DB PID"
+    );
+    assert!(
+        marker.exists(),
+        "Phase 1.5 must not run recover_pending_snapshot with unverified live DB PID"
+    );
+    assert!(crate::util::is_process_alive(pid_a));
+}
+
+#[tokio::test]
+async fn stopped_stop_refuses_unverified_live_checkpoint_shim_without_mutating_state() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (mut config, mut state, layout) = staged_checkpoint(&runtime);
+    config.options.auto_delete = Some(1);
+    assert!(config.options.removes_on_stop());
+    state.status = BoxStatus::Stopped;
+    state.pending_memory_restore = false;
+    state.pid = None;
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    // Legacy PID file without start_time fingerprint makes the live PID UnverifiedLive.
+    std::fs::write(layout.pid_file_path(), format!("{pid}\n")).unwrap();
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let (bx, _) = runtime.get_or_create_box_impl(config.clone(), state);
+    let err = bx.stop().await.unwrap_err();
+    assert!(matches!(err, BoxliteError::InvalidState(_)));
+    assert!(
+        crate::util::is_process_alive(pid),
+        "refused stop() on Stopped box must not kill an unverified live PID"
+    );
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+    assert!(layout.pid_file_path().exists());
+    assert!(layout.root().exists());
+
+    let loaded = runtime
+        .box_manager
+        .box_by_id(&config.id)
+        .unwrap()
+        .expect("refused stop() must not auto-remove DB record")
+        .1;
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+}
+
+#[tokio::test]
+async fn stopped_stop_kills_verified_live_checkpoint_shim_and_cleans_checkpoint() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, mut child) = spawn_dummy_process();
+
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.status = BoxStatus::Stopped;
+    state.pending_memory_restore = false;
+    state.pid = None;
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let (bx, _) = runtime.get_or_create_box_impl(config.clone(), state);
+    bx.stop()
+        .await
+        .expect("stop on Stopped box with verified live shim must succeed");
+
+    assert!(
+        !crate::util::is_process_alive(pid),
+        "stop() on Stopped box must stop the verified live shim"
+    );
+    assert!(!layout.pid_file_path().exists());
+    assert!(!layout.checkpoint_dir().exists());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert!(!loaded.pending_memory_restore);
+
+    let _ = child.wait();
+}

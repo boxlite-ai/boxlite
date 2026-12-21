@@ -1,0 +1,469 @@
+use std::path::Path;
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::litebox::archive::{
+    FullCheckpointManifest, GUEST_ROOTFS_FILENAME, MANIFEST_FILENAME, MEMORY_FILENAME,
+    MemoryCheckpointMetadata, STATE_FILENAME, build_full_archive, build_zstd_tar_archive,
+    sha256_file, sparse_sha256_file,
+};
+use crate::runtime::layout::FilesystemLayout;
+use crate::runtime::options::{BoxliteOptions, NetworkMode};
+use crate::vmm::VmmKind;
+
+const TEST_PLATFORM: &str = "linux-x86_64-kvm";
+
+fn native_options() -> BoxOptions {
+    let mut options = BoxOptions::default();
+    options.advanced.vmm = Some(VmmKind::Native);
+    options
+}
+
+fn sample_full_manifest(
+    state_checksum: String,
+    state_size_bytes: u64,
+    memory_checksum: String,
+    memory_size_bytes: u64,
+    guest_rootfs_checksum: String,
+    container_disk_checksum: String,
+) -> FullCheckpointManifest {
+    FullCheckpointManifest {
+        format_version: FullCheckpointManifest::FORMAT_VERSION,
+        box_name: Some("imported-ckpt".into()),
+        image: "alpine:latest".into(),
+        box_options: native_options(),
+        memory_checkpoint: MemoryCheckpointMetadata {
+            memory_size_bytes,
+            engine: "native".into(),
+            platform: TEST_PLATFORM.into(),
+            container_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            state_checksum,
+            state_size_bytes,
+            memory_checksum,
+            guest_rootfs_checksum,
+            outbound_disabled: false,
+        },
+        container_disk_checksum,
+        exported_at: "2026-12-21T00:00:00Z".into(),
+    }
+}
+
+fn build_fixture_files(
+    dir: &Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let disk = dir.join("disk.qcow2");
+    crate::disk::qcow2::write_test_qcow2(&disk, None);
+    let state = dir.join(STATE_FILENAME);
+    std::fs::write(&state, b"BXLVMST1-synthetic-state-payload").unwrap();
+    let memory = dir.join(MEMORY_FILENAME);
+    let mut mem_bytes = vec![0u8; 128 * 1024];
+    mem_bytes[4096] = 0x5a;
+    mem_bytes[96 * 1024] = 0xa5;
+    std::fs::write(&memory, &mem_bytes).unwrap();
+    let guest_rootfs = dir.join(GUEST_ROOTFS_FILENAME);
+    std::fs::write(&guest_rootfs, b"synthetic-guest-rootfs-ext4").unwrap();
+    (disk, state, memory, guest_rootfs)
+}
+
+fn manifest_for_files(
+    disk: &Path,
+    state: &Path,
+    memory: &Path,
+    guest_rootfs: &Path,
+) -> FullCheckpointManifest {
+    sample_full_manifest(
+        sha256_file(state).unwrap(),
+        std::fs::metadata(state).unwrap().len(),
+        sparse_sha256_file(memory).unwrap(),
+        std::fs::metadata(memory).unwrap().len(),
+        sha256_file(guest_rootfs).unwrap(),
+        sha256_file(disk).unwrap(),
+    )
+}
+
+fn write_corrupt_tail_archive(archive_path: &Path, manifest: &[u8]) {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(manifest.len() as u64);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, MANIFEST_FILENAME, manifest)
+        .unwrap();
+    builder.get_mut().extend([0xff; 512]);
+    let tar = builder.into_inner().unwrap();
+    std::fs::write(archive_path, tar).unwrap();
+}
+
+fn new_test_runtime() -> (Arc<RuntimeImpl>, TempDir) {
+    let dir = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: dir.path().join("runtime"),
+        ..Default::default()
+    })
+    .unwrap();
+    (runtime, dir)
+}
+
+#[test]
+fn checkpoint_manifest_is_checked_before_archive_members_are_extracted() {
+    let dir = TempDir::new_in("/tmp").unwrap();
+    let layout = FilesystemLayout::new(dir.path().join("home"), Default::default());
+    std::fs::create_dir_all(layout.temp_dir()).unwrap();
+    let archive_path = dir.path().join("checkpoint.boxlite");
+
+    let valid = sample_full_manifest(
+        "sha256:state".into(),
+        64,
+        "sparse-sha256:memory".into(),
+        128 * 1024,
+        "sha256:guest".into(),
+        "sha256:disk".into(),
+    );
+
+    let mut empty_disk_checksum = valid.clone();
+    empty_disk_checksum.container_disk_checksum.clear();
+
+    let mut zero_state_size = valid.clone();
+    zero_state_size.memory_checkpoint.state_size_bytes = 0;
+
+    let mut zero_memory_size = valid.clone();
+    zero_memory_size.memory_checkpoint.memory_size_bytes = 0;
+
+    let mut bad_state_prefix = valid.clone();
+    bad_state_prefix.memory_checkpoint.state_checksum = "sparse-sha256:state".into();
+
+    let mut bad_memory_prefix = valid.clone();
+    bad_memory_prefix.memory_checkpoint.memory_checksum = "sha256:memory".into();
+
+    let mut wrong_engine = valid.clone();
+    wrong_engine.memory_checkpoint.engine = "libkrun".into();
+
+    let mut wrong_platform = valid.clone();
+    wrong_platform.memory_checkpoint.platform = "darwin-arm64-hvf".into();
+
+    let mut non_native_target = valid.clone();
+    non_native_target.box_options.advanced.vmm = Some(VmmKind::Libkrun);
+
+    let mut nested = valid.clone();
+    nested.box_options.advanced.nested_virtualization = true;
+
+    for (manifest, policy, expected_kind) in [
+        (
+            &empty_disk_checksum,
+            ArchiveImportPolicy::Trusted,
+            "storage",
+        ),
+        (&zero_state_size, ArchiveImportPolicy::Trusted, "storage"),
+        (&zero_memory_size, ArchiveImportPolicy::Trusted, "storage"),
+        (&bad_state_prefix, ArchiveImportPolicy::Trusted, "storage"),
+        (&bad_memory_prefix, ArchiveImportPolicy::Trusted, "storage"),
+        (&valid, ArchiveImportPolicy::UntrustedRemote, "unsupported"),
+        (&wrong_engine, ArchiveImportPolicy::Trusted, "unsupported"),
+        (&wrong_platform, ArchiveImportPolicy::Trusted, "unsupported"),
+        (
+            &non_native_target,
+            ArchiveImportPolicy::Trusted,
+            "unsupported",
+        ),
+        (&nested, ArchiveImportPolicy::Trusted, "unsupported"),
+    ] {
+        write_corrupt_tail_archive(&archive_path, &manifest.to_json_bytes().unwrap());
+        let err = extract_and_validate_with_platform(&archive_path, &layout, policy, TEST_PLATFORM)
+            .unwrap_err();
+        match expected_kind {
+            "storage" => assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}"),
+            "unsupported" => assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}"),
+            _ => unreachable!(),
+        }
+        assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
+    }
+
+    // Without platform override, production path remains fail-closed.
+    write_corrupt_tail_archive(&archive_path, &valid.to_json_bytes().unwrap());
+    let err = extract_and_validate(&archive_path, &layout).unwrap_err();
+    assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn full_checkpoint_import_stages_dual_files_without_receipts_or_extra_members() {
+    let (runtime, dir) = new_test_runtime();
+    let (disk, state, memory, guest_rootfs) = build_fixture_files(dir.path());
+    let extra = dir.path().join("extra.txt");
+    std::fs::write(&extra, b"must-not-leak-into-box-home").unwrap();
+
+    let mut manifest = manifest_for_files(&disk, &state, &memory, &guest_rootfs);
+    manifest.memory_checkpoint.outbound_disabled = true;
+    let archive_path = dir.path().join("checkpoint.boxlite");
+    build_zstd_tar_archive(
+        &archive_path,
+        &manifest.to_json_bytes().unwrap(),
+        &[
+            (disk.as_path(), disk_filenames::CONTAINER_DISK),
+            (state.as_path(), STATE_FILENAME),
+            (memory.as_path(), MEMORY_FILENAME),
+            (guest_rootfs.as_path(), GUEST_ROOTFS_FILENAME),
+            (extra.as_path(), "extra.txt"),
+        ],
+        1,
+    )
+    .unwrap();
+
+    let imported = import_box_with_platform(
+        &runtime,
+        BoxArchive::new(&archive_path),
+        Some("restored".into()),
+        TEST_PLATFORM,
+    )
+    .await
+    .unwrap();
+
+    let (config, box_state) = runtime
+        .box_manager
+        .box_by_id(imported.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(box_state.status, BoxStatus::Configured);
+    assert!(box_state.pending_memory_restore);
+    assert_eq!(box_state.rootfs_initialized, Some(true));
+    assert_eq!(box_state.pid, None);
+    assert_eq!(
+        config.container.id.as_str(),
+        manifest.memory_checkpoint.container_id
+    );
+    assert_eq!(
+        box_state.outbound_policy.as_ref().map(|p| p.mode.clone()),
+        Some(NetworkMode::Disabled)
+    );
+
+    let checkpoint_dir = BoxFilesystemLayout::checkpoint_dir_for(&config.box_home);
+    assert_eq!(
+        std::fs::read(checkpoint_dir.join(STATE_FILENAME)).unwrap(),
+        std::fs::read(&state).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(checkpoint_dir.join(MEMORY_FILENAME)).unwrap(),
+        std::fs::read(&memory).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(checkpoint_dir.join(GUEST_ROOTFS_FILENAME)).unwrap(),
+        std::fs::read(&guest_rootfs).unwrap()
+    );
+    assert!(
+        config
+            .box_home
+            .join("disks")
+            .join(disk_filenames::CONTAINER_DISK)
+            .exists()
+    );
+    assert!(!config.box_home.join("extra.txt").exists());
+    assert!(!checkpoint_dir.join("extra.txt").exists());
+
+    // Zero disk receipt files are written.
+    let mut entries: Vec<String> = std::fs::read_dir(&checkpoint_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME]
+    );
+    assert_eq!(
+        std::fs::read_dir(runtime.layout.temp_dir())
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn full_checkpoint_import_rejects_tampering_size_mismatch_and_missing_members() {
+    let (runtime, dir) = new_test_runtime();
+    let (disk, state, memory, guest_rootfs) = build_fixture_files(dir.path());
+    let base_manifest = manifest_for_files(&disk, &state, &memory, &guest_rootfs);
+    let archive_path = dir.path().join("tampered.boxlite");
+
+    // Tamper each of the 4 files independently.
+    for target in ["disk", "state", "memory", "guest-rootfs"] {
+        let tamper_dir = TempDir::new_in(dir.path()).unwrap();
+        let (d, s, m, g) = build_fixture_files(tamper_dir.path());
+        match target {
+            "disk" => {
+                let mut bytes = std::fs::read(&d).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xff;
+                std::fs::write(&d, bytes).unwrap();
+            }
+            "state" => {
+                let mut bytes = std::fs::read(&s).unwrap();
+                bytes[0] ^= 0xff;
+                std::fs::write(&s, bytes).unwrap();
+            }
+            "memory" => {
+                let mut bytes = std::fs::read(&m).unwrap();
+                bytes[4096] ^= 0xff;
+                std::fs::write(&m, bytes).unwrap();
+            }
+            "guest-rootfs" => {
+                let mut bytes = std::fs::read(&g).unwrap();
+                bytes[0] ^= 0xff;
+                std::fs::write(&g, bytes).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        build_full_archive(&archive_path, &base_manifest, &d, &s, &m, &g, 1).unwrap();
+        let err = import_box_with_platform(
+            &runtime,
+            BoxArchive::new(&archive_path),
+            None,
+            TEST_PLATFORM,
+        )
+        .await
+        .err()
+        .expect("tampered member must fail import");
+        assert!(
+            matches!(err, BoxliteError::Storage(_)),
+            "target={target} err={err:?}"
+        );
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "target={target} err={err}"
+        );
+        assert!(runtime.list_info().await.unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_dir(runtime.layout.temp_dir())
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    // Declared size mismatch on state and memory.
+    for target in ["state", "memory"] {
+        let mut bad_manifest = base_manifest.clone();
+        if target == "state" {
+            bad_manifest.memory_checkpoint.state_size_bytes += 1;
+        } else {
+            bad_manifest.memory_checkpoint.memory_size_bytes += 1;
+        }
+        build_full_archive(
+            &archive_path,
+            &bad_manifest,
+            &disk,
+            &state,
+            &memory,
+            &guest_rootfs,
+            1,
+        )
+        .unwrap();
+        let err = import_box_with_platform(
+            &runtime,
+            BoxArchive::new(&archive_path),
+            None,
+            TEST_PLATFORM,
+        )
+        .await
+        .err()
+        .expect("size mismatch must fail import");
+        assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+        assert!(err.to_string().contains("size mismatch"), "{err}");
+    }
+
+    // Missing required members.
+    let all_members: [(&Path, &str); 4] = [
+        (disk.as_path(), disk_filenames::CONTAINER_DISK),
+        (state.as_path(), STATE_FILENAME),
+        (memory.as_path(), MEMORY_FILENAME),
+        (guest_rootfs.as_path(), GUEST_ROOTFS_FILENAME),
+    ];
+    for omit in [STATE_FILENAME, MEMORY_FILENAME, GUEST_ROOTFS_FILENAME] {
+        let kept: Vec<(&Path, &str)> = all_members
+            .iter()
+            .copied()
+            .filter(|(_, name)| *name != omit)
+            .collect();
+        build_zstd_tar_archive(
+            &archive_path,
+            &base_manifest.to_json_bytes().unwrap(),
+            &kept,
+            1,
+        )
+        .unwrap();
+        let err = import_box_with_platform(
+            &runtime,
+            BoxArchive::new(&archive_path),
+            None,
+            TEST_PLATFORM,
+        )
+        .await
+        .err()
+        .expect("missing member must fail import");
+        assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+        assert!(err.to_string().contains(omit), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn full_checkpoint_import_rejects_backing_reference_and_invalid_container_id() {
+    let (runtime, dir) = new_test_runtime();
+    let (_, state, memory, guest_rootfs) = build_fixture_files(dir.path());
+    let backing_disk = dir.path().join("backing.qcow2");
+    crate::disk::qcow2::write_test_qcow2(&backing_disk, Some("/etc/passwd"));
+    let archive_path = dir.path().join("backing.boxlite");
+
+    let manifest = manifest_for_files(&backing_disk, &state, &memory, &guest_rootfs);
+    build_full_archive(
+        &archive_path,
+        &manifest,
+        &backing_disk,
+        &state,
+        &memory,
+        &guest_rootfs,
+        1,
+    )
+    .unwrap();
+    let err = import_box_with_platform(
+        &runtime,
+        BoxArchive::new(&archive_path),
+        None,
+        TEST_PLATFORM,
+    )
+    .await
+    .err()
+    .expect("backing file reference must fail import");
+    assert!(matches!(err, BoxliteError::InvalidState(_)), "{err:?}");
+    assert!(runtime.list_info().await.unwrap().is_empty());
+
+    let (clean_disk, _, _, _) = build_fixture_files(dir.path());
+    let mut bad_cid_manifest = manifest_for_files(&clean_disk, &state, &memory, &guest_rootfs);
+    bad_cid_manifest.memory_checkpoint.container_id = "not-a-valid-container-id!".into();
+    build_full_archive(
+        &archive_path,
+        &bad_cid_manifest,
+        &clean_disk,
+        &state,
+        &memory,
+        &guest_rootfs,
+        1,
+    )
+    .unwrap();
+    let err = import_box_with_platform(
+        &runtime,
+        BoxArchive::new(&archive_path),
+        None,
+        TEST_PLATFORM,
+    )
+    .await
+    .err()
+    .expect("invalid container_id must fail import");
+    assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+    assert!(runtime.list_info().await.unwrap().is_empty());
+}
