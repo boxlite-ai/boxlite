@@ -4,7 +4,6 @@ import (
 	"net"
 	"testing"
 
-	logrus "github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -73,11 +72,15 @@ func TestUDPDestinationAllowed_LinkLocalAndBroadcastDenied(t *testing.T) {
 	}
 }
 
-func TestBlockedDestinationLog_OneLinePerDestination(t *testing.T) {
-	hook := logrustest.NewLocal(logrus.StandardLogger())
-	defer hook.Reset()
-
+func newTestBlockedDestinationLog() (*blockedDestinationLog, *logrustest.Hook) {
+	logger, hook := logrustest.NewNullLogger()
 	blocked := newBlockedDestinationLog()
+	blocked.logger = logger
+	return blocked, hook
+}
+
+func TestBlockedDestinationLog_OneLinePerDestination(t *testing.T) {
+	blocked, hook := newTestBlockedDestinationLog()
 	dest := ipv4Addr(t, "1.2.3.4")
 
 	// Drops 2..9 are neither a new destination nor an order-of-magnitude
@@ -95,10 +98,7 @@ func TestBlockedDestinationLog_OneLinePerDestination(t *testing.T) {
 }
 
 func TestBlockedDestinationLog_LogsEachNewDestination(t *testing.T) {
-	hook := logrustest.NewLocal(logrus.StandardLogger())
-	defer hook.Reset()
-
-	blocked := newBlockedDestinationLog()
+	blocked, hook := newTestBlockedDestinationLog()
 	blocked.note(ipv4Addr(t, "1.2.3.4"), 53)
 	blocked.note(ipv4Addr(t, "1.2.3.4"), 443) // same IP, different port
 	blocked.note(ipv4Addr(t, "5.6.7.8"), 53)
@@ -109,10 +109,7 @@ func TestBlockedDestinationLog_LogsEachNewDestination(t *testing.T) {
 }
 
 func TestBlockedDestinationLog_BoundedByDestinationCap(t *testing.T) {
-	hook := logrustest.NewLocal(logrus.StandardLogger())
-	defer hook.Reset()
-
-	blocked := newBlockedDestinationLog()
+	blocked, hook := newTestBlockedDestinationLog()
 	// One drop per distinct port, past the cap. The milestone lines (drops
 	// 1, 10, 100) coincide with new destinations, so they add no extra
 	// entries; every drop past the cap must be silent.
@@ -130,10 +127,7 @@ func TestBlockedDestinationLog_BoundedByDestinationCap(t *testing.T) {
 }
 
 func TestBlockedDestinationLog_MilestoneKeepsFloodVisible(t *testing.T) {
-	hook := logrustest.NewLocal(logrus.StandardLogger())
-	defer hook.Reset()
-
-	blocked := newBlockedDestinationLog()
+	blocked, hook := newTestBlockedDestinationLog()
 	dest := ipv4Addr(t, "1.2.3.4")
 	for i := 0; i < 100; i++ {
 		blocked.note(dest, 53)

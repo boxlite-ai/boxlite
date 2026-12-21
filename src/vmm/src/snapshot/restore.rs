@@ -10,7 +10,9 @@ use std::{
 use boxlite_hypervisor::{KvmVm, X86Vm};
 use vm_memory::GuestAddress;
 
-use super::image::{Header, expect_eof};
+use super::image::Header;
+#[cfg(test)]
+use super::image::expect_eof;
 use crate::{
     Error, RestoreConfig, Result, Vm,
     cpu_features::X86MemoryCaps,
@@ -27,7 +29,13 @@ fn open_snapshot(state_path: &Path, memory_path: &Path) -> Result<(Header, File,
     let memory = File::open(memory_path).map_err(Error::Snapshot)?;
     let header = Header::read(&mut state)?;
     let meta = memory.metadata().map_err(Error::Snapshot)?;
-    if meta.is_file() && meta.len() != header.ram_len {
+    if !meta.is_file() {
+        return Err(Error::Snapshot(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot memory path must be a regular file",
+        )));
+    }
+    if meta.len() != header.ram_len {
         return Err(Error::Snapshot(io::Error::new(
             io::ErrorKind::InvalidData,
             "snapshot memory file length does not match the header",
@@ -42,11 +50,9 @@ pub(crate) fn from_paths(
     config: RestoreConfig,
     console: Box<dyn Write + Send>,
 ) -> Result<Vm<KvmVm>> {
-    let (header, mut state, mut memory) = open_snapshot(state_path, memory_path)?;
-    from_header_with_devices(
-        header,
-        &mut state,
-        &mut memory,
+    from_paths_with_devices(
+        state_path,
+        memory_path,
         prepare_kvm,
         Some((&config, console)),
     )
@@ -54,8 +60,40 @@ pub(crate) fn from_paths(
 
 #[cfg(test)]
 pub(crate) fn from_paths_device_less(state_path: &Path, memory_path: &Path) -> Result<Vm<KvmVm>> {
-    let (header, mut state, mut memory) = open_snapshot(state_path, memory_path)?;
-    from_header_with_devices(header, &mut state, &mut memory, prepare_kvm, None)
+    from_paths_with(state_path, memory_path, prepare_kvm)
+}
+
+#[cfg(test)]
+pub(super) fn from_paths_with<H, C>(
+    state_path: &Path,
+    memory_path: &Path,
+    prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
+    from_paths_with_devices(state_path, memory_path, prepare, None)
+}
+
+fn from_paths_with_devices<H, C>(
+    state_path: &Path,
+    memory_path: &Path,
+    prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
+    devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
+    let (header, mut state, memory) = open_snapshot(state_path, memory_path)?;
+    from_header_with_devices(
+        header,
+        &mut state,
+        move |ranges| GuestRam::from_file(ranges, memory),
+        prepare,
+        devices,
+    )
 }
 
 fn prepare_kvm(
@@ -94,13 +132,24 @@ where
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
     let header = Header::read(state_reader)?;
-    from_header_with_devices(header, state_reader, memory_reader, prepare, None)
+    from_header_with_devices(
+        header,
+        state_reader,
+        |ranges| {
+            let ram = GuestRam::new(ranges)?;
+            ram.read_image(memory_reader)?;
+            expect_eof(memory_reader, "trailing bytes in snapshot memory file")?;
+            Ok(ram)
+        },
+        prepare,
+        None,
+    )
 }
 
 fn from_header_with_devices<H, C>(
     header: Header,
     state_reader: &mut impl Read,
-    memory_reader: &mut impl Read,
+    load_ram: impl FnOnce(&[(GuestAddress, usize)]) -> Result<GuestRam>,
     prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
     devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
 ) -> Result<Vm<H>>
@@ -127,9 +176,7 @@ where
         config.validate()?;
     }
     let create = prepare(&ranges)?;
-    let ram = GuestRam::new(&ranges)?;
-    ram.read_image(memory_reader)?;
-    expect_eof(memory_reader, "trailing bytes in snapshot memory file")?;
+    let ram = load_ram(&ranges)?;
     if let Some((config, console)) = devices {
         let (writer, worker) =
             ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;

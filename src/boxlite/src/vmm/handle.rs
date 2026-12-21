@@ -165,6 +165,18 @@ impl VmHandle {
         self.handler()?.rollback_start(&self.run.identity)
     }
 
+    pub(crate) fn request_rollback_start(&self) -> boxlite_shared::BoxliteResult<Option<bool>> {
+        self.handler()?.request_rollback_start(&self.run.identity)
+    }
+
+    pub(crate) fn poll_rollback_stopped(&self) -> boxlite_shared::BoxliteResult<bool> {
+        self.handler()?.poll_rollback_stopped(&self.run.identity)
+    }
+
+    pub(crate) fn finish_rollback_start(&self) -> boxlite_shared::BoxliteResult<()> {
+        self.handler()?.finish_rollback_start(&self.run.identity)
+    }
+
     pub(crate) fn checked_record(&self) -> boxlite_shared::BoxliteResult<PidRecord> {
         self.run.identity.check_record()?;
         Ok(self.run.identity.process)
@@ -175,7 +187,7 @@ impl VmHandle {
         remaining: Option<Duration>,
     ) -> boxlite_shared::BoxliteResult<()> {
         let started = tokio::time::Instant::now();
-        if self.run.identity.engine == VmmKind::Native {
+        if Self::engine_capabilities(self.run.identity.engine).control_stop {
             // The reply only acknowledges submission. Reserve time for launcher
             // cleanup even when a device operation blocks the serial listener.
             let limit = Duration::from_secs(10);

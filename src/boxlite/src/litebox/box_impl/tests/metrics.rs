@@ -86,6 +86,12 @@ impl Guest for MockMetricsGuest {
     ) -> Result<Response<ResizeFilesystemResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn set_online_cpus(
+        &self,
+        _: Request<boxlite_shared::SetOnlineCpusRequest>,
+    ) -> Result<Response<boxlite_shared::SetOnlineCpusResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn get_metrics(
         &self,
         _: Request<GetMetricsRequest>,

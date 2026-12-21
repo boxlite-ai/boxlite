@@ -6,131 +6,104 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
+	"syscall"
 	"testing"
 )
 
 func installOpenCodeFixture(t *testing.T, root string) string {
 	t.Helper()
 	dir := filepath.Join(root, openCodeTarget)
-	release := filepath.Join(dir, "2.2.2", "linux-amd64")
-	writeAgentFixture(t, release, openCodeFiles...)
-	if err := os.Symlink(release, filepath.Join(dir, "current")); err != nil {
-		t.Fatal(err)
-	}
-	return release
+	writeAgentFixture(t, dir, "opencode")
+	return dir
 }
 
-func TestAgentPublicationGuestRuntime(t *testing.T) {
+func TestDirectInstallationAllowsPackageChanges(t *testing.T) {
 	c := &Client{testAgentRoot: t.TempDir()}
-	release := installOpenCodeFixture(t, c.testAgentRoot)
-	writeAgentFixture(t, release, "launch.sh")
-	if _, err := c.planAgentMounts(nil); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("incomplete runtime was accepted: %v", err)
-	}
-	writeAgentFixture(t, release, "opencode-musl", "libstdc++.so.6", "libgcc_s.so.1")
+	root := filepath.Join(c.testAgentRoot, agentTarget)
+	writeAgentFixture(t, filepath.Join(root, "codex"), "bin/codex", "resources/new-helper")
+	writeAgentFixture(t, filepath.Join(root, "another-agent"), "bin/cli")
 	plan, err := c.planAgentMounts(nil)
+	if err != nil || plan.source != root || plan.openCode {
+		t.Fatalf("unexpected directory bind: %+v, %v", plan, err)
+	}
+}
+
+func TestDirectInstallationPreservesBundles(t *testing.T) {
+	c := &Client{testAgentRoot: t.TempDir()}
+	root := filepath.Dir(installOpenCodeFixture(t, c.testAgentRoot))
+	snapshot := filepath.Join(root, ".bundles", "abc123", "opencode")
+	writeAgentFixture(t, snapshot, "opencode")
+	cli := filepath.Join(snapshot, "opencode")
+	before, err := os.Stat(cli)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for guest, source := range map[string]string{
-		"opencode": "launch.sh", "opencode-glibc": "opencode",
-		"opencode-musl": "opencode-musl", "libstdc++.so.6": "libstdc++.so.6", "libgcc_s.so.1": "libgcc_s.so.1",
+	plan, err := c.planAgentMounts(nil)
+	if err != nil || plan.source != root || !plan.openCode {
+		t.Fatalf("cannot bind installation alongside bundles: %+v, %v", plan, err)
+	}
+	after, err := os.Stat(cli)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("existing Box lost its snapshot: %v", err)
+	}
+}
+
+func TestDirectInstallationRejectsUnsafeDirectories(t *testing.T) {
+	for name, damage := range map[string]func(string) error{
+		"other hidden directory": func(root string) error { return os.Mkdir(filepath.Join(root, ".bundles-old"), 0755) },
+		"bundle symlink":         func(root string) error { return os.Symlink(root, filepath.Join(root, ".bundles")) },
+		"writable bundles": func(root string) error {
+			dir := filepath.Join(root, ".bundles")
+			if err := os.Mkdir(dir, 0755); err != nil {
+				return err
+			}
+			return os.Chmod(dir, 0777)
+		},
+		"loose file":       func(root string) error { return os.WriteFile(filepath.Join(root, "auth.json"), nil, 0600) },
+		"link":             func(root string) error { return os.Symlink(root, filepath.Join(root, "alias")) },
+		"writable package": func(root string) error { return os.Chmod(filepath.Join(root, "opencode"), 0777) },
+		"writable root":    func(root string) error { return os.Chmod(root, 0777) },
+		"writable parent":  func(root string) error { return os.Chmod(filepath.Dir(root), 0777) },
 	} {
-		from, err := os.Stat(filepath.Join(release, source))
-		if err != nil {
-			t.Fatal(err)
-		}
-		to, err := os.Stat(filepath.Join(plan.bundle, "opencode", guest))
-		if err != nil || !os.SameFile(from, to) {
-			t.Fatalf("guest %s does not pin %s: %v", guest, source, err)
-		}
+		t.Run(name, func(t *testing.T) {
+			c := &Client{testAgentRoot: t.TempDir()}
+			root := filepath.Dir(installOpenCodeFixture(t, c.testAgentRoot))
+			if err := damage(root); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.planAgentMounts(nil); err == nil {
+				t.Fatal("unsafe installation accepted")
+			}
+		})
 	}
 }
 
-func TestAgentPublicationRejectsUnsafeDirectories(t *testing.T) {
-	c := &Client{testAgentRoot: t.TempDir()}
-	installOpenCodeFixture(t, c.testAgentRoot)
-	base := filepath.Join(c.testAgentRoot, agentTarget, ".bundles")
-	if err := os.Symlink(t.TempDir(), base); err != nil {
+func TestDirectInstallationRejectsUnresolvableParent(t *testing.T) {
+	client := &Client{testAgentRoot: t.TempDir()}
+	parent := filepath.Join(client.testAgentRoot, "opt")
+	if err := os.Symlink(parent, parent); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.planAgentMounts(nil); err == nil || !strings.Contains(err.Error(), "unsafe agent installation at "+base) {
-		t.Fatalf("redirected bundle store: %v", err)
-	}
-	if err := os.Remove(base); err != nil {
-		t.Fatal(err)
-	}
-	plan, err := c.planAgentMounts(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The same hard links are no longer trusted if their parent becomes writable.
-	parent := filepath.Join(plan.bundle, "opencode")
-	if err := os.Chmod(parent, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.planAgentMounts(nil); err == nil || !strings.Contains(err.Error(), "unsafe agent installation at "+parent) {
-		t.Fatalf("writable cached bundle: %v", err)
+	if _, err := client.planAgentMounts(nil); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("expected a symlink loop error, got %v", err)
 	}
 }
 
-func TestAgentPublicationInterruptedRelease(t *testing.T) {
-	m := agentMounts{root: t.TempDir(), owner: uint32(os.Getuid())}
-	m.openCode = installOpenCodeFixture(t, m.root)
-	// Model a release changing between validation and publication.
-	script := filepath.Join(m.openCode, "start.sh")
-	if err := os.Remove(script); err != nil {
-		t.Fatal(err)
-	}
-	if path, err := m.publishBundle(); path != "" || !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing script: bundle=%q, err=%v", path, err)
-	}
-	if err := os.Mkdir(script, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if path, err := m.publishBundle(); path != "" || err == nil || err.Error() != "unsafe agent installation at "+script {
-		t.Fatalf("directory replacing script: bundle=%q, err=%v", path, err)
-	}
-	entries, err := os.ReadDir(filepath.Join(m.root, agentTarget, ".bundles"))
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("failed publication left staged files: %v, %v", entries, err)
-	}
-}
-
-func TestAgentPublicationMissingInstallation(t *testing.T) {
-	m := agentMounts{root: t.TempDir(), owner: uint32(os.Getuid()), openCode: t.TempDir()}
-	if path, err := m.publishBundle(); path != "" || !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing installation: bundle=%q, err=%v", path, err)
-	}
-	if _, err := os.Stat(filepath.Join(m.root, agentTarget)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("publication must not provision the installation tree: %v", err)
-	}
-}
-
-func TestAgentPublicationReadOnlyStorage(t *testing.T) {
+func TestDirectInstallationRejectsUnreadableRoot(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Skip("root can write to read-only directories")
+		t.Skip("root can read directories without read permission")
 	}
-	m := agentMounts{root: t.TempDir(), owner: uint32(os.Getuid())}
-	m.openCode = installOpenCodeFixture(t, m.root)
-	base := filepath.Join(m.root, agentTarget, ".bundles")
-	if err := os.Mkdir(base, 0o555); err != nil {
+	client := &Client{testAgentRoot: t.TempDir()}
+	root := filepath.Dir(installOpenCodeFixture(t, client.testAgentRoot))
+	if err := os.Chmod(root, 0100); err != nil {
 		t.Fatal(err)
 	}
-	if path, err := m.publishBundle(); path != "" || !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("read-only staging directory: bundle=%q, err=%v", path, err)
-	}
-
-	m.codex = filepath.Join(m.root, codexTarget, "release")
-	dir := codexReceiptDir(m.root)
-	if err := os.Mkdir(filepath.Dir(dir), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(dir, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.preflightCodexReceipt(); !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("read-only receipt directory passed preflight: %v", err)
+	t.Cleanup(func() {
+		if err := os.Chmod(root, 0755); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := client.planAgentMounts(nil); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected a directory read error, got %v", err)
 	}
 }

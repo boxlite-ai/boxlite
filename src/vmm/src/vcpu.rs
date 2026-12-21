@@ -59,6 +59,7 @@ pub(crate) enum Startup<'a> {
 pub(crate) struct Workers<'a, H: X86Vm> {
     pub(crate) host_vm: &'a H,
     pub(crate) boot_count: u8,
+    pub(crate) max_vcpus: u8,
     pub(crate) startup: Startup<'a>,
     pub(crate) chipset: &'a Chipset,
     pub(crate) sender: &'a EventSender,
@@ -72,15 +73,23 @@ impl<H: X86Vm> Workers<'_, H> {
             Ok(vcpu) => vcpu,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
         };
+        let surplus = id >= self.boot_count;
         let registered = match catch_panic(id, || Ok(ready.try_send(vcpu.handle()).is_ok())) {
             Ok(registered) => registered,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
         };
         self.sender.wake();
-        if !registered || !self.lifecycle.wait_for_startup() || self.sender.is_stopping() {
+        if !registered || !self.lifecycle.wait_for_startup(surplus) || self.sender.is_stopping() {
             return WorkerOutput::Stopped;
         }
-        self.execute(vcpu, id, retire)
+        if surplus {
+            match catch_panic(id, || self.detach(vcpu, id, false)) {
+                Ok(output) => output,
+                Err(error) => self.terminal(Event::VcpuFailed(error)),
+            }
+        } else {
+            self.execute(vcpu, id, retire)
+        }
     }
 
     fn grant(
@@ -115,8 +124,7 @@ impl<H: X86Vm> Workers<'_, H> {
         let mut vcpu = self.host_vm.create_vcpu(id.into())?;
         match self.startup {
             Startup::Boot(regs, nesting) => {
-                let cpuid =
-                    vcpu_cpuid(self.host_vm.supported_cpuid(), id, self.boot_count, nesting);
+                let cpuid = vcpu_cpuid(self.host_vm.supported_cpuid(), id, self.max_vcpus, nesting);
                 vcpu.set_cpu_features(&cpuid, &BOOT_MSRS)?;
                 // The other vCPUs wait in their reset state for INIT and SIPI.
                 if id == 0 {

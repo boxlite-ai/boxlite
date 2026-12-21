@@ -64,6 +64,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
         };
 
         let (container_image_config, disk, resolved_image) = run_container_rootfs(
+            &ctx,
             &rootfs_spec,
             &env,
             &runtime,
@@ -96,6 +97,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
 /// Pull image and prepare rootfs, then create or reuse COW disk.
 #[allow(clippy::too_many_arguments)]
 async fn run_container_rootfs(
+    ctx: &InitCtx,
     rootfs_spec: &RootfsSpec,
     env: &[(String, String)],
     runtime: &SharedRuntimeImpl,
@@ -214,19 +216,29 @@ async fn run_container_rootfs(
         working_dir_override,
     );
 
+    let resolved_image = resolved_image_of(rootfs_spec, reuse_rootfs, &image);
     let layout_clone = layout.clone();
     let span = tracing::Span::current();
+    // Hold `InitCtx` across COW disk creation so direct cancellation cannot
+    // release `op_lock` before the blocking write finishes, and record
+    // `resolved_image` on `guard` as soon as the persistent disk is created.
+    let ctx_guard = std::sync::Arc::clone(ctx);
+    let resolved_for_guard = resolved_image.clone();
     let disk = tokio::task::spawn_blocking(move || {
-        span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))
+        let result = span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb));
+        if result.is_ok() {
+            ctx_guard
+                .blocking_lock()
+                .guard
+                .set_resolved_image(resolved_for_guard);
+        }
+        drop(ctx_guard);
+        result
     })
     .await
     .map_err(|e| BoxliteError::Internal(format!("COW disk creation task failed: {e}")))??;
 
-    Ok((
-        container_image_config,
-        disk,
-        resolved_image_of(rootfs_spec, reuse_rootfs, &image),
-    ))
+    Ok((container_image_config, disk, resolved_image))
 }
 
 /// Create COW disk from base rootfs.
@@ -670,7 +682,28 @@ mod tests {
             std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
             std::fs::write(&disk_path, b"existing disk").unwrap();
 
+            let mut test_ctx = crate::litebox::init::types::InitPipelineContext::new(
+                crate::litebox::config::BoxConfig {
+                    id: crate::runtime::id::BoxIDMint::mint(),
+                    name: None,
+                    created_at: chrono::Utc::now(),
+                    container: crate::litebox::config::ContainerRuntimeConfig {
+                        id: crate::runtime::types::ContainerID::new(),
+                    },
+                    options: crate::runtime::options::BoxOptions::default(),
+                    engine_kind: crate::vmm::VmmKind::Libkrun,
+                    box_home: layout.root().to_path_buf(),
+                },
+                runtime.clone(),
+                true,
+                false,
+                None,
+            );
+            test_ctx.guard.disarm();
+            let test_ctx = std::sync::Arc::new(tokio::sync::Mutex::new(test_ctx));
+
             let (image_config, _disk, build) = run_container_rootfs(
+                &test_ctx,
                 &RootfsSpec::Image(format!("{host}/{repository}:v1")),
                 &[],
                 &runtime,

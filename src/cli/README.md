@@ -811,7 +811,7 @@ Copy files or directories between host and box.
 | Option | Description |
 |--------|-------------|
 | `--follow-symlinks` | Follow symlinks when copying (local runtime only) |
-| `--no-overwrite` | Do not overwrite existing files (local runtime only) |
+| `--no-overwrite` | Do not overwrite existing files (host-to-box over REST requires server chunked-upload support; box-to-host is local runtime only) |
 
 **Examples:**
 

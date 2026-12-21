@@ -654,6 +654,7 @@ fn terminal_stop_rejects_queued_and_accepted_operations() {
 fn device_less_validation_rejects_each_userspace_device() {
     let empty = VmConfig {
         vcpu_count: 1,
+        max_vcpus: 1,
         memory_mib: 16,
         kernel: "vmlinux".into(),
         cmdline: String::new(),

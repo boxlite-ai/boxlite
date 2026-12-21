@@ -424,7 +424,7 @@ impl BoxImpl {
 
     /// Returns true if this call started init as part of Bootstrap.
     async fn start_inner(&self, t0: Instant) -> BoxliteResult<bool> {
-        let admission = Arc::new(self.enter_operation().await?);
+        let op_lock = self.enter_operation().await?;
         // Check if already shutdown (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
@@ -447,9 +447,11 @@ impl BoxImpl {
 
         // A fresh default-command boot can start init inside Bootstrap. User
         // commands and containers already created by attach use Container.Start.
-        let (live, started_here) = self
-            .ensure_booted_with_start_locked(true, Some(&admission))
-            .await?;
+        // Hold `_op_lock` (returned on success or already-running) until the
+        // background start check completes; on build failure or cancellation
+        // `CleanupGuard`/`CleanupPayload` retains it until rollback finishes.
+        let (live, started_here, _op_lock) =
+            self.ensure_booted_with_start_locked(true, op_lock).await?;
         if started_here || self.is_started() {
             return Ok(started_here);
         }
@@ -880,9 +882,25 @@ impl BoxImpl {
                 self.id()
             )));
         }
+        self.attach_live_state_locked().await
+    }
+
+    /// Caller holds lifecycle admission. Reattach to an already-Running VM without
+    /// ever starting a new VM (so `CleanupGuard` is disarmed immediately and the
+    /// caller retains its lifecycle lock).
+    async fn attach_live_state_locked(&self) -> BoxliteResult<&LiveState> {
+        if self.live.initialized() && self.state.read().status != BoxStatus::Running {
+            return Err(BoxliteError::Stopped(format!(
+                "Box {} is no longer running and this handle is spent — it still holds the \
+                 stopped VM, and cannot boot another. Drop it and call runtime.get() for a \
+                 fresh one; the runtime hands back the same handle while any reference to it \
+                 is alive.",
+                self.config.id
+            )));
+        }
         self.live
             .get_or_try_init(|| async {
-                let (live, _) = self.init_live_state(None, false).await?;
+                let (live, _, _) = self.init_live_state(false, false, None).await?;
                 Ok(live)
             })
             .await
@@ -1047,7 +1065,7 @@ impl BoxImpl {
             // attached while its recorded PID is alive is left untouched:
             // committing `Stopped` would misreport a process this host cannot
             // identify, and the caller keeps a retryable error.
-            let live = match self.ensure_booted_locked(false, None).await {
+            let live = match self.attach_live_state_locked().await {
                 Ok(live) => Some(live),
                 Err(_) if !run.is_some_and(|run| crate::util::is_process_alive(run.pid)) => None,
                 Err(error) => {
@@ -1484,16 +1502,17 @@ impl BoxImpl {
 
     /// Like `live_state`, but also rejects handles whose `exec_shutdown_token`
     /// was cancelled (e.g., by force remove) after acquiring the lifecycle lock
-    /// and before `ensure_booted_locked` can implicitly boot a new VM.
+    /// and before `ensure_booted_with_start_locked` can implicitly boot a new VM.
     async fn live_state_for_exec(&self) -> BoxliteResult<&LiveState> {
         self.live_state_inner(true).await
     }
 
     async fn live_state_inner(&self, check_exec_token: bool) -> BoxliteResult<&LiveState> {
         let live = {
-            let admission = self.enter_implicit_boot(check_exec_token).await?;
+            let op_lock = self.enter_implicit_boot(check_exec_token).await?;
             self.ensure_usable_without_rerunning_main("use")?;
-            self.ensure_booted_locked(true, Some(&admission)).await?
+            let (live, _, _op_lock) = self.ensure_booted_with_start_locked(true, op_lock).await?;
+            live
         };
         self.ensure_container_started(live).await?;
         Ok(live)
@@ -1506,47 +1525,39 @@ impl BoxImpl {
     /// Stopped — and this `OnceCell` still holds that dead VM's `LiveState`.
     /// `OnceCell` cannot be re-initialized, so `get_or_try_init` would return the
     /// corpse and the promised restart would silently not happen. The guard lives
-    /// in `ensure_booted_locked`, shared by `live_state`, `start`, and `attach`.
+    /// in `ensure_booted_with_start_locked`, shared by `live_state`, `start`, and
+    /// `attach`.
     ///
     /// A `Stopped` box whose cell is empty is fine: that is a fresh handle, and
     /// booting it is the restart. Only an *initialized* cell on a box that is no
     /// longer Running means the VM behind it is dead.
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
-        let admission = self.enter_implicit_boot(true).await?;
-        self.ensure_booted_locked(false, Some(&admission)).await
+        let op_lock = self.enter_implicit_boot(true).await?;
+        let (live, _, _op_lock) = self.ensure_booted_with_start_locked(false, op_lock).await?;
+        Ok(live)
     }
 
-    async fn enter_implicit_boot(
-        &self,
-        check_exec_token: bool,
-    ) -> BoxliteResult<Arc<OwnedLockGuard>> {
-        let admission = Arc::new(self.enter_operation().await?);
+    async fn enter_implicit_boot(&self, check_exec_token: bool) -> BoxliteResult<OwnedLockGuard> {
+        let op_lock = self.enter_operation().await?;
         if self.shutdown_token.is_cancelled()
             || (check_exec_token && self.exec_shutdown_token.is_cancelled())
         {
             return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
         }
-        Ok(admission)
-    }
-
-    /// Caller owns lifecycle admission, including when stop attaches for teardown.
-    async fn ensure_booted_locked(
-        &self,
-        start_container: bool,
-        admission: Option<&Arc<OwnedLockGuard>>,
-    ) -> BoxliteResult<&LiveState> {
-        let (live, _) = self
-            .ensure_booted_with_start_locked(start_container, admission)
-            .await?;
-        Ok(live)
+        Ok(op_lock)
     }
 
     /// Only the caller that initializes the cell can claim a Bootstrap start.
+    ///
+    /// Transfers `op_lock` into `CleanupGuard` when building a VM so rollback
+    /// keeps exclusive lifecycle admission until stop, cgroup reap, and `Failed`
+    /// persistence complete; returns the lock on success or when `self.live` was
+    /// already initialized.
     async fn ensure_booted_with_start_locked(
         &self,
         start_container: bool,
-        admission: Option<&Arc<OwnedLockGuard>>,
-    ) -> BoxliteResult<(&LiveState, bool)> {
+        op_lock: OwnedLockGuard,
+    ) -> BoxliteResult<(&LiveState, bool, Option<OwnedLockGuard>)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
                 "Box {} is no longer running and this handle is spent — it still holds the \
@@ -1557,17 +1568,20 @@ impl BoxImpl {
             )));
         }
 
+        let mut op_lock = Some(op_lock);
         let mut started_here = false;
         let live = self
             .live
             .get_or_try_init(|| async {
-                let (live, container_started) =
-                    self.init_live_state(admission, start_container).await?;
+                let (live, container_started, returned_lock) = self
+                    .init_live_state(true, start_container, op_lock.take())
+                    .await?;
                 started_here = container_started;
+                op_lock = returned_lock;
                 Ok::<_, BoxliteError>(live)
             })
             .await?;
-        Ok((live, started_here))
+        Ok((live, started_here, op_lock))
     }
 
     /// Hold the agent-install lock of this VM run, booting the Box if needed.
@@ -1707,14 +1721,15 @@ impl BoxImpl {
     /// happens in create().
     async fn init_live_state(
         &self,
-        admission: Option<&Arc<OwnedLockGuard>>,
+        allow_start: bool,
         start_container: bool,
-    ) -> BoxliteResult<(LiveState, bool)> {
+        operation_lock: Option<OwnedLockGuard>,
+    ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         use super::BoxBuilder;
         use std::sync::Arc;
 
         let state = self.state.read().clone();
-        if admission.is_none() && state.status != BoxStatus::Running {
+        if !allow_start && state.status != BoxStatus::Running {
             return Err(BoxliteError::InvalidState(format!(
                 "Box {} is not running",
                 self.config.id
@@ -1734,39 +1749,40 @@ impl BoxImpl {
         state.outbound_policy = persisted.outbound_policy;
         let mut config = self.config.clone();
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
-        let builder = BoxBuilder::new(
+        let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),
             config,
             state,
             Some(Arc::clone(&self.state)),
         )?;
+        if let Some(op_lock) = operation_lock {
+            builder = builder.with_operation_lock(op_lock);
+        }
         let auto_start = start_container && !self.has_user_main_command();
         let built = builder
-            .build(
-                auto_start,
-                self.bootstrap_shutdown_token(),
-                admission.cloned(),
-            )
+            .build(auto_start, self.bootstrap_shutdown_token())
             .await?;
         self.commit_built_box(built, adopting_running, is_first_start)
+            .await
     }
 
     /// Persist a built box's PID and Running state, arm its watcher, and only
     /// then disarm the cleanup guard and move the VMM handler into `LiveState`.
     ///
-    /// Keeping `built` (and its armed guard + handler) alive across every
-    /// fallible step ensures a newly started VM — including a detached shim
+    /// Keeping `built` (and its armed guard + handler + `op_lock`) alive across
+    /// every fallible step ensures a newly started VM — including a detached shim
     /// whose default workload Bootstrap already launched — is stopped on error
-    /// or early drop, while disarmed adoption guards leave adopted VMs untouched.
+    /// or early drop while holding `op_lock` until cleanup completes, while
+    /// disarmed adoption guards leave adopted VMs untouched.
     /// Runtime shutdown aborts `commit_built_box` only for non-detached
     /// auto-started boots; detached boxes still publish `Running` so
     /// `runtime.get()` can reattach later.
-    fn commit_built_box(
+    async fn commit_built_box(
         &self,
         mut built: crate::litebox::init::BuiltBox,
         adopting_running: bool,
         is_first_start: bool,
-    ) -> BoxliteResult<(LiveState, bool)> {
+    ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         let container_started = built.container_started;
 
         let commit_result: BoxliteResult<()> = (|| {
@@ -1881,13 +1897,9 @@ impl BoxImpl {
         })();
 
         if let Err(err) = commit_result {
-            built.set_last_error(&err);
+            built.cleanup(&err).await;
             return Err(err);
         }
-
-        // All operations succeeded - disarm the cleanup guard and move the
-        // handler into LiveState.
-        let live_state = built.disarm_into_live_state();
 
         // Archive any leftover crash artifact from a prior lifecycle so
         // the next attach preflight doesn't trip on stale evidence.
@@ -1898,12 +1910,17 @@ impl BoxImpl {
             let _ = self.container_start.set(());
         }
 
+        // All operations succeeded - disarm the cleanup guard and move the
+        // handler into LiveState, returning any transferred operation lock so
+        // the caller retains it until `self.live` finishes initializing.
+        let (live_state, op_lock) = built.disarm_into_live_state();
+
         tracing::info!(
             box_id = %self.config.id,
             "Box booted successfully (first_start={})",
             is_first_start
         );
-        Ok((live_state, container_started))
+        Ok((live_state, container_started, op_lock))
     }
 }
 
@@ -2034,7 +2051,7 @@ impl BoxImpl {
     /// Best-effort guest filesystem quiesce (FIFREEZE) with timeout.
     /// Returns true if quiesce succeeded.
     async fn guest_quiesce(&self) -> bool {
-        let Ok(live) = self.ensure_booted_locked(false, None).await else {
+        let Ok(live) = self.attach_live_state_locked().await else {
             tracing::warn!("Cannot quiesce: LiveState not available");
             return false;
         };
@@ -2068,7 +2085,7 @@ impl BoxImpl {
 
     /// Best-effort guest filesystem thaw (FITHAW) with timeout.
     async fn guest_thaw(&self) {
-        let Ok(live) = self.ensure_booted_locked(false, None).await else {
+        let Ok(live) = self.attach_live_state_locked().await else {
             tracing::warn!("Cannot thaw: LiveState not available");
             return;
         };
@@ -2963,6 +2980,7 @@ mod tests {
 
         let err = box_impl
             .commit_built_box(built, false, true)
+            .await
             .err()
             .expect("missing DB row must fail commit");
         assert!(matches!(err, BoxliteError::NotFound(_)), "{err:?}");
@@ -2981,8 +2999,20 @@ mod tests {
         );
 
         // Dropping BuiltBox before commit (e.g., if start is cancelled right
-        // after BoxBuilder::build returns) must tear down the detached handler.
+        // after BoxBuilder::build returns) must tear down the detached handler
+        // asynchronously via the non-blocking Drop fallback.
+        let pid = shim.0.id();
         drop(built);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if box_impl.state.read().status == BoxStatus::Failed
+                && !crate::util::is_process_alive(pid)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         assert_shim_rolled_back(&mut shim);
         assert_eq!(box_impl.state.read().status, BoxStatus::Failed);
@@ -3007,6 +3037,7 @@ mod tests {
 
         let err = box_impl
             .commit_built_box(built, false, true)
+            .await
             .err()
             .expect("cancelled shutdown token must abort non-detached auto-started commit");
         assert!(matches!(err, BoxliteError::Stopped(_)), "{err:?}");
@@ -3034,6 +3065,7 @@ mod tests {
         std::fs::remove_file(box_impl.layout.pid_file_path()).expect("remove PID file");
         let err = box_impl
             .commit_built_box(built, true, false)
+            .await
             .err()
             .expect("missing PID file must fail adoption commit");
         assert!(!err.to_string().is_empty());
@@ -3056,8 +3088,9 @@ mod tests {
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
 
-        let (_live_state, started) = box_impl
+        let (_live_state, started, _op_lock) = box_impl
             .commit_built_box(built, false, true)
+            .await
             .expect("commit succeeds");
         assert!(started);
         assert!(box_impl.is_started());

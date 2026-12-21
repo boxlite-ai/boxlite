@@ -47,6 +47,9 @@ type RunnerStatusUpdate = {
   status: JobStatus
   errorMessage?: string
   resultMetadata?: string
+  // The digest the runner's create resolved, reported alongside a terminal
+  // CREATE_BOX callback so completion can pin the build for this runner.
+  reportedImageDigest?: string
 }
 
 type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
@@ -67,7 +70,8 @@ function sameRunnerStatusPayload(a: RunnerStatusUpdate, b: RunnerStatusUpdate): 
     a.runnerId === b.runnerId &&
     a.status === b.status &&
     a.errorMessage === b.errorMessage &&
-    a.resultMetadata === b.resultMetadata
+    a.resultMetadata === b.resultMetadata &&
+    a.reportedImageDigest === b.reportedImageDigest
   )
 }
 
@@ -596,6 +600,7 @@ export class JobService implements OnModuleDestroy {
     status: JobStatus,
     errorMessage?: string,
     resultMetadata?: string,
+    reportedImageDigest?: string,
   ): Promise<Job> {
     if (this.destroyed) {
       // No flush will ever run again: settle immediately instead of queueing a
@@ -624,6 +629,7 @@ export class JobService implements OnModuleDestroy {
       status,
       errorMessage: errorMessage == null ? undefined : sanitize(errorMessage),
       resultMetadata: resultMetadata == null ? undefined : sanitize(resultMetadata),
+      reportedImageDigest: reportedImageDigest == null ? undefined : sanitize(reportedImageDigest),
     }
 
     if (!this.batchFlushEnabled) {
@@ -734,12 +740,13 @@ export class JobService implements OnModuleDestroy {
     waiters: PendingRunnerStatusUpdate[],
   ): Promise<void> {
     const now = new Date()
-    const input = rows.map(({ jobId, runnerId, status, errorMessage, resultMetadata }) => ({
+    const input = rows.map(({ jobId, runnerId, status, errorMessage, resultMetadata, reportedImageDigest }) => ({
       jobId,
       runnerId,
       status,
       errorMessage: errorMessage || null,
       resultMetadata: resultMetadata || null,
+      reportedImageDigest: reportedImageDigest || null,
       now,
     }))
     // The pre-update status rides out of the same statement, and the row lock
@@ -757,7 +764,7 @@ export class JobService implements OnModuleDestroy {
       ;[updatedRows] = (await this.jobRepository.query(
         `WITH input AS (
            SELECT * FROM jsonb_to_recordset($1::jsonb)
-             AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, now timestamptz)
+             AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, "reportedImageDigest" text, now timestamptz)
          ), previous AS (
            SELECT j.id, j.status
            FROM job AS j
@@ -803,9 +810,9 @@ export class JobService implements OnModuleDestroy {
              OR (p.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED'))
              OR (p.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
            )
-         RETURNING j.*, p.status AS "previousStatus"`,
+         RETURNING j.*, p.status AS "previousStatus", v."reportedImageDigest" AS "reportedImageDigest"`,
         [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1)))],
-      )) as [Array<Job & { previousStatus: JobStatus }>, number]
+      )) as [Array<Job & { previousStatus: JobStatus; reportedImageDigest?: string | null }>, number]
     } catch (error) {
       // A batch whose statement failed is invisible otherwise: the runner
       // callback still answered success, so without this line the lost updates
@@ -819,7 +826,9 @@ export class JobService implements OnModuleDestroy {
 
     const updatedById = new Map(
       updatedRows.map(({ previousStatus: _previousStatus, ...row }) => {
-        const job = Object.assign(Object.create(Job.prototype) as Job, row)
+        const job = Object.assign(Object.create(Job.prototype) as Job, row) as Job & {
+          reportedImageDigest?: string | null
+        }
         return [job.id, job] as const
       }),
     )
@@ -870,8 +879,13 @@ export class JobService implements OnModuleDestroy {
       }
       const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})
       otelContext.with(jobContext, () => {
-        // Fire and forget - don't block the response
-        this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
+        // Fire and forget - don't block the response. A callback without a
+        // reported digest keeps the historical single-argument dispatch; only
+        // a reported image extends the call.
+        const handled = updatedJob.reportedImageDigest
+          ? this.jobStateHandlerService.handleJobCompletion(updatedJob, updatedJob.reportedImageDigest)
+          : this.jobStateHandlerService.handleJobCompletion(updatedJob)
+        handled.catch((error) => {
           this.logger.error(`Error handling job completion for job ${jobId}:`, error)
         })
       })

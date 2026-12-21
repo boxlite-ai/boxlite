@@ -77,6 +77,13 @@ service Guest {
 
   // Sample live guest resource metrics (immediate return).
   rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
+
+  // Bring guest CPUs online or offline so the lowest `count` present CPUs
+  // are online. Grant host vCPUs before raising the count, and revoke them
+  // only after lowering it. A write still in flight after the 15-second
+  // deadline retains admission until it completes. A concurrent call returns
+  // UNAVAILABLE and can be retried.
+  rpc SetOnlineCpus(SetOnlineCpusRequest) returns (SetOnlineCpusResponse);
 }
 
 // Persistent SSH desired state and live listener control.
@@ -342,6 +349,16 @@ message GetMetricsResponse {
   uint64 collected_at_monotonic_ns = 9;
   // Legacy guest CPU percentage. Host accounting is authoritative.
   optional float cpu_percent = 10;
+}
+
+message SetOnlineCpusRequest {
+  // CPUs to keep online, from 1 to the number present
+  uint32 count = 1;
+}
+
+message SetOnlineCpusResponse {
+  // IDs of the online CPUs after the change
+  repeated uint32 online = 1;
 }
 
 // ============================================================================

@@ -531,7 +531,7 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs`                            | Lists jobs assigned to the authenticated runner.               |
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
-| `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure.                     |
+| `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
 
 </details>
 
@@ -1358,6 +1358,13 @@ then stops until 11:00:00. The read returns two periods:
 
 The first period bills 0.125 × 1200 = 150 vCPU-seconds and 0.125 × 1200 = 150 GiB-seconds of
 memory.
+
+The same service answers `GET /organizations/{organizationId}/usage/boxes` for the console's
+Billing → Usage card. It aggregates the organization's archived periods that overlap `[from, to)`
+in PostgreSQL using the same validity and memory-rounding rules as the Box read, returning total
+resource-hours (`boxCount`, `cpuHours`, `memoryGibHours`, `diskGibHours`) and a paginated per-Box
+list ordered by CPU usage descending without depending on Commerce pricing. Limits, defaults and
+failure codes are in the [API README](../../../../apps/api/README.md#organization-usage-per-box).
 
 - A running period is not listed. The roll-over closes a running period after a day, so a box
   that runs without stopping can show no usage for up to a day.

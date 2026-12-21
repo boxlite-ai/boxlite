@@ -617,6 +617,7 @@ fn run_reports_install_failures_wakes_pause_waiters_and_joins_every_started_vcpu
 fn flat_config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
     VmConfig {
         vcpu_count,
+        max_vcpus: vcpu_count,
         memory_mib,
         kernel: "unused".into(),
         cmdline: String::new(),
@@ -924,6 +925,204 @@ fn counter(path: &Path) -> u32 {
 
 #[expect(
     clippy::duplicate_mod,
+    reason = "Share smaps parser without exposing private production test modules."
+)]
+#[allow(dead_code)]
+#[path = "../memory/smaps.rs"]
+mod smaps;
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn kvm_restored_vms_share_read_only_memory_file_with_cow() {
+    use std::{
+        io::{Read, Seek, SeekFrom},
+        os::unix::fs::PermissionsExt as _,
+    };
+
+    const MEMORY_MIB: u32 = 4;
+    const DONE_FLAG: u64 = 0x8000;
+    const COMMAND: u64 = 0x9000;
+    const SHARED_READ_ADDR: u64 = 0x10_0000;
+    const SHARED_PAGES: u64 = 16;
+    const SHARED_WORD: u32 = 0x0102_0304;
+    const DIRTY_PAGE_A: u64 = 0x20_0000;
+    const DIRTY_PAGE_B: u64 = 0x20_1000;
+    const ORIG_A: u32 = 0xaaaa_aaaa;
+    const ORIG_B: u32 = 0xbbbb_bbbb;
+    const EXPECTED_SUM: u32 = SHARED_WORD.wrapping_mul(SHARED_PAGES as u32);
+    const EXPECTED_A: u32 = EXPECTED_SUM ^ 0x1111_0001;
+    const EXPECTED_B: u32 = EXPECTED_SUM ^ 0x2222_0002;
+
+    // 32-bit flat-mode guest:
+    //   wait until dword [COMMAND] != 0;
+    //   sum dword [SHARED_READ_ADDR + i*4096] for i in 0..16 into edx;
+    //   if eax == 1: [DIRTY_PAGE_A] = edx ^ 0x1111_0001
+    //   else:        [DIRTY_PAGE_B] = edx ^ 0x2222_0002
+    //   [DONE_FLAG] = 1; jmp $
+    #[rustfmt::skip]
+    const PROGRAM: &[u8] = &[
+        0xa1, 0x00, 0x90, 0x00, 0x00,                   // mov eax, [0x9000]
+        0x85, 0xc0,                                     // test eax, eax
+        0x74, 0xf7,                                     // jz -9
+        0x31, 0xd2,                                     // xor edx, edx
+        0xbe, 0x00, 0x00, 0x10, 0x00,                   // mov esi, 0x0010_0000
+        0xb9, 0x10, 0x00, 0x00, 0x00,                   // mov ecx, 16
+        0x03, 0x16,                                     // add edx, [esi]
+        0x81, 0xc6, 0x00, 0x10, 0x00, 0x00,             // add esi, 0x1000
+        0x49,                                           // dec ecx
+        0x75, 0xf5,                                     // jnz -11
+        0x83, 0xf8, 0x01,                               // cmp eax, 1
+        0x75, 0x0e,                                     // jne +14
+        0x81, 0xf2, 0x01, 0x00, 0x11, 0x11,             // xor edx, 0x1111_0001
+        0x89, 0x15, 0x00, 0x00, 0x20, 0x00,             // mov [0x0020_0000], edx
+        0xeb, 0x0c,                                     // jmp +12
+        0x81, 0xf2, 0x02, 0x00, 0x22, 0x22,             // xor edx, 0x2222_0002
+        0x89, 0x15, 0x00, 0x10, 0x20, 0x00,             // mov [0x0020_1000], edx
+        0xc7, 0x05, 0x00, 0x80, 0x00, 0x00, 1, 0, 0, 0, // mov dword [0x8000], 1
+        0xeb, 0xfe,                                     // jmp $
+    ];
+
+    let mut source_vm = Vm::with_backend(
+        flat_config(1, MEMORY_MIB),
+        KvmVm::new,
+        |ram, _| {
+            let mem = ram.boot_memory();
+            for page in 0..SHARED_PAGES {
+                mem.write_obj(SHARED_WORD, GuestAddress(SHARED_READ_ADDR + page * 4096))
+                    .unwrap();
+            }
+            mem.write_obj(ORIG_A, GuestAddress(DIRTY_PAGE_A)).unwrap();
+            mem.write_obj(ORIG_B, GuestAddress(DIRTY_PAGE_B)).unwrap();
+            Ok(crate::flat_guest::load(mem, PROGRAM))
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = SnapshotFiles::new(dir.path(), "shared-ro");
+    let reexported = SnapshotFiles::new(dir.path(), "reexported");
+    drive(&mut source_vm, true, |control, _| {
+        control.wait_paused(WAIT).unwrap();
+        control.export(&files.state, &files.memory).unwrap();
+    });
+    drop(source_vm);
+
+    fs::set_permissions(&files.memory, fs::Permissions::from_mode(0o444)).unwrap();
+    let original_bytes = fs::read(&files.memory).unwrap();
+    let canonical_memory = fs::canonicalize(&files.memory).unwrap();
+    let expected_path = canonical_memory.to_string_lossy();
+
+    let mut vm1 = Vm::from_state_device_less(&files.state, &files.memory).unwrap();
+    let mut vm2 = Vm::from_state_device_less(&files.state, &files.memory).unwrap();
+
+    let region1 = vm1.ram().regions().next().unwrap();
+    let region2 = vm2.ram().regions().next().unwrap();
+    let host1 = region1.host_addr.as_ptr() as usize;
+    let host2 = region2.host_addr.as_ptr() as usize;
+
+    // Before run(), both mappings must be demand-paged rw-p file mappings with
+    // no eagerly faulted or dirtied pages.
+    for (host, size) in [(host1, region1.size), (host2, region2.size)] {
+        let entry = smaps::read_smaps_entry(host, size);
+        assert_eq!(entry.perms, "rw-p");
+        assert_eq!(entry.path, expected_path.as_ref());
+        assert_eq!(entry.rss_kb, 0);
+        assert_eq!(entry.private_dirty_kb, 0);
+    }
+
+    let mem1 = Arc::clone(vm1.ram().boot_memory());
+    let mem2 = Arc::clone(vm2.ram().boot_memory());
+    mem1.write_obj(1u32, GuestAddress(COMMAND)).unwrap();
+    mem2.write_obj(2u32, GuestAddress(COMMAND)).unwrap();
+
+    let control1 = vm1.control();
+    let control2 = vm2.control();
+    thread::scope(|scope| {
+        let run1 = scope.spawn(|| vm1.run());
+        let run2 = scope.spawn(|| vm2.run());
+        let _stop1 = StopOnDrop(&control1);
+        let _stop2 = StopOnDrop(&control2);
+
+        let deadline = Instant::now() + WAIT;
+        while mem1.read_obj::<u32>(GuestAddress(DONE_FLAG)).unwrap() == 0
+            || mem2.read_obj::<u32>(GuestAddress(DONE_FLAG)).unwrap() == 0
+        {
+            assert!(Instant::now() < deadline, "restored VMs did not complete");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        control1.request_pause().unwrap();
+        control2.request_pause().unwrap();
+        control1.wait_paused(WAIT).unwrap();
+        control2.wait_paused(WAIT).unwrap();
+
+        // COW isolation between the two restored VMs.
+        assert_eq!(
+            mem1.read_obj::<u32>(GuestAddress(DIRTY_PAGE_A)).unwrap(),
+            EXPECTED_A
+        );
+        assert_eq!(
+            mem1.read_obj::<u32>(GuestAddress(DIRTY_PAGE_B)).unwrap(),
+            ORIG_B
+        );
+        assert_eq!(
+            mem2.read_obj::<u32>(GuestAddress(DIRTY_PAGE_B)).unwrap(),
+            EXPECTED_B
+        );
+        assert_eq!(
+            mem2.read_obj::<u32>(GuestAddress(DIRTY_PAGE_A)).unwrap(),
+            ORIG_A
+        );
+
+        // Read-only backing snapshot file is untouched.
+        assert_eq!(fs::read(&files.memory).unwrap(), original_bytes);
+
+        // Read-only pages were faulted into Rss without copying the full RAM
+        // into Private_Dirty.
+        let half_ram_kb = (MEMORY_MIB as usize * 1024) / 2;
+        for (host, size) in [(host1, region1.size), (host2, region2.size)] {
+            let entry = smaps::read_smaps_entry(host, size);
+            assert!(
+                entry.private_dirty_kb > 0 && entry.private_dirty_kb < half_ram_kb,
+                "expected 0 < Private_Dirty < {half_ram_kb}, got {}",
+                entry.private_dirty_kb
+            );
+            assert!(
+                entry.rss_kb > entry.private_dirty_kb,
+                "expected Rss ({}) > Private_Dirty ({})",
+                entry.rss_kb,
+                entry.private_dirty_kb
+            );
+        }
+
+        control1
+            .export(&reexported.state, &reexported.memory)
+            .unwrap();
+
+        control1.stop();
+        control2.stop();
+        assert_eq!(run1.join().unwrap().unwrap(), VmExit::StopRequested);
+        assert_eq!(run2.join().unwrap().unwrap(), VmExit::StopRequested);
+    });
+
+    // Re-exported memory reflects VM1's COW write and preserves unmodified pages.
+    let read_u32 = |path: &Path, offset: u64| {
+        let mut file = File::open(path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut buf = [0u8; 4];
+        file.read_exact(&mut buf).unwrap();
+        u32::from_le_bytes(buf)
+    };
+    assert_eq!(read_u32(&reexported.memory, DIRTY_PAGE_A), EXPECTED_A);
+    assert_eq!(read_u32(&reexported.memory, DIRTY_PAGE_B), ORIG_B);
+    assert_eq!(read_u32(&reexported.memory, SHARED_READ_ADDR), SHARED_WORD);
+
+    fs::set_permissions(&files.memory, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[expect(
+    clippy::duplicate_mod,
     reason = "Share boot fixtures without exposing private production test modules."
 )]
 #[path = "../boot/initramfs.rs"]
@@ -1094,6 +1293,7 @@ fn kvm_linux_device_less_export_destroy_restore_resume_makes_progress() {
     fs::write(&initramfs, linux_initramfs::newc_archive("init", &init)).unwrap();
     let mut source_vm = Vm::new_device_less(crate::VmConfig {
         vcpu_count: 1,
+        max_vcpus: 1,
         memory_mib: 256,
         kernel: std::env::var_os("VMM_KERNEL")
             .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux")
@@ -1275,6 +1475,7 @@ fn console_e2e_vm(dir: &Path, sink: SerialSink) -> Vm<KvmVm> {
     Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -1359,6 +1560,7 @@ fn net_e2e_vm(dir: &Path, network: crate::NetConfig, port: u16, sink: SerialSink
     Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -1475,6 +1677,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -2137,6 +2340,7 @@ fn run_fs_snapshot_e2e() {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -2416,6 +2620,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 2,
+            max_vcpus: 2,
             memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
@@ -2647,6 +2852,7 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
     let mut vm = Vm::with_backend(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 1,
             kernel: "unused".into(),
             cmdline: String::new(),

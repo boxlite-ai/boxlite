@@ -378,14 +378,364 @@ pub struct CleanupGuard {
     /// The VM this start created. Only a new VM is rolled back: an adopted
     /// `Running` box disarms the guard before it touches the existing VM.
     vm: Option<VmHandle>,
+    #[cfg(test)]
+    test_handler:
+        Option<std::sync::Arc<std::sync::Mutex<Box<dyn crate::vmm::controller::VmmHandler>>>>,
     box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
     resolved_image: Option<crate::images::ResolvedImage>,
+    #[cfg(target_os = "linux")]
+    bind_mount: Option<BindMountHandle>,
+    #[cfg(test)]
+    post_stop_drop: Option<Box<dyn Send>>,
+    /// Exclusive per-box lifecycle lock transferred from the start caller and
+    /// retained across rollback until stop, cgroup reap, and `Failed`
+    /// persistence complete. Released last.
+    op_lock: Option<crate::lock::OwnedLockGuard>,
     armed: bool,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
     /// `None` if Drop fires without an explicit cause — falls back to a
     /// generic placeholder in that case.
     last_error: Option<String>,
+}
+
+enum HandlerFinalStop {
+    /// Two-phase stop was unsupported (`request_graceful_stop() == Ok(None)`):
+    /// run full blocking `stop()`.
+    FullStop,
+    /// Two-phase graceful stop was initiated or already exited: run `finish_stop()`.
+    FinishStop,
+}
+
+enum RollbackTarget {
+    Vm(VmHandle),
+    #[cfg(test)]
+    Handler(std::sync::Arc<std::sync::Mutex<Box<dyn crate::vmm::controller::VmmHandler>>>),
+}
+
+impl Clone for RollbackTarget {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Vm(vm) => Self::Vm(vm.clone()),
+            #[cfg(test)]
+            Self::Handler(handler) => Self::Handler(std::sync::Arc::clone(handler)),
+        }
+    }
+}
+
+impl RollbackTarget {
+    fn request_graceful_stop(&self) -> BoxliteResult<Option<bool>> {
+        match self {
+            Self::Vm(vm) => vm.request_rollback_start(),
+            #[cfg(test)]
+            Self::Handler(handler) => handler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .request_graceful_stop(),
+        }
+    }
+
+    fn poll_stopped(&self) -> BoxliteResult<bool> {
+        match self {
+            Self::Vm(vm) => vm.poll_rollback_stopped(),
+            #[cfg(test)]
+            Self::Handler(handler) => handler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .poll_stopped(),
+        }
+    }
+
+    fn finish_stop(&self, final_stop: HandlerFinalStop) -> BoxliteResult<()> {
+        match self {
+            Self::Vm(vm) => match final_stop {
+                HandlerFinalStop::FullStop => vm.rollback_start(),
+                HandlerFinalStop::FinishStop => vm.finish_rollback_start(),
+            },
+            #[cfg(test)]
+            Self::Handler(handler) => {
+                let mut guard = handler.lock().unwrap_or_else(|e| e.into_inner());
+                match final_stop {
+                    HandlerFinalStop::FullStop => guard.stop(),
+                    HandlerFinalStop::FinishStop => guard.finish_stop(),
+                }
+            }
+        }
+    }
+}
+
+struct CleanupPayload {
+    box_id: BoxID,
+    layout: Option<BoxFilesystemLayout>,
+    target: Option<RollbackTarget>,
+    box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
+    resolved_image: Option<crate::images::ResolvedImage>,
+    #[cfg(target_os = "linux")]
+    bind_mount: Option<BindMountHandle>,
+    post_stop_drop: Option<Box<dyn Send>>,
+    op_lock: Option<crate::lock::OwnedLockGuard>,
+    // Drop runtime before pending_rollback so shutdown() waiters only wake
+    // after every CleanupPayload reference to RuntimeImpl (and its RuntimeLock)
+    // is released; RuntimeImpl::drop skips waiting on pending_rollbacks.
+    runtime: Option<SharedRuntimeImpl>,
+    pending_rollback: Option<crate::runtime::rt_impl::PendingRollbackGuard>,
+    last_error: Option<String>,
+    /// Set once cleanup has finished (or been handed off to a blocking task/thread)
+    /// so `CleanupPayload::drop` does not re-trigger fallback cleanup.
+    completed: bool,
+}
+
+impl CleanupPayload {
+    fn reason(&self) -> &str {
+        self.last_error
+            .as_deref()
+            .unwrap_or("box initialization failed (no cause captured)")
+    }
+
+    fn log_layout(&self) {
+        // DON'T cleanup filesystem - preserve diagnostic files for debugging
+        if let Some(ref layout) = self.layout {
+            tracing::error!(
+                "Box failed. Diagnostic files preserved at:\n  {}\n\nTo destroy: issue DESTROY_SANDBOX or `boxlite rm {}`",
+                layout.root().display(),
+                self.box_id
+            );
+        }
+    }
+
+    fn persist_failed_state(&mut self) {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        let reason = self
+            .last_error
+            .as_deref()
+            .unwrap_or("box initialization failed (no cause captured)");
+
+        // Preserve the box record in the DB with status=Failed + error_reason.
+        // Canonical pattern across Daytona / Kata / containerd / Docker:
+        //   "persistent records survive init failure; only ephemeral runtime
+        //    artifacts are torn down. Deletion is user-initiated."
+        let synced_failed_state = match runtime.box_manager.update_box(&self.box_id) {
+            Ok(mut state) => {
+                state.mark_failed(reason);
+                state.record_resolved_image(self.resolved_image.take());
+                match runtime.box_manager.save_box(&self.box_id, &state) {
+                    Ok(()) => Some(state),
+                    Err(e) => {
+                        tracing::warn!(
+                            box_id = %self.box_id,
+                            "Failed to persist Failed state during cleanup: {}",
+                            e,
+                        );
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    box_id = %self.box_id,
+                    "Could not load state to mark Failed (record may have been deleted concurrently): {}",
+                    e,
+                );
+                None
+            }
+        };
+
+        // Update cached in-memory state only after DB persistence succeeds and
+        // its lock is released, keeping DB and memory aligned without nested locks.
+        if let (Some(failed_state), Some(box_state)) = (synced_failed_state, &self.box_state) {
+            *box_state.write() = failed_state;
+        }
+
+        // Increment failure counter (existing Prometheus metric).
+        runtime
+            .runtime_metrics
+            .boxes_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Move all remaining owned cleanup resources into a fresh payload marked
+    /// uncompleted so a single `spawn_blocking` task owns them end-to-end,
+    /// while disarming `self`'s `Drop` safety net.
+    fn take_remaining(&mut self) -> Self {
+        self.completed = true;
+        Self {
+            box_id: self.box_id.clone(),
+            layout: self.layout.take(),
+            target: self.target.take(),
+            box_state: self.box_state.take(),
+            resolved_image: self.resolved_image.take(),
+            #[cfg(target_os = "linux")]
+            bind_mount: self.bind_mount.take(),
+            post_stop_drop: self.post_stop_drop.take(),
+            op_lock: self.op_lock.take(),
+            runtime: self.runtime.take(),
+            pending_rollback: self.pending_rollback.take(),
+            last_error: self.last_error.take(),
+            completed: false,
+        }
+    }
+
+    /// Execute the blocking cleanup tail strictly in order:
+    /// 1. finalize VM stop + `reap_box`,
+    /// 2. log preserved diagnostics and persist `Failed` state under `op_lock`,
+    /// 3. drop any attached `post_stop_drop` resources (e.g., bind mounts and
+    ///    disks) while `op_lock` is still held,
+    /// 4. release (or return when requested by `cleanup()`) `op_lock` last.
+    fn finish_blocking(
+        mut self,
+        final_stop: HandlerFinalStop,
+        return_op_lock: bool,
+    ) -> Option<crate::lock::OwnedLockGuard> {
+        self.completed = true;
+
+        if let Some(target) = self.target.take()
+            && let Err(e) = target.finish_stop(final_stop)
+        {
+            tracing::warn!("Failed to stop VM during cleanup: {}", e);
+        }
+
+        self.log_layout();
+        self.persist_failed_state();
+
+        #[cfg(target_os = "linux")]
+        drop(self.bind_mount.take());
+        drop(self.post_stop_drop.take());
+
+        let result = if return_op_lock {
+            self.op_lock.take()
+        } else {
+            drop(self.op_lock.take());
+            None
+        };
+        drop(self.runtime.take());
+        drop(self.pending_rollback.take());
+        result
+    }
+
+    fn run_blocking(self) {
+        let reason = self.reason();
+        tracing::warn!(box_id = %self.box_id, reason = %reason, "Box initialization failed, cleaning up");
+        let _ = self.finish_blocking(HandlerFinalStop::FullStop, false);
+    }
+
+    async fn run_async(mut self, return_op_lock: bool) -> Option<crate::lock::OwnedLockGuard> {
+        let reason = self.reason().to_string();
+        tracing::warn!(box_id = %self.box_id, reason = %reason, "Box initialization failed, cleaning up");
+
+        // Phase 1 (async): non-blocking two-phase graceful stop (SIGTERM + async poll).
+        // Keep `self.target` and `self.op_lock` intact across every `.await` so
+        // external cancellation triggers `CleanupPayload::drop` with all remaining
+        // resources still owned.
+        let final_stop = if let Some(target) = self.target.clone() {
+            let status = target.request_graceful_stop();
+            match status {
+                Ok(None) => HandlerFinalStop::FullStop,
+                Ok(Some(true)) => HandlerFinalStop::FinishStop,
+                Ok(Some(false)) => {
+                    let deadline = tokio::time::Instant::now()
+                        + crate::vmm::controller::ShimHandler::GRACEFUL_SHUTDOWN_TIMEOUT;
+                    loop {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        tokio::time::sleep(
+                            remaining.min(crate::vmm::controller::ShimHandler::STOP_POLL_INTERVAL),
+                        )
+                        .await;
+                        match target.poll_stopped() {
+                            Ok(true) => break,
+                            Ok(false) => continue,
+                            Err(e) => {
+                                tracing::warn!("Failed to poll VM exit during cleanup: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                    HandlerFinalStop::FinishStop
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to request graceful stop during cleanup: {}", e);
+                    HandlerFinalStop::FinishStop
+                }
+            }
+        } else {
+            HandlerFinalStop::FinishStop
+        };
+
+        // Phase 2 (single `spawn_blocking`): move all remaining owned state
+        // (`target`, `op_lock`, `runtime`, `box_state`, etc.) into one blocking
+        // task. Cancelling `cleanup().await` after submission leaves the blocking
+        // closure exclusively owning `op_lock` until `finish_blocking()`
+        // completes; if the blocking task itself is dropped unexecuted on
+        // `Runtime::drop`, `remaining`'s `CleanupPayload::drop` hands it off to
+        // `"boxlite-cleanup"`.
+        let remaining = self.take_remaining();
+        match tokio::task::spawn_blocking(move || {
+            remaining.finish_blocking(final_stop, return_op_lock)
+        })
+        .await
+        {
+            Ok(op_lock) => op_lock,
+            Err(e) => {
+                tracing::warn!("Failed to join cleanup blocking task: {}", e);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for CleanupPayload {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+
+        // Hand off remaining uncompleted cleanup to a dedicated OS thread so we
+        // neither block Tokio worker threads nor lose cleanup when a Tokio
+        // runtime drops (OwnedTasks.closed drops spawned futures unpolled) or
+        // when `cleanup().await` is cancelled mid-wait.
+        let remaining = CleanupPayload {
+            box_id: self.box_id.clone(),
+            layout: self.layout.take(),
+            target: self.target.take(),
+            box_state: self.box_state.take(),
+            resolved_image: self.resolved_image.take(),
+            #[cfg(target_os = "linux")]
+            bind_mount: self.bind_mount.take(),
+            post_stop_drop: self.post_stop_drop.take(),
+            op_lock: self.op_lock.take(),
+            runtime: self.runtime.take(),
+            pending_rollback: self.pending_rollback.take(),
+            last_error: self.last_error.take(),
+            completed: true,
+        };
+
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(remaining)));
+        let for_thread = std::sync::Arc::clone(&slot);
+        let spawn_result = std::thread::Builder::new()
+            .name("boxlite-cleanup".into())
+            .spawn(move || {
+                if let Some(payload) = for_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    payload.run_blocking();
+                }
+            });
+
+        if let Err(err) = spawn_result {
+            tracing::warn!(
+                box_id = %self.box_id,
+                error = %err,
+                "Failed to spawn boxlite-cleanup thread; falling back to inline blocking cleanup"
+            );
+            if let Some(payload) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                payload.run_blocking();
+            }
+        }
+    }
 }
 
 impl CleanupGuard {
@@ -395,8 +745,15 @@ impl CleanupGuard {
             box_id,
             layout: None,
             vm: None,
+            #[cfg(test)]
+            test_handler: None,
             box_state: None,
             resolved_image: None,
+            op_lock: None,
+            #[cfg(target_os = "linux")]
+            bind_mount: None,
+            #[cfg(test)]
+            post_stop_drop: None,
             armed: true,
             last_error: None,
         }
@@ -421,7 +778,7 @@ impl CleanupGuard {
         self.vm = Some(vm);
     }
 
-    /// Register the owning box's cached state so Drop can sync `Failed` after DB save.
+    /// Register the owning box's cached state so cleanup can sync `Failed` after DB save.
     pub fn set_box_state(
         &mut self,
         state: std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>,
@@ -429,8 +786,20 @@ impl CleanupGuard {
         self.box_state = Some(state);
     }
 
+    /// Transfer ownership of the box's exclusive lifecycle lock into this guard
+    /// so rollback retains it until stop, cgroup reap, and `Failed` persistence
+    /// complete.
+    pub fn set_operation_lock(&mut self, lock: crate::lock::OwnedLockGuard) {
+        self.op_lock = Some(lock);
+    }
+
+    /// Take the transferred lifecycle lock back on a successful start or adoption.
+    pub fn take_operation_lock(&mut self) -> Option<crate::lock::OwnedLockGuard> {
+        self.op_lock.take()
+    }
+
     /// Record the resolved image provenance created for a fresh rootfs disk so
-    /// Drop preserves it when a later initialization stage fails.
+    /// cleanup preserves it when a later initialization stage fails.
     pub fn set_resolved_image(&mut self, resolved_image: Option<crate::images::ResolvedImage>) {
         self.resolved_image = resolved_image;
     }
@@ -440,89 +809,167 @@ impl CleanupGuard {
         self.vm.as_ref()
     }
 
+    /// Attach a Linux bind-mount handle so rollback unmounts it in the
+    /// blocking cleanup tail after VM stop and before `op_lock` release.
+    #[cfg(target_os = "linux")]
+    pub fn set_bind_mount(&mut self, bind_mount: BindMountHandle) {
+        self.bind_mount = Some(bind_mount);
+    }
+
+    /// Take the Linux bind-mount handle when committing `BuiltBox` into `LiveState`.
+    #[cfg(target_os = "linux")]
+    pub fn take_bind_mount(&mut self) -> Option<BindMountHandle> {
+        self.bind_mount.take()
+    }
+
+    /// Attach a resource that must be dropped strictly after VM stop / `Failed`
+    /// persistence and before `op_lock` release, even on direct `Drop` cancellation.
+    #[cfg(test)]
+    pub fn set_post_stop_resource<R: Send + 'static>(&mut self, resource: R) {
+        self.post_stop_drop = Some(Box::new(resource));
+    }
+
+    /// Register a test-only `VmmHandler` mock for barrier/cancellation unit tests.
+    #[cfg(test)]
+    pub fn set_handler(&mut self, handler: Box<dyn crate::vmm::controller::VmmHandler>) {
+        self.test_handler = Some(std::sync::Arc::new(std::sync::Mutex::new(handler)));
+    }
+
     /// Get the PID of the VM subprocess, if one is registered.
     pub fn vm_pid(&self) -> Option<u32> {
         self.vm.as_ref().map(VmHandle::pid)
     }
 
-    /// Disarm the guard (call on success).
+    /// Take ownership of this guard, leaving a disarmed guard in its place.
+    pub fn take(&mut self) -> Self {
+        let mut replacement = Self::new(self.runtime.clone(), self.box_id.clone());
+        replacement.disarm();
+        std::mem::replace(self, replacement)
+    }
+
+    /// Disarm the guard (call on success or adoption).
     ///
-    /// After disarming, Drop will not perform cleanup.
+    /// After disarming, neither [`Self::cleanup`] nor `Drop` will perform cleanup.
+    /// Any transferred `op_lock` remains attached to the guard until
+    /// [`Self::take_operation_lock`] or `Drop`, so adoption of a `Running` box
+    /// retains exclusive lifecycle admission through commit.
     pub fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    fn take_payload(&mut self) -> Option<CleanupPayload> {
+        if !self.armed {
+            return None;
+        }
+        self.armed = false;
+        let target = {
+            #[cfg(test)]
+            {
+                self.vm
+                    .take()
+                    .map(RollbackTarget::Vm)
+                    .or_else(|| self.test_handler.take().map(RollbackTarget::Handler))
+            }
+            #[cfg(not(test))]
+            {
+                self.vm.take().map(RollbackTarget::Vm)
+            }
+        };
+        Some(CleanupPayload {
+            box_id: self.box_id.clone(),
+            layout: self.layout.take(),
+            target,
+            box_state: self.box_state.take(),
+            resolved_image: self.resolved_image.take(),
+            #[cfg(target_os = "linux")]
+            bind_mount: self.bind_mount.take(),
+            #[cfg(test)]
+            post_stop_drop: self.post_stop_drop.take(),
+            #[cfg(not(test))]
+            post_stop_drop: None,
+            op_lock: self.op_lock.take(),
+            runtime: Some(self.runtime.clone()),
+            pending_rollback: Some(self.runtime.begin_rollback()),
+            last_error: self.last_error.take(),
+            completed: false,
+        })
+    }
+
+    /// Run asynchronous cleanup if the guard is still armed.
+    ///
+    /// Disarms the guard before running so subsequent calls or `Drop` are no-ops.
+    /// Preferred over `Drop` on explicit error paths so cleanup completes before
+    /// returning to the caller without blocking Tokio worker threads. Returns any
+    /// transferred `op_lock` so the caller can drop remaining context resources
+    /// (such as bind mounts and disks) before releasing the per-box lock. If the
+    /// returned future is cancelled mid-wait, [`CleanupPayload::drop`] finishes
+    /// cleanup on a dedicated OS thread.
+    #[cfg(test)]
+    pub async fn cleanup(&mut self) -> Option<crate::lock::OwnedLockGuard> {
+        if let Some(payload) = self.take_payload() {
+            payload.run_async(true).await
+        } else {
+            None
+        }
+    }
+
+    /// Run asynchronous cleanup with owned `resources` that must be dropped
+    /// strictly after VM stop / `Failed` persistence and strictly before
+    /// releasing `op_lock`.
+    ///
+    /// Unlike [`Self::cleanup`], `op_lock` is dropped inside the blocking
+    /// cleanup tail rather than returned across `.await`, so cancelling this
+    /// future after `spawn_blocking` finishes cannot drop `op_lock` ahead of
+    /// `resources`. When the guard is already disarmed (such as Running
+    /// adoption holding `op_lock`), `resources` are still dropped before
+    /// releasing any attached `op_lock`.
+    pub(crate) async fn cleanup_with_resources<R: Send + 'static>(&mut self, resources: R) {
+        if let Some(mut payload) = self.take_payload() {
+            let existing = payload.post_stop_drop.take();
+            payload.post_stop_drop = Some(Box::new((existing, resources)));
+            let _ = payload.run_async(false).await;
+        } else {
+            let op_lock = self.take_operation_lock();
+            #[cfg(target_os = "linux")]
+            drop(self.bind_mount.take());
+            #[cfg(test)]
+            drop(self.post_stop_drop.take());
+            drop(resources);
+            drop(op_lock);
+        }
     }
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        let Some(payload) = self.take_payload() else {
             return;
-        }
-
-        let reason = self
-            .last_error
-            .as_deref()
-            .unwrap_or("box initialization failed (no cause captured)");
-
-        tracing::warn!(box_id = %self.box_id, reason = %reason, "Box initialization failed, cleaning up");
-
-        // Stop the VM this start created
-        if let Some(vm) = &self.vm
-            && let Err(e) = vm.rollback_start()
-        {
-            tracing::warn!("Failed to stop VM during cleanup: {}", e);
-        }
-
-        // DON'T cleanup filesystem - preserve diagnostic files for debugging
-        if let Some(ref layout) = self.layout {
-            tracing::error!(
-                "Box failed. Diagnostic files preserved at:\n  {}\n\nTo destroy: issue DESTROY_SANDBOX or `boxlite rm {}`",
-                layout.root().display(),
-                self.box_id
-            );
-        }
-
-        // Preserve the box record in the DB with status=Failed + error_reason.
-        // Canonical pattern across Daytona / Kata / containerd / Docker:
-        //   "persistent records survive init failure; only ephemeral runtime
-        //    artifacts are torn down. Deletion is user-initiated."
-        // Replaces the previous unconditional remove_box() which silently
-        // orphaned on-disk state and lost the user's sandbox.
-        let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
-            Ok(mut state) => {
-                state.mark_failed(reason);
-                state.record_resolved_image(self.resolved_image.take());
-                match self.runtime.box_manager.save_box(&self.box_id, &state) {
-                    Ok(()) => Some(state),
-                    Err(e) => {
-                        tracing::warn!(
-                            box_id = %self.box_id,
-                            "Failed to persist Failed state during cleanup: {}", e
-                        );
-                        None
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    box_id = %self.box_id,
-                    "Could not load state to mark Failed (record may have been deleted concurrently): {}", e
-                );
-                None
-            }
         };
 
-        // Update cached in-memory state only after DB persistence succeeds and
-        // its lock is released, keeping DB and memory aligned without nested locks.
-        if let (Some(failed_state), Some(box_state)) = (synced_failed_state, &self.box_state) {
-            *box_state.write() = failed_state;
+        // Never run std::thread::sleep or synchronous SQLite I/O on a Tokio
+        // worker thread: offload to the current runtime when present, and run
+        // synchronously outside Tokio (where `payload` already owns `op_lock`
+        // and never re-acquires any lock). If the Tokio runtime is shutting down
+        // and drops the spawned future without polling it, `CleanupPayload::drop`
+        // offloads to a dedicated OS thread so cleanup still completes.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            match handle.runtime_flavor() {
+                // On a current_thread runtime, `block_on` returning leaves the
+                // runtime alive without polling spawned async tasks, which would
+                // strand background rollback indefinitely. Offload to the blocking
+                // pool so cleanup still completes without further `block_on`.
+                tokio::runtime::RuntimeFlavor::CurrentThread => {
+                    handle.spawn_blocking(move || payload.run_blocking());
+                }
+                _ => {
+                    handle.spawn(async move {
+                        let _ = payload.run_async(false).await;
+                    });
+                }
+            }
+        } else {
+            payload.run_blocking();
         }
-
-        // Increment failure counter (existing Prometheus metric).
-        self.runtime
-            .runtime_metrics
-            .boxes_failed
-            .fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -534,7 +981,6 @@ pub struct InitPipelineContext {
     pub outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     pub config: BoxConfig,
     pub runtime: SharedRuntimeImpl,
-    pub guard: CleanupGuard,
     pub reuse_rootfs: bool,
     /// Whether this box has never reached `Running` (`state.started_at.is_none()`).
     pub never_started: bool,
@@ -577,8 +1023,14 @@ pub struct InitPipelineContext {
     /// MITM CA cert PEM (set by vmm_spawn, read by guest_init for Container.Init gRPC).
     pub ca_cert_pem: Option<String>,
 
-    #[cfg(target_os = "linux")]
-    pub bind_mount: Option<BindMountHandle>,
+    // Rust drops struct fields in declaration order. Keeping `guard` after
+    // `runtime` and `cancel_handoff` after `guard` ensures `InitPipelineContext`
+    // drops `runtime` first, then `guard` arms `CleanupPayload`'s
+    // `PendingRollbackGuard`, and finally `cancel_handoff` releases any
+    // cancellation handoff `PendingRollbackGuard` without a zero-count gap.
+    pub guard: CleanupGuard,
+    pub(crate) cancel_handoff:
+        std::sync::Arc<parking_lot::Mutex<Option<crate::runtime::rt_impl::PendingRollbackGuard>>>,
 }
 
 impl InitPipelineContext {
@@ -594,7 +1046,6 @@ impl InitPipelineContext {
             outbound_policy: None,
             config,
             runtime,
-            guard,
             reuse_rootfs,
             never_started: false,
             skip_guest_wait,
@@ -616,8 +1067,8 @@ impl InitPipelineContext {
             network_backend: None,
             published_ports: None,
             ca_cert_pem: None,
-            #[cfg(target_os = "linux")]
-            bind_mount: None,
+            guard,
+            cancel_handoff: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 }

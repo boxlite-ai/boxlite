@@ -111,11 +111,41 @@ pub(crate) struct ServerCapabilities {
     pub volume_read_only_enabled: Option<bool>,
     pub typed_mounts_enabled: Option<bool>,
     pub runtime_mounts_enabled: Option<bool>,
+    #[serde(default)]
+    pub file_upload_chunks_enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ListMountsResponse {
     pub mounts: Vec<crate::MountInfo>,
+}
+
+// ============================================================================
+// File Upload Sessions
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CreateFileUploadRequest {
+    pub path: String,
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateFileUploadResponse {
+    pub upload_id: String,
+    pub chunk_size_bytes: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct FileUploadStatusResponse {
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CompleteFileUploadRequest {
+    pub total_bytes: u64,
 }
 
 // ============================================================================

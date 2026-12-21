@@ -409,14 +409,15 @@ keeps the I/O cause. `Vm::new` calls `prepare` once RAM is registered.
 
 Without ACPI, Linux learns the vCPUs and the IOAPIC from the MP table, and
 turns off SMP and the IOAPIC without one. `boot::mptable::write_mptable(ram,
-vcpu_count)` writes the floating pointer at `0x9_FC00`, where Linux scans the
+max_vcpus)` writes the floating pointer at `0x9_FC00`, where Linux scans the
 last KiB below 640 KiB, and the configuration table right after it. It lists
 the same entries as Firecracker:
 
-- one processor per vCPU, with APIC ID equal to its index as `vcpu_cpuid`
-  assigns it, and vCPU 0 as the bootstrap processor;
+- one processor per possible vCPU, `max_vcpus` of them. vCPU 0 is the
+  bootstrap processor, and each APIC ID equals its index, as `vcpu_cpuid`
+  assigns it;
 - an ISA bus and KVM's in-kernel IOAPIC at `0xFEC0_0000` with ID
-  `vcpu_count + 1`;
+  `max_vcpus + 1`;
 - ISA IRQ k on IOAPIC pin k for 0 to 23, the GSI routing KVM sets up;
 - ExtINT on the boot vCPU's LINT0 and NMI on every LINT1.
 
@@ -836,7 +837,7 @@ controls, including when the VM never ran.
 On Linux x86_64, call `control.export(state_path, memory_path)` from a control
 thread while a snapshot-capable VM is paused.
 
-Export requires this pause to include every vCPU in the boot topology.
+Export requires this pause to include every vCPU below `max_vcpus`.
 If any worker is absent, export returns `InvalidState` before capture or file
 creation. Resume the VM, grant the full set and pause again to export.
 A V2 restore grants all recorded vCPUs. The guest retains its own online
@@ -918,12 +919,26 @@ Cold boot from a disk copy if available, losing any unsaved memory.
 On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
 imports the files written by `control.export(state_path, memory_path)`. The
-constructor checks the exact file boundaries, machine state, `RestoreConfig`
+constructor checks that `memory_path` is a regular file matching the header's
+`ram_len`, validates the exact file boundaries, machine state, `RestoreConfig`
 disk and filesystem layout, and KVM GPA limit.
-The constructor loads and registers RAM, then attaches devices in boot slot
+The constructor maps `memory_path` read-only with `MAP_PRIVATE`
+(`PROT_READ | PROT_WRITE`) on demand so multiple restored VMs share clean
+file pages while guest writes remain isolated via copy-on-write, then registers
+RAM and attaches devices in boot slot
 order: legacy devices, `config.disks`, reporting balloon, `config.filesystem`,
 `config.vsock`, and `config.network`, then `virtio-console` when the state file
 holds its snapshot.
+`memory_path` is demand-paged rather than pre-read, so underlying I/O errors on
+later page faults occur at access time instead of being returned by
+`Vm::from_state`. Its backing inode must not be modified in place or truncated
+while any restored VM or any retained guest memory mapping remains live in the
+process address space—for example, when `unmap` fails or virtio worker shutdown
+times out and `Vm::drop` returns early—(remove with `unlink`, replace with
+`rename`), otherwise unfaulted reads may observe corrupted data or raise
+`SIGBUS`.
+Balloon free-page reporting uses `MADV_DONTNEED` on private file-backed
+mappings to discard COW dirty pages without modifying the snapshot file.
 It preserves the kernel command line, pauses virtio workers, and restores all
 saved device states while paused. Each active `virtio-blk` slot validates its
 saved `block_id` and disk geometry so swapped slots are rejected; verifying
@@ -963,16 +978,27 @@ virtio-console, virtio-net and virtio-vsock pause/export/resume/restore E2E test
 
 ## vCPU scaling
 
-On Linux x86 KVM the boot count sets the upper bound on grants.
-A four-CPU guest can shrink to two and expand back to four.
-The guest must offline the highest CPUs before the host retires their workers.
-When growing, grant CPUs on the host before bringing them online in the guest.
+On Linux x86 KVM, set `VmConfig::max_vcpus` to the possible CPU count and
+`vcpu_count` to the boot count. Fixed-count VMs use equal counts.
+
+When `vcpu_count < max_vcpus`, the VMM prepends `maxcpus=<vcpu_count>`
+and preserves the caller's command line. Avoid conflicting CPU options such
+as a second `maxcpus=` or a smaller `nr_cpus=`. The VMM passes these through
+without checking them.
+
+Startup briefly creates workers for all possible CPUs. Once every kick
+handle is ready, `Lifecycle` releases only the surplus workers to detach.
+The driver joins them before it releases the boot CPUs to their first
+checkpoint. [Design](https://github.com/boxlite-ai/boxlite/issues/3078)
 
 Use `VmControl::set_online_vcpus(n)` on a running VM to grant exactly CPU IDs
 below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
 
-During startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes
-startup. Once running, the driver handles a resize and any rollback in one
+For growth, grant first, then promptly call `Guest.SetOnlineCpus`.
+For shrink, wait for guest confirmation before revoking host workers.
+
+During startup, resize returns `VcpuResizeBusy` until surplus workers have
+joined. Once running, the driver handles a resize and any rollback in one
 call to `drive()` on the VM run thread.
 
 The driver waits for each new worker to bind and each retiring worker to
@@ -1037,6 +1063,10 @@ failure triggered shutdown, `Vm::run()` reports it after the workers exit.
 If joining a retiring worker, detaching its vCPU or reading its execution
 state fails, the resize returns `VcpuResizeUnsettled`. The VM rejects
 further resizes, but the remaining workers can still pause.
+
+A guest write that outlives its RPC deadline keeps the resize permit, so a
+concurrent call returns `UNAVAILABLE`. Retry the same guest target and
+confirm its result before revoking host grants.
 
 ## Long-mode entry
 
@@ -1498,14 +1528,16 @@ The control snapshot includes both event-index fields even when EVENT_IDX is
 not negotiated. A ring at a RAM-region tail therefore also needs those two
 extra bytes in the same region; activation rejects it otherwise.
 
-The RAM owner supports only owned private-anonymous backing. It queries the real
+The RAM owner supports owned private backing (anonymous or file-backed). It queries the real
 host page size once per device and prepares inward complete host pages before
 the first syscall. Empty interiors skip `madvise`. `ReclaimPolicy`, passed to
 the device's constructor, selects the advice. `Immediate` (the default)
 discards the pages with `MADV_DONTNEED`
-before used length zero is published. `Lazy` marks them with `MADV_FREE` on
-Linux, so the kernel discards them only under memory pressure and a guest that
-reuses them first does not fault; on other hosts it falls back to `Immediate`.
+before used length zero is published. `Lazy` marks private anonymous pages with
+`MADV_FREE` on Linux, so the kernel discards them only under memory pressure and
+a guest that reuses them first does not fault; private file-backed mappings and
+other hosts use `MADV_DONTNEED` (`Immediate`), discarding COW dirty pages
+without modifying the backing file.
 With `Lazy`, used zero means the advice was applied, not that the backing is
 gone: an already-reported page that the guest never reuses may stay resident
 until pressure. Linux may skip a range that covers only part of a large folio;

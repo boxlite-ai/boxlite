@@ -53,6 +53,8 @@ export const queryKeys = {
         [...queryKeys.organization.all, organizationId, 'usage', 'series', params] as const,
       concurrency: (organizationId: string, params: object) =>
         [...queryKeys.organization.all, organizationId, 'usage', 'concurrency', params] as const,
+      boxes: (organizationId: string, params: object) =>
+        [...queryKeys.organization.all, organizationId, 'usage', 'boxes', params] as const,
     },
 
     plan: (organizationId: string) => [...queryKeys.organization.all, organizationId, 'plan'] as const,

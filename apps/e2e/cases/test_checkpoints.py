@@ -1,6 +1,6 @@
 """Real REST/API/runner/VM checkpoint acceptance; requires configured storage.
 
-No fallback or missing-capability skip: run against the branch's deployed stack.
+The baseline case requires checkpoint support. Placement and upgrade cases use explicit fixtures.
 This case uses checkpoint storage and multiple guest lifecycles, so it is
 deliberately outside smoke tests.
 """
@@ -8,15 +8,16 @@ deliberately outside smoke tests.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
 
-import boxlite
 import pytest
 import pytest_asyncio
 from conftest import E2E_AUTO_DELETE_SECONDS, E2E_AUTO_STOP_SECONDS, drain
 from e2e_auth import request_json
 
+import boxlite
 
 LIFECYCLE_TIMEOUT_SECONDS = 30
 
@@ -137,10 +138,7 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
         "mkdir -p /workspace; "
         "printf '%s' \"$CHECKPOINT_E2E\" > /workspace/checkpoint-e2e.txt; sync",
     )
-    await source.stop()
-    await wait_stopped(rt, source.id)
-    checkpoint = await rt.checkpoints.create(source.id, names["archive"])
-    checkpoint = await ready_checkpoint(rt.checkpoints, checkpoint.id)
+    checkpoint = await capture(rt, source, names["archive"])
     # The immutable archive must retain the captured disk, not this later write.
     source = await rt.get(source.id)
     await source.start()
@@ -166,3 +164,193 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
     with pytest.raises(boxlite.NotFoundError):
         await rt.checkpoints.get(checkpoint.id)
     assert await shell(copy, "cat /workspace/checkpoint-e2e.txt") == marker
+
+
+async def placement(box):
+    status, body = await asyncio.to_thread(request_json, "GET", f"/box/{box.id}")
+    runner = (body or {}).get("runnerId")
+    assert status == 200 and isinstance(runner, str) and runner, (
+        f"Cannot verify Runner placement for {box.id} (HTTP {status})"
+    )
+    return runner, body
+
+
+async def managed_runner(box):
+    runner, _ = await placement(box)
+    await shell(box, """
+        test -x /opt/boxlite/agents/codex/bin/codex &&
+        test -x /opt/boxlite/agents/opencode/opencode &&
+        awk '$5 == "/opt/boxlite/agents" && $6 ~ /^ro,/ { found=1 }
+             END { exit !found }' /proc/self/mountinfo
+    """)
+    return runner
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(600)
+@pytest.mark.skipif(
+    os.getenv("BOXLITE_E2E_CROSS_RUNNER") != "1",
+    reason="requires two eligible Runners with managed agents",
+)
+async def test_cross_runner_checkpoint_with_managed_agents(rt, image, checkpoint_resources):
+    names, owned = checkpoint_resources
+    owned.update(names.values())
+    source = await rt.create(
+        boxlite.BoxOptions(image=image, cpus=1, memory_mib=512), name=names["source"]
+    )
+    source_runner = await managed_runner(source)
+    marker = uuid.uuid4().hex
+    await shell(source, f"mkdir -p /workspace && echo {marker} > /workspace/probe && sync")
+    checkpoint = await capture(rt, source, names["archive"])
+    await remove_box(rt, source.id)
+    await restore_elsewhere(rt, checkpoint.id, names["copy"], source_runner, marker)
+
+
+async def exercise_codex(box, *, legacy):
+    # Use the installed release on each side of the transfer, without a model request.
+    layout = "test ! -L boxlite.token" if legacy else (
+        'test "$(readlink boxlite.token)" = /dev/shm/boxlite-codex/boxlite.token'
+    )
+    await shell(box, f"""
+        set -eu
+        export CODEX_HOME=/workspace/.e2e-codex
+        dir=/opt/boxlite/agents/codex
+        test "$(sh "$dir/setup.sh")" = stopped
+        cd "$CODEX_HOME"
+        test -s boxlite.token
+        {layout}
+        test "$(sh "$dir/start.sh")" = live
+        test "$(sh "$dir/setup.sh")" = live
+        sync
+    """)
+
+
+async def restore_elsewhere(rt, checkpoint_id, name, source_runner, marker):
+    # Only a successful same-Runner restore may retry.
+    for _ in range(5):
+        copy = await rt.create(boxlite.BoxOptions(checkpoint=checkpoint_id), name=name)
+        destination = await managed_runner(copy)
+        assert await shell(copy, 'printf "%s" "$BOXLITE_BOX_ID"') == copy.id
+        assert (await shell(copy, "cat /workspace/probe")).strip() == marker
+        if destination != source_runner:
+            print(f"Checkpoint {checkpoint_id} restored from {source_runner} to {destination}")
+            return copy, destination
+        await remove_box(rt, copy.id)
+    pytest.skip(f"Cross-Runner restore unverified: all five restores landed on source Runner {source_runner}")
+
+
+async def capture(rt, box, name):
+    await box.stop()
+    await wait_stopped(rt, box.id)
+    checkpoint = await rt.checkpoints.create(box.id, name)
+    return await ready_checkpoint(rt.checkpoints, checkpoint.id)
+
+
+async def restart(rt, box):
+    await box.stop()
+    await wait_stopped(rt, box.id)
+    box = await rt.get(box.id)
+    await box.start()
+    return box
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("kind", ["legacy_agent", "no_agent"])
+async def test_legacy_agent_checkpoint_restore_and_restart(rt, kind):
+    key = os.getenv(f"BOXLITE_E2E_{kind.upper()}_CHECKPOINT")
+    if not key:
+        pytest.skip(f"requires a {kind} disk checkpoint")
+    checkpoint = await rt.checkpoints.get(key)
+    assert checkpoint.state == "ready"
+    name = f"e2e-checkpoint-upgrade-{uuid.uuid4().hex[:12]}"
+    try:
+        copy = await rt.create(boxlite.BoxOptions(checkpoint=checkpoint.id), name=name)
+        for boot in range(2):
+            if boot:
+                copy = await restart(rt, copy)
+            if kind == "legacy_agent":
+                await managed_runner(copy)
+            else:
+                await shell(copy, """
+                    awk '$5 == "/opt/boxlite/agents" || index($5, "/opt/boxlite/agents/") == 1 { found=1 }
+                         END { exit found+0 }' /proc/self/mountinfo
+                """)
+            assert await shell(copy, 'printf "%s" "$BOXLITE_BOX_ID"') == copy.id
+            assert (await shell(copy, "cat /workspace/probe")).strip() == kind.replace("_", "-") + "-checkpoint"
+    finally:
+        await remove_box(rt, name)
+    assert (await rt.checkpoints.get(checkpoint.id)).state == "ready"
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(1200)
+async def test_legacy_agent_box_restart_and_two_transfers(rt, checkpoint_resources):
+    key = os.getenv("BOXLITE_E2E_LEGACY_AGENT_BOX")
+    if not key:
+        pytest.skip("requires a running pre-upgrade test Box")
+    box = await rt.get(key)
+    marker = "legacy-agent-checkpoint"
+    assert (await shell(box, "cat /workspace/probe")).strip() == marker
+    runner = await managed_runner(box)
+    box = await restart(rt, box)
+    assert await managed_runner(box) == runner
+    await exercise_codex(box, legacy=True)
+    names, owned = checkpoint_resources
+    for index, target in enumerate(("source", "copy")):
+        try:
+            owned.update(names.values())
+            checkpoint = await capture(rt, box, names["archive"])
+        finally:
+            if index == 0:
+                await (await rt.get(box.id)).start()
+        if index:
+            await remove_box(rt, box.id)
+        box, runner = await restore_elsewhere(rt, checkpoint.id, names[target], runner, marker)
+        await exercise_codex(box, legacy=False)
+        if index == 0:
+            await rt.checkpoints.remove(checkpoint.id)
+            names["archive"] += "-second"
+            box = await restart(rt, box)
+            assert await managed_runner(box) == runner
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(720)
+@pytest.mark.parametrize("kind", ["legacy", "direct", "volume"])
+async def test_agent_box_migration(rt, kind):
+    key = os.getenv(f"BOXLITE_E2E_MIGRATE_{kind.upper()}_BOX")
+    if not key:
+        pytest.skip(f"requires a dedicated {kind} Box and a scheduled source Runner drain")
+    box = await rt.get(key)
+    marker = f"e2e-migrate-{kind}"
+    assert (await shell(box, "cat /workspace/probe")).strip() == marker
+    source = await managed_runner(box)
+    _, before = await placement(box)
+    if kind == "legacy":
+        await exercise_codex(box, legacy=True)
+    if kind == "volume":
+        assert any(v["mountPath"] == "/data" for v in before["volumes"])
+        probe = f"/data/e2e-{uuid.uuid4().hex}"
+        await shell(box, f"echo {marker} > {probe} && sync")
+    await box.stop()
+    await wait_stopped(rt, box.id)
+    print(f"Waiting for drain of Runner {source} to move Box {box.id}", flush=True)
+    async with asyncio.timeout(600):
+        while (await placement(box))[0] == source:
+            await asyncio.sleep(3)
+    moved = await rt.get(box.id)
+    await moved.start()
+    assert moved.id == box.id and await managed_runner(moved) != source
+    if kind == "legacy":
+        await exercise_codex(moved, legacy=False)
+    assert (await shell(moved, "cat /workspace/probe")).strip() == marker
+    if kind == "volume":
+        _, after = await placement(moved)
+        assert after["volumes"] == before["volumes"]
+        assert (await shell(moved, f"cat {probe}")).strip() == marker
+        await shell(moved, f"rm {probe} && sync")

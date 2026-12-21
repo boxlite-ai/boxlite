@@ -600,6 +600,12 @@ deploy without a secret store does.
 (`https://dev.boxlite.ai`) through the same-origin proxy, so the browser never
 makes a CORS-gated request.
 
+The dev server forwards the PostHog proxy, `/ingest`, to the same target. It
+works only when that target serves the Console as well as the API, as the local
+stack and `https://dev.boxlite.ai` do. A public API host such as
+`https://api.boxlite.ai` serves every path under `/api`, so `/ingest` returns
+404 there and posthog-js identity calls fail.
+
 The `test` target is inferred by `@nx/vite` from the `test` block in
 `vite.config.mts`. Removing that block removes the target, and with it every
 signal CI has about this app — see [the workflows
@@ -1135,6 +1141,20 @@ same account without a trial.
 
 These billing fixtures persist through navigation and reloads in the same tab. Open a new
 tab, or a URL with another `preview` value, to switch fixtures.
+
+## Billing usage and cost
+
+Billing → Usage shows a **Usage & Cost** card under This Cycle, for organization
+owners only. It reads pure resource usage from `GET /organizations/:id/usage/boxes`
+(capped at 92 days, paginated and ordered by CPU usage descending) and estimates
+list-price costs client-side using Commerce's published `GET /usage-prices` rates.
+If list prices are unavailable, the card still renders archived resource hours and
+Box totals.
+
+Usage appears once a period is archived: a running Box shows up after it stops
+or its period rolls over at 24 hours. The cost is at list price per Box and can
+differ by a few cents from Cost Over Time, which charts what Commerce settled.
+In mock mode, `src/mocks/usage-handlers.ts` serves the endpoint.
 
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,
 `?preview=balance-wallet` for wallet-only, or `?preview=balance-wallet-fallback`

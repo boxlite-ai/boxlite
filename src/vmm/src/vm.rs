@@ -116,8 +116,19 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// `config.vsock` must repeat the source's CID and connect
     /// mappings; its listen paths must be free, so a restore beside the running
     /// source needs different ones.
-    /// Import allocates and fills anonymous host RAM sized by the snapshot header's
-    /// logical `ram_len`, so callers should check their memory budget before importing.
+    /// Import maps `memory_path` read-only with `MAP_PRIVATE` (demand-paged,
+    /// sharing read-only file pages across VMs and isolating guest writes via
+    /// copy-on-write without modifying the snapshot file). `memory_path` must
+    /// be a regular file whose length matches the snapshot header's `ram_len`.
+    /// Because pages are faulted on demand rather than pre-read, underlying
+    /// I/O errors during later page faults occur at access time instead of
+    /// being returned by `Vm::from_state`. The backing inode must not be
+    /// modified in place or truncated while any restored VM or any retained
+    /// guest memory mapping remains live in the process address space (for
+    /// example, if `unmap` fails or virtio worker shutdown times out and
+    /// `Vm::drop` returns early); remove with `unlink` and replace with
+    /// `rename`, otherwise unfaulted reads may observe corrupted data or raise
+    /// `SIGBUS`.
     ///
     /// Call [`Self::run`] to install saved CPU and platform state, resume devices,
     /// and execute the guest. Reserve a pause through [`Self::control`] before
@@ -288,10 +299,17 @@ impl<H: HostVm> Vm<H> {
             create_workers,
             |chipset, ctx, host_vm| devices(chipset, ctx, &mut config, host_vm),
         )?;
+        // Device setup can adjust a fixed CPU count before the topology is built.
+        if config.vcpu_count != vm.vcpu_count {
+            if config.max_vcpus == vm.vcpu_count {
+                config.max_vcpus = config.vcpu_count;
+            }
+            config.validate()?;
+        }
         vm.vcpu_count = config.vcpu_count;
         #[cfg(target_arch = "x86_64")]
         {
-            vm.control.max_vcpus = config.vcpu_count;
+            vm.control.max_vcpus = config.max_vcpus;
         }
         vm.boot_regs = boot(&vm.ram, &config)?;
         Ok(vm)
@@ -440,6 +458,11 @@ impl<H: HostVm> Vm<H> {
     pub(crate) fn lifecycle(&self) -> &Arc<Lifecycle> {
         &self.lifecycle
     }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn ram(&self) -> &GuestRam {
+        &self.ram
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -454,7 +477,6 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
         };
 
         let host_vm = self.host_vm.as_deref().expect("live VM has a host VM");
-
         let exit_from_event = |event| match event {
             Event::StopRequested => Ok(VmExit::StopRequested),
             Event::GuestShutdown => Ok(VmExit::GuestShutdown),
@@ -484,6 +506,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
         let vcpus = Workers {
             host_vm,
             boot_count: self.vcpu_count,
+            max_vcpus: self.control.max_vcpus,
             startup,
             chipset: self.chipset.as_ref().expect("live VM has a chipset"),
             sender: &self.sender,

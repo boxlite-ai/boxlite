@@ -59,6 +59,13 @@ impl boxlite_shared::Guest for LegacyStartGuest {
         self.inner.thaw(request).await
     }
 
+    async fn set_online_cpus(
+        &self,
+        _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetOnlineCpusResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
     async fn resize_filesystem(
         &self,
         request: tonic::Request<boxlite_shared::ResizeFilesystemRequest>,
@@ -264,6 +271,13 @@ impl boxlite_shared::Guest for HangingPingGuest {
         request: tonic::Request<boxlite_shared::ThawRequest>,
     ) -> Result<tonic::Response<boxlite_shared::ThawResponse>, tonic::Status> {
         self.inner.thaw(request).await
+    }
+
+    async fn set_online_cpus(
+        &self,
+        _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetOnlineCpusResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
     }
 
     async fn resize_filesystem(

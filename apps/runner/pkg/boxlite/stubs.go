@@ -34,13 +34,9 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 		return err
 	}
 	// Validate reserved destinations while the original Box still exists.
-	// Reuse the selected releases even if the host switches current meanwhile.
 	mounts, err := c.planAgentMounts(createDto.Volumes)
 	if err != nil {
 		return err
-	}
-	if err := mounts.preflightCodexReceipt(); err != nil {
-		return fmt.Errorf("preflight Codex bind receipt: %w", err)
 	}
 	// Volume mount failures must surface before Destroy. A read-only missing
 	// root or malformed subpath is deterministic and must not cost the old Box.
