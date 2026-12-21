@@ -4,6 +4,7 @@
 
 pub(crate) mod archive;
 mod attach;
+use crate::telemetry::usage::options as usage_options;
 pub(crate) mod box_impl;
 mod clone_export;
 pub(crate) mod config;
@@ -160,8 +161,9 @@ impl LiteBox {
     }
 
     pub async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
+        let keys = usage_options::exec(&command, false, false);
         let mut execution = self.box_backend.exec(command).await?;
-        self.usage.count(&["execution.start", "opt.exec.async"]);
+        self.usage.count(&keys);
         execution.usage = self.usage.clone();
         if self.usage.remote() {
             execution.trace =
@@ -191,8 +193,9 @@ impl LiteBox {
         command: BoxCommand,
         limit: Option<usize>,
     ) -> BoxliteResult<SyncExecResult> {
+        let keys = usage_options::exec(&command, true, limit.is_some());
         let result = self.box_backend.exec_sync(command, limit).await?;
-        self.usage.count(&["execution.start", "opt.exec.sync"]);
+        self.usage.count(&keys);
         if self.usage.remote()
             && let Some(trace) = self.usage.accepted(&self.id)
         {
@@ -231,8 +234,19 @@ impl LiteBox {
     /// [`AttachOptions::read_only`] attaches without stdin — docker's
     /// `--no-stdin`. The returned `Execution` has no stdin sender.
     pub async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution> {
+        let mut keys = vec![
+            "execution.attach",
+            if options.execution_id().is_some() {
+                "opt.attach.execution"
+            } else {
+                "opt.attach.main"
+            },
+        ];
+        if !options.wants_stdin() {
+            keys.push("opt.attach.readonly");
+        }
         let mut exec = self.box_backend.attach(options).await?;
-        self.usage.count(&["execution.attach"]);
+        self.usage.count(&keys);
         exec.usage = self.usage.clone();
         Ok(exec)
     }
@@ -265,10 +279,11 @@ impl LiteBox {
         container_dst: impl AsRef<str>,
         opts: copy::CopyOptions,
     ) -> BoxliteResult<()> {
+        let keys = usage_options::copy(&opts, true, false);
         self.box_backend
             .copy_into(host_src.as_ref(), container_dst.as_ref(), opts)
             .await
-            .inspect(|_| self.usage.count(&["file.upload"]))
+            .inspect(|_| self.usage.count(&keys))
     }
 
     /// Copy files/directories from container rootfs to host.
@@ -278,10 +293,11 @@ impl LiteBox {
         host_dst: impl AsRef<Path>,
         opts: copy::CopyOptions,
     ) -> BoxliteResult<()> {
+        let keys = usage_options::copy(&opts, false, false);
         self.box_backend
             .copy_out(container_src.as_ref(), host_dst.as_ref(), opts)
             .await
-            .inspect(|_| self.usage.count(&["file.download"]))
+            .inspect(|_| self.usage.count(&keys))
     }
 
     /// Stream tar bytes into the container at `container_dst`, landed by the
@@ -304,10 +320,11 @@ impl LiteBox {
         let dst = container_dst.to_string();
         let usage = self.usage.clone();
         Box::pin(async move {
+            let keys = usage_options::copy(&opts, true, true);
             backend
                 .copy_in_stream(Box::pin(stream), dst, opts)
                 .await
-                .inspect(|_| usage.count(&["file.upload", "opt.copy.stream"]))
+                .inspect(|_| usage.count(&keys))
         })
     }
 
@@ -323,8 +340,9 @@ impl LiteBox {
         let src = container_src.to_string();
         let usage = self.usage.clone();
         Box::pin(async move {
+            let keys = usage_options::copy(&opts, false, true);
             let stream = backend.copy_out_stream(src, opts).await?;
-            Ok(usage.download(stream))
+            Ok(usage.download(stream, keys))
         })
     }
 

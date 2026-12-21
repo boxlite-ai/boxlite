@@ -160,10 +160,18 @@ impl CheckpointHandle {
                 "unknown checkpoint kind".into(),
             ));
         }
+        let mut keys = vec!["checkpoint.create"];
+        if let Some(kind) = &options.kind {
+            keys.push(if kind.is_disk() {
+                "opt.checkpoint.disk"
+            } else {
+                "opt.checkpoint.full"
+            });
+        }
         self.backend()?
             .create(source, name, options)
             .await
-            .inspect(|_| self.usage.count(&["checkpoint.create"]))
+            .inspect(|_| self.usage.count(&keys))
     }
 
     pub async fn list(&self) -> BoxliteResult<Vec<CheckpointInfo>> {

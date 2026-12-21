@@ -351,8 +351,13 @@ impl Agent {
         response: AgentResponse,
         options: AgentControlOptions,
     ) -> BoxliteResult<AgentTurn> {
+        let rejected = matches!(response, AgentResponse::Permission { approved: false });
         let state = self.backend.respond(request_id, response, &options).await?;
-        self.usage.count(&["agent.respond"]);
+        self.usage.count(if rejected {
+            &["agent.respond", "opt.agent.reject"]
+        } else {
+            &["agent.respond"]
+        });
         Ok(self.turn(state))
     }
 

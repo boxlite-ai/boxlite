@@ -2,6 +2,7 @@
 mod counts;
 mod events;
 mod launcher;
+pub(crate) mod options;
 mod record;
 mod rotation;
 mod schedule;

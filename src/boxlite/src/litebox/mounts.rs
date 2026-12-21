@@ -177,10 +177,24 @@ impl MountHandle {
     /// returns [`MountState::Configured`]. A running box returns [`MountState::Mounted`]
     /// after guest confirmation and commit.
     pub async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
+        let mut keys = vec![
+            "mount.add",
+            if options.managed_volume.is_some() {
+                "opt.mount.volume"
+            } else {
+                "opt.mount.bind"
+            },
+        ];
+        if options.read_only {
+            keys.push("opt.mount.readonly");
+        }
+        if options.sub_path.is_some() {
+            keys.push("opt.mount.subpath");
+        }
         self.backend
             .mount_add(options)
             .await
-            .inspect(|_| self.usage.count(&["mount.add"]))
+            .inspect(|_| self.usage.count(&keys))
     }
 
     /// Remove the declaration at `target`. On a running box the guest detaches the
