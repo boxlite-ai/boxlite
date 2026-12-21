@@ -178,6 +178,7 @@ impl MountHandle {
 
     /// Return only the two mount fields that a local disk export would write.
     /// Runtime mount listing omits archive format details and requires native VMM.
+    #[cfg(feature = "runner-internal")]
     #[doc(hidden)]
     pub async fn runner_export_mounts(&self) -> BoxliteResult<serde_json::Value> {
         let local = Arc::clone(&self.backend)
