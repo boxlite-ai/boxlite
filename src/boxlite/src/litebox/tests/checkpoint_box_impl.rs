@@ -974,3 +974,44 @@ async fn checkpoint_resume_guard_drops_slot_after_resume() {
         "capture directory must be removed after Resume completes"
     );
 }
+
+#[tokio::test]
+async fn checkpoint_pause_failed_error_resumes_via_guard() {
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    prepare_checkpoint_disks(bx);
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let resumes_server = Arc::clone(&resumes);
+    vmm_socket::serve(&bx.layout.sockets().vmm_sock(), move |op, _| {
+        let ControlOp::Vm { command } = op else {
+            panic!()
+        };
+        match command {
+            VmCommand::Pause => Err(ControlError::Failed("pause outcome ambiguous".into())),
+            VmCommand::Save => Ok(ControlReply::Vm(VmReply::Saved)),
+            VmCommand::Resume => {
+                resumes_server.fetch_add(1, Ordering::SeqCst);
+                Ok(ControlReply::Vm(VmReply::Resumed))
+            }
+            VmCommand::Stop => panic!("unexpected stop command"),
+        }
+    })
+    .unwrap();
+
+    let error = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("Pause failure must return an error");
+    assert!(
+        matches!(error, BoxliteError::Engine(ref message) if message.contains("pause outcome ambiguous")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        resumes.load(Ordering::SeqCst),
+        1,
+        "ambiguous Pause failure must keep ResumeGuard armed and send Resume"
+    );
+}

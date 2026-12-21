@@ -765,3 +765,38 @@ async fn paused_stop_and_remove_refuse_live_db_pid_when_shim_pid_is_dead() {
 
     alive_a.kill_and_wait();
 }
+
+#[tokio::test]
+async fn confirm_restore_rejects_replaced_guest_disk_path_after_bind() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = test_runtime(home.path());
+    let options = BoxOptions {
+        rootfs: RootfsSpec::Image("alpine:latest".into()),
+        detach: true,
+        ..Default::default()
+    };
+    let (bx, _) = create_restore_box(&runtime, options).await;
+    let (mut child, built) = build_delivered_restore_box(&bx, true);
+    let pid = child.pid();
+    let guest = bx.layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME);
+    let original_bytes = fs::read(&guest).unwrap();
+
+    // Replace the guest-rootfs path with a new inode of the same length;
+    // the already-pinned descriptor retains its original size and mtime.
+    fs::remove_file(&guest).unwrap();
+    fs::write(&guest, vec![b'x'; original_bytes.len()]).unwrap();
+
+    let result = built.confirm_restore(&bx.layout, pid);
+    drop(built);
+    wait_until_dead(pid);
+    child.kill_and_wait();
+
+    assert!(
+        matches!(
+            result,
+            Err(BoxliteError::InvalidState(ref message))
+                if message.contains("unverified VM checkpoint generation")
+        ),
+        "expected InvalidState for replaced guest disk path, got: {result:?}"
+    );
+}

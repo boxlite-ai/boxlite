@@ -7,7 +7,7 @@ use crate::util::{PidFileReader, PidRecord};
 use crate::vmm::checkpoint::{
     checkpoint_capture_dir, checkpoint_capture_files, remove_capture_dir_ignore_not_found,
 };
-use crate::vmm::vmm_socket::{self, ControlOp, ControlReply, VmCommand, VmReply};
+use crate::vmm::vmm_socket::{self, ControlError, ControlOp, ControlReply, VmCommand, VmReply};
 use crate::vmm::{CheckpointFiles, DiskFormat, InstanceSpec};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::collections::HashSet;
@@ -255,6 +255,25 @@ impl RunningDisks {
             .verified_shim()
             .ok_or_else(invalid)?
             .identity();
+        if current != self.record {
+            return Err(invalid());
+        }
+        self.disks.verify_disk_identities(layout)
+    }
+
+    pub(crate) fn confirm(&self, layout: &BoxFilesystemLayout, pid: u32) -> BoxliteResult<()> {
+        if self.record.pid != pid {
+            return Err(invalid());
+        }
+        self.verify(layout)
+    }
+
+    fn verify_pinned(&self, layout: &BoxFilesystemLayout) -> BoxliteResult<()> {
+        box_paths(layout)?;
+        let current = PidFileReader::at(layout.pid_file_path())
+            .verified_shim()
+            .ok_or_else(invalid)?
+            .identity();
         if current != self.record
             || identity(&regular(&layout.disk_path())?)? != identity(&self.disks.vda)?
             || self.disks.immutable_stamps()? != self.disks.stamps
@@ -264,11 +283,11 @@ impl RunningDisks {
         Ok(())
     }
 
-    pub(crate) fn confirm(&self, layout: &BoxFilesystemLayout, pid: u32) -> BoxliteResult<()> {
+    fn confirm_pinned(&self, layout: &BoxFilesystemLayout, pid: u32) -> BoxliteResult<()> {
         if self.record.pid != pid {
             return Err(invalid());
         }
-        self.verify(layout)
+        self.verify_pinned(layout)
     }
 
     pub(crate) fn capture(
@@ -282,7 +301,7 @@ impl RunningDisks {
             if cancel.is_cancelled() {
                 return Err(BoxliteError::Stopped("checkpoint cancelled".into()));
             }
-            self.confirm(layout, pid)
+            self.confirm_pinned(layout, pid)
         };
         check()?;
         let socket_path = layout.sockets().vmm_sock();
@@ -373,8 +392,13 @@ fn pause(socket: &Path, guard: &mut ResumeGuard) -> BoxliteResult<()> {
         Ok(ControlReply::Vm(VmReply::Paused)) => Ok(()),
         Ok(_) => Err(invalid()),
         Err(error) => {
-            // Shim explicitly rejected Pause without entering the paused state.
-            guard.resumed = true;
+            if matches!(
+                error,
+                ControlError::Unsupported(_) | ControlError::InvalidInput(_)
+            ) {
+                // These rejections happen before the VM enters the paused state.
+                guard.resumed = true;
+            }
             Err(BoxliteError::Engine(error.to_string()))
         }
     }
