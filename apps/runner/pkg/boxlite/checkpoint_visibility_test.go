@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
@@ -100,6 +101,142 @@ func TestCheckpointVisibilityDuringReplacement(t *testing.T) {
 	}
 	if boxes, err := client.listPublicBoxes(ctx); err == nil || boxes != nil {
 		t.Fatalf("corrupt journal exposed inventory: %+v, %v", boxes, err)
+	}
+}
+
+func TestCheckpointReplacementLookupProtectsUnverifiedBoxes(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, publicID, publicName, want string
+	}{
+		{"public unavailable", "create", "", "", "cannot read /v1/boxes/public"},
+		{"wrong name", "import", "public", "other", "belongs to a different native Box"},
+		{"return unavailable", "import", "new", "public", "cannot read /v1/boxes/new"},
+		{"published unavailable", "destroy", "public", "other", "cannot read /v1/boxes/old"},
+		{"already published", "import", "old", "public", "cannot read /v1/boxes/old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected mutation: %s %s", r.Method, r.URL)
+				}
+				if r.URL.Path == "/v1/boxes/public" && tc.publicID != "" {
+					_, _ = io.WriteString(w, checkpointWireBox(tc.publicID, tc.publicName, "stopped", "app"))
+					return
+				}
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprintf(w, `{"error":{"code":"invalid_state","message":%q}}`, "cannot read "+r.URL.Path)
+			})
+			req := checkpoint.RestoreRequest{
+				OperationID: uuid.NewString(), Sequence: 1, Target: "public", Mode: "recover",
+				PlatformEnv: map[string]string{"BOXLITE_BOX_ID": "public"},
+				Archive: checkpoint.Artifact{
+					Reference: checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: "source", ArcPath: "object"},
+					SizeBytes: 1, SHA256: strings.Repeat("b", 64), PinnedImage: "app@sha256:" + strings.Repeat("a", 64),
+				},
+			}
+			root := client.checkpointOperations().Root
+			if err := os.MkdirAll(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			record, err := json.Marshal(map[string]any{
+				"version": 1, "request": req, "stage": "accepted", "acceptedId": "old", "publishedId": "old",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, fmt.Sprintf("%x.json", sha256.Sum256([]byte(req.Target))))
+			if err := os.WriteFile(path, record, 0600); err != nil {
+				t.Fatal(err)
+			}
+			switch tc.action {
+			case "destroy":
+				err = client.Destroy(ctx, req.Target)
+			case "create":
+				enabled := true
+				_, _, err = client.Create(ctx, dto.CreateBoxDTO{Id: req.Target, OutboundEnabled: &enabled})
+			case "import":
+				err = client.ImportBox(ctx, req.Target, "unused")
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: want %q, got %v", tc.action, tc.want, err)
+			}
+			if id, err := client.nativeBoxID(req.Target); err != nil || id != "old" {
+				t.Fatalf("lost published identity: %q, %v", id, err)
+			}
+		})
+	}
+}
+
+func TestCheckpointImportRequiresWritableJournalBeforeReplacing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions require an unprivileged user")
+	}
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected mutation: %s %s", r.Method, r.URL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"absent"}}`)
+	})
+	ctx := t.Context()
+	if err := client.RetireCheckpointTarget(ctx, "public"); err != nil {
+		t.Fatal(err)
+	}
+	root := client.checkpointOperations().Root
+	if err := os.Chmod(root, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0700)
+	err := client.ImportBox(ctx, "public", writeDiskArchive(t, "[]"))
+	var failure *os.PathError
+	if !errors.As(err, &failure) || !errors.Is(err, os.ErrPermission) || !strings.HasPrefix(filepath.Base(failure.Path), ".operation-") {
+		t.Fatalf("expected failure while persisting invalidation: %v", err)
+	}
+}
+
+func TestCheckpointCandidateDisappearsBeforeVerification(t *testing.T) {
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/boxes/candidate" {
+			_, _ = io.WriteString(w, checkpointWireBox("native", "candidate", "stopped", "app"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"candidate gone"}}`)
+	})
+	native := nativeCheckpointRecovery{client: client, target: "public"}
+	info, err := native.Lookup(t.Context(), "candidate", "public/1/restore")
+	if err == nil || info != nil {
+		t.Fatalf("candidate vanished before ownership validation: %+v, %v", info, err)
+	}
+}
+
+func TestCheckpointCreateReportsFailedRollback(t *testing.T) {
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/boxes/public":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"absent"}}`)
+		case "POST /v1/boxes":
+			_, _ = io.WriteString(w, checkpointWireBox("created", "public", "stopped", "app"))
+		case "DELETE /v1/boxes/created":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":{"code":"invalid_state","message":"disk busy"}}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	path := filepath.Join(client.checkpointOperations().Root, fmt.Sprintf("%x.json", sha256.Sum256([]byte("public"))))
+	client.clearPublishedRunner = func() error { return os.Mkdir(path, 0700) }
+	enabled := true
+	_, _, err := client.Create(t.Context(), dto.CreateBoxDTO{Id: "public", Image: "app", OutboundEnabled: &enabled, SkipStart: &enabled})
+	if err == nil || !strings.Contains(err.Error(), "record created Box created") || !strings.Contains(err.Error(), "disk busy") {
+		t.Fatalf("create must report both publication and rollback failures: %v", err)
 	}
 }
 

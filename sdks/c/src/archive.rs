@@ -684,6 +684,37 @@ mod tests {
     }
 
     #[test]
+    fn runner_ownership_requires_a_local_box_and_valid_key() {
+        let (_runtime, mut handle, _requests) = rest_export_box();
+        let key = c"public/1/restore".as_ptr();
+        // Null inputs exercise the FFI guards. The live handle belongs to REST.
+        unsafe {
+            assert!(!boxlite_internal_runner_matches_restore(
+                ptr::null_mut(),
+                key
+            ));
+            assert!(!boxlite_internal_runner_matches_restore(
+                &mut *handle,
+                ptr::null()
+            ));
+            assert!(!boxlite_internal_runner_matches_restore(&mut *handle, key));
+        }
+    }
+
+    #[test]
+    fn runner_replacement_never_creates_an_untracked_remote_box() {
+        let (runtime, _handle, _requests) = rest_export_box();
+        let result = runtime.tokio_rt.block_on(runtime.runtime.create_for_runner(
+            boxlite::BoxOptions::default().into(),
+            Some("public".into()),
+            "return/public/1/restore".into(),
+        ));
+        assert!(
+            matches!(result, Err(BoxliteError::Unsupported(message)) if message.contains("local runtime"))
+        );
+    }
+
+    #[test]
     fn runner_create_rejects_empty_key_before_dispatch() {
         let mut error = FFIError::default();
         let code = unsafe {
