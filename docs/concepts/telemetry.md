@@ -243,3 +243,7 @@ on a local filesystem with working locks.
 
 Keep this directory across SDK upgrades. Exclude it from machine images
 to avoid copying one user's UUID to other machines.
+
+A counter file stores one UTC day's totals for one series. Each update
+checks the registered key, takes the user lock, and maps a fixed-size
+file. Independent destinations use separate queues.
