@@ -11,6 +11,7 @@ include make/test.mk
 include make/coverage.mk
 include make/quality.mk
 include make/acceptance.mk
+include make/control-plane.mk
 
 .DEFAULT_GOAL := help
 

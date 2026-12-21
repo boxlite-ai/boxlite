@@ -1,5 +1,17 @@
 [workspace]
 members = [
+    "apps/control-plane/contracts",
+    "apps/autoscaler/next",
+    "apps/control-plane/bench",
+    "apps/control-plane/api",
+    "apps/control-plane/clients/storage",
+    "apps/control-plane/clients/pubsub",
+    "apps/control-plane/clients/http",
+    "apps/control-plane/runner",
+    "apps/control-plane/rpc",
+    "apps/control-plane/clients/valkey",
+    "apps/control-plane/clients/database",
+    "apps/control-plane/common",
     "src/boxlite",
     "src/cli",
     "src/shared",
@@ -22,6 +34,47 @@ exclude = ["build/tmp", "target", ".venv", "examples/*/.venv"]
 resolver = "2"
 
 [workspace.dependencies]
+cp-contracts = { path = "apps/control-plane/contracts" }
+cp-common = { path = "apps/control-plane/common" }
+cp-rpc = { path = "apps/control-plane/rpc" }
+cp-database = { path = "apps/control-plane/clients/database" }
+cp-valkey = { path = "apps/control-plane/clients/valkey" }
+cp-pubsub = { path = "apps/control-plane/clients/pubsub" }
+cp-storage = { path = "apps/control-plane/clients/storage" }
+cp-http = { path = "apps/control-plane/clients/http" }
+cp-api = { path = "apps/control-plane/api" }
+cp-runner = { path = "apps/control-plane/runner" }
+boxlite-rest = { package = "boxlite", path = "src/boxlite", default-features = false, features = ["rest"] }
+base64 = "0.22"
+bytes = "1"
+futures = "0.3"
+futures-util = "0.3"
+http-body-util = "0.1"
+http = "1"
+chrono = "0.4"
+libc = "0.2"
+crc32c = "0.6"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+prost = "0.13.5"
+redis = { version = "0.27.6", default-features = false, features = ["tokio-comp", "connection-manager", "disable-client-setinfo"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
+tarpc = { version = "0.38", features = ["tokio1"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+tokio-tungstenite = "0.24"
+tower = { version = "0.5", features = ["util", "limit", "timeout"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
 boxlite = { path = "src/boxlite", version = "0.17.3" }
 boxlite-shared = { path = "src/shared", version = "0.17.3" }
 boxlite-hypervisor = { path = "src/hypervisor", version = "0.17.3" }

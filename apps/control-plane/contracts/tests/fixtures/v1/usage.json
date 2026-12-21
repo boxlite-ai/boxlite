@@ -1,0 +1,1 @@
+{"version":1,"event_id":"event-2","org_id":"org","operation_id":"op","occurred_at_ms":5010,"fact":{"kind":"usage","instance_id":"inst","run_epoch":1,"resources":{"cpu_milli":1000,"memory_mib":512,"disk_bytes":1024},"duration_ms":10}}

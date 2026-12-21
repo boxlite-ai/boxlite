@@ -1,0 +1,1 @@
+{"version":1,"event_id":"event-1","org_id":"org","operation_id":"op","occurred_at_ms":5000,"fact":{"kind":"audit","action":"create","outcome":"accepted"}}
