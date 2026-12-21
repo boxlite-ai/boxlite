@@ -124,15 +124,16 @@ export const billingTabs = ['overview', 'plans', 'usage', 'wallet']
 export const consoleControls = ['a', 'button', 'menuitem', 'tab']
 export const analyticsNoticeVersion = 2
 
-export const analyticsSettings = ['usage', 'recording', 'reports'] as const
+export const analyticsSettings = ['usage', 'recording', 'reports', 'signup'] as const
 export type AnalyticsSetting = (typeof analyticsSettings)[number]
 
 export type AnalyticsPreference = {
-  /** False vetoes all analytics. True explicitly grants error reports and signup attribution. */
+  /** False vetoes all analytics. True grants error reporting at the current notice version. */
   allowed: boolean | null
   /** Account recording switch, before the usage and organization checks. */
   recording: boolean
   reports: boolean
+  signup: boolean
   version: number
   decidedAt: string | null
 }

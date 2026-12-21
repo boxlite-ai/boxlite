@@ -10,10 +10,11 @@ import { signupAttributionEvent } from '../signup-attribution-log'
 import { AnalyticsConsentService } from './analytics-consent.service'
 import { AnalyticsService } from './analytics.service'
 
-function consentWithCache(status: string, get: (key: string) => Promise<string>) {
+function consentWithLookup(status: string, lookup: (id: string) => Promise<string>) {
+  const query = async (_sql: string, [id]: string[]) => [{ value: await lookup(id) }]
   return new AnalyticsConsentService(
-    { options: {} } as DataSource,
-    { status, get } as Redis,
+    { options: {}, query } as unknown as DataSource,
+    { status, get: async () => 'default' } as unknown as Redis,
     { getOrThrow: () => 10 } as unknown as TypedConfigService,
   )
 }
@@ -32,13 +33,12 @@ describe('Signup attribution logging', () => {
     ['consent_unavailable', eventTime, 'ready', users, ''],
     ['consent_declined', eventTime, 'ready', users, 'usage'],
     ['consent_declined', eventTime, 'ready', users, 'off'],
-    ['consent_after_event', eventTime, 'ready', users, String(eventTime.getTime() + 1)],
-  ])('reports %s from consent dispatch without sending', async (reason, time, status, subjects, cached) => {
-    const consent = consentWithCache(status, async () => cached)
+  ])('reports %s from consent dispatch without sending', async (reason, time, status, subjects, decision) => {
+    const consent = consentWithLookup(status, async () => decision)
     const send = jest.fn(async () => {})
     const onSkip = jest.fn()
 
-    await expect(consent.dispatch(subjects, time, send, onSkip, 'reports')).resolves.toBe(false)
+    await expect(consent.dispatch(subjects, time, send, onSkip, 'signup')).resolves.toBe(false)
     expect(send).not.toHaveBeenCalled()
     expect(onSkip.mock.calls).toEqual([[reason]])
   })
@@ -84,9 +84,9 @@ describe('Signup attribution logging', () => {
     let shutdown: Promise<void> | undefined
     try {
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-      const consent = consentWithCache('ready', async (key) => {
-        if (key.endsWith(':lookup-failed')) throw new Error('Redis lookup failed')
-        return key.endsWith(':denied') ? 'usage' : 'default'
+      const consent = consentWithLookup('ready', async (id) => {
+        if (id === 'lookup-failed') throw new Error('Consent lookup failed')
+        return id === 'denied' ? 'usage' : 'default'
       })
       const config = {
         'posthog.apiKey': 'phc_test',

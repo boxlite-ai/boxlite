@@ -256,7 +256,7 @@ describe('Console analytics HTTP boundary', () => {
       expect((await request(path, 'PUT', bearer, { ...choice, ...invalid })).status).toBe(400)
     }
     expect(consent.setPreference).not.toHaveBeenCalled()
-    for (const setting of ['usage', 'recording', 'reports']) {
+    for (const setting of ['usage', 'recording', 'reports', 'signup']) {
       const response = await request(path, 'PUT', bearer, { ...choice, setting, userId: 'outsider' })
       expect(response.status).toBe(200)
       expect(consent.setPreference).toHaveBeenLastCalledWith('member', setting, false)
