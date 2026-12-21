@@ -187,7 +187,7 @@ def main():
         b = Runner(B, a.port + 1, secrets.token_hex(32))
         try:
             for runner in (a, b):
-                sudo("cp", "-rL", local.ROOT / "target/debug/runtime", runner.home / "runtime")
+                sudo("cp", "-rL", env["BOXLITE_RUNTIME_DIR"], runner.home / "runtime")
             local.compose(["up", "-d"], env)
             local.wait_dependencies(env)
             local.create_bucket(env)

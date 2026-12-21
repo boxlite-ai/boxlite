@@ -892,13 +892,11 @@ Boxes and checkpoints in place. The environment owner handles drain and cleanup.
 
 ### Dual Runner CI
 
-The Test workflow runs these cases inside API Tests after API coverage
-for selected Runner, installation, checkpoint and workflow changes.
-Drafts defer Test. Weekly and manual Test runs include these cases.
-The step reuses the API workspace and builds the current and pinned
-bundle-era Runners against one native SDK. It uses only local services.
+The Linux x64 Go Tests job runs these cases with the existing Runner KVM
+tests whenever the Go suite is selected. Drafts defer Test. Both Runner
+versions use the job's restored Go archive and debug runtime.
 
-The job runs `make test:e2e:dual-runner` on a fresh GitHub-hosted machine
+The suite uses a fresh GitHub-hosted machine
 with KVM, FUSE, Docker Compose and systemd. The two services have separate
 VM homes and private mounts at `/opt/boxlite`. They share the checkout's
 local API, database, S3 storage and checkpoint emulator.

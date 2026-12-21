@@ -122,8 +122,7 @@ jobs:
       python: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.python == 'true' }}
       node: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.node == 'true' }}
       go: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' }}
-      dual-runner: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.dual-runner == 'true' }}
-      api: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.api == 'true' || steps.filter.outputs.dual-runner == 'true' }}
+      api: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.api == 'true' }}
       dashboard: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.dashboard == 'true' }}
       plugins: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.plugins == 'true' }}
       setup: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.setup == 'true' }}
@@ -280,6 +279,9 @@ jobs:
               - 'apps/image-service/**/!(*.md)'
               - 'apps/secret-server/**/!(*.md)'
               - 'apps/runner/**/!(*.md)'
+              - 'apps/e2e/**/!(*.md)'
+              - 'apps/infra/mdeploy/runner-codex/**/!(*.md)'
+              - 'apps/infra/mdeploy/runner-opencode/**/!(*.md)'
               - 'apps/go.work'
               - 'apps/go.work.sum'
               - 'Makefile'
@@ -299,15 +301,6 @@ jobs:
               - '.github/actions/ci-config/**/!(*.md)'
               - '.github/workflows/test.yml'
               - '.github/workflows/lint.yml'
-            dual-runner:
-              - '.github/workflows/test.yml'
-              - 'apps/e2e/local.py'
-              - 'apps/e2e/dual_runner.py'
-              - 'apps/e2e/prepare_agents.sh'
-              - 'apps/e2e/cases/test_checkpoints.py'
-              - 'apps/runner/pkg/boxlite/**'
-              - 'apps/infra/mdeploy/runner-codex/**'
-              - 'apps/infra/mdeploy/runner-opencode/**'
             api:
               - 'Makefile'
               - 'make/build.mk'
@@ -1021,10 +1014,21 @@ jobs:
           GO_COVERAGE_DEFER_KVM: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
         run: make coverage:go
 
-      - name: Run native metadata, SSH usage and runner shutdown tests with KVM
+      - uses: actions/checkout@v5
+        with:
+          ref: 5287de273e99bd4364c44357d6d70a3e35e3db26
+          path: target/legacy
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run native metadata, SSH usage and Runner lifecycle tests with KVM
         if: matrix.platform.target == 'linux-x64-gnu'
-        timeout-minutes: 5
+        timeout-minutes: 90
         env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS: '1'
           BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST: '1'
         run: |
@@ -1032,7 +1036,29 @@ jobs:
           trap 'sudo chmod "$mode" /dev/kvm' EXIT
           sudo chmod a+rw /dev/kvm
           make _ensure-kvm
-          make _coverage-go-kvm
+          timeout 5m make _coverage-go-kvm
+
+          # The restored runtime and Go archive serve both Runner versions.
+          test -c /dev/fuse
+          corepack enable
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          BOXLITE_SETUP_MODE=build SKIP_INSTALL_GO=1 SKIP_INSTALL_NODEJS=1 bash scripts/setup/setup-ubuntu.sh
+          curl -fsSL --retry 3 https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb -o /tmp/mount-s3.deb
+          echo '090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  /tmp/mount-s3.deb' | sha256sum -c -
+          sudo apt-get install -y /tmp/mount-s3.deb busybox-static redis-tools postgresql-client libfuse2t64
+          echo user_allow_other | sudo tee -a /etc/fuse.conf
+          make test:e2e:deps test:e2e:deps:apps
+          make test:e2e:build:python test:e2e:build:runner test:e2e:build:proxies
+          mkdir -p target/legacy/target
+          ln -s "$PWD/target/debug" target/legacy/target/debug
+          make -C target/legacy test:e2e:build:runner E2E_STATE_DIR="$PWD/target/legacy/target/e2e"
+          bash apps/e2e/prepare_agents.sh target/e2e
+          .venv-e2e/bin/python apps/e2e/dual_runner.py
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('target/e2e/agent-lifecycle.xml') != ''
+        with:
+          name: agent-lifecycle-junit
+          path: target/e2e/agent-lifecycle.xml
 
       # Both analyzers link the same library as coverage.
       - name: Run Go vet
@@ -1303,37 +1329,6 @@ jobs:
           use_oidc: true
           disable_search: true
           fail_ci_if_error: true
-
-      # Reuse the API workspace and toolchains. Compose uses separate ports.
-      - uses: actions/checkout@v5
-        if: needs.changes.outputs.dual-runner == 'true'
-        with:
-          ref: 5287de273e99bd4364c44357d6d70a3e35e3db26
-          path: target/legacy
-          persist-credentials: false
-      - name: Run dual Runner checkpoint and migration cases
-        if: needs.changes.outputs.dual-runner == 'true'
-        working-directory: .
-        timeout-minutes: 90
-        env:
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_INCREMENTAL: '0'
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          test -c /dev/kvm && test -c /dev/fuse
-          sudo chmod a+rw /dev/kvm
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          BOXLITE_SETUP_MODE=build SKIP_INSTALL_GO=1 SKIP_INSTALL_NODEJS=1 bash scripts/setup/setup-ubuntu.sh
-          curl -fsSL --retry 3 https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb -o /tmp/mount-s3.deb
-          echo '090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  /tmp/mount-s3.deb' | sha256sum -c -
-          sudo apt-get install -y /tmp/mount-s3.deb busybox-static redis-tools libfuse2t64
-          echo user_allow_other | sudo tee -a /etc/fuse.conf
-          make test:e2e:dual-runner
-      - uses: actions/upload-artifact@v4
-        if: always() && needs.changes.outputs.dual-runner == 'true' && hashFiles('target/e2e/agent-lifecycle.xml') != ''
-        with:
-          name: agent-lifecycle-junit
-          path: target/e2e/agent-lifecycle.xml
 
   dashboard:
     name: Dashboard Tests
