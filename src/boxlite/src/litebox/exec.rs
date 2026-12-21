@@ -372,14 +372,20 @@ impl Execution {
     /// and call `kill()` without a wrapping outer mutex.
     pub async fn kill(&self) -> BoxliteResult<()> {
         let mut inner = self.inner.lock().await;
-        inner.interface.kill(&self.id).await
+        inner.interface.kill(&self.id).await?;
+        drop(inner);
+        self.usage.count(&["execution.kill"]);
+        Ok(())
     }
 
     /// Send a Unix signal to the execution. The execution continues running
     /// (or not) based on whether the process honors the signal.
     pub async fn signal(&self, signal: i32) -> BoxliteResult<()> {
         let mut inner = self.inner.lock().await;
-        inner.interface.signal(&self.id, signal).await
+        inner.interface.signal(&self.id, signal).await?;
+        drop(inner);
+        self.usage.count(&["execution.signal"]);
+        Ok(())
     }
 
     /// Resize PTY terminal window.
@@ -387,7 +393,13 @@ impl Execution {
     /// Only works for executions started with TTY enabled.
     pub async fn resize_tty(&self, rows: u32, cols: u32) -> BoxliteResult<()> {
         let mut inner = self.inner.lock().await;
-        inner.interface.resize_tty(&self.id, rows, cols, 0, 0).await
+        inner
+            .interface
+            .resize_tty(&self.id, rows, cols, 0, 0)
+            .await?;
+        drop(inner);
+        self.usage.count(&["execution.resize_tty"]);
+        Ok(())
     }
 
     /// Build a stub `Execution` for cross-crate tests.
