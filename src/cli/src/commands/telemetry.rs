@@ -6,7 +6,7 @@ pub const NOTICE: &str = concat!(
     "BoxLite reports daily usage and sampled Box operations by default to telemetry.boxlite.ai ",
     "or your configured receiver. The same random user UUID covers local and Cloud clients. ",
     "The service stores full exit IP, country, subdivision, city and city coordinates without a fixed expiry. ",
-    "Commands, arguments and output stay local. Use BOXLITE_TELEMETRY=off, DO_NOT_TRACK=1 or ",
+    "Guest command text, arguments and output stay local. Use BOXLITE_TELEMETRY=off, DO_NOT_TRACK=1 or ",
     "'boxlite telemetry disable' to opt out. See 'boxlite telemetry preview' for an example."
 );
 
@@ -32,6 +32,9 @@ pub fn execute(action: Action, global: &GlobalFlags) -> anyhow::Result<()> {
     let (enabled, endpoint) = if matches!(action, Action::Status) {
         let settings =
             telemetry::settings(&home).context("Telemetry paused (invalid configuration)")?;
+        if telemetry::usage::directory().is_ok_and(|dir| dir.join("dropped").is_file()) {
+            println!("Usage gap detected (storage limit or lock timeout)");
+        }
         println!("Usage interval: {}h", settings.interval_hours);
         if let Some(reason) = settings.disabled_by {
             println!("Telemetry: disabled ({reason})");

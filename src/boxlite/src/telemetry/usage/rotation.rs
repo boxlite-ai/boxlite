@@ -114,9 +114,21 @@ impl State {
                 state::save(&ack, &merged)?;
             }
         }
+        let mut dirs = std::collections::BTreeSet::new();
+        for series in &pending.series {
+            dirs.insert(self.day_dir(endpoint, series.day));
+        }
         for path in &pending.journals {
+            if let Some(dir) = path.parent() {
+                dirs.insert(dir.to_path_buf());
+            }
             if path.try_exists()? {
                 fs::remove_file(path)?;
+            }
+        }
+        for dir in dirs {
+            if dir.try_exists()? && fs::read_dir(&dir)?.next().is_none() {
+                fs::remove_dir(dir)?;
             }
         }
         Ok(())
@@ -162,6 +174,7 @@ mod tests {
         let retry = state.pending("url", old).unwrap();
         assert_eq!(first.journals, retry.journals);
         state.confirm("url", &retry, today).unwrap();
+        assert!(!state.day_dir("url", old).exists());
         let now = state.pending("url", today).unwrap();
         assert_eq!(now.series.len(), 1);
         state

@@ -1,4 +1,5 @@
 //! User-scoped daily usage, independent of the runtime's BoxLite home.
+mod budget;
 mod counts;
 mod events;
 mod launcher;
@@ -20,8 +21,15 @@ pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
     let state = state::State::acquire(&directory()?)?;
     state::save(&state.root.join("enabled.json"), &enabled)?;
     let pending = state.root.join("pending");
-    if !enabled && pending.try_exists()? {
-        std::fs::remove_dir_all(pending)?;
+    if !enabled {
+        if pending.try_exists()? {
+            std::fs::remove_dir_all(pending)?;
+        }
+        state.cancel_unclaimed()?;
+        let path = state.root.join("dropped");
+        if path.try_exists()? {
+            std::fs::remove_file(path)?;
+        }
     }
     Ok(())
 }

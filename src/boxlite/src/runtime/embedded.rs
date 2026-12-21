@@ -114,12 +114,21 @@ impl EmbeddedRuntime {
         std::fs::create_dir_all(&tmp)
             .map_err(|e| BoxliteError::Storage(format!("mkdir {}: {}", tmp.display(), e)))?;
 
+        #[cfg(unix)]
+        Self::set_permissions(&tmp, 0o700)?;
         for (name, mode, data) in MANIFEST {
             let path = tmp.join(name);
             std::fs::write(&path, data)
                 .map_err(|e| BoxliteError::Storage(format!("write {}: {}", path.display(), e)))?;
             #[cfg(unix)]
-            Self::set_permissions(&path, *mode)?;
+            Self::set_permissions(
+                &path,
+                if *name == "boxlite-telemetry-upload" {
+                    0o700
+                } else {
+                    *mode
+                },
+            )?;
         }
 
         // Stamp marks extraction as complete — checked by the fast path above.

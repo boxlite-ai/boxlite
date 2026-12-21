@@ -118,10 +118,11 @@ impl State {
             }
         }
         let dir = self.day_dir(endpoint, day);
-        fs::create_dir_all(&dir)?;
         let id = digest(&serde_json::to_vec(context)?);
         let path = dir.join(id).with_extension("mmap");
         if !path.try_exists()? {
+            self.reserve_series()?;
+            fs::create_dir_all(&dir)?;
             let mut initial = [0u8; PAGE];
             initial[..8].copy_from_slice(TAG);
             initial[8..HEADER].copy_from_slice(Uuid::new_v4().as_bytes());

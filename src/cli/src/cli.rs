@@ -906,7 +906,7 @@ pub enum Commands {
     /// Display system-wide runtime information
     Info(crate::commands::info::InfoArgs),
 
-    /// Manage local usage reporting (enabled by default)
+    /// Manage client usage reporting (enabled by default)
     #[command(subcommand, after_help = crate::commands::telemetry::NOTICE)]
     Telemetry(crate::commands::telemetry::Action),
 

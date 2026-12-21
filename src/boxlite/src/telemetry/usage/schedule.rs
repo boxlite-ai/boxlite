@@ -37,6 +37,14 @@ pub(super) enum Due {
 }
 
 impl State {
+    pub fn cancel_unclaimed(&self) -> io::Result<()> {
+        if let Some(mut schedule) = state::read::<Schedule>(&self.root.join("schedule.json"))? {
+            schedule.slots.retain(|slot| slot.attempted);
+            schedule.store(self)?;
+        }
+        Ok(())
+    }
+
     pub fn schedule(&self, now: DateTime<Utc>, hours: u8) -> io::Result<Schedule> {
         let old = state::read::<Schedule>(&self.root.join("schedule.json"))?;
         if let Some(old) = old {
@@ -67,6 +75,13 @@ impl Schedule {
             attempted: false,
         });
         self.store(state)
+    }
+
+    pub fn unclaimed(&self, context: &Context, endpoint: &str) -> bool {
+        let dest = digest(endpoint.as_bytes());
+        self.slots.iter().any(|slot| {
+            !slot.attempted && slot.context.sdk == context.sdk && slot.destination == dest
+        })
     }
 
     pub fn due(&self, now: DateTime<Utc>, endpoint: &str) -> Option<Due> {
