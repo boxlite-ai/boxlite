@@ -149,7 +149,7 @@ export class JobStateHandlerService {
         applied = true
         needsCompensation = box.creationAdmission !== BoxCreationAdmission.ADMITTED
 
-        await this.pinCreatedBoxImage(box, reportedImageDigest)
+        void this.pinCreatedBoxImage(box, reportedImageDigest)
 
         if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
           recordBoxJobOutcome('box.create', job.status, box, job)
@@ -250,7 +250,10 @@ export class JobStateHandlerService {
    * comes from this box's row (not the runner's payload), a digest of any other
    * shape than sha256 is refused, and first-write-wins keeps a bad report from
    * displacing an existing pin. A failure is logged and dropped — the box is
-   * already STARTED here and the tick remains the retry channel.
+   * already STARTED here and the tick remains the retry channel. The write
+   * never rejects, so callers invoke this detached (void): settlement —
+   * outcome recording, the compensation trigger and the state-change lock —
+   * must not wait on an unanswered Redis command.
    */
   private async pinCreatedBoxImage(box: Box, digest: string | undefined): Promise<void> {
     if (!digest || !box.runnerId || boxImageIsOrgOwned(box)) return
@@ -307,7 +310,7 @@ export class JobStateHandlerService {
           if (!(error instanceof BoxConflictError)) throw error
         }
       }
-      if (!runnerMismatch) await this.pinCreatedBoxImage(box, reportedImageDigest)
+      if (!runnerMismatch) void this.pinCreatedBoxImage(box, reportedImageDigest)
       if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, box, job)
       }
@@ -332,7 +335,7 @@ export class JobStateHandlerService {
         return false
       }
       this.logger.warn(`Recovered box ${boxId} from a create timeout its CREATE_BOX job ${job.id} outlived`)
-      await this.pinCreatedBoxImage(recovered, reportedImageDigest)
+      void this.pinCreatedBoxImage(recovered, reportedImageDigest)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }
@@ -374,7 +377,7 @@ export class JobStateHandlerService {
         return false
       }
       this.logger.warn(`Recovered box ${boxId} from a reconciliation error its CREATE_BOX job ${job.id} outlived`)
-      await this.pinCreatedBoxImage(recovered, reportedImageDigest)
+      void this.pinCreatedBoxImage(recovered, reportedImageDigest)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }

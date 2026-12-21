@@ -639,4 +639,19 @@ describe('JobStateHandlerService CREATE_BOX completion image pin', () => {
 
     expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
   })
+
+  // An unanswered pin write (Redis accepts the TCP connection but never
+  // replies; maxRetriesPerRequest bounds reconnects, not elapsed time) must
+  // not hold completion settlement: the pin is invoked detached, so a hung
+  // write cannot keep the state-change lock or the compensation trigger from
+  // running. Detaching it must stay the contract — re-awaiting this call
+  // turns this test into a timeout.
+  it('completes the job even when the pin write never settles', async () => {
+    const h = makePinService(box)
+    h.curatedImagePins.remember = jest.fn().mockReturnValue(new Promise(() => {}))
+
+    await expect(h.service.handleJobCompletion(create(), digest)).resolves.toBeUndefined()
+
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
 })
