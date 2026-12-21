@@ -93,7 +93,7 @@ async fn a_rust_caller_resizes_vcpus_with_the_real_guest_agent() {
         format: DiskFormat::Raw,
         read_only: true,
     });
-    spec.guest_rootfs.strategy = Strategy::Disk {
+    spec.guest_rootfs.as_mut().unwrap().strategy = Strategy::Disk {
         disk_path: root_disk.path().into(),
         device_path: Some("/dev/vda".into()),
     };

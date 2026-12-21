@@ -402,37 +402,197 @@ async fn resize_with_lost_shim_reply(
     Ok(())
 }
 
+fn write_newc_entry(
+    out: &mut impl std::io::Write,
+    ino: u32,
+    mode: u32,
+    nlink: u32,
+    name: &str,
+    data: &[u8],
+) -> std::io::Result<()> {
+    let namesize = u32::try_from(name.len() + 1)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "name too long"))?;
+    let filesize = u32::try_from(data.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "data too large"))?;
+    let header = format!(
+        "070701{ino:08X}{mode:08X}{uid:08X}{gid:08X}{nlink:08X}{mtime:08X}{filesize:08X}\
+         {devmajor:08X}{devminor:08X}{rdevmajor:08X}{rdevminor:08X}{namesize:08X}{check:08X}",
+        uid = 0u32,
+        gid = 0u32,
+        mtime = 0u32,
+        devmajor = 0u32,
+        devminor = 0u32,
+        rdevmajor = 0u32,
+        rdevminor = 0u32,
+        check = 0u32,
+    );
+    out.write_all(header.as_bytes())?;
+    out.write_all(name.as_bytes())?;
+    out.write_all(&[0])?;
+    let pad = [0u8; 3];
+    let name_pad = (4 - ((header.len() + name.len() + 1) % 4)) % 4;
+    if name_pad > 0 {
+        out.write_all(&pad[..name_pad])?;
+    }
+    out.write_all(data)?;
+    let data_pad = (4 - (data.len() % 4)) % 4;
+    if data_pad > 0 {
+        out.write_all(&pad[..data_pad])?;
+    }
+    Ok(())
+}
+
+/// Build an uncompressed `newc` cpio initramfs matching `src/shim/build_initramfs.rs`,
+/// substituting `resize2fs_path` at `/boxlite/bin/resize2fs`.
+fn build_probe_initramfs(
+    guest_path: &Path,
+    mke2fs_path: &Path,
+    resize2fs_path: &Path,
+    output_path: &Path,
+) -> anyhow::Result<()> {
+    const MODE_DIR_755: u32 = 0o040_755;
+    const MODE_DIR_1777: u32 = 0o041_777;
+    const MODE_REG_755: u32 = 0o100_755;
+    const MODE_SYMLINK: u32 = 0o120_777;
+
+    let mut out = std::io::BufWriter::new(std::fs::File::create(output_path)?);
+    let mut ino = 1u32;
+    for (dir, mode) in [
+        ("boxlite", MODE_DIR_755),
+        ("boxlite/bin", MODE_DIR_755),
+        ("dev", MODE_DIR_755),
+        ("proc", MODE_DIR_755),
+        ("sys", MODE_DIR_755),
+        ("tmp", MODE_DIR_1777),
+        ("var", MODE_DIR_755),
+        ("var/tmp", MODE_DIR_1777),
+        ("run", MODE_DIR_755),
+    ] {
+        write_newc_entry(&mut out, ino, mode, 2, dir, &[])?;
+        ino += 1;
+    }
+    for (entry, source) in [
+        ("boxlite/bin/boxlite-guest", guest_path),
+        ("boxlite/bin/mke2fs", mke2fs_path),
+        ("boxlite/bin/resize2fs", resize2fs_path),
+    ] {
+        let data = std::fs::read(source)
+            .with_context(|| format!("read {} for probe initramfs", source.display()))?;
+        write_newc_entry(&mut out, ino, MODE_REG_755, 1, entry, &data)?;
+        ino += 1;
+    }
+    for (link, target) in [
+        ("boxlite/bin/mkfs.ext4", "mke2fs"),
+        ("init", "boxlite/bin/boxlite-guest"),
+    ] {
+        write_newc_entry(&mut out, ino, MODE_SYMLINK, 1, link, target.as_bytes())?;
+        ino += 1;
+    }
+    write_newc_entry(&mut out, 0, 0, 1, "TRAILER!!!", &[])?;
+    std::io::Write::flush(&mut out)?;
+    Ok(())
+}
+
+#[test]
+fn probe_initramfs_contains_expected_layout_and_probe_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let guest = dir.path().join("boxlite-guest");
+    let mke2fs = dir.path().join("guest-mke2fs");
+    let probe = dir.path().join("guest-boot-probe");
+    let initramfs = dir.path().join("probe-initramfs.cpio");
+    std::fs::write(&guest, b"guest-bin-1").unwrap();
+    std::fs::write(&mke2fs, b"mke2fs-12").unwrap();
+    std::fs::write(&probe, b"resize-probe-123").unwrap();
+
+    build_probe_initramfs(&guest, &mke2fs, &probe, &initramfs).unwrap();
+
+    let bytes = std::fs::read(&initramfs).unwrap();
+    assert_eq!(bytes.len() % 4, 0, "newc archive must be 4-byte aligned");
+    let mut pos = 0usize;
+    let mut entries = Vec::new();
+    while pos < bytes.len() {
+        assert_eq!(&bytes[pos..pos + 6], b"070701");
+        let h = &bytes[pos + 6..pos + 110];
+        let hex = |range: std::ops::Range<usize>| {
+            u32::from_str_radix(std::str::from_utf8(&h[range]).unwrap(), 16).unwrap()
+        };
+        let mode = hex(8..16);
+        let nlink = hex(32..40);
+        let filesize = hex(48..56) as usize;
+        let namesize = hex(88..96) as usize;
+        pos += 110;
+        let name = std::str::from_utf8(&bytes[pos..pos + namesize - 1])
+            .unwrap()
+            .to_string();
+        assert_eq!(bytes[pos + namesize - 1], 0);
+        pos += namesize;
+        pos += (4 - (pos % 4)) % 4;
+        let data = bytes[pos..pos + filesize].to_vec();
+        pos += filesize;
+        pos += (4 - (pos % 4)) % 4;
+        entries.push((name, mode, nlink, data));
+    }
+
+    let names: Vec<&str> = entries.iter().map(|(n, _, _, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "boxlite",
+            "boxlite/bin",
+            "dev",
+            "proc",
+            "sys",
+            "tmp",
+            "var",
+            "var/tmp",
+            "run",
+            "boxlite/bin/boxlite-guest",
+            "boxlite/bin/mke2fs",
+            "boxlite/bin/resize2fs",
+            "boxlite/bin/mkfs.ext4",
+            "init",
+            "TRAILER!!!",
+        ]
+    );
+    assert_eq!(entries[5].1, 0o041_777); // tmp
+    assert_eq!(entries[7].1, 0o041_777); // var/tmp
+    assert_eq!(entries[9].1, 0o100_755);
+    assert_eq!(entries[9].3, b"guest-bin-1");
+    assert_eq!(entries[10].1, 0o100_755);
+    assert_eq!(entries[10].3, b"mke2fs-12");
+    assert_eq!(entries[11].1, 0o100_755);
+    assert_eq!(entries[11].3, b"resize-probe-123");
+    assert_eq!(entries[12].1, 0o120_777);
+    assert_eq!(entries[12].3, b"mke2fs");
+    assert_eq!(entries[13].1, 0o120_777);
+    assert_eq!(entries[13].3, b"boxlite/bin/boxlite-guest");
+    assert_eq!(entries[14].1, 0);
+    assert_eq!(entries[14].2, 1);
+}
+
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a native runtime"]
 async fn online_resize_allows_other_execs_to_exit() {
-    const ORIGINAL_TOOL: &str = "BOXLITE_TEST_ORIGINAL_RESIZE2FS";
-    let Some(original) = std::env::var_os(ORIGINAL_TOOL) else {
-        // Override BOXLITE_RUNTIME_DIR in a child process so only this test VM's tool resolution sees it.
-        let tool = boxlite::util::find_binary("guest-resize2fs").unwrap();
-        let shim = boxlite::util::find_binary("boxlite-shim").unwrap();
-        let probe = std::env::var_os("VMM_GUEST_PROBE").expect("set VMM_GUEST_PROBE");
-        let fixture = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(probe, fixture.path().join("guest-resize2fs")).unwrap();
-        let paths = std::env::var_os("BOXLITE_RUNTIME_DIR")
-            .map(|value| std::env::split_paths(&value).collect())
-            .unwrap_or_else(|| vec![shim.parent().unwrap().to_owned()]);
-        let runtime_dirs =
-            std::env::join_paths(std::iter::once(fixture.path().to_owned()).chain(paths)).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "online_resize_allows_other_execs_to_exit",
-            ])
-            .env(ORIGINAL_TOOL, tool)
-            .env("BOXLITE_RUNTIME_DIR", runtime_dirs)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated resize regression: {status}");
-        return;
-    };
-
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL");
+    let guest = std::env::var_os("VMM_GUEST")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            boxlite::util::find_binary("boxlite-guest").expect("find boxlite-guest")
+        });
+    let mke2fs = boxlite::util::find_binary("guest-mke2fs").expect("find guest-mke2fs");
+    let original_resize2fs =
+        boxlite::util::find_binary("guest-resize2fs").expect("find guest-resize2fs");
+    let probe = std::path::PathBuf::from(
+        std::env::var_os("VMM_GUEST_PROBE")
+            .filter(|value| !value.is_empty())
+            .expect("set VMM_GUEST_PROBE"),
+    );
+
+    let fixture = tempfile::tempdir().unwrap();
+    let initramfs_path = fixture.path().join("probe-initramfs.cpio");
+    build_probe_initramfs(&guest, &mke2fs, &probe, &initramfs_path).unwrap();
+
     let home = PerTestBoxHome::new();
     let runtime = native_runtime(&home);
     let mut options = common::alpine_opts();
@@ -440,7 +600,9 @@ async fn online_resize_allows_other_execs_to_exit() {
     options.disk_size_gb = Some(10);
     custom_kernel::configure(
         &mut options,
-        KernelOptions::new(kernel).with_format(KernelFormat::Elf),
+        KernelOptions::new(kernel)
+            .with_format(KernelFormat::Elf)
+            .with_initramfs(&initramfs_path),
     );
     options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.unwrap();
@@ -451,7 +613,7 @@ async fn online_resize_allows_other_execs_to_exit() {
     );
     let gate = layout.shared_dir().join("resize-reaper-probe");
     std::fs::create_dir_all(&gate).unwrap();
-    std::fs::copy(original, gate.join("resize2fs")).unwrap();
+    std::fs::copy(original_resize2fs, gate.join("resize2fs")).unwrap();
     bx.start().await.unwrap();
 
     let mut exec = bx
