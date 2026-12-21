@@ -72,6 +72,9 @@ where
     after_help = "Usage reporting is on by default. Run 'boxlite telemetry --help' for details or 'boxlite telemetry disable' to opt out."
 )]
 pub struct Cli {
+    #[arg(skip)]
+    pub usage_key: Option<String>,
+
     #[command(flatten, next_help_heading = "Global options")]
     pub global: GlobalFlags,
 
@@ -697,7 +700,9 @@ where
 
     let context_explicit = matches.value_source("profile") == Some(ValueSource::CommandLine);
     let url_explicit = matches.value_source("url") == Some(ValueSource::CommandLine);
+    let usage_key = crate::usage::feature(&command_path, &matches);
     let mut cli = Cli::from_arg_matches_mut(&mut matches)?;
+    cli.usage_key = usage_key;
     if scope.allows(GlobalOption::Registry) {
         cli.global.registry = registry_values;
     }

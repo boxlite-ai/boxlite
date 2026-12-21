@@ -98,10 +98,14 @@ pub async fn execute(args: TunnelArgs, global: &GlobalFlags) -> Result<()> {
         if !args.private {
             println!("{url}");
         }
+        crate::usage::record(global, "cli.network.tunnel");
         return Ok(());
     };
 
-    forward_until_interrupted(tunnel, listen, |_| {}).await
+    forward_until_interrupted(tunnel, listen, |_| {
+        crate::usage::record(global, "cli.network.tunnel")
+    })
+    .await
 }
 
 /// Print the bound address to stdout, run `announce`, then forward until the

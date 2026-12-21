@@ -7,6 +7,7 @@ mod defaults;
 mod formatter;
 mod mountspec;
 pub mod terminal;
+mod usage;
 pub mod util;
 mod volumespec;
 
@@ -80,7 +81,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
             return commands::app::report(error, json);
         }
         return match commands::app::execute(args, &cli.global).await {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(key) = cli.usage_key.as_deref() {
+                    usage::record(&cli.global, key);
+                }
+                0
+            }
             Err(error) => commands::app::report(error, json),
         };
     }
@@ -182,7 +188,15 @@ async fn run_cli(mut cli: Cli) -> i32 {
     };
 
     match result {
-        Ok(code) => code,
+        Ok(code) => {
+            if code == 0
+                && let Some(key) = cli.usage_key.as_deref()
+                && !matches!(key, "cli.serve" | "cli.network.tunnel")
+            {
+                usage::record(&global, key);
+            }
+            code
+        }
         Err(error) => {
             // `{:#}` prints the anyhow chain (outer context: inner cause: ...),
             // not just the outer message. Without this, `.with_context()` calls
