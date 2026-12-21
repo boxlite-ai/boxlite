@@ -79,6 +79,9 @@ coverage\:vmm\:kvm: _ensure-kvm
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \
 		-p boxlite-hypervisor -p boxlite-vmm --lib --run-ignored only --test-threads=1 \
 		-E '(package(boxlite-hypervisor) & test(/^kvm::/)) | (package(boxlite-vmm) & ((test(/^vm::tests::/) | test(tests::kvm::) $(foreach test,$(VMM_KVM_SNAPSHOT_TESTS),| test($(test)))) - test($(VMM_LINUX_SNAPSHOT_TESTS))))'
+	@BOXLITE_DEPS_STUB=1 cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \
+		$(RUST_UNIT_CORE_ARGS) --run-ignored only --test-threads=1 \
+		-E 'test(vmm::native::tests::native_control_pauses_resumes_and_reports_status_on_kvm)'
 	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
 
 # Add the real-kernel boots of VMM_KERNEL to the same profiles, listed the same way.
