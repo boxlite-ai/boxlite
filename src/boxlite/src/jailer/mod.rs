@@ -453,6 +453,8 @@ pub struct ShimRuntimePolicy {
     /// (for example `Some("libkrunfw.")`). When `None`, no companion libraries are
     /// scanned, staged, or added to `LD_LIBRARY_PATH`.
     pub companion_lib_prefix: Option<&'static str>,
+    /// Filename prefix protected from writes even when staging is disabled.
+    pub protected_companion_lib_prefix: Option<&'static str>,
     /// Host environment variables forwarded into the sandbox when set to `"1"`.
     pub forwarded_env_vars: &'static [&'static str],
     /// Seccomp profile selected for the shim process on Linux.

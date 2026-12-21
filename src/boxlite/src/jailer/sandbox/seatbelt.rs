@@ -117,7 +117,7 @@ impl Sandbox for SeatbeltSandbox {
             &ctx.unix_sockets,
             binary_path,
             ctx.shim_cache_dir.as_deref(),
-            ctx.runtime_policy.companion_lib_prefix,
+            ctx.runtime_policy.protected_companion_lib_prefix,
             ctx.network_enabled,
             ctx.sandbox_profile,
         );
@@ -1976,13 +1976,12 @@ mod tests {
         }
         let sibling = home.path().join("writable");
         let script = "printf changed > \"$1\"";
-        let prefix = Some("libkrunfw.");
 
-        let output = run_shim_write_probe(&shim, None, prefix, script, &sibling);
+        let output = run_shim_write_probe(&shim, None, None, script, &sibling);
         assert!(output.status.success(), "sibling write failed: {output:?}");
         assert_eq!(std::fs::read(sibling).unwrap(), b"changed");
         for path in [&shim, &firmware] {
-            assert_shim_write_denied(run_shim_write_probe(&shim, None, prefix, script, path));
+            assert_shim_write_denied(run_shim_write_probe(&shim, None, None, script, path));
             assert_eq!(std::fs::read(path).unwrap(), b"original");
         }
     }

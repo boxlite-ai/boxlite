@@ -329,11 +329,13 @@ impl VmHandle {
         match kind {
             VmmKind::Libkrun => ShimRuntimePolicy {
                 companion_lib_prefix: Some("libkrunfw."),
+                protected_companion_lib_prefix: Some("libkrunfw."),
                 forwarded_env_vars: &["KRUN_USE_THP"],
                 seccomp_profile: SeccompProfile::StandardVmm,
             },
             VmmKind::Native => ShimRuntimePolicy {
                 companion_lib_prefix: None,
+                protected_companion_lib_prefix: Some("libkrunfw."),
                 forwarded_env_vars: &[],
                 seccomp_profile: SeccompProfile::NativeVmm,
             },

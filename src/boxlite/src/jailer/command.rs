@@ -140,6 +140,7 @@ mod tests {
 
         let fw_policy = crate::jailer::ShimRuntimePolicy {
             companion_lib_prefix: Some("libkrunfw."),
+            protected_companion_lib_prefix: Some("libkrunfw."),
             ..Default::default()
         };
         let layout = test_layout(home.path().join("boxes/test-box"));
@@ -283,6 +284,7 @@ mod tests {
             .with_staged_shim(StagedShim::Fallback)
             .with_runtime_policy(crate::jailer::ShimRuntimePolicy {
                 companion_lib_prefix: Some("libkrunfw."),
+                protected_companion_lib_prefix: Some("libkrunfw."),
                 ..Default::default()
             })
             .with_jailer_enabled(true)
