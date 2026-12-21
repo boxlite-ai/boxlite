@@ -6,6 +6,7 @@ the way they are meant to prevent:
 
   * the lifetime this suite puts on every box it creates (`conftest`)
   * Box cleanup after partial startup, transient failures and pending state changes
+  * claim recovery and safe disposal of the reserved platform domain
   * the rule that decides what `apps/e2e/sweep.py` deletes
 
 Every case here is pure: no API, no box, no credential. They belong in this
@@ -17,6 +18,7 @@ rejects) got shipped in the first place.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +27,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 import test_checkpoints as checkpoint_case
+import test_subdomain as domains
+from e2e_auth import E2EAuthContext
 from conftest import (
     E2E_AUTO_DELETE_SECONDS,
     E2E_AUTO_STOP_SECONDS,
@@ -548,3 +552,107 @@ async def test_start_conflict_leaves_existing_box_alone():
     with pytest.raises(AlreadyExistsError):
         await management.test_simplebox_explicit_lifecycle(runtime, "alpine")
     runtime.remove.assert_not_awaited()
+
+
+@pytest.fixture
+def domain_probe(monkeypatch):
+    ctx = E2EAuthContext("api-key", "test", "https://example.test", "fake", "org")
+    hostname = "test-65535.example.test"
+    domain = dict(hostname=hostname, url=f"https://{hostname}", target=None)
+    listed = dict(domain, kind="platform")
+
+    def reply(status, body=None):
+        return SimpleNamespace(status=status, body=json.dumps(body).encode())
+
+    def inventory(*entries):
+        return reply(200, dict(domain_suffix="example.test", domains=entries,
+                               used=len(entries), remaining=1 - len(entries)))
+
+    api, delete = AsyncMock(), AsyncMock(return_value=reply(204))
+    monkeypatch.setattr(domains, "api", api)
+    monkeypatch.setattr(domains, "http", delete)
+    return SimpleNamespace(ctx=ctx, api=api, delete=delete, inventory=inventory,
+                           empty=inventory(), held=inventory(listed), listed=listed,
+                           claim=reply(201, domain), reply=reply)
+
+
+async def test_lost_claim_response_reconciles_delayed_domain(domain_probe):
+    p = domain_probe
+    p.api.side_effect = [p.empty, TimeoutError("claim lost"), p.empty, p.held, p.empty]
+    with pytest.raises(TimeoutError, match="claim lost"):
+        await domains.test_domain_first_claim(p.ctx)
+    p.delete.assert_awaited_once_with(
+        "https://example.test/organizations/org/managed-domains/test-65535.example.test",
+        "DELETE", p.ctx.auth_headers(),
+    )
+    assert [c.args[1] for c in p.api.await_args_list] == ["GET", "POST", "GET", "GET", "GET"]
+
+
+async def test_domain_cleanup_rechecks_ownership_after_transient_errors(domain_probe):
+    p = domain_probe
+    p.api.side_effect = [p.empty, p.claim, p.held, p.reply(503), p.held, p.held, p.empty]
+    p.delete.side_effect = [ConnectionResetError(), p.reply(204)]
+    await domains.test_domain_first_claim(p.ctx)
+    assert p.delete.await_count == 2
+    assert p.api.await_count == 7
+
+
+async def test_lost_domain_delete_response_checks_absence_before_retry(domain_probe):
+    p = domain_probe
+    p.api.side_effect = [p.empty, p.claim, p.held, p.held, p.empty]
+    p.delete.side_effect = TimeoutError("delete lost")
+    await domains.test_domain_first_claim(p.ctx)
+    p.delete.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", [{"target": {"type": "box"}}, {"kind": "custom"}])
+async def test_domain_cleanup_refuses_changed_domain(domain_probe, change):
+    p = domain_probe
+    p.api.side_effect = [p.empty, p.claim, p.held, p.inventory(p.listed | change)]
+    with pytest.raises(AssertionError, match="refusing to delete"):
+        await domains.test_domain_first_claim(p.ctx)
+    p.delete.assert_not_awaited()
+
+
+async def test_domain_cleanup_bounds_transient_failures(domain_probe):
+    p = domain_probe
+    p.api.side_effect = [p.empty, p.claim, p.held] + [p.held] * 6
+    p.delete.return_value = p.reply(503)
+    with pytest.raises(AssertionError, match="503"):
+        await domains.test_domain_first_claim(p.ctx)
+    assert 1 < p.delete.await_count <= 5
+
+
+async def test_domain_claim_preserves_existing_name(domain_probe):
+    p = domain_probe
+    p.api.side_effect = [p.held]
+    with pytest.raises(pytest.skip.Exception, match="already held"):
+        await domains.test_domain_first_claim(p.ctx)
+    p.api.assert_awaited_once()
+    p.delete.assert_not_awaited()
+
+
+async def test_claim_server_error_still_releases_domain(domain_probe):
+    p = domain_probe
+    p.api.side_effect = [p.empty, p.reply(502), p.held, p.empty]
+    with pytest.raises(AssertionError, match="502"):
+        await domains.test_domain_first_claim(p.ctx)
+    p.delete.assert_awaited_once()
+
+
+async def test_domain_cleanup_waits_for_quota_without_repeating_delete(domain_probe):
+    p = domain_probe
+    stale = p.reply(200, dict(domains=[], used=1, remaining=0))
+    p.api.side_effect = [p.empty, p.claim, p.held, p.held, stale, p.empty]
+    await domains.test_domain_first_claim(p.ctx)
+    p.delete.assert_awaited_once()
+    assert p.api.await_count == 6
+
+
+async def test_domain_cleanup_surfaces_forbidden_delete(domain_probe):
+    p = domain_probe
+    p.api.side_effect = [p.empty, p.claim, p.held, p.held]
+    p.delete.return_value = p.reply(403)
+    with pytest.raises(AssertionError, match="403"):
+        await domains.test_domain_first_claim(p.ctx)
+    p.delete.assert_awaited_once()

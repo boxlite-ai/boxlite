@@ -10,6 +10,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -181,6 +182,54 @@ async def test_subdomain_clients(subdomain_hostname, rt, image, tmp_path, sdk):
         await expect_http(first.uri(), 200, marker)
 
 
+def _check_cleanup_status(status, expected):
+    if status in (408, 429) or 500 <= status < 600:
+        raise ConnectionError(f"domain cleanup returned HTTP {status}")
+    assert status in expected, f"unexpected domain response HTTP {status}"
+
+
+async def _release_first_claim(ctx, hostname, delete_url, before, *, uncertain):
+    # A lost POST can precede visibility. A lost DELETE can follow removal.
+    # Re-read the organization's inventory before every destructive request.
+    last = "claim not visible"
+    delete_sent = False
+    delete_accepted = False
+    delays = (0, 0.2, 0.4, 0.8, 1.6, 2)
+    async with asyncio.timeout(45):
+        for attempt, delay in enumerate(delays):
+            final_check = attempt == len(delays) - 1
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                reply = await api(ctx, "GET", "domains")
+                _check_cleanup_status(reply.status, (200,))
+                current = json.loads(reply.body)
+                matches = [d for d in current["domains"] if d["hostname"] == hostname]
+                if not matches:
+                    restored = all(current[k] == before[k] for k in ("used", "remaining"))
+                    if restored and (delete_sent or (uncertain and final_check)):
+                        return
+                    last = "waiting for claim visibility" if restored else "quota not restored"
+                    continue
+
+                assert len(matches) == 1, "refusing to delete an ambiguous domain"
+                assert matches[0]["kind"] == "platform" and matches[0]["target"] is None, (
+                    "refusing to delete a bound or non-platform domain"
+                )
+                if not delete_accepted and not final_check:
+                    delete_sent = True
+                    response = await http(delete_url, "DELETE", ctx.auth_headers())
+                    _check_cleanup_status(response.status, (204, 404))
+                    delete_accepted = True
+                if delete_accepted:
+                    last = "waiting for deletion"
+                elif not delete_sent:
+                    last = "claim appeared after the retry window"
+            except (OSError, HTTPException) as error:
+                last = str(error)
+    raise AssertionError(f"cleanup of {hostname} failed: {last}")
+
+
 async def _domain_inventory(ctx):
     reply = await api(ctx, "GET", "domains")
     assert reply.status == 200
@@ -201,9 +250,11 @@ async def test_domain_first_claim(e2e_auth):
     org = quote(e2e_auth.path_prefix, safe="")
     delete_url = e2e_auth.url_for(f"organizations/{org}/managed-domains/{quote(hostname, safe='')}")
 
-    claim = await api(e2e_auth, "POST", "domains", {"name": label})
-    assert claim.status == 201
+    status = None
     try:
+        claim = await api(e2e_auth, "POST", "domains", {"name": label})
+        status = claim.status
+        assert status == 201
         created = json.loads(claim.body)
         assert created["hostname"] == hostname
         assert created["url"] == f"https://{hostname}"
@@ -216,17 +267,9 @@ async def test_domain_first_claim(e2e_auth):
         assert held["used"] == before["used"] + 1
         assert held["remaining"] == before["remaining"] - 1
     finally:
-        current = await _domain_inventory(e2e_auth)
-        matches = [d for d in current["domains"] if d["hostname"] == hostname]
-        assert len(matches) == 1 and matches[0]["kind"] == "platform" and matches[0]["target"] is None, (
-            "refusing to delete a missing or newly bound test domain"
-        )
-        deleted = await http(delete_url, "DELETE", e2e_auth.auth_headers())
-        assert deleted.status == 204
-        after = await _domain_inventory(e2e_auth)
-        assert all(d["hostname"] != hostname for d in after["domains"])
-        assert after["used"] == before["used"]
-        assert after["remaining"] == before["remaining"]
+        uncertain = status is None or status == 408 or status >= 500
+        if uncertain or status == 201:
+            await _release_first_claim(e2e_auth, hostname, delete_url, before, uncertain=uncertain)
 
 
 async def test_claim_domain_rejects_oversized_label(e2e_auth):

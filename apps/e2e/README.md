@@ -711,8 +711,16 @@ It skips an already held name. After a successful claim it checks that the
 domain is unbound and consumes one slot. Teardown checks ownership and
 binding again before calling
 `DELETE /organizations/{organizationId}/managed-domains/{hostname}`
-relative to the API base. It verifies removal and quota restoration.
-If interrupted, inspect the reserved name before rerunning.
+relative to the API base. A lost claim response, HTTP 408 or server error
+triggers inventory checks for a late claim. The original claim still fails
+and the test never repeats the POST.
+
+Cleanup makes up to six inventory checks within 45 seconds. It retries
+transport failures, HTTP 408, 429 and 5xx responses. Each delete attempt
+requires a fresh listing of the exact unbound platform name. After a 204
+or 404, the test only reads until the name disappears and quota returns
+to baseline. If interrupted or cleanup times out, inspect the reserved
+name before rerunning.
 
 The separate reclaim test reuses the dedicated, already held
 `BOXLITE_E2E_DOMAIN`. It checks ownership and the platform suffix before
