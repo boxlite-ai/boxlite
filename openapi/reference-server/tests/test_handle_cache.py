@@ -903,8 +903,9 @@ class WebSocketAttachTests(unittest.IsolatedAsyncioTestCase):
             query_string=b"stdin=0",
             incoming=[{"type": "websocket.disconnect", "code": 1000}],
         )
-        handle.executions.return_value.attach.assert_awaited_once_with("exec-ro-first", stdin=False)
         stdin.send_input.assert_not_awaited()
+        # Stdin is claimed with the single output reader, whatever this session allows.
+        handle.executions.return_value.attach.assert_awaited_once_with("exec-ro-first", stdin=True)
 
         stream_release.set()
         await asyncio.sleep(0.01)
@@ -918,75 +919,107 @@ class WebSocketAttachTests(unittest.IsolatedAsyncioTestCase):
         )
         stdin.send_input.assert_awaited_once_with(b"ping\n")
         # No second SDK attach: the same output queue keeps streaming across sessions.
-        handle.executions.return_value.attach.assert_awaited_once_with("exec-ro-first", stdin=False)
+        handle.executions.return_value.attach.assert_awaited_once_with("exec-ro-first", stdin=True)
         binary_frames = [m["bytes"] for m in sent if m["type"] == "websocket.send" and "bytes" in m]
         self.assertEqual(binary_frames, [b"\x01late\n"])
 
-    async def test_writable_attach_reacquires_missing_stdin_and_keeps_queued_output(self) -> None:
+    async def _leased_execution(self, exec_id: str) -> tuple[MagicMock, SERVER.ActiveExecution, asyncio.Event]:
+        """Model the guest's single reader lease: a second attach while the first
+        output stream is open fails with AlreadyExists."""
         release = asyncio.Event()
         stream_release = asyncio.Event()
-
-        async def _block():
-            await release.wait()
-            return SimpleNamespace(exit_code=0, error_message=None)
-
         stdin = SimpleNamespace(send_input=AsyncMock(), close=AsyncMock())
+        stream_open = False
 
-        async def _initial_stdout():
+        async def _stdout():
+            nonlocal stream_open
+            stream_open = True
             yield "queued\n"
-
-        async def _attached_stdout():
             await stream_release.wait()
             yield "after\n"
+            stream_open = False
 
         async def _empty():
             if False:
                 yield b""
 
-        attached_exec = SimpleNamespace(
-            stdout=_attached_stdout,
-            stderr=_empty,
-            stdin=lambda: stdin,
-            wait=AsyncMock(side_effect=_block),
-        )
+        async def _block():
+            await release.wait()
+            return SimpleNamespace(exit_code=0, error_message=None)
+
+        async def _attach(requested_id, *, stdin=True):
+            if stream_open:
+                raise RuntimeError("already exists: execution has an active reader")
+            return SimpleNamespace(
+                stdout=_stdout,
+                stderr=_empty,
+                stdin=lambda: handle_stdin,
+                wait=AsyncMock(side_effect=_block),
+            )
+
+        handle_stdin = stdin
+        attach = AsyncMock(side_effect=_attach)
         handle = _make_box_handle("box-1")
-        handle.executions = MagicMock(
-            return_value=SimpleNamespace(attach=AsyncMock(return_value=attached_exec))
-        )
+        handle.executions = MagicMock(return_value=SimpleNamespace(attach=attach))
         SERVER.state.active_boxes_by_id["box-1"] = handle
         active = SERVER.ActiveExecution(
-            the_execution=SimpleNamespace(
-                stdout=_initial_stdout,
-                stderr=_empty,
-                wait=AsyncMock(side_effect=_block),
-            ),
+            the_execution=SimpleNamespace(),
             box_id="box-1",
             stdout=None,
             stderr=None,
             stdin=None,
-            output_queue=asyncio.Queue(),
+            output_queue=None,
         )
-        active.stdout = active.the_execution.stdout()
-        SERVER.state.active_executions["exec-reacq"] = active
-        active.watcher_task = asyncio.create_task(SERVER.watch_execution(active))
-        await asyncio.sleep(0.01)
-        self.assertEqual(active.output_queue.qsize(), 1)
+        SERVER.state.active_executions[exec_id] = active
+        self.addAsyncCleanup(self._finish_leased, active, release, stream_release)
+        return attach, active, stream_release
 
-        sent = await self._run_ws(
-            "/v1/default/boxes/box-1/executions/exec-reacq/attach",
+    async def _finish_leased(self, active, release: asyncio.Event, stream_release: asyncio.Event) -> None:
+        stream_release.set()
+        release.set()
+        if active.watcher_task is not None:
+            try:
+                await asyncio.wait_for(active.watcher_task, 1)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                active.watcher_task.cancel()
+
+    async def test_attach_after_stdin_eof_keeps_reader_and_refuses_stdin(self) -> None:
+        attach, active, _ = await self._leased_execution("exec-eof")
+        path = "/v1/default/boxes/box-1/executions/exec-eof/attach"
+
+        first = await self._run_ws(
+            path,
             incoming=[
                 {"type": "websocket.receive", "text": json.dumps({"type": "stdin_eof"})},
                 {"type": "websocket.disconnect", "code": 1000},
             ],
         )
-
-        handle.executions.return_value.attach.assert_awaited_once_with("exec-reacq", stdin=True)
-        stdin.close.assert_awaited_once()
-        binary_frames = [m["bytes"] for m in sent if m["type"] == "websocket.send" and "bytes" in m]
-        self.assertEqual(binary_frames, [b"\x01queued\n"])
+        self.assertEqual(first[0]["type"], "websocket.accept")
         self.assertIsNone(active.stdin)
-        stream_release.set()
-        active.watcher_task.cancel()
+        watcher = active.watcher_task
+        first_frames = [m["bytes"] for m in first if m["type"] == "websocket.send" and "bytes" in m]
+        self.assertEqual(first_frames, [b"\x01queued\n"])
+
+        second = await self._run_ws(
+            path,
+            incoming=[
+                {"type": "websocket.receive", "bytes": b"late\n"},
+                {"type": "websocket.disconnect", "code": 1000},
+            ],
+        )
+        self.assertEqual(second[0]["type"], "websocket.accept")
+        attach.assert_awaited_once_with("exec-eof", stdin=True)
+        binary_frames = [m["bytes"] for m in second if m["type"] == "websocket.send" and "bytes" in m]
+        # "queued" was delivered to the first session; the same watcher keeps the reader.
+        self.assertEqual(binary_frames, [])
+        self.assertIs(active.watcher_task, watcher)
+        self.assertFalse(watcher.done())
+        text_frames = [json.loads(m["text"]) for m in second if m["type"] == "websocket.send" and "text" in m]
+        self.assertEqual(
+            [(f["code"], f["message"]) for f in text_frames],
+            [("stdin_unavailable", "stdin is not available on this execution")],
+        )
+        self.assertFalse(active.attached)
 
     async def test_attach_denials_auth_query_and_conflict(self) -> None:
         active = SERVER.ActiveExecution(

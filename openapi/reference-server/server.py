@@ -1474,14 +1474,18 @@ async def attach_execution(
 
     active.attached = True
     try:
-        # The output queue is built once per execution; a writable attach that finds no
-        # stdin handle (an earlier attach closed it) re-acquires it while keeping queued output.
+        # The guest grants one output reader per execution. The watcher holds it for
+        # the rest of the execution once `output_queue` exists, so output is claimed
+        # exactly once and never while that watcher is alive: a second SDK attach
+        # is rejected with AlreadyExists. Stdin is claimed with it, also for a
+        # read-only session, because the SDK cannot hand out stdin on its own later.
+        # Read-only is enforced per WebSocket session, not on the handle. Stdin closed
+        # by `stdin_eof` stays closed for the execution.
         needs_streams = active.output_queue is None
-        needs_stdin = allow_stdin and active.stdin is None
-        if (needs_streams or needs_stdin) and not active.done_event.is_set():
+        if needs_streams and not active.done_event.is_set():
             try:
                 box_handle = await get_box_or_404(box_id)
-                attached_exec = await box_handle.executions().attach(exec_id, stdin=allow_stdin)
+                attached_exec = await box_handle.executions().attach(exec_id, stdin=True)
             except HTTPException as exc:
                 await _reject_ws_http_exc(websocket, exc)
                 return
@@ -1489,6 +1493,8 @@ async def attach_execution(
                 await _reject_ws_runtime_err(websocket, "execution attach", err)
                 return
 
+            # Only a control-only watcher (no output queue) can precede this claim;
+            # it holds no reader, so it is replaced once the claim has succeeded.
             old_watcher = active.watcher_task
             if old_watcher is not None and not old_watcher.done():
                 old_watcher.cancel()
@@ -1497,11 +1503,9 @@ async def attach_execution(
             active.the_execution = attached_exec
             active.stdout = _take_optional_stream(attached_exec.stdout)
             active.stderr = _take_optional_stream(attached_exec.stderr)
-            # Read-only is enforced per WebSocket session; the handle stays for later attaches.
             active.stdin = _take_optional_stream(attached_exec.stdin)
-            if needs_streams:
-                active.output_queue = asyncio.Queue()
-                active.done_event = asyncio.Event()
+            active.output_queue = asyncio.Queue()
+            active.done_event = asyncio.Event()
             active.watcher_task = asyncio.create_task(watch_execution(active))
 
         await websocket.accept()
