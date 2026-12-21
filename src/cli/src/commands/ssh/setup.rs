@@ -52,7 +52,10 @@ async fn execute_inner(
                 .parent()
                 .context("missing credential home")?
                 .to_path_buf();
-            (BoxliteRuntime::rest(options.clone())?, home)
+            (
+                BoxliteRuntime::rest_for(options.clone(), boxlite::telemetry::Sdk::Cli)?,
+                home,
+            )
         }
         None => {
             let options = global.resolve_runtime_options()?;

@@ -7,6 +7,7 @@ mod defaults;
 mod formatter;
 mod mountspec;
 pub mod terminal;
+mod usage;
 pub mod util;
 mod volumespec;
 
@@ -80,7 +81,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
             return commands::app::report(error, json);
         }
         return match commands::app::execute(args, &cli.global).await {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(key) = cli.usage_key.as_deref() {
+                    usage::record(&cli.global, key);
+                }
+                0
+            }
             Err(error) => commands::app::report(error, json),
         };
     }
@@ -182,7 +188,14 @@ async fn run_cli(mut cli: Cli) -> i32 {
         }
     };
 
-    finalize_cli_exit(result, None).await
+    let code = finalize_cli_exit(result, None).await;
+    if code == 0
+        && let Some(key) = cli.usage_key.as_deref()
+        && !matches!(key, "cli.serve" | "cli.network.tunnel")
+    {
+        usage::record(&global, key);
+    }
+    code
 }
 
 async fn finalize_cli_exit(result: anyhow::Result<i32>, timeout: Option<i32>) -> i32 {

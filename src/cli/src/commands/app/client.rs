@@ -75,12 +75,14 @@ impl Api {
             let mut base = Url::parse(&options.url)?;
             let org = match options.path_prefix.as_deref().filter(|s| !s.is_empty()) {
                 Some(org) => org.to_owned(),
-                None if global.path_prefix.is_none() => BoxliteRuntime::rest(options)?
-                    .auth()?
-                    .whoami()
-                    .await?
-                    .path_prefix
-                    .context("select an organization with --path-prefix")?,
+                None if global.path_prefix.is_none() => {
+                    BoxliteRuntime::rest_for(options, boxlite::telemetry::Sdk::Cli)?
+                        .auth()?
+                        .whoami()
+                        .await?
+                        .path_prefix
+                        .context("select an organization with --path-prefix")?
+                }
                 None => bail!("select an organization with --path-prefix"),
             };
             Self::append(&mut base, &["v1", &org])?;
