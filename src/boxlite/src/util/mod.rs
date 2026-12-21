@@ -314,7 +314,7 @@ pub fn get_terminal_size() -> (u32, u32) {
 /// Check if string contains only printable ASCII characters.
 ///
 /// Returns `true` if every character is in the range ' '..='~' (ASCII 32-126).
-/// This range matches what libkrun's kernel cmdline accepts.
+/// Guest kernel command lines reject control characters and non-ASCII bytes.
 ///
 /// # Examples
 /// ```

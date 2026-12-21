@@ -351,18 +351,15 @@ pub struct InstanceSpec {
     pub ready_transport: boxlite_shared::BoxTransport,
     /// Resolved guest rootfs path and assembly strategy
     pub guest_rootfs: GuestRootfs,
-    /// Network provisioning spec passed to the shim subprocess. The shim stands
-    /// up the network backend (gvproxy) from this spec, ensuring networking
-    /// survives detach operations.
-    pub network_backend_spec: Option<crate::net::NetworkBackendSpec>,
+    /// Engine-neutral network attachment passed to the shim subprocess.
+    /// When set to [`InstanceNetwork::Backend`], the shim stands up gvproxy
+    /// so networking survives detach operations.
+    #[serde(default)]
+    pub network: InstanceNetwork,
     /// Network backend endpoint (socket path) - populated by shim after creating gvproxy.
     /// This is not serialized; it's set in-process by the shim before calling the engine.
     #[serde(skip)]
     pub network_backend_endpoint: Option<crate::net::NetworkBackendEndpoint>,
-    /// When true, disable libkrun's automatic TSI fallback.
-    /// This ensures NetworkSpec::Disabled leaves the guest with no network interface at all.
-    #[serde(default)]
-    pub disable_network: bool,
     /// Home directory for boxlite runtime (~/.boxlite or BOXLITE_HOME)
     pub home_dir: PathBuf,
     /// Optional file path to redirect console output (kernel/init messages)
@@ -418,9 +415,8 @@ mod tests {
                 initrd: None,
                 env: Vec::new(),
             },
-            network_backend_spec: None,
+            network: InstanceNetwork::Disabled,
             network_backend_endpoint: None,
-            disable_network: true,
             console_output: None,
             exit_file: home_dir.join("exit.json"),
             home_dir,

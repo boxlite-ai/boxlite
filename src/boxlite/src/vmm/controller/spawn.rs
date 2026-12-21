@@ -239,6 +239,7 @@ pub struct ShimSpawner<'a> {
     layout: &'a BoxFilesystemLayout,
     shim_cache_dir: Option<PathBuf>,
     staged_shim: StagedShim,
+    runtime_policy: crate::jailer::ShimRuntimePolicy,
     box_id: &'a str,
     options: &'a BoxOptions,
     nested_virtualization: bool,
@@ -258,6 +259,7 @@ impl<'a> ShimSpawner<'a> {
             layout,
             shim_cache_dir: None,
             staged_shim: StagedShim::Unstaged,
+            runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
             box_id,
             options,
             nested_virtualization: false,
@@ -315,6 +317,11 @@ impl<'a> ShimSpawner<'a> {
 
     pub(crate) fn with_staged_shim(mut self, staged_shim: StagedShim) -> Self {
         self.staged_shim = staged_shim;
+        self
+    }
+
+    pub(crate) fn with_runtime_policy(mut self, policy: crate::jailer::ShimRuntimePolicy) -> Self {
+        self.runtime_policy = policy;
         self
     }
 
@@ -377,7 +384,8 @@ impl<'a> ShimSpawner<'a> {
                 NetworkSpec::Enabled { .. }
             ))
             .with_detach(detach)
-            .with_staged_shim(self.staged_shim.clone());
+            .with_staged_shim(self.staged_shim.clone())
+            .with_runtime_policy(self.runtime_policy);
 
         if let Some(dir) = &self.shim_cache_dir {
             builder = builder.with_shim_cache_dir(dir);

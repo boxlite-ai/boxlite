@@ -260,15 +260,20 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
         } else {
             None
         },
-        network: spec.network_backend_endpoint.as_ref().map(|endpoint| {
-            let crate::net::NetworkBackendEndpoint::UnixSocket {
-                path, mac_address, ..
-            } = endpoint;
-            NetConfig {
-                path: path.clone(),
-                mac: *mac_address,
+        network: match spec.resolved_network().map_err(BoxliteError::from)? {
+            crate::vmm::ResolvedNetwork::Endpoint(endpoint) => {
+                let crate::net::NetworkBackendEndpoint::UnixSocket {
+                    path, mac_address, ..
+                } = endpoint;
+                Some(NetConfig {
+                    path: path.clone(),
+                    mac: *mac_address,
+                })
             }
-        }),
+            crate::vmm::ResolvedNetwork::Disabled | crate::vmm::ResolvedNetwork::EngineDefault => {
+                None
+            }
+        },
         virtio_console: true,
         hotplug_mib: 0,
     })

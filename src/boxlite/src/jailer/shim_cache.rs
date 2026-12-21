@@ -53,10 +53,11 @@ const FIRMWARE_MODE: u32 = 0o644;
 pub(crate) const BWRAP_SANDBOX_SHIM_DIR: &str = "/run/boxlite-shim";
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static MEMO: LazyLock<RwLock<HashMap<PathBuf, Arc<MemoEntry>>>> = LazyLock::new(RwLock::default);
+type MemoKey = (PathBuf, Option<&'static str>);
+static MEMO: LazyLock<RwLock<HashMap<MemoKey, Arc<MemoEntry>>>> = LazyLock::new(RwLock::default);
 static LIFECYCLE_LOCK: RwLock<()> = RwLock::new(());
 type StageFlight = Mutex<Option<Arc<MemoEntry>>>;
-type StageFlights = HashMap<(PathBuf, PathBuf), Weak<StageFlight>>;
+type StageFlights = HashMap<(PathBuf, PathBuf, Option<&'static str>), Weak<StageFlight>>;
 static STAGE_FLIGHTS: LazyLock<Mutex<StageFlights>> = LazyLock::new(Mutex::default);
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct AsyncFlightKey {
@@ -109,7 +110,7 @@ pub(crate) struct ResolvedRuntimeFiles {
 pub(crate) struct BwrapShimMountPlan {
     pub(crate) ro_binds: Vec<(PathBuf, PathBuf)>,
     pub(crate) executable: PathBuf,
-    pub(crate) ld_library_path: String,
+    pub(crate) ld_library_path: Option<String>,
 }
 
 fn shim_parent_dir(shim: &Path) -> &Path {
@@ -118,16 +119,25 @@ fn shim_parent_dir(shim: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn is_firmware_filename(filename: &OsStr, binary_name: &OsStr) -> bool {
-    filename != binary_name && filename.as_encoded_bytes().starts_with(b"libkrunfw.")
+fn is_companion_filename(
+    filename: &OsStr,
+    binary_name: &OsStr,
+    companion_prefix: Option<&str>,
+) -> bool {
+    companion_prefix.is_some_and(|prefix| {
+        filename != binary_name && filename.as_encoded_bytes().starts_with(prefix.as_bytes())
+    })
 }
 
-/// Resolve `binary` and adjacent `libkrunfw.*` files in its directory.
+/// Resolve `binary` and any adjacent companion libraries matching `companion_prefix`.
 ///
 /// Tracks each entry's canonical file path alongside its logical filename in
-/// `binary`'s directory, plus whether `binary` or any `libkrunfw.*` entry is a
-/// symlink. Non-existent or non-file binaries return an empty result.
-pub(crate) fn resolve_runtime_files(binary: &Path) -> ResolvedRuntimeFiles {
+/// `binary`'s directory, plus whether any resolved entry is a symlink.
+/// Non-existent or non-file binaries return an empty result.
+pub(crate) fn resolve_runtime_files_with_prefix(
+    binary: &Path,
+    companion_prefix: Option<&str>,
+) -> ResolvedRuntimeFiles {
     let Some(binary_name) = binary.file_name().filter(|name| !name.is_empty()) else {
         return ResolvedRuntimeFiles::default();
     };
@@ -152,10 +162,12 @@ pub(crate) fn resolve_runtime_files(binary: &Path) -> ResolvedRuntimeFiles {
         logical_name: binary_name.to_os_string(),
     }];
 
-    if let Ok(entries) = fs::read_dir(dir) {
+    if companion_prefix.is_some()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
         for entry in entries.flatten() {
             let filename = entry.file_name();
-            if !is_firmware_filename(&filename, binary_name) {
+            if !is_companion_filename(&filename, binary_name, companion_prefix) {
                 continue;
             }
             let entry_path = entry.path();
@@ -176,21 +188,24 @@ pub(crate) fn resolve_runtime_files(binary: &Path) -> ResolvedRuntimeFiles {
     ResolvedRuntimeFiles { files, has_symlink }
 }
 
-/// Plan Bubblewrap read-only mounts, executable path, and `LD_LIBRARY_PATH` for `binary`.
+/// Plan Bubblewrap read-only mounts, executable path, and optional `LD_LIBRARY_PATH`.
 ///
-/// When `binary` or any adjacent `libkrunfw.*` entry is a symlink (e.g., an
-/// unstaged `target/<profile>/runtime/` fallback), resolved targets are mapped
-/// into [`BWRAP_SANDBOX_SHIM_DIR`] so relative symlinks do not dangle or
-/// collide with directory mounts inside the mount namespace. Normal staged
-/// directories keep their direct paths with no extra mounts.
+/// When `binary` or any matched companion library is a symlink (e.g., an unstaged
+/// `target/<profile>/runtime/` fallback), resolved targets are mapped into
+/// [`BWRAP_SANDBOX_SHIM_DIR`] so relative symlinks do not dangle or collide with
+/// directory mounts inside the mount namespace. `LD_LIBRARY_PATH` is emitted only
+/// when `companion_prefix` is `Some(_)`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn plan_bwrap_shim_mounts(binary: &Path) -> BwrapShimMountPlan {
+pub(crate) fn plan_bwrap_shim_mounts(
+    binary: &Path,
+    companion_prefix: Option<&str>,
+) -> BwrapShimMountPlan {
     let shim_dir = binary
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let resolved = resolve_runtime_files(binary);
+    let resolved = resolve_runtime_files_with_prefix(binary, companion_prefix);
     if resolved.has_symlink
         && let Some(binary_name) = binary.file_name().filter(|name| !name.is_empty())
     {
@@ -200,11 +215,13 @@ pub(crate) fn plan_bwrap_shim_mounts(binary: &Path) -> BwrapShimMountPlan {
             .into_iter()
             .map(|file| (file.canonical_source, sandbox_dir.join(file.logical_name)))
             .collect();
-        let ld_library_path = if shim_dir.is_empty() {
-            BWRAP_SANDBOX_SHIM_DIR.to_string()
-        } else {
-            format!("{BWRAP_SANDBOX_SHIM_DIR}:{shim_dir}")
-        };
+        let ld_library_path = companion_prefix.map(|_| {
+            if shim_dir.is_empty() {
+                BWRAP_SANDBOX_SHIM_DIR.to_string()
+            } else {
+                format!("{BWRAP_SANDBOX_SHIM_DIR}:{shim_dir}")
+            }
+        });
         return BwrapShimMountPlan {
             ro_binds,
             executable: sandbox_dir.join(binary_name),
@@ -215,7 +232,7 @@ pub(crate) fn plan_bwrap_shim_mounts(binary: &Path) -> BwrapShimMountPlan {
     BwrapShimMountPlan {
         ro_binds: Vec::new(),
         executable: binary.to_path_buf(),
-        ld_library_path: shim_dir,
+        ld_library_path: companion_prefix.map(|_| shim_dir),
     }
 }
 
@@ -267,7 +284,12 @@ struct MemoEntry {
     digest: String,
 }
 
-fn collect_sources(shim: &Path, dir: &Path, name: &OsStr) -> io::Result<Vec<FileFingerprint>> {
+fn collect_sources(
+    shim: &Path,
+    dir: &Path,
+    name: &OsStr,
+    companion_prefix: Option<&str>,
+) -> io::Result<Vec<FileFingerprint>> {
     let metadata = fs::metadata(shim)?;
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -276,34 +298,41 @@ fn collect_sources(shim: &Path, dir: &Path, name: &OsStr) -> io::Result<Vec<File
         ));
     }
     let mut files = vec![FileFingerprint::new(name.to_os_string(), &metadata)];
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let filename = entry.file_name();
-        if !is_firmware_filename(&filename, name) {
-            continue;
-        }
-        match fs::metadata(entry.path()) {
-            Ok(metadata) if metadata.is_file() => {
-                files.push(FileFingerprint::new(filename, &metadata));
+    if companion_prefix.is_some() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let filename = entry.file_name();
+            if !is_companion_filename(&filename, name, companion_prefix) {
+                continue;
             }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+            match fs::metadata(entry.path()) {
+                Ok(metadata) if metadata.is_file() => {
+                    files.push(FileFingerprint::new(filename, &metadata));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
         }
     }
     files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(files)
 }
 
-fn memoized_digest(key: &Path, files: &[FileFingerprint]) -> Option<Arc<MemoEntry>> {
+fn memoized_digest(
+    key: &Path,
+    companion_prefix: Option<&'static str>,
+    files: &[FileFingerprint],
+) -> Option<Arc<MemoEntry>> {
     MEMO.read()
-        .get(key)
+        .get(&(key.to_path_buf(), companion_prefix))
         .filter(|entry| entry.fingerprints == files)
         .cloned()
 }
 
-fn remember_digest(key: &Path, entry: &Arc<MemoEntry>) {
-    MEMO.write().insert(key.to_path_buf(), Arc::clone(entry));
+fn remember_digest(key: &Path, companion_prefix: Option<&'static str>, entry: &Arc<MemoEntry>) {
+    MEMO.write()
+        .insert((key.to_path_buf(), companion_prefix), Arc::clone(entry));
 }
 
 fn stable_sources(files: &[FileFingerprint], now: SystemTime) -> bool {
@@ -313,11 +342,12 @@ fn stable_sources(files: &[FileFingerprint], now: SystemTime) -> bool {
 
 fn digest_at(
     key: &Path,
+    companion_prefix: Option<&'static str>,
     dir: &Path,
     files: &[FileFingerprint],
     now: SystemTime,
 ) -> io::Result<Arc<MemoEntry>> {
-    if let Some(entry) = memoized_digest(key, files) {
+    if let Some(entry) = memoized_digest(key, companion_prefix, files) {
         return Ok(entry);
     }
     let mut hash = Sha256::new();
@@ -343,7 +373,7 @@ fn digest_at(
         digest: hex::encode(&hash.finalize()[..DIGEST_BYTES]),
     });
     if stable_sources(files, now) {
-        remember_digest(key, &entry);
+        remember_digest(key, companion_prefix, &entry);
     }
     Ok(entry)
 }
@@ -514,15 +544,18 @@ struct ShimSources<'a> {
     files: Vec<FileFingerprint>,
 }
 
-fn resolve_shim_sources(shim_path: &Path) -> io::Result<ShimSources<'_>> {
+fn resolve_shim_sources<'a>(
+    shim_path: &'a Path,
+    companion_prefix: Option<&'static str>,
+) -> io::Result<ShimSources<'a>> {
     let name = shim_path
         .file_name()
         .filter(|name| !name.is_empty() && *name != STAMP)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid shim filename"))?;
     let dir = shim_parent_dir(shim_path);
-    // Key by the logical shim path so adjacent firmware stays part of its identity.
+    // Key by the logical shim path so adjacent companion files stay part of its identity.
     let source_key = dir.canonicalize()?.join(name);
-    let files = collect_sources(shim_path, dir, name)?;
+    let files = collect_sources(shim_path, dir, name, companion_prefix)?;
     Ok(ShimSources {
         name,
         dir,
@@ -535,22 +568,25 @@ fn resolve_shim_sources(shim_path: &Path) -> io::Result<ShimSources<'_>> {
 /// write lock or entering `spawn_blocking`.
 #[allow(dead_code)]
 pub(crate) fn try_stage_shim_cached(shim_path: &Path, cache_dir: &Path) -> Option<PathBuf> {
-    let sources = resolve_shim_sources(shim_path).ok()?;
-    try_stage_shim_cached_from_sources(&sources, cache_dir, &LIFECYCLE_LOCK)
+    let prefix = Some("libkrunfw.");
+    let sources = resolve_shim_sources(shim_path, prefix).ok()?;
+    try_stage_shim_cached_from_sources(&sources, prefix, cache_dir, &LIFECYCLE_LOCK)
 }
 
 #[cfg(test)]
 fn try_stage_shim_cached_with_lock(s: &Path, c: &Path, l: &RwLock<()>) -> Option<PathBuf> {
-    let sources = resolve_shim_sources(s).ok()?;
-    try_stage_shim_cached_from_sources(&sources, c, l)
+    let prefix = Some("libkrunfw.");
+    let sources = resolve_shim_sources(s, prefix).ok()?;
+    try_stage_shim_cached_from_sources(&sources, prefix, c, l)
 }
 
 fn try_stage_shim_cached_from_sources(
     sources: &ShimSources<'_>,
+    companion_prefix: Option<&'static str>,
     cache_dir: &Path,
     lock: &RwLock<()>,
 ) -> Option<PathBuf> {
-    let entry = memoized_digest(&sources.source_key, &sources.files)?;
+    let entry = memoized_digest(&sources.source_key, companion_prefix, &sources.files)?;
     let target = cache_dir.join(&entry.digest);
     let _lock = lock.try_read()?;
     let stamp = complete_stamp(&target, &entry.fingerprints)?;
@@ -576,30 +612,50 @@ fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
 }
 
 /// Async entry point: hits `try_stage_shim_cached` inline, or coalesces cold misses
-/// per `(cache_dir, source_key, fingerprints)` wave so at most one `spawn_blocking(stage_shim)`
+/// per `(cache_dir, source_key, fingerprints)` wave so at most one `spawn_blocking`
 /// runs while the initializing caller stays active.
-pub(crate) async fn stage_shim_async(shim_path: &Path, cache_dir: &Path) -> BoxliteResult<PathBuf> {
-    stage_shim_async_with(shim_path, cache_dir, &LIFECYCLE_LOCK, |shim, cache| {
-        let (shim, cache) = (shim.to_path_buf(), cache.to_path_buf());
-        async move {
-            tokio::task::spawn_blocking(move || stage_shim(&shim, &cache))
+pub(crate) async fn stage_shim_async_with_prefix(
+    shim_path: &Path,
+    cache_dir: &Path,
+    companion_prefix: Option<&'static str>,
+) -> BoxliteResult<PathBuf> {
+    stage_shim_async_with(
+        shim_path,
+        cache_dir,
+        companion_prefix,
+        &LIFECYCLE_LOCK,
+        |shim, cache| {
+            let (shim, cache) = (shim.to_path_buf(), cache.to_path_buf());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    stage_shim_with_prefix(&shim, &cache, companion_prefix)
+                })
                 .await
                 .map_err(|e| BoxliteError::Engine(format!("Failed to join shim staging: {e}")))?
-        }
-    })
+            }
+        },
+    )
     .await
+}
+
+#[cfg(test)]
+pub(crate) async fn stage_shim_async(shim_path: &Path, cache_dir: &Path) -> BoxliteResult<PathBuf> {
+    stage_shim_async_with_prefix(shim_path, cache_dir, Some("libkrunfw.")).await
 }
 
 async fn stage_shim_async_with<Fut: std::future::Future<Output = BoxliteResult<PathBuf>>>(
     shim_path: &Path,
     cache_dir: &Path,
+    companion_prefix: Option<&'static str>,
     lock: &RwLock<()>,
     cold: impl FnOnce(&Path, &Path) -> Fut,
 ) -> BoxliteResult<PathBuf> {
-    let Ok(sources) = resolve_shim_sources(shim_path) else {
+    let Ok(sources) = resolve_shim_sources(shim_path, companion_prefix) else {
         return cold(shim_path, cache_dir).await;
     };
-    if let Some(path) = try_stage_shim_cached_from_sources(&sources, cache_dir, lock) {
+    if let Some(path) =
+        try_stage_shim_cached_from_sources(&sources, companion_prefix, cache_dir, lock)
+    {
         return Ok(path);
     }
 
@@ -621,7 +677,12 @@ async fn stage_shim_async_with<Fut: std::future::Future<Output = BoxliteResult<P
 
     let res = flight
         .get_or_init(|| async {
-            let outcome = match try_stage_shim_cached_from_sources(&sources, cache_dir, lock) {
+            let outcome = match try_stage_shim_cached_from_sources(
+                &sources,
+                companion_prefix,
+                cache_dir,
+                lock,
+            ) {
                 Some(path) => Ok(path),
                 None => cold(shim_path, cache_dir)
                     .await
@@ -639,8 +700,12 @@ async fn stage_shim_async_with<Fut: std::future::Future<Output = BoxliteResult<P
     res.clone().map_err(AsyncStageError::into_err)
 }
 
-pub(crate) fn stage_shim(shim_path: &Path, cache_dir: &Path) -> BoxliteResult<PathBuf> {
-    stage(shim_path, cache_dir).map_err(|err| {
+pub(crate) fn stage_shim_with_prefix(
+    shim_path: &Path,
+    cache_dir: &Path,
+    companion_prefix: Option<&'static str>,
+) -> BoxliteResult<PathBuf> {
+    stage(shim_path, cache_dir, companion_prefix).map_err(|err| {
         BoxliteError::Storage(format!(
             "failed to stage shim {} in {}: {err}",
             shim_path.display(),
@@ -649,10 +714,20 @@ pub(crate) fn stage_shim(shim_path: &Path, cache_dir: &Path) -> BoxliteResult<Pa
     })
 }
 
-fn stage(shim_path: &Path, cache_dir: &Path) -> io::Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn stage_shim(shim_path: &Path, cache_dir: &Path) -> BoxliteResult<PathBuf> {
+    stage_shim_with_prefix(shim_path, cache_dir, Some("libkrunfw."))
+}
+
+fn stage(
+    shim_path: &Path,
+    cache_dir: &Path,
+    companion_prefix: Option<&'static str>,
+) -> io::Result<PathBuf> {
     stage_with_timeout(
         shim_path,
         cache_dir,
+        companion_prefix,
         SystemTime::now(),
         SOURCE_LOCK_TIMEOUT,
         digest_at,
@@ -664,17 +739,37 @@ fn stage_with(
     shim_path: &Path,
     cache_dir: &Path,
     now: SystemTime,
-    digest: impl FnOnce(&Path, &Path, &[FileFingerprint], SystemTime) -> io::Result<Arc<MemoEntry>>,
+    digest: impl FnOnce(
+        &Path,
+        Option<&'static str>,
+        &Path,
+        &[FileFingerprint],
+        SystemTime,
+    ) -> io::Result<Arc<MemoEntry>>,
 ) -> io::Result<PathBuf> {
-    stage_with_timeout(shim_path, cache_dir, now, SOURCE_LOCK_TIMEOUT, digest)
+    stage_with_timeout(
+        shim_path,
+        cache_dir,
+        Some("libkrunfw."),
+        now,
+        SOURCE_LOCK_TIMEOUT,
+        digest,
+    )
 }
 
 fn stage_with_timeout(
     shim_path: &Path,
     cache_dir: &Path,
+    companion_prefix: Option<&'static str>,
     now: SystemTime,
     timeout: Duration,
-    digest: impl FnOnce(&Path, &Path, &[FileFingerprint], SystemTime) -> io::Result<Arc<MemoEntry>>,
+    digest: impl FnOnce(
+        &Path,
+        Option<&'static str>,
+        &Path,
+        &[FileFingerprint],
+        SystemTime,
+    ) -> io::Result<Arc<MemoEntry>>,
 ) -> io::Result<PathBuf> {
     let deadline = Instant::now() + timeout;
     let ShimSources {
@@ -682,8 +777,8 @@ fn stage_with_timeout(
         dir,
         source_key,
         files,
-    } = resolve_shim_sources(shim_path)?;
-    if let Some(entry) = memoized_digest(&source_key, &files)
+    } = resolve_shim_sources(shim_path, companion_prefix)?;
+    if let Some(entry) = memoized_digest(&source_key, companion_prefix, &files)
         && let Some(path) = cached_path(cache_dir, name, &entry)
     {
         return Ok(path);
@@ -695,7 +790,7 @@ fn stage_with_timeout(
         let mut flights = STAGE_FLIGHTS.lock();
         flights.retain(|_, flight| flight.strong_count() != 0);
         let entry = flights
-            .entry((cache_dir.clone(), source_key.clone()))
+            .entry((cache_dir.clone(), source_key.clone(), companion_prefix))
             .or_default();
         entry.upgrade().unwrap_or_else(|| {
             let flight = Arc::new(Mutex::new(None));
@@ -710,7 +805,7 @@ fn stage_with_timeout(
         )
     })?;
     if let Some(entry) = recent.as_ref()
-        && entry.fingerprints == collect_sources(shim_path, dir, name)?
+        && entry.fingerprints == collect_sources(shim_path, dir, name, companion_prefix)?
         && let Some(path) = cached_path(&cache_dir, name, entry)
     {
         return Ok(path);
@@ -718,7 +813,7 @@ fn stage_with_timeout(
 
     let lock = lock_source_until(&cache_dir, &source_key, deadline)?;
     // The source may have changed while another process held the lock.
-    let files = collect_sources(shim_path, dir, name)?;
+    let files = collect_sources(shim_path, dir, name, companion_prefix)?;
     let key = stable_sources(&files, now).then(|| fingerprint_key(&files));
     if let Some(key) = &key
         && let Some(digest) = read_digest(&lock, key)
@@ -728,12 +823,12 @@ fn stage_with_timeout(
             digest,
         });
         if let Some(path) = cached_path(&cache_dir, name, &entry) {
-            remember_digest(&source_key, &entry);
+            remember_digest(&source_key, companion_prefix, &entry);
             *recent = Some(entry);
             return Ok(path);
         }
     }
-    let entry = digest(&source_key, dir, &files, now)?;
+    let entry = digest(&source_key, companion_prefix, dir, &files, now)?;
     let target = cache_dir.join(&entry.digest);
     if !cache_hit(&target, &files) {
         publish_generation(&cache_dir, &target, name, dir, &entry)?;
@@ -1040,14 +1135,15 @@ mod tests {
         let dir = shim.parent().unwrap();
         let name = shim.file_name().unwrap();
         let key = shim.canonicalize().unwrap();
-        let files = collect_sources(&shim, dir, name).unwrap();
+        let prefix = Some("libkrunfw.");
+        let files = collect_sources(&shim, dir, name, prefix).unwrap();
         let now = SystemTime::now() + 2 * RACY_STAT_WINDOW;
-        let first = digest_at(&key, dir, &files, now).unwrap();
-        let entry = || MEMO.read().get(&key).cloned().unwrap();
+        let first = digest_at(&key, prefix, dir, &files, now).unwrap();
+        let entry = || MEMO.read().get(&(key.clone(), prefix)).cloned().unwrap();
         assert!(Arc::ptr_eq(&first, &entry()));
         assert!(Arc::ptr_eq(
             &first,
-            &digest_at(&key, dir, &files, now).unwrap()
+            &digest_at(&key, prefix, dir, &files, now).unwrap()
         ));
 
         let mtime = files[0].mtime;
@@ -1058,11 +1154,11 @@ mod tests {
         fs::write(&replacement, b"edit").unwrap();
         set_file_mtime(&replacement, mtime).unwrap();
         fs::rename(&replacement, &shim).unwrap();
-        let files = collect_sources(&shim, dir, name).unwrap();
+        let files = collect_sources(&shim, dir, name, prefix).unwrap();
         assert_eq!(files[0].mtime, mtime);
         assert_ne!(files[0].inode, prev_inode);
         let now = SystemTime::now() + 2 * RACY_STAT_WINDOW;
-        let updated = digest_at(&key, dir, &files, now).unwrap();
+        let updated = digest_at(&key, prefix, dir, &files, now).unwrap();
         assert_ne!(updated.digest, first.digest);
         assert!(Arc::ptr_eq(&updated, &entry()));
     }
@@ -1073,11 +1169,12 @@ mod tests {
         let dir = shim.parent().unwrap();
         let name = shim.file_name().unwrap();
         let key = shim.canonicalize().unwrap();
+        let prefix = Some("libkrunfw.");
         let now = SystemTime::now();
         set_file_mtime(&shim, FileTime::from_system_time(now)).unwrap();
-        let files = collect_sources(&shim, dir, name).unwrap();
-        digest_at(&key, dir, &files, now + RACY_STAT_WINDOW / 2).unwrap();
-        assert!(!MEMO.read().contains_key(&key));
+        let files = collect_sources(&shim, dir, name, prefix).unwrap();
+        digest_at(&key, prefix, dir, &files, now + RACY_STAT_WINDOW / 2).unwrap();
+        assert!(!MEMO.read().contains_key(&(key, prefix)));
     }
 
     fn assert_single_generation(cache: &Path) {
@@ -1095,7 +1192,11 @@ mod tests {
         let (root, shim, _) = fixture();
         let cache = root.path().canonicalize().unwrap().join("custom.cache");
         fs::create_dir(&cache).unwrap();
-        let flight_key = (cache.clone(), shim.canonicalize().unwrap());
+        let flight_key = (
+            cache.clone(),
+            shim.canonicalize().unwrap(),
+            Some("libkrunfw."),
+        );
         let lock = lock_source(&cache, &flight_key.1).unwrap();
         let now = SystemTime::now();
         let hashes = AtomicU64::new(0);
@@ -1103,11 +1204,12 @@ mod tests {
             let threads: Vec<_> = (0..CALLERS)
                 .map(|_| {
                     scope.spawn(|| {
-                        let staged = stage_with(&shim, &cache, now, |key, dir, files, now| {
-                            hashes.fetch_add(1, Ordering::Relaxed);
-                            digest_at(key, dir, files, now)
-                        })
-                        .unwrap();
+                        let staged =
+                            stage_with(&shim, &cache, now, |key, prefix, dir, files, now| {
+                                hashes.fetch_add(1, Ordering::Relaxed);
+                                digest_at(key, prefix, dir, files, now)
+                            })
+                            .unwrap();
                         assert_eq!(fs::read(&staged).unwrap(), b"shim");
                         assert!(staged.with_file_name(STAMP).is_file());
                         staged
@@ -1135,7 +1237,11 @@ mod tests {
             assert!(paths.iter().all(|path| path == &paths[0]));
         });
         assert_eq!(hashes.load(Ordering::Relaxed), 1);
-        assert!(!MEMO.read().contains_key(&flight_key.1));
+        assert!(
+            !MEMO
+                .read()
+                .contains_key(&(flight_key.1, Some("libkrunfw.")))
+        );
         assert_single_generation(&cache);
     }
 
@@ -1157,13 +1263,13 @@ mod tests {
             &root.join("source/boxlite-shim"),
             &root.join("shims"),
             now,
-            |key, dir, files, now| {
+            |key, prefix, dir, files, now| {
                 let mut counter = fs::File::options()
                     .create(true)
                     .append(true)
                     .open(root.join("hashes"))?;
                 counter.write_all(b"1")?;
-                digest_at(key, dir, files, now)
+                digest_at(key, prefix, dir, files, now)
             },
         )
         .unwrap();
@@ -1238,8 +1344,13 @@ mod tests {
             path: staging.clone(),
             published: false,
         };
-        let files =
-            collect_sources(&shim, shim.parent().unwrap(), shim.file_name().unwrap()).unwrap();
+        let files = collect_sources(
+            &shim,
+            shim.parent().unwrap(),
+            shim.file_name().unwrap(),
+            Some("libkrunfw."),
+        )
+        .unwrap();
         assert!(!guard.publish(winner.parent().unwrap(), &files).unwrap());
         assert!(!staging.exists());
         assert_eq!(fs::read(winner).unwrap(), b"shim");
@@ -1424,14 +1535,14 @@ mod tests {
         symlink("../build/boxlite-hash/out/libkrunfw.so.5.4.0", &fw_hop1).unwrap();
         symlink(".libkrunfw-hop", &runtime_fw).unwrap();
 
-        let plan = plan_bwrap_shim_mounts(&runtime_shim);
+        let plan = plan_bwrap_shim_mounts(&runtime_shim, Some("libkrunfw."));
         assert_eq!(
             plan.executable,
             Path::new(BWRAP_SANDBOX_SHIM_DIR).join("boxlite-shim")
         );
         assert_eq!(
-            plan.ld_library_path,
-            format!("{BWRAP_SANDBOX_SHIM_DIR}:{}", runtime_dir.display())
+            plan.ld_library_path.as_deref(),
+            Some(format!("{BWRAP_SANDBOX_SHIM_DIR}:{}", runtime_dir.display()).as_str())
         );
         assert_eq!(
             plan.ro_binds,
@@ -1446,6 +1557,16 @@ mod tests {
                 ),
             ]
         );
+
+        let native_plan = plan_bwrap_shim_mounts(&runtime_shim, None);
+        assert_eq!(native_plan.ld_library_path, None);
+        assert_eq!(
+            native_plan.ro_binds,
+            vec![(
+                real_shim.canonicalize().unwrap(),
+                Path::new(BWRAP_SANDBOX_SHIM_DIR).join("boxlite-shim")
+            )]
+        );
     }
 
     #[test]
@@ -1454,12 +1575,38 @@ mod tests {
         fs::write(shim.with_file_name("libkrunfw.so.5"), b"fw").unwrap();
         let staged = stage_shim(&shim, &cache).unwrap();
 
-        let plan = plan_bwrap_shim_mounts(&staged);
+        let plan = plan_bwrap_shim_mounts(&staged, Some("libkrunfw."));
         assert!(plan.ro_binds.is_empty());
         assert_eq!(plan.executable, staged);
         assert_eq!(
-            plan.ld_library_path,
-            staged.parent().unwrap().to_string_lossy()
+            plan.ld_library_path.as_deref(),
+            Some(staged.parent().unwrap().to_string_lossy().as_ref())
+        );
+
+        let native_plan = plan_bwrap_shim_mounts(&staged, None);
+        assert!(native_plan.ro_binds.is_empty());
+        assert_eq!(native_plan.executable, staged);
+        assert_eq!(native_plan.ld_library_path, None);
+    }
+
+    #[test]
+    fn stage_shim_isolates_mixed_companion_policies_for_same_binary() {
+        let (_root, shim, cache) = fixture();
+        fs::write(shim.with_file_name("libkrunfw.so.5"), b"fw").unwrap();
+
+        let krun_staged = stage_shim_with_prefix(&shim, &cache, Some("libkrunfw.")).unwrap();
+        let native_staged = stage_shim_with_prefix(&shim, &cache, None).unwrap();
+
+        assert_ne!(krun_staged.parent(), native_staged.parent());
+        assert!(krun_staged.with_file_name("libkrunfw.so.5").exists());
+        assert!(!native_staged.with_file_name("libkrunfw.so.5").exists());
+        assert_eq!(
+            stage_shim_with_prefix(&shim, &cache, Some("libkrunfw.")).unwrap(),
+            krun_staged
+        );
+        assert_eq!(
+            stage_shim_with_prefix(&shim, &cache, None).unwrap(),
+            native_staged
         );
     }
 
@@ -1474,6 +1621,7 @@ mod tests {
         let err = stage_with_timeout(
             &shim,
             &cache,
+            Some("libkrunfw."),
             SystemTime::now(),
             Duration::from_millis(50),
             digest_at,
@@ -1501,12 +1649,13 @@ mod tests {
                 stage_with_timeout(
                     shim_ref,
                     cache_ref,
+                    Some("libkrunfw."),
                     SystemTime::now(),
                     Duration::from_secs(5),
-                    |key, dir, files, now| {
+                    |key, prefix, dir, files, now| {
                         entered_tx.send(()).unwrap();
                         let _ = release_rx.recv();
-                        digest_at(key, dir, files, now)
+                        digest_at(key, prefix, dir, files, now)
                     },
                 )
             });
@@ -1515,6 +1664,7 @@ mod tests {
             let result = stage_with_timeout(
                 &shim,
                 &cache,
+                Some("libkrunfw."),
                 SystemTime::now(),
                 Duration::from_millis(50),
                 digest_at,
@@ -1537,7 +1687,7 @@ mod tests {
     }
 
     fn test_flight_key(shim: &Path, cache: &Path) -> AsyncFlightKey {
-        let s = resolve_shim_sources(shim).unwrap();
+        let s = resolve_shim_sources(shim, Some("libkrunfw.")).unwrap();
         AsyncFlightKey {
             cache_dir: canonicalize_with_missing_tail(cache),
             source_key: s.source_key,
@@ -1605,7 +1755,7 @@ mod tests {
                 let (s, c) = (shim.to_path_buf(), cache.to_path_buf());
                 let (l, cnt, tx, mut go) = (lock.clone(), calls.clone(), tx.clone(), go_rx.clone());
                 tokio::spawn(async move {
-                    stage_shim_async_with(&s, &c, &l, |s, c| {
+                    stage_shim_async_with(&s, &c, Some("libkrunfw."), &l, |s, c| {
                         let (s, c) = (s.to_path_buf(), c.to_path_buf());
                         async move {
                             cnt.fetch_add(1, Ordering::SeqCst);
@@ -1640,7 +1790,7 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(paths.iter().all(|p| p == &paths[0]));
         assert_eq!(fs::read(&paths[0]).unwrap(), b"shim");
-        let hot = stage_shim_async_with(&shim, &cache, &lock, |_, _| async {
+        let hot = stage_shim_async_with(&shim, &cache, Some("libkrunfw."), &lock, |_, _| async {
             unreachable!("hot hit must not invoke cold path")
         })
         .await
@@ -1659,7 +1809,7 @@ mod tests {
         let eng = AsyncStageError::from_err(BoxliteError::Engine("join".into())).into_err();
         assert!(matches!(eng, BoxliteError::Engine(m) if m == "join"));
         let retried = AtomicU64::new(0);
-        let ok = stage_shim_async_with(&shim, &cache, &lock, |s, c| {
+        let ok = stage_shim_async_with(&shim, &cache, Some("libkrunfw."), &lock, |s, c| {
             let (s, c) = (s.to_path_buf(), c.to_path_buf());
             retried.fetch_add(1, Ordering::SeqCst);
             async move { stage_shim(&s, &c) }
@@ -1678,7 +1828,7 @@ mod tests {
         let spawn_pending = |tx: tokio::sync::mpsc::Sender<()>| {
             let (s, c, l, n) = (shim.clone(), cache.clone(), lock.clone(), calls.clone());
             tokio::spawn(async move {
-                stage_shim_async_with(&s, &c, &l, |_, _| async move {
+                stage_shim_async_with(&s, &c, Some("libkrunfw."), &l, |_, _| async move {
                     n.fetch_add(1, Ordering::SeqCst);
                     let _ = tx.send(()).await;
                     std::future::pending::<BoxliteResult<PathBuf>>().await
@@ -1698,7 +1848,7 @@ mod tests {
         rx.recv().await.unwrap();
         let (s, c, l, n) = (shim.clone(), cache.clone(), lock.clone(), calls.clone());
         let waiter = tokio::spawn(async move {
-            stage_shim_async_with(&s, &c, &l, |s, c| {
+            stage_shim_async_with(&s, &c, Some("libkrunfw."), &l, |s, c| {
                 let (s, c) = (s.to_path_buf(), c.to_path_buf());
                 n.fetch_add(1, Ordering::SeqCst);
                 async move { stage_shim(&s, &c) }
@@ -1724,7 +1874,7 @@ mod tests {
         let (go_tx, mut go_rx) = tokio::sync::watch::channel(false);
         let (s, c, l) = (shim.clone(), cache.clone(), lock.clone());
         let leader = tokio::spawn(async move {
-            stage_shim_async_with(&s, &c, &l, |s, c| {
+            stage_shim_async_with(&s, &c, Some("libkrunfw."), &l, |s, c| {
                 let (s, c) = (s.to_path_buf(), c.to_path_buf());
                 async move {
                     let old = stage_stable(&s, &c);

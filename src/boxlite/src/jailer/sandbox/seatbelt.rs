@@ -117,6 +117,7 @@ impl Sandbox for SeatbeltSandbox {
             &ctx.unix_sockets,
             binary_path,
             ctx.shim_cache_dir.as_deref(),
+            ctx.runtime_policy.companion_lib_prefix,
             ctx.network_enabled,
             ctx.sandbox_profile,
         );
@@ -163,6 +164,7 @@ fn build_sandbox_exec_args(
     unix_sockets: &UnixSocketAccess,
     binary_path: &Path,
     shim_cache_dir: Option<&Path>,
+    companion_lib_prefix: Option<&str>,
     network_enabled: bool,
     sandbox_profile: Option<&Path>,
 ) -> (String, Vec<String>) {
@@ -174,11 +176,12 @@ fn build_sandbox_exec_args(
         args.push(profile_path.display().to_string());
     } else {
         // Build strict modular policy: base + file permissions + optional network
-        let policy = build_sandbox_policy(
+        let policy = build_sandbox_policy_with_prefix(
             paths,
             unix_sockets,
             binary_path,
             shim_cache_dir,
+            companion_lib_prefix,
             network_enabled,
         );
         if std::env::var_os("BOXLITE_DEBUG_PRINT_SEATBELT").is_some() {
@@ -210,11 +213,30 @@ fn build_sandbox_exec_args(
 // ============================================================================
 
 /// Build the complete sandbox policy by combining static .sbpl files + dynamic paths.
+#[cfg(test)]
 fn build_sandbox_policy(
     paths: &[PathAccess],
     unix_sockets: &UnixSocketAccess,
     binary_path: &Path,
     shim_cache_dir: Option<&Path>,
+    network_enabled: bool,
+) -> String {
+    build_sandbox_policy_with_prefix(
+        paths,
+        unix_sockets,
+        binary_path,
+        shim_cache_dir,
+        Some("libkrunfw."),
+        network_enabled,
+    )
+}
+
+fn build_sandbox_policy_with_prefix(
+    paths: &[PathAccess],
+    unix_sockets: &UnixSocketAccess,
+    binary_path: &Path,
+    shim_cache_dir: Option<&Path>,
+    companion_lib_prefix: Option<&str>,
     network_enabled: bool,
 ) -> String {
     let mut policy = String::new();
@@ -264,8 +286,13 @@ fn build_sandbox_policy(
         policy.push_str("; IP networking disabled\n");
     }
 
-    // 8. Protect the shim and its firmware even under writable paths.
-    append_shim_write_denials(&mut policy, binary_path, shim_cache_dir);
+    // 8. Protect the shim and any declared companion libraries even under writable paths.
+    append_shim_write_denials(
+        &mut policy,
+        binary_path,
+        shim_cache_dir,
+        companion_lib_prefix,
+    );
 
     policy
 }
@@ -274,6 +301,7 @@ fn append_shim_write_denials(
     policy: &mut String,
     binary_path: &Path,
     shim_cache_dir: Option<&Path>,
+    companion_lib_prefix: Option<&str>,
 ) {
     let link_path = canonicalize_or_original(binary_path);
     let target = binary_path.canonicalize().ok();
@@ -288,22 +316,26 @@ fn append_shim_write_denials(
         }
     }
 
+    let Some(prefix) = companion_lib_prefix else {
+        return;
+    };
+
     let bin_dir = binary_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut firmware = Vec::new();
+    let mut companion_libs = Vec::new();
     let enumeration = match std::fs::read_dir(bin_dir) {
         Ok(mut entries) => entries.try_for_each(|entry| {
             let entry = entry?;
             if entry
                 .file_name()
                 .as_encoded_bytes()
-                .starts_with(b"libkrunfw.")
+                .starts_with(prefix.as_bytes())
             {
                 let path = entry.path();
                 if path.is_file() {
-                    firmware.push(path);
+                    companion_libs.push(path);
                 }
             }
             Ok(())
@@ -315,12 +347,12 @@ fn append_shim_write_denials(
         tracing::warn!(
             path = %bin_dir.display(),
             error = %err,
-            "Failed to enumerate shim firmware, denying writes to the shim directory"
+            "Failed to enumerate shim companion libraries, denying writes to the shim directory"
         );
         append_subtree_write_denial(policy, bin_dir);
     }
 
-    for path in firmware {
+    for path in companion_libs {
         let link_path = canonicalize_or_original(&path);
         let target = path.canonicalize().ok();
         append_file_write_denials(policy, &link_path, target.as_deref());
@@ -364,12 +396,12 @@ fn append_literal_write_denial(policy: &mut String, path: &Path) {
 fn build_dynamic_read_paths(binary_path: &Path, paths: &[PathAccess]) -> String {
     let mut rules = String::new();
 
-    // Grant access to the shim and the libkrunfw files staged beside it.
+    // Grant access to the shim and any companion libraries staged beside it.
     if let Some(bin_dir) = binary_path.parent() {
         let bin_dir = canonicalize_or_original(bin_dir);
         if let Some(literal) = sbpl_path_literal(&bin_dir) {
             rules.push_str(&format!(
-                "    (subpath {literal})  ; shim binary + libkrunfw\n"
+                "    (subpath {literal})  ; shim binary directory\n"
             ));
         } else {
             tracing::warn!(path = ?bin_dir, "Skipping non-UTF-8 Seatbelt read path");

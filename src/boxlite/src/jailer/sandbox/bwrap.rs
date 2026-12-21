@@ -115,8 +115,10 @@ impl BwrapSandbox {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let shim_plan =
-            crate::jailer::shim_cache::plan_bwrap_shim_mounts(Path::new(cmd.get_program()));
+        let shim_plan = crate::jailer::shim_cache::plan_bwrap_shim_mounts(
+            Path::new(cmd.get_program()),
+            ctx.runtime_policy.companion_lib_prefix,
+        );
         let bwrap_cmd = self.build_bwrap_command_with_plan(ctx, &shim_plan);
 
         // Replace the command with bwrap-wrapped version.
@@ -129,8 +131,10 @@ impl BwrapSandbox {
         ctx: &SandboxContext,
         cmd: &Command,
     ) -> bwrap::BwrapCommand {
-        let shim_plan =
-            crate::jailer::shim_cache::plan_bwrap_shim_mounts(Path::new(cmd.get_program()));
+        let shim_plan = crate::jailer::shim_cache::plan_bwrap_shim_mounts(
+            Path::new(cmd.get_program()),
+            ctx.runtime_policy.companion_lib_prefix,
+        );
         self.build_bwrap_command_with_plan(ctx, &shim_plan)
     }
 
@@ -223,18 +227,20 @@ impl BwrapSandbox {
         // =====================================================================
         // Environment sanitization
         // =====================================================================
-        // The statically-linked shim dlopen's libkrunfw via LD_LIBRARY_PATH (its
-        // `$ORIGIN` rpath is ineffective), and `--clearenv` wipes it — without
-        // this the VM fails to start ("Couldn't find or load libkrunfw.so.5",
-        // libkrun status=-2). The staged shim and libkrunfw share a read-only
-        // binding at `<home>/shims/<digest>`. When falling back to a symlinked
-        // `runtime/` layout, resolved targets are mounted into a synthetic
-        // read-only `/run/boxlite-shim` directory so symlinks do not dangle.
+        // `--clearenv` strips inherited env vars. Only engines that declare
+        // companion libraries need `LD_LIBRARY_PATH` to dlopen them from the
+        // staged shim directory or `/run/boxlite-shim`.
         bwrap_cmd
             .with_clearenv()
             .setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .setenv("HOME", "/root")
-            .setenv("LD_LIBRARY_PATH", shim_plan.ld_library_path.as_str());
+            .setenv("HOME", "/root");
+        if let Some(ld_library_path) = shim_plan
+            .ld_library_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+        {
+            bwrap_cmd.setenv("LD_LIBRARY_PATH", ld_library_path);
+        }
 
         // Preserve debugging environment variables
         if let Ok(rust_log) = std::env::var("RUST_LOG") {
@@ -243,7 +249,11 @@ impl BwrapSandbox {
         if let Ok(rust_backtrace) = std::env::var("RUST_BACKTRACE") {
             bwrap_cmd.setenv("RUST_BACKTRACE", rust_backtrace);
         }
-        apply_thp_env(&mut bwrap_cmd, std::env::var_os("KRUN_USE_THP").as_deref());
+        apply_forwarded_envs(
+            &mut bwrap_cmd,
+            ctx.runtime_policy.forwarded_env_vars,
+            |name| std::env::var_os(name),
+        );
         apply_shim_timing_env(
             &mut bwrap_cmd,
             std::env::var_os("BOXLITE_SHIM_TIMING").as_deref(),
@@ -352,10 +362,16 @@ fn bind_mounts_resolved<'a>(
     ordered
 }
 
-/// Forward `KRUN_USE_THP=1` only when explicitly enabled on the host.
-fn apply_thp_env(bwrap_cmd: &mut bwrap::BwrapCommand, krun_use_thp: Option<&std::ffi::OsStr>) {
-    if krun_use_thp == Some(std::ffi::OsStr::new("1")) {
-        bwrap_cmd.setenv("KRUN_USE_THP", "1");
+/// Forward allowlisted engine env vars only when explicitly set to `"1"` on the host.
+fn apply_forwarded_envs(
+    bwrap_cmd: &mut bwrap::BwrapCommand,
+    names: &[&str],
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    for &name in names {
+        if lookup(name).as_deref() == Some(std::ffi::OsStr::new("1")) {
+            bwrap_cmd.setenv(name, "1");
+        }
     }
 }
 
@@ -398,6 +414,11 @@ mod tests {
             sandbox_profile: None,
             shim_cache_dir: None,
             detached: false,
+            runtime_policy: crate::jailer::ShimRuntimePolicy {
+                companion_lib_prefix: Some("libkrunfw."),
+                forwarded_env_vars: &["KRUN_USE_THP"],
+                ..Default::default()
+            },
         };
 
         let shim = "/var/lib/boxlite/shims/0123456789abcdef/boxlite-shim";
@@ -444,6 +465,7 @@ mod tests {
                 sandbox_profile: None,
                 shim_cache_dir: None,
                 detached,
+                runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
             };
             let mut cmd = Command::new("/var/lib/boxlite/shims/0123456789abcdef/boxlite-shim");
             BwrapSandbox::new().apply(&ctx, &mut cmd);
@@ -526,6 +548,11 @@ mod tests {
             sandbox_profile: None,
             shim_cache_dir: None,
             detached: true,
+            runtime_policy: crate::jailer::ShimRuntimePolicy {
+                companion_lib_prefix: Some("libkrunfw."),
+                forwarded_env_vars: &["KRUN_USE_THP"],
+                ..Default::default()
+            },
         };
 
         let mut cmd = Command::new(&runtime_shim);
@@ -579,21 +606,55 @@ mod tests {
     }
 
     #[test]
-    fn apply_thp_env_forwards_only_explicit_one() {
-        use std::ffi::OsStr;
+    fn apply_omits_ld_library_path_and_companion_libs_when_policy_has_none() {
+        let limits = Box::leak(Box::new(ResourceLimits::default()));
+        let ctx = SandboxContext {
+            id: "test-native-box",
+            paths: vec![],
+            unix_sockets: Default::default(),
+            resource_limits: limits,
+            network_enabled: false,
+            sandbox_profile: None,
+            shim_cache_dir: None,
+            detached: true,
+            runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
+        };
 
-        let build_args = |val: Option<&OsStr>| -> Vec<String> {
+        let cmd = Command::new("/var/lib/boxlite/shims/0123456789abcdef/boxlite-shim");
+        let bwrap_cmd = BwrapSandbox::new().build_bwrap_command(&ctx, &cmd);
+        let args = bwrap_cmd.get_args();
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w[0] == "--setenv" && w[1] == "LD_LIBRARY_PATH"),
+            "engines without companion libraries must not inject LD_LIBRARY_PATH: {args:?}"
+        );
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w[0] == "--setenv" && w[1] == "KRUN_USE_THP"),
+            "engines without KRUN_USE_THP allowlist must not forward it: {args:?}"
+        );
+    }
+
+    #[test]
+    fn apply_forwarded_envs_forwards_only_allowlisted_explicit_one() {
+        use std::ffi::{OsStr, OsString};
+
+        let build_args = |names: &[&str], val: Option<&OsStr>| -> Vec<String> {
             let mut bwrap_cmd = bwrap::BwrapCommand::new();
-            apply_thp_env(&mut bwrap_cmd, val);
+            apply_forwarded_envs(&mut bwrap_cmd, names, |_| val.map(OsString::from));
             bwrap_cmd.get_args().to_vec()
         };
 
-        let enabled_args = build_args(Some(OsStr::new("1")));
+        let enabled_args = build_args(&["KRUN_USE_THP"], Some(OsStr::new("1")));
         assert!(
             enabled_args
                 .windows(3)
                 .any(|w| w[0] == "--setenv" && w[1] == "KRUN_USE_THP" && w[2] == "1")
         );
+
+        assert!(build_args(&[], Some(OsStr::new("1"))).is_empty());
 
         for disabled in [
             None,
@@ -601,7 +662,7 @@ mod tests {
             Some(OsStr::new("0")),
             Some(OsStr::new("true")),
         ] {
-            let args = build_args(disabled);
+            let args = build_args(&["KRUN_USE_THP"], disabled);
             assert!(
                 !args
                     .windows(2)

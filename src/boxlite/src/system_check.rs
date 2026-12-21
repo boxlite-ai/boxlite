@@ -242,9 +242,6 @@ fn kvm_smoke_failed(exit_reason: i32, expected: i32, kernel: &str) -> HostDiagno
 #[allow(dead_code)] // FFI interface — not all constants/functions used in every code path
 mod hvf_ffi {
     //! Direct FFI to Hypervisor.framework for diagnostic probing.
-    //!
-    //! The shim links Hypervisor.framework via libkrun-sys (build.rs),
-    //! so these symbols are available at runtime.
 
     // hv_return_t = i32 (mach_error_t)
     pub const HV_SUCCESS: i32 = 0;
@@ -252,6 +249,7 @@ mod hvf_ffi {
     pub const HV_NO_RESOURCES: i32 = -85377019;
     pub const HV_DENIED: i32 = -85377017;
 
+    #[link(name = "Hypervisor", kind = "framework")]
     unsafe extern "C" {
         /// Create a VM for the current process. One VM per process on ARM64.
         /// `config` is nullable — NULL uses default configuration.

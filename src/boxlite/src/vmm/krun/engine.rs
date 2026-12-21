@@ -213,68 +213,50 @@ impl Krun {
                 ctx.enable_nested_virtualization()?;
             }
 
-            // Configure net from connection info passed by parent process
-            if let Some(connection) = &config.network_backend_endpoint {
-                tracing::info!(connection = ?connection, "Configuring network connection");
-
-                match connection {
-                    crate::net::NetworkBackendEndpoint::UnixSocket {
+            // Configure guest networking from the engine-neutral InstanceSpec contract.
+            match config.resolved_network().map_err(BoxliteError::from)? {
+                crate::vmm::ResolvedNetwork::Endpoint(
+                    connection @ crate::net::NetworkBackendEndpoint::UnixSocket {
                         path,
                         connection_type,
                         mac_address,
-                    } => {
-                        // Pass the Unix socket path to libkrun
-                        // IMPORTANT: We pass the PATH, not a connected FD, so that libkrun can:
-                        //  1. Connect to the socket itself
-                        //  2. Send the VFKit magic handshake at the right time (when NET_FLAG_VFKIT is set)
-                        tracing::info!(
-                            path = ?path,
-                            connection_type = ?connection_type,
-                            mac_address = ?mac_address,
-                            "Configuring Unix socket net"
-                        );
-
-                        // Convert path to string for FFI
-                        let socket_path_str = path.to_str().ok_or_else(|| {
-                            BoxliteError::Network(format!(
-                                "Socket path contains invalid UTF-8: {}",
-                                path.display()
-                            ))
-                        })?;
-
-                        // Configure virtio-net feature flags
-                        use crate::vmm::krun::constants::network_features::*;
-                        let features = NET_FEATURE_CSUM
-                            | NET_FEATURE_GUEST_CSUM
-                            | NET_FEATURE_GUEST_TSO4
-                            | NET_FEATURE_GUEST_UFO
-                            | NET_FEATURE_HOST_TSO4
-                            | NET_FEATURE_HOST_UFO;
-
-                        // Pass the socket path to libkrun (not FD)
-                        // libkrun will connect and send the VFKit magic handshake if needed
-                        ctx.add_net_path(
-                            socket_path_str,
-                            features,
-                            *connection_type,
-                            *mac_address,
-                        )?;
-
-                        tracing::debug!("Successfully configured Unix socket net");
-                    }
+                    },
+                ) => {
+                    tracing::info!(connection = ?connection, "Configuring network connection");
+                    tracing::info!(
+                        path = ?path,
+                        connection_type = ?connection_type,
+                        mac_address = ?mac_address,
+                        "Configuring Unix socket net"
+                    );
+                    let socket_path_str = path.to_str().ok_or_else(|| {
+                        BoxliteError::Network(format!(
+                            "Socket path contains invalid UTF-8: {}",
+                            path.display()
+                        ))
+                    })?;
+                    use crate::vmm::krun::constants::network_features::*;
+                    let features = NET_FEATURE_CSUM
+                        | NET_FEATURE_GUEST_CSUM
+                        | NET_FEATURE_GUEST_TSO4
+                        | NET_FEATURE_GUEST_UFO
+                        | NET_FEATURE_HOST_TSO4
+                        | NET_FEATURE_HOST_UFO;
+                    // Pass the Unix socket path (not a connected FD) so libkrun connects
+                    // and sends the VFKit magic handshake when NET_FLAG_VFKIT is set.
+                    ctx.add_net_path(socket_path_str, features, *connection_type, *mac_address)?;
+                    tracing::debug!("Successfully configured Unix socket net");
                 }
-            } else if config.disable_network {
-                // Replace the implicit vsock (which has TSI hijacking) with an
-                // explicit one that has zero TSI features. Vsock IPC ports still
-                // work for host-guest gRPC, but guest AF_INET/AF_UNIX sockets
-                // are no longer transparently forwarded through the host.
-                use crate::vmm::krun::constants::TsiFeatures;
-                ctx.disable_implicit_vsock()?;
-                ctx.add_vsock(TsiFeatures::None)?;
-                tracing::info!("Network disabled: vsock with TSI disabled");
-            } else {
-                // No network connection specified - use libkrun's built-in TSI net
-                tracing::debug!("No network backend - using libkrun's built-in TSI net");
+                crate::vmm::ResolvedNetwork::Disabled => {
+                    // Replace implicit vsock (with TSI hijacking) with an explicit TSI-free vsock.
+                    use crate::vmm::krun::constants::TsiFeatures;
+                    ctx.disable_implicit_vsock()?;
+                    ctx.add_vsock(TsiFeatures::None)?;
+                    tracing::info!("Network disabled: vsock with TSI disabled");
+                }
+                crate::vmm::ResolvedNetwork::EngineDefault => {
+                    tracing::debug!("No network backend - using libkrun's built-in TSI net");
+                }
             }
 
             // Raise RLIMIT_NOFILE to maximum - CRITICAL for virtio-fs!

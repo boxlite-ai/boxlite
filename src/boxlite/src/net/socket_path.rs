@@ -570,6 +570,7 @@ mod tests {
     // Vendor pin: LONGEST_SOCKET_NAME tracks libkrun's derivation
     // ========================================================================
 
+    #[cfg(feature = "krun")]
     #[test]
     fn vendored_libkrun_still_derives_krun_sock_suffix() {
         let path = concat!(

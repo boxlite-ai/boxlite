@@ -432,6 +432,33 @@ fn system_ca_paths() -> [PathBuf; 6] {
     ]
 }
 
+/// Seccomp filter profile selection for a confined VMM shim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SeccompProfile {
+    /// Default VMM filter profile covering shared VMM and gvproxy syscalls.
+    #[default]
+    StandardVmm,
+    /// Native VMM profile entry point (currently uses the compiled VMM filter;
+    /// kept distinct so future engine-specific tightening does not alter callers).
+    NativeVmm,
+}
+
+/// Engine-agnostic isolation requirements supplied to [`Jailer`] before spawning a shim.
+///
+/// The jailer never inspects `VmmKind`; the VMM layer translates an engine into
+/// this value once before staging and sandbox construction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ShimRuntimePolicy {
+    /// Filename prefix of companion libraries staged and exposed beside the shim
+    /// (for example `Some("libkrunfw.")`). When `None`, no companion libraries are
+    /// scanned, staged, or added to `LD_LIBRARY_PATH`.
+    pub companion_lib_prefix: Option<&'static str>,
+    /// Host environment variables forwarded into the sandbox when set to `"1"`.
+    pub forwarded_env_vars: &'static [&'static str],
+    /// Seccomp profile selected for the shim process on Linux.
+    pub seccomp_profile: SeccompProfile,
+}
+
 /// Pre-staged shim outcome passed into [`Jailer`] when staging ran off-thread.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum StagedShim {
@@ -492,6 +519,8 @@ pub struct Jailer<S: Sandbox> {
     pub(crate) additional_path_access: Vec<PathAccess>,
     /// Whether the shim runs a network backend and needs its AF_UNIX endpoints.
     pub(crate) network_backend_enabled: bool,
+    /// Engine-agnostic shim staging, env forwarding, and seccomp requirements.
+    pub(crate) runtime_policy: ShimRuntimePolicy,
 }
 
 impl<S: Sandbox> Jail for Jailer<S> {
@@ -605,7 +634,11 @@ impl<S: Sandbox> Jailer<S> {
                         staged_ok = true;
                     }
                     StagedShim::Fallback => {}
-                    StagedShim::Unstaged => match shim_cache::stage_shim(binary, &cache_dir) {
+                    StagedShim::Unstaged => match shim_cache::stage_shim_with_prefix(
+                        binary,
+                        &cache_dir,
+                        self.runtime_policy.companion_lib_prefix,
+                    ) {
                         Ok(staged) => {
                             effective_binary = staged;
                             staged_ok = true;
@@ -654,7 +687,12 @@ impl<S: Sandbox> Jailer<S> {
             // layout points outside effective_dir/original_dir; grant read-only
             // single-file access to each resolved target without exposing sibling files.
             if !staged_ok {
-                for file in shim_cache::resolve_runtime_files(&effective_binary).files {
+                for file in shim_cache::resolve_runtime_files_with_prefix(
+                    &effective_binary,
+                    self.runtime_policy.companion_lib_prefix,
+                )
+                .files
+                {
                     let inside_granted_dir = original_dir
                         .is_some_and(|dir| file.canonical_source.starts_with(dir))
                         || effective_dir
@@ -875,6 +913,7 @@ impl<S: Sandbox> Jailer<S> {
             sandbox_profile: self.security.sandbox_profile.as_deref(),
             shim_cache_dir: None,
             detached: self.detach,
+            runtime_policy: self.runtime_policy,
         }
     }
 
@@ -1198,6 +1237,7 @@ mod tests {
                 sandbox_profile: None,
                 shim_cache_dir: None,
                 detached: true,
+                runtime_policy: ShimRuntimePolicy::default(),
             };
             let mut cmd = std::process::Command::new("/usr/bin/cat");
             cmd.arg(&bundle);

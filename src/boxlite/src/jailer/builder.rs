@@ -2,6 +2,7 @@
 
 use super::Jailer;
 use super::PathAccess;
+use super::ShimRuntimePolicy;
 use super::StagedShim;
 use super::sandbox::{PlatformSandbox, Sandbox};
 use crate::runtime::advanced_options::{ResourceLimits, SecurityOptions};
@@ -37,6 +38,7 @@ pub struct JailerBuilder {
     detach: bool,
     additional_path_access: Vec<PathAccess>,
     network_backend_enabled: bool,
+    runtime_policy: ShimRuntimePolicy,
 }
 
 impl Default for JailerBuilder {
@@ -60,6 +62,7 @@ impl JailerBuilder {
             detach: false,
             additional_path_access: Vec::new(),
             network_backend_enabled: false,
+            runtime_policy: ShimRuntimePolicy::default(),
         }
     }
 
@@ -82,6 +85,12 @@ impl JailerBuilder {
 
     pub(crate) fn with_staged_shim(mut self, staged_shim: StagedShim) -> Self {
         self.staged_shim = staged_shim;
+        self
+    }
+
+    /// Set engine-agnostic shim staging, env forwarding, and seccomp requirements.
+    pub fn with_runtime_policy(mut self, policy: ShimRuntimePolicy) -> Self {
+        self.runtime_policy = policy;
         self
     }
 
@@ -376,6 +385,7 @@ impl JailerBuilder {
             detach: self.detach,
             additional_path_access: self.additional_path_access,
             network_backend_enabled: self.network_backend_enabled,
+            runtime_policy: self.runtime_policy,
         })
     }
 }

@@ -49,9 +49,8 @@ fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> 
             initrd: None,
             env: Vec::new(),
         },
-        network_backend_spec: None,
+        network: crate::vmm::InstanceNetwork::Disabled,
         network_backend_endpoint: None,
-        disable_network: true,
         home_dir: PathBuf::from("/tmp/home"),
         console_output: None,
         exit_file: PathBuf::from("/tmp/exit"),
@@ -154,16 +153,25 @@ fn vm_contract_stop_distinguishes_reused_pid_from_exit_before_signal() {
 
 #[test]
 fn vm_contract_boot_inputs_survive_the_shim_boundary() {
-    use crate::vmm::NetworkIntent;
+    use crate::vmm::{InstanceNetwork, ResolvedNetwork};
     let mut spec = make_test_spec(None, "rootfs".into());
-    assert!(matches!(spec.network(), NetworkIntent::Disabled));
-    spec.disable_network = false;
-    assert!(matches!(spec.network(), NetworkIntent::Default));
-    spec.network_backend_spec =
-        Some(serde_json::from_str(r#"{"socket_path":"net.sock"}"#).unwrap());
-    assert!(
-        matches!(spec.network(), NetworkIntent::Enabled(backend) if backend.socket_path == std::path::Path::new("net.sock"))
-    );
+    assert!(matches!(
+        spec.resolved_network().unwrap(),
+        ResolvedNetwork::Disabled
+    ));
+    spec.network = InstanceNetwork::EngineDefault;
+    assert!(matches!(
+        spec.resolved_network().unwrap(),
+        ResolvedNetwork::EngineDefault
+    ));
+    let backend: crate::net::NetworkBackendSpec =
+        serde_json::from_str(r#"{"socket_path":"net.sock"}"#).unwrap();
+    spec.network = InstanceNetwork::Backend(backend);
+    assert!(matches!(
+        spec.network.backend_spec(),
+        Some(backend) if backend.socket_path == std::path::Path::new("net.sock")
+    ));
+    assert!(spec.resolved_network().is_err());
     spec.hotplug_mib = 512;
     spec.volume_access.push(crate::jailer::PathAccess {
         path: "private".into(),
@@ -174,6 +182,10 @@ fn vm_contract_boot_inputs_survive_the_shim_boundary() {
         connection_type: crate::net::ConnectionType::UnixStream,
         mac_address: [0; 6],
     });
+    assert!(matches!(
+        spec.resolved_network().unwrap(),
+        ResolvedNetwork::Endpoint(_)
+    ));
     let config = build_serializable_config(
         spec.engine,
         &BoxID::parse(&spec.box_id).unwrap(),
@@ -184,9 +196,10 @@ fn vm_contract_boot_inputs_survive_the_shim_boundary() {
     let mut json = serde_json::to_value(config).unwrap();
     assert!(json.get("volume_access").is_none());
     assert!(json.get("network_backend_endpoint").is_none());
+    assert!(json.get("disable_network").is_none());
     let decoded: InstanceSpec = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(decoded.hotplug_mib, 512);
-    assert!(matches!(decoded.network(), NetworkIntent::Enabled(_)));
+    assert!(decoded.network.backend_spec().is_some());
     json.as_object_mut().unwrap().remove("hotplug_mib");
     assert_eq!(
         serde_json::from_value::<InstanceSpec>(json)
@@ -233,6 +246,25 @@ fn vm_contract_capabilities_describe_wired_operations() {
         VmHandle::engine_capabilities(VmmKind::Firecracker),
         EngineCapabilities::default()
     );
+}
+
+#[test]
+fn vm_contract_shim_runtime_policy_isolates_engine_requirements() {
+    use crate::jailer::SeccompProfile;
+
+    let krun = VmHandle::shim_runtime_policy(VmmKind::Libkrun);
+    assert_eq!(krun.companion_lib_prefix, Some("libkrunfw."));
+    assert_eq!(krun.forwarded_env_vars, &["KRUN_USE_THP"]);
+    assert_eq!(krun.seccomp_profile, SeccompProfile::StandardVmm);
+
+    let native = VmHandle::shim_runtime_policy(VmmKind::Native);
+    assert_eq!(native.companion_lib_prefix, None);
+    assert!(native.forwarded_env_vars.is_empty());
+    assert_eq!(native.seccomp_profile, SeccompProfile::NativeVmm);
+
+    let fc = VmHandle::shim_runtime_policy(VmmKind::Firecracker);
+    assert_eq!(fc.companion_lib_prefix, None);
+    assert!(fc.forwarded_env_vars.is_empty());
 }
 
 #[test]

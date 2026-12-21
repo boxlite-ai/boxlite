@@ -638,8 +638,12 @@ impl PrebuiltRuntime {
                 // Clean up tarball before listing
                 fs::remove_file(&tarball_path).ok();
 
-                // Create unversioned symlinks for build-time linking
-                self.create_library_symlinks();
+                // Create unversioned symlinks for build-time libkrun linking when enabled.
+                if std::env::var_os("CARGO_FEATURE_KRUN").is_some()
+                    || std::env::var_os("CARGO_FEATURE_KRUNFW").is_some()
+                {
+                    self.create_library_symlinks();
+                }
 
                 let files = match self.write_file_manifest() {
                     Ok(files) => files,
@@ -1266,8 +1270,11 @@ fn main() {
     // When linked into integration test binaries (src/boxlite/tests/), std
     // symbols conflict; --allow-multiple-definition lets the linker pick one.
     // The shim binary needs the same flag — emitted from src/shim/build.rs.
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_KRUN");
     #[cfg(target_os = "linux")]
-    println!("cargo:rustc-link-arg-tests=-Wl,--allow-multiple-definition");
+    if std::env::var_os("CARGO_FEATURE_KRUN").is_some() {
+        println!("cargo:rustc-link-arg-tests=-Wl,--allow-multiple-definition");
+    }
 
     // Expose the runtime directory to downstream crates (e.g., Python SDK)
     println!("cargo:runtime_dir={}", runtime_dir.display());

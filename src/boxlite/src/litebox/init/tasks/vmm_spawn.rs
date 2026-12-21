@@ -117,8 +117,8 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let ready_listener = bind_ready_listener(&instance_spec.ready_transport)
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
         let ca_cert_pem = instance_spec
-            .network_backend_spec
-            .as_ref()
+            .network
+            .backend_spec()
             .and_then(|s| s.ca_cert_pem.clone());
         let vm = spawn_vm(&box_id, instance_spec, &inputs)
             .await
@@ -309,6 +309,11 @@ async fn build_config(
     let network_backend =
         build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
+    let network = match (&options.network, network_backend_spec) {
+        (NetworkSpec::Disabled, _) => crate::vmm::InstanceNetwork::Disabled,
+        (_, Some(spec)) => crate::vmm::InstanceNetwork::Backend(spec),
+        (_, None) => crate::vmm::InstanceNetwork::EngineDefault,
+    };
 
     // Assemble VMM instance spec
     let instance_spec = InstanceSpec {
@@ -330,9 +335,8 @@ async fn build_config(
         transport: transport.clone(),
         ready_transport: ready_transport.clone(),
         guest_rootfs,
-        network_backend_spec,
+        network,
         network_backend_endpoint: None,
-        disable_network: matches!(options.network, NetworkSpec::Disabled),
         home_dir: runtime.layout.home_dir().to_path_buf(),
         // Diagnostic files in box_dir (preserved on crash)
         console_output: Some(layout.console_output_path()),

@@ -138,11 +138,16 @@ mod tests {
         .unwrap();
         symlink("libkrunfw.5.dylib", &runtime_fw_alias).unwrap();
 
+        let fw_policy = crate::jailer::ShimRuntimePolicy {
+            companion_lib_prefix: Some("libkrunfw."),
+            ..Default::default()
+        };
         let layout = test_layout(home.path().join("boxes/test-box"));
         let staging_err_jail = JailerBuilder::new()
             .with_box_id("test-box")
             .with_layout(layout)
             .with_shim_cache_dir(&runtime_shim)
+            .with_runtime_policy(fw_policy)
             .with_jailer_enabled(true)
             .build_with(RecordingSandbox::default())
             .unwrap();
@@ -150,6 +155,7 @@ mod tests {
         let no_cache_jail = JailerBuilder::new()
             .with_box_id("test-box-no-cache")
             .with_layout(no_cache_layout)
+            .with_runtime_policy(fw_policy)
             .with_jailer_enabled(true)
             .build_with(RecordingSandbox::default())
             .unwrap();
@@ -275,6 +281,10 @@ mod tests {
             .with_layout(layout)
             .with_shim_cache_dir(&cache)
             .with_staged_shim(StagedShim::Fallback)
+            .with_runtime_policy(crate::jailer::ShimRuntimePolicy {
+                companion_lib_prefix: Some("libkrunfw."),
+                ..Default::default()
+            })
             .with_jailer_enabled(true)
             .build_with(RecordingSandbox::default())
             .unwrap();

@@ -27,6 +27,7 @@ fn mount_plan(root: &Path, paths: &[(&str, bool)]) -> Vec<(std::path::PathBuf, b
         sandbox_profile: None,
         shim_cache_dir: None,
         detached: false,
+        runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
     })
     .into_iter()
     .map(|pa| (pa.path.strip_prefix(root).unwrap().to_owned(), pa.writable))
@@ -194,6 +195,7 @@ fn apply_readonly_parent_suppresses_writable_child_in_bwrap() {
         sandbox_profile: None,
         shim_cache_dir: None,
         detached: true,
+        runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
     };
 
     let mut cmd = Command::new("/bin/sh");
@@ -233,6 +235,7 @@ fn apply_skips_network_binds_when_network_disabled() {
         sandbox_profile: None,
         shim_cache_dir: None,
         detached: true,
+        runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
     };
 
     let cmd = Command::new("/bin/true");
@@ -264,6 +267,7 @@ fn apply_binds_existing_network_paths_when_network_enabled() {
         sandbox_profile: None,
         shim_cache_dir: None,
         detached: true,
+        runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
     };
 
     let cmd = Command::new("/bin/true");
@@ -317,6 +321,7 @@ fn bind_mounts_resolved_matches_expected_mounts() {
         sandbox_profile: None,
         shim_cache_dir: None,
         detached: false,
+        runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
     };
 
     let paths: Vec<_> = ctx.writable_paths().chain(ctx.readonly_paths()).collect();
@@ -366,6 +371,7 @@ fn build_bwrap_command_binds_valid_symlink_and_nonexistent_paths() {
         sandbox_profile: None,
         shim_cache_dir: None,
         detached: false,
+        runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
     };
 
     let cmd = Command::new("/bin/true");

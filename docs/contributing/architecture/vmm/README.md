@@ -156,10 +156,22 @@ for guest shutdown. If the engine accepts Stop, the shim allows up to five
 more seconds for exit before re-raising SIGTERM. The host and parent watchdog
 keep their own deadlines.
 
-### Boot options and device controls
+### Boot options, sandbox isolation, and device controls
 
-`InstanceSpec::network()` distinguishes a configured backend, explicit disable
-and default selection. `hotplug_mib` requests extra boot capacity in MiB and
+`InstanceSpec.network` (`InstanceNetwork::{Disabled, Backend, EngineDefault}`)
+replaces the legacy `disable_network` flag with an engine-neutral contract;
+both `krun` and `native` resolve it through `InstanceSpec::resolved_network()`.
+`VmHandle::shim_runtime_policy(kind)` is the single translation point from
+`VmmKind` into `jailer::ShimRuntimePolicy` (`companion_lib_prefix`,
+`forwarded_env_vars`, and `seccomp_profile`), so `shim_cache`, Bubblewrap,
+Seatbelt, and seccomp stay engine-agnostic: `Libkrun` stages and binds
+`libkrunfw.*`, sets `LD_LIBRARY_PATH`, and forwards `KRUN_USE_THP=1`, while
+`Native` omits all three. `boxlite-shim` exposes optional `krun` and `native`
+Cargo features (both enabled by default alongside `gvproxy`) so pure-Native
+builds (`--no-default-features --features native`) omit libkrun linking and
+linker workarounds.
+
+`hotplug_mib` requests extra boot capacity in MiB and
 defaults to zero. `VmHandle::start` rejects nonzero requests until the
 engines support them. Runtime memory targets are absolute MiB totals.
 Missing observations remain unknown. Static capabilities guide preparation.

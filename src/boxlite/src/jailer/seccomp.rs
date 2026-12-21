@@ -234,19 +234,29 @@ fn install_filter(
 // VMM filter application (Linux only)
 // ============================================================================
 
-/// Apply VMM seccomp filter to all threads (TSYNC).
-///
-/// The VMM filter covers both libkrun and Go runtime (gvproxy) syscalls.
-/// TSYNC ensures all existing threads receive the filter; new threads
-/// created after this call inherit it automatically via clone().
+/// Apply VMM seccomp filter to all threads (TSYNC) using the default profile.
 #[cfg(target_os = "linux")]
 pub fn apply_vmm_filter(box_id: &str) -> crate::BoxliteResult<()> {
+    apply_vmm_filter_for(box_id, crate::jailer::SeccompProfile::StandardVmm)
+}
+
+/// Apply the selected VMM seccomp filter profile to all threads (TSYNC).
+#[cfg(target_os = "linux")]
+pub fn apply_vmm_filter_for(
+    box_id: &str,
+    profile: crate::jailer::SeccompProfile,
+) -> crate::BoxliteResult<()> {
     use crate::jailer::error::{IsolationError, JailerError};
 
     let filters = load_filters(box_id)?;
+    let role = match profile {
+        crate::jailer::SeccompProfile::StandardVmm | crate::jailer::SeccompProfile::NativeVmm => {
+            SeccompRole::Vmm
+        }
+    };
 
-    let vmm_filter = get_filter(&filters, SeccompRole::Vmm).ok_or_else(|| {
-        tracing::error!(box_id = %box_id, "VMM filter not found in compiled filters");
+    let vmm_filter = get_filter(&filters, role).ok_or_else(|| {
+        tracing::error!(box_id = %box_id, ?profile, "VMM filter not found in compiled filters");
         BoxliteError::from(JailerError::Isolation(IsolationError::Seccomp(
             "Missing vmm filter".to_string(),
         )))
@@ -254,6 +264,7 @@ pub fn apply_vmm_filter(box_id: &str) -> crate::BoxliteResult<()> {
 
     tracing::debug!(
         box_id = %box_id,
+        ?profile,
         bpf_instructions = vmm_filter.len(),
         "Applying VMM seccomp filter to all threads (TSYNC)"
     );

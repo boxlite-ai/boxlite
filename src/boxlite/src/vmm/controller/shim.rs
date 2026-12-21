@@ -651,9 +651,8 @@ fn build_serializable_config(
         transport: config.transport.clone(),
         ready_transport: config.ready_transport.clone(),
         guest_rootfs: config.guest_rootfs.clone(),
-        network_backend_spec: config.network_backend_spec.clone(),
+        network: config.network.clone(),
         network_backend_endpoint: None,
-        disable_network: config.disable_network,
         home_dir: config.home_dir.clone(),
         console_output: config.console_output.clone(),
         exit_file: config.exit_file.clone(),
@@ -778,13 +777,18 @@ impl ShimController {
         // Measure subprocess spawn time
         let shim_spawn_start = Instant::now();
         let shim_cache_dir = FilesystemLayout::shims_dir_for(&config.home_dir);
+        let runtime_policy = VmHandle::shim_runtime_policy(self.engine_type);
         // Reuse an already-staged shim directly on the caller; only cold misses
         // enter `spawn_blocking` via singleflight. Keep `cmd.spawn()` on the
         // caller thread so Linux `--die-with-parent` isn't tied to a transient
         // blocking-pool thread and cancelled starts cannot spawn orphaned shims.
         let staged_shim = if self.options.advanced.security.jailer_enabled {
-            match crate::jailer::shim_cache::stage_shim_async(&self.binary_path, &shim_cache_dir)
-                .await
+            match crate::jailer::shim_cache::stage_shim_async_with_prefix(
+                &self.binary_path,
+                &shim_cache_dir,
+                runtime_policy.companion_lib_prefix,
+            )
+            .await
             {
                 Ok(staged) => crate::jailer::StagedShim::Staged(staged),
                 Err(err @ BoxliteError::Engine(_)) => return Err(err),
@@ -804,6 +808,7 @@ impl ShimController {
         )
         .with_shim_cache_dir(shim_cache_dir)
         .with_staged_shim(staged_shim)
+        .with_runtime_policy(runtime_policy)
         .with_nested_virtualization(config.nested_virtualization)
         .with_volume_access(config.volume_access.clone())
         .with_extra_ro_paths(collect_extra_ro_paths(config));

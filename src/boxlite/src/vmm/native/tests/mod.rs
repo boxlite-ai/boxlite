@@ -108,9 +108,8 @@ impl TestBox {
                 initrd: None,
                 env: Vec::new(),
             },
-            network_backend_spec: None,
+            network: crate::vmm::InstanceNetwork::Disabled,
             network_backend_endpoint: None,
-            disable_network: true,
             home_dir: self.home.path().to_path_buf(),
             console_output: Some(self.layout.console_output_path()),
             exit_file: self.layout.exit_file_path(),
@@ -341,6 +340,9 @@ fn shares_network_and_the_agent_bridge_reach_the_vm_config() {
     let mut spec = runtime_like_spec(&test_box, Some(kernel));
     spec.fs_shares
         .add("readonly", PathBuf::from("/read-only"), true);
+    spec.network = crate::vmm::InstanceNetwork::Backend(
+        serde_json::from_str(r#"{"socket_path":"/sockets/net.sock"}"#).unwrap(),
+    );
     spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
         path: PathBuf::from("/sockets/net.sock"),
         connection_type: crate::net::ConnectionType::UnixStream,
@@ -378,6 +380,9 @@ fn shares_network_and_the_agent_bridge_reach_the_vm_config() {
     assert_eq!(network.path, PathBuf::from("/sockets/net.sock"));
     assert!(config.virtio_console);
 
+    spec.network = crate::vmm::InstanceNetwork::Backend(
+        serde_json::from_str(r#"{"socket_path":"/sockets/net.sock"}"#).unwrap(),
+    );
     spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
         path: PathBuf::from("/sockets/net.sock"),
         connection_type: crate::net::ConnectionType::UnixDgram,

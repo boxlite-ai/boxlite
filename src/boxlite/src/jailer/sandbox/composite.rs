@@ -158,6 +158,7 @@ mod tests {
             sandbox_profile: None,
             shim_cache_dir: None,
             detached: false,
+            runtime_policy: crate::jailer::ShimRuntimePolicy::default(),
         }
     }
 

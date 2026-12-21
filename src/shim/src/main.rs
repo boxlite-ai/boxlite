@@ -9,7 +9,7 @@
 //! ## Network Backend
 //!
 //! The shim stands up the network backend (gvproxy) from the network provisioning
-//! spec (`network_backend_spec`) if present.
+//! spec (`network`) if present.
 //! This ensures networking survives detach operations - the gvproxy lives in the
 //! shim subprocess, not the main boxlite process.
 
@@ -151,7 +151,7 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
     // gvproxy provides virtio-net (eth0) to the guest - required even without port mappings.
     // The gvproxy instance is leaked intentionally - it must live for the entire
     // duration of the VM. When the shim process exits, OS cleans up all resources.
-    if let Some(ref spec) = config.network_backend_spec {
+    if let Some(spec) = config.network.backend_spec() {
         let (gvproxy, endpoint) = GvproxyInstance::from_config(spec)?;
         config.network_backend_endpoint = Some(endpoint);
         timing("gvproxy created");
@@ -167,14 +167,15 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
 
         if config.security.jailer_enabled
             && config.security.seccomp_enabled
-            && config.network_backend_spec.is_none()
+            && config.network.backend_spec().is_none()
         {
             tracing::info!(
                 box_id = %config.box_id,
                 "Applying VMM seccomp filter (TSYNC)"
             );
 
-            seccomp::apply_vmm_filter(&config.box_id)?;
+            let profile = vmm::VmHandle::shim_runtime_policy(config.engine).seccomp_profile;
+            seccomp::apply_vmm_filter_for(&config.box_id, profile)?;
 
             tracing::info!(
                 box_id = %config.box_id,

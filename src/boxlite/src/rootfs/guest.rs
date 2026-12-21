@@ -734,11 +734,11 @@ fn stage_tree(rootfs: &Path, artifacts: &GuestArtifacts) -> BoxliteResult<()> {
     // mke2fs dispatches on argv[0], so a byte-identical copy is the alias.
     copy_artifact(artifacts.mke2fs().path(), &bin.join("mkfs.ext4"))?;
 
-    // The rootfs is attached read-only, so every directory that is created at
-    // boot must already exist:
-    // - `/tmp`, `/var/tmp`, `/run` — tmpfs mount points the guest mounts itself.
-    // - `/dev`, `/proc`, `/sys` — mount points libkrun's init.krun mkdirs before
-    //   mounting devtmpfs/proc/sysfs (init.c mount_filesystems).
+    // The rootfs is attached read-only, so every mount-point directory needed
+    // at boot by any VMM engine (`boxlite-guest` PID 1 on Native, `init.krun`
+    // on libkrun) must already exist:
+    // - `/tmp`, `/var/tmp`, `/run` — tmpfs mount points mounted by the guest.
+    // - `/dev`, `/proc`, `/sys` — kernel virtual filesystem mount points.
     for dir in ["tmp", "var/tmp", "run", "dev", "proc", "sys"] {
         std::fs::create_dir_all(rootfs.join(dir)).map_err(|e| {
             BoxliteError::Storage(format!("Failed to create mount point {dir}: {e}"))

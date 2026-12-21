@@ -3,10 +3,38 @@ use super::{InstanceSpec, VmmKind};
 use crate::rootfs::guest::Strategy;
 use std::{fs::File, io, path::PathBuf, sync::Arc, time::Duration};
 
-pub enum NetworkIntent<'a> {
+/// Engine-neutral network attachment requested for a VM instance.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceNetwork {
+    /// Leave the guest with no network interface.
+    #[default]
     Disabled,
-    Enabled(&'a crate::net::NetworkBackendSpec),
-    Default,
+    /// Provision and attach a host-managed network backend (gvproxy).
+    Backend(crate::net::NetworkBackendSpec),
+    /// Use the engine's implicit default networking when no backend is configured.
+    EngineDefault,
+}
+
+impl InstanceNetwork {
+    /// Returns the backend provisioning spec when [`Self::Backend`] is selected.
+    pub fn backend_spec(&self) -> Option<&crate::net::NetworkBackendSpec> {
+        match self {
+            Self::Backend(spec) => Some(spec),
+            Self::Disabled | Self::EngineDefault => None,
+        }
+    }
+}
+
+/// Resolved network configuration consumed by VMM adapters inside the shim.
+#[derive(Debug)]
+pub enum ResolvedNetwork<'a> {
+    /// No guest network interface; disable any implicit engine networking.
+    Disabled,
+    /// Attach the provisioned host network endpoint.
+    Endpoint(&'a crate::net::NetworkBackendEndpoint),
+    /// Use the engine's implicit default networking when supported.
+    EngineDefault,
 }
 
 impl InstanceSpec {
@@ -39,11 +67,29 @@ impl InstanceSpec {
         }
     }
 
-    pub fn network(&self) -> NetworkIntent<'_> {
-        match &self.network_backend_spec {
-            Some(spec) => NetworkIntent::Enabled(spec),
-            None if self.disable_network => NetworkIntent::Disabled,
-            None => NetworkIntent::Default,
+    /// Resolve the requested network attachment against any shim-provisioned endpoint.
+    pub fn resolved_network(&self) -> VmmResult<ResolvedNetwork<'_>> {
+        match (&self.network, &self.network_backend_endpoint) {
+            (InstanceNetwork::Disabled, None) => Ok(ResolvedNetwork::Disabled),
+            (InstanceNetwork::Disabled, Some(_)) => {
+                Err(boxlite_shared::BoxliteError::InvalidArgument(
+                    "network is disabled but a backend endpoint was provided".into(),
+                )
+                .into())
+            }
+            (InstanceNetwork::Backend(_), Some(endpoint)) => {
+                Ok(ResolvedNetwork::Endpoint(endpoint))
+            }
+            (InstanceNetwork::Backend(_), None) => {
+                Err(boxlite_shared::BoxliteError::InvalidArgument(
+                    "network backend requested without a provisioned endpoint".into(),
+                )
+                .into())
+            }
+            (InstanceNetwork::EngineDefault, Some(endpoint)) => {
+                Ok(ResolvedNetwork::Endpoint(endpoint))
+            }
+            (InstanceNetwork::EngineDefault, None) => Ok(ResolvedNetwork::EngineDefault),
         }
     }
 }
@@ -272,6 +318,29 @@ impl RunContext {
 #[path = "handle.rs"]
 mod handle;
 pub use handle::{VmHandle, VmIdentity};
+
+impl VmHandle {
+    /// Host-side isolation requirements for a shim running `kind`.
+    ///
+    /// This is the single place translating `VmmKind` into jailer policy so
+    /// sandbox and staging code stays engine-agnostic.
+    pub fn shim_runtime_policy(kind: VmmKind) -> crate::jailer::ShimRuntimePolicy {
+        use crate::jailer::{SeccompProfile, ShimRuntimePolicy};
+        match kind {
+            VmmKind::Libkrun => ShimRuntimePolicy {
+                companion_lib_prefix: Some("libkrunfw."),
+                forwarded_env_vars: &["KRUN_USE_THP"],
+                seccomp_profile: SeccompProfile::StandardVmm,
+            },
+            VmmKind::Native => ShimRuntimePolicy {
+                companion_lib_prefix: None,
+                forwarded_env_vars: &[],
+                seccomp_profile: SeccompProfile::NativeVmm,
+            },
+            VmmKind::Firecracker => ShimRuntimePolicy::default(),
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "tests/contracts.rs"]

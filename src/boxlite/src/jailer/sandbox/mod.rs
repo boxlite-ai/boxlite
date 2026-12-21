@@ -146,6 +146,8 @@ pub struct SandboxContext<'a> {
     /// launching process, so the sandbox must not tie their lifetime to it
     /// (e.g. bwrap's `--die-with-parent`).
     pub detached: bool,
+    /// Engine-agnostic shim companion library, env forwarding, and seccomp policy.
+    pub runtime_policy: super::ShimRuntimePolicy,
 }
 
 impl SandboxContext<'_> {

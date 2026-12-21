@@ -436,7 +436,13 @@ test\:integration\:vmm\:hvf: export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER := 
 test\:integration\:vmm\:hvf: _ensure-hvf
 	@cargo test -p boxlite-hypervisor --lib hvf::tests:: -- --ignored --test-threads=1
 
-# Guest crate unit tests. Linux-only (the crate does not build elsewhere) and
+# Verify pure-Native builds without `krun` or `krunfw` features.
+PHONY_TARGETS += test\:unit\:rust\:native-only
+test\:unit\:rust\:native-only:
+	@cargo check -p boxlite-shim --no-default-features --features native
+	@cargo test -p boxlite --no-default-features --features native --lib
+
+# Verify the guest crate unit tests. Linux-only (the crate does not build elsewhere) and
 # excluded from test:unit:rust because the zygote suite forks real processes.
 # nextest's process-per-test isolation is what makes the whole crate runnable:
 # several suites assert on process-global state (raw fd numbers, waitpid), so
