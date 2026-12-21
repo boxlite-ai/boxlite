@@ -12,6 +12,7 @@ import termios
 import tty
 from typing import TYPE_CHECKING, Optional
 
+from ._usage import usage
 from .simplebox import SimpleBox
 
 if TYPE_CHECKING:
@@ -99,6 +100,7 @@ class InteractiveBox(SimpleBox):
 
     # id property inherited from SimpleBox
 
+    @usage("sdk.interactivebox.open")
     async def __aenter__(self):
         """Start box and enter interactive TTY session."""
         if self._started:
@@ -169,6 +171,7 @@ class InteractiveBox(SimpleBox):
         # Shutdown box (via parent)
         return await super().__aexit__(exc_type, exc_val, exc_tb)
 
+    @usage("sdk.interactivebox.wait")
     async def wait(self):
         result = await self._execution.wait()
         if result.error_message:

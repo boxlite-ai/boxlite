@@ -1,3 +1,4 @@
+import { delegated, usage } from "./usage.js";
 import type { SocketAddress as NativeSocketAddress } from "node:net";
 /**
  * SimpleBox - Foundation for specialized container types.
@@ -54,6 +55,7 @@ type BoxLike = Omit<JsBox, "network"> & {
 };
 
 interface BoxRuntime {
+  _recordUsage?(key: string): void;
   create(options: JsBoxOptions, name?: string | null): Promise<BoxLike>;
   getOrCreate(
     options: JsBoxOptions,
@@ -629,6 +631,10 @@ export class SimpleBox {
   }
 
   protected _runtime: BoxRuntime;
+
+  protected get openFeature(): string | undefined {
+    return this.constructor === SimpleBox ? "sdk.simplebox.open" : undefined;
+  }
   protected _box: BoxLike | null = null;
   protected _boxPromise: Promise<BoxLike> | null = null;
   protected _name?: string;
@@ -769,7 +775,11 @@ export class SimpleBox {
       })();
     }
 
-    this._box = await this._boxPromise;
+    const box = await this._boxPromise;
+    if (!this._box && this.openFeature) {
+      this._runtime._recordUsage?.(this.openFeature);
+    }
+    this._box = box;
     return this._box;
   }
 
@@ -914,6 +924,7 @@ export class SimpleBox {
     env?: Record<string, string>,
     options?: ExecOptions,
   ): Promise<ExecResult>;
+  @usage("sdk.simplebox.exec")
   async exec(
     cmd: string,
     argsOrFirstArg?: string | string[],
@@ -1111,6 +1122,7 @@ export class SimpleBox {
    * console.log('Box stopped');
    * ```
    */
+  @usage("sdk.simplebox.stop")
   async stop(): Promise<void> {
     if (!this._box) {
       // Box was never created, nothing to stop
@@ -1130,6 +1142,6 @@ export class SimpleBox {
    * ```
    */
   async [Symbol.asyncDispose](): Promise<void> {
-    await this.stop();
+    await delegated(() => this.stop());
   }
 }

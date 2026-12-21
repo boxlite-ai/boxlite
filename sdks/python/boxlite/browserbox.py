@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
 from . import constants as const
+from ._usage import usage
 from .simplebox import SimpleBox
 
 if TYPE_CHECKING:
@@ -180,6 +181,7 @@ class BrowserBox(SimpleBox):
             **kwargs,
         )
 
+    @usage("sdk.browserbox.open")
     async def __aenter__(self):
         """Start the box but don't auto-start browser (lazy start via playwright_endpoint)."""
         await super().__aenter__()
@@ -496,6 +498,7 @@ while True:
     # Public API: Endpoints
     # =========================================================================
 
+    @usage("sdk.browserbox.playwright_endpoint")
     async def playwright_endpoint(self, timeout: int = 60) -> str:
         """
         Get the WebSocket endpoint for Playwright connect().
@@ -520,6 +523,7 @@ while True:
             await self._start_playwright_server(timeout)
         return f"ws://localhost:{self._host_port}/"
 
+    @usage("sdk.browserbox.endpoint")
     async def endpoint(self, timeout: int = 60) -> str:
         """
         Get the WebSocket endpoint for CDP/BiDi connections.
@@ -581,6 +585,7 @@ while True:
 
         return ws_url
 
+    @usage("sdk.browserbox.connect")
     async def connect(self, timeout: int = 60) -> Any:
         """
         Connect to the browser using Playwright.
