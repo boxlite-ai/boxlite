@@ -29,8 +29,7 @@ class Runner:
         sudo("install", "-d", "-m", "755", self.home, self.install)
 
     def start(self, env, binary):
-        # Both versions require root-owned releases at the same absolute path.
-        # systemd gives each service a private mount namespace and cgroup.
+        # The old Runner checks /opt itself. Keep mount-s3 available inside the private mount.
         values = {k: env[k] for k in (
             "BOXLITE_API_URL", "API_LOG_REQUESTS", "ENVIRONMENT", "AWS_REGION",
             "AWS_ENDPOINT_URL", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_BUCKET",
@@ -48,6 +47,7 @@ class Runner:
         log = env["BOXLITE_E2E_RUNNER_LOG"]
         Path(log).touch()
         sudo("systemd-run", "--collect", "--service-type=exec", "--unit", self.unit,
+             "-p", "TemporaryFileSystem=/opt:mode=0755", "-p", "BindReadOnlyPaths=-/opt/aws",
              "-p", f"WorkingDirectory={self.home}", "-p", f"BindPaths={self.install}:/opt/boxlite", "-p", f"EnvironmentFile={settings}",
              "-p", f"StandardOutput=append:{log}", "-p", "StandardError=inherit",
              "-p", "KillMode=mixed", "-p", "TimeoutStopSec=60", binary)

@@ -64,6 +64,7 @@ done
 
 export PYTHONPATH="$PWD/apps/e2e"
 export BOXLITE_E2E_DUAL_RUNNER=1
+export BOXLITE_E2E_RUNNER_LOG="$PWD/$state/logs/runner.log"
 .venv-e2e/bin/python -m pytest apps/e2e/cases/test_checkpoints.py -vs --tb=short \
   --timeout=300 -o timeout_func_only=true --junitxml="$state/agent-lifecycle.xml"
 .venv-e2e/bin/python -c 'from dual_runner import REPORT, verify_report; verify_report(REPORT)'

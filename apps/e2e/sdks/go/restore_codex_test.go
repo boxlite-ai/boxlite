@@ -40,7 +40,7 @@ func TestRestoredCodex(t *testing.T) {
 	if !strings.HasPrefix(agent.ID(), "codex_") || reopened.ID() != agent.ID() || reopened.Implementation() != "codex" {
 		t.Fatal("Get returned a different Codex session")
 	}
-	data, err := os.ReadFile("../../apps/infra/mdeploy/runner-codex/codex.json")
+	data, err := os.ReadFile("../../../infra/mdeploy/runner-codex/codex.json")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -21,6 +21,8 @@ class DualRunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(dual.local, "STATE", Path(tmp)):
             env = defaultdict(str, BOXLITE_E2E_RUNNER_LOG=str(Path(tmp) / "runner.log"))
             dual.Runner(dual.A, 38080, "test-key").start(env, "runner")
+            self.assertIn("TemporaryFileSystem=/opt:mode=0755", sudo.call_args.args)
+            self.assertIn("BindReadOnlyPaths=-/opt/aws", sudo.call_args.args)
             settings = Path(tmp) / "38080.env"
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertIn('BOXLITE_RUNNER_TOKEN="test-key"', settings.read_text())
