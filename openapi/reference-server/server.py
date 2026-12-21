@@ -1369,7 +1369,11 @@ async def _run_attach_session(
                         async with send_lock:
                             await websocket.close(code=1008, reason="read-only attach")
                     break
-                if active.stdin is not None and raw_bytes:
+                if not raw_bytes:
+                    continue
+                if active.stdin is None:
+                    await send_error("stdin is not available on this execution", code="stdin_unavailable")
+                else:
                     try:
                         await active.stdin.send_input(raw_bytes)
                     except Exception as err:
@@ -1470,7 +1474,11 @@ async def attach_execution(
 
     active.attached = True
     try:
-        if active.output_queue is None and not active.done_event.is_set():
+        # The output queue is built once per execution; a writable attach that finds no
+        # stdin handle (an earlier attach closed it) re-acquires it while keeping queued output.
+        needs_streams = active.output_queue is None
+        needs_stdin = allow_stdin and active.stdin is None
+        if (needs_streams or needs_stdin) and not active.done_event.is_set():
             try:
                 box_handle = await get_box_or_404(box_id)
                 attached_exec = await box_handle.executions().attach(exec_id, stdin=allow_stdin)
@@ -1489,9 +1497,11 @@ async def attach_execution(
             active.the_execution = attached_exec
             active.stdout = _take_optional_stream(attached_exec.stdout)
             active.stderr = _take_optional_stream(attached_exec.stderr)
-            active.stdin = _take_optional_stream(attached_exec.stdin) if allow_stdin else None
-            active.output_queue = asyncio.Queue()
-            active.done_event = asyncio.Event()
+            # Read-only is enforced per WebSocket session; the handle stays for later attaches.
+            active.stdin = _take_optional_stream(attached_exec.stdin)
+            if needs_streams:
+                active.output_queue = asyncio.Queue()
+                active.done_event = asyncio.Event()
             active.watcher_task = asyncio.create_task(watch_execution(active))
 
         await websocket.accept()
