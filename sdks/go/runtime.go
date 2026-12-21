@@ -20,7 +20,7 @@ import (
 	"unsafe"
 )
 
-// SetTelemetryEnabled controls local usage reporting for this process.
+// SetTelemetryEnabled controls client usage reporting for this process.
 // A disabled home preference takes precedence over enabling the process.
 func SetTelemetryEnabled(enabled bool) {
 	C.boxlite_set_telemetry_enabled(boolToCInt(enabled))

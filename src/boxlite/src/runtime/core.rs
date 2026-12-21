@@ -529,6 +529,11 @@ impl BoxliteRuntime {
     /// Remove a box completely by ID or name.
     pub async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
         self.backend.remove(id_or_name, force).await?;
+        if self.usage.remote()
+            && let Some(id) = crate::BoxID::parse(id_or_name)
+        {
+            self.usage.trace(Kind::Remove, &id, true, None);
+        }
         self.usage.count(if force {
             &["box.delete", "opt.delete.force"]
         } else {

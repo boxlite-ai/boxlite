@@ -65,11 +65,17 @@ impl Origin {
             // call while the first uploader is starting. Expire a failed
             // launch without consuming its POST slot.
             let lease = match task {
+                Due::First(_) if schedule.unclaimed(&self.context, endpoint) => {
+                    format!("first-{:?}", self.context.sdk)
+                }
                 Due::First(active) => format!("first-{:?}", active.context.sdk),
                 Due::Periodic => "periodic".into(),
             };
             let lease = state.root.join(lease);
-            if state::read::<i64>(&lease)?.is_none_or(|last| now.timestamp() - last >= 10) {
+            if state::read::<i64>(&lease)?.is_none_or(|last| {
+                last.div_euclid(86400) != now.timestamp().div_euclid(86400)
+                    || now.timestamp() - last >= 10
+            }) {
                 state::save(&lease, &now.timestamp())?;
                 drop(state);
                 launcher::launch(&self.home)?;

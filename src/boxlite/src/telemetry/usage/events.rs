@@ -56,17 +56,23 @@ impl State {
             return Ok(());
         }
         let dir = self.day_dir(endpoint, event.timestamp.date_naive());
-        fs::create_dir_all(&dir)?;
         let mut line = serde_json::to_vec(&Trace {
             context: context.clone(),
             event,
         })?;
         line.push(b'\n');
         let path = dir.join("active.jsonl");
-        let mut file = state::open_private(&path)?;
-        if file.metadata()?.len() + line.len() as u64 > LOCAL_LIMIT {
-            return Err(io::Error::other("daily trace budget exhausted"));
+        let current = if path.try_exists()? {
+            path.symlink_metadata()?.len()
+        } else {
+            0
+        };
+        if current + line.len() as u64 > LOCAL_LIMIT {
+            return self.exhausted();
         }
+        self.reserve_append(current, line.len() as u64 + 1)?;
+        fs::create_dir_all(&dir)?;
+        let mut file = state::open_private(&path)?;
         use std::io::{Read, Seek, SeekFrom};
         if file.metadata()?.len() > 0 {
             file.seek(SeekFrom::End(-1))?;

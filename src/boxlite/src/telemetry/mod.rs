@@ -21,7 +21,7 @@ use usage::Usage;
 use uuid::Uuid;
 static PROCESS: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(true).0);
 
-/// Enable or disable local Box telemetry for this process, including existing
+/// Enable or disable client usage reporting for this process, including existing
 /// runtimes. A disabled home preference still takes precedence. Call before
 /// creating a runtime to opt out for the entire process.
 pub fn set_telemetry_enabled(enabled: bool) {

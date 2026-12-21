@@ -77,9 +77,13 @@ impl State {
                     });
                 }
                 Err(fs::TryLockError::WouldBlock)
-                    if start.elapsed() < Duration::from_millis(50) =>
+                    if start.elapsed() < Duration::from_millis(250) =>
                 {
                     std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let _ = open_private(&root.join("dropped"));
+                    return Err(io::Error::other("telemetry state busy"));
                 }
                 Err(e) => return Err(e.into()),
             }

@@ -92,7 +92,7 @@ pub struct BoxliteImageRegistry {
     pub bearer_token: *const c_char,
 }
 
-/// Control local usage reporting for this process. Zero disables reporting.
+/// Control client usage reporting for this process. Zero disables reporting.
 /// A nonzero value enables it only where the home preference permits it.
 #[unsafe(no_mangle)]
 pub extern "C" fn boxlite_set_telemetry_enabled(enabled: c_int) {
