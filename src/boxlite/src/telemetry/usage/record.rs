@@ -66,9 +66,9 @@ impl Origin {
             // launch without consuming its POST slot.
             let lease = match task {
                 Due::First(_) if schedule.unclaimed(&self.context, endpoint) => {
-                    format!("first-{:?}", self.context.sdk)
+                    self.context.first_lease()
                 }
-                Due::First(active) => format!("first-{:?}", active.context.sdk),
+                Due::First(active) => active.context.first_lease(),
                 Due::Periodic => "periodic".into(),
             };
             let lease = state.root.join(lease);
