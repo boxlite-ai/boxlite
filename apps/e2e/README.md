@@ -656,8 +656,51 @@ check when the runner is remote.
 | `test_reattach_live_execution` | The first WebSocket closes while the command waits. A new SDK attachment receives the subsequent output and exit status. |
 | `test_checkpoint_inventory_tracks_archive` | The SDK lists a ready archive exactly once and omits it after removal. The separate restore test verifies the contents of a copy. |
 
-The saved SSH listener test needs OpenSSH and ssh-keygen. It uses an SDK
-forwarder on loopback, so the CLI forwarding case can run independently.
+The CLI cases use the same organization as the REST fixture. Set
+`BOXLITE_E2E_CLI` to the absolute path of the CLI if it is outside PATH.
+Login and logout run in a temporary credential home. The App initialization
+case needs `BOXLITE_E2E_APP`, the name of a readable test App on dev.
+It writes a temporary project without creating or deploying an App.
+
+The dev workflow builds the Go and Rust Box drivers alongside the domain clients.
+Run it against an isolated dev profile with API-key authentication.
+
+```bash
+BOXLITE_DEPS_STUB=1 make build:e2e:drivers SETUP_DONE=1
+BOXLITE_E2E_GO_BOX=1 BOXLITE_E2E_RUST_EXISTS=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 make test:rest:e2e AUTH=api-key FILTER='test_go_box_api or test_rust_box_exists or test_sdk_execution_inventory or test_checkpoint_inventory'
+```
+
+The Go driver checks command output, nonzero exits, interrupted uploads
+and byte-for-byte recovery of a streamed tar member. The Python fixture
+owns Box creation and cleanup. Stage runs omit both native Box drivers.
+
+The Rust driver calls `BoxliteRuntime::exists` by ID and name while a Box
+is running, stopped and deleted. The SDK accepts both 200 and 204 for
+an existing Box. Keep the separate HTTP assertion for the required 204.
+
+The Python SDK inventory test recovers live and completed executions.
+It checks the original output reader and the recovered exit code while
+a second session stays live. The checkpoint inventory test compares
+archive sizes and checks that deleting the source preserves the archive.
+
+The fractional CPU check compares the requested quota with the REST
+response after a restart and the guest's visible processor count.
+Host cgroup enforcement requires the separate local acceptance test.
+CodeBox uses its Python image because it invokes `/usr/local/bin/python`.
+A ready disk checkpoint verifies capture. Restoring a copy also requires
+the source's mounted agent bundle on the destination Runner.
+
+The SSH cases need OpenSSH and ssh-keygen. They generate temporary keys,
+configure a listener and check the saved host identity after re-enabling it.
+CLI controls are checked against SDK status. Both the default launcher
+and an explicit ProxyCommand must return guest output and exit code 7.
+
+On Ubuntu dev CI, `BOXLITE_E2E_SSH_INSTALL=1` enables the alias login test.
+It uses libnss-wrapper to give the installer and OpenSSH the same temporary
+account home. The test checks that the alias works and a handwritten Host
+entry survives. Without the wrapper, the separate rejection case checks
+that a mismatched HOME fails before writing SSH configuration.
+
 The domain claim test reuses the dedicated, already held
 `BOXLITE_E2E_DOMAIN`. It checks ownership and the platform suffix before
 repeating the claim. Never supply a customer hostname.

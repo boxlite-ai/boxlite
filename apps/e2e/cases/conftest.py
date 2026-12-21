@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sys
 import time
 import uuid
@@ -361,3 +362,11 @@ async def wait_until_unlisted(
 
 def stdout_line_count(s: str) -> int:
     return len([ln for ln in s.splitlines() if ln])
+
+
+@pytest.fixture(scope="module")
+def cli():
+    binary = os.environ.get("BOXLITE_E2E_CLI", shutil.which("boxlite"))
+    if not binary or not Path(binary).is_file():
+        pytest.skip(f"boxlite CLI not found at {binary!r}")
+    return binary

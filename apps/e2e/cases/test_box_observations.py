@@ -2,7 +2,11 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import uuid
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from conftest import drain, e2e_box_name, wait_for_box_state, wait_until_unlisted
@@ -136,3 +140,65 @@ async def test_live_execution_inventory_and_status(rt, image, e2e_auth):
         assert (await rt.get_info(box.id)).state.status == "stopped"
     finally:
         await rt.remove(box.id, force=True)
+
+
+@pytest.mark.skipif(
+    os.environ.get("BOXLITE_E2E_RUST_EXISTS") != "1",
+    reason="Rust Box driver is built on dev only",
+)
+async def test_rust_box_exists_tracks_both_identifiers(rt, image, e2e_auth):
+    if e2e_auth.auth != "api-key":
+        pytest.skip("Rust driver requires API-key authentication")
+    driver = Path(__file__).resolve().parents[3] / "target/debug/exists-rust"
+    assert driver.is_file(), "Build the Rust driver with make build:e2e:drivers"
+    name = e2e_box_name()
+
+    def exists(box_id):
+        result = subprocess.run(
+            [str(driver), box_id, name],
+            env={**os.environ, **e2e_auth.api_key_sdk_env()},
+            timeout=30, capture_output=True, check=True,
+        )
+        return json.loads(result.stdout)
+
+    box = await rt.create(boxlite.BoxOptions(image=image, auto_remove=False), name=name)
+    try:
+        assert exists(box.id) == {"id": True, "name": True}
+        await box.stop()
+        await wait_for_box_state(rt, box.id, "stopped")
+        assert exists(box.id) == {"id": True, "name": True}
+        assert (await rt.get_info(box.id)).state.status == "stopped"
+    finally:
+        await rt.remove(box.id, force=True)
+    assert not await wait_until_unlisted(rt, [box.id])
+    assert exists(box.id) == {"id": False, "name": False}
+
+
+async def test_sdk_execution_inventory_and_recovered_handles(box):
+    sessions = box.executions()
+    with pytest.raises(boxlite.NotFoundError):
+        await sessions.get(str(uuid.uuid4()))
+
+    first = await box.exec("sh", ["-c", "read token && echo original && exit 7"])
+    second = await box.exec("sh", ["-c", "read token && exit 0"])
+    ids = {first.id(), second.id()}
+    live = [item for item in await sessions.list() if item.execution_id in ids]
+    assert len(live) == 2 and {item.execution_id for item in live} == ids
+    assert all(not item.tty and not item.is_main_session for item in live)
+
+    async with asyncio.timeout(30):
+        control = await sessions.get(first.id())
+        assert control.id() == first.id()
+        await first.stdin().send_input(b"go\n")
+        stdout, stderr = await drain(first)
+        assert stdout.strip() == "original" and not stderr
+        assert (await first.wait()).exit_code == 7
+        assert (await control.wait()).exit_code == 7
+
+        remaining = {item.execution_id for item in await sessions.list()}
+        assert first.id() not in remaining and second.id() in remaining
+        completed = await sessions.get(first.id())
+        assert (await completed.wait()).exit_code == 7
+        await second.stdin().send_input(b"go\n")
+        assert (await second.wait()).exit_code == 0
+        assert ids.isdisjoint(item.execution_id for item in await sessions.list())

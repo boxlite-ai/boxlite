@@ -15,10 +15,7 @@ Prereqs:
 """
 from __future__ import annotations
 
-import json
-import os
 import re
-import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -36,16 +33,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from cli_process import run
 from images import default_image
 
-BOXLITE_BIN = os.environ.get("BOXLITE_E2E_CLI", shutil.which("boxlite"))
 IMAGE = default_image()
 BOX_ID_RE = re.compile(r"[A-Za-z0-9]{12}")
-
-
-@pytest.fixture(scope="module")
-def cli():
-    if not BOXLITE_BIN or not Path(BOXLITE_BIN).exists():
-        pytest.skip(f"boxlite CLI not found at {BOXLITE_BIN!r}")
-    return BOXLITE_BIN
 
 
 def test_cli_whoami_against_api(cli):

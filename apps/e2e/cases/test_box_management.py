@@ -11,6 +11,8 @@ import json
 from urllib.parse import urlencode
 
 import pytest
+from boxlite.errors import UnsupportedError
+from conftest import bound_box_lifetime, e2e_box_name, wait_for_box_state
 from network_fixtures import eventually_status, prepare, ready, service_box
 from preview import api
 
@@ -104,3 +106,49 @@ async def test_box_options_inbound_mode_controls_preview_access(
         await ready(tunnel.uri(), marker)
         await box.network.update_inbound(boxlite.InboundNetworkSpec(mode=inbound_mode))
         await eventually_status(tunnel.uri(), "http", expected_status)
+
+
+async def test_named_box_reuse_checks_privilege(rt, image):
+    name = e2e_box_name()
+    options = boxlite.BoxOptions(image=image)
+    bound_box_lifetime(options)
+    original, created = await rt.get_or_create(options, name=name)
+    assert created, f"Unexpected existing Box {name}"
+    try:
+        reused, created = await rt.get_or_create(options, name=name)
+        assert not created
+        assert reused.id == original.id
+        incompatible = boxlite.BoxOptions(
+            image=image, advanced=boxlite.AdvancedBoxOptions(privileged=True),
+        )
+        bound_box_lifetime(incompatible)
+        with pytest.raises(UnsupportedError, match="requested privileged=true"):
+            await rt.get_or_create(incompatible, name=name)
+    finally:
+        await rt.remove(original.id, force=True)
+
+
+async def test_simplebox_explicit_lifecycle(rt, image):
+    client = boxlite.SimpleBox(runtime=rt, image=image, auto_remove=False)
+    await client.start()
+    box_id = client.id
+    try:
+        await wait_for_box_state(rt, box_id, "running")
+        await client.shutdown()
+        await wait_for_box_state(rt, box_id, "stopped")
+    finally:
+        await rt.remove(box_id, force=True)
+
+
+async def test_codebox_script_reads_guest_file(rt, tmp_path):
+    script = tmp_path / "read.py"
+    script.write_text("print(open('/tmp/result').read())\n", encoding="utf-8")
+    client = boxlite.CodeBox(runtime=rt)
+    await client.start()
+    box_id = client.id
+    try:
+        output = await client.run("print(open('/tmp/result', 'w').write(str(6 * 7)))")
+        assert output.strip() == "2"
+        assert (await client.run_script(str(script))).strip() == "42"
+    finally:
+        await rt.remove(box_id, force=True)

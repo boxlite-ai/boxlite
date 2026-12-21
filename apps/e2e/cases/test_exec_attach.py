@@ -53,6 +53,8 @@ async def test_reattach_live_execution(box, e2e_auth):
         wire.close()
 
     resumed = await box.attach(exec_id, stdin=False)
+    with pytest.raises(RuntimeError, match="stdin stream not available"):
+        resumed.stdin()
     release = await box.exec("touch", ["/tmp/resume"])
     assert (await asyncio.wait_for(release.wait(), 10)).exit_code == 0
     async with asyncio.timeout(15):
