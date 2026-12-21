@@ -502,3 +502,16 @@ func TestCheckpointRestoreCreateAndInputBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckpointRejectsCandidateBeforeImport(t *testing.T) {
+	r, request, native, store := recoveryHarness(t)
+	original := native.current
+	native.candidates[request.CandidateName()] = &NativeBox{ID: uuid.NewString(), State: "stopped"}
+	_, err := r.Restore(t.Context(), request, uuid.NewString())
+	if err == nil || !strings.Contains(err.Error(), "before import") {
+		t.Fatalf("accepted a candidate without a recorded import: %v", err)
+	}
+	if native.current != original || native.removes != 0 || native.imports != 0 || store.calls.Load() != 0 {
+		t.Fatal("unexpected transfer or replacement on candidate conflict")
+	}
+}

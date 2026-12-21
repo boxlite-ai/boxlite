@@ -1,0 +1,63 @@
+//go:build boxlite_dev && boxlite_integration && boxlite_runner
+
+package archive_test
+
+import (
+	"strings"
+	"testing"
+
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+)
+
+func TestCheckpointNativeRunnerOwnership(t *testing.T) {
+	ctx := t.Context()
+	rt, err := boxlite.NewRuntime(boxlite.WithHomeDir(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	source := checkpointSourceFixture(t, image)
+	const key = "target/1/operation"
+	for _, invalid := range []string{"", key + "\x00suffix"} {
+		if _, err := rt.RunnerCreate(ctx, image, invalid); err == nil {
+			t.Errorf("create accepted invalid key %q", invalid)
+		}
+		if _, err := rt.RunnerRestore(ctx, source.Path, "invalid", invalid); err == nil {
+			t.Errorf("restore accepted invalid key %q", invalid)
+		}
+	}
+	created, err := rt.RunnerCreate(ctx, image, "return/"+key, boxlite.WithName("replacement"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer created.Close()
+	restored, err := rt.RunnerRestore(ctx, source.Path, "candidate", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if !created.RunnerMatchesRestore("return/"+key) || created.RunnerMatchesRestore(key) {
+		t.Error("replacement must own only its return key")
+	}
+	if !restored.RunnerMatchesRestore(key) || restored.RunnerMatchesRestore(key+"\x00suffix") || restored.RunnerMatchesRestore("return/"+key) {
+		t.Error("candidate must own only the complete restore key")
+	}
+
+	path, err := restored.Export(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := rt.Import(ctx, path, "copy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	if plain.RunnerMatchesRestore(key) {
+		t.Error("exported archive transferred native restore ownership")
+	}
+	restored.Close()
+	if restored.RunnerMatchesRestore(key) {
+		t.Error("closed handle verified ownership")
+	}
+}

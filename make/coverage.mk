@@ -105,7 +105,8 @@ GO_SDK_COVERAGE_TAGS ?= boxlite_runner
 GO_SDK_KVM_TESTS := ^Test(NestedVirtualizationCreate(Authorization|PersistsAcrossRuntimeReopen)|SSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot)$$
 GO_RUNNER_RUNTIME_TESTS := EmptyInventoryClearsPreviousAllocation|CollectorKeepsLastAllocationWhenRuntimeCloses|InspectRunnerServicesTracksRuntimeHealth|Heartbeat(IncludesMetricsForHealthyRuntime|ReportsRuntimeFailureWithoutMetricsAndRetries)|GetBoxInfoDistinguishesMissingBoxFromUnavailableRuntime
 GO_RUNNER_LIFECYCLE_TESTS := Integration(BoxLifecycle|UploadOverwrite)HTTP|RunnerClientAdapterLifecycle|RunnerStartupWithEmptyRuntime
-GO_RUNNER_KVM_TESTS := ^Test(CodexRecoveryConflictKeepsOriginalBox|NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM|$(GO_RUNNER_RUNTIME_TESTS)|$(GO_RUNNER_LIFECYCLE_TESTS))$$
+GO_RUNNER_ARCHIVE_TESTS := CheckpointNative.*|LegacyAgentNativeDiskTransfer
+GO_RUNNER_KVM_TESTS := ^Test($(GO_RUNNER_ARCHIVE_TESTS)|CodexRecoveryConflictKeepsOriginalBox|NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM|$(GO_RUNNER_RUNTIME_TESTS)|$(GO_RUNNER_LIFECYCLE_TESTS))$$
 # Go's reports include every package, including packages with no tests.
 coverage\:go:
 ifeq ($(GO_TEST_ARCHIVE_READY),1)
@@ -132,7 +133,7 @@ PHONY_TARGETS += _coverage-go-kvm
 _coverage-go-kvm:
 	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test,boxlite_runner,boxlite_ssh_usage_test -covermode=atomic -coverpkg=./... \
 		-coverprofile="$(PROJECT_ROOT)/target/coverage/go-sdk-kvm.out" -run '$(GO_SDK_KVM_TESTS)' .
-	@cd apps/runner && $(GO_DEV_ENV) GOFLAGS=-tags=$(GO_DEV_TAGS),boxlite_runner go test -count=1 -covermode=atomic -coverpkg=./... \
+	@cd apps/runner && $(GO_DEV_ENV) GOFLAGS=-tags=$(GO_DEV_TAGS),boxlite_runner,boxlite_integration go test -count=1 -covermode=atomic -coverpkg=./... \
 		-coverprofile="$(PROJECT_ROOT)/target/coverage/runner-kvm.out" -run '$(GO_RUNNER_KVM_TESTS)' \
 		./cmd/runner ./pkg/boxlite ./internal/metrics ./pkg/runner ./pkg/runner/v2/healthcheck ./pkg/services \
 		./pkg/api/controllers ./pkg/backend
@@ -151,7 +152,7 @@ coverage\:apps\:secret-server\:integration: _require-secret-test-database
 # requires a supported host. The Linux native-binding job enables KVM first.
 coverage\:go\:checkpoint: $(if $(CARGO_LLVM_COV),dev\:c,dev\:go)
 	@mkdir -p target/coverage
-	@native_tags=boxlite_dev,boxlite_integration; \
+	@native_tags=boxlite_dev,boxlite_integration,boxlite_runner; \
 	if [ -n "$$CARGO_LLVM_COV" ]; then \
 		native_tags=$$native_tags,boxlite_coverage; \
 		native_profile_runtime=("$$(rustc --print target-libdir)"/libprofiler_builtins-*.rlib); \

@@ -150,7 +150,7 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-same", "reuse-predecessor", "reuse-conflict", "create-alias", "create-failed-return", "create-replace", "create-lost-return", "create-lost-delete", "create-lost-native", "create-lost-native-delete", "create-failed-create"} {
+	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-unavailable", "reuse-same", "reuse-predecessor", "reuse-conflict", "create-alias", "create-failed-return", "create-replace", "create-lost-return", "create-lost-delete", "create-lost-native", "create-lost-native-delete", "create-failed-create", "create-conflict"} {
 		t.Run(scenario, func(t *testing.T) {
 			home := t.TempDir()
 			previous := volumeMountBasePathOverride
@@ -202,6 +202,28 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				replay, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store)
 				if err != nil || replay.NativeID != backend.id || store.downloads != 1 {
 					t.Fatalf("lost native import: %+v %v downloads=%d", replay, err, store.downloads)
+				}
+				if scenario == "reuse-unavailable" {
+					if err := c.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if err := c.ImportBox(ctx, target, fixture.Path); err == nil {
+						t.Error("unavailable runtime allowed a return import")
+					}
+					if err := c.Destroy(ctx, target); err == nil {
+						t.Error("unavailable runtime reported cleanup success")
+					}
+					c = open()
+					if id, err := c.nativeBoxID(target); err != nil || id != replay.NativeID {
+						t.Fatalf("lost cleanup identity: %q %v", id, err)
+					}
+					if err := c.Destroy(ctx, target); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := c.runtime.GetInfo(ctx, replay.NativeID); !sdk.IsNotFound(err) {
+						t.Fatalf("retry left the published Box behind: %v", err)
+					}
+					return
 				}
 				if scenario == "reuse-same" {
 					next := req
@@ -492,7 +514,19 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				otherID = bx.ID()
 				bx.Close()
 			}
-			if scenario == "destroy" {
+			if scenario == "create-conflict" {
+				outbound, skip := true, true
+				_, _, err := c.Create(ctx, dto.CreateBoxDTO{Id: target, Image: image, OutboundEnabled: &outbound, SkipStart: &skip})
+				if err == nil || !strings.Contains(err.Error(), "cannot verify checkpoint candidate") {
+					t.Errorf("create must reject a conflicting candidate: %v", err)
+				}
+				if err := c.ImportBox(ctx, target, fixture.Path); err == nil || !strings.Contains(err.Error(), "cannot verify checkpoint candidate") {
+					t.Errorf("import must reject a conflicting candidate: %v", err)
+				}
+				if _, err := c.runtime.GetInfo(ctx, target); !sdk.IsNotFound(err) {
+					t.Errorf("unexpected replacement under the public name: %v", err)
+				}
+			} else if scenario == "destroy" {
 				if err := c.RetireCheckpointTarget(ctx, target); err != nil {
 					t.Fatal(err)
 				}
@@ -514,6 +548,38 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				t.Fatalf("deleted unrelated native Box %s: %v", otherID, err)
 			}
 		})
+	}
+}
+
+func TestCheckpointNativeCreatePublicationFailure(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	defer c.Close()
+	outbound, skip := true, true
+	create := dto.CreateBoxDTO{
+		Id: "source", Image: "example.invalid/app@sha256:" + strings.Repeat("a", 64),
+		OutboundEnabled: &outbound, SkipStart: &skip,
+	}
+	// Block journal publication between the initial check and the native create.
+	path := filepath.Join(c.checkpointOperations().Root, checkpointDigest([]byte(create.Id))+".json")
+	c.clearPublishedRunner = func() error { return os.Mkdir(path, 0700) }
+	if _, _, err := c.Create(ctx, create); err == nil || !strings.Contains(err.Error(), "record created Box") {
+		t.Fatalf("expected journal failure: %v", err)
+	}
+	if _, err := rt.GetInfo(ctx, create.Id); !sdk.IsNotFound(err) {
+		t.Fatalf("unpublished Box still present: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	c.clearPublishedRunner = nil
+	if _, _, err := c.Create(ctx, create); err != nil {
+		t.Fatalf("retry after journal repair: %v", err)
 	}
 }
 

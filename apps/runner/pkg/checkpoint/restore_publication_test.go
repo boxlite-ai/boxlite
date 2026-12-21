@@ -100,6 +100,9 @@ func TestCheckpointMappingSurvivesInvalidationAndRetirement(t *testing.T) {
 	if err != nil || len(ids) != 0 {
 		t.Fatalf("clearing a mapping granted ownership before creation: %v %v", ids, err)
 	}
+	if err := lease.PublishReplacement(""); err == nil {
+		t.Fatal("published an empty native ID")
+	}
 	if err := lease.PublishReplacement("replacement"); err != nil {
 		t.Fatal(err)
 	}
