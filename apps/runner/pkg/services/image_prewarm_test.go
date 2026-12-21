@@ -9,7 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -119,6 +121,58 @@ func TestImagePrewarmExitsQuietlyWithoutRefs(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if got := cache.pulledRefs(); len(got) != 0 {
 		t.Fatalf("pulls = %v, want none without a curated list", got)
+	}
+}
+
+// The zero config must fall back to the documented defaults and a nil logger
+// to slog.Default: production wiring passes none of these fields, so a typo
+// in a default constant or in the fallback itself would silently change
+// fleet behavior. synctest runs the whole 90s-wait / 45s-jitter /
+// 10m-pull-timeout path on virtual time.
+func TestImagePrewarmFallsBackToDefaultsOnZeroConfig(t *testing.T) {
+	refs := []string{"ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0"}
+	cache := &recordingCache{}
+
+	synctest.Test(t, func(t *testing.T) {
+		StartImagePrewarm(t.Context(), ImagePrewarmConfig{
+			Refs:  func() []string { return refs },
+			Cache: cache,
+		})
+		// Virtual time: burn past the 45s jitter and the goroutine's exit;
+		// synctest.Wait alone would return while it is still parked on the
+		// jitter timer.
+		time.Sleep(90 * time.Second)
+		synctest.Wait()
+	})
+
+	if got := cache.pulledRefs(); len(got) != 1 || got[0] != refs[0] {
+		t.Fatalf("pulls = %v, want the ref pulled under zero-config defaults", got)
+	}
+}
+
+// The wait loop must tick through refPollInterval between polls, so a list
+// that arrives one poll late is still picked up before the deadline.
+func TestImagePrewarmPicksUpLateArrivingList(t *testing.T) {
+	refs := []string{"ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0"}
+	var calls atomic.Int32
+	cache := &recordingCache{}
+
+	StartImagePrewarm(t.Context(), ImagePrewarmConfig{
+		Refs: func() []string {
+			if calls.Add(1) < 2 {
+				return nil // the first poll races the runner's first healthcheck
+			}
+			return refs
+		},
+		Cache:       cache,
+		WaitForRefs: 5 * time.Second,
+		MaxJitter:   time.Millisecond,
+		PullTimeout: time.Second,
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	if got := waitForPrewarmPulls(t, cache, 1); len(got) != 1 {
+		t.Fatalf("pulls = %v, want the late list pulled before the deadline", got)
 	}
 }
 

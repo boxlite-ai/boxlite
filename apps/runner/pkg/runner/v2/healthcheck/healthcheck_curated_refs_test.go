@@ -49,6 +49,14 @@ func TestHealthcheckLearnCuratedImageRefs(t *testing.T) {
 		}
 	})
 
+	t.Run("hands out nil before any answer arrived", func(t *testing.T) {
+		s := newCuratedRefsService(t, func() (int, string) { return 200, refsBody })
+
+		if got := s.CuratedImageRefs(); got != nil {
+			t.Fatalf("CuratedImageRefs = %v before the first answer, want nil", got)
+		}
+	})
+
 	t.Run("keeps the previous list when the answer has no curated field", func(t *testing.T) {
 		s := newCuratedRefsService(t, func() (int, string) { return 200, noFieldBody })
 		seed(s)
