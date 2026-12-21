@@ -137,7 +137,10 @@ impl LiteBox {
 
     /// Get metadata for this box.
     pub async fn info(&self) -> BoxliteResult<BoxInfo> {
-        self.box_backend.info().await
+        self.box_backend
+            .info()
+            .await
+            .inspect(|_| self.usage.count(&["box.inspect"]))
     }
 
     /// Start the box (initialize VM).
@@ -148,7 +151,17 @@ impl LiteBox {
     /// A Running VM may still have an unstarted container; this starts its main command once.
     /// Also called implicitly by exec() if the box is not running.
     pub async fn start(&self) -> BoxliteResult<()> {
-        self.box_backend.start().await
+        self.box_backend.start().await?;
+        self.usage.count(&["box.start"]);
+        if self.usage.remote() {
+            self.usage.trace(
+                crate::telemetry::Kind::Start,
+                &self.id,
+                true,
+                Some(crate::telemetry::Trigger::Explicit),
+            );
+        }
+        Ok(())
     }
 
     /// Resize a running native Linux x86_64 Box or query its resources.
@@ -173,6 +186,7 @@ impl LiteBox {
         tokio::spawn(async move { backend.resize(options).await })
             .await
             .map_err(|error| BoxliteError::Internal(format!("resize task failed: {error}")))?
+            .inspect(|_| self.usage.count(&["box.resize"]))
     }
 
     pub async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
@@ -220,7 +234,7 @@ impl LiteBox {
     /// Get the live execution namespace without starting the box.
     /// See [`ExecutionsHandle`].
     pub fn executions(&self) -> ExecutionsHandle {
-        ExecutionsHandle::new(Arc::clone(&self.box_backend))
+        ExecutionsHandle::new(Arc::clone(&self.box_backend), self.usage.clone())
     }
 
     /// Manage persistent host directories without starting the box. See [`MountHandle`].
@@ -247,15 +261,31 @@ impl LiteBox {
     /// [`AttachOptions::read_only`] attaches without stdin — docker's
     /// `--no-stdin`. The returned `Execution` has no stdin sender.
     pub async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution> {
-        self.box_backend.attach(options).await
+        let mut exec = self.box_backend.attach(options).await?;
+        self.usage.count(&["execution.attach"]);
+        exec.usage = self.usage.clone();
+        Ok(exec)
     }
 
     pub async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
-        self.box_backend.metrics().await
+        self.box_backend
+            .metrics()
+            .await
+            .inspect(|_| self.usage.count(&["box.metrics"]))
     }
 
     pub async fn stop(&self) -> BoxliteResult<()> {
-        self.box_backend.stop().await
+        self.box_backend.stop().await?;
+        self.usage.count(&["box.stop"]);
+        if self.usage.remote() {
+            self.usage.trace(
+                crate::telemetry::Kind::Stop,
+                &self.id,
+                true,
+                Some(crate::telemetry::Trigger::Explicit),
+            );
+        }
+        Ok(())
     }
 
     /// Copy files/directories from host into the container rootfs.
@@ -268,6 +298,7 @@ impl LiteBox {
         self.box_backend
             .copy_into(host_src.as_ref(), container_dst.as_ref(), opts)
             .await
+            .inspect(|_| self.usage.count(&["file.upload"]))
     }
 
     /// Copy files/directories from container rootfs to host.
@@ -280,6 +311,7 @@ impl LiteBox {
         self.box_backend
             .copy_out(container_src.as_ref(), host_dst.as_ref(), opts)
             .await
+            .inspect(|_| self.usage.count(&["file.download"]))
     }
 
     /// Stream tar bytes into the container at `container_dst`, landed by the
@@ -300,7 +332,13 @@ impl LiteBox {
     {
         let backend = self.box_backend.clone();
         let dst = container_dst.to_string();
-        Box::pin(async move { backend.copy_in_stream(Box::pin(stream), dst, opts).await })
+        let usage = self.usage.clone();
+        Box::pin(async move {
+            backend
+                .copy_in_stream(Box::pin(stream), dst, opts)
+                .await
+                .inspect(|_| usage.count(&["file.upload", "opt.copy.stream"]))
+        })
     }
 
     /// Download `container_src` as a tar byte stream through either backend.
@@ -313,7 +351,11 @@ impl LiteBox {
     ) -> futures::future::BoxFuture<'static, BoxliteResult<boxlite_shared::BoxByteStream>> {
         let backend = self.box_backend.clone();
         let src = container_src.to_string();
-        Box::pin(async move { backend.copy_out_stream(src, opts).await })
+        let usage = self.usage.clone();
+        Box::pin(async move {
+            let stream = backend.copy_out_stream(src, opts).await?;
+            Ok(usage.download(stream))
+        })
     }
 
     /// Get the agent namespace without starting the Box.
@@ -337,7 +379,11 @@ impl LiteBox {
 
     /// Get a snapshot handle for snapshot operations.
     pub fn snapshots(&self) -> SnapshotHandle {
-        SnapshotHandle::new(Arc::clone(&self.snapshot_backend))
+        SnapshotHandle::new(
+            Arc::clone(&self.snapshot_backend),
+            self.usage.clone(),
+            self.id.clone(),
+        )
     }
 
     /// Clone this box, creating a new box with a copy of its disks.
@@ -346,7 +392,9 @@ impl LiteBox {
         options: CloneOptions,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
-        self.box_backend.clone_box(options, name).await
+        let bx = self.box_backend.clone_box(options, name).await?;
+        self.usage.count(&["box.clone"]);
+        Ok(self.track_clone(bx))
     }
 
     /// Batch clone: create N clones sharing a single base disk copy.
@@ -359,12 +407,25 @@ impl LiteBox {
         count: usize,
         names: Vec<String>,
     ) -> BoxliteResult<Vec<LiteBox>> {
-        self.box_backend.clone_boxes(options, count, names).await
+        let boxes = self.box_backend.clone_boxes(options, count, names).await?;
+        self.usage.count(&["box.clone_batch"]);
+        Ok(boxes.into_iter().map(|bx| self.track_clone(bx)).collect())
+    }
+
+    fn track_clone(&self, bx: LiteBox) -> LiteBox {
+        if self.usage.remote() {
+            self.usage
+                .trace(crate::telemetry::Kind::Clone, bx.id(), true, None);
+        }
+        bx.with_usage(&self.usage)
     }
 
     /// Export this box as a portable `.boxlite` archive.
     pub async fn export(&self, options: ExportOptions, dest: &Path) -> BoxliteResult<BoxArchive> {
-        self.box_backend.export_box(options, dest).await
+        self.box_backend
+            .export_box(options, dest)
+            .await
+            .inspect(|_| self.usage.count(&["box.export"]))
     }
 }
 

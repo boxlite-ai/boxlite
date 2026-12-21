@@ -475,32 +475,51 @@ impl BoxliteRuntime {
         self.backend
             .get(id_or_name)
             .await
+            .inspect(|_| self.usage.count(&["box.get"]))
             .map(|b| b.map(|bx| bx.with_usage(&self.usage)))
     }
 
     /// Get information about a specific box by ID or name (without creating a handle).
     pub async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>> {
-        self.backend.get_info(id_or_name).await
+        self.backend
+            .get_info(id_or_name)
+            .await
+            .inspect(|_| self.usage.count(&["box.inspect"]))
     }
 
     /// List all boxes, sorted by creation time (newest first).
     pub async fn list_info(&self) -> BoxliteResult<Vec<BoxInfo>> {
-        self.backend.list_info().await
+        self.backend
+            .list_info()
+            .await
+            .inspect(|_| self.usage.count(&["box.list"]))
     }
 
     /// Check if a box with the given ID or name exists.
     pub async fn exists(&self, id_or_name: &str) -> BoxliteResult<bool> {
-        self.backend.exists(id_or_name).await
+        self.backend
+            .exists(id_or_name)
+            .await
+            .inspect(|_| self.usage.count(&["box.exists"]))
     }
 
     /// Get runtime-wide metrics.
     pub async fn metrics(&self) -> BoxliteResult<RuntimeMetrics> {
-        self.backend.metrics().await
+        self.backend
+            .metrics()
+            .await
+            .inspect(|_| self.usage.count(&["runtime.metrics"]))
     }
 
     /// Remove a box completely by ID or name.
     pub async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
-        self.backend.remove(id_or_name, force).await
+        self.backend.remove(id_or_name, force).await?;
+        self.usage.count(if force {
+            &["box.delete", "opt.delete.force"]
+        } else {
+            &["box.delete"]
+        });
+        Ok(())
     }
 
     /// The local server's lifecycle sweep reached the auto-delete deadline.
@@ -519,7 +538,9 @@ impl BoxliteRuntime {
         archive: BoxArchive,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
-        self.backend.import_box(archive, name).await
+        let bx = self.backend.import_box(archive, name).await?;
+        self.usage.count(&["box.import"]);
+        Ok(bx.with_usage(&self.usage))
     }
 
     /// REST-managed disk checkpoints. Operations return Unsupported on local runtimes.

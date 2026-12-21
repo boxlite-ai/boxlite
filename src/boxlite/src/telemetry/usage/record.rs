@@ -80,6 +80,27 @@ impl Origin {
 }
 
 impl Usage {
+    /// Reaching a clean EOF is the only success signal for a streamed download.
+    pub(crate) fn download(
+        self,
+        mut stream: boxlite_shared::BoxByteStream,
+    ) -> boxlite_shared::BoxByteStream {
+        use std::task::Poll;
+        let mut clean = true;
+        Box::pin(futures::stream::poll_fn(move |cx| {
+            let next = stream.as_mut().poll_next(cx);
+            match &next {
+                Poll::Ready(Some(Err(_))) => clean = false,
+                Poll::Ready(None) if clean => {
+                    clean = false;
+                    self.count(&["file.download", "opt.copy.stream"]);
+                }
+                _ => {}
+            }
+            next
+        }))
+    }
+
     pub fn count(&self, keys: &[&str]) {
         let Some(origin) = &self.0 else {
             return;
@@ -169,5 +190,38 @@ impl Usage {
     #[cfg(test)]
     pub(crate) fn test(home: &std::path::Path, sdk: crate::telemetry::Sdk) -> Self {
         Self::origin(home, sdk, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::{ENDPOINT, Sdk};
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn streamed_download_counts_only_clean_eof_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usage = Usage::test(tmp.path(), Sdk::Go);
+        let stream = || Box::pin(futures::stream::iter([Ok(vec![1u8])]));
+        let mut cancelled = usage.clone().download(stream());
+        assert!(cancelled.next().await.unwrap().is_ok());
+        drop(cancelled);
+        let mut failed =
+            usage
+                .clone()
+                .download(Box::pin(futures::stream::iter([Err(io::Error::other(
+                    "cancelled",
+                ))])));
+        assert!(failed.next().await.unwrap().is_err());
+        assert!(failed.next().await.is_none());
+        assert!(!tmp.path().join("test-state").exists());
+        let mut valid = usage.download(stream());
+        assert!(valid.next().await.unwrap().is_ok());
+        assert!(valid.next().await.is_none());
+        assert!(valid.next().await.is_none());
+        let state = State::acquire(&tmp.path().join("test-state")).unwrap();
+        let batch = state.pending(ENDPOINT, Utc::now().date_naive()).unwrap();
+        assert_eq!(batch.series[0].counts["file.download"], 1);
     }
 }
