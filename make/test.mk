@@ -56,9 +56,10 @@ GOTEST_FILTER    = $(if $(FILTER),-run '$(FILTER)',)
 GOTEST_RACE      = $(if $(RACE),-race -timeout 60m,)
 
 # The Rust unit-test crate set, shared by test:unit:rust and the coverage
-# targets so coverage measures exactly what the unit suite runs. Test builds
-# still get boxlite's default features back through the boxlite-test-utils
-# dev-dependency, so they need the vendored submodules or BOXLITE_DEPS_STUB=1.
+# targets so coverage measures exactly what the unit suite runs. The
+# boxlite-test-utils dev-dependency enables only embedded-runtime, e2fsprogs and
+# bubblewrap, so a native-only pass builds no libkrun or libkrunfw. Test builds
+# need the vendored submodules or BOXLITE_DEPS_STUB=1.
 RUST_UNIT_CORE_ARGS   = -p boxlite --no-default-features --features native --lib
 RUST_UNIT_SHARED_ARGS = -p boxlite-shared --lib
 RUST_UNIT_REST_ARGS   = -p boxlite --no-default-features --features rest --lib

@@ -5,7 +5,9 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-boxlite = { path = "../boxlite" }
+# No default features: pulling them in here would re-enable `krunfw` for every
+# test build, including the native-only unit pass (RUST_UNIT_CORE_ARGS).
+boxlite = { path = "../boxlite", default-features = false, features = ["embedded-runtime", "e2fsprogs", "bubblewrap"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util", "fs"] }
 libc = "0.2"

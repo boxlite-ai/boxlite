@@ -898,6 +898,7 @@ mod tests {
             &UnixSocketAccess::default(),
             &binary_path,
             None,
+            None,
             true,
             None,
         );
@@ -1627,6 +1628,7 @@ mod tests {
             &UnixSocketAccess::default(),
             std::path::Path::new("/bin/sh"),
             None,
+            None,
             false,
             None,
         );
@@ -1811,6 +1813,7 @@ mod tests {
             &UnixSocketAccess::default(),
             std::path::Path::new("/bin/sh"),
             None,
+            None,
             false,
             None,
         );
@@ -1846,6 +1849,7 @@ mod tests {
             &UnixSocketAccess::default(),
             &shim,
             Some(&shims),
+            None,
             false,
             None,
         );
@@ -1894,6 +1898,7 @@ mod tests {
             &UnixSocketAccess::default(),
             shim,
             cache,
+            None,
             false,
             None,
         );
@@ -2101,6 +2106,7 @@ mod tests {
             paths,
             unix_sockets,
             Path::new(PROBE_BIN),
+            None,
             None,
             network_enabled,
             None,
@@ -2425,6 +2431,7 @@ mod tests {
             &paths,
             &unix_sockets,
             Path::new(PROBE_BIN),
+            None,
             None,
             false,
             None,
