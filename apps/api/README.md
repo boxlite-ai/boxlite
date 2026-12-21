@@ -1981,6 +1981,12 @@ True grants both browser features and false disables usage. Neither overrides a 
 Use only synthetic accounts and a local collector. Keep these drafts out of real-user releases pending review of consent requirements, notices and eligibility controls.
 Keep the [preference schema](../../docs/contributing/architecture/platform/schema.md#console-analytics-preferences) during rollback.
 
+Before enabling collection for real users, review the [proposed notice](../dashboard/console-privacy-notice.md), retention and any required consent controls.
+Notify affected users by email or in the Console before the change takes effect, as [section 11](https://boxlite.ai/legal/privacy) requires.
+Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy before the first upgraded instance accepts traffic.
+
+[Registration consent](#registration-consent) covers new accounts. Updating the version does not prompt existing users again or collect separate permission for replay.
+
 1. **Migration** — Apply the schema before upgrading the API. Existing choices retain their version. The migration alone starts no collection.
 2. **First activation** — The first upgraded API instance can accept eligible snapshots, errors and signup claims under the new defaults. Route older consent writes exclusively to upgraded instances or pause those writes.
 3. **Mixed versions** — Route scoped reads, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.

@@ -202,7 +202,7 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change the defaults for new and existing accounts.
+Open **Management → Organization → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change the defaults for new and existing accounts.
 Each switch shows the signed-in account's choice, which also applies to organizations the account created.
 
 | Switch | Default | What turning it off does |
@@ -220,6 +220,7 @@ Turning usage back on restores each saved choice. Without a saved choice, the de
 Earlier recording-only withdrawals that deleted the preference row receive the same default.
 
 Use these defaults only with synthetic accounts and a local collector pending [release review](../api/README.md#rollout-and-rollback).
+The [proposed Privacy Policy changes](console-privacy-notice.md) cover the four settings, including earlier recording withdrawals that left no saved choice.
 
 #### Joining boxlite.ai visits
 
