@@ -665,19 +665,25 @@ infra-local and browser setup, is in [network-coverage.md](network-coverage.md).
 A stage running an older server can fail this matrix; validate against the
 current infra-local source and record the deployed revision separately.
 
-`test_cli_run_foreground_streams_command_output` is marked the same conditional
-way for a different reason. `boxlite run
-<image> <cmd>` without `-d` is create → WS `/boxes/{id}/attach` → `POST
-/start`, and on a cloud stage that upgrade comes back a bare 503 whose body
-(`upstream connect error or disconnect/reset before headers`) is an envelope
-the API never writes — so it is the load balancing in front of the API that
-refuses, though which hop is not established. Every other CLI case detaches,
-so nothing else touched that socket and the failure was invisible to a green
-suite. A local stack has no load balancer in front of `boxlite-api` on `:3000`
-(its `:3001` proxy serves box previews, not API ingress), so the mark applies
-only when the stage host is remote; what a local stack does with the attached
-form has not been tested. The create lands before the 503, so the case names
-its box and removes it by name in `finally` — the id is never printed.
+`test_cli_run_foreground_streams_command_output` carries an unconditional
+`strict=True` `xfail` with stage-specific reasons. Foreground `boxlite run
+<image> <cmd>` (without `-d`) executes create → WS `/boxes/{id}/attach` →
+`POST /start`, whereas every other CLI case detaches. Unlike `boxlite serve`,
+which leaves created boxes `Configured` and prepares the container for
+pre-start main attach, the managed stack fails this sequence in both modes:
+
+- On a remote cloud stage, the load balancing in front of the API refuses the
+  WS `/boxes/{id}/attach` upgrade with a bare 503 (`upstream connect error or
+  disconnect/reset before headers`), an envelope the API never writes.
+- On the local managed stack (`boxlite-api` on `:3000`, with no API load
+  balancer), `POST /boxes` auto-starts the box before WS `/boxes/{id}/attach`
+  arrives; `apps/runner`'s `AttachMain` only attaches to a live main session
+  in guest inventory and returns 404 (`execution not found`) for a short
+  command that already exited.
+
+Because `POST /boxes` succeeds before attach fails in both environments, the
+case names its box and removes it by name in `finally` — the ID is never
+printed.
 
 ### Boxes must not outlive their run
 
