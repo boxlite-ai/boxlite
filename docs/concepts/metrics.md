@@ -34,7 +34,9 @@ BoxMetrics (per-Box live snapshot)
 - **Memory**: Measured inside the guest from `/proc/meminfo` as `memory_bytes = MemTotal - MemAvailable` and `memory_total_bytes = MemTotal`, excluding reclaimable page cache while accounting for guest kernel and container memory.
 - **Disk**: Measured via `statvfs` on the container's `shared_rootfs` mount only for the `Disk` rootfs strategy. Non-`Disk` strategies leave `disk_used_bytes` and `disk_total_bytes` absent (`N/A`).
 - **Network direction**: `network_bytes_sent` preserves host-to-guest semantics (Box RX), and `network_bytes_received` preserves guest-to-host semantics (Box TX). CLI `boxlite stats` displays them as `Net RX` and `Net TX`.
-- **Nullability and legacy guest degradation**: Missing metrics (`None` / JSON `null` / `N/A`) are strictly distinguished from genuine `0` readings across Rust, C (`boxlite_box_metrics_v2` / `CBoxMetricsV2.valid_mask`), Go (`BoxMetrics.*Valid` and nullable disk pointers), Python, Node.js, `boxlite serve`, and Runner HTTP responses. Legacy guests that return `UNIMPLEMENTED` for `GetMetrics` leave memory and disk unavailable. Host CPU and network metrics can still be collected.
+- **Missing values** appear as `None`, JSON `null` or `N/A` depending on the interface. C callers can use `CBoxMetricsV2.valid_mask` to distinguish missing values from zero.
+- **Go** keeps existing numeric fields at zero when unavailable. `MemoryTotalBytes`, `DiskUsedBytes` and `DiskTotalBytes` are nil when unavailable. Runner preserves JSON `null` for missing resource readings.
+- **Legacy guests** that return `UNIMPLEMENTED` for `GetMetrics` leave memory and disk unavailable. Host CPU and network metrics can still be collected.
 
 ## How a read works
 

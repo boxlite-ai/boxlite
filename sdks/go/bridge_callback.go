@@ -554,33 +554,6 @@ func goBoxliteOnInfoList(list *C.CBoxInfoList, errPtr *C.CBoxliteError, userData
 
 // ─── Metrics callbacks ─────────────────────────────────────────────────────
 
-//export goBoxliteOnBoxMetrics
-func goBoxliteOnBoxMetrics(m *C.CBoxMetrics, errPtr *C.CBoxliteError, userData unsafe.Pointer) {
-	h := ptrToHandle(userData)
-	if h == 0 {
-		return
-	}
-	// Claim before Value/Delete; see claimHandleForDispatch.
-	if !claimHandleForDispatch(h) {
-		return
-	}
-	defer h.Delete()
-	ch, ok := h.Value().(chan boxMetricsResult)
-	if !ok {
-		return
-	}
-	if err := errorFromCError(errPtr); err != nil {
-		ch <- boxMetricsResult{err: err}
-		return
-	}
-	if m == nil {
-		ch <- boxMetricsResult{}
-		return
-	}
-	v := cBoxMetricsToGo(m)
-	ch <- boxMetricsResult{value: &v}
-}
-
 //export goBoxliteOnBoxMetricsV2
 func goBoxliteOnBoxMetricsV2(m *C.CBoxMetricsV2, errPtr *C.CBoxliteError, userData unsafe.Pointer) {
 	h := ptrToHandle(userData)

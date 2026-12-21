@@ -44,7 +44,6 @@ extern CBoxInfoListCb cbInfoList(void);
 extern CExecutionInfoListCb cbExecutionInfoList(void);
 extern CBoxMountCb cbMount(void);
 
-extern CBoxMetricsCb cbBoxMetrics(void);
 extern CBoxMetricsV2Cb cbBoxMetricsV2(void);
 extern CRuntimeMetricsCb cbRuntimeMetrics(void);
 

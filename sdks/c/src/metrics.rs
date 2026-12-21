@@ -64,102 +64,75 @@ pub struct CBoxMetricsV2 {
 
 impl From<&boxlite::metrics::BoxMetrics> for CBoxMetricsV2 {
     fn from(m: &boxlite::metrics::BoxMetrics) -> Self {
-        let mut valid_mask = 0u64;
-        let cpu_percent = match m.cpu_percent {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_CPU_PERCENT;
-                v as f64
+        fn value<T: Default>(sample: Option<T>, mask: &mut u64, bit: u64) -> T {
+            if sample.is_some() {
+                *mask |= bit;
             }
-            None => 0.0,
-        };
-        let memory_bytes = match m.memory_bytes {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_MEMORY_BYTES;
-                v
-            }
-            None => 0,
-        };
-        let memory_total_bytes = match m.memory_total_bytes {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_MEMORY_TOTAL_BYTES;
-                v
-            }
-            None => 0,
-        };
-        let disk_used_bytes = match m.disk_used_bytes {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_DISK_USED_BYTES;
-                v
-            }
-            None => 0,
-        };
-        let disk_total_bytes = match m.disk_total_bytes {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_DISK_TOTAL_BYTES;
-                v
-            }
-            None => 0,
-        };
-        let create_duration_ms = match m.total_create_duration_ms {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_CREATE_DURATION_MS;
-                v as u64
-            }
-            None => 0,
-        };
-        let boot_duration_ms = match m.guest_boot_duration_ms {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_BOOT_DURATION_MS;
-                v as u64
-            }
-            None => 0,
-        };
-        let network_bytes_sent = match m.network_bytes_sent {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_NETWORK_BYTES_SENT;
-                v
-            }
-            None => 0,
-        };
-        let network_bytes_received = match m.network_bytes_received {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_NETWORK_BYTES_RECEIVED;
-                v
-            }
-            None => 0,
-        };
-        let network_tcp_connections = match m.network_tcp_connections {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_NETWORK_TCP_CONNECTIONS;
-                v
-            }
-            None => 0,
-        };
-        let network_tcp_errors = match m.network_tcp_errors {
-            Some(v) => {
-                valid_mask |= CBOX_METRICS_VALID_NETWORK_TCP_ERRORS;
-                v
-            }
-            None => 0,
-        };
+            sample.unwrap_or_default()
+        }
 
+        let mut valid_mask = 0;
         Self {
-            valid_mask,
-            cpu_percent,
-            memory_bytes,
-            memory_total_bytes,
-            disk_used_bytes,
-            disk_total_bytes,
+            cpu_percent: value(
+                m.cpu_percent,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_CPU_PERCENT,
+            ) as f64,
+            memory_bytes: value(
+                m.memory_bytes,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_MEMORY_BYTES,
+            ),
+            memory_total_bytes: value(
+                m.memory_total_bytes,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_MEMORY_TOTAL_BYTES,
+            ),
+            disk_used_bytes: value(
+                m.disk_used_bytes,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_DISK_USED_BYTES,
+            ),
+            disk_total_bytes: value(
+                m.disk_total_bytes,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_DISK_TOTAL_BYTES,
+            ),
             commands_executed: m.commands_executed_total,
             exec_errors: m.exec_errors_total,
             bytes_sent: m.bytes_sent_total,
             bytes_received: m.bytes_received_total,
-            create_duration_ms,
-            boot_duration_ms,
-            network_bytes_sent,
-            network_bytes_received,
-            network_tcp_connections,
-            network_tcp_errors,
+            create_duration_ms: value(
+                m.total_create_duration_ms,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_CREATE_DURATION_MS,
+            ) as u64,
+            boot_duration_ms: value(
+                m.guest_boot_duration_ms,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_BOOT_DURATION_MS,
+            ) as u64,
+            network_bytes_sent: value(
+                m.network_bytes_sent,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_NETWORK_BYTES_SENT,
+            ),
+            network_bytes_received: value(
+                m.network_bytes_received,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_NETWORK_BYTES_RECEIVED,
+            ),
+            network_tcp_connections: value(
+                m.network_tcp_connections,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_NETWORK_TCP_CONNECTIONS,
+            ),
+            network_tcp_errors: value(
+                m.network_tcp_errors,
+                &mut valid_mask,
+                CBOX_METRICS_VALID_NETWORK_TCP_ERRORS,
+            ),
+            valid_mask,
         }
     }
 }
