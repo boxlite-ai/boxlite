@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import boxliteIconBlack from './boxlite-icon-black.png'
-import boxliteIconLight from './boxlite-icon-light.png'
-import boxliteLogoBlack from './boxlite-black.png'
-import boxliteLogoLight from './boxlite-light.png'
+import boxliteIconBlack from './boxlite-icon-black.svg'
+import boxliteIconLight from './boxlite-icon-light.svg'
+import boxliteLogoBlack from './boxlite-black.svg'
+import boxliteLogoLight from './boxlite-light.svg'
 
 type LogoProps = {
   className?: string

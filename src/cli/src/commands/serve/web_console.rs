@@ -46,6 +46,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../web/app.css"),
     ),
     (
+        "favicon.svg",
+        "image/svg+xml",
+        include_bytes!("../../../web/favicon.svg"),
+    ),
+    (
         "logo.svg",
         "image/svg+xml",
         include_bytes!("../../../web/logo.svg"),

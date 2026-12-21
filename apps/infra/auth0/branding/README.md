@@ -12,8 +12,10 @@ into the dashboard build and Nest serves them through the stack domain.
 
 | Public file                            | Source                                                                  | SHA-256                                                            |
 | -------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `boxlite-light-e912d3c8.png`           | `apps/dashboard/src/assets/boxlite-light.png`                           | `e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100` |
-| `boxlite-black-3f7875da.png`           | `apps/dashboard/src/assets/boxlite-black.png`                           | `3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656` |
+| `boxlite-light-9e5908b7.png`           | Scout on dark surfaces, 96 px high                                      | `9e5908b79679c5273cc513dcbbb7c127b469b35105a6d6e38cba244baee9ddca` |
+| `boxlite-light-e912d3c8.png`           | Retained for previously published URLs                                  | `e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100` |
+| `boxlite-black-35960e25.png`           | Scout on light surfaces, 32 px high                                     | `35960e25088f61912c03e13e512d8e59ffec76b440cb735a693b9edf64933224` |
+| `boxlite-black-3f7875da.png`           | Retained for previously published URLs                                  | `3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656` |
 | `ibm-plex-mono-400-ba204497.woff2`     | `@ibm/plex-mono@2.5.0` `fonts/complete/woff2/IBMPlexMono-Regular.woff2` | `ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350` |
 | `IBM-Plex-OFL-d741e57d.txt`            | `@ibm/plex-mono@2.5.0` `LICENSE.txt` (normalized text)                  | `d741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f` |
 | `github-invertocat-white-ccd84c89.svg` | `brand.github.com` `GitHub_Logos.zip` `SVG/GitHub_Invertocat_White.svg` | `ccd84c89b1056345608fc3489357f8acc7397e49a3cdc2d418b6c8016911d47b` |
@@ -30,11 +32,9 @@ inlines carries a literal fill, not `currentColor`. This one file is wired
 through the connection's `options.icon_url` instead of `branding/theme.json`, so
 the Universal Login command neither reads nor writes it.
 
-Two wordmarks because the surfaces have opposite backgrounds. The login widget
-is dark and takes the light wordmark through `branding/theme.json`
-(`widget.logo_url`). Auth0's own tenant-branded surfaces — consent, MFA, and
-the email templates — are light and take the black wordmark through
-`branding/tenant.json` (`picture_url`, `PATCH tenants/settings`).
+The dark login widget uses the light wordmark from `branding/theme.json`
+(`widget.logo_url`). Consent screens, MFA and emails use the dark wordmark
+from `branding/tenant.json` (`picture_url`, `PATCH tenants/settings`).
 
 ## Runtime contract
 

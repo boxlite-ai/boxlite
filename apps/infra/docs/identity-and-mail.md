@@ -26,7 +26,7 @@ Adding a target changes the catalog-wide source digest; create a fresh preview
 before applying, including when targeting an unchanged dev/prod entry.
 
 Invitation emails reuse the black BoxLite wordmark at
-`<DASHBOARD_URL>/auth0/boxlite-black-3f7875da.png`, served by the dashboard's public assets.
+`<DASHBOARD_URL>/auth0/boxlite-black-35960e25.png`, served by the dashboard's public assets.
 It displays at 32 pixels high with proportional width, matching the Auth0 reset email.
 Keep the asset filename aligned with [Auth0 branding](../auth0/branding/README.md) when updating the logo.
 The invitation email tests check both the branding path and the referenced public file, so a
