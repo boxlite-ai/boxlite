@@ -230,6 +230,28 @@ pub unsafe extern "C" fn boxlite_rest_runtime_new_with_options(
     out_runtime: *mut *mut CBoxliteRuntime,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
+    unsafe { rest_runtime_new(options, out_runtime, out_error, boxlite::telemetry::Sdk::C) }
+}
+
+/// Go bridge. The caller owns the same handles as the C constructor.
+///
+/// # Safety
+/// The pointer requirements of boxlite_rest_runtime_new_with_options apply.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_go_rest_runtime_new(
+    options: *const CBoxliteRestOptions,
+    out_runtime: *mut *mut CBoxliteRuntime,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe { rest_runtime_new(options, out_runtime, out_error, boxlite::telemetry::Sdk::Go) }
+}
+
+unsafe fn rest_runtime_new(
+    options: *const CBoxliteRestOptions,
+    out_runtime: *mut *mut CBoxliteRuntime,
+    out_error: *mut CBoxliteError,
+    sdk: boxlite::telemetry::Sdk,
+) -> BoxliteErrorCode {
     unsafe {
         if out_runtime.is_null() {
             write_error(out_error, null_pointer_error("out_runtime"));
@@ -250,7 +272,7 @@ pub unsafe extern "C" fn boxlite_rest_runtime_new_with_options(
             }
         };
 
-        let runtime = match BoxliteRuntime::rest(opts) {
+        let runtime = match BoxliteRuntime::rest_for(opts, sdk) {
             Ok(rt) => rt,
             Err(e) => {
                 let code = error_to_code(&e);

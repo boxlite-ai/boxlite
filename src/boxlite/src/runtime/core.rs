@@ -63,6 +63,7 @@ extern "C" fn shutdown_on_exit() {
 /// **Cloning**: Runtime is cheaply cloneable via `Arc` - all clones share the same state.
 #[derive(Clone)]
 pub struct BoxliteRuntime {
+    pub(crate) usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn RuntimeBackend>,
     checkpoint_backend: Option<Arc<dyn CheckpointBackend>>,
     /// Image capability — an `Arc` view of the same backend, local or REST.
@@ -105,8 +106,10 @@ impl BoxliteRuntime {
     /// - Filesystem initialization fails
     /// - Image API initialization fails
     pub fn new(options: BoxliteOptions) -> BoxliteResult<Self> {
-        let local = LocalRuntime(RuntimeImpl::new(options)?);
-        Ok(Self::from_local(local))
+        let local = LocalRuntime(RuntimeImpl::new(options.clone())?);
+        let mut runtime = Self::from_local(local);
+        runtime.usage = crate::telemetry::usage::Usage::new(&options.home_dir, Sdk::Rust, None);
+        Ok(runtime)
     }
 
     pub(crate) fn new_with_experimental_features(
@@ -117,7 +120,10 @@ impl BoxliteRuntime {
         let local = LocalRuntime(RuntimeImpl::new_with_experimental_features(
             options, features, sdk,
         )?);
-        Ok(Self::from_local(local))
+        let usage = crate::telemetry::usage::Usage::new(local.0.layout.home_dir(), sdk, None);
+        let mut runtime = Self::from_local(local);
+        runtime.usage = usage;
+        Ok(runtime)
     }
 
     /// Build a local runtime without host validation, for tests on hosts without
@@ -148,6 +154,7 @@ impl BoxliteRuntime {
         let image_backend = Arc::clone(&backend_arc) as Arc<dyn ImageBackend>;
         let volume_backend = Arc::clone(&backend_arc) as Arc<dyn VolumeBackend>;
         Self {
+            usage: Default::default(),
             backend: backend_arc,
             checkpoint_backend: None,
             image_backend,
@@ -185,6 +192,20 @@ impl BoxliteRuntime {
     /// ```
     #[cfg(feature = "rest")]
     pub fn rest(config: crate::rest::options::BoxliteRestOptions) -> BoxliteResult<Self> {
+        Self::rest_for(config, Sdk::Rust)
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "rest")]
+    pub fn rest_for(
+        config: crate::rest::options::BoxliteRestOptions,
+        sdk: Sdk,
+    ) -> BoxliteResult<Self> {
+        let usage = crate::telemetry::usage::Usage::new(
+            &BoxliteOptions::default().home_dir,
+            sdk,
+            Some(&config.url),
+        );
         let rest_runtime = Arc::new(RestRuntime::new(&config)?);
         let auth_backend = Arc::clone(&rest_runtime) as Arc<dyn crate::runtime::auth::AuthBackend>;
         let image_backend = Arc::clone(&rest_runtime) as Arc<dyn ImageBackend>;
@@ -195,6 +216,7 @@ impl BoxliteRuntime {
         let checkpoint_backend = Arc::clone(&rest_runtime) as Arc<dyn CheckpointBackend>;
         let secret_backend = Arc::clone(&rest_runtime) as Arc<dyn SecretBackend>;
         Ok(Self {
+            usage,
             backend: rest_runtime,
             checkpoint_backend: Some(checkpoint_backend),
             image_backend,
@@ -386,7 +408,7 @@ impl BoxliteRuntime {
                 None,
             );
         }
-        result
+        result.map(|bx| bx.with_usage(&self.usage))
     }
 
     /// Persist a replacement under a trusted Runner key. Never adopt by name.
@@ -428,7 +450,7 @@ impl BoxliteRuntime {
                 Err(_) => telemetry.record(Kind::Create, None, false, None),
             }
         }
-        result
+        result.map(|(bx, c)| (bx.with_usage(&self.usage), c))
     }
 
     /// Get a handle to an existing box by ID or name.
@@ -437,7 +459,10 @@ impl BoxliteRuntime {
     /// - A box ID (full or prefix)
     /// - A user-defined box name
     pub async fn get(&self, id_or_name: &str) -> BoxliteResult<Option<LiteBox>> {
-        self.backend.get(id_or_name).await
+        self.backend
+            .get(id_or_name)
+            .await
+            .map(|b| b.map(|bx| bx.with_usage(&self.usage)))
     }
 
     /// Get information about a specific box by ID or name (without creating a handle).

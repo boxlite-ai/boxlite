@@ -104,7 +104,7 @@ impl JsBoxlite {
     /// adaptation lives in the binding (`JsBoxliteRestOptions::into_core`).
     #[napi(factory)]
     pub fn rest(options: &JsBoxliteRestOptions) -> Result<Self> {
-        let runtime = BoxliteRuntime::rest(options.into()).map_err(map_err)?;
+        let runtime = BoxliteRuntime::rest_for(options.into(), Sdk::Node).map_err(map_err)?;
         Ok(Self {
             runtime: Arc::new(runtime),
         })

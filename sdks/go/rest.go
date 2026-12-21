@@ -3,6 +3,8 @@ package boxlite
 /*
 #include "bridge.h"
 #include <stdlib.h>
+extern enum BoxliteErrorCode boxlite_internal_go_rest_runtime_new(
+    const CBoxliteRestOptions*, CBoxliteRuntime**, CBoxliteError*);
 */
 import "C"
 import (
@@ -86,7 +88,7 @@ func NewRest(opts BoxliteRestOptions) (*Runtime, error) {
 	}
 
 	var handle *C.CBoxliteRuntime
-	if code := C.boxlite_rest_runtime_new_with_options(cOpts, &handle, &cerr); code != C.Ok {
+	if code := C.boxlite_internal_go_rest_runtime_new(cOpts, &handle, &cerr); code != C.Ok {
 		return nil, freeError(&cerr)
 	}
 

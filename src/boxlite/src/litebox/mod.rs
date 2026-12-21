@@ -72,6 +72,7 @@ pub use config::BoxConfig;
 ///
 /// Following the same pattern as BoxliteRuntime wrapping RuntimeBackend.
 pub struct LiteBox {
+    usage: crate::telemetry::usage::Usage,
     /// Box ID for quick access without locking.
     id: BoxID,
     /// Box name for quick access without locking.
@@ -112,12 +113,18 @@ impl LiteBox {
         let id = box_backend.id().clone();
         let name = box_backend.name().map(|s| s.to_string());
         Self {
+            usage: Default::default(),
             id,
             name,
             box_backend,
             network_backend,
             snapshot_backend,
         }
+    }
+
+    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
+        self.usage = usage.clone();
+        self
     }
 
     pub fn id(&self) -> &BoxID {

@@ -1273,7 +1273,9 @@ impl GlobalFlags {
 
     pub fn create_runtime(&self) -> anyhow::Result<BoxliteRuntime> {
         match self.rest_options()? {
-            Some(opts) => BoxliteRuntime::rest(opts).map_err(Into::into),
+            Some(opts) => {
+                BoxliteRuntime::rest_for(opts, boxlite::telemetry::Sdk::Cli).map_err(Into::into)
+            }
             None => {
                 // No URL anywhere → local runtime, unchanged behavior.
                 let options = self.resolve_runtime_options()?;
