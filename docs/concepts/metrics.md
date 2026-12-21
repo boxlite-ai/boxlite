@@ -36,6 +36,57 @@ BoxMetrics (per-Box live snapshot)
 - **Network direction**: `network_bytes_sent` preserves host-to-guest semantics (Box RX), and `network_bytes_received` preserves guest-to-host semantics (Box TX). CLI `boxlite stats` displays them as `Net RX` and `Net TX`.
 - **Nullability and legacy guest degradation**: Missing metrics (`None` / JSON `null` / `N/A`) are strictly distinguished from genuine `0` readings across Rust, C (`boxlite_box_metrics_v2` / `CBoxMetricsV2.valid_mask`), Go (`BoxMetrics.*Valid` and nullable disk pointers), Python, Node.js, `boxlite serve`, and Runner HTTP responses. Legacy guests that return `UNIMPLEMENTED` for `GetMetrics` degrade CPU, memory, and disk to `N/A` while keeping host network metrics available.
 
+## How a read works
+
+The host checks that the Box is running before contacting either source.
+It collects both snapshots concurrently so a slow network query does not
+delay the start of guest sampling.
+
+```mermaid
+flowchart LR
+    read["metrics()"] --> state{"Running?"}
+    state -->|No| reject["HTTP 409"]
+    state -->|Yes| guest["Guest.GetMetrics"]
+    state -->|Yes| net["gvproxy /stats"]
+    guest -->|CPU, memory, disk| result["BoxMetrics"]
+    net -->|Network| result
+    host["Host counters and timings"] --> result
+```
+
+The guest returns cumulative CPU time and a monotonic timestamp. The host
+keeps the previous sample for that VM run, so every client uses the same
+calculation. For example, 62.5 ms of CPU time in 250 ms with a 0.5-core
+quota uses 50% of the available 125 ms. A missing sample leaves the last
+valid baseline intact. A counter reset or VM resume starts a fresh window.
+
+## Verifying live metrics
+
+The [REST integration tests](../../apps/e2e/cases/test_box_metrics.py) compare
+each running Box's baseline with readings taken under load or after a transfer.
+Each sample travels through the Python SDK, API and Runner. Execution counters
+alone cannot detect a missing Guest RPC because the host maintains them.
+
+| Source | Workload | Expected change |
+| --- | --- | --- |
+| Container CPU | Hash a buffer continuously after the guest signals readiness | At least one sampling window reports CPU above 0% and at most 100% |
+| Guest memory | Keep 64 MiB of touched memory alive | Used memory grows by at least 32 MiB |
+| Disk rootfs | Write and sync a 16 MiB temporary file under `/workspace` | Used space grows by at least 8 MiB |
+| gvproxy | Complete an outbound HTTP request from a separate Box | Both byte counters increase |
+
+The guest signals readiness after writing and syncing the file. The test
+then starts a fresh sampling interval and checks up to four times, 250 ms
+apart, to allow for scheduling delays. It releases the workload over stdin
+after sampling. The memory and disk thresholds allow for background changes.
+Both capacities must stay constant, and usage must stay within each capacity.
+
+Run on the [local E2E stack](../../apps/e2e/README.md) with the current SDK,
+Runner and Guest, cgroup v2 CPU accounting, disk-backed storage and outbound
+access to the suite's `BOXLITE_E2E_EGRESS_ALLOWED_URL` probe.
+
+```sh
+make test:e2e E2E_ARGS=cases/test_box_metrics.py
+```
+
 ## Guest boot duration
 
 The per-box `guest_boot_duration_ms` metric measures how long it takes to connect

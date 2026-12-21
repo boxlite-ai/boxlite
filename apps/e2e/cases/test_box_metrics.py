@@ -1,27 +1,35 @@
-"""Per-box metrics over REST.
+"""Per-box REST metrics from host counters, the running guest and gvproxy."""
 
-Ported from E2B's cloud metrics test
-(`packages/python-sdk/tests/async/sandbox_async/test_metrics.py:9-28`), which polls
-`sbx.get_metrics()` until the platform has produced a sample and then asserts
-the sample's fields. BoxLite's equivalent is `box.metrics()`, proxied straight
-to the runner (apps/api/src/boxlite-rest/boxlite-proxy.controller.ts:201).
-
-The counters are the part worth asserting: `commands_executed_total` is
-produced inside the runner, so a value that tracks the execs this test ran is
-proof the whole chain — client → API → runner → guest → back — is wired, not
-just that the endpoint answers.
-"""
 from __future__ import annotations
 
 import asyncio
 
 import pytest
-
 from conftest import drain
 from e2e_auth import auth_context, request_json
-
+from test_network_egress import REACHABLE_URL, _reaches
 
 EXEC_COUNT = 3
+MIB = 1024 * 1024
+
+# Keep the allocation and file alive until the client finishes sampling.
+RESOURCE_LOAD = """
+import hashlib
+import os
+import select
+import sys
+import tempfile
+
+data = b"x" * (64 * 1024 * 1024)
+with tempfile.TemporaryFile(dir=".") as disk:
+    disk.write(memoryview(data)[:16 * 1024 * 1024])
+    disk.flush()
+    os.fsync(disk.fileno())
+    print("R", flush=True)
+    while not select.select([sys.stdin], [], [], 0)[0]:
+        hashlib.sha256(data).digest()
+    input()
+"""
 
 
 @pytest.mark.asyncio
@@ -53,6 +61,63 @@ async def test_box_metrics_count_the_execs_that_ran(box):
     for name in ("memory_bytes", "cpu_percent"):
         value = getattr(metrics, name)
         assert value is None or value >= 0, f"{name} reported as {value!r}"
+
+
+@pytest.mark.asyncio
+async def test_box_metrics_track_guest_cpu_memory_and_disk(box):
+    async with asyncio.timeout(30):
+        before = await box.metrics()
+        assert before.memory_bytes is not None and before.memory_total_bytes is not None
+        assert (
+            before.disk_used_bytes is not None and before.disk_total_bytes is not None
+        )
+
+        load = await box.exec(
+            "python3",
+            ["-c", RESOURCE_LOAD],
+            cwd="/workspace",
+            timeout_secs=30,
+        )
+        stdin = load.stdin()
+        try:
+            # A one-byte readiness marker survives WebSocket frame boundaries.
+            assert (await anext(load.stdout(), "")).startswith("R"), (
+                "load failed to start"
+            )
+            # Start the CPU window after allocation and fsync have finished.
+            await box.metrics()
+            for _ in range(4):
+                await asyncio.sleep(0.25)
+                sample = await box.metrics()
+                if sample.cpu_percent is not None and sample.cpu_percent > 0:
+                    break
+        finally:
+            await stdin.send_input(b"done\n")
+        assert (await load.wait()).exit_code == 0
+
+    assert sample.cpu_percent is not None and 0 < sample.cpu_percent <= 100
+    assert sample.memory_total_bytes == before.memory_total_bytes
+    assert sample.disk_total_bytes == before.disk_total_bytes
+    assert sample.memory_bytes is not None and sample.disk_used_bytes is not None
+    assert sample.memory_bytes <= sample.memory_total_bytes
+    assert sample.disk_used_bytes <= sample.disk_total_bytes
+    assert sample.memory_bytes - before.memory_bytes >= 32 * MIB
+    assert sample.disk_used_bytes - before.disk_used_bytes >= 8 * MIB
+
+
+@pytest.mark.asyncio
+async def test_box_metrics_track_network_traffic(box):
+    async with asyncio.timeout(60):
+        before = await box.metrics()
+        assert await _reaches(box, REACHABLE_URL), (
+            "guest could not reach the egress probe"
+        )
+        after = await box.metrics()
+
+    for field in ("network_bytes_sent", "network_bytes_received"):
+        initial, final = getattr(before, field), getattr(after, field)
+        assert initial is not None and final is not None, f"missing {field}"
+        assert final > initial, f"{field} did not increase: {initial} -> {final}"
 
 
 @pytest.mark.asyncio
