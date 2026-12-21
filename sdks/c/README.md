@@ -292,7 +292,7 @@ int main() {
         boxlite_runtime_free(runtime);
         return 1;
     }
-    if (boxlite_advanced_options_set_engine(advanced, "libkrun", &error) != Ok) {
+    if (boxlite_advanced_options_set_vmm(advanced, "libkrun", &error) != Ok) {
         fprintf(stderr, "Error %d: %s\n", error.code, error.message);
         boxlite_error_free(&error);
         boxlite_advanced_options_free(advanced);
@@ -568,10 +568,10 @@ user data must stay valid until completion is delivered or the runtime is freed.
 
 #### Box Lifecycle
 
-VMM engine selection lives on `CAdvancedBoxOptions`:
-`boxlite_advanced_options_set_engine(advanced, "native", &error)` selects
+VMM selection lives on `CAdvancedBoxOptions`:
+`boxlite_advanced_options_set_vmm(advanced, "native", &error)` selects
 `"libkrun"` (default) or `"native"` (`NULL` or `""` resets to default; invalid
-values return `InvalidArgument`). `CBoxInfo.engine` reports the persisted engine
+values return `InvalidArgument`). `CBoxInfo.vmm` reports the persisted VMM
 as an owned C string (`NULL` when unknown), freed by `boxlite_free_box_info`.
 
 Nested virtualization is a creation option:

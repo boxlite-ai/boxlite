@@ -324,12 +324,12 @@ pub struct PyAdvancedBoxOptions {
     #[pyo3(get, set)]
     pub capabilities: Option<PyContainerCapabilities>,
 
-    /// VMM engine backend (`"libkrun"` or `"native"`). `None` uses the runtime default.
-    pub engine: Option<String>,
+    /// VMM backend (`"libkrun"` or `"native"`). `None` uses the runtime default.
+    pub vmm: Option<String>,
 }
 
-fn validate_engine(engine: Option<String>) -> boxlite::BoxliteResult<Option<String>> {
-    match engine {
+fn validate_vmm(vmm: Option<String>) -> boxlite::BoxliteResult<Option<String>> {
+    match vmm {
         Some(value) => {
             let kind = VmmKind::parse_selectable(&value)?;
             Ok(Some(kind.as_str().to_string()))
@@ -341,32 +341,32 @@ fn validate_engine(engine: Option<String>) -> boxlite::BoxliteResult<Option<Stri
 #[pymethods]
 impl PyAdvancedBoxOptions {
     #[new]
-    #[pyo3(signature = (security=None, health_check=None, capabilities=None, privileged=false, engine=None))]
+    #[pyo3(signature = (security=None, health_check=None, capabilities=None, privileged=false, vmm=None))]
     fn new(
         security: Option<PySecurityOptions>,
         health_check: Option<PyHealthCheckOptions>,
         capabilities: Option<PyContainerCapabilities>,
         privileged: bool,
-        engine: Option<String>,
+        vmm: Option<String>,
     ) -> PyResult<Self> {
-        let engine = validate_engine(engine).map_err(map_err)?;
+        let vmm = validate_vmm(vmm).map_err(map_err)?;
         Ok(Self {
             security,
             health_check,
             capabilities,
             privileged,
-            engine,
+            vmm,
         })
     }
 
     #[getter]
-    fn engine(&self) -> Option<String> {
-        self.engine.clone()
+    fn vmm(&self) -> Option<String> {
+        self.vmm.clone()
     }
 
     #[setter]
-    fn set_engine(&mut self, engine: Option<String>) -> PyResult<()> {
-        self.engine = validate_engine(engine).map_err(map_err)?;
+    fn set_vmm(&mut self, vmm: Option<String>) -> PyResult<()> {
+        self.vmm = validate_vmm(vmm).map_err(map_err)?;
         Ok(())
     }
 }
@@ -384,47 +384,47 @@ mod tests {
     }
 
     #[test]
-    fn engine_defaults_to_none_and_accepts_selectable_values() {
+    fn vmm_defaults_to_none_and_accepts_selectable_values() {
         let default_opts = PyAdvancedBoxOptions::new(None, None, None, false, None).unwrap();
-        assert_eq!(default_opts.engine(), None);
+        assert_eq!(default_opts.vmm(), None);
 
-        for engine in ["libkrun", "native"] {
+        for vmm in ["libkrun", "native"] {
             let opts =
-                PyAdvancedBoxOptions::new(None, None, None, false, Some(engine.into())).unwrap();
-            assert_eq!(opts.engine().as_deref(), Some(engine));
+                PyAdvancedBoxOptions::new(None, None, None, false, Some(vmm.into())).unwrap();
+            assert_eq!(opts.vmm().as_deref(), Some(vmm));
         }
     }
 
     #[test]
-    fn engine_setter_updates_and_resets_to_none() {
+    fn vmm_setter_updates_and_resets_to_none() {
         let mut opts =
             PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into())).unwrap();
-        assert_eq!(opts.engine().as_deref(), Some("libkrun"));
+        assert_eq!(opts.vmm().as_deref(), Some("libkrun"));
 
-        opts.set_engine(Some("native".into())).unwrap();
-        assert_eq!(opts.engine().as_deref(), Some("native"));
+        opts.set_vmm(Some("native".into())).unwrap();
+        assert_eq!(opts.vmm().as_deref(), Some("native"));
 
-        opts.set_engine(None).unwrap();
-        assert_eq!(opts.engine(), None);
+        opts.set_vmm(None).unwrap();
+        assert_eq!(opts.vmm(), None);
     }
 
     #[test]
-    fn engine_rejects_invalid_values_with_invalid_argument_error() {
+    fn vmm_rejects_invalid_values_with_invalid_argument_error() {
         Python::attach(|py| {
             put_package_on_import_path(py);
             for invalid in ["", "firecracker", "NATIVE", "Libkrun", "bogus"] {
                 let err = PyAdvancedBoxOptions::new(None, None, None, false, Some(invalid.into()))
-                    .expect_err("invalid engine must fail constructor");
+                    .expect_err("invalid vmm must fail constructor");
                 assert_eq!(err.get_type(py).name().unwrap(), "InvalidArgumentError");
 
                 let mut opts =
                     PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into()))
                         .unwrap();
                 let err = opts
-                    .set_engine(Some(invalid.into()))
-                    .expect_err("invalid engine must fail setter");
+                    .set_vmm(Some(invalid.into()))
+                    .expect_err("invalid vmm must fail setter");
                 assert_eq!(err.get_type(py).name().unwrap(), "InvalidArgumentError");
-                assert_eq!(opts.engine().as_deref(), Some("libkrun"));
+                assert_eq!(opts.vmm().as_deref(), Some("libkrun"));
             }
         });
     }

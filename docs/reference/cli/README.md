@@ -487,7 +487,7 @@ takes the command's exit code; `boxlite ps` shows it stopped and
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
-| `--engine <libkrun\|native>` | — | Select the VMM engine (`libkrun` default, or `native` for BoxLite's own VMM) |
+| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM) |
 | `--entrypoint EXEC` | — | Override the image entrypoint |
 | `--detach` | `-d` | Run in the background and print the box ID |
 | `--rm` | — | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
@@ -508,7 +508,7 @@ boxlite run -d --name web -p 8080:80 nginx:alpine
 boxlite run -v $(pwd):/work -w /work alpine:latest ls -la
 boxlite run --cpus 4 --memory 4096 python:slim python -c "print(2+2)"
 boxlite run --cap-add SYS_ADMIN --cap-drop NET_RAW alpine:latest sh
-boxlite run --engine libkrun alpine:latest echo "Hello"
+boxlite run --vmm libkrun alpine:latest echo "Hello"
 boxlite run --rootfs /path/to/rootfs /bin/sh
 ```
 
@@ -644,7 +644,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
-| `--engine <libkrun\|native>` | — | Select the VMM engine (`libkrun` default, or `native` for BoxLite's own VMM); cannot be combined with `--checkpoint` |
+| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); cannot be combined with `--checkpoint` |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
@@ -659,7 +659,7 @@ Also uses [`CapabilityFlags`](#capabilityflags) + [`ResourceFlags`](#resourcefla
 boxlite create --name mybox alpine:latest
 boxlite create -p 8080:80 -v /data:/app/data --name web nginx:alpine
 boxlite create --cap-drop ALL --cap-add NET_BIND_SERVICE --name web nginx:alpine
-boxlite create --engine libkrun --name dev alpine:latest
+boxlite create --vmm libkrun --name dev alpine:latest
 boxlite create --rootfs /path/to/rootfs --name local-rootfs
 ```
 
@@ -797,7 +797,7 @@ format — the clock AutoStop measures idleness against — or `null` for a loca
 box, which records no activity. `Network.Outbound` and `Network.Inbound` each
 carry `Mode` (`enabled` or `disabled`) and `AllowNet`; `Network` is `null` when
 the runtime does not know the policy, such as a REST server that predates it.
-`Engine` reports the box's VMM engine (`libkrun` or `native`), or `null` when
+`Vmm` reports the box's VMM (`libkrun` or `native`), or `null` when
 unavailable from an older REST server.
 
 **Examples:**
@@ -805,7 +805,7 @@ unavailable from an older REST server.
 ```bash
 boxlite inspect mybox
 boxlite inspect --format '{{.State.Status}}' mybox
-boxlite inspect --format '{{.Engine}}' mybox
+boxlite inspect --format '{{.Vmm}}' mybox
 boxlite inspect --format '{{.Network.Inbound.Mode}}' mybox
 boxlite inspect --format '{{.State.StartedAt}}' mybox
 boxlite inspect --format '{{.State.LastActivityAt}}' mybox

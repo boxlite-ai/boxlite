@@ -13,7 +13,7 @@ local SDK deployments. For hosted deployment, see
 
 The [Native VMM engine](native-vmm.md) uses one [guest ELF](../../src/vmm/boot/README.md)
 for ordinary Boxes, Docker and nested KVM. Select it with the custom
-kernel and `--engine native` / `advanced.engine` options.
+kernel and `--vmm native` / `advanced.vmm` options.
 
 Docker needs guest privilege. Nested
 virtualization stays off unless the Box separately opts in.

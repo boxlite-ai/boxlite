@@ -596,7 +596,7 @@ as completed executions with status `126` or `127`.
 | `--auto-stop DURATION` | | Stop the box after this much inactivity; `0` disables |
 | `--auto-delete DURATION` | | Delete the box this long after it stops; `0` disables |
 | `--no-auto-resume` | | Ask a REST server to refuse implicit resume after a box has run; first boot is unaffected, and the embedded runtime records but does not enforce it |
-| `--engine <libkrun\|native>` | | Select the VMM engine (`libkrun` default, or `native` for BoxLite's own VMM) |
+| `--vmm <libkrun\|native>` | | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM) |
 | `--security <enable\|disable>` | | Embedded-runtime sandbox security (default `enable`; env `BOXLITE_SECURITY`); REST servers own this policy |
 
 `-p` is explicit local publication. Remote REST contexts reject it and direct
@@ -617,7 +617,7 @@ boxlite run -d --name openclaw -p 18789:18789 ghcr.io/openclaw/openclaw:main
 boxlite run -v /host/data:/app/data alpine:latest cat /app/data/hello.txt
 boxlite run --rootfs /path/to/rootfs /bin/sh
 boxlite run --cap-drop ALL --cap-add NET_BIND_SERVICE nginx:alpine
-boxlite run --engine libkrun alpine:latest echo "Explicit libkrun"
+boxlite run --vmm libkrun alpine:latest echo "Explicit libkrun"
 ```
 
 ### `boxlite create`
@@ -658,7 +658,7 @@ default, and `exec` still starts it on demand.
 | `--auto-stop DURATION` | | Stop the box after this much inactivity; `0` disables; requires a REST server |
 | `--auto-delete DURATION` | | Delete the box this long after it stops; `0` disables; requires a REST server |
 | `--no-auto-resume` | | Ask a REST server to refuse implicit resume after a box has run; first boot is unaffected, and the embedded runtime records but does not enforce it |
-| `--engine <libkrun\|native>` | | Select the VMM engine (`libkrun` default, or `native` for BoxLite's own VMM) |
+| `--vmm <libkrun\|native>` | | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM) |
 | `--security <enable\|disable>` | | Embedded-runtime sandbox security (default `enable`; env `BOXLITE_SECURITY`); REST servers own this policy |
 
 `-p` is explicit local publication. Remote REST contexts reject it and direct
@@ -671,7 +671,7 @@ boxlite create --name mybox alpine:latest
 boxlite create -p 18789:18789 -v /data:/app/data --name openclaw ghcr.io/openclaw/openclaw:main
 boxlite create --rootfs /path/to/rootfs --name local-rootfs
 boxlite create --cap-drop NET_RAW --name hardened alpine:latest
-boxlite create --engine libkrun --name dev alpine:latest
+boxlite create --vmm libkrun --name dev alpine:latest
 boxlite start mybox
 boxlite start openclaw
 ```
@@ -774,7 +774,7 @@ Display detailed information on one or more boxes (JSON, YAML, or Go-style templ
 `Network` holds both directions of the box's policy, `Outbound` and `Inbound`,
 each with `Mode` (`enabled` or `disabled`) and `AllowNet`. It is `null` when the
 runtime does not know the policy, such as a REST server that predates it.
-`Engine` reports the box's VMM engine (`libkrun` or `native`), or `null` when a
+`Vmm` reports the box's VMM (`libkrun` or `native`), or `null` when a
 remote server does not report it.
 
 **Examples:**
@@ -782,7 +782,7 @@ remote server does not report it.
 ```bash
 boxlite inspect mybox
 boxlite inspect -f '{{.State.Status}}' mybox
-boxlite inspect -f '{{.Engine}}' mybox
+boxlite inspect -f '{{.Vmm}}' mybox
 boxlite inspect -f '{{.Network.Inbound.Mode}}' mybox
 boxlite inspect --latest -f yaml
 boxlite inspect box1 box2 -f json

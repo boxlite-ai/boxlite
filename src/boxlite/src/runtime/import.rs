@@ -112,8 +112,8 @@ fn options_from_manifest(
     if options.advanced.nested_virtualization {
         return Err(rejected_upload("nested virtualization"));
     }
-    if options.advanced.engine.is_some() {
-        return Err(rejected_upload("engine selection"));
+    if options.advanced.vmm.is_some() {
+        return Err(rejected_upload("vmm selection"));
     }
     if options.advanced.privileged {
         return Err(rejected_upload("privileged mode"));
@@ -317,9 +317,9 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_import_rejects_engine_selection() {
+    fn untrusted_import_rejects_vmm_selection() {
         let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
-        advanced.engine = Some(crate::vmm::VmmKind::Native);
+        advanced.vmm = Some(crate::vmm::VmmKind::Native);
         let options = BoxOptions {
             advanced,
             ..Default::default()
@@ -330,7 +330,7 @@ mod tests {
                 .unwrap_err();
 
         assert!(matches!(error, BoxliteError::Unsupported(_)), "{error:?}");
-        assert!(error.to_string().contains("engine selection"));
+        assert!(error.to_string().contains("vmm selection"));
     }
 
     #[test]

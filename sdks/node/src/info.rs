@@ -260,8 +260,8 @@ pub struct JsBoxInfo {
     /// Guest privilege recorded at creation, when the producer reported it.
     pub privileged: Option<bool>,
 
-    /// VMM engine recorded at creation (`"libkrun"` or `"native"`), when reported.
-    pub engine: Option<String>,
+    /// VMM backend recorded at creation (`"libkrun"` or `"native"`), when reported.
+    pub vmm: Option<String>,
 
     /// Network configuration and resolved local publications, when available.
     pub network: Either<JsNetworkInfo, Null>,
@@ -302,7 +302,7 @@ impl From<BoxInfo> for JsBoxInfo {
             cpus: info.cpus,
             memory_mib: info.memory_mib,
             privileged: info.privileged,
-            engine: info.engine.map(|e| e.as_str().to_string()),
+            vmm: info.vmm.map(|v| v.as_str().to_string()),
             network: match info.network {
                 Some(network) => Either::A(JsNetworkInfo::from(network)),
                 None => Either::B(Null),
@@ -342,7 +342,7 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
-            engine: None,
+            vmm: None,
             network,
             labels: HashMap::new(),
             auto_stop: 0,
@@ -476,17 +476,17 @@ mod tests {
     }
 
     #[test]
-    fn box_info_conversion_exposes_engine() {
+    fn box_info_conversion_exposes_vmm() {
         use boxlite::VmmKind;
 
-        for (engine, expected) in [
+        for (vmm, expected) in [
             (Some(VmmKind::Libkrun), Some("libkrun")),
             (Some(VmmKind::Native), Some("native")),
             (None, None),
         ] {
             let mut info = core_info(None);
-            info.engine = engine;
-            assert_eq!(JsBoxInfo::from(info).engine.as_deref(), expected);
+            info.vmm = vmm;
+            assert_eq!(JsBoxInfo::from(info).vmm.as_deref(), expected);
         }
     }
 }

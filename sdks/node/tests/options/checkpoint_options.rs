@@ -39,21 +39,21 @@ fn checkpoint_conversion_rejects_explicit_defaults_and_empty_collections() {
             o.advanced = Some(JsAdvancedBoxOptions {
                 privileged: Some(false),
                 capabilities: None,
-                engine: None,
+                vmm: None,
             })
         },
         |o| {
             o.advanced = Some(JsAdvancedBoxOptions {
                 privileged: None,
                 capabilities: None,
-                engine: Some("libkrun".into()),
+                vmm: Some("libkrun".into()),
             })
         },
         |o| {
             o.advanced = Some(JsAdvancedBoxOptions {
                 privileged: None,
                 capabilities: None,
-                engine: Some("native".into()),
+                vmm: Some("native".into()),
             })
         },
         |o| o.env = Some(vec![]),

@@ -307,11 +307,11 @@ impl CreateBoxRequest {
             // unable to tell the two apart.
             advanced: (options.advanced.privileged
                 || options.advanced.capabilities().is_some()
-                || options.advanced.engine.is_some())
+                || options.advanced.vmm.is_some())
             .then(|| CreateBoxAdvancedOptions {
                 privileged: options.advanced.privileged,
                 capabilities: options.advanced.capabilities().cloned(),
-                engine: options.advanced.engine,
+                vmm: options.advanced.vmm,
             }),
             // The deprecated remove-on-stop flag was never applied by the cloud
             // control-plane mapper. Keep remote defaults unchanged and only send
@@ -330,7 +330,7 @@ pub(crate) struct CreateBoxAdvancedOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ContainerCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub engine: Option<crate::vmm::VmmKind>,
+    pub vmm: Option<crate::vmm::VmmKind>,
 }
 
 /// A mount on the wire. Only managed volumes exist here — a REST server has no
@@ -515,9 +515,9 @@ pub(crate) struct BoxResponse {
     /// The stored guest privilege mode, unknown when an older server omits it.
     #[serde(default)]
     pub privileged: Option<bool>,
-    /// The persisted VMM engine, unknown when an older server omits it.
+    /// The persisted VMM, unknown when an older server omits it.
     #[serde(default)]
-    pub engine: Option<crate::vmm::VmmKind>,
+    pub vmm: Option<crate::vmm::VmmKind>,
     #[serde(default)]
     pub labels: HashMap<String, String>,
     /// Absent while the box's main command is still running. An older server
@@ -580,7 +580,7 @@ impl BoxResponse {
             cpus: self.cpus,
             memory_mib: self.memory_mib,
             privileged: self.privileged,
-            engine: self.engine,
+            vmm: self.vmm,
             // Local host bindings never travel over REST, so a published
             // policy arrives with `published_ports: None`; a server that
             // predates the field leaves the whole thing unknown.
@@ -1600,7 +1600,7 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
-            engine: None,
+            vmm: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 1800,
@@ -1632,7 +1632,7 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
-            engine: None,
+            vmm: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 1800,
@@ -1671,7 +1671,7 @@ mod tests {
             cpus: 1.0,
             memory_mib: 256,
             privileged: None,
-            engine: None,
+            vmm: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 900,
@@ -1703,7 +1703,7 @@ mod tests {
             cpus: 1.0,
             memory_mib: 256,
             privileged: None,
-            engine: None,
+            vmm: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 900,
@@ -1784,7 +1784,7 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
-            engine: None,
+            vmm: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 900,

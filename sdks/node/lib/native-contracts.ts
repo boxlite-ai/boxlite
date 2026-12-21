@@ -341,14 +341,14 @@ export interface JsContainerCapabilities {
   drop?: string[];
 }
 
-export type BoxEngine = "libkrun" | "native";
+export type BoxVmm = "libkrun" | "native";
 
 export interface JsAdvancedBoxOptions {
   /** Guest privilege; does not relax the runner's sandbox. */
   privileged?: boolean;
   capabilities?: JsContainerCapabilities;
-  /** VMM engine backend (`"libkrun"` or `"native"`). Omit for runtime default. */
-  engine?: BoxEngine;
+  /** VMM backend (`"libkrun"` or `"native"`). Omit for runtime default. */
+  vmm?: BoxVmm;
 }
 
 export interface JsBoxOptions {
@@ -496,7 +496,7 @@ export interface JsBoxInfo {
   cpus: number;
   memoryMib: number;
   privileged?: boolean;
-  engine?: string;
+  vmm?: string;
   network: JsNetworkInfo | null;
   autoStop: number;
   autoDelete: number;

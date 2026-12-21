@@ -589,14 +589,14 @@ describe('CreateBoxDto secrets', () => {
   })
 })
 
-describe('CreateBoxDto engine policy', () => {
-  it('accepts requests that omit advanced.engine', async () => {
+describe('CreateBoxDto vmm policy', () => {
+  it('accepts requests that omit advanced.vmm', async () => {
     const errors = await validate(plainToInstance(CreateBoxDto, { image: 'alpine:latest', advanced: {} }))
     expect(errors).toHaveLength(0)
   })
 
-  it.each(['libkrun', 'native'])('rejects advanced.engine=%s for cloud boxes', async (engine) => {
-    const errors = await validate(plainToInstance(CreateBoxDto, { image: 'alpine:latest', advanced: { engine } }))
-    expect(JSON.stringify(errors)).toContain('engine selection is not supported for cloud boxes')
+  it.each(['libkrun', 'native'])('rejects advanced.vmm=%s for cloud boxes', async (vmm) => {
+    const errors = await validate(plainToInstance(CreateBoxDto, { image: 'alpine:latest', advanced: { vmm } }))
+    expect(JSON.stringify(errors)).toContain('vmm selection is not supported for cloud boxes')
   })
 })

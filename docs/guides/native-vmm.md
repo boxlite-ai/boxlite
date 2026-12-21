@@ -7,29 +7,29 @@ networking, and virtio-console. Unsupported requests fail explicitly:
 missing or non-ELF kernels, a virtio-fs root, checkpoint restore, and datagram
 network backends.
 
-Selecting an engine (`libkrun` or `native`) is a formal option on `create` and
-`run`. Because the native engine does not bundle a kernel yet, passing a kernel
+Selecting a VMM (`libkrun` or `native`) is a formal option on `create` and
+`run`. Because the native VMM does not bundle a kernel yet, passing a kernel
 via `--kernel` or `advanced.kernel` requires the `custom-kernel` RC feature
 (build the pinned kernel with `make vmm:boot` and pass
 `target/vmm/boot/x86_64/vmlinux`). Runtime directory mounts (`boxlite mount` /
 `box.mount()`) require a Linux x86_64 native box without `CAP_SYS_ADMIN`.
 
-## Selecting the engine
+## Selecting the VMM
 
 ### CLI
 
 ```bash
 BOXLITE_EXPERIMENTAL=custom-kernel boxlite run \
-  --engine native \
+  --vmm native \
   --kernel /absolute/path/to/vmlinux \
   --kernel-format elf \
   --rm alpine:latest echo hello
 
-boxlite inspect -f '{{.Engine}}' <box-id>
+boxlite inspect -f '{{.Vmm}}' <box-id>
 ```
 
-Use `--engine libkrun` to request libkrun explicitly, or omit `--engine` to keep
-the default (`libkrun`). `--engine` cannot be combined with `--checkpoint`.
+Use `--vmm libkrun` to request libkrun explicitly, or omit `--vmm` to keep
+the default (`libkrun`). `--vmm` cannot be combined with `--checkpoint`.
 
 ### Rust
 
@@ -47,27 +47,27 @@ custom_kernel::configure(
     &mut options,
     KernelOptions::new("/absolute/path/to/vmlinux").with_format(KernelFormat::Elf),
 );
-options.advanced.engine = Some(VmmKind::Native);
+options.advanced.vmm = Some(VmmKind::Native);
 
 let box_ = runtime.create(options, None).await?;
-assert_eq!(box_.info().await?.engine, Some(VmmKind::Native));
+assert_eq!(box_.info().await?.vmm, Some(VmmKind::Native));
 ```
 
 ### SDKs and REST
 
-Every SDK selects the engine on `AdvancedBoxOptions` (`"libkrun"` or `"native"`,
-unset for default) and exposes the persisted engine on `BoxInfo`:
+Every SDK selects the VMM on `AdvancedBoxOptions` (`"libkrun"` or `"native"`,
+unset for default) and exposes the persisted VMM on `BoxInfo`:
 
-- **Python**: `BoxOptions(image="alpine:latest", advanced=AdvancedBoxOptions(engine="native"))`, read via `info.engine`.
-- **Node/TS**: `{ image: "alpine:latest", advanced: { engine: "native" } }` (`BoxEngine = "libkrun" | "native"`), read via `info.engine`.
-- **Go**: `advanced.SetEngine(boxlite.EngineNative)` (or `boxlite.EngineLibkrun`), read via `info.Engine`.
-- **C**: `boxlite_advanced_options_set_engine(advanced, "native", &error)`, read via `info->engine`.
-- **REST**: `POST /v1/{prefix}/boxes` accepts `advanced.engine` (`"libkrun"` or `"native"`, omitted when default) and returns `engine` on `Box`; servers that do not support the requested engine reject it.
+- **Python**: `BoxOptions(image="alpine:latest", advanced=AdvancedBoxOptions(vmm="native"))`, read via `info.vmm`.
+- **Node/TS**: `{ image: "alpine:latest", advanced: { vmm: "native" } }` (`BoxVmm = "libkrun" | "native"`), read via `info.vmm`.
+- **Go**: `advanced.SetVmm(boxlite.VmmNative)` (or `boxlite.VmmLibkrun`), read via `info.Vmm`.
+- **C**: `boxlite_advanced_options_set_vmm(advanced, "native", &error)`, read via `info->vmm`.
+- **REST**: `POST /v1/{prefix}/boxes` accepts `advanced.vmm` (`"libkrun"` or `"native"`, omitted when default) and returns `vmm` on `Box`; servers that do not support the requested VMM reject it.
 
-The engine choice is persisted with the box and is immutable after creation:
-`get_or_create` refuses to reuse a box running on a different engine, and a
-request without an engine asks for the default `libkrun` engine, so it does not
-reuse a native box either. Uploaded archives containing `advanced.engine` are
+The VMM choice is persisted with the box and is immutable after creation:
+`get_or_create` refuses to reuse a box running on a different VMM, and a
+request without a `vmm` asks for the default `libkrun` VMM, so it does not
+reuse a native box either. Uploaded archives containing `advanced.vmm` are
 rejected on REST import.
 
 ## Nested KVM
@@ -75,7 +75,7 @@ rejected on REST import.
 On Linux x86_64, rebuild the kernel with `make vmm:boot:host`.
 Enable `ExperimentalFeature::NestedVirtualization` alongside
 `ExperimentalFeature::CustomKernel` and keep these permissions on restart.
-Before creating the box, set `options.advanced.engine = Some(VmmKind::Native)`
+Before creating the box, set `options.advanced.vmm = Some(VmmKind::Native)`
 and call `boxlite::experimental::nested_virtualization::configure(&mut options)`.
 
 The host must enable nested KVM and expose VMX or SVM in its supported guest

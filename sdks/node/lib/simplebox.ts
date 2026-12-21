@@ -14,7 +14,7 @@ import type { ExecOptions, ExecResult } from "./exec.js";
 import { getJsBoxlite } from "./native.js";
 import type { Agents } from "./agents.js";
 import type {
-  BoxEngine,
+  BoxVmm,
   JsBox,
   JsBoxInfo,
   JsBoxOptions,
@@ -36,7 +36,7 @@ import type {
 } from "./native-contracts.js";
 
 export type {
-  BoxEngine,
+  BoxVmm,
   SocketAddress,
   TunnelOptions,
 } from "./native-contracts.js";
@@ -397,8 +397,8 @@ export interface AdvancedBoxOptions {
   /** Guest privilege; requires privileged_enabled from a REST server. */
   privileged?: boolean;
   capabilities?: ContainerCapabilities;
-  /** VMM engine backend (`"libkrun"` or `"native"`). Omit for runtime default. */
-  engine?: BoxEngine;
+  /** VMM backend (`"libkrun"` or `"native"`). Omit for runtime default. */
+  vmm?: BoxVmm;
 }
 
 /** Box-scoped network operations for a SimpleBox. */
@@ -714,7 +714,7 @@ export class SimpleBox {
                   drop: [...(options.advanced.capabilities.drop ?? [])],
                 }
               : undefined,
-            engine: options.advanced.engine,
+            vmm: options.advanced.vmm,
           }
         : undefined,
       security,

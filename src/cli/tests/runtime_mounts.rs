@@ -106,7 +106,7 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
             cmd: Some(vec!["sleep".into(), "300".into()]),
             ..Default::default()
         };
-        options.advanced.engine = Some(VmmKind::Native);
+        options.advanced.vmm = Some(VmmKind::Native);
         custom_kernel::configure(
             &mut options,
             custom_kernel::KernelOptions::new(std::env::var_os("VMM_KERNEL").expect("VMM_KERNEL"))

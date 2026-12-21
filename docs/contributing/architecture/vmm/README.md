@@ -848,14 +848,15 @@ exercise the same restore paths under coverage.
 
 ### Where the engine plugs in (M2)
 
-- **Engine choice.** `AdvancedBoxOptions.engine` (`Option<VmmKind>` in
-  `src/boxlite/src/runtime/advanced_options.rs`) selects `libkrun` (default) or
-  `native` across Rust, CLI (`--engine`), SDKs, and REST. `init_box_variables`
-  and `provision_box` persist it as `BoxConfig.engine_kind`
+- **VMM choice.** `AdvancedBoxOptions.vmm` (`Option<VmmKind>` in
+  `src/boxlite/src/runtime/advanced_options.rs`, with serde alias `"engine"` for
+  legacy persisted records) selects `libkrun` (default) or `native` across Rust,
+  CLI (`--vmm`), SDKs, and REST. `init_box_variables` and `provision_box`
+  persist it as `BoxConfig.engine_kind`
   (`src/boxlite/src/litebox/config.rs:44`), and `vmm_spawn.rs` reads it into
-  the `InstanceSpec` and `ShimController`. `get_or_create` refuses cross-engine
-  reuse, `BoxInfo.engine` reports the persisted engine, and untrusted REST
-  archive imports reject `advanced.engine`.
+  the `InstanceSpec` and `ShimController`. `get_or_create` refuses cross-VMM
+  reuse, `BoxInfo.vmm` reports the persisted VMM, and untrusted REST
+  archive imports reject `advanced.vmm`.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
   a request it cannot serve fails `create` with `Unsupported` (no kernel, a

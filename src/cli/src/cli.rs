@@ -1426,21 +1426,21 @@ impl ResourceFlags {
 }
 
 // ============================================================================
-// ENGINE FLAGS
+// VMM FLAGS
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "lowercase")]
-pub enum EngineArg {
+pub enum VmmArg {
     Libkrun,
     Native,
 }
 
-impl From<EngineArg> for boxlite::VmmKind {
-    fn from(engine: EngineArg) -> Self {
-        match engine {
-            EngineArg::Libkrun => Self::Libkrun,
-            EngineArg::Native => Self::Native,
+impl From<VmmArg> for boxlite::VmmKind {
+    fn from(vmm: VmmArg) -> Self {
+        match vmm {
+            VmmArg::Libkrun => Self::Libkrun,
+            VmmArg::Native => Self::Native,
         }
     }
 }

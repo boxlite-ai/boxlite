@@ -38,7 +38,7 @@ async fn nested_virtualization_runs_a_child_vcpu() {
             KernelOptions::new(std::env::var_os("VMM_KERNEL").unwrap())
                 .with_format(KernelFormat::Elf),
         );
-        options.advanced.engine = Some(VmmKind::Native);
+        options.advanced.vmm = Some(VmmKind::Native);
         if mode == "on" {
             nested_virtualization::configure(&mut options);
         }

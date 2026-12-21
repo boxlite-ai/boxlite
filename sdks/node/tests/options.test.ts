@@ -5,7 +5,7 @@
  */
 
 import { describe, test, expect, vi } from "vitest";
-import type { BoxEngine, Secret, SimpleBoxOptions } from "../lib/simplebox.js";
+import type { BoxVmm, Secret, SimpleBoxOptions } from "../lib/simplebox.js";
 import type { JsBoxInfo } from "../lib/native-contracts.js";
 
 vi.mock("../lib/native.js", () => ({
@@ -69,25 +69,25 @@ describe("SimpleBoxOptions", () => {
     const nativeOptions = (box as any)._boxOpts;
     expect(nativeOptions.advanced.privileged).toBe(true);
     expect(nativeOptions.advanced.capabilities).toBeUndefined();
-    expect(nativeOptions.advanced.engine).toBeUndefined();
+    expect(nativeOptions.advanced.vmm).toBeUndefined();
   });
 
-  test("forwards advanced engine selection", async () => {
+  test("forwards advanced vmm selection", async () => {
     const { SimpleBox } = await import("../lib/simplebox.js");
-    for (const engine of ["libkrun", "native"] as BoxEngine[]) {
-      const box = new SimpleBox({ advanced: { engine } });
+    for (const vmm of ["libkrun", "native"] as BoxVmm[]) {
+      const box = new SimpleBox({ advanced: { vmm } });
       const nativeOptions = (box as any)._boxOpts;
-      expect(nativeOptions.advanced.engine).toBe(engine);
+      expect(nativeOptions.advanced.vmm).toBe(vmm);
       expect(nativeOptions.advanced.privileged).toBeUndefined();
       expect(nativeOptions.advanced.capabilities).toBeUndefined();
     }
   });
 
-  test("JsBoxInfo exposes optional engine string", () => {
-    const info: Pick<JsBoxInfo, "engine"> = { engine: "native" };
-    expect(info.engine).toBe("native");
-    const absent: Pick<JsBoxInfo, "engine"> = {};
-    expect(absent.engine).toBeUndefined();
+  test("JsBoxInfo exposes optional vmm string", () => {
+    const info: Pick<JsBoxInfo, "vmm"> = { vmm: "native" };
+    expect(info.vmm).toBe("native");
+    const absent: Pick<JsBoxInfo, "vmm"> = {};
+    expect(absent.vmm).toBeUndefined();
   });
 
   test("accepts cmd array", () => {

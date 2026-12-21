@@ -122,24 +122,23 @@ impl VmmKind {
         }
     }
 
-    /// Parse a user-selectable engine name (`"libkrun"` or `"native"`).
+    /// Parse a user-selectable VMM name (`"libkrun"` or `"native"`).
     pub fn parse_selectable(value: &str) -> BoxliteResult<Self> {
         match value {
             "libkrun" => Ok(Self::Libkrun),
             "native" => Ok(Self::Native),
             _ => Err(BoxliteError::InvalidArgument(format!(
-                "invalid engine {value:?}; expected \"libkrun\" or \"native\""
+                "invalid vmm {value:?}; expected \"libkrun\" or \"native\""
             ))),
         }
     }
 
-    /// Verify that this engine kind is user-selectable for box creation.
+    /// Verify that this VMM kind is user-selectable for box creation.
     pub fn validate_selectable(self) -> BoxliteResult<()> {
         match self {
             Self::Libkrun | Self::Native => Ok(()),
             Self::Firecracker => Err(BoxliteError::Unsupported(
-                "engine \"firecracker\" is not supported; expected \"libkrun\" or \"native\""
-                    .into(),
+                "vmm \"firecracker\" is not supported; expected \"libkrun\" or \"native\"".into(),
             )),
         }
     }

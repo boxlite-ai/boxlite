@@ -31,7 +31,7 @@ import type {
   JsOptions,
 } from "./native-contracts.js";
 export type {
-  BoxEngine,
+  BoxVmm,
   CheckpointHandle,
   CheckpointInfo,
   CheckpointKind,

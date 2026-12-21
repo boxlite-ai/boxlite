@@ -140,10 +140,10 @@ pub struct CBoxInfo {
     /// Declared on-registry size, in bytes, of that image; `0` when
     /// [`Self::resolved_image_digest`] is null.
     pub resolved_image_size: i64,
-    /// Persisted VMM engine name for this box (`"libkrun"` or `"native"`).
+    /// Persisted VMM name for this box (`"libkrun"` or `"native"`).
     /// Null when unknown (for example from an older REST server that does not
     /// report it). Owned and freed with the rest of this struct.
-    pub engine: *mut c_char,
+    pub vmm: *mut c_char,
 }
 
 #[repr(C)]
@@ -375,9 +375,9 @@ impl CBoxInfo {
                 .resolved_image
                 .as_ref()
                 .map_or(0, |resolved| resolved.total_layer_size),
-            engine: info
-                .engine
-                .map(|engine| to_c_str(engine.as_str()))
+            vmm: info
+                .vmm
+                .map(|vmm| to_c_str(vmm.as_str()))
                 .unwrap_or(ptr::null_mut()),
         }
     }
@@ -394,7 +394,7 @@ pub unsafe fn free_box_info(info: *mut CBoxInfo) {
         free_str(info_ref.image);
         free_str(info_ref.status);
         free_str(info_ref.resolved_image_digest);
-        free_str(info_ref.engine);
+        free_str(info_ref.vmm);
         free_network_info(info_ref.network);
         free_exit_code(info_ref.exit_code);
     }
@@ -873,44 +873,44 @@ mod tests {
             started_at: None,
             last_activity_at: None,
             resolved_image: None,
-            engine: None,
+            vmm: None,
         }
     }
 
     #[test]
-    fn box_info_carries_the_engine() {
+    fn box_info_carries_the_vmm() {
         use std::mem::offset_of;
 
-        assert!(offset_of!(CBoxInfo, engine) > offset_of!(CBoxInfo, resolved_image_size));
+        assert!(offset_of!(CBoxInfo, vmm) > offset_of!(CBoxInfo, resolved_image_size));
 
         let _guard = FREE_STR_LOCK.lock().unwrap();
 
-        for (engine, expected) in [
+        for (vmm, expected) in [
             (Some(boxlite::VmmKind::Libkrun), Some("libkrun")),
             (Some(boxlite::VmmKind::Native), Some("native")),
             (None, None),
         ] {
             let mut rust_info = box_info_with_exit_code(None);
-            rust_info.engine = engine;
+            rust_info.vmm = vmm;
             let mut c_info = CBoxInfo::from_box_info(&rust_info);
             match expected {
                 Some(want) => {
-                    assert!(!c_info.engine.is_null());
+                    assert!(!c_info.vmm.is_null());
                     assert_eq!(
-                        unsafe { CStr::from_ptr(c_info.engine) }.to_str().unwrap(),
+                        unsafe { CStr::from_ptr(c_info.vmm) }.to_str().unwrap(),
                         want
                     );
                 }
-                None => assert!(c_info.engine.is_null()),
+                None => assert!(c_info.vmm.is_null()),
             }
             let before = FREE_STR_CALLS.load(std::sync::atomic::Ordering::SeqCst);
             unsafe { free_box_info(&mut c_info) };
             let freed = FREE_STR_CALLS.load(std::sync::atomic::Ordering::SeqCst) - before;
-            // id + image + status = 3 non-null strings, plus 1 when engine is Some.
+            // id + image + status = 3 non-null strings, plus 1 when vmm is Some.
             assert_eq!(
                 freed,
                 if expected.is_some() { 4 } else { 3 },
-                "engine string must be freed with CBoxInfo"
+                "vmm string must be freed with CBoxInfo"
             );
         }
     }

@@ -76,9 +76,9 @@ export class BoxResponseDto {
 
   @ApiPropertyOptional({
     enum: ['libkrun', 'native'],
-    description: 'Persisted VMM engine for this box; absent means unknown',
+    description: 'Persisted VMM for this box; absent means unknown',
   })
-  engine?: 'libkrun' | 'native'
+  vmm?: 'libkrun' | 'native'
 
   @ApiProperty({
     description: 'Labels attached to the box',

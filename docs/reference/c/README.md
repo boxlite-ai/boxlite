@@ -128,8 +128,8 @@ int main() {
         boxlite_options_free(opts);
         return 1;
     }
-    if (boxlite_advanced_options_set_engine(advanced, "libkrun", &error) != Ok) {
-        fprintf(stderr, "Invalid engine: %s\n", error.message);
+    if (boxlite_advanced_options_set_vmm(advanced, "libkrun", &error) != Ok) {
+        fprintf(stderr, "Invalid VMM: %s\n", error.message);
         boxlite_error_free(&error);
         boxlite_advanced_options_free(advanced);
         boxlite_options_free(opts);
@@ -597,8 +597,8 @@ if (boxlite_advanced_options_new(&advanced, &error) != Ok) {
     boxlite_options_free(opts);
     return 1;
 }
-if (boxlite_advanced_options_set_engine(advanced, "libkrun", &error) != Ok) {
-    fprintf(stderr, "Invalid engine: %s\n", error.message);
+if (boxlite_advanced_options_set_vmm(advanced, "libkrun", &error) != Ok) {
+    fprintf(stderr, "Invalid VMM: %s\n", error.message);
     boxlite_error_free(&error);
     boxlite_advanced_options_free(advanced);
     boxlite_options_free(opts);
@@ -1202,7 +1202,7 @@ if (boxlite_list_info(runtime, on_box_list, &list_request, &error) == Ok) {
 }
 ```
 
-`info->engine` is an owned lowercase C string (`"libkrun"` or `"native"`), or
+`info->vmm` is an owned lowercase C string (`"libkrun"` or `"native"`), or
 `NULL` when unavailable; it is freed with the rest of `CBoxInfo` by
 `boxlite_free_box_info()`.
 

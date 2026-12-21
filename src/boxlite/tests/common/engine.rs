@@ -38,7 +38,7 @@ impl TestRuntime {
             let kernel = std::env::var_os("VMM_KERNEL").ok_or_else(|| {
                 BoxliteError::InvalidArgument("native tests require VMM_KERNEL".into())
             })?;
-            options.advanced.engine = Some(VmmKind::Native);
+            options.advanced.vmm = Some(VmmKind::Native);
             custom_kernel::configure(
                 &mut options,
                 custom_kernel::KernelOptions::new(kernel)

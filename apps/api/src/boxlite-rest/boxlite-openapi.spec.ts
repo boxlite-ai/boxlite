@@ -369,20 +369,20 @@ describe('Hosted replay error contract', () => {
   })
 })
 
-describe('Box API engine selection schemas', () => {
-  it('accepts omission or known engine kinds on CreateBoxRequest.advanced.engine and rejects unknown values', () => {
+describe('Box API VMM selection schemas', () => {
+  it('accepts omission or known VMM kinds on CreateBoxRequest.advanced.vmm and rejects unknown values', () => {
     const validate = validator('CreateBoxRequest')
     expect(validate({ image: 'alpine:latest' })).toBe(true)
     expect(validate({ image: 'alpine:latest', advanced: {} })).toBe(true)
-    for (const engine of ['libkrun', 'native']) {
-      expect(validate({ image: 'alpine:latest', advanced: { engine } })).toBe(true)
+    for (const vmm of ['libkrun', 'native']) {
+      expect(validate({ image: 'alpine:latest', advanced: { vmm } })).toBe(true)
     }
-    for (const engine of [null, '', 'Native', 'firecracker', 'qemu', 123]) {
-      expect(validate({ image: 'alpine:latest', advanced: { engine } })).toBe(false)
+    for (const vmm of [null, '', 'Native', 'firecracker', 'qemu', 123]) {
+      expect(validate({ image: 'alpine:latest', advanced: { vmm } })).toBe(false)
     }
   })
 
-  it('accepts omitted or known engine kinds on Box response and rejects null or unknown values', () => {
+  it('accepts omitted or known VMM kinds on Box response and rejects null or unknown values', () => {
     const validate = validator('Box')
     const base = {
       box_id: 'aB3cD4eF5gH6',
@@ -394,11 +394,11 @@ describe('Box API engine selection schemas', () => {
       memory_mib: 512,
     }
     expect(validate(base)).toBe(true)
-    for (const engine of ['libkrun', 'native']) {
-      expect(validate({ ...base, engine })).toBe(true)
+    for (const vmm of ['libkrun', 'native']) {
+      expect(validate({ ...base, vmm })).toBe(true)
     }
-    for (const engine of [null, 'Native', 'firecracker']) {
-      expect(validate({ ...base, engine })).toBe(false)
+    for (const vmm of [null, 'Native', 'firecracker']) {
+      expect(validate({ ...base, vmm })).toBe(false)
     }
   })
 })

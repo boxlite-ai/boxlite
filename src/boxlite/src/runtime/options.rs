@@ -898,8 +898,8 @@ impl<S> CreateBoxOptions<S> {
         if let Some(capabilities) = self.advanced.capabilities() {
             capabilities.validate()?;
         }
-        if let Some(engine) = self.advanced.engine {
-            engine.validate_selectable()?;
+        if let Some(vmm) = self.advanced.vmm {
+            vmm.validate_selectable()?;
         }
 
         if matches!(self.network, NetworkSpec::Disabled) && !self.ports.is_empty() {
@@ -2758,17 +2758,32 @@ mod tests {
     }
 
     #[test]
-    fn engine_option_roundtrips_and_is_omitted_when_unset() {
+    fn vmm_option_roundtrips_accepts_legacy_engine_alias_and_is_omitted_when_unset() {
         for (raw, expected, canonical) in [
             (
-                r#"{"advanced":{"engine":"native"}}"#,
+                r#"{"advanced":{"vmm":"native"}}"#,
                 crate::vmm::VmmKind::Native,
                 "native",
             ),
             (
-                r#"{"advanced":{"engine":"libkrun"}}"#,
+                r#"{"advanced":{"vmm":"libkrun"}}"#,
                 crate::vmm::VmmKind::Libkrun,
                 "libkrun",
+            ),
+            (
+                r#"{"advanced":{"vmm":"Native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"vmm":"Libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+            (
+                r#"{"advanced":{"engine":"native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
             ),
             (
                 r#"{"advanced":{"engine":"Native"}}"#,
@@ -2782,34 +2797,33 @@ mod tests {
             ),
         ] {
             let stored: BoxOptions = serde_json::from_str(raw).unwrap();
-            assert_eq!(stored.advanced.engine, Some(expected));
-            assert_eq!(
-                serde_json::to_value(stored).unwrap()["advanced"]["engine"],
-                serde_json::json!(canonical)
-            );
+            assert_eq!(stored.advanced.vmm, Some(expected));
+            let serialized = serde_json::to_value(stored).unwrap();
+            assert_eq!(serialized["advanced"]["vmm"], serde_json::json!(canonical));
+            assert!(serialized["advanced"].get("engine").is_none());
         }
 
         let legacy: BoxOptions = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.advanced.engine, None);
+        assert_eq!(legacy.advanced.vmm, None);
         assert!(
             serde_json::to_value(legacy).unwrap()["advanced"]
-                .get("engine")
+                .get("vmm")
                 .is_none()
         );
     }
 
     #[cfg(feature = "rest")]
     #[test]
-    fn checkpoint_source_rejects_explicit_engine() {
-        for engine in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
+    fn checkpoint_source_rejects_explicit_vmm() {
+        for vmm in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
             let mut options = BoxOptions {
                 rootfs: RootfsSpec::Checkpoint("base".into()),
                 ..Default::default()
             };
-            options.advanced.engine = Some(engine);
+            options.advanced.vmm = Some(vmm);
             let err = options
                 .checkpoint_source()
-                .expect_err("checkpoint source must reject explicit engine");
+                .expect_err("checkpoint source must reject explicit vmm");
             assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
         }
     }

@@ -181,23 +181,23 @@ class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIs(response["privileged"], privileged)
 
-    def test_box_metadata_reports_known_engine_and_omits_unknown(self) -> None:
-        """The response preserves the native metadata's engine knowledge."""
-        for engine in ("libkrun", "native", None):
-            with self.subTest(engine=engine):
-                info = _make_box_info("box-engine")
-                info.engine = engine
+    def test_box_metadata_reports_known_vmm_and_omits_unknown(self) -> None:
+        """The response preserves the native metadata's VMM knowledge."""
+        for vmm in ("libkrun", "native", None):
+            with self.subTest(vmm=vmm):
+                info = _make_box_info("box-vmm")
+                info.vmm = vmm
 
                 response = SERVER.box_info_to_dict(info)
 
-                if engine is None:
-                    self.assertNotIn("engine", response)
+                if vmm is None:
+                    self.assertNotIn("vmm", response)
                 else:
-                    self.assertEqual(response["engine"], engine)
+                    self.assertEqual(response["vmm"], vmm)
 
-    def test_create_request_accepts_known_engine_and_rejects_unknown(self) -> None:
-        for engine in ("libkrun", "native"):
-            req = SERVER.CreateBoxRequest.model_validate({"advanced": {"engine": engine}})
+    def test_create_request_accepts_known_vmm_and_rejects_unknown(self) -> None:
+        for vmm in ("libkrun", "native"):
+            req = SERVER.CreateBoxRequest.model_validate({"advanced": {"vmm": vmm}})
             advanced = object()
             with patch.object(
                 SERVER.boxlite,
@@ -209,13 +209,13 @@ class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
             advanced_constructor.assert_called_once_with(
                 privileged=False,
                 capabilities=None,
-                engine=engine,
+                vmm=vmm,
             )
             self.assertIs(options.kwargs["advanced"], advanced)
 
         for bad in ("Native", "firecracker", "qemu", ""):
             with self.assertRaises(ValidationError):
-                SERVER.CreateBoxRequest.model_validate({"advanced": {"engine": bad}})
+                SERVER.CreateBoxRequest.model_validate({"advanced": {"vmm": bad}})
 
     async def asyncSetUp(self) -> None:
         SERVER.state.runtime = None

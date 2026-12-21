@@ -281,7 +281,7 @@ const box = new SimpleBox({
   // configures the outbound direction. Passing it together with `outbound`
   // is rejected.
   advanced: {
-    engine: 'libkrun', // BoxEngine: 'libkrun' (default) | 'native'
+    vmm: 'libkrun', // BoxVmm: 'libkrun' (default) | 'native'
     capabilities: {
       add: ['NET_ADMIN'],
       drop: ['NET_RAW'],
@@ -352,8 +352,8 @@ console.log(refreshed?.network?.publishedPorts);
 await box.stop();
 ```
 
-`info()`, `getInfo()`, and `listInfo()` expose `privileged` and `engine`, the
-guest mode and VMM engine (`"libkrun"` or `"native"`) saved at creation. Local
+`info()`, `getInfo()`, and `listInfo()` expose `privileged` and `vmm`, the
+guest mode and VMM (`"libkrun"` or `"native"`) saved at creation. Local
 metadata reports both values; a REST server that omits either field produces
 `undefined`.
 

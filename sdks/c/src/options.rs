@@ -31,7 +31,7 @@ impl OptionsHandle {
                 "checkpoint must be nonempty valid UTF-8".into(),
             ));
         }
-        if self.checkpoint_override || self.options.advanced.engine.is_some() {
+        if self.checkpoint_override || self.options.advanced.vmm.is_some() {
             return Err(boxlite::BoxliteError::InvalidArgument(
                 "a box created from a checkpoint inherits its saved settings; only name may be set"
                     .into(),

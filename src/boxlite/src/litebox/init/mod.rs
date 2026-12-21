@@ -848,10 +848,10 @@ mod plan_tests {
     }
 
     #[test]
-    fn persisted_engine_choice_does_not_require_experimental_feature() {
-        for engine in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
+    fn persisted_vmm_choice_does_not_require_experimental_feature() {
+        for vmm in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
             let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
-            advanced.engine = Some(engine);
+            advanced.vmm = Some(vmm);
             let options = crate::BoxOptions {
                 advanced,
                 ..Default::default()

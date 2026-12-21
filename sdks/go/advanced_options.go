@@ -24,14 +24,14 @@ import (
 	"unsafe"
 )
 
-// Engine selects the VMM engine used to run a box.
-type Engine string
+// Vmm selects the VMM backend used to run a box.
+type Vmm string
 
 const (
-	// EngineLibkrun selects the default libkrun VMM engine.
-	EngineLibkrun Engine = "libkrun"
-	// EngineNative selects the native BoxLite VMM engine.
-	EngineNative Engine = "native"
+	// VmmLibkrun selects the default libkrun VMM backend.
+	VmmLibkrun Vmm = "libkrun"
+	// VmmNative selects the native BoxLite VMM backend.
+	VmmNative Vmm = "native"
 )
 
 // ContainerCapabilities is the requested Linux capability policy.
@@ -41,20 +41,20 @@ type ContainerCapabilities struct {
 	Drop []string
 }
 
-// SetEngine selects the VMM engine for subsequently created boxes.
-// An empty engine ("") resets the selection to the runtime default (EngineLibkrun).
-// Invalid engine names fail without modifying the previous selection.
-func (a *AdvancedBoxOptions) SetEngine(engine Engine) error {
+// SetVmm selects the VMM backend for subsequently created boxes.
+// An empty vmm ("") resets the selection to the runtime default (VmmLibkrun).
+// Invalid VMM names fail without modifying the previous selection.
+func (a *AdvancedBoxOptions) SetVmm(vmm Vmm) error {
 	if a == nil || a.handle == nil {
 		return fmt.Errorf("boxlite: advanced options handle is closed")
 	}
-	if strings.IndexByte(string(engine), 0) >= 0 {
-		return &Error{Code: ErrInvalidArgument, Message: "engine cannot contain NUL"}
+	if strings.IndexByte(string(vmm), 0) >= 0 {
+		return &Error{Code: ErrInvalidArgument, Message: "vmm cannot contain NUL"}
 	}
-	cEngine := toCString(string(engine))
-	defer C.free(unsafe.Pointer(cEngine))
+	cVmm := toCString(string(vmm))
+	defer C.free(unsafe.Pointer(cVmm))
 	var cerr C.CBoxliteError
-	if C.boxlite_advanced_options_set_engine(a.handle, cEngine, &cerr) != C.Ok {
+	if C.boxlite_advanced_options_set_vmm(a.handle, cVmm, &cerr) != C.Ok {
 		return freeError(&cerr)
 	}
 	return nil

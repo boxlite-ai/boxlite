@@ -1,6 +1,6 @@
 use crate::cli::{
-    CapabilityFlags, EngineArg, GlobalFlags, KernelFlags, ManagementFlags, NetworkFlags,
-    ProcessFlags, PublishFlags, ResourceFlags, VolumeFlags,
+    CapabilityFlags, GlobalFlags, KernelFlags, ManagementFlags, NetworkFlags, ProcessFlags,
+    PublishFlags, ResourceFlags, VmmArg, VolumeFlags,
 };
 use crate::terminal::StreamManager;
 use crate::util::to_shell_exit_code;
@@ -28,9 +28,9 @@ pub struct RunArgs {
     #[command(flatten)]
     pub network: NetworkFlags,
 
-    /// VMM engine to run this box (default: libkrun)
-    #[arg(long = "engine", value_enum, value_name = "ENGINE")]
-    pub engine: Option<EngineArg>,
+    /// VMM to run this box (default: libkrun)
+    #[arg(long = "vmm", value_enum, value_name = "VMM")]
+    pub vmm: Option<VmmArg>,
 
     #[command(flatten)]
     pub management: ManagementFlags,
@@ -106,7 +106,7 @@ fn build_options(
     args.volume.apply_to(&mut options, home)?;
     args.network.apply_to(&mut options)?;
     args.process.apply_to(&mut options)?;
-    options.advanced.engine = args.engine.map(Into::into);
+    options.advanced.vmm = args.vmm.map(Into::into);
 
     options.detach = args.detach;
     if args.rm && !args.detach {
@@ -385,24 +385,24 @@ mod tests {
     }
 
     #[test]
-    fn run_engine_flag_reaches_box_options() {
+    fn run_vmm_flag_reaches_box_options() {
         for (raw, expected) in [
             ("libkrun", boxlite::VmmKind::Libkrun),
             ("native", boxlite::VmmKind::Native),
         ] {
-            let cli = Cli::try_parse_from(["boxlite", "run", "--engine", raw, "alpine"])
-                .expect("run --engine should parse");
+            let cli = Cli::try_parse_from(["boxlite", "run", "--vmm", raw, "alpine"])
+                .expect("run --vmm should parse");
             let Commands::Run(args) = cli.command else {
                 panic!("expected run command");
             };
             let (rootfs, cmd) = args.rootfs_and_command().unwrap();
             let opts = build_options(&args, None, rootfs, cmd).unwrap();
-            assert_eq!(opts.advanced.engine, Some(expected));
+            assert_eq!(opts.advanced.vmm, Some(expected));
         }
 
         assert!(
-            Cli::try_parse_from(["boxlite", "run", "--engine", "firecracker", "alpine"]).is_err(),
-            "unsupported engine value must fail argument parsing"
+            Cli::try_parse_from(["boxlite", "run", "--vmm", "firecracker", "alpine"]).is_err(),
+            "unsupported vmm value must fail argument parsing"
         );
     }
 }

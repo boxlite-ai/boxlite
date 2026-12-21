@@ -9,70 +9,70 @@ import (
 	"testing"
 )
 
-func TestEngineConstants(t *testing.T) {
-	if string(EngineLibkrun) != "libkrun" {
-		t.Errorf("EngineLibkrun = %q, want %q", EngineLibkrun, "libkrun")
+func TestVmmConstants(t *testing.T) {
+	if string(VmmLibkrun) != "libkrun" {
+		t.Errorf("VmmLibkrun = %q, want %q", VmmLibkrun, "libkrun")
 	}
-	if string(EngineNative) != "native" {
-		t.Errorf("EngineNative = %q, want %q", EngineNative, "native")
+	if string(VmmNative) != "native" {
+		t.Errorf("VmmNative = %q, want %q", VmmNative, "native")
 	}
 }
 
-func TestAdvancedOptionsSetEngine(t *testing.T) {
+func TestAdvancedOptionsSetVmm(t *testing.T) {
 	advanced, err := NewAdvancedBoxOptions()
 	if err != nil {
 		t.Fatalf("NewAdvancedBoxOptions: %v", err)
 	}
 	defer advanced.Close()
 
-	for _, engine := range []Engine{EngineLibkrun, EngineNative, ""} {
-		if err := advanced.SetEngine(engine); err != nil {
-			t.Fatalf("SetEngine(%q) unexpected error: %v", engine, err)
+	for _, vmm := range []Vmm{VmmLibkrun, VmmNative, ""} {
+		if err := advanced.SetVmm(vmm); err != nil {
+			t.Fatalf("SetVmm(%q) unexpected error: %v", vmm, err)
 		}
 	}
 
-	// Set a valid engine, then verify invalid inputs fail with ErrInvalidArgument.
-	if err := advanced.SetEngine(EngineNative); err != nil {
-		t.Fatalf("SetEngine(EngineNative): %v", err)
+	// Set a valid VMM, then verify invalid inputs fail with ErrInvalidArgument.
+	if err := advanced.SetVmm(VmmNative); err != nil {
+		t.Fatalf("SetVmm(VmmNative): %v", err)
 	}
-	for _, invalid := range []Engine{
-		Engine("firecracker"),
-		Engine("NATIVE"),
-		Engine("unknown"),
-		Engine("native\x00extra"),
+	for _, invalid := range []Vmm{
+		Vmm("firecracker"),
+		Vmm("NATIVE"),
+		Vmm("unknown"),
+		Vmm("native\x00extra"),
 	} {
-		err := advanced.SetEngine(invalid)
+		err := advanced.SetVmm(invalid)
 		if !IsInvalidArgument(err) {
-			t.Errorf("SetEngine(%q) = %v, want ErrInvalidArgument", invalid, err)
+			t.Errorf("SetVmm(%q) = %v, want ErrInvalidArgument", invalid, err)
 		}
 	}
 
 	cfg := &boxConfig{}
 	WithAdvancedOptions(advanced)(cfg)
 	if err := buildAndFreeCOptions("alpine:latest", cfg); err != nil {
-		t.Fatalf("buildAndFreeCOptions with engine: %v", err)
+		t.Fatalf("buildAndFreeCOptions with vmm: %v", err)
 	}
 
-	// Checkpoint mutual exclusion: combining WithCheckpoint and WithAdvancedOptions(engine) fails.
+	// Checkpoint mutual exclusion: combining WithCheckpoint and WithAdvancedOptions(vmm) fails.
 	checkpointCfg := &boxConfig{}
 	WithCheckpoint("base")(checkpointCfg)
 	WithAdvancedOptions(advanced)(checkpointCfg)
 	if err := buildAndFreeCOptions("", checkpointCfg); !IsInvalidArgument(err) {
-		t.Fatalf("checkpoint + engine advanced options: got %v, want ErrInvalidArgument", err)
+		t.Fatalf("checkpoint + vmm advanced options: got %v, want ErrInvalidArgument", err)
 	}
 
 	// Closed and nil handles are rejected.
 	advanced.Close()
-	if err := advanced.SetEngine(EngineLibkrun); err == nil {
-		t.Fatal("SetEngine on closed handle should fail")
+	if err := advanced.SetVmm(VmmLibkrun); err == nil {
+		t.Fatal("SetVmm on closed handle should fail")
 	}
 	var nilAdvanced *AdvancedBoxOptions
-	if err := nilAdvanced.SetEngine(EngineLibkrun); err == nil {
-		t.Fatal("SetEngine on nil handle should fail")
+	if err := nilAdvanced.SetVmm(VmmLibkrun); err == nil {
+		t.Fatal("SetVmm on nil handle should fail")
 	}
 }
 
-func TestEngineRestRoundTripAndBoxInfo(t *testing.T) {
+func TestVmmRestRoundTripAndBoxInfo(t *testing.T) {
 	var mu sync.Mutex
 	var createBodies []map[string]any
 
@@ -100,7 +100,7 @@ func TestEngineRestRoundTripAndBoxInfo(t *testing.T) {
 				"memory_mib": 256,
 			}
 			if callIdx == 1 {
-				resp["engine"] = "native"
+				resp["vmm"] = "native"
 			} else {
 				resp["box_id"] = "box-default"
 				resp["name"] = "default-demo"
@@ -117,7 +117,7 @@ func TestEngineRestRoundTripAndBoxInfo(t *testing.T) {
 				"image":      "alpine:latest",
 				"cpus":       1,
 				"memory_mib": 256,
-				"engine":     "native",
+				"vmm":        "native",
 			})
 
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/boxes/box-default":
@@ -146,17 +146,17 @@ func TestEngineRestRoundTripAndBoxInfo(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1) Explicit EngineNative (verify failed invalid SetEngine doesn't overwrite it).
+	// 1) Explicit VmmNative (verify failed invalid SetVmm doesn't overwrite it).
 	adv, err := NewAdvancedBoxOptions()
 	if err != nil {
 		t.Fatalf("NewAdvancedBoxOptions: %v", err)
 	}
 	defer adv.Close()
-	if err := adv.SetEngine(EngineNative); err != nil {
-		t.Fatalf("SetEngine(EngineNative): %v", err)
+	if err := adv.SetVmm(VmmNative); err != nil {
+		t.Fatalf("SetVmm(VmmNative): %v", err)
 	}
-	if err := adv.SetEngine(Engine("invalid")); !IsInvalidArgument(err) {
-		t.Fatalf("SetEngine(invalid) = %v, want ErrInvalidArgument", err)
+	if err := adv.SetVmm(Vmm("invalid")); !IsInvalidArgument(err) {
+		t.Fatalf("SetVmm(invalid) = %v, want ErrInvalidArgument", err)
 	}
 
 	nativeBox, err := rt.Create(ctx, "alpine:latest", WithName("native-demo"), WithAdvancedOptions(adv))
@@ -169,13 +169,13 @@ func TestEngineRestRoundTripAndBoxInfo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nativeBox.Info: %v", err)
 	}
-	if nativeInfo.Engine != EngineNative {
-		t.Fatalf("nativeInfo.Engine = %q, want %q", nativeInfo.Engine, EngineNative)
+	if nativeInfo.Vmm != VmmNative {
+		t.Fatalf("nativeInfo.Vmm = %q, want %q", nativeInfo.Vmm, VmmNative)
 	}
 
-	// 2) Reset engine to "" -> omitted on wire, server omits engine -> BoxInfo.Engine == "".
-	if err := adv.SetEngine(""); err != nil {
-		t.Fatalf("SetEngine(\"\"): %v", err)
+	// 2) Reset VMM to "" -> omitted on wire, server omits vmm -> BoxInfo.Vmm == "".
+	if err := adv.SetVmm(""); err != nil {
+		t.Fatalf("SetVmm(\"\"): %v", err)
 	}
 	defaultBox, err := rt.Create(ctx, "alpine:latest", WithName("default-demo"), WithAdvancedOptions(adv))
 	if err != nil {
@@ -187,8 +187,8 @@ func TestEngineRestRoundTripAndBoxInfo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetInfo(box-default): %v", err)
 	}
-	if defaultInfo.Engine != "" {
-		t.Fatalf("defaultInfo.Engine = %q, want empty", defaultInfo.Engine)
+	if defaultInfo.Vmm != "" {
+		t.Fatalf("defaultInfo.Vmm = %q, want empty", defaultInfo.Vmm)
 	}
 
 	mu.Lock()
@@ -197,12 +197,12 @@ func TestEngineRestRoundTripAndBoxInfo(t *testing.T) {
 		t.Fatalf("create request count = %d, want 2", len(createBodies))
 	}
 	adv1, ok := createBodies[0]["advanced"].(map[string]any)
-	if !ok || adv1["engine"] != "native" {
-		t.Fatalf("first create request advanced = %#v, want engine=native", createBodies[0]["advanced"])
+	if !ok || adv1["vmm"] != "native" {
+		t.Fatalf("first create request advanced = %#v, want vmm=native", createBodies[0]["advanced"])
 	}
 	if adv2, ok := createBodies[1]["advanced"].(map[string]any); ok {
-		if _, hasEngine := adv2["engine"]; hasEngine {
-			t.Fatalf("reset engine must be omitted on wire, got advanced = %#v", adv2)
+		if _, hasVmm := adv2["vmm"]; hasVmm {
+			t.Fatalf("reset vmm must be omitted on wire, got advanced = %#v", adv2)
 		}
 	}
 }

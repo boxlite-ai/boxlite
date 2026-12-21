@@ -1275,7 +1275,7 @@ fn box_info_to_response(info: &BoxInfo) -> BoxResponse {
         cpus: info.cpus,
         memory_mib: info.memory_mib,
         privileged: info.privileged,
-        engine: info.engine,
+        vmm: info.vmm,
         labels: info.labels.clone(),
         auto_stop: info.auto_stop,
         auto_delete: info.auto_delete,
@@ -1502,9 +1502,9 @@ fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::Boxl
             });
             advanced.set_capabilities(capabilities)?;
             advanced.set_privileged(req.advanced.privileged);
-            advanced.engine = req
+            advanced.vmm = req
                 .advanced
-                .engine
+                .vmm
                 .as_deref()
                 .map(boxlite::VmmKind::parse_selectable)
                 .transpose()?;
@@ -3565,13 +3565,10 @@ mod tests {
     }
 
     #[test]
-    fn build_box_options_maps_engine_and_rejects_invalid_values() {
+    fn build_box_options_maps_vmm_and_rejects_invalid_values() {
         let default_req: CreateBoxRequest =
             serde_json::from_value(serde_json::json!({ "image": "alpine:latest" })).unwrap();
-        assert_eq!(
-            build_box_options(&default_req).unwrap().advanced.engine,
-            None
-        );
+        assert_eq!(build_box_options(&default_req).unwrap().advanced.vmm, None);
 
         for (raw, expected) in [
             ("libkrun", boxlite::VmmKind::Libkrun),
@@ -3579,18 +3576,18 @@ mod tests {
         ] {
             let req: CreateBoxRequest = serde_json::from_value(serde_json::json!({
                 "image": "alpine:latest",
-                "advanced": { "engine": raw }
+                "advanced": { "vmm": raw }
             }))
             .unwrap();
             let mut options = build_box_options(&req).unwrap();
             options.sanitize().unwrap();
-            assert_eq!(options.advanced.engine, Some(expected));
+            assert_eq!(options.advanced.vmm, Some(expected));
         }
 
         for bad in ["", "Native", "firecracker", "qemu"] {
             let req: CreateBoxRequest = serde_json::from_value(serde_json::json!({
                 "image": "alpine:latest",
-                "advanced": { "engine": bad }
+                "advanced": { "vmm": bad }
             }))
             .unwrap();
             assert!(matches!(
@@ -3601,18 +3598,18 @@ mod tests {
     }
 
     #[test]
-    fn box_response_preserves_known_and_unknown_engine() {
-        for (engine, expected) in [
+    fn box_response_preserves_known_and_unknown_vmm() {
+        for (vmm, expected) in [
             (Some(boxlite::VmmKind::Libkrun), Some("libkrun")),
             (Some(boxlite::VmmKind::Native), Some("native")),
             (None, None),
         ] {
             let mut info = info_as_the_runtime_reports_it("configured");
-            info.engine = engine;
+            info.vmm = vmm;
             let response = serde_json::to_value(box_info_to_response(&info)).unwrap();
-            assert_eq!(response.get("engine").and_then(|v| v.as_str()), expected);
-            if engine.is_none() {
-                assert!(response.get("engine").is_none());
+            assert_eq!(response.get("vmm").and_then(|v| v.as_str()), expected);
+            if vmm.is_none() {
+                assert!(response.get("vmm").is_none());
             }
         }
     }

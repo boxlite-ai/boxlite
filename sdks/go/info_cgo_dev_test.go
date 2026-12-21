@@ -119,15 +119,15 @@ func TestCBoxInfoToGoCarriesTheResolvedImage(t *testing.T) {
 	}
 }
 
-func TestCBoxInfoToGoCarriesTheEngine(t *testing.T) {
-	libkrun, native, unknown := cBoxInfoEngineTestFixtures()
-	if libkrun.Engine != EngineLibkrun {
-		t.Errorf("libkrun Engine = %q, want %q", libkrun.Engine, EngineLibkrun)
+func TestCBoxInfoToGoCarriesTheVmm(t *testing.T) {
+	libkrun, native, unknown := cBoxInfoVmmTestFixtures()
+	if libkrun.Vmm != VmmLibkrun {
+		t.Errorf("libkrun Vmm = %q, want %q", libkrun.Vmm, VmmLibkrun)
 	}
-	if native.Engine != EngineNative {
-		t.Errorf("native Engine = %q, want %q", native.Engine, EngineNative)
+	if native.Vmm != VmmNative {
+		t.Errorf("native Vmm = %q, want %q", native.Vmm, VmmNative)
 	}
-	if unknown.Engine != "" {
-		t.Errorf("null native engine must read as empty, got %q", unknown.Engine)
+	if unknown.Vmm != "" {
+		t.Errorf("null native vmm must read as empty, got %q", unknown.Vmm)
 	}
 }

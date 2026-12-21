@@ -390,7 +390,7 @@ pub(crate) struct PyBoxInfo {
     #[pyo3(get)]
     pub(crate) privileged: Option<bool>,
     #[pyo3(get)]
-    pub(crate) engine: Option<String>,
+    pub(crate) vmm: Option<String>,
     #[pyo3(get)]
     pub(crate) network: Option<PyNetworkInfo>,
     #[pyo3(get)]
@@ -421,7 +421,7 @@ impl PyBoxInfo {
                 .unwrap_or(serde_json::Value::Null),
             "memory_mib": self.memory_mib,
             "privileged": self.privileged,
-            "engine": self.engine,
+            "vmm": self.vmm,
             "network": network,
             "auto_stop": self.auto_stop,
             "auto_delete": self.auto_delete,
@@ -459,7 +459,7 @@ impl From<BoxInfo> for PyBoxInfo {
             cpus: info.cpus,
             memory_mib: info.memory_mib,
             privileged: info.privileged,
-            engine: info.engine.map(|e| e.as_str().to_string()),
+            vmm: info.vmm.map(|v| v.as_str().to_string()),
             network: info.network.map(PyNetworkInfo::from),
             auto_stop: info.auto_stop,
             auto_delete: info.auto_delete,
@@ -494,7 +494,7 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
-            engine: None,
+            vmm: None,
             network,
             labels: HashMap::new(),
             auto_stop: 0,
@@ -643,32 +643,32 @@ mod tests {
     }
 
     #[test]
-    fn box_info_conversion_exposes_engine() {
+    fn box_info_conversion_exposes_vmm() {
         use boxlite::VmmKind;
         use pyo3::prelude::*;
 
         Python::initialize();
         Python::attach(|py| {
-            for (engine, expected) in [
+            for (vmm, expected) in [
                 (Some(VmmKind::Libkrun), Some("libkrun")),
                 (Some(VmmKind::Native), Some("native")),
                 (None, None),
             ] {
                 let mut info = core_info(None);
-                info.engine = engine;
+                info.vmm = vmm;
                 let py_info = PyBoxInfo::from(info);
-                assert_eq!(py_info.engine.as_deref(), expected);
+                assert_eq!(py_info.vmm.as_deref(), expected);
 
                 let repr_json: serde_json::Value =
                     serde_json::from_str(&py_info.__repr__()).unwrap();
                 assert_eq!(
-                    repr_json["engine"],
+                    repr_json["vmm"],
                     expected.map_or(serde_json::Value::Null, Into::into)
                 );
 
                 let bound = Py::new(py, py_info).unwrap();
                 let reported = bound
-                    .getattr(py, "engine")
+                    .getattr(py, "vmm")
                     .unwrap()
                     .extract::<Option<String>>(py)
                     .unwrap();

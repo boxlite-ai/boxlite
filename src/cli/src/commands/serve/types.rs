@@ -96,7 +96,7 @@ pub(super) struct CreateBoxAdvancedOptions {
     /// explicit empty policy conflicts with `privileged`, an unspecified one
     /// doesn't, and `archive_version_for_options` keys off which one this is.
     pub capabilities: Option<ContainerCapabilitiesRequest>,
-    pub engine: Option<String>,
+    pub vmm: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -169,7 +169,7 @@ pub(super) struct BoxResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub privileged: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub engine: Option<boxlite::VmmKind>,
+    pub vmm: Option<boxlite::VmmKind>,
     pub labels: HashMap<String, String>,
     pub auto_stop: u32,
     pub auto_delete: u32,

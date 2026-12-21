@@ -36,7 +36,7 @@ fn options(request: &Value) -> Result<BoxOptions> {
         }
     }
     options.advanced.set_privileged(true);
-    options.advanced.engine = Some(VmmKind::Native);
+    options.advanced.vmm = Some(VmmKind::Native);
     custom_kernel::configure(
         &mut options,
         KernelOptions::new(std::env::var_os("VMM_KERNEL").context("VMM_KERNEL")?)

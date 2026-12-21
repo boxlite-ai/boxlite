@@ -233,13 +233,13 @@ mod tests {
     }
 
     #[test]
-    fn engine_selection_does_not_require_an_experimental_token() {
-        for engine in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
+    fn vmm_selection_does_not_require_an_experimental_token() {
+        for vmm in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
             let mut options = BoxOptions::default();
-            options.advanced.engine = Some(engine);
+            options.advanced.vmm = Some(vmm);
             ExperimentalFeatures::default()
                 .require_for_options(&options)
-                .expect("engine selection is a regular box option");
+                .expect("vmm selection is a regular box option");
         }
     }
 

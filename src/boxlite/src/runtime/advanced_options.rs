@@ -826,12 +826,13 @@ pub struct AdvancedBoxOptions {
     #[serde(default)]
     pub nested_virtualization: bool,
 
-    /// VMM engine override for this box; `None` uses the default engine (`VmmKind::Libkrun`).
+    /// VMM override for this box; `None` uses the default VMM (`VmmKind::Libkrun`).
     ///
     /// Omitted from serialized manifests when unset so default box exports keep
-    /// their existing wire shape.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engine: Option<crate::vmm::VmmKind>,
+    /// their existing wire shape. Accepts the legacy `"engine"` key on
+    /// deserialization for previously persisted configs and archives.
+    #[serde(default, alias = "engine", skip_serializing_if = "Option::is_none")]
+    pub vmm: Option<crate::vmm::VmmKind>,
 
     /// Docker-style privileged OCI spec shape for DinD.
     ///
@@ -875,7 +876,7 @@ impl Clone for AdvancedBoxOptions {
             network_rate_limit: self.network_rate_limit,
             kernel: self.kernel.clone(),
             nested_virtualization: self.nested_virtualization,
-            engine: self.engine,
+            vmm: self.vmm,
             privileged: self.privileged,
             resolved: std::sync::atomic::AtomicBool::new(false),
         }
