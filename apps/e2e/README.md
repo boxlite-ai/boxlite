@@ -893,7 +893,10 @@ Boxes and checkpoints in place. The environment owner handles drain and cleanup.
 ### Dual Runner CI
 
 The Linux x64 Go Tests job runs these cases with the existing Runner KVM
-tests whenever the Go suite is selected. Drafts defer Test. Runner A
+tests whenever the Go suite is selected. The KVM step has a 30-minute
+limit, including up to five minutes for the native Go checks. Compose
+waits for PostgreSQL and Redis using their container health checks.
+Drafts defer Test. Runner A
 starts with the published Linux x64 v0.17.2 binary. Setup verifies the
 archive against a pinned SHA-256 digest before extraction and reads the
 matching Agent installation files from a sparse checkout. Both versions

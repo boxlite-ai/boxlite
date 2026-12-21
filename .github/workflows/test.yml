@@ -1019,7 +1019,7 @@ jobs:
           node-version: '24'
       - name: Run native metadata, SSH usage and Runner lifecycle tests with KVM
         if: matrix.platform.target == 'linux-x64-gnu'
-        timeout-minutes: 90
+        timeout-minutes: 30
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
@@ -1033,15 +1033,14 @@ jobs:
           make _ensure-kvm
           timeout 5m make _coverage-go-kvm
 
-          # The current Runner uses the restored Go archive.
           test -c /dev/fuse
           corepack enable
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          BOXLITE_SETUP_MODE=build SKIP_INSTALL_GO=1 SKIP_INSTALL_NODEJS=1 bash scripts/setup/setup-ubuntu.sh
+          make setup:submodules
           curl -fsSL --retry 3 https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb -o /tmp/mount-s3.deb
           echo '090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  /tmp/mount-s3.deb' | sha256sum -c -
-          sudo apt-get install -y /tmp/mount-s3.deb busybox-static redis-tools postgresql-client libfuse2t64
-          echo user_allow_other | sudo tee -a /etc/fuse.conf
+          sudo apt-get update -qq -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends /tmp/mount-s3.deb busybox-static \
+            libcap-dev meson ninja-build patchelf protobuf-compiler python3-venv
           bash apps/e2e/run_dual_runner.sh
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('target/e2e/agent-lifecycle.xml') != ''

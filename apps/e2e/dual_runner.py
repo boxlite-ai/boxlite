@@ -185,8 +185,9 @@ async def stack():
         try:
             for runner in (a, b):
                 sudo("cp", "-rL", env["BOXLITE_RUNTIME_DIR"], runner.home / "runtime")
-            local.compose(["up", "-d"], env)
-            local.wait_dependencies(env)
+            # Compose runs the PostgreSQL and Redis probes inside their containers.
+            local.compose(["up", "-d", "--wait", "--wait-timeout", "120"], env)
+            local.wait_http_dependencies()
             local.create_bucket(env)
             local.start(env, start_runner=lambda: a.start(env, local.STATE / "bin/boxlite-runner"))
             local.fixture(env)

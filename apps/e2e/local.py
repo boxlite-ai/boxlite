@@ -729,6 +729,10 @@ def wait_dependencies(env):
     wait_command(["psql", "-h", "127.0.0.1", "-p", str(PORTS["POSTGRES"]),
                   "-U", "boxlite", "-d", "boxlite_e2e", "-c", "select 1"], env)
     wait_command(["redis-cli", "-h", "127.0.0.1", "-p", str(PORTS["REDIS"]), "ping"], env)
+    wait_http_dependencies()
+
+
+def wait_http_dependencies():
     for address in (endpoint("REGISTRY") + "/v2/",
                     ISSUER + "/.well-known/openid-configuration",
                     endpoint("RUSTFS") + "/health", endpoint("GCS") + "/storage/v1/b"):

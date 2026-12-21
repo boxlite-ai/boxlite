@@ -99,5 +99,7 @@ class StackTest(unittest.IsolatedAsyncioTestCase):
                         raise RuntimeError("case")
                 a.stop_if_active.assert_called_once()
                 b.stop_if_active.assert_called_once()
+                local.compose.assert_any_call(["up", "-d", "--wait", "--wait-timeout", "120"], local.base_env.return_value)
+                local.wait_http_dependencies.assert_called_once_with()
                 local.stop_host.assert_called_once()
                 local.compose.assert_called_with(["down", "-v"], local.base_env.return_value)
