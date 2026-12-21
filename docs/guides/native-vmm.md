@@ -14,15 +14,16 @@ notification and can initialize and execute an Alpine box without a separate
 `CustomKernel` opt-in. `EngineCapabilities` advertises `builtin_kernel` and
 `builtin_initramfs` as `true` for Native on Linux x86_64, while Libkrun
 behavior is unchanged. Unsupported requests fail explicitly: non-ELF kernels,
-a virtio-fs root, full memory checkpoint export or restore with nested
-virtualization, and datagram network backends. On Linux x86_64 builds with the
-`native` feature, both unjailed boxes (`jailer_enabled = false`) and jailed boxes
-(`jailer_enabled = true`) on cgroup v2 support full memory checkpoint export
-(`ExportOptions::full()`) and cross-box restore (`runtime.import_box`). Jailed
-restore verifies the per-box cgroup v2 `cgroup.procs` is absent or empty before
-launch, refuses silent degradation if cgroup v2 setup fails, and waits for
-`cgroup.procs` to drain on `stop()` of a `Paused` box; non-Linux hosts, cgroup
-v1 hosts, and non-empty cgroups fail closed.
+a disk guest rootfs, a virtio-fs root, full memory checkpoint export or restore
+with nested virtualization, and datagram network backends. On Linux x86_64
+builds with the `native` feature, both unjailed boxes (`jailer_enabled = false`)
+and jailed boxes (`jailer_enabled = true`) on cgroup v2 support full memory
+checkpoint export (`ExportOptions::full()`) and cross-box restore
+(`runtime.import_box`). Jailed restore verifies the per-box cgroup v2
+`cgroup.procs` is absent or empty before launch, refuses silent degradation if
+cgroup v2 setup fails, and waits for `cgroup.procs` to drain on `stop()` of a
+`Paused` box; non-Linux hosts, cgroup v1 hosts, and non-empty cgroups fail
+closed.
 
 Selecting a VMM (`libkrun` or `native`) is a formal local-runtime option on
 `create` and `run`. Overriding the bundled kernel via `--kernel` or
@@ -162,8 +163,10 @@ make test:integration:vmm:m3 ENGINE=krun SETUP_DONE=1
 ```
 
 Each target explicitly selects the engine in test helpers;
-compiling the `native` Cargo feature alone does not select it. `VMM_KERNEL` can
-override the kernel and `BOXLITE_RUNTIME_DIR` can select a prepared runtime.
+compiling the `native` Cargo feature alone does not select it. `VMM_KERNEL` only
+applies to build-time embedding (`boxlite-shim`) and test or matrix scripts (use
+`advanced.kernel` or `--kernel` to override the kernel at runtime), and
+`BOXLITE_RUNTIME_DIR` can select a prepared runtime.
 Without `SETUP_DONE=1`, each target first rebuilds the runtime. `FILTER`
 or `NEXTEST_FILTER_EXPR` narrows the same matrix for diagnosis. The default
 runner uses four workers and zero retries. Each run records inputs, logs and

@@ -102,16 +102,7 @@ impl TestBox {
             },
             transport: BoxTransport::unix(self.layout.socket_path()),
             ready_transport: BoxTransport::unix(self.layout.ready_socket_path()),
-            guest_rootfs: Some(GuestRootfs {
-                path: PathBuf::new(),
-                strategy: Strategy::Disk {
-                    disk_path: PathBuf::new(),
-                    device_path: None,
-                },
-                kernel: None,
-                initrd: None,
-                env: Vec::new(),
-            }),
+            guest_rootfs: None,
             network_backend_spec: None,
             network_backend_endpoint: None,
             disable_network: true,
@@ -148,7 +139,7 @@ impl TestBox {
 }
 
 /// A spec like the runtime's: an alpine box with SHARED, the agent's socket
-/// bridge and the two disks, and no network.
+/// bridge and the container disk, and no network.
 fn runtime_like_spec(test_box: &TestBox, kernel: Option<PreparedKernel>) -> InstanceSpec {
     let mut spec = test_box.spec(kernel);
     spec.fs_shares
@@ -159,16 +150,6 @@ fn runtime_like_spec(test_box: &TestBox, kernel: Option<PreparedKernel>) -> Inst
         read_only: false,
         format: DiskFormat::Qcow2,
     });
-    spec.block_devices.add(BlockDevice {
-        block_id: "vdb".to_string(),
-        disk_path: PathBuf::from("/bases/guest.ext4"),
-        read_only: true,
-        format: DiskFormat::Raw,
-    });
-    spec.guest_rootfs.as_mut().unwrap().strategy = Strategy::Disk {
-        disk_path: PathBuf::from("/bases/guest.ext4"),
-        device_path: Some("/dev/vdb".to_string()),
-    };
     spec.guest_entrypoint = Entrypoint {
         executable: "/boxlite/bin/boxlite-guest".to_string(),
         args: vec![
@@ -222,7 +203,7 @@ fn native_control_pauses_resumes_and_reports_status_on_kvm() {
     use crate::vmm::{RunContext, VmControl, VmExitReason, VmInstance, VmStatus, VmmError};
 
     let test_box = TestBox::new();
-    let kernel = test_box.stage_kernel(&spin_elf_kernel(), None);
+    let kernel = test_box.stage_kernel(&spin_elf_kernel(), Some(&m1_initramfs::m1_archive()));
     let spec = test_box.spec(Some(kernel));
     let instance = Box::new(NativeVmmInstance::create(spec).unwrap());
 
@@ -265,13 +246,42 @@ fn native_control_pauses_resumes_and_reports_status_on_kvm() {
 }
 
 #[test]
-fn builtin_kernel_is_supported_but_virtiofs_root_is_not() {
+fn builtin_initramfs_is_supported_but_disk_and_virtiofs_roots_are_not() {
     let test_box = TestBox::new();
-    let disk_without_kernel = test_box.spec(None);
-    assert!(unsupported_requests(&disk_without_kernel).is_empty());
+    let diskless = test_box.spec(None);
+    assert!(unsupported_requests(&diskless).is_empty());
+
+    let mut disk_spec = test_box.spec(None);
+    disk_spec.guest_rootfs = Some(GuestRootfs {
+        path: PathBuf::new(),
+        strategy: Strategy::Disk {
+            disk_path: PathBuf::from("/bases/guest.ext4"),
+            device_path: Some("/dev/vdb".to_string()),
+        },
+        kernel: None,
+        initrd: None,
+        env: Vec::new(),
+    });
+    assert_eq!(unsupported_requests(&disk_spec), ["disk rootfs"]);
+    let disk_err = Native::new(VmmConfig::default())
+        .unwrap()
+        .create(disk_spec)
+        .err()
+        .expect("disk rootfs must fail");
+    assert!(
+        matches!(&disk_err, BoxliteError::Unsupported(message)
+            if message.contains("disk rootfs")),
+        "disk rootfs is rejected: {disk_err:?}"
+    );
 
     let mut spec = test_box.spec(None);
-    spec.guest_rootfs.as_mut().unwrap().strategy = Strategy::Direct;
+    spec.guest_rootfs = Some(GuestRootfs {
+        path: PathBuf::new(),
+        strategy: Strategy::Direct,
+        kernel: None,
+        initrd: None,
+        env: Vec::new(),
+    });
 
     let requests = unsupported_requests(&spec);
 
@@ -310,7 +320,10 @@ fn another_engines_spec_is_rejected_before_preparation() {
 #[test]
 fn nested_virtualization_reaches_native_boot() {
     let test_box = TestBox::new();
-    let mut spec = runtime_like_spec(&test_box, Some(test_box.stage_kernel(&fake_kernel(), None)));
+    let mut spec = runtime_like_spec(
+        &test_box,
+        Some(test_box.stage_kernel(&fake_kernel(), Some(b"070701"))),
+    );
     assert!(!build_config(&spec).unwrap().nested_virtualization);
     spec.nested_virtualization = true;
     assert!(build_config(&spec).unwrap().nested_virtualization);
@@ -471,7 +484,7 @@ fn build_restore_config_rebinds_non_empty_fs_shares_and_maps_devices() {
 #[test]
 fn shares_network_and_the_agent_bridge_reach_the_vm_config() {
     let test_box = TestBox::new();
-    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let kernel = test_box.stage_kernel(&fake_kernel(), Some(b"070701"));
     let mut spec = runtime_like_spec(&test_box, Some(kernel));
     spec.fs_shares
         .add("readonly", PathBuf::from("/read-only"), true);
@@ -527,7 +540,7 @@ fn shares_network_and_the_agent_bridge_reach_the_vm_config() {
 #[test]
 fn empty_aggregate_accepts_later_delivery_and_non_unix_agent_bridges_are_rejected() {
     let test_box = TestBox::new();
-    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let kernel = test_box.stage_kernel(&fake_kernel(), Some(b"070701"));
     let config = build_config(&test_box.spec(Some(kernel.clone()))).unwrap();
     assert!(config.filesystem.unwrap().shares.is_empty());
     assert!(config.vsock.is_none());
@@ -552,20 +565,19 @@ fn unix_socket_arguments_need_the_vsock_bridge() {
 }
 
 #[test]
-fn the_command_line_names_the_root_disk_the_agent_and_its_vsock_ports() {
+fn the_command_line_names_rdinit_the_agent_and_its_vsock_ports() {
     let test_box = TestBox::new();
     let spec = runtime_like_spec(&test_box, None);
 
     assert_eq!(
         build_cmdline(&spec, None),
         "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
-         root=/dev/vdb rootfstype=ext4 ro \
-         init=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
+         rdinit=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
     assert_eq!(
         build_cmdline(&test_box.spec(None), Some("earlycon panic=-1")),
-        "earlycon panic=-1 init=/init"
+        "earlycon panic=-1 rdinit=/init"
     );
 }
 
@@ -581,7 +593,7 @@ fn each_environment_entry_stays_one_kernel_parameter() {
     let cmdline = build_cmdline(&spec, None);
 
     // Unquoted, the space would split `root=/dev/vda` into a kernel
-    // parameter of its own and mount the wrong root disk.
+    // parameter of its own.
     assert!(
         !cmdline.contains(" root=/dev/vda "),
         "a value leaked a kernel parameter: {cmdline}"
@@ -591,8 +603,7 @@ fn each_environment_entry_stays_one_kernel_parameter() {
     assert_eq!(
         cmdline,
         "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
-         root=/dev/vdb rootfstype=ext4 ro \
-         init=/boxlite/bin/boxlite-guest \"FOO=hello root=/dev/vda\" \
+         rdinit=/boxlite/bin/boxlite-guest \"FOO=hello root=/dev/vda\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
 }
@@ -654,7 +665,13 @@ fn custom_cmdline_env_vars_override_entrypoint_env() {
 fn the_vm_config_keeps_disk_ids_and_attach_order() {
     let test_box = TestBox::new();
     let kernel = test_box.stage_kernel(&fake_kernel(), Some(b"070701"));
-    let spec = runtime_like_spec(&test_box, Some(kernel.clone()));
+    let mut spec = runtime_like_spec(&test_box, Some(kernel.clone()));
+    spec.block_devices.add(BlockDevice {
+        block_id: "vdb".to_string(),
+        disk_path: PathBuf::from("/disks/data.raw"),
+        read_only: true,
+        format: DiskFormat::Raw,
+    });
 
     let config = build_config(&spec).unwrap();
 
@@ -686,7 +703,7 @@ fn the_vm_config_keeps_disk_ids_and_attach_order() {
             ),
             (
                 "vdb",
-                PathBuf::from("/bases/guest.ext4"),
+                PathBuf::from("/disks/data.raw"),
                 boxlite_vmm::DiskFormat::Raw,
                 true
             ),
@@ -700,7 +717,7 @@ fn announced_cmdline_matches_build_config_slots_and_hotplug_prefix() {
     use crate::vmm::native_cmdline::{HOTPLUG_CMDLINE, announced_cmdline, announced_cmdline_len};
 
     let test_box = TestBox::new();
-    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let kernel = test_box.stage_kernel(&fake_kernel(), Some(b"070701"));
     let mut spec = runtime_like_spec(&test_box, Some(kernel));
     spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
         path: PathBuf::from("/sockets/net.sock"),
@@ -763,7 +780,7 @@ fn build_config_uses_builtin_slices_and_reports_missing_assets() {
     assert_eq!(config.initramfs, Some(BootBlob::Bytes(BUILTIN_INITRAMFS)));
     assert_eq!(
         config.cmdline,
-        "console=hvc0 panic=-1 reboot=k rdinit=/init"
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock rdinit=/init"
     );
 
     let missing_kernel = build_config_with(
@@ -802,7 +819,7 @@ fn build_config_uses_builtin_slices_and_reports_missing_assets() {
         "unexpected missing initramfs error: {missing_initramfs:?}"
     );
 
-    // Disk-backed specs ignore missing built-in initramfs.
+    // Disk-backed guest rootfs specs are rejected directly by build_config_with.
     let mut disk_spec = test_box.spec(None);
     disk_spec.guest_rootfs = Some(GuestRootfs {
         path: PathBuf::new(),
@@ -814,16 +831,18 @@ fn build_config_uses_builtin_slices_and_reports_missing_assets() {
         initrd: None,
         env: Vec::new(),
     });
-    let disk_config = build_config_with(
+    let disk_err = build_config_with(
         &disk_spec,
         BuiltinBootAssets {
             kernel: Some(BUILTIN_KERNEL),
-            initramfs: None,
+            initramfs: Some(BUILTIN_INITRAMFS),
         },
     )
-    .unwrap();
-    assert_eq!(disk_config.kernel, BootBlob::Bytes(BUILTIN_KERNEL));
-    assert_eq!(disk_config.initramfs, None);
+    .unwrap_err();
+    assert!(
+        matches!(&disk_err, BoxliteError::Unsupported(msg) if msg.contains("disk rootfs")),
+        "unexpected disk rootfs error: {disk_err:?}"
+    );
 }
 
 #[test]
@@ -924,8 +943,9 @@ fn diskless_builtin_initramfs_builds_config_and_rdinit_cmdline() {
     assert!(!cmdline.contains("root="), "{cmdline}");
     assert_eq!(
         cmdline,
-        "console=hvc0 panic=-1 reboot=k rdinit=/boxlite/bin/boxlite-guest \
-         \"RUST_LOG=info\" -- --listen vsock://2695 --notify vsock://2696"
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         rdinit=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
+         -- --listen vsock://2695 --notify vsock://2696"
     );
 
     // Custom cmdline rdinit= overrides the default rdinit parameter.
@@ -1011,8 +1031,9 @@ fn diskless_initramfs_filters_rdinit_env_and_splits_custom_init_args() {
     );
     assert_eq!(
         cmdline,
-        "console=hvc0 panic=-1 reboot=k rdinit=/boxlite/bin/boxlite-guest \
-         \"RUST_LOG=info\" -- --listen vsock://2695 --notify vsock://2696"
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         rdinit=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
+         -- --listen vsock://2695 --notify vsock://2696"
     );
 
     // Custom cmdline `-- --extra` keeps kernel params and env before `--`,
@@ -1057,8 +1078,9 @@ fn malformed_env_keys_are_skipped_from_cmdline() {
     );
     assert_eq!(
         cmdline,
-        "console=hvc0 panic=-1 reboot=k rdinit=/boxlite/bin/boxlite-guest \
-         \"RUST_LOG=info\" -- --listen vsock://2695 --notify vsock://2696"
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         rdinit=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
+         -- --listen vsock://2695 --notify vsock://2696"
     );
 }
 

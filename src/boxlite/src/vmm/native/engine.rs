@@ -256,11 +256,10 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
     } else if matches!(&spec.kernel, Some(kernel) if kernel.format != KernelFormat::Elf) {
         requests.push("non-ELF kernels");
     }
-    if matches!(
-        spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
-        Some(strategy) if !matches!(strategy, Strategy::Disk { .. })
-    ) {
-        requests.push("a virtio-fs root");
+    match spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
+        Some(Strategy::Disk { .. }) => requests.push("disk rootfs"),
+        Some(_) => requests.push("a virtio-fs root"),
+        None => {}
     }
     if matches!(
         spec.network_backend_endpoint,
@@ -350,6 +349,12 @@ pub(crate) fn build_config_with(
     spec: &InstanceSpec,
     builtin_boot_assets: BuiltinBootAssets,
 ) -> BoxliteResult<VmConfig> {
+    if let Some(rootfs) = &spec.guest_rootfs {
+        return Err(match rootfs.strategy {
+            Strategy::Disk { .. } => unsupported(&["disk rootfs"]),
+            _ => unsupported(&["a virtio-fs root"]),
+        });
+    }
     let kernel = match spec.kernel.as_ref() {
         Some(prepared) => BootBlob::Path(prepared.path.clone()),
         None => BootBlob::Bytes(builtin_boot_assets.kernel.ok_or_else(|| {
@@ -361,21 +366,19 @@ pub(crate) fn build_config_with(
             )
         })?),
     };
-    let explicit_initramfs = spec.kernel.as_ref().and_then(|k| k.initramfs.as_ref());
-    let initramfs = match (explicit_initramfs, &spec.guest_rootfs) {
-        (Some(path), _) => Some(BootBlob::Path(path.clone())),
-        (None, None) => Some(BootBlob::Bytes(builtin_boot_assets.initramfs.ok_or_else(
-            || {
+    let initramfs = Some(
+        match spec.kernel.as_ref().and_then(|k| k.initramfs.as_ref()) {
+            Some(path) => BootBlob::Path(path.clone()),
+            None => BootBlob::Bytes(builtin_boot_assets.initramfs.ok_or_else(|| {
                 BoxliteError::Engine(
                     "missing built-in native guest initramfs in boxlite-shim; \
-                     rebuild boxlite-shim on Linux x86_64 with the guest binaries \
-                     (boxlite-guest, mke2fs, resize2fs) or pass `advanced.kernel.initramfs`"
+                 rebuild boxlite-shim on Linux x86_64 with the guest binaries \
+                 (boxlite-guest, mke2fs, resize2fs) or pass `advanced.kernel.initramfs`"
                         .to_string(),
                 )
-            },
-        )?)),
-        (None, Some(_)) => None,
-    };
+            })?),
+        },
+    );
     let custom_cmdline = spec.kernel.as_ref().and_then(|k| k.command_line.as_deref());
     let vcpu_count = spec.cpus.unwrap_or(DEFAULT_CPUS);
     Ok(VmConfig {

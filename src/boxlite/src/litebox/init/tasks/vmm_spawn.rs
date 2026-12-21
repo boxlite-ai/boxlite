@@ -1172,14 +1172,15 @@ mod tests {
             spec.box_id = box_id.to_string();
             spec.memory_mib = Some(512);
             spec.hotplug_mib = 3584;
+            spec.guest_rootfs = None;
             spec.kernel = Some(PreparedKernel {
                 path: PathBuf::from("/tmp/vmlinux"),
                 format: KernelFormat::Elf,
                 initramfs: None,
-                command_line: Some("console=hvc0 ".to_string()),
+                command_line: Some("console=hvc0 a".to_string()),
             });
             let base_len = announced_cmdline_len(&spec, false);
-            let pad = "a".repeat(MAX_CMDLINE_BYTES - 1 - base_len);
+            let pad = "a".repeat(MAX_CMDLINE_BYTES - 1 - base_len + 1);
             spec.kernel.as_mut().unwrap().command_line = Some(format!("console=hvc0 {pad}"));
             assert_eq!(announced_cmdline_len(&spec, false), MAX_CMDLINE_BYTES - 1);
             assert!(announced_cmdline_len(&spec, true) >= MAX_CMDLINE_BYTES);

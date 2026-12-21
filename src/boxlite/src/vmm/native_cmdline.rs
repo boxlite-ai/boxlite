@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 
-use crate::rootfs::guest::Strategy;
 use crate::vmm::{InstanceSpec, guest_args};
 
 /// Bytes of the command line the x86_64 Linux kernel copies, NUL included
@@ -82,9 +81,9 @@ fn parse_custom_cmdline(custom: &str) -> (&str, &str, HashSet<&str>) {
     (custom.trim_matches(is_cmdline_space), "", keys)
 }
 
-/// The kernel command line: the custom or default base, the root disk or
-/// initramfs `rdinit`, the agent as `init` (for disk rootfs), its environment
-/// as quoted `"KEY=value"` parameters, and its arguments after `--` with the
+/// The kernel command line: the custom or default base, the initramfs
+/// `rdinit` (when using the built-in initramfs), the agent's environment as
+/// quoted `"KEY=value"` parameters, and its arguments after `--` with the
 /// Unix socket URIs rewritten to the guest's vsock ports.
 pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String {
     let (kernel_part, custom_init_args, mut overridden_keys) = match custom {
@@ -95,29 +94,15 @@ pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String
     if !kernel_part.is_empty() {
         parts.push(kernel_part.to_string());
     }
-    match spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
-        None => {
-            let has_custom_initramfs = spec
-                .kernel
-                .as_ref()
-                .and_then(|k| k.initramfs.as_ref())
-                .is_some();
-            if !has_custom_initramfs && !overridden_keys.contains("rdinit") {
-                parts.push(format!("rdinit={}", spec.guest_entrypoint.executable));
-            }
-            overridden_keys.insert("rdinit");
-        }
-        Some(Strategy::Disk {
-            device_path: Some(device),
-            ..
-        }) => {
-            parts.push(format!("root={device} rootfstype=ext4 ro"));
-            parts.push(format!("init={}", spec.guest_entrypoint.executable));
-        }
-        Some(_) => {
-            parts.push(format!("init={}", spec.guest_entrypoint.executable));
-        }
+    let has_custom_initramfs = spec
+        .kernel
+        .as_ref()
+        .and_then(|k| k.initramfs.as_ref())
+        .is_some();
+    if !has_custom_initramfs && !overridden_keys.contains("rdinit") {
+        parts.push(format!("rdinit={}", spec.guest_entrypoint.executable));
     }
+    overridden_keys.insert("rdinit");
     // Each entry is one quoted parameter, as libkrun writes it, so a space in
     // a value cannot split off a kernel parameter such as `root=`. Entries
     // with an empty key, `=` in the key, or `"` in either field are dropped:
@@ -227,6 +212,7 @@ mod tests {
     fn native_spec_with_custom_cmdline(custom: Option<&str>) -> InstanceSpec {
         let mut spec = crate::vmm::tests::instance_spec();
         spec.engine = VmmKind::Native;
+        spec.guest_rootfs = None;
         spec.kernel = Some(PreparedKernel {
             path: PathBuf::from("/tmp/vmlinux"),
             format: KernelFormat::Elf,

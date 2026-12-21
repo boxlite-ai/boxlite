@@ -102,7 +102,6 @@ impl EngineCapabilities {
             },
             VmmKind::Native => Self {
                 builtin_kernel: linux_x86,
-                disk_rootfs: linux_x86,
                 control_stop: true,
                 builtin_initramfs: linux_x86,
                 clock_sync: linux_x86,

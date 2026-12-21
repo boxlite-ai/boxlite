@@ -288,11 +288,15 @@ fn vm_contract_capabilities_describe_wired_operations() {
             && !krun.disk_resize
             && !krun.hot_mounts
     );
-    assert!(native.control_stop && !native.shared_rootfs && !native.online_disk_snapshot);
+    assert!(
+        native.control_stop
+            && !native.disk_rootfs
+            && !native.shared_rootfs
+            && !native.online_disk_snapshot
+    );
     let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     assert_eq!(native.builtin_kernel, supported);
     assert_eq!(native.nested_virtualization, supported);
-    assert_eq!(native.disk_rootfs, supported);
     assert_eq!(native.builtin_initramfs, supported);
     assert_eq!(native.clock_sync, supported);
     assert_eq!(native.disk_resize, supported);
@@ -357,6 +361,7 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
     assert_eq!(native.persisted_mounts, supported);
     assert!(!krun.aggregate_mounts && !krun.persisted_mounts);
     spec.engine = VmmKind::Native;
+    spec.guest_rootfs = None;
     spec.nested_virtualization = true;
     if supported {
         spec.validate_capabilities().unwrap();
@@ -379,9 +384,14 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
     } else {
         assert!(matches!(
             spec.validate_capabilities(),
-            Err(VmmError::Unsupported("disk rootfs"))
+            Err(VmmError::Unsupported("builtin initramfs"))
         ));
     }
+    spec.guest_rootfs = make_test_spec(None, "rootfs".into()).guest_rootfs;
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported("disk rootfs"))
+    ));
     spec.guest_rootfs.as_mut().unwrap().strategy = crate::rootfs::guest::Strategy::Direct;
     if supported {
         assert!(matches!(
