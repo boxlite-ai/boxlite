@@ -159,7 +159,10 @@ pub(super) async fn attach(
         .await?
         .clone();
     *session.last_access.lock() = Instant::now();
-    Ok(Agent { backend: session })
+    Ok(Agent {
+        usage: Default::default(),
+        backend: session,
+    })
 }
 
 fn retain_until_idle(key: Key, slot: Slot) {

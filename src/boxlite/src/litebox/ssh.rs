@@ -164,6 +164,7 @@ pub struct SshStatus {
 /// HTTP contract.
 #[derive(Clone)]
 pub struct SshHandle {
+    usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn BoxBackend>,
 }
 
@@ -177,6 +178,11 @@ impl fmt::Debug for SshHandle {
 }
 
 impl SshHandle {
+    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
+        self.usage = usage.clone();
+        self
+    }
+
     /// Drain bounded local authentication evidence without starting a Box.
     /// No network reporting is initiated; a Cloud collector owns delivery.
     #[doc(hidden)]
@@ -194,30 +200,45 @@ impl SshHandle {
 
     /// Retain the backend without starting it; the backend decides SSH support.
     pub(super) fn new(backend: Arc<dyn BoxBackend>) -> Self {
-        Self { backend }
+        Self {
+            usage: Default::default(),
+            backend,
+        }
     }
 
     /// Persist and enable SSH configuration, disconnecting existing clients.
     /// Startup follows the policy described on [`SshHandle`].
     pub async fn configure(&self, config: SshConfig) -> BoxliteResult<SshStatus> {
-        self.backend.ssh_configure(config).await
+        self.backend
+            .ssh_configure(config)
+            .await
+            .inspect(|_| self.usage.count(&["ssh.configure"]))
     }
 
     /// Enable saved configuration without restarting a healthy SSH listener.
     /// Requires a running local box and an existing configuration.
     pub async fn enable(&self) -> BoxliteResult<SshStatus> {
-        self.backend.ssh_enable().await
+        self.backend
+            .ssh_enable()
+            .await
+            .inspect(|_| self.usage.count(&["ssh.enable"]))
     }
 
     /// Query SSH state without starting the VM or container main command.
     pub async fn status(&self) -> BoxliteResult<SshStatus> {
-        self.backend.ssh_status().await
+        self.backend
+            .ssh_status()
+            .await
+            .inspect(|_| self.usage.count(&["ssh.status"]))
     }
 
     /// Stop SSH and disconnect clients, retaining credentials. Repeated calls are supported.
     /// Requires a running local box; never starts the VM or container main command.
     pub async fn disable(&self) -> BoxliteResult<SshStatus> {
-        self.backend.ssh_disable().await
+        self.backend
+            .ssh_disable()
+            .await
+            .inspect(|_| self.usage.count(&["ssh.disable"]))
     }
 }
 

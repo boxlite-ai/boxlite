@@ -103,6 +103,7 @@ pub(crate) trait CheckpointBackend: Send + Sync {
 /// `RootfsSpec::Checkpoint`.
 #[derive(Clone)]
 pub struct CheckpointHandle {
+    usage: crate::telemetry::usage::Usage,
     backend: Option<Arc<dyn CheckpointBackend>>,
 }
 
@@ -113,8 +114,16 @@ impl fmt::Debug for CheckpointHandle {
 }
 
 impl CheckpointHandle {
+    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
+        self.usage = usage.clone();
+        self
+    }
+
     pub(crate) fn new(backend: Option<Arc<dyn CheckpointBackend>>) -> Self {
-        Self { backend }
+        Self {
+            usage: Default::default(),
+            backend,
+        }
     }
 
     /// Create a disk checkpoint of a stopped source box.
@@ -151,22 +160,34 @@ impl CheckpointHandle {
                 "unknown checkpoint kind".into(),
             ));
         }
-        self.backend()?.create(source, name, options).await
+        self.backend()?
+            .create(source, name, options)
+            .await
+            .inspect(|_| self.usage.count(&["checkpoint.create"]))
     }
 
     pub async fn list(&self) -> BoxliteResult<Vec<CheckpointInfo>> {
-        self.backend()?.list().await
+        self.backend()?
+            .list()
+            .await
+            .inspect(|_| self.usage.count(&["checkpoint.list"]))
     }
 
     pub async fn get(&self, key: &str) -> BoxliteResult<CheckpointInfo> {
         checked_name(key)?;
-        self.backend()?.get(key).await
+        self.backend()?
+            .get(key)
+            .await
+            .inspect(|_| self.usage.count(&["checkpoint.get"]))
     }
 
     /// Force suppresses absence only, never an in-use or corrupt checkpoint.
     pub async fn remove(&self, key: &str, force: bool) -> BoxliteResult<()> {
         checked_name(key)?;
-        self.backend()?.remove(key, force).await
+        self.backend()?
+            .remove(key, force)
+            .await
+            .inspect(|_| self.usage.count(&["checkpoint.delete"]))
     }
 
     fn backend(&self) -> BoxliteResult<&dyn CheckpointBackend> {
