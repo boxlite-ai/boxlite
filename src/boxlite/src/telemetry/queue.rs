@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use uuid::Uuid;
 
-use super::event::{Context, Event, Payload};
+use super::{
+    ENDPOINT,
+    event::{Context, Event, Payload},
+};
 
 const MAX_EVENTS: usize = 50;
 const MAX_BYTES: usize = 64 * 1024;
@@ -14,6 +17,9 @@ const ATTEMPTS: u8 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Pending {
+    // Local routing only. Entries without an override belong to the default receiver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
     pub context: Context,
     pub event: Event,
     pub attempts: u8,
@@ -22,8 +28,9 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub fn new(context: Context, event: Event) -> Self {
+    pub fn new(context: Context, event: Event, endpoint: &str) -> Self {
         Self {
+            endpoint: (endpoint != ENDPOINT).then(|| endpoint.to_owned()),
             context,
             event,
             attempts: 0,
@@ -33,6 +40,10 @@ impl Pending {
 
     pub fn id(&self) -> Uuid {
         self.event.event_id
+    }
+
+    fn destination(&self) -> &str {
+        self.endpoint.as_deref().unwrap_or(ENDPOINT)
     }
 }
 
@@ -106,12 +117,21 @@ impl Queue {
         });
     }
 
-    pub fn take_batch(&mut self, changes: &mut Changes) -> Option<Batch> {
-        let first = self.ready.front()?;
+    pub fn take_batch(&mut self, endpoint: &str, changes: &mut Changes) -> Option<Batch> {
+        let index = self
+            .ready
+            .iter()
+            .position(|item| item.destination() == endpoint)?;
+        let first = &self.ready[index];
         let mut entries: Vec<_> = self
             .ready
             .iter()
-            .filter(|item| item.context == first.context && item.group == first.group)
+            .skip(index)
+            .filter(|item| {
+                item.destination() == endpoint
+                    && item.context == first.context
+                    && item.group == first.group
+            })
             .take(MAX_EVENTS)
             .cloned()
             .collect();
@@ -127,7 +147,7 @@ impl Queue {
             entries.pop();
             if entries.is_empty() {
                 changes.delete.push(first.id());
-                self.ready.pop_front();
+                self.ready.remove(index);
                 return None;
             }
         };

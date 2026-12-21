@@ -11,6 +11,7 @@ fn sample() -> Pending {
     Pending::new(
         event::Context::current(Uuid::new_v4(), Sdk::Rust),
         Event::new(Kind::Create, true, None, Some(Uuid::new_v4())),
+        ENDPOINT,
     )
 }
 
@@ -32,13 +33,13 @@ fn retry_combines_old_and_new_without_changing_ids_or_sharing_attempt_counts() {
     let prototype = sample();
     let mut changes = Changes::default();
     let first = enqueue(&mut queue, &prototype, 20);
-    let batch = queue.take_batch(&mut changes).unwrap();
+    let batch = queue.take_batch(ENDPOINT, &mut changes).unwrap();
     let now = Utc::now();
     queue.finish(batch.entries, Outcome::Retry(None), now, &mut changes);
     let wait = queue.backoff.until_ms - now.timestamp_millis();
     assert!((5000..=6250).contains(&wait));
     let next = enqueue(&mut queue, &prototype, 35);
-    let retry = queue.take_batch(&mut changes).unwrap();
+    let retry = queue.take_batch(ENDPOINT, &mut changes).unwrap();
     assert_eq!(retry.entries.len(), 50);
     for (entry, id) in retry.entries.iter().zip(first.iter().chain(&next)) {
         assert_eq!(&entry.id(), id);
@@ -58,7 +59,7 @@ fn oversized_batches_split_without_new_events_and_singletons_are_discarded() {
     let mut changes = Changes::default();
     let prototype = sample();
     let original = enqueue(&mut queue, &prototype, 3);
-    let batch = queue.take_batch(&mut changes).unwrap();
+    let batch = queue.take_batch(ENDPOINT, &mut changes).unwrap();
     let tail = enqueue(&mut queue, &prototype, 1);
     queue.finish(batch.entries, Outcome::Split, Utc::now(), &mut changes);
     for (ids, outcome) in [
@@ -66,7 +67,7 @@ fn oversized_batches_split_without_new_events_and_singletons_are_discarded() {
         (&original[1..], Outcome::Accepted),
         (tail.as_slice(), Outcome::Discard),
     ] {
-        let batch = queue.take_batch(&mut changes).unwrap();
+        let batch = queue.take_batch(ENDPOINT, &mut changes).unwrap();
         assert_eq!(
             batch.entries.iter().map(Pending::id).collect::<Vec<_>>(),
             ids
@@ -88,7 +89,7 @@ fn queue_bounds_age_and_attempts() {
     queue.ready[0].event.timestamp = now - chrono::Duration::hours(24);
     queue.ready[1].attempts = 4;
     queue.expire(now, &mut changes);
-    let batch = queue.take_batch(&mut changes).unwrap();
+    let batch = queue.take_batch(ENDPOINT, &mut changes).unwrap();
     assert_eq!(batch.entries[0].attempts, 5);
     queue.finish(batch.entries, Outcome::Retry(Some(45)), now, &mut changes);
     assert_eq!(queue.backoff.until_ms, now.timestamp_millis() + 45_000);
@@ -106,7 +107,7 @@ fn batches_are_scoped_to_the_original_context_and_encoded_body_size() {
     enqueue(&mut queue, &prototype, 1);
     enqueue(&mut queue, &other, 1);
     enqueue(&mut queue, &prototype, 1);
-    let batch = queue.take_batch(&mut changes).unwrap();
+    let batch = queue.take_batch(ENDPOINT, &mut changes).unwrap();
     let body: Value = serde_json::from_slice(&batch.body).unwrap();
     assert_eq!(body["events"].as_array().unwrap().len(), 2);
     assert_eq!(body["sdk"], "rust");
@@ -119,7 +120,7 @@ fn batches_are_scoped_to_the_original_context_and_encoded_body_size() {
         Value::String("x".repeat(64 * 1024 - batch.body.len() + env!("CARGO_PKG_VERSION").len()));
     let mut queue = Queue::default();
     enqueue(&mut queue, &serde_json::from_value(jumbo).unwrap(), 3);
-    let batch = queue.take_batch(&mut changes).unwrap();
+    let batch = queue.take_batch(ENDPOINT, &mut changes).unwrap();
     assert_eq!(batch.body.len(), 64 * 1024);
     assert_eq!(batch.entries.len(), 2);
     assert_eq!(queue.ready.len(), 1);
@@ -261,6 +262,12 @@ async fn response_handling_never_follows_a_redirect_or_accepts_an_invalid_receip
             "",
             Outcome::Discard,
         ),
+        (
+            307,
+            "Location: http://reports.example.org/v1/events\r\n",
+            "",
+            Outcome::Discard,
+        ),
         (400, "", "", Outcome::Discard),
         (413, "", "", Outcome::Split),
         (415, "", "", Outcome::Discard),
@@ -269,12 +276,18 @@ async fn response_handling_never_follows_a_redirect_or_accepts_an_invalid_receip
         (503, "Retry-After: text\r\n", "", Outcome::Retry(None)),
         (500, "", "", Outcome::Retry(None)),
     ] {
-        let post = http::post(mock.client.clone(), preview().unwrap().into_bytes(), 1);
+        let post = http::post(
+            mock.client.clone(),
+            ENDPOINT.parse().unwrap(),
+            preview().unwrap().into_bytes(),
+            1,
+        );
         let (actual, ()) = tokio::join!(post, async {
             mock.next().await.reply(status, headers, body).await;
         });
         assert_eq!(actual, expected);
     }
+    mock.idle().await;
 }
 
 #[tokio::test]
@@ -465,4 +478,178 @@ fn full_ingress_drops_the_new_event_before_allocating_an_identifier() {
         };
         assert_eq!(event.event_id, expected);
     }
+}
+
+fn save_destination(home: &Path, url: &str) {
+    let config = serde_json::json!({"enabled":true,"endpoint":url});
+    std::fs::write(home.join("telemetry.json"), config.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn queued_events_only_replay_to_their_original_destination() {
+    let mock = Receiver::bind().await;
+    let home = tempdir().unwrap();
+    let custom = format!("https://{}/team/Events", receiver::CUSTOM_HOST);
+    save_destination(home.path(), &custom);
+    let first = mock.start(home.path(), Sdk::Cli);
+    first.record(Kind::Create, None, false, None);
+    let hanging = mock.next_at(receiver::CUSTOM_HOST, "/team/Events").await;
+    assert!(!hanging.body.to_string().contains(receiver::CUSTOM_HOST));
+    first.finish();
+
+    std::fs::remove_file(home.path().join("telemetry.json")).unwrap();
+    let second = mock.start(home.path(), Sdk::Cli);
+    second.record(Kind::Clone, None, false, None);
+    let public = mock.next().await;
+    assert_eq!(public.body["events"].as_array().unwrap().len(), 1);
+    assert_eq!(public.body["events"][0]["event"], "box.clone");
+
+    // A running process also rechecks the endpoint before its next request.
+    save_destination(home.path(), &custom);
+    public.accept().await;
+    let replay = mock.next_at(receiver::CUSTOM_HOST, "/team/Events").await;
+    assert_eq!(replay.body, hanging.body);
+    replay.accept().await;
+    second.finish();
+    assert!(store::load(home.path()).unwrap().queue.ready.is_empty());
+}
+
+#[tokio::test]
+async fn switching_to_http_keeps_pending_https_events_private() {
+    // A disk write can outlive the shutdown budget. Reopen the home only after
+    // both threads release it so a busy database cannot mask a routing error.
+    fn close_home(runtime: Telemetry) {
+        runtime.finish();
+        let finished = runtime.0.as_ref().unwrap().finished.lock();
+        assert_eq!(
+            finished.recv_timeout(Duration::from_secs(4)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    let mock = Receiver::bind().await;
+    let home = tempdir().unwrap();
+    let host = mock.custom_authority();
+    let path = "/team/Events";
+    let secure = format!("https://{host}{path}");
+    save_destination(home.path(), &secure);
+    let first = mock.start(home.path(), Sdk::Cli);
+    first.record(Kind::Create, None, false, None);
+    let pending = mock.next_at(&host, path).await;
+    close_home(first);
+    assert_eq!(store::load(home.path()).unwrap().queue.ready.len(), 1);
+
+    save_destination(home.path(), &format!("http://{host}{path}"));
+    let second = mock.start(home.path(), Sdk::Cli);
+    second.record(Kind::Clone, None, false, None);
+    let plain = mock.next_http_at(&host, path).await;
+    assert_eq!(plain.body["events"].as_array().unwrap().len(), 1);
+    assert_eq!(plain.body["events"][0]["event"], "box.clone");
+
+    save_destination(home.path(), &secure);
+    plain.accept().await;
+    let replay = mock.next_at(&host, path).await;
+    assert_eq!(replay.body, pending.body);
+    replay.accept().await;
+    close_home(second);
+    assert!(store::load(home.path()).unwrap().queue.ready.is_empty());
+}
+
+#[tokio::test]
+async fn environment_destination_overrides_file_for_initial_send_and_retry() {
+    const CHILD: &str = "BOXLITE_TEST_ENDPOINT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "telemetry::tests::environment_destination_overrides_file_for_initial_send_and_retry"])
+            .env(CHILD, "1")
+            .env("BOXLITE_TELEMETRY_URL", format!("https://{}/custom", receiver::CUSTOM_HOST))
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let mock = Receiver::bind().await;
+    let home = tempdir().unwrap();
+    save_destination(home.path(), ENDPOINT);
+    let from_env = |sdk| {
+        Telemetry::connect(
+            config::Source::new(home.path()),
+            sdk,
+            Some(mock.client.clone()),
+        )
+    };
+    let runtime = from_env(Sdk::Serve);
+    runtime.record(Kind::Create, None, false, None);
+    let first = mock.next_at(receiver::CUSTOM_HOST, "/custom").await;
+    let body = first.body.clone();
+    first.reply(503, "Retry-After: 0\r\n", "").await;
+    let retry = mock.next_at(receiver::CUSTOM_HOST, "/custom").await;
+    assert_eq!(retry.body, body);
+    retry.accept().await;
+    runtime.finish();
+    set_preference(home.path(), false).unwrap();
+    let disabled = from_env(Sdk::Rust);
+    assert!(disabled.accepted(&BoxIDMint::mint()).is_none());
+    disabled.finish();
+    mock.idle().await;
+}
+
+#[tokio::test]
+async fn invalid_destinations_pause_collection_instead_of_sending_to_default() {
+    let mock = Receiver::bind().await;
+    let home = tempdir().unwrap();
+    let file = home.path().join("telemetry.json");
+    for contents in [r#"{"enabled":null}"#, r#"{"endpoint":false}"#] {
+        std::fs::write(&file, contents).unwrap();
+        let runtime = mock.start(home.path(), Sdk::Rust);
+        assert!(runtime.accepted(&BoxIDMint::mint()).is_none());
+        runtime.finish();
+    }
+    set_preference(home.path(), true).unwrap();
+    let invalid = mock.start(home.path(), Sdk::Cli);
+    assert!(invalid.accepted(&BoxIDMint::mint()).is_none());
+    invalid.finish();
+    for value in [
+        "",
+        "bad-url",
+        "https:reports.example.org",
+        "http:reports.example.org",
+        "ftp://reports.example.org/events",
+        "http://user:pw@reports.example.org",
+        "http://reports.example.org/#part",
+        "http://reports.example.org/?token=private",
+        "https://user:pw@reports.example.org",
+        "https://reports.example.org/#part",
+        "https://reports.example.org/?token=private",
+    ] {
+        save_destination(home.path(), value);
+        let runtime = mock.start(home.path(), Sdk::Node);
+        assert!(runtime.accepted(&BoxIDMint::mint()).is_none());
+        runtime.finish();
+    }
+    mock.idle().await;
+    assert!(!home.path().join("telemetry.sqlite3").exists());
+}
+
+#[test]
+fn a_batch_skips_other_receivers_even_with_identical_context() {
+    let mut queue = Queue::default();
+    let mut changes = Changes::default();
+    let standard = sample();
+    let custom = "https://reports.example.org/v1/events";
+    let private = Pending::new(standard.context.clone(), standard.event.clone(), custom);
+    let first = enqueue(&mut queue, &standard, 1);
+    let others = enqueue(&mut queue, &private, 2);
+    let last = enqueue(&mut queue, &standard, 1);
+    let batch = queue.take_batch(ENDPOINT, &mut changes).unwrap();
+    assert_eq!(
+        batch.entries.iter().map(Pending::id).collect::<Vec<_>>(),
+        [first[0], last[0]]
+    );
+    let next = queue.take_batch(custom, &mut changes).unwrap();
+    assert_eq!(
+        next.entries.iter().map(Pending::id).collect::<Vec<_>>(),
+        others
+    );
+    assert!(queue.ready.is_empty());
 }

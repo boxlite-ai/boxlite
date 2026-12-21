@@ -173,6 +173,7 @@ Commands without shared options omit the global section.
 |----------|---------|-------------|
 | `BOXLITE_HOME` | `--home` | Runtime data, credentials, and context preferences; equivalent to `--home` |
 | `BOXLITE_REST_URL` | `--url` | REST server endpoint; equivalent to `--url` |
+| `BOXLITE_TELEMETRY_URL` | local reporting | Full HTTP or HTTPS receiver URL. Overrides `endpoint` in the home's `telemetry.json`. |
 | `BOXLITE_API_KEY` | REST runtime | Long-lived API key sent as `Authorization: Bearer`. Overrides any stored credentials. |
 | `BOXLITE_CONTEXT` | context selection | Override the saved current context |
 | `BOXLITE_PROFILE` | context selection | Legacy fallback when `BOXLITE_CONTEXT` is unset or empty |
@@ -943,13 +944,16 @@ and `boxlite serve` sharing this home. Choose the home with the usual `--home`, 
 
 | Command | Effect |
 | --- | --- |
-| `boxlite telemetry status` | Display the home and the saved or default setting. SDK process switches are private to each process. |
+| `boxlite telemetry status` | Display the home, reporting switch, effective endpoint and their sources. SDK process switches are private to each process. |
 | `boxlite telemetry preview` | Print a sample JSON request with fixed example values. |
-| `boxlite telemetry disable` | Save `{"enabled":false}` in the home's `telemetry.json`. |
+| `boxlite telemetry disable` | Set `enabled` to `false` in the home's `telemetry.json`, preserving the saved endpoint. |
 | `boxlite telemetry enable` | Allow reporting for this home when the process also permits it. |
 
-An unreadable preference pauses reporting. `status` returns an error until the file is readable
-or you replace it with `enable` or `disable`.
+To [choose the receiver](../../concepts/telemetry.md#choose-the-receiver), set
+`BOXLITE_TELEMETRY_URL` or save an `endpoint` in `telemetry.json`. Supply a full URL with its
+path. The default uses HTTPS. Use HTTP only for trusted local debugging because it sends
+events in cleartext. The environment takes precedence. An unreadable file or an invalid
+effective URL pauses reporting and makes `status` return an error.
 
 ### `boxlite logs`
 

@@ -17,10 +17,10 @@ boxlite telemetry disable
 boxlite telemetry enable
 ```
 
-`status` shows the home, setting and source. `preview` prints a fixed example. Neither creates a
-runtime. If `telemetry.json` is missing, the home allows reporting. If it is unreadable or invalid,
-reporting pauses. Running processes refresh the setting at least every five seconds and check
-again before sending.
+`status` shows the home, switch, effective URL and their sources. `preview` prints a fixed
+example. Both commands work without creating a runtime. If `telemetry.json` is missing, the home
+allows reporting. An unreadable or invalid file pauses reporting. Running processes refresh the
+file at least every five seconds and check again before sending.
 
 Each SDK also has a synchronous switch for the current process. It applies to existing and future
 local runtimes, including the default runtime used by `SimpleBox`.
@@ -38,9 +38,64 @@ and never writes a preference. Disabling stops collection, retries and final upl
 already sent cannot be recalled. Re-enabling can resume previously queued events that are still
 valid. Activities during the pause are skipped.
 
+## Choose the receiver
+
+The CLI, local SDKs and `boxlite serve` use the first configured destination in this order.
+
+| Priority | Source | Scope |
+| --- | --- | --- |
+| 1 | `BOXLITE_TELEMETRY_URL` | Processes with this environment variable |
+| 2 | `endpoint` in `<home>/telemetry.json` | All processes using that BoxLite home |
+| 3 | `https://opensource.telemetry.boxlite.ai/v1/events` | Default when both overrides are absent |
+
+Each local runtime reads the environment variable when it starts. To change the receiver for
+one shell session, run the following before creating a runtime.
+
+```sh
+export BOXLITE_TELEMETRY_URL=https://reports.example.org/v1/events
+boxlite telemetry status
+```
+
+The output includes `Endpoint: https://reports.example.org/v1/events (BOXLITE_TELEMETRY_URL)`.
+
+For a persistent setting, edit `telemetry.json` in the home printed by `boxlite telemetry status`.
+
+```json
+{
+  "enabled": true,
+  "endpoint": "https://reports.example.org/v1/events"
+}
+```
+
+Use a full HTTP or HTTPS URL, including the path. BoxLite posts to that path directly.
+It never follows redirects or switches to HTTP when HTTPS fails. Credentials, query strings
+and fragments are unsupported. An empty or invalid override pauses reporting until corrected.
+
+The default receiver uses HTTPS. Use HTTP only for trusted local debugging. Anyone on the
+network path can read the event data and identifiers or change the response. A saved HTTP
+URL takes effect when reporting is enabled and there is no environment override.
+
+This example selects a local HTTP receiver and checks the setting offline.
+
+```sh
+export BOXLITE_TELEMETRY_URL=http://127.0.0.1:4318/v1/events
+boxlite telemetry status
+```
+
+Run `unset BOXLITE_TELEMETRY_URL` to use the home setting in new runtimes. Remove the
+`endpoint` field to restore the default receiver for the home.
+
+An endpoint alone leaves reporting enabled by default. `enable` and `disable` preserve the saved
+URL. Both reporting switches still apply. `BOXLITE_REST_URL` only selects a REST server.
+
+The local queue stores the custom receiver URL alongside pending events. After a change, new
+events go to the selected receiver. Events queued for another URL wait until you select it again
+or they expire. Switching from HTTPS to HTTP keeps pending HTTPS events queued even if the
+host, port and path stay the same. The queue limit and retry delay still apply to the whole home.
+
 ## What leaves the machine
 
-The runtime sends JSON over HTTPS to `https://opensource.telemetry.boxlite.ai/v1/events`.
+The runtime sends JSON using the selected URL's protocol. The URL stays out of the payload.
 For a local `boxlite serve` instance, the server process records the operation once. REST
 clients and hosted runners do not report these events.
 
@@ -68,8 +123,8 @@ A failed operation can report `success: false` without the error text. An accept
 exits with code 2 produces a successful `box.exec` and a failed `box.exec.completed`. A cancelled
 wait alone cannot establish the exit code.
 
-Commands, arguments, input, output, environment variables, paths, image names, original
-resource IDs, account names and diagnostic text are excluded from the payload and event queue.
+Commands, arguments, input, output, command environment variables, file paths, image names,
+original resource IDs, account names and diagnostic text stay out of the payload and event queue.
 The local mapping from box IDs to random references is separate and is cleared on removal.
 
 ## Delivery and retention

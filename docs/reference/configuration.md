@@ -511,6 +511,17 @@ export BOXLITE_HOME=/custom/boxlite
 python script.py
 ```
 
+### `BOXLITE_TELEMETRY_URL`
+
+Set the full HTTP or HTTPS URL for [local usage reporting](../concepts/telemetry.md#choose-the-receiver).
+The default uses HTTPS. HTTP sends events in cleartext, so use it only for trusted local debugging.
+It overrides `endpoint` in the selected home's `telemetry.json`. Both reporting switches still apply.
+
+```bash
+export BOXLITE_TELEMETRY_URL=https://reports.example.org/v1/events
+boxlite telemetry status
+```
+
 ### `RUST_LOG`
 
 Enable debug logging for troubleshooting.
