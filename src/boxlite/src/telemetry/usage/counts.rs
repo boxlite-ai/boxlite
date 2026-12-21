@@ -1,16 +1,18 @@
 //! One fixed 4 KiB file per series. The first 24 bytes hold a format tag
 //! and random series UUID, followed by little-endian u64 counters in registry
-//! order. Never resize a live file. All readers and writers hold State.
+//! order. Never resize a live file. All slots use atomic access.
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, Write},
+    fs, io,
     os::fd::AsRawFd,
     path::Path,
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use uuid::Uuid;
 
@@ -106,7 +108,59 @@ impl State {
         day: NaiveDate,
         context: &Context,
         keys: &[&str],
-    ) -> io::Result<()> {
+    ) -> io::Result<Page> {
+        let slots = Page::slots(keys)?;
+        let dir = self.day_dir(endpoint, day);
+        let id = digest(&serde_json::to_vec(context)?);
+        let path = dir.join(id).with_extension("mmap");
+        if !path.try_exists()? {
+            self.initialize(&path, || {
+                self.identity()?;
+                self.reserve_series()?;
+                fs::create_dir_all(&dir)?;
+                let mut initial = [0u8; PAGE];
+                initial[..8].copy_from_slice(TAG);
+                initial[8..HEADER].copy_from_slice(Uuid::new_v4().as_bytes());
+                state::publish(&path.with_extension("json"), &serde_json::to_vec(context)?)?;
+                state::publish(&path, &initial)?;
+                Ok(())
+            })?;
+        }
+        let page = Page::open(&path)?;
+        page.add(slots);
+        Ok(page)
+    }
+
+    pub fn snapshot(&self, day: NaiveDate, path: &Path) -> io::Result<Snapshot> {
+        let page = Page::open(path)?;
+        let context = state::read(&path.with_extension("json"))?
+            .ok_or_else(|| io::Error::other("missing series metadata"))?;
+        let series_id = Uuid::from_slice(&page.header()[8..]).map_err(io::Error::other)?;
+        let counts = FEATURES
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (key, _))| {
+                let n = u64::from_le(page.slot(i).load(Ordering::Relaxed));
+                (n > 0).then(|| (key.to_string(), n))
+            })
+            .collect();
+        Ok(Snapshot {
+            day,
+            series_id,
+            context,
+            counts,
+        })
+    }
+}
+
+pub(super) struct Page(*mut libc::c_void, fs::File);
+
+// SAFETY: Page owns the mapping. Only atomic slots are mutable and the
+// mapping is never shared by reference outside the owner.
+unsafe impl Send for Page {}
+
+impl Page {
+    fn slots(keys: &[&str]) -> io::Result<Vec<usize>> {
         let mut slots = Vec::new();
         for key in keys {
             let index = FEATURES
@@ -117,28 +171,44 @@ impl State {
                 slots.push(index);
             }
         }
-        let dir = self.day_dir(endpoint, day);
-        let id = digest(&serde_json::to_vec(context)?);
-        let path = dir.join(id).with_extension("mmap");
-        if !path.try_exists()? {
-            self.reserve_series()?;
-            fs::create_dir_all(&dir)?;
-            let mut initial = [0u8; PAGE];
-            initial[..8].copy_from_slice(TAG);
-            initial[8..HEADER].copy_from_slice(Uuid::new_v4().as_bytes());
-            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-            tmp.write_all(&initial)?;
-            tmp.as_file().sync_data()?;
-            state::save(&path.with_extension("json"), context)?;
-            tmp.persist_noclobber(&path)?;
+        Ok(slots)
+    }
+
+    pub fn cached_increment(&self, keys: &[&str]) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        if self.1.metadata()?.nlink() == 0 {
+            return Ok(false);
         }
-        let file = state::open_private(&path)?;
+        self.add(Self::slots(keys)?);
+        Ok(true)
+    }
+
+    fn add(&self, slots: Vec<usize>) {
+        for i in slots {
+            let slot = self.slot(i);
+            let mut old = slot.load(Ordering::Relaxed);
+            loop {
+                let next = u64::from_le(old).saturating_add(1).to_le();
+                match slot.compare_exchange_weak(old, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(current) => old = current,
+                }
+            }
+        }
+    }
+
+    fn open(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
         if file.metadata()?.len() != PAGE as u64 || HEADER + FEATURES.len() * 8 > PAGE {
             return Err(io::Error::other("incompatible usage file size"));
         }
-        // SAFETY: map exactly the verified file length while holding the process
-        // lock. Publication only uses fully written files. No writer truncates
-        // them. The mutable slice never escapes the critical section.
+        // SAFETY: only fully initialized, fixed-size pages are published.
+        // Unlinking does not truncate or invalidate an existing mapping.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -152,50 +222,32 @@ impl State {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: the successful mapping covers PAGE bytes until munmap below.
-        let page = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), PAGE) };
-        let valid = &page[..8] == TAG;
-        if valid {
-            for i in slots {
-                let offset = HEADER + i * 8;
-                let slot = &mut page[offset..offset + 8];
-                let mut bytes = [0; 8];
-                bytes.copy_from_slice(slot);
-                slot.copy_from_slice(&u64::from_le_bytes(bytes).saturating_add(1).to_le_bytes());
-            }
-        }
-        // SAFETY: release exactly our mapping after the last slice access.
-        if unsafe { libc::munmap(ptr, PAGE) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if !valid {
+        let page = Self(ptr, file);
+        if &page.header()[..8] != TAG {
             return Err(io::Error::other("incompatible usage format"));
         }
-        Ok(())
+        Ok(page)
     }
 
-    pub fn snapshot(&self, day: NaiveDate, path: &Path) -> io::Result<Snapshot> {
-        let bytes = fs::read(path)?;
-        if bytes.len() != PAGE || &bytes[..8] != TAG {
-            return Err(io::Error::other("invalid counter file"));
+    fn header(&self) -> &[u8] {
+        // SAFETY: the immutable header precedes all concurrently updated slots.
+        unsafe { std::slice::from_raw_parts(self.0.cast(), HEADER) }
+    }
+
+    fn slot(&self, i: usize) -> &AtomicU64 {
+        assert!(i < FEATURES.len());
+        // SAFETY: mmap is page aligned, HEADER is 8-byte aligned, and open
+        // checks that the whole registry fits. All accesses are atomic.
+        unsafe { &*self.0.cast::<u8>().add(HEADER + i * 8).cast::<AtomicU64>() }
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        // SAFETY: this is the original mapping and no slot references remain.
+        unsafe {
+            libc::munmap(self.0, PAGE);
         }
-        let context = state::read(&path.with_extension("json"))?
-            .ok_or_else(|| io::Error::other("missing series metadata"))?;
-        let series_id = Uuid::from_slice(&bytes[8..HEADER]).map_err(io::Error::other)?;
-        let counts = FEATURES
-            .iter()
-            .zip(bytes[HEADER..].chunks_exact(8))
-            .filter_map(|((key, _), b)| {
-                let n = u64::from_le_bytes(b.try_into().ok()?);
-                (n > 0).then(|| (key.to_string(), n))
-            })
-            .collect();
-        Ok(Snapshot {
-            day,
-            series_id,
-            context,
-            counts,
-        })
     }
 }
 

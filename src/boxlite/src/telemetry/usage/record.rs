@@ -17,6 +17,14 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) struct Series {
+    root: PathBuf,
+    endpoint: String,
+    until: chrono::DateTime<Utc>,
+    day: chrono::NaiveDate,
+    page: counts::Page,
+}
+
 impl Origin {
     fn root(&self) -> io::Result<PathBuf> {
         #[cfg(test)]
@@ -32,7 +40,7 @@ impl Origin {
         let Some(settings) = upload::allowed(&self.home)? else {
             return Ok(None);
         };
-        let state = State::acquire(&self.root()?)?;
+        let state = State::producer(&self.root()?)?;
         if super::user_enabled()? == Some(false) {
             return Ok(None);
         }
@@ -46,38 +54,77 @@ impl Origin {
         };
         let now = Utc::now();
         let endpoint = settings.endpoint.as_str();
-        let state = State::acquire(&self.root()?)?;
+        let root = self.root()?;
+        if !keys.is_empty()
+            && let Ok(cache) = self.series.try_lock()
+            && let Some(series) = cache.as_ref()
+            && series.root == root
+            && series.endpoint == endpoint
+            && series.day == now.date_naive()
+            && now < series.until
+            && series.page.cached_increment(keys)?
+        {
+            return Ok(Some(settings.interval_hours));
+        }
+        let state = State::producer(&root)?;
         if super::user_enabled()? == Some(false) {
             return Ok(None);
         }
-        state.identity()?;
-        if !keys.is_empty() {
-            state.increment(endpoint, now.date_naive(), &self.context, keys)?;
-        }
+        let page = if keys.is_empty() {
+            None
+        } else {
+            Some(state.increment(endpoint, now.date_naive(), &self.context, keys)?)
+        };
         let mut schedule = state.schedule(now, settings.interval_hours)?;
-        if keys.iter().any(|key| counts::active(key)) {
+        let active = keys.iter().any(|key| counts::active(key));
+        if active && !schedule.known(&self.context) {
+            // Only one producer registers this pair. Other producers have
+            // already recorded their counts and can return immediately.
+            let election = state::open_private(
+                &state
+                    .root
+                    .join(format!("{}.lock", self.context.first_lease())),
+            )?;
+            if election.try_lock().is_err() {
+                return Ok(Some(settings.interval_hours));
+            }
+            let _guard = state.lock_schedule()?;
+            schedule = state.schedule(now, settings.interval_hours)?;
             schedule.register(&state, endpoint, &self.context)?;
+        }
+        if let Some(page) = page
+            && schedule.known(&self.context)
+            && let Ok(mut cached) = self.series.try_lock()
+        {
+            *cached = Some(Series {
+                page,
+                root,
+                endpoint: endpoint.into(),
+                day: now.date_naive(),
+                until: schedule.next.min(now + chrono::Duration::seconds(1)),
+            });
         }
         if let Some(task) = schedule.due(now, endpoint)
             && !cfg!(test)
         {
-            // Prevent bursts of short processes spawning a child for every
-            // call while the first uploader is starting. Expire a failed
-            // launch without consuming its POST slot.
-            let lease = match task {
+            let name = match task {
                 Due::First(_) if schedule.unclaimed(&self.context, endpoint) => {
                     self.context.first_lease()
                 }
                 Due::First(active) => active.context.first_lease(),
                 Due::Periodic => "periodic".into(),
             };
-            let lease = state.root.join(lease);
-            if state::read::<i64>(&lease)?.is_none_or(|last| {
-                last.div_euclid(86400) != now.timestamp().div_euclid(86400)
-                    || now.timestamp() - last >= 10
-            }) {
-                state::save(&lease, &now.timestamp())?;
+            let lease = state.root.join(&name);
+            let guard = state::open_private(&state.root.join(format!("{name}.lock")))?;
+            if guard.try_lock().is_ok()
+                && state::read::<i64>(&lease)?.is_none_or(|last| {
+                    last.div_euclid(86400) != now.timestamp().div_euclid(86400)
+                        || now.timestamp() - last >= 10
+                })
+            {
+                state::replace(&lease, &now.timestamp())?;
                 drop(state);
+                drop(guard);
                 launcher::launch(&self.home)?;
             }
         }

@@ -96,6 +96,7 @@ pub async fn send(home: &Path) -> io::Result<()> {
         {
             return Ok(());
         }
+        let guard = state.lock_schedule()?;
         let mut schedule = state.schedule(now2, settings.interval_hours)?;
         if !matches!(
             (&due, schedule.due(now2, endpoint)),
@@ -104,6 +105,10 @@ pub async fn send(home: &Path) -> io::Result<()> {
             return Ok(());
         }
         schedule.claim(&state, now2, endpoint)?;
+        drop(guard);
+        // Keep durability work off the registration path.
+        std::fs::File::open(root.join("schedule.json"))?.sync_all()?;
+        std::fs::File::open(&root)?.sync_all()?;
         if body.is_none() {
             // No uploadable groups survived sampling. This is a local discard.
             return state.confirm(endpoint, &pending, now2.date_naive());

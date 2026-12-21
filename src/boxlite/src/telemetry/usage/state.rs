@@ -1,4 +1,5 @@
-//! Short critical sections on a stable inode serialize unrelated SDK processes.
+//! Producers share a read lock. Only preference changes exclude them.
+//! Uploader bookkeeping uses a separate lock, including during durable writes.
 //! All paths used below are generated locally. No network work holds this lock.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -26,14 +27,15 @@ pub(super) struct State {
 }
 
 pub(super) fn open_private(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
+    let mut opts = OpenOptions::new();
+    opts.read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .mode(0o600)
-        .open(path)
+        .mode(0o600);
+    match opts.open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => opts.create(true).open(path),
+        result => result,
+    }
 }
 
 pub(super) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -42,6 +44,25 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+// Publish immutable client data in a single rename. As with the counters,
+// durability across power loss is best effort. Concurrent creators reuse the winner.
+pub(super) fn publish(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(bytes)?;
+    match tmp.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn replace(path: &Path, record: &impl Serialize) -> io::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(&serde_json::to_vec(record)?)?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 pub(super) fn save(path: &Path, record: &impl Serialize) -> io::Result<()> {
@@ -56,16 +77,48 @@ pub(super) fn save(path: &Path, record: &impl Serialize) -> io::Result<()> {
 }
 
 impl State {
-    pub fn acquire(root: &Path) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root)?;
-        let meta = root.symlink_metadata()?;
+    fn prepare(root: &Path) -> io::Result<File> {
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(root)
+        };
+        let dir = match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(root)?;
+                open()?
+            }
+            other => other?,
+        };
+        let meta = dir.metadata()?;
         // SAFETY: geteuid has no arguments or memory preconditions.
-        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        Ok(dir)
+    }
+
+    pub fn producer(root: &Path) -> io::Result<Self> {
+        let file = Self::prepare(root)?;
+        file.try_lock_shared()?;
+        Ok(Self {
+            _lock: file,
+            root: root.to_owned(),
+        })
+    }
+
+    pub fn pause_writers(&self) -> io::Result<File> {
+        let file = Self::prepare(&self.root)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    pub fn acquire(root: &Path) -> io::Result<Self> {
+        Self::prepare(root)?;
         let file = open_private(&root.join("state.lock"))?;
         let start = Instant::now();
         loop {
@@ -90,17 +143,39 @@ impl State {
         }
     }
 
+    // One creator writes the immutable file. Shared waiters can all proceed
+    // as soon as the creator publishes it, without forming a writer convoy.
+    pub fn initialize(
+        &self,
+        path: &Path,
+        create: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let file = open_private(&self.root.join("init.lock"))?;
+        if file.try_lock().is_err() {
+            file.lock_shared()?;
+            if path.try_exists()? {
+                return Ok(());
+            }
+            file.unlock()?;
+            file.lock()?;
+        }
+        if !path.try_exists()? {
+            create()?;
+        }
+        Ok(())
+    }
+
     pub fn identity(&self) -> io::Result<Uuid> {
         let path = self.root.join("identity.json");
         if let Some(id) = read::<Uuid>(&path)? {
             return Ok(id);
         }
         if self.root.join("pending").try_exists()? {
-            return Err(io::Error::other("missing identity for pending telemetry"));
+            return read(&path)?
+                .ok_or_else(|| io::Error::other("missing identity for pending telemetry"));
         }
-        let id = Uuid::new_v4();
-        save(&path, &id)?;
-        Ok(id)
+        publish(&path, &serde_json::to_vec(&Uuid::new_v4())?)?;
+        read(&path)?.ok_or_else(|| io::Error::other("missing identity"))
     }
 }
 

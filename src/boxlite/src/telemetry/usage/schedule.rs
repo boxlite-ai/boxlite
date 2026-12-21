@@ -39,7 +39,7 @@ pub(super) struct Schedule {
     day: NaiveDate,
     slots: Vec<Slot>,
     interval: u8,
-    next: DateTime<Utc>,
+    pub next: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +49,12 @@ pub(super) enum Due {
 }
 
 impl State {
+    pub fn lock_schedule(&self) -> io::Result<std::fs::File> {
+        let file = state::open_private(&self.root.join("schedule.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     pub fn cancel_unclaimed(&self) -> io::Result<()> {
         if let Some(mut schedule) = state::read::<Schedule>(&self.root.join("schedule.json"))? {
             schedule.slots.retain(|slot| slot.attempted);
@@ -91,6 +97,12 @@ impl Schedule {
             attempted: false,
         });
         self.store(state)
+    }
+
+    pub fn known(&self, context: &Context) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.context.first_key() == context.first_key())
     }
 
     pub fn unclaimed(&self, context: &Context, endpoint: &str) -> bool {
@@ -145,7 +157,7 @@ impl Schedule {
     }
 
     fn store(&self, state: &State) -> io::Result<()> {
-        state::save(&state.root.join("schedule.json"), self)
+        state::replace(&state.root.join("schedule.json"), self)
     }
 }
 

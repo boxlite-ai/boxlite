@@ -11,7 +11,11 @@ fn reserved(dir: &Path, depth: u8) -> io::Result<u64> {
     let mut size = 0u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let meta = entry.metadata()?;
+        // A temporary file may have been renamed since read_dir.
+        let meta = match entry.metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
         let path = entry.path();
         let mut bytes = (meta.blocks() * 512).max(meta.len());
         if meta.is_dir() && depth > 0 {

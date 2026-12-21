@@ -35,9 +35,11 @@ impl State {
         let seed = match state::read::<Uuid>(&path)? {
             Some(seed) => seed,
             None => {
-                let seed = Uuid::new_v4();
-                state::save(&path, &seed)?;
-                seed
+                self.initialize(&path, || {
+                    state::publish(&path, &serde_json::to_vec(&Uuid::new_v4())?)?;
+                    Ok(())
+                })?;
+                state::read(&path)?.ok_or_else(|| io::Error::other("missing seed"))?
             }
         };
         let hash = Sha256::new()
@@ -62,27 +64,35 @@ impl State {
         })?;
         line.push(b'\n');
         let path = dir.join("active.jsonl");
-        let current = if path.try_exists()? {
-            path.symlink_metadata()?.len()
-        } else {
-            0
-        };
-        if current + line.len() as u64 > LOCAL_LIMIT {
+        if !dir.try_exists()? {
+            fs::create_dir_all(&dir)?;
+        }
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        for _ in 0..2 {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            file.lock_shared()?;
+            // A sender may have sealed this inode while we opened it.
+            let meta = file.metadata()?;
+            if !path.symlink_metadata().is_ok_and(|m| m.ino() == meta.ino()) {
+                continue;
+            }
+            let current = meta.len();
+            if current + line.len() as u64 > LOCAL_LIMIT {
+                return self.exhausted();
+            }
+            self.reserve_append(current, line.len() as u64)?;
+            // One O_APPEND write keeps concurrent records contiguous.
+            if file.write(&line)? == line.len() {
+                return Ok(());
+            }
             return self.exhausted();
         }
-        self.reserve_append(current, line.len() as u64 + 1)?;
-        fs::create_dir_all(&dir)?;
-        let mut file = state::open_private(&path)?;
-        use std::io::{Read, Seek, SeekFrom};
-        if file.metadata()?.len() > 0 {
-            file.seek(SeekFrom::End(-1))?;
-            let mut last = [0];
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                file.write_all(b"\n")?;
-            }
-        }
-        file.write_all(&line)
+        Err(io::Error::other("journal rotated during append"))
     }
 }
 
