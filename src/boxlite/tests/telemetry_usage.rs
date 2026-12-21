@@ -353,3 +353,126 @@ fn recording_does_not_wait_for_the_uploaders_state_lock() {
     let body = receive(&listener, "204 No Content");
     assert_eq!(body["pending_days"][0]["counts"]["execution.start"], 2);
 }
+
+// Keep the wall-clock budget separate from shared CI test runners.
+#[test]
+#[ignore = "run with make test:telemetry:latency on an idle host"]
+fn latency_budget() {
+    use std::process::Stdio;
+    const WORKERS: usize = 100;
+    if let Ok(home) = env::var("BOXLITE_BENCH_HOME") {
+        let gate = fs::File::open(Path::new(&home).join("start")).unwrap();
+        println!("READY");
+        gate.lock_shared().unwrap();
+        let start = Instant::now();
+        Usage::new(Path::new(&home), Sdk::Rust, None).count(&["execution.start"]);
+        let elapsed = start.elapsed().as_nanos();
+        println!("elapsed={elapsed}");
+        return;
+    }
+    let (_tmp, root, listener, state) = package_client();
+    let gate = fs::File::create(root.join("start")).unwrap();
+    let burst = |name| {
+        gate.lock().unwrap();
+        let mut workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                child(&root, &listener, "latency_budget")
+                    .args(["--ignored", "--nocapture"])
+                    .env("BOXLITE_BENCH_HOME", &root)
+                    .env_remove("BOXLITE_TELEMETRY_INTERVAL")
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut pipes = Vec::new();
+        for worker in &mut workers {
+            let mut lines = BufReader::new(worker.stdout.take().unwrap()).lines();
+            assert!(lines.by_ref().any(|s| s.unwrap().ends_with("READY")));
+            pipes.push(lines);
+        }
+        assert!(workers.iter_mut().all(|p| p.try_wait().unwrap().is_none()));
+        gate.unlock().unwrap();
+        let mut times = Vec::new();
+        for (mut proc, lines) in workers.into_iter().zip(pipes) {
+            times.push(
+                lines
+                    .filter_map(|s| s.unwrap().strip_prefix("elapsed=")?.parse::<u64>().ok())
+                    .last()
+                    .unwrap(),
+            );
+            assert!(proc.wait().unwrap().success());
+        }
+        times.sort_unstable();
+        let over = times.iter().filter(|&&n| n >= 5_000_000).count();
+        println!(
+            "{name} n={WORKERS} p50={} ns p99={} ns max={} ns >=5ms={over}",
+            times[49], times[98], times[99]
+        );
+        over
+    };
+    let mut over = burst("install");
+    let first = receive(&listener, "204 No Content");
+    assert_eq!(first["active_today"]["sdk"], "rust");
+    drain(&state);
+    let old = Utc::now().date_naive() - chrono::Duration::days(1);
+    let dest = fs::read_dir(state.join("pending"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let schedule = state.join("schedule.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&schedule).unwrap()).unwrap();
+    fs::rename(
+        dest.join(data["day"].as_str().unwrap()),
+        dest.join(old.to_string()),
+    )
+    .unwrap();
+    data["day"] = old.to_string().into();
+    fs::write(schedule, serde_json::to_vec(&data).unwrap()).unwrap();
+    fs::remove_file(state.join("first-Some(Rust)-Local")).unwrap();
+    over += burst("next day");
+    drain(&state);
+    let next = receive(&listener, "204 No Content");
+    assert_eq!(next["installation_id"], first["installation_id"]);
+    assert_eq!(next["active_today"]["sdk"], "rust");
+    assert_eq!(
+        next["pending_days"][0]["counts"]["execution.start"],
+        WORKERS
+    );
+    until(|| (!dest.join(old.to_string()).exists()).then_some(()));
+    over += burst("same day");
+    advance_deadline(&state);
+    assert!(
+        child(&root, &listener, "detached_upload")
+            .env("BOXLITE_TEST_USAGE_CHILD", "python")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let marker = receive(&listener, "204 No Content");
+    assert_eq!(marker["active_today"]["sdk"], "python");
+    let mut upload = Command::new(root.join("boxlite-telemetry-upload"))
+        .arg(&root)
+        .env_clear()
+        .env("HOME", &root)
+        .env("XDG_STATE_HOME", &root)
+        .env(
+            "BOXLITE_TELEMETRY_URL",
+            format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
+        )
+        .spawn()
+        .unwrap();
+    let body = receive(&listener, "204 No Content");
+    assert!(upload.wait().unwrap().success());
+    assert!(body.get("active_today").is_none());
+    let row = body["pending_days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["sdk"] == "rust")
+        .unwrap();
+    assert_eq!(row["counts"]["execution.start"], WORKERS * 2);
+    assert_eq!(over, 0, "producer calls exceeded the wall-clock budget");
+}
