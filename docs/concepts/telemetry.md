@@ -251,3 +251,7 @@ file. Independent destinations use separate queues.
 The trace journal uses a private random seed to derive a stable Box
 reference within a resource namespace. Incomplete JSONL lines are skipped
 during recovery. The client caps each active segment at 16 MiB.
+
+At UTC midnight the next write selects a new series. Pending days remain
+eligible regardless of time offline. Acknowledging a snapshot of 100
+while the live count reaches 120 leaves 120 eligible for the next upload.
