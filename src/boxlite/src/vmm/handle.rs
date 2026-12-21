@@ -252,6 +252,17 @@ impl VmHandle {
         Err(VmmError::Unsupported("resize_disk"))
     }
 
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    pub async fn attach_disk(
+        &self,
+        _block_id: &str,
+        _path: &std::path::Path,
+        _format: crate::vmm::DiskFormat,
+        _timeout: Duration,
+    ) -> VmmResult<u64> {
+        Err(VmmError::Unsupported("attach_disk"))
+    }
+
     #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
     pub async fn register_mount(
         &self,
@@ -294,7 +305,7 @@ mod devices {
         async fn exchange(
             &self,
             op: ControlOp,
-            directory: Option<File>,
+            files: Vec<File>,
             timeout: Duration,
         ) -> VmmResult<ControlReply> {
             if !op.supported_by(&Self::engine_capabilities(self.run.identity.engine)) {
@@ -311,21 +322,26 @@ mod devices {
                 let timeout = deadline
                     .checked_duration_since(tokio::time::Instant::now())
                     .ok_or_else(expired)?;
-                let response = vmm_socket::exchange_for_run(id, op, directory.as_ref(), timeout)
-                    .map_err(|error| match error.kind() {
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-                            VmmError::Unavailable(error)
+                let response =
+                    vmm_socket::exchange_for_run(id, op, &files, timeout).map_err(|error| {
+                        match error.kind() {
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                                VmmError::Unavailable(error)
+                            }
+                            // The second identity check runs after connect, inside
+                            // the transport. Preserve the first check's error type.
+                            _ => match error.downcast::<BoxliteError>() {
+                                Ok(cause) => VmmError::Runtime(cause),
+                                Err(error) => VmmError::Io(error),
+                            },
                         }
-                        // The second identity check runs after connect, inside
-                        // the transport. Preserve the first check's error type.
-                        _ => match error.downcast::<BoxliteError>() {
-                            Ok(cause) => VmmError::Runtime(cause),
-                            Err(error) => VmmError::Io(error),
-                        },
                     })?;
                 response.map_err(|error| match error {
                     ControlError::Unsupported(_) => VmmError::Unsupported("device control"),
                     ControlError::InvalidInput(msg) => BoxliteError::InvalidArgument(msg).into(),
+                    ControlError::AlreadyBound(msg) => {
+                        io::Error::new(io::ErrorKind::AlreadyExists, msg).into()
+                    }
                     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
                     ControlError::Mount(errno) => io::Error::from_raw_os_error(errno).into(),
                     ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
@@ -371,7 +387,7 @@ mod devices {
             timeout: Duration,
         ) -> VmmResult<()> {
             match self
-                .exchange(ControlOp::Vm { command }, None, timeout)
+                .exchange(ControlOp::Vm { command }, Vec::new(), timeout)
                 .await?
             {
                 ControlReply::Vm(reply) if reply == expected => Ok(()),
@@ -385,7 +401,36 @@ mod devices {
                 block_id: "vda".into(),
                 bytes,
             };
-            match self.exchange(op, None, timeout).await? {
+            match self.exchange(op, Vec::new(), timeout).await? {
+                ControlReply::DiskSize(actual) => Ok(actual),
+                _ => Err(unexpected()),
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub async fn attach_disk(
+            &self,
+            block_id: &str,
+            path: &std::path::Path,
+            format: crate::vmm::DiskFormat,
+            timeout: Duration,
+        ) -> VmmResult<u64> {
+            let path = path.to_path_buf();
+            let chain = spawn_blocking(move || {
+                crate::vmm::disk_chain::open_disk_chain(&path, format, false)
+            })
+            .await?
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+                    VmmError::Runtime(BoxliteError::InvalidArgument(error.to_string()))
+                }
+                _ => VmmError::Io(error),
+            })?;
+            let op = ControlOp::AttachDisk {
+                block_id: block_id.into(),
+                formats: chain.formats,
+            };
+            match self.exchange(op, chain.files, timeout).await? {
                 ControlReply::DiskSize(actual) => Ok(actual),
                 _ => Err(unexpected()),
             }
@@ -404,7 +449,7 @@ mod devices {
                 read_only: request.read_only,
                 request_id: request.request_id,
             };
-            match self.exchange(op, Some(directory), CONTROL_TIMEOUT).await? {
+            match self.exchange(op, vec![directory], CONTROL_TIMEOUT).await? {
                 ControlReply::MountRegistered(mount) => Ok(mount),
                 _ => Err(unexpected()),
             }
@@ -414,14 +459,14 @@ mod devices {
             request_id: MountRequestId,
         ) -> VmmResult<Option<ControlMount>> {
             let op = ControlOp::FindRegisteredMount { request_id };
-            match self.exchange(op, None, CONTROL_TIMEOUT).await? {
+            match self.exchange(op, Vec::new(), CONTROL_TIMEOUT).await? {
                 ControlReply::RegisteredMount(mount) => Ok(mount),
                 _ => Err(unexpected()),
             }
         }
         pub async fn list_mounts(&self) -> VmmResult<Vec<ControlMount>> {
             match self
-                .exchange(ControlOp::ListMounts, None, CONTROL_TIMEOUT)
+                .exchange(ControlOp::ListMounts, Vec::new(), CONTROL_TIMEOUT)
                 .await?
             {
                 ControlReply::Mounts(mounts) => Ok(mounts),
@@ -432,7 +477,7 @@ mod devices {
             let op = ControlOp::RemoveMount {
                 export: export.into(),
             };
-            match self.exchange(op, None, CONTROL_TIMEOUT).await? {
+            match self.exchange(op, Vec::new(), CONTROL_TIMEOUT).await? {
                 ControlReply::MountUpdated => Ok(()),
                 _ => Err(unexpected()),
             }

@@ -46,6 +46,7 @@ async fn boot(scenario: &str, memory_mib: u32) -> String {
             disk_path,
             format: DiskFormat::Raw,
             read_only: true,
+            deferred: false,
         });
     }
     spec.guest_rootfs.path = test_box.home.path().join("guest-root");

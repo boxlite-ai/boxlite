@@ -1486,6 +1486,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
                 path: disk_src.clone(),
                 format,
                 read_only: false,
+                deferred: false,
             }],
             filesystem: None,
             vsock: None,
@@ -1557,6 +1558,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
                 path: disk_snap.clone(),
                 format,
                 read_only: false,
+                deferred: false,
             }],
             filesystem: None,
         },
@@ -2427,6 +2429,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
                 path: disk_src.clone(),
                 format: crate::DiskFormat::Raw,
                 read_only: false,
+                deferred: false,
             }],
             filesystem: None,
             vsock: None,
@@ -2514,6 +2517,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
                 path: disk_snap.clone(),
                 format: crate::DiskFormat::Raw,
                 read_only: false,
+                deferred: false,
             }],
             filesystem: None,
         },
@@ -2577,6 +2581,7 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
         path: "disk.raw".into(),
         format: DiskFormat::Raw,
         read_only: false,
+        deferred: false,
     };
 
     assert!(matches!(
@@ -2682,4 +2687,244 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
             reason: ControlReason::TerminalOutcome
         })
     ));
+}
+
+fn write_disk_sector(path: &Path, format: crate::DiskFormat, offset: u64, bytes: Vec<u8>) {
+    use crate::virtio::blk::{
+        VIRTIO_BLK_S_OK,
+        backend::{DiskBackend, Request, RequestKind, SubmitOutcome},
+        imago::ImagoBackend,
+    };
+    let mut backend = ImagoBackend::open(path, format, false).unwrap();
+    let SubmitOutcome::Done(completed) = backend.submit(
+        0,
+        Request {
+            kind: RequestKind::Out {
+                offset,
+                buf: bytes,
+                sync: true,
+            },
+        },
+    ) else {
+        panic!("imago backend completes inline");
+    };
+    assert_eq!(completed.status, VIRTIO_BLK_S_OK);
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_BLK_LAZY_INIT"]
+fn kvm_linux_deferred_blk_snapshot_restore_multi_image_isolation() {
+    use imago::{
+        FormatCreateBuilder, Storage, StorageCreateOptions, file::File as ImagoFile, qcow2::Qcow2,
+    };
+
+    const SECTORS: u64 = 2048;
+    const E2E_WAIT: Duration = Duration::from_secs(30);
+
+    let init_bin = fs::read(
+        std::env::var_os("VMM_BLK_LAZY_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_BLK_LAZY_INIT"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initramfs_path = dir.path().join("blk-lazy-init.cpio");
+    fs::write(
+        &initramfs_path,
+        linux_initramfs::newc_archive("init", &init_bin),
+    )
+    .unwrap();
+
+    // 1. Boot source VM with a 0-byte deferred disk, wait until LAZY_READY, pause and snapshot.
+    let source_log = SerialSink::default();
+    let mut source_vm = Vm::new(
+        VmConfig {
+            vcpu_count: 1,
+            memory_mib: 256,
+            kernel: std::env::var_os("VMM_KERNEL")
+                .expect("set VMM_KERNEL to vmlinux")
+                .into(),
+            cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
+            initramfs: Some(initramfs_path),
+            disks: vec![crate::DiskConfig::deferred("root", false)],
+            filesystem: None,
+            vsock: None,
+            network: None,
+            virtio_console: false,
+            nested_virtualization: false,
+            hotplug_mib: 0,
+        },
+        Box::new(source_log.clone()),
+    )
+    .unwrap();
+
+    let snap_files = SnapshotFiles::new(dir.path(), "blk-lazy-snap");
+    let source_control = source_vm.control();
+    thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+
+        wait_for_guest(
+            &source_log,
+            |log| log.contains("LAZY_READY"),
+            "LAZY_READY on source VM",
+        );
+
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+        wait_for_console_drain(&source_log, Duration::from_secs(2));
+
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
+    });
+    drop(source_vm);
+
+    // 2. Prepare one shared RO raw base and two independent qcow2 overlays with distinct labels.
+    let base_path = dir.path().join("shared-base.raw");
+    let mut base_bytes = vec![0u8; (SECTORS * 512) as usize];
+    base_bytes[..8].copy_from_slice(b"LAZYBASE");
+    fs::write(&base_path, &base_bytes).unwrap();
+
+    let make_overlay = |name: &str, label: &[u8; 8]| -> PathBuf {
+        let path = dir.path().join(name);
+        let file = ImagoFile::create_open(
+            StorageCreateOptions::new()
+                .filename(&path)
+                .size(0)
+                .overwrite(true),
+        )
+        .unwrap();
+        Qcow2::<ImagoFile>::create_builder(file)
+            .size(SECTORS * 512)
+            .backing("shared-base.raw".to_owned(), "raw".to_owned())
+            .create()
+            .unwrap();
+        let mut sec0 = vec![0u8; 512];
+        sec0[..8].copy_from_slice(label);
+        write_disk_sector(&path, crate::DiskFormat::Qcow2, 0, sec0);
+        path
+    };
+    let overlay1 = make_overlay("overlay-1.qcow2", b"LAZY_VM1");
+    let overlay2 = make_overlay("overlay-2.qcow2", b"LAZY_VM2");
+
+    // 3. Restore VM-1 and VM-2 from the same 0-byte snapshot, attach distinct overlays,
+    //    and verify each instance reads its own label.
+    for (overlay, expected_label) in [(&overlay1, "LAZY_VM1"), (&overlay2, "LAZY_VM2")] {
+        let restored_log = SerialSink::default();
+        let mut restored_vm = Vm::from_state(
+            &snap_files.state,
+            &snap_files.memory,
+            crate::RestoreConfig {
+                network: None,
+                vsock: None,
+                disks: vec![crate::DiskConfig::deferred("root", false)],
+                filesystem: None,
+            },
+            Box::new(restored_log.clone()),
+        )
+        .unwrap();
+        let control = restored_vm.control();
+
+        let (exit, attach_res) = thread::scope(|scope| {
+            let driver = scope.spawn(|| restored_vm.run());
+            let _stop = StopOnDrop(&control);
+
+            let overlay_fd = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(overlay)
+                .unwrap();
+            let base_fd = File::open(&base_path).unwrap();
+
+            let attach_res = control.attach_disk(
+                "root",
+                vec![
+                    (overlay_fd, crate::DiskFormat::Qcow2),
+                    (base_fd, crate::DiskFormat::Raw),
+                ],
+                false,
+                Duration::from_secs(10),
+            );
+
+            let deadline = Instant::now() + E2E_WAIT;
+            while !(restored_log
+                .text()
+                .contains(&format!("LAZY_ATTACHED {expected_label}"))
+                && control.status() == VmStatus::Exited)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "restored VM ({expected_label}) did not finish; log:\n{}",
+                    restored_log.text()
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            (driver.join().unwrap().unwrap(), attach_res)
+        });
+        drop(restored_vm);
+
+        assert_eq!(exit, VmExit::GuestReset);
+        assert_eq!(attach_res.unwrap(), SECTORS * 512);
+        let text = restored_log.text();
+        assert!(
+            !text.contains("LAZY_READY"),
+            "restored guest replayed boot instead of resuming:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("LAZY_ATTACHED {expected_label}")),
+            "missing expected label {expected_label} in log:\n{text}"
+        );
+    }
+
+    // 4. Verify host-side isolation: each overlay has its own sector 1 marker and shared base is untouched.
+    let sec1_vm1 = read_disk_sector(&overlay1, crate::DiskFormat::Qcow2, 512);
+    assert_eq!(&sec1_vm1[..8], b"LAZY_VM1");
+    assert!(sec1_vm1[8..].iter().all(|&b| b == b'1'));
+
+    let sec1_vm2 = read_disk_sector(&overlay2, crate::DiskFormat::Qcow2, 512);
+    assert_eq!(&sec1_vm2[..8], b"LAZY_VM2");
+    assert!(sec1_vm2[8..].iter().all(|&b| b == b'2'));
+
+    assert_eq!(
+        fs::read(&base_path).unwrap(),
+        base_bytes,
+        "shared RO raw base must remain byte-for-byte unchanged"
+    );
+
+    // 5. Restore VM-3 without attaching any disk and verify clean stop without hanging.
+    let unbound_log = SerialSink::default();
+    let mut unbound_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig {
+            network: None,
+            vsock: None,
+            disks: vec![crate::DiskConfig::deferred("root", false)],
+            filesystem: None,
+        },
+        Box::new(unbound_log.clone()),
+    )
+    .unwrap();
+    let unbound_control = unbound_vm.control();
+    let unbound_exit = thread::scope(|scope| {
+        let driver = scope.spawn(|| unbound_vm.run());
+        let stop = StopOnDrop(&unbound_control);
+        wait_for_guest(
+            &unbound_log,
+            |log| log.contains("LAZY_POLLING"),
+            "LAZY_POLLING on restored unbound VM",
+        );
+        assert!(
+            !unbound_log.text().contains("LAZY_ATTACHED"),
+            "unbound VM unexpectedly attached:\n{}",
+            unbound_log.text()
+        );
+        drop(stop);
+        driver.join().unwrap().unwrap()
+    });
+    assert_eq!(unbound_exit, VmExit::StopRequested);
 }

@@ -115,6 +115,27 @@ impl VmControl for NativeControl {
             .map_err(Into::into)
     }
 
+    fn attach_disk(
+        &self,
+        block_id: &str,
+        layers: Vec<(File, DiskFormat)>,
+        timeout: Duration,
+    ) -> VmmResult<u64> {
+        let layers = layers
+            .into_iter()
+            .map(|(file, format)| {
+                let vmm_format = match format {
+                    DiskFormat::Raw => boxlite_vmm::DiskFormat::Raw,
+                    DiskFormat::Qcow2 => boxlite_vmm::DiskFormat::Qcow2,
+                };
+                (file, vmm_format)
+            })
+            .collect();
+        self.vm
+            .attach_disk(block_id, layers, false, timeout)
+            .map_err(Into::into)
+    }
+
     fn register_mount(
         &self,
         request: MountRegistration,
@@ -190,6 +211,7 @@ pub(crate) fn needs_vsock_bridge(guest_args: &[String]) -> bool {
 /// The VM the spec asks for: resources, disks in attach order, the staged
 /// kernel and the command line.
 pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
+    crate::vmm::validate_deferred_disks(crate::vmm::VmmKind::Native, spec.block_devices.devices())?;
     let kernel = spec
         .kernel
         .as_ref()
@@ -206,6 +228,7 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
                 DiskFormat::Qcow2 => boxlite_vmm::DiskFormat::Qcow2,
             },
             read_only: device.read_only,
+            deferred: device.deferred,
         })
         .collect();
     Ok(VmConfig {

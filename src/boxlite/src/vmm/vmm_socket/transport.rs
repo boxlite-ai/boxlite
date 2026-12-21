@@ -85,6 +85,11 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Maximum number of file descriptors transferable in a single `SCM_RIGHTS` message.
+pub(crate) const MAX_ANCILLARY_FDS: usize = 8;
+
+const SEND_CONTROL_BYTES: usize = 128;
+
 #[cfg(target_os = "macos")]
 const RECV_CONTROL_BYTES: usize = 2048;
 #[cfg(not(target_os = "macos"))]
@@ -92,39 +97,39 @@ const RECV_CONTROL_BYTES: usize = 64;
 
 // cmsghdr alignment is required even when the byte capacity is sufficient.
 #[repr(C)]
-struct Ancillary<const N: usize = 64> {
+struct Ancillary<const N: usize = SEND_CONTROL_BYTES> {
     alignment: [libc::cmsghdr; 0],
     bytes: [u8; N],
 }
 
-/// A connection can deliver one descriptor with its HTTP request.
+/// A connection can deliver up to [`MAX_ANCILLARY_FDS`] descriptors with its HTTP request.
 #[derive(Clone, Default)]
-pub(super) struct ReceivedFile(Arc<Mutex<Option<File>>>);
+pub(super) struct ReceivedFiles(Arc<Mutex<Vec<File>>>);
 
-impl ReceivedFile {
-    pub(super) fn take(&self) -> Option<File> {
-        self.0.lock().expect("received file lock poisoned").take()
+impl ReceivedFiles {
+    pub(super) fn take(&self) -> Vec<File> {
+        std::mem::take(&mut *self.0.lock().expect("received files lock poisoned"))
     }
 
-    fn store(&self, file: File) {
-        *self.0.lock().expect("received file lock poisoned") = Some(file);
+    fn store(&self, files: Vec<File>) {
+        *self.0.lock().expect("received files lock poisoned") = files;
     }
 }
 
 /// Preserves Unix ancillary data while Hyper reads and writes HTTP bytes.
 pub(super) struct AncillaryIo {
     stream: tokio::net::UnixStream,
-    outgoing: Option<File>,
-    received: ReceivedFile,
+    outgoing: Vec<File>,
+    received: ReceivedFiles,
     first_read: bool,
 }
 
 impl AncillaryIo {
     pub(super) fn new(
         stream: tokio::net::UnixStream,
-        outgoing: Option<File>,
-    ) -> (Self, ReceivedFile) {
-        let received = ReceivedFile::default();
+        outgoing: Vec<File>,
+    ) -> (Self, ReceivedFiles) {
+        let received = ReceivedFiles::default();
         (
             Self {
                 stream,
@@ -147,8 +152,8 @@ impl AsyncRead for AncillaryIo {
         if buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        // recvmsg can return preceding bytes together with a later descriptor.
-        // Isolating the first byte binds the descriptor to this HTTP exchange.
+        // recvmsg can return preceding bytes together with later descriptors.
+        // Isolating the first byte binds the descriptors to this HTTP exchange.
         let limit = if this.first_read {
             1
         } else {
@@ -157,18 +162,18 @@ impl AsyncRead for AncillaryIo {
         loop {
             ready!(this.stream.poll_read_ready(cx))?;
             let result = this.stream.try_io(Interest::READABLE, || {
-                receive_with_file(
+                receive_with_files(
                     this.stream.as_raw_fd(),
                     buffer.initialize_unfilled_to(limit),
                 )
             });
             match result {
-                Ok((count, file)) => {
-                    if let Some(file) = file {
+                Ok((count, files)) => {
+                    if !files.is_empty() {
                         if !this.first_read {
                             return Poll::Ready(Err(invalid_ancillary()));
                         }
-                        this.received.store(file);
+                        this.received.store(files);
                     }
                     this.first_read = false;
                     buffer.advance(count);
@@ -188,22 +193,29 @@ impl AsyncWrite for AncillaryIo {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let Some(file) = &this.outgoing else {
+        if this.outgoing.is_empty() {
             return Pin::new(&mut this.stream).poll_write(cx, bytes);
-        };
+        }
+        if this.outgoing.len() > MAX_ANCILLARY_FDS {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many control descriptors",
+            )));
+        }
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let fds: Vec<RawFd> = this.outgoing.iter().map(AsRawFd::as_raw_fd).collect();
         loop {
             ready!(this.stream.poll_write_ready(cx))?;
             let result = this.stream.try_io(Interest::WRITABLE, || {
-                send_with_file(this.stream.as_raw_fd(), bytes, file.as_raw_fd())
+                send_with_files(this.stream.as_raw_fd(), bytes, &fds)
             });
             match result {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Ok(count) => {
-                    // The kernel transfers the descriptor on the first positive write.
-                    this.outgoing = None;
+                    // The kernel transfers the descriptors on the first positive write.
+                    this.outgoing.clear();
                     return Poll::Ready(Ok(count));
                 }
                 Err(error) if retry_io(&error) => continue,
@@ -228,10 +240,23 @@ fn retry_io(error: &io::Error) -> bool {
     )
 }
 
-pub(super) fn send_with_file(socket: RawFd, bytes: &[u8], file: RawFd) -> io::Result<usize> {
-    let mut control = Ancillary {
+pub(super) fn send_with_files(socket: RawFd, bytes: &[u8], files: &[RawFd]) -> io::Result<usize> {
+    if files.is_empty() || files.len() > MAX_ANCILLARY_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid control descriptor count",
+        ));
+    }
+    let payload_len = std::mem::size_of_val(files);
+    // SAFETY: `CMSG_SPACE` is a pure size calculation for `payload_len`.
+    let space = unsafe { libc::CMSG_SPACE(payload_len as _) } as usize;
+    assert!(
+        space <= SEND_CONTROL_BYTES,
+        "SCM_RIGHTS control buffer too small: need {space}, have {SEND_CONTROL_BYTES}"
+    );
+    let mut control = Ancillary::<SEND_CONTROL_BYTES> {
         alignment: [],
-        bytes: [0; 64],
+        bytes: [0; SEND_CONTROL_BYTES],
     };
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr().cast_mut().cast(),
@@ -242,14 +267,17 @@ pub(super) fn send_with_file(socket: RawFd, bytes: &[u8], file: RawFd) -> io::Re
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.bytes.as_mut_ptr().cast();
-    // SAFETY: the aligned control buffer fits a header and a single descriptor.
+    // SAFETY: the aligned control buffer fits a header and `files.len()` descriptors.
     let sent = unsafe {
-        msg.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as _) as _;
+        msg.msg_controllen = space as _;
         let header = libc::CMSG_FIRSTHDR(&msg);
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as _) as _;
-        std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<RawFd>(), file);
+        (*header).cmsg_len = libc::CMSG_LEN(payload_len as _) as _;
+        let data = libc::CMSG_DATA(header).cast::<RawFd>();
+        for (index, &fd) in files.iter().enumerate() {
+            std::ptr::write_unaligned(data.add(index), fd);
+        }
         #[cfg(target_os = "linux")]
         let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
         #[cfg(not(target_os = "linux"))]
@@ -262,7 +290,7 @@ pub(super) fn send_with_file(socket: RawFd, bytes: &[u8], file: RawFd) -> io::Re
     Ok(sent as usize)
 }
 
-fn receive_with_file(socket: RawFd, bytes: &mut [u8]) -> io::Result<(usize, Option<File>)> {
+fn receive_with_files(socket: RawFd, bytes: &mut [u8]) -> io::Result<(usize, Vec<File>)> {
     let mut control = Ancillary::<RECV_CONTROL_BYTES> {
         alignment: [],
         bytes: [0; RECV_CONTROL_BYTES],
@@ -286,7 +314,8 @@ fn receive_with_file(socket: RawFd, bytes: &mut [u8]) -> io::Result<(usize, Opti
     if received < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut file = None;
+    let mut files = Vec::new();
+    let mut saw_rights = false;
     let mut invalid = msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0;
     let control_len = msg.msg_controllen;
     #[cfg(any(not(target_os = "linux"), target_env = "musl"))]
@@ -305,6 +334,10 @@ fn receive_with_file(socket: RawFd, bytes: &mut [u8]) -> io::Result<(usize, Opti
             break;
         }
         if cmsg.cmsg_level == libc::SOL_SOCKET && cmsg.cmsg_type == libc::SCM_RIGHTS {
+            if saw_rights {
+                invalid = true;
+            }
+            saw_rights = true;
             // SAFETY: the kernel initialized this header and its payload.
             let data = unsafe { libc::CMSG_DATA(header) }.cast::<RawFd>();
             let available = control_end.saturating_sub(data as usize);
@@ -312,17 +345,17 @@ fn receive_with_file(socket: RawFd, bytes: &mut [u8]) -> io::Result<(usize, Opti
             let count = declared.min(available) / size_of::<RawFd>();
             for index in 0..count {
                 // SAFETY: each full FD fits within `available` bytes of `control`.
-                // Take ownership so even descriptors from invalid messages are closed.
+                // Take ownership immediately so even descriptors from invalid messages are closed.
                 let descriptor = unsafe { File::from_raw_fd(data.add(index).read_unaligned()) };
                 #[cfg(not(target_os = "linux"))]
                 if set_cloexec(descriptor.as_raw_fd()).is_err() {
                     invalid = true;
                     continue;
                 }
-                if file.is_some() {
+                if files.len() >= MAX_ANCILLARY_FDS {
                     invalid = true;
                 } else {
-                    file = Some(descriptor);
+                    files.push(descriptor);
                 }
             }
             invalid |= !declared.is_multiple_of(size_of::<RawFd>()) || declared > available;
@@ -335,7 +368,7 @@ fn receive_with_file(socket: RawFd, bytes: &mut [u8]) -> io::Result<(usize, Opti
     if invalid {
         return Err(invalid_ancillary());
     }
-    Ok((received as usize, file))
+    Ok((received as usize, files))
 }
 
 fn invalid_ancillary() -> io::Error {

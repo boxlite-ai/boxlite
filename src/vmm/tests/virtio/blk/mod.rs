@@ -6,6 +6,7 @@
 //! imago backend on raw and qcow2 images, and the deferred path through a
 //! fake backend that keeps every request.
 
+mod deferred;
 mod snapshot;
 
 use std::{
@@ -37,6 +38,7 @@ use super::{
     VIRTIO_BLK_T_OUT,
     backend::{CompletedRequest, DiskBackend, DiskInfo, Request, RequestKind, SubmitOutcome},
     control::{self, DiskSender},
+    deferred::DeferredBackend,
     device::VirtioBlk,
     imago::ImagoBackend,
 };
@@ -290,6 +292,13 @@ impl Fixture {
         Self::new(dir, path, Box::new(backend), None)
     }
 
+    /// A device over a 0-byte deferred placeholder backend.
+    fn deferred(read_only: bool) -> Self {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("deferred");
+        Self::new(dir, path, Box::new(DeferredBackend::new(read_only)), None)
+    }
+
     /// A device over the fake backend, which never completes inline.
     fn pending() -> Self {
         let dir = tempdir().unwrap();
@@ -312,7 +321,8 @@ impl Fixture {
         backend: Box<dyn DiskBackend>,
         fake: Option<Arc<Mutex<FakeState>>>,
     ) -> Self {
-        let (handle, controls) = control::channel().unwrap();
+        let (handle, controls) =
+            control::channel(backend.is_unbound(), backend.disk_info().read_only).unwrap();
         let mut blk = VirtioBlk::new("test-disk".into(), backend, controls);
         let features = blk.spec().features;
         blk.set_features(features).unwrap();
@@ -534,6 +544,21 @@ impl Fixture {
 
     fn config_raised(&self) -> usize {
         self.interrupt.config_raised.load(Ordering::SeqCst)
+    }
+
+    /// Attaches a real backend through its handle on another thread while this
+    /// one plays the worker.
+    fn attach(&mut self, backend: Box<dyn DiskBackend>) -> io::Result<u64> {
+        let control = SourceId(self.registrar.registered.load(Ordering::SeqCst) as u32 - 1);
+        let handle = self.handle.clone();
+        let caller = thread::spawn(move || handle.attach(backend, Duration::from_secs(10)));
+        while !caller.is_finished() {
+            self.blk
+                .on_event(DeviceEvent::BackendReady(control))
+                .unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        caller.join().unwrap()
     }
 
     /// Grows the disk through its handle on another thread while this one

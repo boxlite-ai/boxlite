@@ -28,8 +28,8 @@ impl MountControlClient {
         Self { path: path.into() }
     }
 
-    fn exchange(&self, op: ControlOp, directory: Option<&File>) -> io::Result<ControlReply> {
-        match vmm_socket::exchange(&self.path, op, directory, CONTROL_TIMEOUT)? {
+    fn exchange(&self, op: ControlOp, files: &[File]) -> io::Result<ControlReply> {
+        match vmm_socket::exchange(&self.path, op, files, CONTROL_TIMEOUT)? {
             Ok(reply) => Ok(reply),
             Err(ControlError::Mount(errno)) => Err(io::Error::from_raw_os_error(errno)),
             Err(ControlError::Unsupported(message)) => {
@@ -59,7 +59,7 @@ impl MountControlClient {
                 read_only,
                 request_id,
             },
-            Some(&file),
+            std::slice::from_ref(&file),
         )? {
             ControlReply::MountRegistered(mount) => Ok(mount),
             _ => Err(unexpected_reply()),
@@ -72,14 +72,14 @@ impl MountControlClient {
         &self,
         request_id: MountRequestId,
     ) -> io::Result<Option<ControlMount>> {
-        match self.exchange(ControlOp::FindRegisteredMount { request_id }, None)? {
+        match self.exchange(ControlOp::FindRegisteredMount { request_id }, &[])? {
             ControlReply::RegisteredMount(mount) => Ok(mount),
             _ => Err(unexpected_reply()),
         }
     }
 
     pub fn list(&self) -> io::Result<Vec<ControlMount>> {
-        match self.exchange(ControlOp::ListMounts, None)? {
+        match self.exchange(ControlOp::ListMounts, &[])? {
             ControlReply::Mounts(mounts) => Ok(mounts),
             _ => Err(unexpected_reply()),
         }
@@ -90,7 +90,7 @@ impl MountControlClient {
             ControlOp::RemoveMount {
                 export: export.into(),
             },
-            None,
+            &[],
         )? {
             ControlReply::MountUpdated => Ok(()),
             _ => Err(unexpected_reply()),

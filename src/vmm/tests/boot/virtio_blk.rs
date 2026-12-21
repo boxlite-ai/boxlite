@@ -323,7 +323,7 @@ fn boots_linux_and_drives_virtio_blk_through_the_workers() {
         inner: VirtioBlk::new(
             "boot-disk".into(),
             Box::new(backend),
-            control::channel().unwrap().1,
+            control::channel(false, false).unwrap().1,
         ),
         observed: observed.clone(),
     }));
@@ -407,6 +407,7 @@ fn boots_linux_with_a_raw_virtio_disk_through_the_public_api() {
         path: image.0.clone(),
         format: DiskFormat::Raw,
         read_only: false,
+        deferred: false,
     }];
     let mut vm = crate::Vm::new(config, Box::new(log.clone())).expect("create the VM");
 
@@ -441,6 +442,7 @@ fn boots_linux_with_a_qcow2_virtio_disk_over_a_backing_file() {
         path: image.0.clone(),
         format: DiskFormat::Qcow2,
         read_only: false,
+        deferred: false,
     }];
     let mut vm = crate::Vm::new(config, Box::new(log.clone())).expect("create the VM");
 
@@ -510,6 +512,7 @@ fn the_guest_sees_a_disk_grown_while_it_runs() {
         path: image.0.clone(),
         format: DiskFormat::Qcow2,
         read_only: false,
+        deferred: false,
     }];
     let mut vm = crate::Vm::new(config, Box::new(log.clone())).expect("create the VM");
     let control = vm.control();
@@ -556,4 +559,77 @@ fn the_guest_sees_a_disk_grown_while_it_runs() {
     );
     assert!(log.contains("GROW_OK"), "{log}");
     eprintln!("blk online grow: {elapsed:?}");
+}
+
+/// The host boots a VM with a 0-byte deferred placeholder disk and hot-attaches
+/// a qcow2->raw chain through `VmControl::attach_disk` while the guest runs;
+/// the guest sees the new capacity in sysfs without a restart.
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_DISK_GROW_INIT"]
+fn the_guest_sees_a_deferred_disk_attached_while_it_runs() {
+    let init = std::fs::read(
+        std::env::var_os("VMM_DISK_GROW_INIT")
+            .expect("use make test:integration:vmm:linux for the guest init"),
+    )
+    .unwrap();
+    let backing = raw_image("attach-backing.raw");
+    let image = qcow2_over(&backing.0, "attach-overlay.qcow2");
+    let initramfs = TempFile::new("attach.cpio", &newc_archive("init", &init));
+    let log = SerialLog::default();
+    let mut config = linux_config(1, CONSOLE_CMDLINE, Some(initramfs.0.clone()));
+    config.disks = vec![DiskConfig::deferred("container", false)];
+    let mut vm = crate::Vm::new(config, Box::new(log.clone())).expect("create the VM");
+    let control = vm.control();
+
+    let overlay_path = image.0.clone();
+    let backing_path = backing.0.clone();
+    let attacher = {
+        let log = log.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + BOOT_TIMEOUT;
+            while !log.text().contains("GROW_BEFORE") {
+                if Instant::now() > deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let overlay_fd = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&overlay_path)
+                .unwrap();
+            let backing_fd = std::fs::File::open(&backing_path).unwrap();
+            Some(control.attach_disk(
+                "container",
+                vec![
+                    (overlay_fd, DiskFormat::Qcow2),
+                    (backing_fd, DiskFormat::Raw),
+                ],
+                false,
+                Duration::from_secs(5),
+            ))
+        })
+    };
+
+    let (exit, elapsed) = run_with_watchdog(&mut vm, BOOT_TIMEOUT);
+    let attached = attacher.join().unwrap();
+    drop(vm);
+
+    let log = log.text();
+    assert!(
+        matches!(exit, Ok(VmExit::GuestReset)),
+        "{exit:?} after {elapsed:?}; log:\n{log}"
+    );
+    let attached = attached.expect("the guest never printed GROW_BEFORE");
+    assert_eq!(attached.unwrap(), IMAGE_SECTORS * 512);
+    assert!(
+        log.contains("GROW_BEFORE 0"),
+        "the guest did not observe 0 initial sectors:\n{log}"
+    );
+    assert!(
+        log.contains(&format!("GROW_AFTER {IMAGE_SECTORS}")),
+        "the guest did not observe attached capacity:\n{log}"
+    );
+    assert!(log.contains("GROW_OK"), "{log}");
+    eprintln!("blk deferred attach: {elapsed:?}");
 }

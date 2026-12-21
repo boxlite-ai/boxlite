@@ -40,6 +40,8 @@ pub enum ContainerRootfsInitConfig {
         need_format: bool,
         /// Whether to resize filesystem after mounting to fill disk
         need_resize: bool,
+        /// Minimum capacity in bytes to wait for before mounting (0 skips waiting)
+        minimum_bytes: u64,
     },
 }
 
@@ -66,11 +68,13 @@ impl ContainerRootfsInitConfig {
                 device,
                 need_format,
                 need_resize,
+                minimum_bytes,
             } => RootfsInit {
                 strategy: Some(boxlite_shared::rootfs_init::Strategy::Disk(DiskRootfs {
                     device,
                     need_format,
                     need_resize,
+                    minimum_bytes,
                 })),
             },
         }
@@ -874,6 +878,29 @@ mod tests {
                     assert!(matches!(error, BoxliteError::Unsupported(_)))
                 }
                 _ => panic!("unexpected test kind"),
+            }
+        }
+    }
+
+    #[test]
+    fn disk_image_rootfs_into_proto_forwards_minimum_bytes() {
+        for minimum_bytes in [0_u64, 64 * 1024 * 1024] {
+            let proto = ContainerRootfsInitConfig::DiskImage {
+                device: "/dev/vdb".to_string(),
+                need_format: false,
+                need_resize: true,
+                minimum_bytes,
+            }
+            .into_proto();
+
+            match proto.strategy {
+                Some(boxlite_shared::rootfs_init::Strategy::Disk(disk)) => {
+                    assert_eq!(disk.device, "/dev/vdb");
+                    assert!(!disk.need_format);
+                    assert!(disk.need_resize);
+                    assert_eq!(disk.minimum_bytes, minimum_bytes);
+                }
+                other => panic!("expected Disk strategy, got {other:?}"),
             }
         }
     }

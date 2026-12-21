@@ -176,6 +176,56 @@ impl VmControl {
             .grow(bytes, timeout)
     }
 
+    /// Binds pre-opened disk image layers to a deferred placeholder disk,
+    /// returning its capacity in bytes.
+    ///
+    /// `layers` is ordered top-to-bottom: `layers[0]` is the top overlay (or
+    /// standalone image) and each subsequent entry is its backing layer. Each
+    /// layer must be a regular file (never `O_PATH` or `O_DIRECT` on Linux).
+    /// All backing layers (`layers[1..]`) must be opened `O_RDONLY`. When
+    /// `!read_only`, `layers[0]` must be opened `O_RDWR` without `O_APPEND`.
+    /// `read_only` must match the deferred placeholder's configured policy.
+    /// Image opening runs on the caller's thread with implicit file opening
+    /// disabled before handing the backend to the block worker.
+    ///
+    /// Unknown IDs return `InvalidInput`. Read-only preflight validation runs
+    /// first without writing to disk or claiming the slot, so invalid layer
+    /// chains fail with `InvalidInput`, `InvalidData`, or `PermissionDenied`.
+    /// Preflight checks reject invalid flags, truncated headers or metadata
+    /// tables, unsupported incompatible features, missing/extra backing
+    /// references, and external data files without writing to disk.
+    ///
+    /// Before opening any image through `imago`, the caller atomically acquires
+    /// an exclusive attach lease for the slot: an already-bound slot returns
+    /// `AlreadyExists`, a slot with an attach already in flight returns
+    /// `WouldBlock`, and a `read_only` mismatch returns `InvalidInput`, all
+    /// without opening the image for writing or modifying qcow2 headers.
+    ///
+    /// A request sent before device activation or while workers are paused (for
+    /// example, after [`Vm::from_state`](crate::Vm::from_state) before
+    /// [`Vm::run`](crate::Vm::run)) queues until the worker resumes or
+    /// `timeout` expires (`TimedOut`). A timeout leaves the request and its
+    /// lease queued, preventing concurrent opens or FD accumulation on that
+    /// slot. If opening, sending, or worker binding fails, or if the device
+    /// drops a queued request, the lease releases the slot so a later attach
+    /// can retry. A dropped device returns `BrokenPipe`.
+    pub fn attach_disk(
+        &self,
+        block_id: &str,
+        layers: Vec<(std::fs::File, crate::DiskFormat)>,
+        read_only: bool,
+        timeout: Duration,
+    ) -> io::Result<u64> {
+        let sender = self.disks.get(block_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("no disk {block_id:?}"))
+        })?;
+        let validated =
+            crate::virtio::blk::imago::ImagoBackend::preflight_fd_chain(layers, read_only)?;
+        let lease = sender.acquire_attach_lease(read_only)?;
+        let backend = crate::virtio::blk::imago::ImagoBackend::open_validated_fd_chain(validated)?;
+        sender.attach_with_lease(Box::new(backend), lease, timeout)
+    }
+
     /// Sets the hotplug target above boot RAM, in MiB. Success means the
     /// effective target was published; the guest plugs or unplugs afterward.
     /// An inactive device or full queue returns `WouldBlock`. A timeout
@@ -217,7 +267,12 @@ pub(crate) struct ControlRegistry {
 }
 
 impl ControlRegistry {
-    pub(crate) fn register_disk(&mut self, block_id: &str) -> io::Result<Controls> {
+    pub(crate) fn register_disk(
+        &mut self,
+        block_id: &str,
+        deferred: bool,
+        read_only: bool,
+    ) -> io::Result<Controls> {
         use std::collections::hash_map::Entry;
 
         let Entry::Vacant(entry) = self.disks.entry(block_id.to_owned()) else {
@@ -226,7 +281,7 @@ impl ControlRegistry {
                 format!("duplicate disk ID {block_id:?}"),
             ));
         };
-        let (sender, controls) = control::channel()?;
+        let (sender, controls) = control::channel(deferred, read_only)?;
         entry.insert(sender);
         Ok(controls)
     }

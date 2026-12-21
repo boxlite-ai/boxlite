@@ -6,6 +6,22 @@ use std::os::unix::fs::PermissionsExt;
 const GROW: &[u8] = br#"{"block_id":"container","bytes":4096}"#;
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn assert_pipe_eof_bounded(pipe_read: &mut File) {
+    let mut pollfd = libc::pollfd {
+        fd: pipe_read.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLHUP,
+        revents: 0,
+    };
+    // SAFETY: `pollfd` points to a single valid `libc::pollfd`.
+    let ready = unsafe { libc::poll(&mut pollfd, 1, 500) };
+    assert!(
+        ready > 0,
+        "pipe read end did not reach EOF within 500ms (FD leaked)"
+    );
+    let mut eof_buf = [0u8; 1];
+    assert_eq!(pipe_read.read(&mut eof_buf).unwrap(), 0);
+}
+
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -18,15 +34,15 @@ fn answer(
     runtime: &Runtime,
     stream: UnixStream,
     owner: libc::uid_t,
-    handler: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    handler: &mut impl FnMut(ControlOp, Vec<File>) -> ControlResponse,
 ) -> io::Result<()> {
     answer_with_shutdown(runtime, stream, owner, handler, || {
         panic!("unexpected shim shutdown")
     })
 }
 
-fn echo_resize(op: ControlOp, directory: Option<File>) -> ControlResponse {
-    assert!(directory.is_none());
+fn echo_resize(op: ControlOp, files: Vec<File>) -> ControlResponse {
+    assert!(files.is_empty());
     match op {
         ControlOp::ResizeDisk { bytes, .. } => Ok(ControlReply::DiskSize(bytes)),
         _ => panic!("expected a resize request"),
@@ -517,8 +533,8 @@ fn vm_control_wire_roundtrips_all_three_commands_and_rejects_unknown_fields() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vmm.sock");
-    serve(&path, move |op, file| {
-        assert!(file.is_none());
+    serve(&path, move |op, files| {
+        assert!(files.is_empty());
         let ControlOp::Vm { command } = op else {
             panic!("expected ControlOp::Vm, got {op:?}");
         };
@@ -536,7 +552,7 @@ fn vm_control_wire_roundtrips_all_three_commands_and_rejects_unknown_fields() {
         let reply_json = serde_json::to_value(reply).unwrap();
         assert_eq!(reply_json, serde_json::json!({ "status": status_name }));
 
-        let got = exchange(&path, ControlOp::Vm { command }, None, TEST_TIMEOUT).unwrap();
+        let got = exchange(&path, ControlOp::Vm { command }, &[], TEST_TIMEOUT).unwrap();
         assert_eq!(got, Ok(ControlReply::Vm(reply)));
 
         for (extra_key, extra_val) in [
@@ -643,7 +659,7 @@ fn checkpoint_request_rejects_an_attached_descriptor() {
     let file = tempfile::tempfile().unwrap();
     let request = http_request("POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
     assert_eq!(
-        transport::send_with_file(client.as_raw_fd(), &request[..1], file.as_raw_fd()).unwrap(),
+        transport::send_with_files(client.as_raw_fd(), &request[..1], &[file.as_raw_fd()]).unwrap(),
         1
     );
     client.write_all(&request[1..]).unwrap();
@@ -688,8 +704,8 @@ fn terminal_checkpoint_failure_replies_before_shim_shutdown() {
 fn checkpoint_roundtrips_and_enforces_peer_uid() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vmm.sock");
-    serve(&path, move |op, file| {
-        assert!(file.is_none());
+    serve(&path, move |op, files| {
+        assert!(files.is_empty());
         assert_eq!(op, checkpoint_op());
         Ok(PAUSED)
     })
@@ -728,7 +744,7 @@ fn exchange_resize_roundtrips_across_platforms() {
             block_id: "container".into(),
             bytes: 8192,
         },
-        None,
+        &[],
         TEST_TIMEOUT,
     )
     .unwrap();
@@ -750,7 +766,7 @@ fn resize_request_rejects_an_attached_descriptor() {
     let file = tempfile::tempfile().unwrap();
     let request = http_request("POST", RESIZE_PATH, GROW);
     assert_eq!(
-        transport::send_with_file(client.as_raw_fd(), &request[..1], file.as_raw_fd()).unwrap(),
+        transport::send_with_files(client.as_raw_fd(), &request[..1], &[file.as_raw_fd()]).unwrap(),
         1
     );
     client.write_all(&request[1..]).unwrap();
@@ -790,7 +806,7 @@ fn large_ancillary_write_times_out_when_peer_does_not_read() {
             use tokio::io::AsyncWriteExt;
             let sender = tokio::net::UnixStream::from_std(sender).unwrap();
             let file = tempfile::tempfile().unwrap();
-            let (mut sender, _) = transport::AncillaryIo::new(sender, Some(file));
+            let (mut sender, _) = transport::AncillaryIo::new(sender, vec![file]);
             let start = std::time::Instant::now();
             let result = tokio::time::timeout(timeout, sender.write_all(&[0; 32 * 1024])).await;
             let _ = done.send((result, start.elapsed()));
@@ -865,16 +881,15 @@ fn truncated_ancillary_fds_are_rejected_without_out_of_bounds_read() {
         use tokio::io::AsyncReadExt;
         transport::prepare_stream(&server).unwrap();
         let server = tokio::net::UnixStream::from_std(server).unwrap();
-        let (mut io, received) = transport::AncillaryIo::new(server, None);
+        let (mut io, received) = transport::AncillaryIo::new(server, Vec::new());
         let mut buf = [0u8; 64];
         let err = io.read(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(received.take().is_none());
+        assert!(received.take().is_empty());
     });
     drop(client);
 
-    let mut eof_buf = [0u8; 1];
-    assert_eq!(pipe_read.read(&mut eof_buf).unwrap(), 0);
+    assert_pipe_eof_bounded(&mut pipe_read);
 }
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -925,7 +940,7 @@ mod mounts {
             ControlOp::RemoveMount { export } => registry
                 .remove(tag, &export)
                 .map(|_| ControlReply::MountUpdated),
-            ControlOp::ResizeDisk { .. } | ControlOp::Vm { .. } => {
+            ControlOp::ResizeDisk { .. } | ControlOp::AttachDisk { .. } | ControlOp::Vm { .. } => {
                 Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             }
         };
@@ -939,8 +954,8 @@ mod mounts {
         let fs = Arc::new(AggregateFs::new(vec![]).unwrap());
         boxlite_vmm::insert_aggregate(&tag, fs.clone());
         let mut registry = Registry::default();
-        serve(&path, move |op, directory| {
-            deliver(&mut registry, &tag, op, directory)
+        serve(&path, move |op, files| {
+            deliver(&mut registry, &tag, op, files.into_iter().next())
         })
         .unwrap();
         (dir, fs, path)
@@ -966,10 +981,29 @@ mod mounts {
         for body in [
             br#"{"op":"reboot"}"#.as_slice(),
             br#"{"op":"resize_disk","block_id":"vda","bytes":4096}"#.as_slice(),
+            br#"{"op":"attach_disk","block_id":"vda","formats":["Raw"]}"#.as_slice(),
         ] {
             let reply = raw_http(&path, "POST", MOUNT_PATH, body);
             assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
         }
+        // Also send AttachDisk with an attached FD to /v1/mount-control so parse_mount is exercised.
+        let file = tempfile::tempfile().unwrap();
+        let request = http_request(
+            "POST",
+            MOUNT_PATH,
+            br#"{"op":"attach_disk","block_id":"vda","formats":["Raw"]}"#,
+        );
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        assert_eq!(
+            transport::send_with_files(stream.as_raw_fd(), &request[..1], &[file.as_raw_fd()])
+                .unwrap(),
+            1
+        );
+        stream.write_all(&request[1..]).unwrap();
+        let reply = read_http(&stream);
+        assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+        assert!(reply.contains("expected a mount operation"), "{reply}");
     }
 
     #[test]
@@ -981,7 +1015,7 @@ mod mounts {
         let body = serde_json::to_vec(&registration("/data", REQUEST_ID)).unwrap();
         let request = http_request("POST", MOUNT_PATH, &body);
         assert_eq!(
-            transport::send_with_file(stream.as_raw_fd(), &request[..1], directory.as_raw_fd())
+            transport::send_with_files(stream.as_raw_fd(), &request[..1], &[directory.as_raw_fd()])
                 .unwrap(),
             1
         );
@@ -1010,11 +1044,17 @@ mod mounts {
         let (dir, _fs, path) = fixture();
         let directory = File::open(dir.path()).unwrap();
         assert_eq!(
-            exchange(&path, registration("/data", REQUEST_ID), None, TIMEOUT).unwrap(),
+            exchange(&path, registration("/data", REQUEST_ID), &[], TIMEOUT).unwrap(),
             Err(ControlError::Mount(libc::EINVAL))
         );
         assert_eq!(
-            exchange(&path, ControlOp::ListMounts, Some(&directory), TIMEOUT).unwrap(),
+            exchange(
+                &path,
+                ControlOp::ListMounts,
+                std::slice::from_ref(&directory),
+                TIMEOUT
+            )
+            .unwrap(),
             Err(ControlError::Mount(libc::EINVAL))
         );
         let file = tempfile::tempfile().unwrap();
@@ -1022,11 +1062,22 @@ mod mounts {
             exchange(
                 &path,
                 registration("/data", REQUEST_ID),
-                Some(&file),
+                std::slice::from_ref(&file),
                 TIMEOUT
             )
             .unwrap(),
             Err(ControlError::Mount(libc::ENOTDIR))
+        );
+        let dir2 = File::open(dir.path()).unwrap();
+        assert_eq!(
+            exchange(
+                &path,
+                registration("/data", REQUEST_ID),
+                &[directory.try_clone().unwrap(), dir2],
+                TIMEOUT
+            )
+            .unwrap(),
+            Err(ControlError::Mount(libc::EINVAL))
         );
         let body = serde_json::to_vec(&registration("/data", REQUEST_ID)).unwrap();
         let request = http_request("POST", MOUNT_PATH, &body);
@@ -1036,7 +1087,7 @@ mod mounts {
         let last = request.len() - 1;
         let send_descriptor = |stream: &UnixStream, bytes: &[u8]| {
             assert_eq!(
-                transport::send_with_file(stream.as_raw_fd(), bytes, directory.as_raw_fd())
+                transport::send_with_files(stream.as_raw_fd(), bytes, &[directory.as_raw_fd()])
                     .unwrap(),
                 1
             );
@@ -1078,16 +1129,16 @@ mod mounts {
             .write_all(&http_request("POST", MOUNT_PATH, &body))
             .unwrap();
         assert_eq!(
-            transport::send_with_file(client.as_raw_fd(), b"x", directory.as_raw_fd()).unwrap(),
+            transport::send_with_files(client.as_raw_fd(), b"x", &[directory.as_raw_fd()]).unwrap(),
             1
         );
         client.shutdown(std::net::Shutdown::Write).unwrap();
 
         let mut registry = Registry::default();
         let mut dispatches = 0;
-        let _ = answer(&runtime(), stream, owner_uid(), &mut |op, directory| {
+        let _ = answer(&runtime(), stream, owner_uid(), &mut |op, files| {
             dispatches += 1;
-            deliver(&mut registry, tag, op, directory)
+            deliver(&mut registry, tag, op, files.into_iter().next())
         });
         assert!(
             registry.list().is_empty(),
@@ -1139,7 +1190,7 @@ mod mounts {
             tx.send(exchange(
                 &path,
                 ControlOp::ListMounts,
-                None,
+                &[],
                 Duration::from_millis(100),
             ))
             .unwrap();
@@ -1169,22 +1220,22 @@ mod mounts {
                 &runtime(),
                 listener.incoming().take(2),
                 owner,
-                move |op, directory| {
+                move |op, files| {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    deliver(&mut registry, &tag, op, directory)
+                    deliver(&mut registry, &tag, op, files.into_iter().next())
                 },
                 std::thread::sleep,
             )
         });
-        for (op, directory) in [
-            (ControlOp::ListMounts, None),
+        for (op, files) in [
+            (ControlOp::ListMounts, Vec::new()),
             (
                 registration("/data", REQUEST_ID),
-                Some(File::open(dir.path()).unwrap()),
+                vec![File::open(dir.path()).unwrap()],
             ),
         ] {
             assert_eq!(
-                exchange(&path, op, directory.as_ref(), TIMEOUT).unwrap(),
+                exchange(&path, op, &files, TIMEOUT).unwrap(),
                 Err(ControlError::Mount(libc::EPERM))
             );
         }
@@ -1203,9 +1254,386 @@ mod mounts {
         let result = exchange(
             &path,
             ControlOp::ListMounts,
-            None,
+            &[],
             Duration::from_millis(100),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
+}
+#[test]
+fn ancillary_io_roundtrips_1_and_max_fds() {
+    use std::io::Seek;
+
+    for count in [1usize, MAX_ANCILLARY_FDS] {
+        let (client, server) = UnixStream::pair().unwrap();
+        transport::prepare_stream(&client).unwrap();
+        transport::prepare_stream(&server).unwrap();
+
+        let mut outgoing = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut file = tempfile::tempfile().unwrap();
+            write!(file, "layer-{i}").unwrap();
+            file.rewind().unwrap();
+            outgoing.push(file);
+        }
+
+        runtime().block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let client = tokio::net::UnixStream::from_std(client).unwrap();
+            let server = tokio::net::UnixStream::from_std(server).unwrap();
+            let (mut writer, _) = transport::AncillaryIo::new(client, outgoing);
+            let (mut reader, received) = transport::AncillaryIo::new(server, Vec::new());
+
+            writer.write_all(b"hello-world").await.unwrap();
+            writer.shutdown().await.unwrap();
+
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"hello-world");
+
+            let files = received.take();
+            assert_eq!(files.len(), count);
+            for (i, mut file) in files.into_iter().enumerate() {
+                let mut content = String::new();
+                file.read_to_string(&mut content).unwrap();
+                assert_eq!(content, format!("layer-{i}"));
+            }
+        });
+    }
+}
+
+#[test]
+fn ancillary_io_rejects_nine_fds_without_leaking() {
+    use std::mem::zeroed;
+    use std::os::fd::{FromRawFd, RawFd};
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: `pipe_fds` is a valid 2-element array for `pipe`.
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: `pipe` returned fresh owned descriptors.
+    let mut pipe_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+    let fds = [pipe_write.as_raw_fd(); MAX_ANCILLARY_FDS + 1];
+    let payload = b"x";
+
+    #[repr(C)]
+    struct ControlBuf {
+        alignment: [libc::cmsghdr; 0],
+        bytes: [u8; 256],
+    }
+    let mut control = ControlBuf {
+        alignment: [],
+        bytes: [0; 256],
+    };
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast(),
+        iov_len: payload.len(),
+    };
+    // SAFETY: zeroed msghdr and valid control buffer for 9 RawFds.
+    let sent = unsafe {
+        let mut msg: libc::msghdr = zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.bytes.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of_val(&fds) as _) as _;
+        let header = libc::CMSG_FIRSTHDR(&msg);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds) as _) as _;
+        let data = libc::CMSG_DATA(header).cast::<RawFd>();
+        for (i, fd) in fds.iter().enumerate() {
+            std::ptr::write_unaligned(data.add(i), *fd);
+        }
+        libc::sendmsg(client.as_raw_fd(), &msg, 0)
+    };
+    assert_eq!(sent as usize, payload.len());
+    drop(pipe_write);
+
+    runtime().block_on(async {
+        use tokio::io::AsyncReadExt;
+        transport::prepare_stream(&server).unwrap();
+        let server = tokio::net::UnixStream::from_std(server).unwrap();
+        let (mut io, received) = transport::AncillaryIo::new(server, Vec::new());
+        let mut buf = [0u8; 16];
+        let err = io.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(received.take().is_empty());
+    });
+    drop(client);
+
+    assert_pipe_eof_bounded(&mut pipe_read);
+}
+
+#[test]
+fn ancillary_io_rejects_fd_after_first_byte_without_leaking() {
+    use std::os::fd::{FromRawFd, RawFd};
+
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: `pipe_fds` is a valid 2-element array for `pipe`.
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: `pipe` returned fresh owned descriptors.
+    let mut pipe_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+
+    client.write_all(b"a").unwrap();
+    assert_eq!(
+        transport::send_with_files(client.as_raw_fd(), b"b", &[pipe_write.as_raw_fd()]).unwrap(),
+        1
+    );
+    drop(pipe_write);
+
+    runtime().block_on(async {
+        use tokio::io::AsyncReadExt;
+        transport::prepare_stream(&server).unwrap();
+        let server = tokio::net::UnixStream::from_std(server).unwrap();
+        let (mut io, received) = transport::AncillaryIo::new(server, Vec::new());
+        let mut first = [0u8; 1];
+        io.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"a");
+        let mut second = [0u8; 8];
+        let err = io.read(&mut second).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(received.take().is_empty());
+    });
+    drop(client);
+
+    assert_pipe_eof_bounded(&mut pipe_read);
+}
+
+#[test]
+fn ancillary_io_rejects_duplicate_scm_rights_cmsgs_without_leaking() {
+    use std::mem::zeroed;
+    use std::os::fd::{FromRawFd, RawFd};
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: `pipe_fds` is a valid 2-element array for `pipe`.
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: `pipe` returned fresh owned descriptors.
+    let mut pipe_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+    let payload = b"x";
+
+    #[repr(C)]
+    struct ControlBuf {
+        alignment: [libc::cmsghdr; 0],
+        bytes: [u8; 256],
+    }
+    let mut control = ControlBuf {
+        alignment: [],
+        bytes: [0; 256],
+    };
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast(),
+        iov_len: payload.len(),
+    };
+    // SAFETY: construct two back-to-back SCM_RIGHTS cmsgs in one sendmsg.
+    let sent = unsafe {
+        let single_space = libc::CMSG_SPACE(size_of::<RawFd>() as _) as usize;
+        let mut msg: libc::msghdr = zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.bytes.as_mut_ptr().cast();
+        msg.msg_controllen = (single_space * 2) as _;
+
+        let first = libc::CMSG_FIRSTHDR(&msg);
+        (*first).cmsg_level = libc::SOL_SOCKET;
+        (*first).cmsg_type = libc::SCM_RIGHTS;
+        (*first).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as _) as _;
+        std::ptr::write_unaligned(
+            libc::CMSG_DATA(first).cast::<RawFd>(),
+            pipe_write.as_raw_fd(),
+        );
+
+        let second = libc::CMSG_NXTHDR(&msg, first);
+        assert!(!second.is_null());
+        (*second).cmsg_level = libc::SOL_SOCKET;
+        (*second).cmsg_type = libc::SCM_RIGHTS;
+        (*second).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as _) as _;
+        std::ptr::write_unaligned(
+            libc::CMSG_DATA(second).cast::<RawFd>(),
+            pipe_write.as_raw_fd(),
+        );
+
+        libc::sendmsg(client.as_raw_fd(), &msg, 0)
+    };
+    let send_err = (sent < 0).then(io::Error::last_os_error);
+    drop(pipe_write);
+
+    // Some kernels reject duplicate SCM_RIGHTS at sendmsg time with EINVAL;
+    // Linux merges multiple SCM_RIGHTS cmsgs into one during scm_fp_copy/scm_detach_fds.
+    if let Some(err) = send_err {
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EINVAL),
+            "unexpected sendmsg error for duplicate SCM_RIGHTS: {err}"
+        );
+        drop(server);
+    } else {
+        assert_eq!(
+            sent, 1,
+            "sendmsg must deliver the 1-byte payload when accepted"
+        );
+        runtime().block_on(async {
+            use tokio::io::AsyncReadExt;
+            transport::prepare_stream(&server).unwrap();
+            let server = tokio::net::UnixStream::from_std(server).unwrap();
+            let (mut io, received) = transport::AncillaryIo::new(server, Vec::new());
+            let mut buf = [0u8; 16];
+            match io.read(&mut buf).await {
+                Err(err) => {
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                    assert!(received.take().is_empty());
+                }
+                #[cfg(target_os = "linux")]
+                Ok(n) => {
+                    assert_eq!(n, 1);
+                    let files = received.take();
+                    assert_eq!(files.len(), 2, "Linux kernel merges duplicate SCM_RIGHTS");
+                    drop(files);
+                }
+                #[cfg(not(target_os = "linux"))]
+                Ok(n) => panic!("expected InvalidData for duplicate SCM_RIGHTS, got Ok({n})"),
+            }
+        });
+    }
+    drop(client);
+
+    assert_pipe_eof_bounded(&mut pipe_read);
+}
+
+#[test]
+fn send_with_files_rejects_empty_and_over_limit() {
+    let (client, _server) = UnixStream::pair().unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let err = transport::send_with_files(client.as_raw_fd(), b"x", &[]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let too_many = vec![file.as_raw_fd(); MAX_ANCILLARY_FDS + 1];
+    let err = transport::send_with_files(client.as_raw_fd(), b"x", &too_many).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn check_request_validates_attach_disk() {
+    use crate::vmm::DiskFormat;
+
+    let valid = ControlOp::AttachDisk {
+        block_id: "vda".into(),
+        formats: vec![DiskFormat::Qcow2, DiskFormat::Raw],
+    };
+    assert_eq!(check_request(&valid, 2, Ok(true)), Ok(()));
+    assert!(matches!(
+        check_request(&valid, 2, Ok(false)),
+        Err(ControlError::Failed(msg)) if msg.contains("uid")
+    ));
+    let cred_err = io::Error::from_raw_os_error(libc::EPERM);
+    assert!(matches!(
+        check_request(&valid, 2, Err(&cred_err)),
+        Err(ControlError::Failed(msg)) if msg.contains("credentials")
+    ));
+
+    let empty_id = ControlOp::AttachDisk {
+        block_id: String::new(),
+        formats: vec![DiskFormat::Raw],
+    };
+    assert!(matches!(
+        check_request(&empty_id, 1, Ok(true)),
+        Err(ControlError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        check_request(&valid, 0, Ok(true)),
+        Err(ControlError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        check_request(&valid, 1, Ok(true)),
+        Err(ControlError::InvalidInput(_))
+    ));
+    let empty_formats = ControlOp::AttachDisk {
+        block_id: "vda".into(),
+        formats: Vec::new(),
+    };
+    assert!(matches!(
+        check_request(&empty_formats, 0, Ok(true)),
+        Err(ControlError::InvalidInput(_))
+    ));
+    let max_formats = ControlOp::AttachDisk {
+        block_id: "vda".into(),
+        formats: vec![DiskFormat::Raw; MAX_ANCILLARY_FDS],
+    };
+    assert_eq!(
+        check_request(&max_formats, MAX_ANCILLARY_FDS, Ok(true)),
+        Ok(())
+    );
+    let nine_formats = ControlOp::AttachDisk {
+        block_id: "vda".into(),
+        formats: vec![DiskFormat::Raw; MAX_ANCILLARY_FDS + 1],
+    };
+    assert!(matches!(
+        check_request(&nine_formats, MAX_ANCILLARY_FDS + 1, Ok(true)),
+        Err(ControlError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn attach_disk_roundtrips_and_maps_already_bound_to_409_and_already_exists() {
+    use crate::vmm::DiskFormat;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    let bound = std::sync::atomic::AtomicBool::new(false);
+    serve(&path, move |op, files| match op {
+        ControlOp::AttachDisk { block_id, formats } => {
+            assert_eq!(block_id, "vda");
+            assert_eq!(formats, vec![DiskFormat::Qcow2, DiskFormat::Raw]);
+            assert_eq!(files.len(), 2);
+            if bound.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Err(ControlError::AlreadyBound(
+                    "disk vda is already bound".into(),
+                ))
+            } else {
+                Ok(ControlReply::DiskSize(64 * 1024 * 1024))
+            }
+        }
+        _ => panic!("expected AttachDisk"),
+    })
+    .unwrap();
+
+    let f1 = tempfile::tempfile().unwrap();
+    let f2 = tempfile::tempfile().unwrap();
+    let op = ControlOp::AttachDisk {
+        block_id: "vda".into(),
+        formats: vec![DiskFormat::Qcow2, DiskFormat::Raw],
+    };
+    let first = exchange(&path, op.clone(), &[f1, f2], TEST_TIMEOUT).unwrap();
+    assert_eq!(first, Ok(ControlReply::DiskSize(64 * 1024 * 1024)));
+
+    let f3 = tempfile::tempfile().unwrap();
+    let f4 = tempfile::tempfile().unwrap();
+    let second = exchange(&path, op, &[f3, f4], TEST_TIMEOUT).unwrap();
+    assert_eq!(
+        second,
+        Err(ControlError::AlreadyBound(
+            "disk vda is already bound".into()
+        ))
+    );
+    assert_eq!(reply_status(&second), StatusCode::CONFLICT);
+
+    // Verify `request()` maps AlreadyBound to BoxliteError::AlreadyExists.
+    let err_path = dir.path().join("already_bound.sock");
+    serve(&err_path, |_, _| {
+        Err(ControlError::AlreadyBound("already attached".into()))
+    })
+    .unwrap();
+    let err = request(
+        &err_path,
+        ControlOp::ResizeDisk {
+            block_id: "vda".into(),
+            bytes: 4096,
+        },
+        TEST_TIMEOUT,
+    )
+    .unwrap_err();
+    assert!(matches!(err, BoxliteError::AlreadyExists(msg) if msg == "already attached"));
 }

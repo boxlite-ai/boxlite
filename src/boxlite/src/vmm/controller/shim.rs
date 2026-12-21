@@ -382,7 +382,7 @@ fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
     if let Some(ref checkpoint_path) = config.checkpoint_restore {
         paths.push(checkpoint_path.clone());
         for device in config.block_devices.devices() {
-            if device.read_only && !paths.contains(&device.disk_path) {
+            if !device.deferred && device.read_only && !paths.contains(&device.disk_path) {
                 paths.push(device.disk_path.clone());
             }
         }
@@ -441,6 +441,7 @@ impl ShimController {
             self.engine_type
                 .validate_memory_checkpoint("restore", config.nested_virtualization)?;
         }
+        crate::vmm::validate_deferred_disks(self.engine_type, config.block_devices.devices())?;
 
         tracing::debug!(
             "Preparing config: entrypoint.executable={}, entrypoint.args={:?}",

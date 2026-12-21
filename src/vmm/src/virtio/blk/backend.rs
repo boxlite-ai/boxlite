@@ -101,4 +101,20 @@ pub(crate) trait DiskBackend: Send {
     /// Commits every completed write to stable storage. The control plane
     /// calls it on reset and quiesce, with the worker stopped.
     fn flush(&mut self) -> io::Result<()>;
+
+    /// Whether this backend is an unbound deferred placeholder awaiting
+    /// attachment.
+    fn is_unbound(&self) -> bool {
+        false
+    }
+
+    /// Attaches a real backend to an unbound placeholder, returning its new
+    /// disk information. Already-bound backends reject attachment with
+    /// `AlreadyExists`.
+    fn attach(&mut self, _backend: Box<dyn DiskBackend>) -> io::Result<DiskInfo> {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the disk backend is already bound",
+        ))
+    }
 }

@@ -42,6 +42,7 @@ fn disk(id: &str, path: std::path::PathBuf) -> DiskConfig {
         path,
         format: DiskFormat::Raw,
         read_only: false,
+        deferred: false,
     }
 }
 
@@ -158,6 +159,95 @@ fn block_id_routes_growth_independently_of_disk_order() {
         assert_eq!(
             control
                 .resize_disk("data", 3 * IMAGE_BYTES, TIMEOUT)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+}
+
+#[test]
+fn block_id_routes_attach_disk_independently_of_disk_order() {
+    for ids in [["archive", "data"], ["data", "archive"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("data.raw");
+        File::create(&data_path)
+            .unwrap()
+            .set_len(IMAGE_BYTES)
+            .unwrap();
+        let disks: Vec<_> = ids
+            .iter()
+            .map(|id| DiskConfig::deferred(*id, false))
+            .collect();
+        let vm = Vm::with_devices(
+            config(disks.clone()),
+            || Ok(MockVm::new()),
+            |_, _| Ok(BootRegisters::default()),
+            |chipset, mut ctx, config, _| {
+                let mut slots = Slots::new();
+                for (index, disk) in config.disks.iter().enumerate() {
+                    blk::add_disk(chipset, &mut ctx, disk, index, slots.take()?)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        for index in 0..2 {
+            activate(&vm, index);
+            let base = BASE + index as u64 * 0x1000;
+            assert_eq!(read(&vm, base, 0x100), 0);
+            assert_eq!(read(&vm, base, 0x0fc), 0);
+        }
+        let control = vm.control();
+        let open_rw = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&data_path)
+                .unwrap()
+        };
+        assert_eq!(
+            control
+                .attach_disk(
+                    "missing",
+                    vec![(open_rw(), DiskFormat::Raw)],
+                    false,
+                    TIMEOUT
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            control
+                .attach_disk("data", vec![(open_rw(), DiskFormat::Raw)], false, TIMEOUT)
+                .unwrap(),
+            IMAGE_BYTES
+        );
+        for (index, disk) in disks.iter().enumerate() {
+            let target = disk.block_id == "data";
+            let expected_sectors = if target { IMAGE_BYTES / 512 } else { 0 };
+            let base = BASE + index as u64 * 0x1000;
+            assert_eq!(u64::from(read(&vm, base, 0x100)), expected_sectors);
+            assert_eq!(read(&vm, base, 0x104), 0);
+            assert_eq!(read(&vm, base, 0x0fc), u32::from(target));
+        }
+        assert_eq!(
+            control
+                .attach_disk("data", vec![(open_rw(), DiskFormat::Raw)], false, TIMEOUT)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(vm);
+        assert_eq!(
+            control
+                .attach_disk(
+                    "archive",
+                    vec![(open_rw(), DiskFormat::Raw)],
+                    false,
+                    TIMEOUT
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::BrokenPipe

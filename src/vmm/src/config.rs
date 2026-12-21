@@ -38,13 +38,30 @@ pub enum DiskFormat {
 pub struct DiskConfig {
     /// Nonempty, unique host control ID; independent of guest enumeration.
     pub block_id: String,
-    /// The image file.
+    /// The image file. Must be empty when `deferred` is `true`.
     pub path: PathBuf,
     /// The image format, stated rather than probed: the runtime always knows
     /// what it created.
     pub format: DiskFormat,
     /// Whether the guest may write to it.
     pub read_only: bool,
+    /// Start as a 0-byte placeholder disk until bound at runtime via
+    /// [`VmControl::attach_disk`](crate::VmControl::attach_disk).
+    pub deferred: bool,
+}
+
+impl DiskConfig {
+    /// Creates a 0-byte deferred disk configuration to be bound at runtime via
+    /// [`VmControl::attach_disk`](crate::VmControl::attach_disk).
+    pub fn deferred(block_id: impl Into<String>, read_only: bool) -> Self {
+        Self {
+            block_id: block_id.into(),
+            path: PathBuf::new(),
+            format: DiskFormat::Raw,
+            read_only,
+            deferred: true,
+        }
+    }
 }
 
 /// The machine the VMM builds. The M2 engine adapter fills it from the
@@ -124,7 +141,8 @@ pub struct RestoreConfig {
     /// (`capacity_sectors`, `read_only`, `discard_sector_alignment`).
     /// `boxlite-vmm` does not hash disk image contents; callers must verify
     /// that each supplied disk copy (or qcow2 overlay) belongs to the same
-    /// checkpoint.
+    /// checkpoint. To restore a snapshot whose slot was an unbound 0-byte
+    /// deferred disk, pass `DiskConfig::deferred(block_id, read_only)`.
     pub disks: Vec<DiskConfig>,
     /// The virtio-fs device to rebuild on cold restore, with the boot tag,
     /// export names and read-only policy. Its share paths reopen the saved
@@ -151,6 +169,12 @@ fn validate_disks(disks: &[DiskConfig]) -> Result<()> {
                 .any(|other| other.block_id == disk.block_id)
         {
             return Err(Error::InvalidDiskId(disk.block_id.clone()));
+        }
+        if disk.deferred && !disk.path.as_os_str().is_empty() {
+            return Err(Error::InvalidDiskConfig {
+                block_id: disk.block_id.clone(),
+                reason: "deferred disk must not specify a path",
+            });
         }
     }
     Ok(())
@@ -247,6 +271,7 @@ mod tests {
             path: "disk.raw".into(),
             format: DiskFormat::Raw,
             read_only: false,
+            deferred: false,
         };
         VmConfig {
             disks: (0..MAX_DISKS)
@@ -313,5 +338,33 @@ mod tests {
             assert!(error.source().is_none(), "{config:?}");
         }
         config(1, 1).validate().unwrap();
+    }
+
+    #[test]
+    fn deferred_disk_config_requires_an_empty_path() {
+        VmConfig {
+            disks: vec![DiskConfig::deferred("container", false)],
+            ..config(1, 1)
+        }
+        .validate()
+        .unwrap();
+
+        let error = VmConfig {
+            disks: vec![DiskConfig {
+                block_id: "container".into(),
+                path: "disk.raw".into(),
+                format: DiskFormat::Raw,
+                read_only: false,
+                deferred: true,
+            }],
+            ..config(1, 1)
+        }
+        .validate()
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidDiskConfig { ref block_id, .. } if block_id == "container"
+        ));
+        assert!(error.source().is_none());
     }
 }

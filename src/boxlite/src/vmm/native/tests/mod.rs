@@ -142,6 +142,12 @@ impl TestBox {
     }
 }
 
+impl Drop for TestBox {
+    fn drop(&mut self) {
+        self.layout.sockets().remove();
+    }
+}
+
 /// A spec like the runtime's: an alpine box with SHARED, the agent's socket
 /// bridge and the two disks, and no network.
 fn runtime_like_spec(test_box: &TestBox, kernel: Option<PreparedKernel>) -> InstanceSpec {
@@ -153,12 +159,14 @@ fn runtime_like_spec(test_box: &TestBox, kernel: Option<PreparedKernel>) -> Inst
         disk_path: PathBuf::from("/disks/disk.qcow2"),
         read_only: false,
         format: DiskFormat::Qcow2,
+        deferred: false,
     });
     spec.block_devices.add(BlockDevice {
         block_id: "vdb".to_string(),
         disk_path: PathBuf::from("/bases/guest.ext4"),
         read_only: true,
         format: DiskFormat::Raw,
+        deferred: false,
     });
     spec.guest_rootfs.strategy = Strategy::Disk {
         disk_path: PathBuf::from("/bases/guest.ext4"),
@@ -225,6 +233,55 @@ fn nested_virtualization_reaches_native_boot() {
     spec.nested_virtualization = true;
     assert!(build_config(&spec).unwrap().nested_virtualization);
     assert!(Native.create(spec).is_ok());
+}
+
+#[test]
+fn native_create_validates_deferred_disks() {
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+
+    // Read-only deferred disk must be rejected at Native::create.
+    let mut ro_spec = runtime_like_spec(&test_box, Some(kernel.clone()));
+    ro_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::new(),
+        read_only: true,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let err = Native
+        .create(ro_spec)
+        .err()
+        .expect("read-only deferred disk must fail");
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+
+    // Deferred disk with non-empty path must be rejected at Native::create.
+    let mut path_spec = runtime_like_spec(&test_box, Some(kernel.clone()));
+    path_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::from("/tmp/not-empty.raw"),
+        read_only: false,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let err = Native
+        .create(path_spec)
+        .err()
+        .expect("deferred disk with path must fail");
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+
+    // Writable deferred disk with empty path must succeed.
+    let mut ok_spec = runtime_like_spec(&test_box, Some(kernel));
+    ok_spec.block_devices.add(BlockDevice {
+        block_id: "vdc".into(),
+        disk_path: PathBuf::new(),
+        read_only: false,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+    let cfg = build_config(&ok_spec).unwrap();
+    assert!(cfg.disks.iter().any(|d| d.block_id == "vdc" && d.deferred));
+    assert!(Native.create(ok_spec).is_ok());
 }
 
 #[test]
@@ -599,6 +656,7 @@ async fn grows_a_disk_through_the_shim_control_socket() {
         disk_path: disk.clone(),
         read_only: false,
         format: DiskFormat::Raw,
+        deferred: false,
     });
 
     let mut options = BoxOptions::default();
@@ -632,7 +690,7 @@ async fn grows_a_disk_through_the_shim_control_socket() {
                     block_id: "vda".into(),
                     bytes,
                 },
-                None,
+                &[],
                 Duration::from_secs(15),
             )
             .unwrap()
@@ -661,4 +719,482 @@ async fn grows_a_disk_through_the_shim_control_socket() {
     assert_eq!(exit, ProcessExit::Code(0), "console:\n{console}");
     assert!(console.contains("GROW_AFTER 4096"), "console:\n{console}");
     assert_eq!(fs::metadata(&disk).unwrap().len(), 2 << 20);
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL, VMM_DISK_GROW_INIT and a boxlite-shim built with native"]
+async fn attaches_a_deferred_disk_through_the_shim_control_socket() {
+    use std::os::unix::fs::symlink;
+
+    use crate::disk::{BackingFormat, Qcow2Helper};
+    use crate::vmm::vmm_socket::{ControlError, ControlOp, exchange};
+    use crate::vmm::{VmHandle, VmmError};
+
+    const DISK_BYTES: u64 = 1 << 20;
+
+    assert!(
+        crate::jailer::is_bwrap_available(),
+        "bwrap must be available so jailer FD-passthrough isolation is genuinely exercised"
+    );
+
+    let test_box = TestBox::new();
+    let kernel = fs::read(std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL")).unwrap();
+    let init =
+        fs::read(std::env::var_os("VMM_DISK_GROW_INIT").expect("set VMM_DISK_GROW_INIT")).unwrap();
+    let archive = m1_initramfs::newc_archive("init", &init);
+    let prepared = test_box.stage_kernel(&kernel, Some(&archive));
+
+    let mut spec = test_box.spec(Some(prepared));
+    spec.block_devices.add(BlockDevice {
+        block_id: "vda".to_string(),
+        disk_path: PathBuf::new(),
+        read_only: false,
+        format: DiskFormat::Raw,
+        deferred: true,
+    });
+
+    let controller = ShimController::new(
+        find_binary("boxlite-shim").unwrap(),
+        VmmKind::Native,
+        test_box.box_id.clone(),
+        BoxOptions::default(),
+        test_box.layout.clone(),
+    )
+    .unwrap();
+    let vm = VmHandle::start(&controller, spec).await.unwrap();
+    let pid = vm.pid();
+
+    let outcome: Result<(u64, ProcessExit), String> = async {
+        let started = std::time::Instant::now();
+        while !test_box.console().contains("GROW_BEFORE 0") {
+            if started.elapsed() >= SHIM_TIMEOUT || !vm.is_running() {
+                return Err(format!(
+                    "guest did not reach GROW_BEFORE 0\nconsole:\n{}\nexit: {:?}",
+                    test_box.console(),
+                    fs::read_to_string(test_box.layout.exit_file_path())
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Place all candidate disk images completely outside the jailer's authorized directory.
+        let outside = tempfile::TempDir::new_in("/tmp").map_err(|e| e.to_string())?;
+        let backing_path = outside.path().join("backing.raw");
+        fs::File::create(&backing_path)
+            .and_then(|f| f.set_len(DISK_BYTES))
+            .map_err(|e| e.to_string())?;
+        let overlay_path = outside.path().join("overlay.qcow2");
+        Qcow2Helper::create_cow_child_disk(
+            &backing_path,
+            BackingFormat::Raw,
+            &overlay_path,
+            DISK_BYTES,
+        )
+        .map_err(|e| e.to_string())?
+        .leak();
+
+        // Negative 1: missing path -> Io(NotFound).
+        let missing_err = vm
+            .attach_disk(
+                "vda",
+                &outside.path().join("missing.raw"),
+                DiskFormat::Raw,
+                Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .ok_or_else(|| "expected Io(NotFound), got Ok".to_string())?;
+        if !matches!(&missing_err, VmmError::Io(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Err(format!("expected Io(NotFound), got {missing_err:?}"));
+        }
+
+        // Negative 2: symlink target rejected by O_NOFOLLOW (ELOOP).
+        let symlink_path = outside.path().join("link.raw");
+        symlink(&backing_path, &symlink_path).map_err(|e| e.to_string())?;
+        let symlink_err = vm
+            .attach_disk(
+                "vda",
+                &symlink_path,
+                DiskFormat::Raw,
+                Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .ok_or_else(|| "expected O_NOFOLLOW ELOOP, got Ok".to_string())?;
+        if !matches!(&symlink_err, VmmError::Io(e) if e.raw_os_error() == Some(libc::ELOOP)) {
+            return Err(format!("expected O_NOFOLLOW ELOOP, got {symlink_err:?}"));
+        }
+
+        // Negative 3: 9-layer qcow2 chain exceeds MAX_ANCILLARY_FDS (8) -> Runtime(InvalidArgument).
+        let mut prev_path = outside.path().join("deep-0.raw");
+        fs::File::create(&prev_path)
+            .and_then(|f| f.set_len(DISK_BYTES))
+            .map_err(|e| e.to_string())?;
+        for depth in 1..=8 {
+            let next_path = outside.path().join(format!("deep-{depth}.qcow2"));
+            let backing_fmt = if depth == 1 {
+                BackingFormat::Raw
+            } else {
+                BackingFormat::Qcow2
+            };
+            Qcow2Helper::create_cow_child_disk(&prev_path, backing_fmt, &next_path, DISK_BYTES)
+                .map_err(|e| e.to_string())?
+                .leak();
+            prev_path = next_path;
+        }
+        let deep_err = vm
+            .attach_disk("vda", &prev_path, DiskFormat::Qcow2, Duration::from_secs(5))
+            .await
+            .err()
+            .ok_or_else(|| "expected Runtime(InvalidArgument) for 9-layer chain".to_string())?;
+        if !matches!(
+            &deep_err,
+            VmmError::Runtime(BoxliteError::InvalidArgument(_))
+        ) {
+            return Err(format!(
+                "expected Runtime(InvalidArgument) for 9-layer chain, got {deep_err:?}"
+            ));
+        }
+
+        // Negative 4: malformed qcow2 chain -> Runtime(InvalidArgument).
+        let corrupt_path = outside.path().join("corrupt.qcow2");
+        fs::write(&corrupt_path, b"not-a-valid-qcow2-header").map_err(|e| e.to_string())?;
+        let corrupt_err = vm
+            .attach_disk(
+                "vda",
+                &corrupt_path,
+                DiskFormat::Qcow2,
+                Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .ok_or_else(|| "expected Runtime(InvalidArgument) for corrupt qcow2".to_string())?;
+        if !matches!(
+            &corrupt_err,
+            VmmError::Runtime(BoxliteError::InvalidArgument(_))
+        ) {
+            return Err(format!(
+                "expected Runtime(InvalidArgument) for corrupt qcow2, got {corrupt_err:?}"
+            ));
+        }
+
+        // Negative 5: qcow2 without backing FD sent directly over vmm.sock -> DenyImplicitOpenGate.
+        let vmm_sock = test_box.layout.sockets().vmm_sock();
+        let overlay_only = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&overlay_path)
+            .map_err(|e| e.to_string())?;
+        let missing_backing_reply = tokio::task::spawn_blocking(move || {
+            exchange(
+                &vmm_sock,
+                ControlOp::AttachDisk {
+                    block_id: "vda".into(),
+                    formats: vec![DiskFormat::Qcow2],
+                },
+                &[overlay_only],
+                Duration::from_secs(10),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !matches!(missing_backing_reply, Err(ControlError::InvalidInput(_))) {
+            return Err(format!(
+                "expected DenyImplicitOpenGate InvalidInput, got {missing_backing_reply:?}"
+            ));
+        }
+
+        // Positive: attach qcow2->raw outside jailer dir and wait for guest reboot.
+        let attached = vm
+            .attach_disk(
+                "vda",
+                &overlay_path,
+                DiskFormat::Qcow2,
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|e| format!("attach_disk failed: {e:?}"))?;
+        let exit = tokio::time::timeout(SHIM_TIMEOUT, ProcessMonitor::new(pid).wait_for_exit())
+            .await
+            .map_err(|_| {
+                format!(
+                    "shim did not exit cleanly\nconsole:\n{}",
+                    test_box.console()
+                )
+            })?;
+        Ok((attached, exit))
+    }
+    .await;
+
+    if outcome.is_err() {
+        let _ = vm.stop().await;
+        let _ = tokio::time::timeout(SHIM_TIMEOUT, ProcessMonitor::new(pid).wait_for_exit()).await;
+    }
+
+    let console = test_box.console();
+    let (attached, exit) = outcome.unwrap_or_else(|e| panic!("{e}\nconsole:\n{console}"));
+    assert_eq!(attached, DISK_BYTES, "console:\n{console}");
+    assert_eq!(exit, ProcessExit::Code(0), "console:\n{console}");
+    assert!(console.contains("GROW_BEFORE 0"), "console:\n{console}");
+    assert!(console.contains("GROW_AFTER 2048"), "console:\n{console}");
+    assert!(console.contains("GROW_OK"), "console:\n{console}");
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL, VMM_GUEST and a boxlite-shim built with native"]
+async fn guest_container_init_waits_for_deferred_disk_and_mounts_ext4() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use boxlite_shared::{ContainerResources, GuestInitRequest};
+
+    use crate::images::ContainerImageConfig;
+    use crate::portal::GuestSession;
+    use crate::portal::interfaces::container::ContainerAdvancedConfig;
+    use crate::portal::interfaces::{ContainerInitConfig, ContainerRootfsInitConfig};
+    use crate::runtime::advanced_options::AdvancedBoxOptions;
+    use crate::vmm::{VmHandle, VmmError};
+
+    const INIT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+    async fn stop_and_reap(vm: &VmHandle) {
+        let pid = vm.pid();
+        let _ = vm.stop().await;
+        let _ = tokio::time::timeout(SHIM_TIMEOUT, ProcessMonitor::new(pid).wait_for_exit()).await;
+    }
+
+    fn build_guest_ext4(test_box: &TestBox) -> PathBuf {
+        let root = test_box.home.path().join("guest-root");
+        for dir in ["dev", "proc", "sys", "tmp", "var/tmp", "run"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let guest_bin = std::env::var_os("VMM_GUEST").expect("set VMM_GUEST");
+        let dst = root.join("boxlite-guest");
+        fs::copy(guest_bin, &dst).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+        let bases = test_box.home.path().join("bases");
+        fs::create_dir_all(&bases).unwrap();
+        let disk = crate::disk::create_ext4_from_dir(&root, &bases.join("guest.ext4"), 0).unwrap();
+        let path = disk.path().to_path_buf();
+        disk.leak();
+        path
+    }
+
+    fn build_container_ext4(dir: &std::path::Path) -> (PathBuf, u64) {
+        let root = dir.join("container-root");
+        for sub in ["bin", "dev", "proc", "sys", "etc", "tmp", "var/tmp", "run"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        let guest_bin = std::env::var_os("VMM_GUEST").expect("set VMM_GUEST");
+        let dst = root.join("bin/boxlite-guest");
+        fs::copy(guest_bin, &dst).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+        let disk =
+            crate::disk::create_ext4_from_dir(&root, &dir.join("container.ext4"), 0).unwrap();
+        let path = disk.path().to_path_buf();
+        let size = fs::metadata(&path).unwrap().len();
+        disk.leak();
+        (path, size)
+    }
+
+    async fn start_guest_with_deferred_vdb(test_box: &TestBox) -> (VmHandle, GuestSession) {
+        let guest_ext4 = build_guest_ext4(test_box);
+        let kernel = fs::read(std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL")).unwrap();
+        let prepared = test_box.stage_kernel(&kernel, None);
+        let mut spec = test_box.spec(Some(prepared));
+        spec.memory_mib = Some(512);
+        spec.block_devices.add(BlockDevice {
+            block_id: "vda".to_string(),
+            disk_path: guest_ext4.clone(),
+            read_only: true,
+            format: DiskFormat::Raw,
+            deferred: false,
+        });
+        spec.block_devices.add(BlockDevice {
+            block_id: "vdb".to_string(),
+            disk_path: PathBuf::new(),
+            read_only: false,
+            format: DiskFormat::Raw,
+            deferred: true,
+        });
+        spec.guest_rootfs.path = test_box.home.path().join("guest-root");
+        spec.guest_rootfs.strategy = Strategy::Disk {
+            disk_path: guest_ext4,
+            device_path: Some("/dev/vda".to_string()),
+        };
+        spec.guest_entrypoint = Entrypoint {
+            executable: "/boxlite-guest".to_string(),
+            args: vec![
+                "--listen".to_string(),
+                "unix:///tmp/bl/box.sock".to_string(),
+                "--notify".to_string(),
+                "unix:///tmp/bl/ready.sock".to_string(),
+            ],
+            env: vec![("RUST_LOG".to_string(), "info".to_string())],
+        };
+
+        let ready_path = test_box.layout.ready_socket_path();
+        let _ = fs::remove_file(&ready_path);
+        let ready_listener = tokio::net::UnixListener::bind(&ready_path).unwrap();
+
+        let controller = ShimController::new(
+            find_binary("boxlite-shim").unwrap(),
+            VmmKind::Native,
+            test_box.box_id.clone(),
+            BoxOptions::default(),
+            test_box.layout.clone(),
+        )
+        .unwrap();
+        let vm = VmHandle::start(&controller, spec).await.unwrap();
+
+        let ready_res: Result<GuestSession, String> = async {
+            match tokio::time::timeout(SHIM_TIMEOUT, ready_listener.accept()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return Err(format!("ready socket accept failed: {err}")),
+                Err(_) => return Err("guest ready notification timed out".to_string()),
+            }
+
+            let session = GuestSession::new(BoxTransport::unix(test_box.layout.socket_path()));
+            let mut guest = tokio::time::timeout(INIT_RPC_TIMEOUT, session.guest())
+                .await
+                .map_err(|_| "connect guest interface timed out".to_string())?
+                .map_err(|err| format!("connect guest interface failed: {err}"))?;
+            tokio::time::timeout(
+                INIT_RPC_TIMEOUT,
+                guest.init(GuestInitRequest {
+                    volumes: Vec::new(),
+                    network: None,
+                }),
+            )
+            .await
+            .map_err(|_| "Guest.Init timed out".to_string())?
+            .map_err(|err| format!("Guest.Init failed: {err}"))?;
+            Ok(session)
+        }
+        .await;
+
+        match ready_res {
+            Ok(session) => (vm, session),
+            Err(err) => {
+                stop_and_reap(&vm).await;
+                panic!("{err}\nconsole:\n{}", test_box.console());
+            }
+        }
+    }
+
+    fn container_init_config(cid: &str, minimum_bytes: u64) -> ContainerInitConfig {
+        let resolved = AdvancedBoxOptions::default()
+            .resolve_container_security()
+            .expect("default container security resolves");
+        ContainerInitConfig {
+            container_id: cid.to_string(),
+            image: ContainerImageConfig {
+                entrypoint: vec!["/bin/boxlite-guest".to_string(), "--help".to_string()],
+                working_dir: "/".to_string(),
+                ..Default::default()
+            },
+            rootfs: ContainerRootfsInitConfig::DiskImage {
+                device: "/dev/vdb".to_string(),
+                need_format: false,
+                need_resize: false,
+                minimum_bytes,
+            },
+            mounts: Vec::new(),
+            ca_certs: Vec::new(),
+            tty: false,
+            devices: Vec::new(),
+            resources: ContainerResources::default(),
+            advanced: ContainerAdvancedConfig::from(resolved),
+        }
+    }
+
+    // 1. Positive path: poll Container.Init until confirmed pending inside guest wait,
+    //    then hot-attach ext4, measure mount latency, and strictly assert AlreadyExists on
+    //    a duplicate attach while the guest stays alive.
+    let outside = tempfile::TempDir::new_in("/tmp").unwrap();
+    let (ext4_path, ext4_size) = build_container_ext4(outside.path());
+
+    let ok_box = TestBox::new();
+    let (ok_vm, ok_session) = start_guest_with_deferred_vdb(&ok_box).await;
+
+    let ok_outcome: Result<(), String> = async {
+        let mut container = tokio::time::timeout(INIT_RPC_TIMEOUT, ok_session.container())
+            .await
+            .map_err(|_| "connect container interface timed out".to_string())?
+            .map_err(|err| format!("connect container interface failed: {err}"))?;
+
+        let init_fut = container.init(container_init_config("lazy-attach-ok", ext4_size));
+        tokio::pin!(init_fut);
+        if let Ok(early) = tokio::time::timeout(Duration::from_millis(200), &mut init_fut).await {
+            return Err(format!(
+                "Container.Init completed before attach_disk: {early:?}"
+            ));
+        }
+
+        let attach_started = std::time::Instant::now();
+        let attached = ok_vm
+            .attach_disk("vdb", &ext4_path, DiskFormat::Raw, Duration::from_secs(15))
+            .await
+            .map_err(|err| format!("attach_disk failed: {err:?}"))?;
+        if attached != ext4_size {
+            return Err(format!(
+                "attached size mismatch: expected {ext4_size}, got {attached}"
+            ));
+        }
+
+        let init_inner = tokio::time::timeout(INIT_RPC_TIMEOUT, &mut init_fut)
+            .await
+            .map_err(|_| "Container.Init timed out after attach_disk".to_string())?;
+        let attach_to_mount = attach_started.elapsed();
+        eprintln!("guest deferred ext4 attach-to-mount: {attach_to_mount:?}");
+        init_inner.map_err(|err| format!("Container.Init failed: {err:?}"))?;
+
+        // Strict duplicate attach check while the guest VM is still running.
+        let duplicate_err = ok_vm
+            .attach_disk("vdb", &ext4_path, DiskFormat::Raw, Duration::from_secs(10))
+            .await;
+        if !matches!(&duplicate_err, Err(VmmError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+        {
+            return Err(format!(
+                "expected strict AlreadyExists on duplicate attach while guest runs, got {duplicate_err:?}"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+
+    stop_and_reap(&ok_vm).await;
+    ok_outcome.unwrap_or_else(|err| panic!("{err}\nconsole:\n{}", ok_box.console()));
+
+    // 2. Control group: without attach_disk, Container.Init returns DeadlineExceeded and shim stops cleanly.
+    let timeout_box = TestBox::new();
+    let (timeout_vm, timeout_session) = start_guest_with_deferred_vdb(&timeout_box).await;
+
+    let timeout_outcome: Result<BoxliteError, String> = async {
+        let mut timeout_container =
+            tokio::time::timeout(INIT_RPC_TIMEOUT, timeout_session.container())
+                .await
+                .map_err(|_| "connect timeout container interface timed out".to_string())?
+                .map_err(|err| format!("connect timeout container interface failed: {err}"))?;
+
+        tokio::time::timeout(
+            INIT_RPC_TIMEOUT,
+            timeout_container.init(container_init_config("lazy-attach-timeout", 1 << 20)),
+        )
+        .await
+        .map_err(|_| "guest DeadlineExceeded did not return within host timeout".to_string())?
+        .err()
+        .ok_or_else(|| "Container.Init without attach unexpectedly succeeded".to_string())
+    }
+    .await;
+
+    stop_and_reap(&timeout_vm).await;
+
+    let timeout_err =
+        timeout_outcome.unwrap_or_else(|err| panic!("{err}\nconsole:\n{}", timeout_box.console()));
+    assert!(
+        matches!(&timeout_err, BoxliteError::Rpc(msg) if msg.contains("DeadlineExceeded")),
+        "expected DeadlineExceeded RPC error, got {timeout_err:?}\nconsole:\n{}",
+        timeout_box.console()
+    );
 }
