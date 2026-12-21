@@ -1,5 +1,6 @@
 //! Bounded, multiplexed tarpc connections. Callers own write reconciliation.
 mod connection;
+mod operations;
 mod server;
 mod transport;
 

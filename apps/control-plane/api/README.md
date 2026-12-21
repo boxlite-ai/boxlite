@@ -38,3 +38,27 @@ Use `apply` for both piggybacked events and independent reports. A gap ends
 the contiguous prefix. An invalid binding prevents the pending prefix from
 being published. Only call `settle` after the primary has confirmed the matching
 terminal result. Failure also requires evidence that resources were released.
+
+## Connect a service
+
+Follow [the end-to-end test](tests/flow.rs) for initialization and shutdown.
+The verifier in `backend::registration::register` supplies the trusted VM,
+disk, placement, epochs and control revision. The test uses a local proof.
+An older retry cannot reopen a draining host. Retry the same registration
+to repair a missing regional index entry. Establish a verified ledger before
+enabling dispatch.
+
+Reuse [Commerce](COMMERCE.md) and verify caller permissions even on a cache
+hit. This example has one region, quota slice 07 and grant version 1.
+Call `requeue` only after confirming the host attempt closed and its quota
+hold was returned. The new queue position preserves the original deadline.
+Call `alignment::adopt` when a new physical sample arrives. A sample ahead
+of the contiguous ledger must wait for capacity reports. More than 4096
+uncovered accepts can require an up-to-date sample. Reconcile a lagging
+legacy ledger with no estimate index before reopening dispatch.
+
+Share one `lifecycle::Writer` per process. A solitary creation goes straight
+to PostgreSQL. Queued items can share a bounded transaction. An ambiguous
+commit requires primary verification. Drain the writer before closing the
+database. Publish [audit decisions](AUDIT.md) asynchronously and use the
+[ClickHouse client](CLICKHOUSE.md) for authorized telemetry queries.

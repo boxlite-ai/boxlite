@@ -7,8 +7,8 @@ derives and has no code generation step.
 | Stage | Command | Evidence |
 | --- | --- | --- |
 | CI-1 | `make cp-fmt CP_FMT_ARGS=--check` then `make cp-build cp-lint cp-test` | Format, compile, Clippy and unit tests |
-| CI-2 | `make cp-deps` | Eight independent library builds and transitive Cargo dependency boundaries |
-| CI-3 | `CP_BASE_SHA=$(git rev-parse HEAD) make cp-compat` | Retained samples plus the full contract test suite |
+| CI-2 | `make cp-deps` | Eight independent library builds and tests, transitive dependencies and public REST isolation |
+| CI-3 | `CP_BASE_SHA=$(git rev-parse HEAD) make cp-compat cp-peers` | Retained samples, contract tests and [mixed peer versions](peers/README.md) |
 | CI-4 | `make cp-local-check` | Isolated local services and failure recovery |
 
 Supply a full base commit ID for historical comparison. On the first run

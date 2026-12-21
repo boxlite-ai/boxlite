@@ -41,3 +41,10 @@ The outer Call, Reply, Item, Event and Method assignments, event payloads
 and length-prefixed operation hash are local interoperability proposals.
 Confirm these candidates before independent releases. Do not interpret
 these fixtures as proof of compatibility with a deployed peer.
+
+The [v2 fixtures](tests/fixtures/v2) add optional inventory request and
+page fields to the existing wire format. Their tags, cursor and page shape
+are prototype proposals. Run `make cp-peers` to check the prior client and
+Runner against this version. The API also maintains an internal hash of
+uncovered estimates in the same slot as the Runner ledger. Only the API
+updates that index. A missing index on a lagging ledger blocks adoption.

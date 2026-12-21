@@ -102,4 +102,7 @@ pub trait Backend: Clone + Send + Sync + 'static {
         std::future::ready(Err(ApiError::new(403, "attach_forbidden")))
     }
 }
+pub mod audit;
 pub mod backend;
+pub mod clickhouse;
+pub mod commerce;

@@ -160,3 +160,73 @@ pub fn quota() -> OrganizationQuota {
         queued_count: 10,
     }
 }
+
+/// Two independent creations with interleaved results and an exact duplicate.
+/// Use the original bytes in replay tests, including unknown protobuf fields.
+pub fn mixed_reports(now_ms: u64) -> Vec<crate::rpc::Event> {
+    use crate::rpc::{Event, RunnerResult};
+    use prost::Message;
+    let build = |i: u32, kind: &str| {
+        let op = queued(i, now_ms);
+        let result = RunnerResult {
+            result_id: format!("result-{i}-{kind}"),
+            operation_id: op.operation_id.clone(),
+            attempt_no: 1,
+            hold_id: format!("hold-{i}"),
+            org_id: ORG.into(),
+            box_id: op.box_id,
+            runner_id: RUNNER.into(),
+            host_epoch: 1,
+            kind: kind.into(),
+            instance_id: (kind == "STARTED").then(|| format!("instance-{i}")),
+            run_epoch: (kind == "STARTED").then_some(1),
+            error_code: (kind == "FAILED").then(|| "startup_failed".into()),
+            occurred_at_ms: now_ms,
+            wire_version: 1,
+        };
+        Event {
+            org_id: ORG.into(),
+            operation_id: op.operation_id,
+            attempt_no: 1,
+            status: kind.into(),
+            result_bytes: result.encode_to_vec(),
+            ..Default::default()
+        }
+    };
+    let started = build(1, "STARTED");
+    vec![
+        build(1, "ACK"),
+        build(2, "ACK"),
+        build(2, "FAILED"),
+        started.clone(),
+        started,
+    ]
+}
+
+/// A gap, a repaired prefix and a repeated delivery, all in one stream.
+pub fn capacity_replay() -> Vec<CapacityBatch> {
+    let accept = |i: u32| {
+        let op = queued(i, 0);
+        CapacityEvent {
+            event_seq: u64::from(i),
+            operation_id: op.operation_id,
+            attempt_no: 1,
+            hold_id: format!("hold-{i}"),
+            box_id: op.box_id,
+            kind: CapacityKind::Accept as i32,
+            resources: Some(op.requested),
+            org_id: ORG.into(),
+            origin_host_epoch: 1,
+            origin_ledger_epoch: 1,
+        }
+    };
+    let batch = |events| CapacityBatch {
+        runner_id: RUNNER.into(),
+        host_epoch: 1,
+        ledger_epoch: 1,
+        stream_epoch: 1,
+        events,
+    };
+    let prefix = batch(vec![accept(1), accept(2)]);
+    vec![batch(vec![accept(2)]), prefix.clone(), prefix]
+}

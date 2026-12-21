@@ -203,3 +203,36 @@ mod tests {
         assert_eq!(check(host(1, State::Full)).missing_hosts, 1);
     }
 }
+
+#[cfg(test)]
+mod contract_cases {
+    use super::*;
+    use cp_contracts::samples::*;
+    #[test]
+    fn fifty_queue_rows_share_ten_credits_and_stale_control_blocks_drain() {
+        let rows = (0..50)
+            .map(|i| Waiting {
+                pod: "api".into(),
+                deadline_ms: 1000,
+                operation: queued(i, 0),
+            })
+            .collect::<Vec<_>>();
+        let grant = OrganizationQuota {
+            granted: 20,
+            used: 10,
+            queued_count: 50,
+            ..quota()
+        };
+        let demand = effective(20, "us-east5", &rows, &[grant]).unwrap();
+        assert_eq!(demand.count, 10);
+        assert_eq!(demand.resources.cpu_milli, 10000);
+        let (i, mut s, l) = host(1, State::Draining);
+        assert!(i.drained_sample(&s, &l, 2));
+        assert!(!i.drained_sample(&s, &l, s.heartbeat_valid_until_ms));
+        s.applied_control_rev = Some(0);
+        assert!(!i.drain_confirmed(&s, 2));
+        s.applied_control_rev = Some(1);
+        s.host_epoch += 1;
+        assert!(!i.drain_confirmed(&s, 2));
+    }
+}

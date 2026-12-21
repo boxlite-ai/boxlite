@@ -1202,6 +1202,7 @@ dependencies = [
  "boxlite",
  "bytes",
  "chrono",
+ "cp-audit",
  "cp-common",
  "cp-contracts",
  "cp-database",
@@ -1218,6 +1219,7 @@ dependencies = [
  "prost",
  "redis",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
@@ -1232,6 +1234,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cp-audit"
+version = "0.17.3"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "cp-common",
+ "cp-contracts",
+ "cp-http",
+ "cp-pubsub",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cp-autoscaler"
 version = "0.17.3"
 dependencies = [
@@ -1240,7 +1263,12 @@ dependencies = [
  "cp-database",
  "cp-http",
  "cp-valkey",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "redis",
+ "serde",
+ "serde_json",
  "sqlx",
  "tokio",
  "url",
@@ -1359,11 +1387,24 @@ dependencies = [
 name = "cp-runner"
 version = "0.17.3"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "cp-common",
  "cp-contracts",
+ "cp-http",
+ "cp-pubsub",
  "cp-rpc",
+ "cp-storage",
+ "cp-valkey",
+ "crc32c",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "prost",
+ "redis",
+ "reqwest",
  "rusqlite",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",

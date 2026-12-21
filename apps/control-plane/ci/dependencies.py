@@ -9,12 +9,14 @@ LIBRARIES = {
     "cp-valkey", "cp-pubsub", "cp-storage", "cp-http",
 }
 NETWORK = {"reqwest", "hyper", "redis", "deadpool", "rusqlite", "r2d2", "bb8"}
-SERVICES = {"cp-runner", "cp-api", "cp-autoscaler"}
+SERVICES = {"cp-audit", "cp-runner", "cp-api", "cp-autoscaler"}
 
 
 def violations(package, dependencies):
     invalid = set()
     for dep in dependencies - {package}:
+        if package == "boxlite" and dep.startswith("cp-"):
+            invalid.add(dep)
         if package in LIBRARIES and dep.startswith("cp-") and dep not in LIBRARIES:
             invalid.add(dep)
         if package == "cp-contracts" and (dep.startswith(("cp-", "sqlx", "deadpool-"))
@@ -37,12 +39,13 @@ def main():
     if missing:
         sys.exit(f"Missing workspace members: {sorted(missing)}")
 
-    for package in sorted(LIBRARIES | SERVICES):
+    for package in sorted(LIBRARIES | SERVICES | {"boxlite"}):
         # Ignore test-only simulated peers. Check both normal and build edges.
         tree = subprocess.check_output([
             "cargo", "tree", "--locked", "-p", package, "--prefix", "none",
             "--format", "{p}", "--edges", "normal,build",
-        ], text=True)
+        ] + (["--no-default-features", "--features", "rest"] if package == "boxlite" else []),
+            text=True)
         deps = {line.split()[0] for line in tree.splitlines() if line}
         if package not in deps:
             sys.exit(f"Empty or invalid Cargo graph for {package}")
@@ -52,6 +55,7 @@ def main():
         print(f"{package} -> {', '.join(sorted((deps & LIBRARIES) - {package}))}", flush=True)
         if package in LIBRARIES:
             subprocess.run(["cargo", "build", "--locked", "-p", package, "--lib"], check=True)
+            subprocess.run(["make", "cp-test", f"CRATE={package}", "CP_TEST_ARGS="], check=True)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from dependencies import violations
 
 class Boundaries(unittest.TestCase):
     def test_detects_indirect_database_and_reverse_edges(self):
+        self.assertEqual(violations("boxlite", {"reqwest", "cp-contracts"}), {"cp-contracts"})
         self.assertEqual(violations("cp-runner", {"helper", "sqlx-core"}), {"sqlx-core"})
         self.assertEqual(violations("cp-contracts", {"cp-rpc", "redis", "tarpc"}),
                          {"cp-rpc", "redis"})

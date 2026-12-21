@@ -4,7 +4,7 @@
 mod support;
 use cp_api::{ApiError, Backend, Create, Exec, HttpServer, Identity, Limits};
 use cp_common::telemetry::{Outcome, Service, Stage, Stats, Telemetry};
-use cp_contracts::rpc::{Item, ReservationRef, Resources};
+use cp_contracts::rpc::{Call, Item, Method, ReservationRef, Resources};
 use cp_rpc::{Config, Pool};
 use cp_runner::{Runner, Settings};
 use serde_json::{Value, json};
@@ -121,18 +121,31 @@ async fn verify(mut rx: mpsc::Receiver<Value>, headers: &[String]) {
         if headers.iter().all(|header| {
             let trace = &header[3..35];
             let mut parent = &header[36..52];
-            for name in ["cp.http.duration", "cp.rpc.duration", "cp.start.duration"] {
+            // Admission, startup and read-only reconciliation are sibling
+            // operations on this item's RPC context, even inside a shared batch.
+            for name in [
+                "cp.http.duration",
+                "cp.rpc.duration",
+                "cp.accept.duration",
+                "cp.start.duration",
+                "cp.replay.duration",
+            ] {
                 let Some(span) = spans.iter().find(|s| {
                     s["traceId"] == trace && s["name"] == name && s["parentSpanId"] == parent
                 }) else {
                     return false;
                 };
-                parent = span["spanId"].as_str().unwrap();
+                let id = span["spanId"].as_str().unwrap();
                 if !logs
                     .iter()
-                    .any(|l| l["spanId"] == parent && l["traceId"] == trace)
+                    .any(|l| l["spanId"] == id && l["traceId"] == trace)
                 {
                     return false;
+                }
+                if matches!(name, "cp.http.duration" | "cp.rpc.duration") {
+                    parent = id;
+                } else {
+                    assert_eq!(span["status"]["code"], 1);
                 }
             }
             true
@@ -189,7 +202,8 @@ async fn run() -> support::Result<()> {
     let (a, reply_a) = pending.recv().await.ok_or("missing request")?;
     let (b, reply_b) = pending.recv().await.ok_or("missing request")?;
     let contexts = [a.traceparent.clone(), b.traceparent.clone()];
-    let batches = link.create(vec![a, b], None).await?;
+    let items = vec![a, b];
+    let batches = link.create(items.clone(), None).await?;
     assert_eq!(batches.len(), 2);
     for (events, context) in batches.iter().zip(contexts) {
         assert_eq!(
@@ -197,6 +211,17 @@ async fn run() -> support::Result<()> {
             ["ACK", "STARTED"]
         );
         assert!(events.iter().all(|e| e.traceparent == context));
+    }
+    let replay = link
+        .call(Call {
+            method: Method::GetResults as i32,
+            items,
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(replay.events.len(), batches.len());
+    for (result, original) in replay.events.iter().zip(&batches) {
+        assert_eq!(result.result_bytes, original[1].result_bytes);
     }
     reply_a.send(()).unwrap();
     reply_b.send(()).unwrap();

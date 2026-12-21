@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "apps/control-plane/consumers/audit",
     "apps/control-plane/contracts",
     "apps/autoscaler/next",
     "apps/control-plane/bench",
@@ -43,6 +44,7 @@ cp-pubsub = { path = "apps/control-plane/clients/pubsub" }
 cp-storage = { path = "apps/control-plane/clients/storage" }
 cp-http = { path = "apps/control-plane/clients/http" }
 cp-api = { path = "apps/control-plane/api" }
+cp-audit = { path = "apps/control-plane/consumers/audit" }
 cp-runner = { path = "apps/control-plane/runner" }
 boxlite-rest = { package = "boxlite", path = "src/boxlite", default-features = false, features = ["rest"] }
 base64 = "0.22"

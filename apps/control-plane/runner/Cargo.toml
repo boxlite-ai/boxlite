@@ -9,6 +9,8 @@ license.workspace = true
 cp-contracts.workspace = true
 cp-common.workspace = true
 cp-rpc.workspace = true
+cp-valkey.workspace = true
+redis.workspace = true
 prost.workspace = true
 rusqlite = { workspace = true, features = ["fallible_uint"] }
 sha2.workspace = true
@@ -19,3 +21,14 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+cp-pubsub.workspace = true
+cp-storage.workspace = true
+cp-http.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+bytes.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+crc32c.workspace = true
+base64.workspace = true
