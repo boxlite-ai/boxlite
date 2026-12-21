@@ -114,6 +114,9 @@ impl Telemetry {
     }
 
     fn connect(source: config::Source, sdk: Sdk, client: Option<reqwest::Client>) -> Self {
+        if config::disabled_by_environment().is_some() {
+            return Self::default();
+        }
         let stored = store::load(&source.home).unwrap_or_else(|_| {
             tracing::debug!("Telemetry storage unavailable");
             store::Stored::default()

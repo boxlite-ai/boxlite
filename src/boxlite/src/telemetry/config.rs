@@ -13,6 +13,25 @@ use super::ENDPOINT;
 
 const FILE: &str = "telemetry.json";
 const ENV: &str = "BOXLITE_TELEMETRY_URL";
+const INTERVAL: &str = "BOXLITE_TELEMETRY_INTERVAL";
+
+pub(super) fn disabled_by_environment() -> Option<&'static str> {
+    if env::var("DO_NOT_TRACK").as_deref() == Ok("1") {
+        Some("DO_NOT_TRACK")
+    } else if env::var("BOXLITE_TELEMETRY").is_ok_and(|s| s.eq_ignore_ascii_case("off")) {
+        Some("BOXLITE_TELEMETRY")
+    } else {
+        None
+    }
+}
+
+fn interval_hours(value: Option<&str>) -> u8 {
+    value
+        .and_then(|s| s.strip_suffix('h'))
+        .and_then(|s| s.parse().ok())
+        .filter(|h| (1..=24).contains(h))
+        .unwrap_or(24)
+}
 
 fn load(home: &Path) -> io::Result<Map<String, Value>> {
     match fs::read(home.join(FILE)) {
@@ -61,6 +80,8 @@ pub fn set_preference(home: &Path, enabled: bool) -> io::Result<()> {
 /// One snapshot keeps the home switch and the destination consistent.
 pub struct Settings {
     pub enabled: Option<bool>,
+    pub disabled_by: Option<&'static str>,
+    pub interval_hours: u8,
     pub endpoint: Url,
     pub source: &'static str,
 }
@@ -85,7 +106,8 @@ impl Source {
 
     pub fn active_endpoint(&self) -> Option<Url> {
         let settings = self.read().ok()?;
-        (settings.enabled != Some(false)).then_some(settings.endpoint)
+        (settings.disabled_by.is_none() && settings.enabled != Some(false))
+            .then_some(settings.endpoint)
     }
 
     fn read(&self) -> io::Result<Settings> {
@@ -96,7 +118,14 @@ impl Source {
             (None, Some(value)) => (value.as_str(), FILE),
             (None, None) => (Some(ENDPOINT), "default"),
         };
+        let interval = env::var_os(INTERVAL);
+        let hours = match &interval {
+            Some(value) => value.to_str(),
+            None => config.get("interval").and_then(Value::as_str),
+        };
         Ok(Settings {
+            disabled_by: disabled_by_environment(),
+            interval_hours: interval_hours(hours),
             enabled,
             endpoint: parse_endpoint(raw, source)?,
             source,
@@ -128,4 +157,16 @@ fn parse_endpoint(raw: Option<&str>, source: &str) -> io::Result<Url> {
             ),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn invalid_intervals_never_enable_per_call_sending() {
+        for value in [None, Some(""), Some("0h"), Some("25h"), Some("6m")] {
+            assert_eq!(super::interval_hours(value), 24);
+        }
+        assert_eq!(super::interval_hours(Some("1h")), 1);
+        assert_eq!(super::interval_hours(Some("24h")), 24);
+    }
 }

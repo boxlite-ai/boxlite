@@ -6,6 +6,13 @@ or call the SDK function below before creating a runtime.
 
 ## Choose the scope
 
+Set `BOXLITE_TELEMETRY=off` or `DO_NOT_TRACK=1` before starting the process
+to disable reporting, including retries. Neither the CLI nor an SDK can
+override these variables by enabling reporting.
+
+For v4, `BOXLITE_TELEMETRY_INTERVAL` overrides the `interval` setting. Use
+whole hours from `1h` to `24h`. Invalid values fall back to `24h`.
+
 The [CLI](../reference/cli/README.md#boxlite-telemetry) stores a preference per BoxLite home.
 It applies to the CLI, SDKs and `boxlite serve` using that home. These commands work offline,
 even when another process holds the runtime lock.
