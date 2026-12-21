@@ -1841,7 +1841,7 @@ An organization inherits its recorded creator's choice, so an event is dropped w
 
 Events keep their user distinct IDs, so they join the person the Console identifies with the same OIDC subject, including that person's earlier boxlite.ai visits.
 
-Masked [Console recordings](#console-recordings-relay) and error reports each require current opt-ins from both the member and organization creator.
+Masked [Console recordings](#console-recordings-relay) and redacted errors default to on unless the member or creator disables usage or the corresponding feature.
 Signup attribution defaults to on unless either person disables usage or attribution.
 An unknown subject or an unavailable decision produces no PostHog event.
 
@@ -1937,17 +1937,17 @@ The relay checks membership and drops ineligible batches with HTTP 204 so postho
 
 | Endpoint | Data | Required decision |
 | --- | --- | --- |
-| `POST s/` | Masked snapshots | Both the member and creator granted recording at the current version |
-| `POST e/` | Redacted browser errors | Both granted error reporting at the current version |
+| `POST s/` | Masked snapshots | Neither the member nor creator has disabled recording |
+| `POST e/` | Redacted browser errors | Neither has disabled error reports |
 
 Each batch needs a fresh database check, a known creator and usage enabled for both people.
 `GET /api/analytics/organizations/<id>/consent` returns the member's own `recording`, `reports` and `signup` choices.
 Use `usage`, `recordingEnabled`, `reportsEnabled` and `signupEnabled` for effective organization decisions.
 
-Without saved choices, usage and signup attribution are on. Recording and errors are off in every region.
+All four features default to on for new and existing accounts without saved refusals. Earlier recording-only withdrawals that deleted the row receive the same defaults.
 The table shows effective choices after combining both accounts.
 
-| Usage | Recording grant | Error grant | Signup allowed | Features eligible alongside usage |
+| Usage | Recording allowed | Errors allowed | Signup allowed | Features eligible alongside usage |
 | --- | --- | --- | --- | --- |
 | Off | Any | Any | Any | None |
 | On | No | No | No | None |
@@ -1964,13 +1964,13 @@ For example, `{"setting":"signup","enabled":false,"version":2}` stops signup att
 
 | Action | Effect |
 | --- | --- |
-| Enable `recording` or `reports` with usage on | Grants just that feature at the current notice version |
+| Enable `recording` or `reports` with usage on | Enables just that feature. Only an explicit reports grant records a grant time. |
 | Repeat an enable or change another switch | Preserves an active error grant's start time |
 | Disable `reports` and enable it again | Starts a new error grant at the later decision time |
-| Disable `usage` | Clears both grants and keeps the separate signup choice |
-| Restore `usage` | Resumes eligible usage and signup only |
+| Disable `usage` | Stops all four features, preserves individual switches and clears the explicit grant |
+| Restore `usage` | Applies each saved switch or its default |
 
-Older Consoles receive `enabledFrom` only when both people hold both current grants. Its value is the later error grant time.
+Older Consoles receive `enabledFrom` only when both people explicitly granted reports at the current version and both browser features are eligible. Its value is the later error grant time.
 Otherwise the API returns null.
 
 In older Consoles, a null choice on `PUT /api/analytics/consent` selects usage alone and turns off signup attribution.
@@ -1978,11 +1978,11 @@ True grants both browser features and false disables usage. Neither overrides a 
 
 #### Rollout and rollback
 
-Use synthetic accounts and a local collector until the signup purpose and applicable notices have been reviewed.
+Use only synthetic accounts and a local collector. Keep these drafts out of real-user releases pending review of consent requirements, notices and eligibility controls.
 Keep the [preference schema](../../docs/contributing/architecture/platform/schema.md#console-analytics-preferences) during rollback.
 
-1. **Migration** — Apply the schema before upgrading the API. Existing combined opt-ins retain their version. The migration alone starts no collection.
-2. **First activation** — The first upgraded API instance can accept eligible signup claims under the new default. Route older consent writes exclusively to upgraded instances or pause those writes.
+1. **Migration** — Apply the schema before upgrading the API. Existing choices retain their version. The migration alone starts no collection.
+2. **First activation** — The first upgraded API instance can accept eligible snapshots, errors and signup claims under the new defaults. Route older consent writes exclusively to upgraded instances or pause those writes.
 3. **Mixed versions** — Route scoped reads, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
 4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. The authenticated relay does not handle a project override to `i/v0/e/`.
 5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
@@ -2007,7 +2007,9 @@ Use public campaign labels for `utm_source`, `ref`, `utm_medium`, `utm_campaign`
 
 The Console and API reject labels with BoxLite API key or tunnel token prefixes. Other identifiers can fit the same format, so keep personal identifiers and secrets out of campaign links. For browser referrers, the Console keeps only the external hostname and skips login callbacks.
 
-Signup attribution has its own switch. After a fresh organization read returns `signupEnabled: true`, the Console submits the pending source to `POST /analytics/signup-source`. The API checks the account's preferences, creation window and creator-owned default organization.
+Signup attribution has its own switch. After a fresh organization read returns `signupEnabled: true`, the updated Console submits the pending source to `POST /analytics/signup-source`. Older Consoles wait for a combined grant.
+
+The API checks the account's preferences, creation window and creator-owned default organization.
 
 The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It inserts or updates a preference row atomically, preserving saved decisions, then submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
 

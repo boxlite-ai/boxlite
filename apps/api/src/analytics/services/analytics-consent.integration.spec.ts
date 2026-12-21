@@ -87,13 +87,18 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       await observer.destroy()
     }
   })
-  it.each(['untouched', 'usage', 'reports', 'recording'] as const)(
+  it.each(['untouched', 'usage', 'reports', 'recording', 'browser-disabled'] as const)(
     'claims the default organization once for %s accounts',
     async (setting) => {
       const enteredAt = new Date(Date.now() - 60_000)
       await db.query('INSERT INTO organization_user VALUES ($1,$2,true)', [org, 'creator'])
       try {
-        if (setting !== 'untouched') await consent.setPreference('creator', setting, true)
+        if (setting === 'browser-disabled') {
+          await consent.setPreference('creator', 'recording', false)
+          await consent.setPreference('creator', 'reports', false)
+        } else if (setting !== 'untouched') {
+          await consent.setPreference('creator', setting, true)
+        }
         const before = await consent.preference('creator')
         expect(await consent.claimSignupOrganization('creator', new Date(Date.now() - 86_400_100))).toBeUndefined()
         expect(await consent.claimSignupOrganization('creator', new Date(Date.now() + 60_000))).toBeUndefined()
@@ -166,16 +171,22 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     const send = jest.fn(async () => {})
     const userOnly = { users: ['member'], organizations: [] }
     const orgOnly = { users: [], organizations: [org] }
-    expect((await consent.preference('member')).allowed).toBeNull()
+    expect(await consent.preference('member')).toMatchObject({
+      allowed: null,
+      decidedAt: null,
+      recording: true,
+      reports: true,
+      signup: true,
+    })
     await expect(consent.requireMember('creator', org)).rejects.toThrow('membership')
     await consent.requireMember('member', org)
     expect(await consent.consolePreference('member', org)).toMatchObject({
       allowed: null,
-      recording: false,
-      reports: false,
+      recording: true,
+      reports: true,
       signup: true,
-      recordingEnabled: false,
-      reportsEnabled: false,
+      recordingEnabled: true,
+      reportsEnabled: true,
       signupEnabled: true,
       usage: true,
       enabledFrom: null,
@@ -279,20 +290,21 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       [false, false, false],
     ])('recording %s, reports %s, signup %s', async (recording, reports, signup) => {
       await consent.decide(id === 'member' ? 'creator' : 'member', true)
-      if (recording) await consent.setPreference(id, 'recording', true)
-      if (reports) await consent.setPreference(id, 'reports', true)
+      if (!recording) await consent.setPreference(id, 'recording', false)
+      if (!reports) await consent.setPreference(id, 'reports', false)
       if (!signup) await consent.setPreference(id, 'signup', false)
-      expect(await consent.preference(id)).toMatchObject({ recording, reports, signup })
+      expect(await consent.preference(id)).toMatchObject({ recording, reports, signup, allowed: null, decidedAt: null })
       expect(await consent.consolePreference('member', org)).toMatchObject({
         usage: true,
         recordingEnabled: recording,
         reportsEnabled: reports,
         signupEnabled: signup,
-        enabledFrom: recording && reports ? expect.any(String) : null,
+        enabledFrom: null,
       })
       expect(await consent.dispatch(both, new Date(), jest.fn(), undefined, 'signup')).toBe(signup)
       expect(await consent.dispatch(both, new Date(), jest.fn())).toBe(true)
       await consent.setPreference(id, 'usage', false)
+      expect(await consent.preference(id)).toMatchObject({ recording, reports, signup, allowed: false })
       expect(await consent.consolePreference('member', org)).toMatchObject({
         usage: false,
         recordingEnabled: false,
@@ -305,8 +317,8 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       await consent.setPreference(id, 'usage', true)
       expect(await consent.consolePreference('member', org)).toMatchObject({
         usage: true,
-        recordingEnabled: false,
-        reportsEnabled: false,
+        recordingEnabled: recording,
+        reportsEnabled: reports,
         signupEnabled: signup,
         enabledFrom: null,
       })
@@ -316,6 +328,8 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
   it.each(['member', 'creator'])('blocks stale enables during a %s usage veto', async (id) => {
     await consent.decide('member', true)
     await consent.decide('creator', true)
+    await consent.setPreference(id, 'recording', false)
+    await consent.setPreference(id, 'reports', false)
     await consent.setPreference(id, 'signup', false)
     await consent.setPreference(id, 'usage', false)
     for (const setting of ['recording', 'reports', 'signup'] as const) {
@@ -383,10 +397,25 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     ])
     expect(await consent.preference('member')).toMatchObject({
       allowed: false,
-      recording: false,
-      reports: false,
+      recording: true,
+      reports: true,
       signup: false,
     })
+    expect(await consent.setPreference('member', 'usage', true)).toMatchObject({
+      allowed: null,
+      recording: true,
+      reports: true,
+      signup: false,
+    })
+  })
+
+  it('keeps all three refusals when saved concurrently with a usage withdrawal', async () => {
+    await Promise.all([
+      consent.setPreference('member', 'usage', false),
+      consent.setPreference('member', 'recording', false),
+      consent.setPreference('member', 'reports', false),
+      consent.setPreference('member', 'signup', false),
+    ])
     expect(await consent.setPreference('member', 'usage', true)).toMatchObject({
       allowed: null,
       recording: false,
@@ -395,28 +424,44 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     })
   })
 
-  it('migrates existing combined decisions only at their original notice version and preserves claims', async () => {
+  it('applies defaults without changing original notice versions, grant times, usage vetoes or claims', async () => {
     const migration = new AddRecordingPreference1797800000000()
     const runner = db.createQueryRunner()
     try {
       await migration.down(runner)
       await runner.query(`INSERT INTO product_analytics_consent (user_id, allowed, notice_version, signup_claimed)
         VALUES ('member',true,2,true),('creator',false,1,false),('old-notice',true,1,false)`)
+      const existing = await db.query(
+        'SELECT user_id, allowed, notice_version, decided_at, signup_claimed FROM product_analytics_consent ORDER BY user_id',
+      )
       await migration.up(runner)
-      expect(await consent.preference('member')).toMatchObject({ recording: true, reports: true, signup: true })
-      expect(await consent.preference('creator')).toMatchObject({ allowed: false, recording: false, reports: false })
-      expect(await consent.preference('old-notice')).toMatchObject({ allowed: null, recording: false, reports: false })
+      expect(await consent.preference('member')).toMatchObject({
+        allowed: true,
+        recording: true,
+        reports: true,
+        signup: true,
+      })
+      expect(await consent.preference('creator')).toMatchObject({
+        allowed: false,
+        recording: true,
+        reports: true,
+        signup: true,
+      })
+      expect(await consent.preference('old-notice')).toMatchObject({
+        allowed: null,
+        decidedAt: null,
+        recording: true,
+        reports: true,
+        signup: true,
+      })
       expect(
         await db.query(
-          'SELECT user_id, recording_version, signup_claimed FROM product_analytics_consent ORDER BY user_id',
+          'SELECT user_id, allowed, notice_version, decided_at, signup_claimed FROM product_analytics_consent ORDER BY user_id',
         ),
-      ).toEqual([
-        { user_id: 'creator', recording_version: 0, signup_claimed: false },
-        { user_id: 'member', recording_version: 2, signup_claimed: true },
-        { user_id: 'old-notice', recording_version: 1, signup_claimed: false },
-      ])
+      ).toEqual(existing)
       await migration.down(runner)
       await migration.up(runner)
+      await consent.setPreference('old-notice', 'recording', false)
       await consent.setPreference('old-notice', 'reports', true)
       expect(await consent.preference('old-notice')).toMatchObject({ recording: false, reports: true })
       await consent.setPreference('old-notice', 'signup', false)
@@ -434,6 +479,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       try {
         await consent.decide('member', true)
         await consent.setPreference('member', setting, false)
+        await consent.setPreference('member', 'usage', false)
         await runner.startTransaction()
         await expect(migration.down(runner)).rejects.toThrow('preserve saved refusals')
         await runner.rollbackTransaction()
@@ -461,6 +507,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     await db.query("INSERT INTO organization VALUES ($1, 'unknown')", [other])
     await db.query("INSERT INTO organization_user VALUES ($1, 'member')", [other])
     expect(await consent.consolePreference('member', other)).toMatchObject({
+      usage: false,
       recordingEnabled: false,
       reportsEnabled: false,
       signupEnabled: false,
@@ -488,28 +535,26 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     }
   })
 
-  it('keeps signup independent of error grant times and expired recording decisions', async () => {
+  it('lets all three defaults apply without a current grant or compatibility timestamp', async () => {
     const send = jest.fn(async () => {})
     const before = new Date()
     await delay(5)
     await consent.decide('creator', true)
     await consent.decide('member', true)
     expect(await consent.dispatch(both, before, send, undefined, 'signup')).toBe(true)
-    await db.query(
-      "UPDATE product_analytics_consent SET recording_version = 1, notice_version = 1 WHERE user_id = 'member'",
-    )
-    expect(await consent.consolePreference('member', org)).toMatchObject({
-      allowed: null,
-      recordingEnabled: false,
-      reportsEnabled: false,
-      signupEnabled: true,
-      enabledFrom: null,
-    })
-    await consent.setPreference('member', 'recording', true)
+    await db.query("UPDATE product_analytics_consent SET notice_version = 1 WHERE user_id = 'member'")
     expect(await consent.consolePreference('member', org)).toMatchObject({
       allowed: null,
       recordingEnabled: true,
-      reportsEnabled: false,
+      reportsEnabled: true,
+      signupEnabled: true,
+      enabledFrom: null,
+    })
+    await consent.setPreference('member', 'recording', false)
+    expect(await consent.consolePreference('member', org)).toMatchObject({
+      allowed: null,
+      recordingEnabled: false,
+      reportsEnabled: true,
       signupEnabled: true,
       enabledFrom: null,
     })

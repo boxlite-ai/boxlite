@@ -35,13 +35,14 @@ control plane through `runner` telemetry columns, `job` results and CPU incident
 ## Console analytics preferences
 
 `product_analytics_consent.user_id` is the primary key and references `user.id` with cascading deletion.
-No row enables usage and signup attribution. Recording and error reporting each require a current grant.
+Without a row, usage, recording, error reports and signup attribution default to on. Defaults do not create an explicit grant.
 
 | Column | Meaning |
 | --- | --- |
-| `recording_version` | Zero by default. Only a match with the current notice version grants recording. The migration copies the original version of affirmative combined grants. |
-| `signup` | True by default. False blocks signup attribution independently of both grants. |
-| `allowed` | False blocks all analytics. True grants error reporting only at the current notice version. Null permits usage without an error grant. |
+| `recording` | True by default. False blocks replay alone. |
+| `reports` | True by default. False blocks browser error reports alone. |
+| `signup` | True by default. False blocks signup attribution alone. |
+| `allowed` | False blocks all analytics. True at the current version records an explicit reporting grant for older clients. Null applies the switches without an explicit grant. |
 | `notice_version` | The `analytics_null_notice` check requires zero for null decisions so older version-based readers cannot infer a grant. |
 | `decided_at` | Decision timestamp. Repeating an active grant preserves its start time. |
 | `signup_claimed` | A successful signup claim sets this flag. Preference changes preserve it. |

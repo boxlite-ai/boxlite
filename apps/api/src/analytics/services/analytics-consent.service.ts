@@ -16,10 +16,17 @@ type Decision = {
   allowed: boolean | null
   notice_version: number | null
   decided_at: Date | null
-  recording_version: number | null
+  recording: boolean | null
+  reports: boolean | null
   signup: boolean | null
 }
-type ScopedDecision = Decision & { since: Date | null; usage: boolean; recordable: boolean; attributable: boolean }
+type ScopedDecision = Decision & {
+  since: Date | null
+  usage: boolean
+  recordable: boolean
+  reportable: boolean
+  attributable: boolean
+}
 type Subject = 'creator' | 'grant'
 export type AnalyticsPurpose = 'signup' | 'product'
 const ttlMs = 30_000
@@ -28,12 +35,11 @@ export const analyticsConsentCacheKey = (kind: Subject, id: string) =>
   `analytics:consent:v${analyticsNoticeVersion}:s3:${kind}:${id}`
 
 function preference(row?: Decision) {
-  const reports = row?.allowed === true && row.notice_version === analyticsNoticeVersion
-  const current = row?.allowed === false || reports
+  const current = row?.allowed === false || (row?.allowed === true && row.notice_version === analyticsNoticeVersion)
   return {
     allowed: current ? row.allowed : null,
-    recording: row?.recording_version === analyticsNoticeVersion,
-    reports,
+    recording: row?.recording ?? true,
+    reports: row?.reports ?? true,
     signup: row?.signup ?? true,
     version: analyticsNoticeVersion,
     decidedAt: current ? row.decided_at!.toISOString() : null,
@@ -74,7 +80,7 @@ export class AnalyticsConsentService {
 
   async preference(userId: string) {
     const [row]: Decision[] = await this.db.query(
-      'SELECT allowed, recording_version, signup, notice_version, decided_at FROM product_analytics_consent WHERE user_id = $1',
+      'SELECT allowed, recording, reports, signup, notice_version, decided_at FROM product_analytics_consent WHERE user_id = $1',
       [userId],
     )
     return preference(row)
@@ -86,29 +92,28 @@ export class AnalyticsConsentService {
   }
 
   async setPreference(userId: string, setting: AnalyticsSetting | 'legacy', enabled: boolean) {
-    const grantVersion = enabled ? analyticsNoticeVersion : 0
-    const recording = setting === 'recording' || setting === 'legacy' ? grantVersion : setting === 'usage' ? 0 : null
+    const recording = setting === 'recording' || setting === 'legacy' ? enabled : null
+    const reports = setting === 'reports' || setting === 'legacy' ? enabled : null
     const signup = setting === 'signup' || (setting === 'legacy' && !enabled) ? enabled : null
-    const reports = enabled && (setting === 'reports' || setting === 'legacy')
     const allowed = setting === 'usage' && !enabled ? false : reports || null
     // Evaluate against the locked row. Unrelated switches and repeated grants preserve the report time.
-    const keepDecision = `($6 IN ('recording', 'signup') OR ($6 = 'reports' AND c.allowed IS FALSE)
+    const keepDecision = `($7 IN ('recording', 'signup') OR ($7 = 'reports' AND c.allowed IS FALSE)
       OR (c.allowed, c.notice_version) IS NOT DISTINCT FROM (excluded.allowed, excluded.notice_version))`
     const [row]: Decision[] = await this.db.query(
-      `INSERT INTO product_analytics_consent AS c (user_id, allowed, notice_version, recording_version, signup)
-       VALUES ($1, $2, $3, coalesce($4, 0), coalesce($5, true))
+      `INSERT INTO product_analytics_consent AS c (user_id, allowed, notice_version, recording, reports, signup)
+       VALUES ($1, $2, $3, coalesce($4, true), coalesce($5, true), coalesce($6, true))
        ON CONFLICT (user_id) DO UPDATE SET
-         recording_version = coalesce($4, c.recording_version), signup = coalesce($5, c.signup),
+         recording = coalesce($4, c.recording), reports = coalesce($5, c.reports), signup = coalesce($6, c.signup),
          allowed = CASE WHEN ${keepDecision} THEN c.allowed ELSE excluded.allowed END,
          notice_version = CASE WHEN ${keepDecision} THEN c.notice_version ELSE excluded.notice_version END,
          decided_at = CASE WHEN ${keepDecision} THEN c.decided_at ELSE clock_timestamp() END
-       WHERE CASE $6
+       WHERE CASE $7
          WHEN 'usage' THEN (c.allowed IS FALSE) <> (excluded.allowed IS FALSE)
          WHEN 'legacy' THEN true
-         ELSE c.allowed IS NOT FALSE OR NOT $7
+         ELSE c.allowed IS NOT FALSE OR NOT $8
        END
-       RETURNING allowed, recording_version, signup, notice_version, decided_at`,
-      [userId, allowed, allowed === null ? 0 : analyticsNoticeVersion, recording, signup, setting, enabled],
+       RETURNING allowed, recording, reports, signup, notice_version, decided_at`,
+      [userId, allowed, allowed === null ? 0 : analyticsNoticeVersion, recording, reports, signup, setting, enabled],
     )
     // A saved preference stands even when best-effort cache invalidation fails.
     if (this.redis.status === 'ready') {
@@ -147,11 +152,12 @@ export class AnalyticsConsentService {
 
   async consolePreference(userId: string, organizationId: string) {
     const [row]: ScopedDecision[] = await this.db.query(
-      `SELECT person.allowed, person.notice_version, person.decided_at, person.recording_version, person.signup,
+      `SELECT person.allowed, person.notice_version, person.decided_at, person.recording, person.reports, person.signup,
          CASE WHEN person.allowed AND creator.allowed AND person.notice_version = $3 AND creator.notice_version = $3
               THEN greatest(person.decided_at, creator.decided_at) END AS since,
          owner.id IS NOT NULL AND person.allowed IS NOT FALSE AND creator.allowed IS NOT FALSE AS usage,
-         (person.recording_version = $3 AND creator.recording_version = $3) IS TRUE AS recordable,
+         person.recording IS NOT FALSE AND creator.recording IS NOT FALSE AS recordable,
+         person.reports IS NOT FALSE AND creator.reports IS NOT FALSE AS reportable,
          person.signup IS NOT FALSE AND creator.signup IS NOT FALSE AS attributable
        FROM organization_user member JOIN organization o ON o.id = member."organizationId"
        JOIN "user" actor ON actor.id = member."userId"
@@ -163,13 +169,14 @@ export class AnalyticsConsentService {
     )
     if (!row) throw new ForbiddenException('Organization membership required')
     const recordingEnabled = row.usage && row.recordable
+    const reportsEnabled = row.usage && row.reportable
     return {
       ...preference(row),
       usage: row.usage,
       recordingEnabled,
-      reportsEnabled: row.usage && row.since !== null,
+      reportsEnabled,
       signupEnabled: row.usage && row.attributable,
-      enabledFrom: recordingEnabled && row.since ? row.since.toISOString() : null,
+      enabledFrom: recordingEnabled && reportsEnabled && row.since ? row.since.toISOString() : null,
     }
   }
 

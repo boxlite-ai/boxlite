@@ -255,7 +255,7 @@ Masked session recordings and unhandled browser errors need the **Session record
 
 This Console waits for the organization response to return a grant time in `enabledFrom` before starting combined capture.
 It loads the bundled posthog-js recorder and error capture and sends requests through the [API relay](../api/README.md#console-recordings-relay).
-The relay checks membership and requires separate current grants from both people for each feature.
+The relay checks membership and blocks each feature that either the member or creator declined.
 
 A recording keeps page layout and element attributes:
 
