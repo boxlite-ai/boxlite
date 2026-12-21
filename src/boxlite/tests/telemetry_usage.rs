@@ -130,7 +130,6 @@ fn detached_upload() {
     assert!(!state.exists());
     assert!(launch("cloud").status().unwrap().success());
     assert!(state.join("schedule.json").is_file());
-    assert!(state.join("first-Some(Python)").is_file());
     let first = receive(&listener, "503 Unavailable");
     assert_eq!(first["active_today"]["backend"], "cloud");
     assert_eq!(first["pending_days"], serde_json::json!([]));
@@ -143,6 +142,9 @@ fn detached_upload() {
     for worker in &mut workers {
         assert!(worker.wait().unwrap().success());
     }
+    let local = receive(&listener, "204 No Content");
+    assert_eq!(local["active_today"]["backend"], "local");
+    assert_eq!(local["installation_id"], first["installation_id"]);
     for _ in 32..100 {
         assert!(launch("python").status().unwrap().success());
     }
@@ -227,7 +229,7 @@ fn client_backend_matrix() {
         return;
     }
 
-    for (first, (_, initial_backend)) in BACKENDS.iter().enumerate() {
+    for first in 0..BACKENDS.len() {
         let (_tmp, root, listener, state) = package_client();
         let mut user = None;
         for (i, (_, name)) in CLIENTS.iter().enumerate() {
@@ -239,15 +241,20 @@ fn client_backend_matrix() {
                     .unwrap()
                     .success()
             );
-            let body = receive(&listener, "204 No Content");
-            let marker = &body["active_today"];
-            let expected_user = user.get_or_insert_with(|| body["installation_id"].clone());
-            assert!(expected_user.is_string());
-            assert_eq!(&body["installation_id"], expected_user);
-            assert_eq!(marker["backend"], *initial_backend);
-            assert_eq!(marker["sdk"].as_str().unwrap_or("cli"), *name);
-            assert_eq!(marker["source"], if *name == "cli" { "cli" } else { "sdk" });
-            assert_eq!(body["pending_days"], serde_json::json!([]));
+            for offset in 0..BACKENDS.len() {
+                let body = receive(&listener, "204 No Content");
+                let marker = &body["active_today"];
+                let expected_user = user.get_or_insert_with(|| body["installation_id"].clone());
+                assert!(expected_user.is_string());
+                assert_eq!(&body["installation_id"], expected_user);
+                assert_eq!(
+                    marker["backend"],
+                    BACKENDS[(first + offset) % BACKENDS.len()].1
+                );
+                assert_eq!(marker["sdk"].as_str().unwrap_or("cli"), *name);
+                assert_eq!(marker["source"], if *name == "cli" { "cli" } else { "sdk" });
+                assert_eq!(body["pending_days"], serde_json::json!([]));
+            }
         }
 
         advance_deadline(&state);

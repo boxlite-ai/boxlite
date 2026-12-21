@@ -1,4 +1,4 @@
-//! Per-client first use and a single shared periodic deadline. The parent
+//! First use per client and backend, with a shared periodic deadline. The parent
 //! registers work. Only the uploader consumes a slot, immediately before HTTP.
 use super::{
     counts::{Context, digest},
@@ -20,6 +20,18 @@ struct Slot {
     context: Context,
     destination: String,
     attempted: bool,
+}
+
+impl Context {
+    // CLI has no SDK. Versions and CI labels do not reset daily activity.
+    fn first_key(&self) -> (Option<crate::telemetry::Sdk>, super::Backend) {
+        (self.sdk, self.backend)
+    }
+
+    pub(super) fn first_lease(&self) -> String {
+        let (sdk, backend) = self.first_key();
+        format!("first-{sdk:?}-{backend:?}")
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,7 +78,11 @@ impl State {
 
 impl Schedule {
     pub fn register(&mut self, state: &State, endpoint: &str, context: &Context) -> io::Result<()> {
-        if self.slots.iter().any(|s| s.context.sdk == context.sdk) {
+        if self
+            .slots
+            .iter()
+            .any(|s| s.context.first_key() == context.first_key())
+        {
             return Ok(());
         }
         self.slots.push(Slot {
@@ -80,7 +96,9 @@ impl Schedule {
     pub fn unclaimed(&self, context: &Context, endpoint: &str) -> bool {
         let dest = digest(endpoint.as_bytes());
         self.slots.iter().any(|slot| {
-            !slot.attempted && slot.context.sdk == context.sdk && slot.destination == dest
+            !slot.attempted
+                && slot.context.first_key() == context.first_key()
+                && slot.destination == dest
         })
     }
 
@@ -116,7 +134,7 @@ impl Schedule {
                 let slot = self
                     .slots
                     .iter_mut()
-                    .find(|s| s.context.sdk == active.context.sdk)
+                    .find(|s| s.context.first_key() == active.context.first_key())
                     .ok_or_else(|| io::Error::other("unknown first use"))?;
                 slot.attempted = true;
             }
@@ -136,22 +154,24 @@ mod tests {
     use super::*;
     use crate::telemetry::{Sdk, usage::counts::Backend};
     #[test]
-    fn only_one_first_per_client_and_one_shared_timer() {
+    fn one_first_per_client_and_backend_and_one_shared_timer() {
         let tmp = tempfile::tempdir().unwrap();
         let state = State::acquire(&tmp.path().join("root")).unwrap();
         let now = DateTime::UNIX_EPOCH;
         for sdk in [Sdk::Cli, Sdk::Python, Sdk::Node, Sdk::C, Sdk::Go, Sdk::Rust] {
             let mut schedule = state.schedule(now, 6).unwrap();
-            for backend in [Backend::Local, Backend::Cloud] {
-                schedule
-                    .register(&state, "one", &Context::new(sdk, backend).unwrap())
-                    .unwrap();
+            for backend in [Backend::Local, Backend::SelfHosted, Backend::Cloud] {
+                let context = Context::new(sdk, backend).unwrap();
+                schedule.register(&state, "one", &context).unwrap();
+                assert!(schedule.unclaimed(&context, "one"));
+                assert!(schedule.due(now, "two").is_none());
+                assert!(matches!(
+                    schedule.claim(&state, now, "one").unwrap(),
+                    Some(Due::First(active)) if active.context == context
+                ));
+                schedule.register(&state, "one", &context).unwrap();
+                assert!(!schedule.unclaimed(&context, "one"));
             }
-            assert!(schedule.due(now, "two").is_none());
-            assert!(matches!(
-                schedule.claim(&state, now, "one").unwrap(),
-                Some(Due::First(_))
-            ));
             assert!(state.schedule(now, 6).unwrap().due(now, "one").is_none());
         }
         let later = now + Duration::hours(6);
