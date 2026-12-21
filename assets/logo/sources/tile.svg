@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-4 -4 24 24" role="img" aria-label="BoxLite">
-  <rect x="-4" y="-4" width="24" height="24" rx="5" fill="#000000"/>
+  <rect id="tile-background" x="-4" y="-4" width="24" height="24" rx="5" fill="#282B42"/>
   <g color="#00B0F2" fill="currentColor">
     <path d="M7.4 .4 Q8 .09 8.6 .4 L14.54 3.41 Q15.02 3.68 14.53 3.95 L8.59 6.91 Q8 7.23 7.41 6.91 L1.47 3.95 Q.98 3.68 1.46 3.41Z"/>
     <path fill="#083647" d="M1.5 5.52L8 8.82V15.36L1.83 11.92Q1.5 11.73 1.5 11.35Z"/>

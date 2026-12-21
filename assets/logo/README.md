@@ -28,12 +28,14 @@ A 32 px symbol needs 8 px around the artwork. Tabs, app tiles and navigation use
 | Placement | Artwork |
 | --- | --- |
 | Browser tabs and 16–23 px controls | The [frameless face](boxlite-favicon.svg) keeps the inner outline and eyes. Opaque panels separate the eyes from the tab strip. |
-| App tiles | The [frameless face on black](sources/tile.svg) has room for rounded masks. The touch icon is opaque. The plugin tile has transparent corners. |
+| App tiles | Place the [frameless face on dark indigo](sources/tile.svg) (`#282B42`). The touch icon is opaque to the edges. The plugin tile has transparent corners. |
 | Navigation from 24 px | Use the flat symbol or lockup. Allow for padding when sizing the canvas. The dashboard uses a 28 px canvas and crops the name in compact mode. |
 | Display from 72 px | Glass is optional. Fading rear edges and a faint reflection give the cube depth. The rear shading switches sides between themes to balance the light and dark faces. |
 
 Use deep cyan `#003A53` for eyes and lettering on light surfaces and cyan `#00B0F2` on dark surfaces. Use gray `#657F90` for the light theme’s frame.
-Keep the frame at 1 CSS pixel and the inner outline at 1.5 CSS pixels on framed drawings.
+
+On framed drawings, keep the host frame at 1 CSS pixel and Scout’s outline at 1.5 CSS pixels.
+The thinner frame keeps the focus on Scout’s eyes as the logo grows.
 
 ## Updating exports
 

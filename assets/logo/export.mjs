@@ -65,5 +65,8 @@ for (const [name, prefix, width, height] of [
 }
 
 const tile = source('sources/tile')
-write('apps/dashboard/public/apple-touch-icon.png', render(tile, 60, 60, 3, 'black'))
+// The home screen supplies its own mask. Square only the background, leaving the eyes rounded.
+const touchTile = tile.replace(/(<rect id="tile-background"[^>]*?) rx="[^"]+"/, '$1')
+if (touchTile === tile) throw new Error('Expected a rounded tile background')
+write('apps/dashboard/public/apple-touch-icon.png', render(touchTile, 60, 60, 3))
 write('plugins/boxlite/assets/boxlite-icon.png', render(tile, 32, 32, 16))
