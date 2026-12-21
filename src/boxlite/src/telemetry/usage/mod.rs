@@ -19,6 +19,7 @@ impl std::fmt::Debug for Usage {
 
 pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
     let state = state::State::acquire(&directory()?)?;
+    let _pause = state.pause_writers()?;
     state::save(&state.root.join("enabled.json"), &enabled)?;
     let pending = state.root.join("pending");
     if !enabled {
@@ -46,13 +47,12 @@ pub fn claim_notice(home: &Path) -> std::io::Result<bool> {
     if upload::allowed(home)?.is_none() {
         return Ok(false);
     }
-    let state = state::State::acquire(&directory()?)?;
+    let state = state::State::producer(&directory()?)?;
     let path = state.root.join("notice.json");
     if state::read::<u8>(&path)? == Some(4) {
         return Ok(false);
     }
-    state::save(&path, &4)?;
-    Ok(true)
+    state::publish(&path, b"4")
 }
 
 use super::Sdk;
@@ -71,6 +71,7 @@ struct Origin {
     context: Context,
     namespace: String,
     timer: std::sync::OnceLock<()>,
+    series: std::sync::Mutex<Option<record::Series>>,
     #[cfg(test)]
     root: PathBuf,
 }
@@ -97,6 +98,7 @@ impl Usage {
         Self(Context::new(sdk, backend).map(|context| {
             Arc::new(Origin {
                 timer: Default::default(),
+                series: Default::default(),
                 #[cfg(test)]
                 root: home.join("test-state"),
                 context,

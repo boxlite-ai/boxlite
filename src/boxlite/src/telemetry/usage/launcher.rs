@@ -31,22 +31,28 @@ fn client_image() -> Option<PathBuf> {
 }
 
 fn executable() -> Option<PathBuf> {
-    let mut dirs = Vec::new();
-    #[cfg(feature = "embedded-runtime")]
-    if let Some(runtime) = crate::runtime::embedded::EmbeddedRuntime::get() {
-        dirs.push(runtime.dir().to_owned());
-    }
+    // A separately packaged helper avoids unpacking a full VM runtime
+    // just to upload usage from a remote client.
     if let Some(lib) = client_image()
         && let Some(dir) = lib.parent()
         && trusted(dir)
     {
-        dirs.push(dir.to_owned());
-        dirs.push(dir.join("runtime"));
+        for dir in [dir.to_owned(), dir.join("runtime")] {
+            let path = dir.join(NAME);
+            if trusted(&dir) && trusted(&path) && path.is_file() {
+                return Some(path);
+            }
+        }
     }
-    dirs.into_iter()
-        .filter(|d| trusted(d))
-        .map(|d| d.join(NAME))
-        .find(|p| trusted(p) && p.is_file())
+    #[cfg(feature = "embedded-runtime")]
+    if let Some(runtime) = crate::runtime::embedded::EmbeddedRuntime::get() {
+        let dir = runtime.dir();
+        let path = dir.join(NAME);
+        if trusted(dir) && trusted(&path) && path.is_file() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 pub(super) fn launch(home: &Path) -> io::Result<()> {

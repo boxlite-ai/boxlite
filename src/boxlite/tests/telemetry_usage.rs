@@ -306,3 +306,37 @@ fn client_backend_matrix() {
         assert!(listener.accept().is_err());
     }
 }
+
+#[test]
+fn recording_does_not_wait_for_the_uploaders_state_lock() {
+    let (_tmp, root, listener, state) = package_client();
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = fs::File::create(state.join("state.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(
+        child(&root, &listener, "detached_upload")
+            .env("BOXLITE_TEST_USAGE_CHILD", "python")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let recorded = state.join("pending").exists();
+    lock.unlock().unwrap();
+    assert!(
+        recorded,
+        "the producer dropped its count behind an uploader"
+    );
+    let body = receive(&listener, "204 No Content");
+    assert_eq!(body["active_today"]["sdk"], "python");
+    advance_deadline(&state);
+    assert!(
+        child(&root, &listener, "detached_upload")
+            .env("BOXLITE_TEST_USAGE_CHILD", "python")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let body = receive(&listener, "204 No Content");
+    assert_eq!(body["pending_days"][0]["counts"]["execution.start"], 2);
+}

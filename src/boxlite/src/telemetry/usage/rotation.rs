@@ -1,5 +1,5 @@
-//! Date selection happens on every write. Under the same lock, the sender
-//! swaps active journals out by rename, so later appends survive a slow POST.
+//! The sender swaps active journals under the journal lock, so later
+//! appends survive a slow POST. Counters remain writable during snapshots.
 use super::{
     counts::{Snapshot, digest},
     state::{self, State},
@@ -72,6 +72,8 @@ impl State {
                 let active = dir.join("active.jsonl");
                 let frozen = dir.join("sealed.jsonl");
                 if !frozen.try_exists()? && active.try_exists()? {
+                    let journal = state::open_private(&active)?;
+                    journal.lock()?;
                     fs::rename(active, &frozen)?;
                 }
                 if frozen.try_exists()? {
