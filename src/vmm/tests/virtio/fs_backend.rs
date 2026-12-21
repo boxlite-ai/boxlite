@@ -1930,7 +1930,7 @@ fn registers_and_removes_exports_at_runtime() {
 }
 
 #[test]
-fn rejects_duplicate_names_and_mutations_after_destroy() {
+fn rejects_duplicate_names_and_mutations_after_close() {
     let dir = Directory::new();
     let fs = dir.backend();
     error(
@@ -1942,9 +1942,27 @@ fn rejects_duplicate_names_and_mutations_after_destroy() {
         libc::EEXIST,
     );
     fs.destroy();
+    fs.register(Share {
+        name: "fresh".into(),
+        path: dir.0.clone(),
+        read_only: false,
+    })
+    .unwrap();
+    fs.remove("fresh").unwrap();
+    fs.close();
     error(
         fs.register(Share {
-            name: "fresh".into(),
+            name: "after-close".into(),
+            path: dir.0.clone(),
+            read_only: false,
+        }),
+        libc::ENODEV,
+    );
+    error(fs.remove("rw"), libc::ENODEV);
+    fs.init(FsOptions::empty()).unwrap();
+    error(
+        fs.register(Share {
+            name: "after-reinit".into(),
             path: dir.0.clone(),
             read_only: false,
         }),
@@ -2518,4 +2536,64 @@ fn aggregate_registry_teardown_is_scoped_to_the_registered_filesystem() {
     drop(filesystem);
     error(lookup_aggregate(tag), libc::ENODEV);
     assert_eq!(fds_into(&dir.0), 0);
+}
+
+#[test]
+fn fs_device_reset_keeps_aggregate_accepting_register_fd_before_init() {
+    use crate::virtio::VirtioDevice;
+
+    let dir = Directory::new();
+    fs::write(dir.0.join("data"), b"payload").unwrap();
+    let tag = "aggregate-reset-before-init";
+    let mut device = crate::virtio::fs::device::Fs::new(tag, Vec::new()).unwrap();
+    insert_aggregate(tag, device.filesystem());
+    let cached = lookup_aggregate(tag).unwrap();
+
+    // Guest kernel probe resets the virtio-fs device before FUSE_INIT.
+    device.reset().unwrap();
+
+    let root = cached
+        .register_fd("shared".into(), File::open(&dir.0).unwrap(), false)
+        .unwrap();
+    cached.init(FsOptions::empty()).unwrap();
+    assert_eq!(lookup(&cached, 1, c"shared"), root);
+    let entry = cached.lookup(ctx(), root, c"data").unwrap();
+    let handle = open(&cached, entry.inode, libc::O_RDONLY);
+    assert_eq!(read(&cached, entry.inode, handle).unwrap(), b"payload");
+    cached
+        .release(ctx(), entry.inode, 0, handle, false, false, None)
+        .unwrap();
+    cached.remove("shared").unwrap();
+
+    drop(device);
+    error(lookup_aggregate(tag), libc::ENODEV);
+    error(
+        cached.register_fd("after-drop".into(), File::open(&dir.0).unwrap(), false),
+        libc::ENODEV,
+    );
+    error(cached.remove("after-drop"), libc::ENODEV);
+}
+
+#[test]
+fn server_reset_keeps_aggregate_accepting_register_fd_before_reinit() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("data"), b"payload").unwrap();
+    let server =
+        crate::virtio::fs::server::Server::new(AggregateFs::new(teardown_share(&dir.0)).unwrap());
+    let fs = server.filesystem();
+
+    server.reset();
+
+    let late = fs
+        .register_fd("late".into(), File::open(&dir.0).unwrap(), false)
+        .unwrap();
+    fs.init(FsOptions::empty()).unwrap();
+    assert_eq!(lookup(&fs, 1, c"late"), late);
+    let seed = lookup(&fs, 1, c"seed");
+    let entry = fs.lookup(ctx(), seed, c"data").unwrap();
+    let handle = open(&fs, entry.inode, libc::O_RDONLY);
+    assert_eq!(read(&fs, entry.inode, handle).unwrap(), b"payload");
+    fs.release(ctx(), entry.inode, 0, handle, false, false, None)
+        .unwrap();
+    fs.remove("late").unwrap();
 }

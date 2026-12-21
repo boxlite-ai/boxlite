@@ -97,7 +97,7 @@ impl Drop for Fs {
         // Unpublish only this device's registration, then close its session
         // even when a control operation still holds a filesystem reference.
         super::remove_aggregate(self.tag(), &self.server.filesystem());
-        self.server.reset();
+        self.server.filesystem().close();
     }
 }
 
