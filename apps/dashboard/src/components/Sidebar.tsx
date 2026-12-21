@@ -389,7 +389,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       <span className="inline-flex size-[18px] shrink-0 items-center justify-center">
         <NavigationIcon name={item.icon} selected={isActive(item.path)} className="size-4" />
       </span>
-      <span className="truncate">{item.label}</span>
+      <span className="truncate" data-replay-label={item.label}>
+        {item.label}
+      </span>
     </Link>
   ))
   const managementButton = (
@@ -414,7 +416,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       <NavigationIcon name="management" selected={managementActive && !(showLabels && managementOpen)} />
       {showLabels && (
         <>
-          <span>Management</span>
+          <span data-replay-label="Management">Management</span>
           <ChevronDown
             className={cn('ml-auto size-3.5 shrink-0', !managementOpen && '-rotate-90')}
             aria-hidden="true"
@@ -652,7 +654,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                                     className="size-4"
                                   />
                                 </span>
-                                <span className="truncate">{child.label}</span>
+                                <span className="truncate" data-replay-label={child.label}>
+                                  {child.label}
+                                </span>
                               </Link>
                             ))}
                           </nav>
@@ -689,7 +693,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                               )}
                             >
                               <NavigationIcon name={item.icon} selected={selected} />
-                              <span className={showLabels ? 'truncate' : 'sr-only'}>{item.label}</span>
+                              <span className={showLabels ? 'truncate' : 'sr-only'} data-replay-label={item.label}>
+                                {item.label}
+                              </span>
                             </Link>
                           </TooltipTrigger>
                           {!showLabels && (
@@ -738,7 +744,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                                   className="size-4"
                                 />
                               </span>
-                              <span className="truncate">{child.label}</span>
+                              <span className="truncate" data-replay-label={child.label}>
+                                {child.label}
+                              </span>
                             </Link>
                           ))}
                         </div>
@@ -814,7 +822,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
             )}
           >
             <KeyRound className="size-[18px]" aria-hidden="true" />
-            <span className="hidden sm:inline">API Keys</span>
+            <span className="hidden sm:inline" data-replay-label="API Keys">
+              API Keys
+            </span>
           </Link>
 
           {/* Account actions and theme */}
@@ -895,7 +905,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                       {item.children && <DropdownMenuLabel>{item.label}</DropdownMenuLabel>}
                       {(item.children ?? [item]).map((child) => (
                         <DropdownMenuItem key={child.path} asChild className="cursor-pointer">
-                          <Link to={child.path}>{child.label}</Link>
+                          <Link to={child.path} data-replay-label={child.label}>
+                            {child.label}
+                          </Link>
                         </DropdownMenuItem>
                       ))}
                     </Fragment>

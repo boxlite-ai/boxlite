@@ -47,8 +47,7 @@ export const PostHogProviderWrapper: FC<PostHogProviderWrapperProps> = ({ childr
         disable_web_experiments: true,
         save_referrer: false,
         store_google: false,
-        // Flags use this client. Console events use a separate HTTP sender; recordings and
-        // exceptions start only after a verified grant (useConsoleRecording).
+        // useConsoleRecording enables replay and error reports after checking scoped preferences.
         before_send: beforeSend,
       }}
     >

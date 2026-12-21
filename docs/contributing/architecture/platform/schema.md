@@ -32,6 +32,24 @@ uses a private SQLite store for the same controller records. The Go services —
 imports an ORM, `database/sql`, or an embedded store. Runner state reaches the
 control plane through `runner` telemetry columns, `job` results and CPU incident reports.
 
+## Console analytics preferences
+
+`product_analytics_consent.user_id` is the primary key and references `user.id` with cascading deletion.
+Without a row, usage, recording, error reports and signup attribution default to on. Defaults do not create an explicit grant.
+
+| Column | Meaning |
+| --- | --- |
+| `recording` | True by default. False blocks replay alone. |
+| `reports` | True by default. False blocks browser error reports alone. |
+| `signup` | True by default. False blocks signup attribution alone. |
+| `allowed` | False blocks all analytics. True at the current version records an explicit reporting grant for older clients. Null applies the switches without an explicit grant. |
+| `notice_version` | The `analytics_null_notice` check requires zero for null decisions so older version-based readers cannot infer a grant. |
+| `decided_at` | Decision timestamp. Repeating an active grant preserves its start time. |
+| `signup_claimed` | A successful signup claim sets this flag. Preference changes preserve it. |
+
+The [recording migration](../../../../apps/api/src/migrations/pre-deploy/1797800000000-add-recording-preference-migration.ts) refuses rollback when the combined schema cannot represent a saved choice.
+See the [API rollout instructions](../../../../apps/api/README.md#console-recordings-relay) before deploying or rolling back.
+
 ## Experimental CI authorization state
 
 The SQL-owned tables below are created by

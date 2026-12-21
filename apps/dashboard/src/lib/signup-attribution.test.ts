@@ -20,7 +20,14 @@ function visit(path: string) {
   captureSignupEntry()
 }
 
-it('keeps a tagged signup across login and refresh until delayed consent', () => {
+it('ignores credential-shaped signup sources and campaign labels', () => {
+  visit('/?utm_source=blk_live_secret&ref=docs&utm_campaign=blt_private')
+  const entry = takeSignupSource('user', true)
+  expect(entry?.source).toBe('docs')
+  expect(entry?.campaign).toBeUndefined()
+})
+
+it('keeps a tagged signup across login and refresh until the preference loads', () => {
   visit('/?utm_source=X&utm_content=readme&gclid=secret&plan=starter#bl_referrer=t.co')
   expect(location.search).toBe('?plan=starter')
   expect(location.hash).toBe('')
@@ -54,7 +61,7 @@ it('drops expired evidence, a refused grant, and a candidate bound to a differen
   expect(takeSignupSource('b', true)).toBeUndefined()
 })
 
-it('keeps only the direct browser referrer hostname until saved consent', () => {
+it('keeps only the direct browser referrer hostname until the preference loads', () => {
   const referrer = vi.spyOn(document, 'referrer', 'get').mockReturnValue('https://x.com/post/123?click=private')
   visit('/dashboard/boxes')
   expect(takeSignupSource('user', null)).toBeUndefined()

@@ -99,8 +99,7 @@ export class AnalyticsService implements OnApplicationShutdown {
             properties: { ...event.properties, environment: this.configService.get('posthog.environment') },
           }),
         onSkip,
-        // Signup attribution keeps requiring a grant; see claimSignupOrganization.
-        event.event === signupAttributionEvent ? 'granted' : 'product',
+        event.event === signupAttributionEvent ? 'signup' : 'product',
       )
       .catch(() => this.logger.warn('PostHog analytics capture failed'))
     this.pending.add(delivery)
