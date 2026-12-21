@@ -84,6 +84,7 @@ impl Usage {
     pub(crate) fn download(
         self,
         mut stream: boxlite_shared::BoxByteStream,
+        keys: Vec<&'static str>,
     ) -> boxlite_shared::BoxByteStream {
         use std::task::Poll;
         let mut clean = true;
@@ -93,7 +94,7 @@ impl Usage {
                 Poll::Ready(Some(Err(_))) => clean = false,
                 Poll::Ready(None) if clean => {
                     clean = false;
-                    self.count(&["file.download", "opt.copy.stream"]);
+                    self.count(&keys);
                 }
                 _ => {}
             }
@@ -204,19 +205,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let usage = Usage::test(tmp.path(), Sdk::Go);
         let stream = || Box::pin(futures::stream::iter([Ok(vec![1u8])]));
-        let mut cancelled = usage.clone().download(stream());
+        let mut cancelled = usage.clone().download(stream(), vec!["file.download"]);
         assert!(cancelled.next().await.unwrap().is_ok());
         drop(cancelled);
-        let mut failed =
-            usage
-                .clone()
-                .download(Box::pin(futures::stream::iter([Err(io::Error::other(
-                    "cancelled",
-                ))])));
+        let mut failed = usage.clone().download(
+            Box::pin(futures::stream::iter([Err(io::Error::other("cancelled"))])),
+            vec!["file.download"],
+        );
         assert!(failed.next().await.unwrap().is_err());
         assert!(failed.next().await.is_none());
         assert!(!tmp.path().join("test-state").exists());
-        let mut valid = usage.download(stream());
+        let mut valid = usage.download(stream(), vec!["file.download"]);
         assert!(valid.next().await.unwrap().is_ok());
         assert!(valid.next().await.is_none());
         assert!(valid.next().await.is_none());

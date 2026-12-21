@@ -139,7 +139,15 @@ impl DomainHandle {
         self.backend
             .bind_domain(&domain, target)
             .await
-            .inspect(|_| self.usage.count(&["domain.bind"]))
+            .inspect(|_| {
+                self.usage.count(&[
+                    "domain.bind",
+                    match target {
+                        DomainTarget::Box { .. } => "opt.domain.box",
+                        DomainTarget::App { .. } => "opt.domain.app",
+                    },
+                ])
+            })
     }
 
     /// Stop routing a full hostname, keeping it for the organization. Safe to repeat

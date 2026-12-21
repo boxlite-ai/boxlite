@@ -403,8 +403,14 @@ impl BoxliteRuntime {
     ) -> BoxliteResult<LiteBox> {
         // Reject incompatible option combinations at the create boundary (fail
         // here, not at start), uniformly for the local and REST backends.
+        let options = options.into_entries();
+        let keys = crate::telemetry::usage::options::create(
+            &options,
+            name.is_some(),
+            !self.usage.remote(),
+        );
         let result = match options.sanitize_create() {
-            Ok(()) => self.backend.create(options.into_entries(), name).await,
+            Ok(()) => self.backend.create(options, name).await,
             Err(error) => Err(error),
         };
         if let Some(telemetry) = self.backend.telemetry() {
@@ -416,7 +422,7 @@ impl BoxliteRuntime {
             );
         }
         result.map(|bx| {
-            self.usage.count(&["box.create"]);
+            self.usage.count(&keys);
             if self.usage.remote() {
                 self.usage.trace(Kind::Create, bx.id(), true, None);
             }
@@ -448,12 +454,14 @@ impl BoxliteRuntime {
         options: CreateBoxOptions<impl Into<SecretBindings>>,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
+        let options = options.into_entries();
+        let keys = crate::telemetry::usage::options::create(
+            &options,
+            name.is_some(),
+            !self.usage.remote(),
+        );
         let result = match options.sanitize_create() {
-            Ok(()) => {
-                self.backend
-                    .get_or_create(options.into_entries(), name)
-                    .await
-            }
+            Ok(()) => self.backend.get_or_create(options, name).await,
             Err(error) => Err(error),
         };
         if let Some(telemetry) = self.backend.telemetry() {
@@ -465,7 +473,7 @@ impl BoxliteRuntime {
         }
         result.map(|(bx, created)| {
             self.usage
-                .count(&[if created { "box.create" } else { "box.reuse" }]);
+                .count(if created { &keys } else { &["box.reuse"] });
             if created && self.usage.remote() {
                 self.usage.trace(Kind::Create, bx.id(), true, None);
             }
