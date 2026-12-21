@@ -435,7 +435,7 @@ impl BoxState {
             started_at: None,
             resolved_image: None,
             pending_memory_restore: false,
-            rootfs_initialized: None,
+            rootfs_initialized: Some(false),
         }
     }
 

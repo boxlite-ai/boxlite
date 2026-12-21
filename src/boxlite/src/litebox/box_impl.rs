@@ -90,6 +90,11 @@ pub(crate) struct LiveState {
     /// Host access to this box's shim generation: stop, metrics and device control.
     pub(super) vm: VmHandle,
     pub(super) guest_session: GuestSession,
+    #[allow(
+        dead_code,
+        reason = "read by restore commit and full checkpoint capture"
+    )]
+    pub(super) checkpoint_disks: std::sync::OnceLock<Arc<super::checkpoint::RunningDisks>>,
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
@@ -143,6 +148,7 @@ impl LiveState {
         Self {
             vm,
             guest_session,
+            checkpoint_disks: std::sync::OnceLock::new(),
             network: network.map(Arc::from),
             published_ports,
             metrics,
@@ -1995,6 +2001,9 @@ impl BoxImpl {
                     "Box is running but has no PID".to_string(),
                 ));
             }
+            // Refuse offline quiesce while a memory checkpoint restore is
+            // pending, the box is paused, or a non-Running box still has a live shim.
+            self.ensure_disk_mutable()?;
             // Not running — execute directly, no quiesce needed.
             return fut.await;
         };

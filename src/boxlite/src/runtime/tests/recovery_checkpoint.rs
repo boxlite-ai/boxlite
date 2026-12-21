@@ -50,7 +50,15 @@ fn pending_memory_restore_and_rootfs_initialized_serde_roundtrip() {
     let default_state = BoxState::new();
     let json = serde_json::to_value(&default_state).unwrap();
     assert!(json.get("pending_memory_restore").is_none());
-    assert!(json.get("rootfs_initialized").is_none());
+    assert_eq!(
+        json.get("rootfs_initialized"),
+        Some(&serde_json::json!(false))
+    );
+
+    let mut legacy = BoxState::new();
+    legacy.rootfs_initialized = None;
+    let legacy_json = serde_json::to_value(&legacy).unwrap();
+    assert!(legacy_json.get("rootfs_initialized").is_none());
 
     let mut active = BoxState::new();
     active.pending_memory_restore = true;

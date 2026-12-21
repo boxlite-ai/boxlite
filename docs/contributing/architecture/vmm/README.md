@@ -1190,7 +1190,14 @@ and the shim controller:
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<CheckpointFiles>` (`#[serde(default)]`)
   carries optional saved `state` and `memory` file paths from the host launcher
-  into `boxlite-shim` via `build_serializable_config()`. `ShimController::start()`
+  into `boxlite-shim` via `build_serializable_config()`.
+- **Restore delivery:** `VmHandle::start_restore()` accepts a synchronous
+  `BeforeWrite` callback executed after child spawn and `shim.pid` creation but
+  before the first config byte is written to stdin. `ShimController` accepts
+  `checkpoint_restore` only for a direct, unjailed child with a supplied permit
+  (`permit.is_none() || jailer_enabled` fails closed with
+  `BoxliteError::Unsupported`). If the permit returns an error, `ChildGuard`
+  kills and reaps the child before any config is delivered. `ShimController::start()`
   enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
   before spawning the shim so unsupported/unenabled engines fail closed with
   `BoxliteError::Unsupported`, and engines without checkpoint restore reject

@@ -192,7 +192,6 @@ impl BoxStore {
     /// Temporarily raises SQLite `PRAGMA synchronous=FULL` (restored to `NORMAL`
     /// on drop) and runs inside an `IMMEDIATE` transaction so power loss cannot
     /// roll back consumption and concurrent starts cannot consume twice.
-    #[allow(dead_code, reason = "called by VmmSpawnTask in checkpoint restore PR")]
     pub fn consume_memory_restore(&self, box_id: &str, shim_pid: u32) -> BoxliteResult<BoxState> {
         struct SyncFullGuard<'a>(parking_lot::MutexGuard<'a, rusqlite::Connection>);
         impl Drop for SyncFullGuard<'_> {
@@ -360,6 +359,39 @@ impl BoxStore {
         }
         Ok(())
     }
+
+    /// Mark a box's container rootfs disk as initialized without touching
+    /// lifecycle columns (`status`, `pid`) or unrelated state fields.
+    ///
+    /// When `resolved_image` is `Some`, persists it in the same atomic SQL
+    /// update so a crash after disk publish cannot leave an initialized disk
+    /// without its matching image digest.
+    pub fn mark_rootfs_initialized(
+        &self,
+        box_id: &str,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        let changed = match resolved_image {
+            Some(img) => {
+                let image_json = serde_json::to_string(img).map_err(|e| {
+                    BoxliteError::Database(format!("Failed to serialize resolved_image: {e}"))
+                })?;
+                db_err!(self.db.conn().execute(
+                    "UPDATE box_state SET json = json_set(json, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?1)) WHERE id = ?2",
+                    params![image_json, box_id],
+                ))?
+            }
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.rootfs_initialized', json('true')) WHERE id = ?1",
+                params![box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Save a completed resize target in box state.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn update_disk_size(&self, box_id: &str, disk_size_gb: u64) -> BoxliteResult<()> {
@@ -1862,5 +1894,90 @@ mod tests {
         assert_eq!(retried.pid, Some(1001));
         assert_eq!(retried.rootfs_initialized, Some(true));
         assert_eq!(sync_mode(), 1);
+    }
+
+    #[test]
+    fn test_mark_rootfs_initialized_preserves_concurrent_lifecycle_columns() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let mut state = BoxState::new();
+        assert_eq!(state.rootfs_initialized, Some(false));
+        assert_eq!(state.resolved_image, None);
+        store.save(&config, &state).unwrap();
+
+        // Missing box returns NotFound.
+        assert!(matches!(
+            store.mark_rootfs_initialized("missing", None),
+            Err(BoxliteError::NotFound(_))
+        ));
+
+        // Simulate CleanupGuard concurrently writing Failed + pid=None + error_reason.
+        state.mark_failed("concurrent init failure");
+        state.set_pid(None);
+        store.update_state(config.id.as_str(), &state).unwrap();
+
+        let img = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        store
+            .mark_rootfs_initialized(config.id.as_str(), Some(&img))
+            .unwrap();
+
+        let loaded = store.load_state(config.id.as_str()).unwrap().unwrap();
+        assert_eq!(loaded.status, BoxStatus::Failed);
+        assert_eq!(loaded.pid, None);
+        assert_eq!(
+            loaded.error_reason.as_deref(),
+            Some("concurrent init failure")
+        );
+        assert_eq!(loaded.rootfs_initialized, Some(true));
+        assert_eq!(loaded.resolved_image, Some(img.clone()));
+
+        // Calling with None preserves existing resolved_image and lifecycle columns.
+        store
+            .mark_rootfs_initialized(config.id.as_str(), None)
+            .unwrap();
+        let loaded_again = store.load_state(config.id.as_str()).unwrap().unwrap();
+        assert_eq!(loaded_again.status, BoxStatus::Failed);
+        assert_eq!(loaded_again.pid, None);
+        assert_eq!(loaded_again.rootfs_initialized, Some(true));
+        assert_eq!(loaded_again.resolved_image, Some(img));
+
+        // Verify SQLite status/pid columns directly remained untouched.
+        let (col_status, col_pid): (String, Option<u32>) = store
+            .db
+            .conn()
+            .query_row(
+                "SELECT status, pid FROM box_state WHERE id = ?1",
+                params![config.id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(col_status, BoxStatus::Failed.as_str());
+        assert_eq!(col_pid, None);
+
+        // Also ensure a non-null pid column is not cleared.
+        let config2 = create_test_config(TEST_ID_2);
+        let mut running = BoxState::new();
+        running.set_status(BoxStatus::Running);
+        running.set_pid(Some(4242));
+        store.save(&config2, &running).unwrap();
+        store
+            .mark_rootfs_initialized(config2.id.as_str(), None)
+            .unwrap();
+        let (col_status2, col_pid2): (String, Option<u32>) = store
+            .db
+            .conn()
+            .query_row(
+                "SELECT status, pid FROM box_state WHERE id = ?1",
+                params![config2.id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(col_status2, BoxStatus::Running.as_str());
+        assert_eq!(col_pid2, Some(4242));
     }
 }
