@@ -129,14 +129,58 @@ func checkpointMemorySizeBytes(memory json.RawMessage) (*int64, error) {
 	return size, nil
 }
 
+func validateFullCheckpointDualFiles(memory json.RawMessage) error {
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal(memory, &metadata); err != nil {
+		return fmt.Errorf("invalid checkpoint manifest memory_checkpoint: %w", err)
+	}
+	var stateSize *int64
+	if raw := metadata["state_size_bytes"]; len(raw) != 0 {
+		if err := json.Unmarshal(raw, &stateSize); err != nil {
+			return fmt.Errorf("invalid checkpoint manifest memory_checkpoint.state_size_bytes: %w", err)
+		}
+	}
+	if stateSize == nil || *stateSize <= 0 {
+		return fmt.Errorf("checkpoint manifest requires a positive memory_checkpoint.state_size_bytes")
+	}
+	var stateChecksum string
+	if raw := metadata["state_checksum"]; len(raw) != 0 {
+		if err := json.Unmarshal(raw, &stateChecksum); err != nil {
+			return fmt.Errorf("invalid checkpoint manifest memory_checkpoint.state_checksum: %w", err)
+		}
+	}
+	if !strings.HasPrefix(stateChecksum, "sha256:") || len(stateChecksum) == len("sha256:") {
+		return fmt.Errorf("checkpoint manifest requires memory_checkpoint.state_checksum with sha256: prefix")
+	}
+	var memoryChecksum string
+	if raw := metadata["memory_checksum"]; len(raw) != 0 {
+		if err := json.Unmarshal(raw, &memoryChecksum); err != nil {
+			return fmt.Errorf("invalid checkpoint manifest memory_checkpoint.memory_checksum: %w", err)
+		}
+	}
+	if !strings.HasPrefix(memoryChecksum, "sparse-sha256:") || len(memoryChecksum) == len("sparse-sha256:") {
+		return fmt.Errorf("checkpoint manifest requires memory_checkpoint.memory_checksum with sparse-sha256: prefix")
+	}
+	return nil
+}
+
 func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) error {
 	var manifest map[string]json.RawMessage
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return err
 	}
+	var format string
+	if raw, ok := manifest["format"]; ok {
+		if err := json.Unmarshal(raw, &format); err != nil {
+			return fmt.Errorf("invalid checkpoint manifest format: %w", err)
+		}
+	}
 	memory := manifest["memory_checkpoint"]
 	switch artifact.NormalizedKind() {
 	case checkpoint.KindDisk:
+		if format == "full" {
+			return fmt.Errorf("disk checkpoint manifest must not use format %q", format)
+		}
 		if len(memory) != 0 && !bytes.Equal(memory, []byte("null")) {
 			return fmt.Errorf("disk checkpoint manifest must not contain a non-null memory_checkpoint")
 		}
@@ -146,13 +190,28 @@ func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) e
 				return fmt.Errorf("invalid checkpoint manifest version: %w", err)
 			}
 		}
-		// Match MEMORY_CHECKPOINT_ARCHIVE_VERSION in the native importer.
+		// Reject legacy version-8 draft manifests as disk checkpoints.
 		if version == 8 {
 			return fmt.Errorf("disk checkpoint manifest must not use memory checkpoint archive version %d", version)
 		}
 	case checkpoint.KindFull:
+		if format != "full" {
+			return fmt.Errorf("full checkpoint manifest requires format \"full\"")
+		}
+		var formatVersion uint32
+		if raw, ok := manifest["format_version"]; ok {
+			if err := json.Unmarshal(raw, &formatVersion); err != nil {
+				return fmt.Errorf("invalid checkpoint manifest format_version: %w", err)
+			}
+		}
+		if formatVersion < 1 {
+			return fmt.Errorf("full checkpoint manifest requires format_version >= 1")
+		}
 		size, err := checkpointMemorySizeBytes(memory)
 		if err != nil {
+			return err
+		}
+		if err := validateFullCheckpointDualFiles(memory); err != nil {
 			return err
 		}
 		if artifact.MemorySizeBytes == nil {

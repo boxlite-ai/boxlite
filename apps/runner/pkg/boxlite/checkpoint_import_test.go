@@ -68,19 +68,19 @@ func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
 }
 
 func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
-	const memory = `{"memory_size_bytes":4096,"directory":"memory"}`
+	const memory = `{"memory_size_bytes":4096,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":256,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest"}`
 	for _, compressed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "tar", true: "zstd"}[compressed], func(t *testing.T) {
 			var original bytes.Buffer
 			writer := tar.NewWriter(&original)
-			manifest := []byte(`{"version":8,"image":"alpine:old","box_options":{"env":[],"rootfs":{"Image":"alpine:old"}},"memory_checkpoint":` + memory + `}`)
+			manifest := []byte(`{"format":"full","format_version":1,"image":"alpine:old","box_options":{"env":[],"rootfs":{"Image":"alpine:old"}},"memory_checkpoint":` + memory + `}`)
 			if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := writer.Write(manifest); err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"disk.qcow2", "memory/vm-memory"} {
+			for _, name := range []string{"disk.qcow2", "state", "memory", "guest-rootfs.ext4"} {
 				if err := writer.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(name))}); err != nil {
 					t.Fatal(err)
 				}
@@ -132,8 +132,8 @@ func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
 			if err := json.NewDecoder(reader).Decode(&adaptedManifest); err != nil {
 				t.Fatal(err)
 			}
-			if string(adaptedManifest["version"]) != "8" || string(adaptedManifest["memory_checkpoint"]) != memory {
-				t.Fatalf("adapted manifest lost version or memory metadata: %v", adaptedManifest)
+			if string(adaptedManifest["format"]) != `"full"` || string(adaptedManifest["format_version"]) != "1" || string(adaptedManifest["memory_checkpoint"]) != memory {
+				t.Fatalf("adapted manifest lost format or memory metadata: %v", adaptedManifest)
 			}
 			if _, err := file.Seek(512+(header.Size+511)/512*512, io.SeekStart); err != nil {
 				t.Fatal(err)
@@ -155,8 +155,9 @@ func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
 
 func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 	const (
-		zeroMemory = `,"memory_checkpoint":{"memory_size_bytes":0}`
-		fullMemory = `,"memory_checkpoint":{"memory_size_bytes":4096}`
+		fullFormat = `,"format":"full","format_version":1`
+		zeroMemory = fullFormat + `,"memory_checkpoint":{"memory_size_bytes":0,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`
+		fullMemory = fullFormat + `,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`
 		nullMemory = `,"memory_checkpoint": null`
 		version8   = `,"version":8`
 	)
@@ -168,18 +169,31 @@ func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 	}{
 		{"legacy disk", "", "", nil, ""},
 		{"explicit disk with null memory", nullMemory, checkpoint.KindDisk, nil, ""},
+		{"disk with full format", `,"format":"full","format_version":1`, checkpoint.KindDisk, nil, `disk checkpoint manifest must not use format "full"`},
+		{"disk with invalid format type", `,"format":123`, checkpoint.KindDisk, nil, "invalid checkpoint manifest format"},
 		{"disk with invalid version", `,"version":"8"`, checkpoint.KindDisk, nil, "invalid checkpoint manifest version"},
 		{"v8 without memory declared legacy disk", version8, "", nil, "disk checkpoint manifest must not use memory checkpoint archive version 8"},
 		{"v8 without memory declared explicit disk", version8, checkpoint.KindDisk, nil, "disk checkpoint manifest must not use memory checkpoint archive version 8"},
 		{"full with zero size", zeroMemory, checkpoint.KindFull, &zero, ""},
 		{"full with positive size", fullMemory, checkpoint.KindFull, &full, ""},
-		{"disk declared full", "", checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
-		{"null memory declared full", nullMemory, checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
-		{"full declared legacy disk", fullMemory, "", nil, "disk checkpoint manifest must not contain a non-null memory_checkpoint"},
-		{"full declared explicit disk", zeroMemory, checkpoint.KindDisk, nil, "disk checkpoint manifest must not contain a non-null memory_checkpoint"},
+		{"full missing format", `,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, `full checkpoint manifest requires format "full"`},
+		{"full with legacy v8", version8 + `,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, `full checkpoint manifest requires format "full"`},
+		{"full missing format_version", `,"format":"full","memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, "full checkpoint manifest requires format_version >= 1"},
+		{"full zero format_version", `,"format":"full","format_version":0,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, "full checkpoint manifest requires format_version >= 1"},
+		{"full invalid format_version", `,"format":"full","format_version":"1","memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, "invalid checkpoint manifest format_version"},
+		{"full missing state_size_bytes", fullFormat + `,"memory_checkpoint":{"memory_size_bytes":4096,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, "positive memory_checkpoint.state_size_bytes"},
+		{"full zero state_size_bytes", fullFormat + `,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":0,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, "positive memory_checkpoint.state_size_bytes"},
+		{"full bad state_checksum prefix", fullFormat + `,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sparse-sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, "state_checksum with sha256: prefix"},
+		{"full empty state_checksum digest", fullFormat + `,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &full, "state_checksum with sha256: prefix"},
+		{"full bad memory_checksum prefix", fullFormat + `,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sha256:memory"}`, checkpoint.KindFull, &full, "memory_checksum with sparse-sha256: prefix"},
+		{"full empty memory_checksum digest", fullFormat + `,"memory_checkpoint":{"memory_size_bytes":4096,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:"}`, checkpoint.KindFull, &full, "memory_checksum with sparse-sha256: prefix"},
+		{"disk declared full", fullFormat, checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"null memory declared full", fullFormat + nullMemory, checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"full declared legacy disk", fullMemory, "", nil, `disk checkpoint manifest must not use format "full"`},
+		{"full declared explicit disk", zeroMemory, checkpoint.KindDisk, nil, `disk checkpoint manifest must not use format "full"`},
 		{"full with mismatched size", fullMemory, checkpoint.KindFull, &zero, "memory_size_bytes 4096 does not match artifact memorySizeBytes 0"},
 		{"full with missing declared size", fullMemory, checkpoint.KindFull, nil, "artifact is missing memorySizeBytes"},
-		{"full with negative manifest size", `,"memory_checkpoint":{"memory_size_bytes":-1}`, checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"full with negative manifest size", fullFormat + `,"memory_checkpoint":{"memory_size_bytes":-1,"state_size_bytes":256,"state_checksum":"sha256:state","memory_checksum":"sparse-sha256:memory"}`, checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manifest := `{"box_options":{"env":[]}` + tc.fields + `}`

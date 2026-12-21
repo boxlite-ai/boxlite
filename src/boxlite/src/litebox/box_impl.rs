@@ -911,7 +911,7 @@ impl BoxImpl {
         let live = self.existing_live_state_locked().await?;
         match live
             .vm
-            .save_checkpoint(&CheckpointTarget(dest_dir.to_owned()), Duration::ZERO)
+            .save_checkpoint(&CheckpointTarget::in_dir(dest_dir), Duration::ZERO)
             .await
         {
             Ok(()) => Ok(()),

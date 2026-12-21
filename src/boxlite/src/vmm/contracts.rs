@@ -169,8 +169,48 @@ pub struct VcpuStatus {
     pub online: Option<u32>,
 }
 
-/// An exclusive staging directory allocated by the host for one export.
-pub struct CheckpointTarget(pub PathBuf);
+/// Dual-file checkpoint paths (`state` metadata + raw guest `memory`) shared
+/// by the host launcher, shim sandbox, and VMM restore path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckpointFiles {
+    pub state_path: PathBuf,
+    pub memory_path: PathBuf,
+}
+
+impl CheckpointFiles {
+    pub fn in_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self {
+            state_path: dir.join(crate::litebox::archive::STATE_FILENAME),
+            memory_path: dir.join(crate::litebox::archive::MEMORY_FILENAME),
+        }
+    }
+}
+
+/// Dual-file output paths allocated for a single checkpoint capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointTarget {
+    pub state_path: PathBuf,
+    pub memory_path: PathBuf,
+}
+
+impl CheckpointTarget {
+    #[allow(dead_code, reason = "used by native checkpoint capture wiring")]
+    pub fn new(state_path: PathBuf, memory_path: PathBuf) -> Self {
+        Self {
+            state_path,
+            memory_path,
+        }
+    }
+
+    pub fn in_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self {
+            state_path: dir.join(crate::litebox::archive::STATE_FILENAME),
+            memory_path: dir.join(crate::litebox::archive::MEMORY_FILENAME),
+        }
+    }
+}
 
 /// Shared across the shim's control and signal threads.
 /// Each operation returns `Unsupported` unless the engine implements it.

@@ -380,9 +380,9 @@ pub struct InstanceSpec {
     /// Whether the box should continue running when the parent process exits.
     /// When false, the shim detects parent death via watchdog pipe POLLHUP.
     pub detach: bool,
-    /// Optional path to a saved checkpoint file to restore from instead of cold booting.
+    /// Optional dual-file checkpoint paths to restore from instead of cold booting.
     #[serde(default)]
-    pub checkpoint_restore: Option<PathBuf>,
+    pub checkpoint_restore: Option<CheckpointFiles>,
 }
 
 /// Entrypoint configuration that the guest should run.

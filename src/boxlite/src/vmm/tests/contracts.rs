@@ -46,7 +46,7 @@ fn vm_contract_all_controls_are_optional() {
     unsupported(vm.memory_status(timeout));
     unsupported(vm.set_vcpu_count(2, timeout));
     unsupported(vm.vcpu_status());
-    unsupported(vm.save_checkpoint(&CheckpointTarget("checkpoint".into())));
+    unsupported(vm.save_checkpoint(&CheckpointTarget::in_dir("checkpoint")));
     let reporting: &dyn VmControl = &Reporting;
     unsupported(reporting.stop());
     let status = reporting.memory_status(timeout).unwrap();
@@ -234,7 +234,7 @@ async fn vm_contract_start_and_reconnect() {
     unsupported(vm.set_vcpu_count(2, timeout).await);
     unsupported(vm.vcpu_status().await);
     unsupported(
-        vm.save_checkpoint(&CheckpointTarget(dir.path().to_owned()), timeout)
+        vm.save_checkpoint(&CheckpointTarget::in_dir(dir.path()), timeout)
             .await,
     );
     unsupported(vm.resize_disk(4096, timeout).await);
