@@ -5,10 +5,10 @@ mod common;
 
 use anyhow::{Context, ensure};
 use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
-use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder, native_vmm};
+use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
 use boxlite::runtime::layout::{BoxFilesystemLayout, FilesystemLayout};
 use boxlite::runtime::options::BoxliteOptions;
-use boxlite::{BoxliteError, BoxliteRuntime, LiteBox, ResizeOptions};
+use boxlite::{BoxliteError, BoxliteRuntime, LiteBox, ResizeOptions, VmmKind};
 use boxlite_test_utils::home::PerTestBoxHome;
 use futures::StreamExt;
 use std::path::Path;
@@ -40,7 +40,6 @@ fn native_runtime(home: &PerTestBoxHome) -> BoxliteRuntime {
         ..Default::default()
     })
     .enable(ExperimentalFeature::CustomKernel)
-    .enable(ExperimentalFeature::NativeVmm)
     .build()
     .expect("create the native runtime")
 }
@@ -75,7 +74,7 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
                  RUST_LOG=warn,boxlite_guest::storage::block_device=debug",
             ),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.expect("create the box");
 
     bx.start().await.expect("native box must become ready");
@@ -287,7 +286,7 @@ async fn online_resize_allows_other_execs_to_exit() {
         &mut options,
         KernelOptions::new(kernel).with_format(KernelFormat::Elf),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.unwrap();
     let layout = BoxFilesystemLayout::new(
         home.path.join("boxes").join(bx.id().as_str()),
@@ -361,7 +360,7 @@ async fn resize_after_snapshot_restore_uses_the_restored_disk_size() {
         &mut options,
         KernelOptions::new(kernel).with_format(KernelFormat::Elf),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.unwrap();
     let id = bx.id().to_string();
     bx.start().await.unwrap();
@@ -450,7 +449,7 @@ async fn online_disk_growth_keeps_workloads_and_recovers_an_interrupted_filesyst
         &mut options,
         KernelOptions::new(kernel).with_format(KernelFormat::Elf),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.unwrap();
     bx.start().await.unwrap();
     assert_eq!(
@@ -686,7 +685,7 @@ async fn assert_native_boot_disk(scenario: BootDisk) {
         &mut options,
         KernelOptions::new(kernel).with_format(KernelFormat::Elf),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let mut bx = runtime.create(options, None).await.unwrap();
     let db = open_box_db(&home, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE);
     if matches!(

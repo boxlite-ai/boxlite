@@ -36,6 +36,10 @@ How to build, test, and change the code.
 
 Dated root-cause analyses and design studies, newest first.
 
+### December 2026
+
+- 2026-12-21 · [Formal VMM selection API (`vmm`)](investigations/2026-12-21-formal-vmm-engine-selection.md): 28-competitor API analysis, local-only cross-SDK `vmm` contract for selecting `libkrun` vs `native`, backward-compatible serde, and CLI alignment.
+
 ### November 11–23, 2026
 
 - 2026-11-23 · [Memory and VMState checkpoint API](investigations/2026-11-23-checkpoint-memory-vmstate-api.md): Defines full checkpoint options, capability checks, and the implementation order across the runtime, REST API, CLI, and SDKs.

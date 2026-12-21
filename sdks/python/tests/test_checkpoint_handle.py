@@ -45,6 +45,7 @@ BOX = {
         {"tty": False},
         {"auto_remove": True},
         {"advanced": "default"},
+        {"advanced": "vmm"},
         {"network": "default"},
         {"env": []},
         {"volumes": []},
@@ -57,6 +58,8 @@ async def test_checkpoint_rejects_explicit_defaults(checkpoint_server, overrides
     url, requests = checkpoint_server
     if overrides.get("advanced") == "default":
         overrides = {"advanced": boxlite.AdvancedBoxOptions(privileged=False)}
+    elif overrides.get("advanced") == "vmm":
+        overrides = {"advanced": boxlite.AdvancedBoxOptions(vmm="native")}
     if overrides.get("network") == "default":
         overrides = {"network": boxlite.NetworkSpec(mode="enabled")}
     runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))

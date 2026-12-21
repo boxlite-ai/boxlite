@@ -3,8 +3,7 @@
 //!
 //! SQLite holds the declarations a box boots with and the last committed
 //! progress of its current VM. A running change also coordinates a shim export
-//! with a guest mount. Mount operations require the `native-vmm` experimental
-//! feature.
+//! with a guest mount.
 //!
 //! Only the native engine changes mounts; other builds carry the public types.
 #![cfg_attr(

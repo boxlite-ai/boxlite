@@ -2268,8 +2268,7 @@ pub async fn execute(args: ServeArgs, global: &GlobalFlags) -> anyhow::Result<()
     tokio::spawn(reaper_loop(Arc::clone(&state)));
 
     let guard = browser_guard::BrowserGuard::new(&args.host, &args.allowed_hosts);
-    let app = serve_app(state.clone(), guard)
-        .layer(axum::Extension(global.experimental_features().clone()));
+    let app = serve_app(state.clone(), guard);
     let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port)).await?;
     let addr = listener.local_addr()?;
     check_bound_addr(addr, args.api_key.as_deref())?;

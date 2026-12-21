@@ -58,7 +58,7 @@ impl Fixture {
                 image_registries: vec![],
                 ..Default::default()
             },
-            ExperimentalFeatures::parse("native-vmm").unwrap(),
+            ExperimentalFeatures::default(),
         )
         .unwrap();
         let source = home.path().join("data");

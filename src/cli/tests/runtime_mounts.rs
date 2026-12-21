@@ -5,15 +5,15 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder, custom_kernel, native_vmm};
-use boxlite::{BoxOptions, BoxliteOptions, NetworkSpec, RootfsSpec};
+use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder, custom_kernel};
+use boxlite::{BoxOptions, BoxliteOptions, NetworkSpec, RootfsSpec, VmmKind};
 use boxlite_test_utils::home::PerTestBoxHome;
 use common::serve::ServeChild;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-const FEATURES: &str = "native-vmm,custom-kernel";
+const FEATURES: &str = "custom-kernel";
 const TARGET: &str = "/mnt/runtime + mount & \u{fffd}";
 
 async fn run(home: &Path, url: Option<&str>, args: &[&str]) -> std::process::Output {
@@ -106,7 +106,7 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
             cmd: Some(vec!["sleep".into(), "300".into()]),
             ..Default::default()
         };
-        native_vmm::configure(&mut options);
+        options.advanced.vmm = Some(VmmKind::Native);
         custom_kernel::configure(
             &mut options,
             custom_kernel::KernelOptions::new(std::env::var_os("VMM_KERNEL").expect("VMM_KERNEL"))

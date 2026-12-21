@@ -5,7 +5,8 @@
  */
 
 import { describe, test, expect, vi } from "vitest";
-import type { Secret, SimpleBoxOptions } from "../lib/simplebox.js";
+import type { BoxVmm, Secret, SimpleBoxOptions } from "../lib/simplebox.js";
+import type { JsBoxInfo } from "../lib/native-contracts.js";
 
 vi.mock("../lib/native.js", () => ({
   getJsBoxlite: () => ({
@@ -68,6 +69,25 @@ describe("SimpleBoxOptions", () => {
     const nativeOptions = (box as any)._boxOpts;
     expect(nativeOptions.advanced.privileged).toBe(true);
     expect(nativeOptions.advanced.capabilities).toBeUndefined();
+    expect(nativeOptions.advanced.vmm).toBeUndefined();
+  });
+
+  test("forwards advanced vmm selection", async () => {
+    const { SimpleBox } = await import("../lib/simplebox.js");
+    for (const vmm of ["libkrun", "native"] as BoxVmm[]) {
+      const box = new SimpleBox({ advanced: { vmm } });
+      const nativeOptions = (box as any)._boxOpts;
+      expect(nativeOptions.advanced.vmm).toBe(vmm);
+      expect(nativeOptions.advanced.privileged).toBeUndefined();
+      expect(nativeOptions.advanced.capabilities).toBeUndefined();
+    }
+  });
+
+  test("JsBoxInfo exposes optional vmm string", () => {
+    const info: Pick<JsBoxInfo, "vmm"> = { vmm: "native" };
+    expect(info.vmm).toBe("native");
+    const absent: Pick<JsBoxInfo, "vmm"> = {};
+    expect(absent.vmm).toBeUndefined();
   });
 
   test("accepts cmd array", () => {
