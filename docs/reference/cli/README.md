@@ -487,7 +487,7 @@ takes the command's exit code; `boxlite ps` shows it stopped and
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
-| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM) |
+| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); local runtime only |
 | `--entrypoint EXEC` | — | Override the image entrypoint |
 | `--detach` | `-d` | Run in the background and print the box ID |
 | `--rm` | — | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
@@ -644,7 +644,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
-| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); cannot be combined with `--checkpoint` |
+| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); local runtime only, cannot be combined with `--checkpoint` |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
@@ -797,8 +797,8 @@ format — the clock AutoStop measures idleness against — or `null` for a loca
 box, which records no activity. `Network.Outbound` and `Network.Inbound` each
 carry `Mode` (`enabled` or `disabled`) and `AllowNet`; `Network` is `null` when
 the runtime does not know the policy, such as a REST server that predates it.
-`Vmm` reports the box's VMM (`libkrun` or `native`), or `null` when
-unavailable from an older REST server.
+`Vmm` reports the box's VMM (`libkrun` or `native`) for local boxes, or `null`
+for REST boxes.
 
 **Examples:**
 

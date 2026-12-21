@@ -368,37 +368,3 @@ describe('Hosted replay error contract', () => {
     }
   })
 })
-
-describe('Box API VMM selection schemas', () => {
-  it('accepts omission or known VMM kinds on CreateBoxRequest.advanced.vmm and rejects unknown values', () => {
-    const validate = validator('CreateBoxRequest')
-    expect(validate({ image: 'alpine:latest' })).toBe(true)
-    expect(validate({ image: 'alpine:latest', advanced: {} })).toBe(true)
-    for (const vmm of ['libkrun', 'native']) {
-      expect(validate({ image: 'alpine:latest', advanced: { vmm } })).toBe(true)
-    }
-    for (const vmm of [null, '', 'Native', 'firecracker', 'qemu', 123]) {
-      expect(validate({ image: 'alpine:latest', advanced: { vmm } })).toBe(false)
-    }
-  })
-
-  it('accepts omitted or known VMM kinds on Box response and rejects null or unknown values', () => {
-    const validate = validator('Box')
-    const base = {
-      box_id: 'aB3cD4eF5gH6',
-      status: 'configured',
-      created_at: '2026-10-01T00:00:00Z',
-      updated_at: '2026-10-01T00:00:00Z',
-      image: 'alpine:latest',
-      cpus: 1,
-      memory_mib: 512,
-    }
-    expect(validate(base)).toBe(true)
-    for (const vmm of ['libkrun', 'native']) {
-      expect(validate({ ...base, vmm })).toBe(true)
-    }
-    for (const vmm of [null, 'Native', 'firecracker']) {
-      expect(validate({ ...base, vmm })).toBe(false)
-    }
-  })
-})

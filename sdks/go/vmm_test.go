@@ -3,8 +3,10 @@ package boxlite
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -72,7 +74,7 @@ func TestAdvancedOptionsSetVmm(t *testing.T) {
 	}
 }
 
-func TestVmmRestRoundTripAndBoxInfo(t *testing.T) {
+func TestVmmRestRejectedAndInfoEmpty(t *testing.T) {
 	var mu sync.Mutex
 	var createBodies []map[string]any
 
@@ -86,38 +88,17 @@ func TestVmmRestRoundTripAndBoxInfo(t *testing.T) {
 			}
 			mu.Lock()
 			createBodies = append(createBodies, body)
-			callIdx := len(createBodies)
 			mu.Unlock()
 
-			resp := map[string]any{
-				"box_id":     "box-native",
-				"name":       "native-demo",
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"box_id":     "box-default",
+				"name":       "default-demo",
 				"status":     "configured",
 				"created_at": "2026-12-21T00:00:00Z",
 				"updated_at": "2026-12-21T00:00:00Z",
 				"image":      "alpine:latest",
 				"cpus":       1,
 				"memory_mib": 256,
-			}
-			if callIdx == 1 {
-				resp["vmm"] = "native"
-			} else {
-				resp["box_id"] = "box-default"
-				resp["name"] = "default-demo"
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/boxes/box-native":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"box_id":     "box-native",
-				"name":       "native-demo",
-				"status":     "running",
-				"created_at": "2026-12-21T00:00:00Z",
-				"updated_at": "2026-12-21T00:00:00Z",
-				"image":      "alpine:latest",
-				"cpus":       1,
-				"memory_mib": 256,
-				"vmm":        "native",
 			})
 
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/boxes/box-default":
@@ -146,40 +127,51 @@ func TestVmmRestRoundTripAndBoxInfo(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1) Explicit VmmNative (verify failed invalid SetVmm doesn't overwrite it).
+	// 1) Explicit VMM selection is local-only: REST rejects both VmmNative and VmmLibkrun
+	// with ErrUnsupported without sending a request to the server.
 	adv, err := NewAdvancedBoxOptions()
 	if err != nil {
 		t.Fatalf("NewAdvancedBoxOptions: %v", err)
 	}
 	defer adv.Close()
-	if err := adv.SetVmm(VmmNative); err != nil {
-		t.Fatalf("SetVmm(VmmNative): %v", err)
-	}
-	if err := adv.SetVmm(Vmm("invalid")); !IsInvalidArgument(err) {
-		t.Fatalf("SetVmm(invalid) = %v, want ErrInvalidArgument", err)
+
+	for _, vmm := range []Vmm{VmmNative, VmmLibkrun} {
+		if err := adv.SetVmm(vmm); err != nil {
+			t.Fatalf("SetVmm(%q): %v", vmm, err)
+		}
+		// Failed invalid SetVmm must leave the previous VMM intact.
+		if err := adv.SetVmm(Vmm("invalid")); !IsInvalidArgument(err) {
+			t.Fatalf("SetVmm(invalid) = %v, want ErrInvalidArgument", err)
+		}
+
+		box, err := rt.Create(ctx, "alpine:latest", WithName("rest-vmm"), WithAdvancedOptions(adv))
+		if err == nil {
+			box.Close()
+			t.Fatalf("Create over REST with vmm=%q unexpectedly succeeded", vmm)
+		}
+		var sdkErr *Error
+		if !errors.As(err, &sdkErr) || sdkErr.Code != ErrUnsupported {
+			t.Fatalf("Create over REST with vmm=%q: got %v, want ErrUnsupported", vmm, err)
+		}
+		if !strings.Contains(err.Error(), "only supported by the local runtime") {
+			t.Fatalf("Create over REST with vmm=%q: unexpected error message %v", vmm, err)
+		}
 	}
 
-	nativeBox, err := rt.Create(ctx, "alpine:latest", WithName("native-demo"), WithAdvancedOptions(adv))
-	if err != nil {
-		t.Fatalf("Create native box: %v", err)
-	}
-	defer nativeBox.Close()
-
-	nativeInfo, err := nativeBox.Info(ctx)
-	if err != nil {
-		t.Fatalf("nativeBox.Info: %v", err)
-	}
-	if nativeInfo.Vmm != VmmNative {
-		t.Fatalf("nativeInfo.Vmm = %q, want %q", nativeInfo.Vmm, VmmNative)
+	mu.Lock()
+	rejectedRequests := len(createBodies)
+	mu.Unlock()
+	if rejectedRequests != 0 {
+		t.Fatalf("REST Create with explicit vmm hit server %d times, want 0", rejectedRequests)
 	}
 
-	// 2) Reset VMM to "" -> omitted on wire, server omits vmm -> BoxInfo.Vmm == "".
+	// 2) Reset VMM to "" -> REST Create succeeds, omits vmm on wire, and GetInfo returns empty Vmm.
 	if err := adv.SetVmm(""); err != nil {
 		t.Fatalf("SetVmm(\"\"): %v", err)
 	}
 	defaultBox, err := rt.Create(ctx, "alpine:latest", WithName("default-demo"), WithAdvancedOptions(adv))
 	if err != nil {
-		t.Fatalf("Create default box: %v", err)
+		t.Fatalf("Create default box over REST: %v", err)
 	}
 	defer defaultBox.Close()
 
@@ -188,21 +180,17 @@ func TestVmmRestRoundTripAndBoxInfo(t *testing.T) {
 		t.Fatalf("GetInfo(box-default): %v", err)
 	}
 	if defaultInfo.Vmm != "" {
-		t.Fatalf("defaultInfo.Vmm = %q, want empty", defaultInfo.Vmm)
+		t.Fatalf("defaultInfo.Vmm = %q, want empty over REST", defaultInfo.Vmm)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(createBodies) != 2 {
-		t.Fatalf("create request count = %d, want 2", len(createBodies))
+	if len(createBodies) != 1 {
+		t.Fatalf("create request count = %d, want 1", len(createBodies))
 	}
-	adv1, ok := createBodies[0]["advanced"].(map[string]any)
-	if !ok || adv1["vmm"] != "native" {
-		t.Fatalf("first create request advanced = %#v, want vmm=native", createBodies[0]["advanced"])
-	}
-	if adv2, ok := createBodies[1]["advanced"].(map[string]any); ok {
-		if _, hasVmm := adv2["vmm"]; hasVmm {
-			t.Fatalf("reset vmm must be omitted on wire, got advanced = %#v", adv2)
+	if advBody, ok := createBodies[0]["advanced"].(map[string]any); ok {
+		if _, hasVmm := advBody["vmm"]; hasVmm {
+			t.Fatalf("reset vmm must be omitted on wire, got advanced = %#v", advBody)
 		}
 	}
 }

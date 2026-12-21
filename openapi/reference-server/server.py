@@ -157,7 +157,6 @@ class CreateBoxAdvancedOptions(BaseModel):
 
     capabilities: Optional[ContainerCapabilities] = None
     privileged: bool = False
-    vmm: Optional[Literal["libkrun", "native"]] = None
 
 
 class CreateBoxRequest(BaseModel):
@@ -362,9 +361,6 @@ def box_info_to_dict(info) -> dict:
         box["exit_code"] = info.state.exit_code
     if info.privileged is not None:
         box["privileged"] = info.privileged
-    vmm = getattr(info, "vmm", None)
-    if vmm is not None:
-        box["vmm"] = vmm
     return box
 
 
@@ -396,18 +392,15 @@ def build_box_options(req: CreateBoxRequest) -> boxlite.BoxOptions:
     if req.user is not None:
         kwargs["user"] = req.user
     if req.advanced is not None:
-        advanced_kwargs: dict[str, Any] = {
-            "privileged": req.advanced.privileged,
-            "capabilities": boxlite.ContainerCapabilities(
+        kwargs["advanced"] = boxlite.AdvancedBoxOptions(
+            privileged=req.advanced.privileged,
+            capabilities=boxlite.ContainerCapabilities(
                 add=req.advanced.capabilities.add,
                 drop=req.advanced.capabilities.drop,
             )
             if req.advanced.capabilities is not None
             else None,
-        }
-        if req.advanced.vmm is not None:
-            advanced_kwargs["vmm"] = req.advanced.vmm
-        kwargs["advanced"] = boxlite.AdvancedBoxOptions(**advanced_kwargs)
+        )
     if req.secrets:
         kwargs["secrets"] = [
             boxlite.Secret(

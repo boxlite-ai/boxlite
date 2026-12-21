@@ -568,11 +568,11 @@ user data must stay valid until completion is delivered or the runtime is freed.
 
 #### Box Lifecycle
 
-VMM selection lives on `CAdvancedBoxOptions`:
+VMM selection lives on `CAdvancedBoxOptions` (local runtime only; REST rejects it):
 `boxlite_advanced_options_set_vmm(advanced, "native", &error)` selects
 `"libkrun"` (default) or `"native"` (`NULL` or `""` resets to default; invalid
 values return `InvalidArgument`). `CBoxInfo.vmm` reports the persisted VMM
-as an owned C string (`NULL` when unknown), freed by `boxlite_free_box_info`.
+as an owned C string (`NULL` over REST), freed by `boxlite_free_box_info`.
 
 Nested virtualization is a creation option:
 `boxlite_advanced_options_set_nested_virtualization(advanced, 1)` requires runtime

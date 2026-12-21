@@ -3774,11 +3774,6 @@ components:
             Persisted guest privilege mode. Older servers may omit this field;
             absence means unknown, not false. Named get_or_create reuse requires
             a reported mode equal to the requested advanced.privileged value.
-        vmm:
-          $ref: "#/components/schemas/VmmKind"
-          description: |
-            Persisted VMM for this box. Older servers or servers that do not
-            expose VMM metadata omit this field; absence means unknown.
         labels:
           type: object
           additionalProperties:
@@ -4097,13 +4092,6 @@ components:
           default: true
           description: Whether the box automatically resumes when accessed after AutoStop
 
-    VmmKind:
-      type: string
-      enum:
-        - libkrun
-        - native
-      description: VMM used to run a box (`libkrun` by default).
-
     CreateBoxAdvancedOptions:
       type: object
       description: Expert-only container options.
@@ -4115,12 +4103,6 @@ components:
           description: Full guest capabilities and writable guest kernel mounts. Does not relax the host sandbox. Conflicts with explicit capabilities; requires privileged_enabled.
         capabilities:
           $ref: "#/components/schemas/CreateContainerCapabilities"
-        vmm:
-          $ref: "#/components/schemas/VmmKind"
-          description: |
-            VMM override for this box. Omit to use the server's default VMM
-            (`libkrun`). Servers that do not allow VMM selection reject an
-            explicit value.
 
     CreateContainerCapabilities:
       type: object

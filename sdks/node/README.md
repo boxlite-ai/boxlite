@@ -353,9 +353,9 @@ await box.stop();
 ```
 
 `info()`, `getInfo()`, and `listInfo()` expose `privileged` and `vmm`, the
-guest mode and VMM (`"libkrun"` or `"native"`) saved at creation. Local
-metadata reports both values; a REST server that omits either field produces
-`undefined`.
+guest mode and local VMM (`"libkrun"` or `"native"`) saved at creation. Local
+metadata reports both values; REST runtimes reject `advanced.vmm` and report
+`vmm` as `undefined` (and `privileged` as `undefined` when omitted by the server).
 
 ### Guest SSH Control
 

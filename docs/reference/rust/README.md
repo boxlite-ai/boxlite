@@ -812,7 +812,7 @@ pub struct BoxInfo {
     /// Allocated memory in MiB
     pub memory_mib: u32,
 
-    /// VMM running this box (`None` when a remote server does not report it)
+    /// VMM running this box (`Some(...)` locally; `None` over REST)
     pub vmm: Option<VmmKind>,
 
     /// Current network configuration and resolved local publications
@@ -1268,7 +1268,7 @@ pub struct AdvancedBoxOptions {
 | `isolate_mounts` | `bool` | `false` | Enable bind mount isolation (requires CAP_SYS_ADMIN on Linux) |
 | `health_check` | `Option<HealthCheckOptions>` | `None` | Optional guest-agent health monitoring |
 | `network_rate_limit` | `NetworkRateLimit` | Unlimited | Per-direction rate limit for the box's interface, in kilobits/sec. Local runtime only; see [NetworkRateLimit](#networkratelimit) |
-| `vmm` | `Option<VmmKind>` | `None` (`VmmKind::Libkrun`) | Select the VMM (`VmmKind::Libkrun` or `VmmKind::Native`). Persisted with the box; `get_or_create` refuses cross-VMM reuse. Serializes lowercase (`"libkrun"`, `"native"`), accepts legacy `"engine"` JSON key on deserialize, and is omitted when `None` |
+| `vmm` | `Option<VmmKind>` | `None` (`VmmKind::Libkrun`) | Select the VMM (`VmmKind::Libkrun` or `VmmKind::Native`). Local runtime only (`RestRuntime` rejects it with `Unsupported`). Persisted with the box; `get_or_create` refuses cross-VMM reuse. Serializes lowercase (`"libkrun"`, `"native"`), accepts legacy `"engine"` JSON key on deserialize, and is omitted when `None` |
 | `privileged` | `bool` | `false` | Full guest capabilities and writable guest kernel mounts; host sandbox policy is unchanged |
 
 #### VmmKind

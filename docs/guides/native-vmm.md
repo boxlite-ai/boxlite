@@ -7,12 +7,12 @@ networking, and virtio-console. Unsupported requests fail explicitly:
 missing or non-ELF kernels, a virtio-fs root, checkpoint restore, and datagram
 network backends.
 
-Selecting a VMM (`libkrun` or `native`) is a formal option on `create` and
-`run`. Because the native VMM does not bundle a kernel yet, passing a kernel
-via `--kernel` or `advanced.kernel` requires the `custom-kernel` RC feature
-(build the pinned kernel with `make vmm:boot` and pass
-`target/vmm/boot/x86_64/vmlinux`). Runtime directory mounts (`boxlite mount` /
-`box.mount()`) require a Linux x86_64 native box without `CAP_SYS_ADMIN`.
+Selecting a VMM (`libkrun` or `native`) is a formal local-runtime option on
+`create` and `run`. Because the native VMM does not bundle a kernel yet,
+passing a kernel via `--kernel` or `advanced.kernel` requires the
+`custom-kernel` RC feature (build the pinned kernel with `make vmm:boot` and
+pass `target/vmm/boot/x86_64/vmlinux`). Runtime directory mounts (`boxlite mount`
+/ `box.mount()`) require a Linux x86_64 native box without `CAP_SYS_ADMIN`.
 
 ## Selecting the VMM
 
@@ -29,7 +29,8 @@ boxlite inspect -f '{{.Vmm}}' <box-id>
 ```
 
 Use `--vmm libkrun` to request libkrun explicitly, or omit `--vmm` to keep
-the default (`libkrun`). `--vmm` cannot be combined with `--checkpoint`.
+the default (`libkrun`). `--vmm` is supported by the local runtime only and
+cannot be combined with `--checkpoint`.
 
 ### Rust
 
@@ -53,22 +54,22 @@ let box_ = runtime.create(options, None).await?;
 assert_eq!(box_.info().await?.vmm, Some(VmmKind::Native));
 ```
 
-### SDKs and REST
+### SDKs
 
 Every SDK selects the VMM on `AdvancedBoxOptions` (`"libkrun"` or `"native"`,
-unset for default) and exposes the persisted VMM on `BoxInfo`:
+unset for default) for local runtimes and exposes the persisted VMM on `BoxInfo`
+(empty / unset for REST boxes):
 
-- **Python**: `BoxOptions(image="alpine:latest", advanced=AdvancedBoxOptions(vmm="native"))`, read via `info.vmm`.
-- **Node/TS**: `{ image: "alpine:latest", advanced: { vmm: "native" } }` (`BoxVmm = "libkrun" | "native"`), read via `info.vmm`.
-- **Go**: `advanced.SetVmm(boxlite.VmmNative)` (or `boxlite.VmmLibkrun`), read via `info.Vmm`.
-- **C**: `boxlite_advanced_options_set_vmm(advanced, "native", &error)`, read via `info->vmm`.
-- **REST**: `POST /v1/{prefix}/boxes` accepts `advanced.vmm` (`"libkrun"` or `"native"`, omitted when default) and returns `vmm` on `Box`; servers that do not support the requested VMM reject it.
+- **Python**: `BoxOptions(image="alpine:latest", advanced=AdvancedBoxOptions(vmm="native"))`, read via `info.vmm` (`None` over REST).
+- **Node/TS**: `{ image: "alpine:latest", advanced: { vmm: "native" } }` (`BoxVmm = "libkrun" | "native"`), read via `info.vmm` (`undefined` over REST).
+- **Go**: `advanced.SetVmm(boxlite.VmmNative)` (or `boxlite.VmmLibkrun`), read via `info.Vmm` (`""` over REST).
+- **C**: `boxlite_advanced_options_set_vmm(advanced, "native", &error)`, read via `info->vmm` (`NULL` over REST).
 
 The VMM choice is persisted with the box and is immutable after creation:
 `get_or_create` refuses to reuse a box running on a different VMM, and a
 request without a `vmm` asks for the default `libkrun` VMM, so it does not
-reuse a native box either. Uploaded archives containing `advanced.vmm` are
-rejected on REST import.
+reuse a native box either. The REST runtime rejects `advanced.vmm` (`Unsupported`),
+and uploaded archives containing `advanced.vmm` are rejected on REST import.
 
 ## Nested KVM
 

@@ -1202,9 +1202,10 @@ if (boxlite_list_info(runtime, on_box_list, &list_request, &error) == Ok) {
 }
 ```
 
-`info->vmm` is an owned lowercase C string (`"libkrun"` or `"native"`), or
-`NULL` when unavailable; it is freed with the rest of `CBoxInfo` by
-`boxlite_free_box_info()`.
+`info->vmm` is an owned lowercase C string (`"libkrun"` or `"native"`) for local
+boxes, or `NULL` over REST; it is freed with the rest of `CBoxInfo` by
+`boxlite_free_box_info()`. `boxlite_advanced_options_set_vmm()` is supported by
+the local runtime only.
 
 `info->network` is an owned `CNetworkInfo*` freed with the rest of `CBoxInfo`.
 It is `NULL` when network information is unavailable. Otherwise it contains a

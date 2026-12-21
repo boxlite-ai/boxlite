@@ -47,10 +47,6 @@ export class AdvancedBoxOptionsDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsIn([undefined], { message: 'capability policies are not supported for cloud boxes' })
   capabilities?: never
-
-  @ValidateIf((_, value) => value !== undefined)
-  @IsIn([undefined], { message: 'vmm selection is not supported for cloud boxes' })
-  vmm?: never
 }
 
 @ValidatorConstraint({ name: 'oneMountRequestShape', async: false })

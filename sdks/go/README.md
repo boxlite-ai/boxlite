@@ -387,7 +387,7 @@ password field, and `NewRegistryCredential` prints `Password:[redacted]` with
 - `WithPort(boxlite.PortSpec{Guest: 3000})` publishes TCP locally on an OS-selected host port; after checking `BoxInfo.Network != nil`, read the concrete binding from `Network.PublishedPorts`.
 - A nil `PublishedPorts` slice means the current handle does not know the bindings; a non-nil empty slice means there are no active publications. `Box.Info`, `Runtime.GetInfo`, and `Runtime.ListInfo` use callback-backed runtime operations and honor context cancellation.
 - `WithSecret(boxlite.Secret{...})` injects a secret into outbound HTTPS requests to required `Hosts`; `Placeholder` defaults to `<BOXLITE_SECRET:{Name}>`. Set `Headers: map[string]string{"x-goog-api-key": "{value}"}` for a custom template. `Headers` is required; nil and empty maps are rejected.
-- VMM selection and container capabilities live under advanced options (`VmmLibkrun` is the default when unset; `BoxInfo.Vmm` reports the persisted VMM, or `""` when unknown):
+- VMM selection (local runtime only; REST rejects it) and container capabilities live under advanced options (`VmmLibkrun` is the default when unset; `BoxInfo.Vmm` reports the persisted VMM locally, or `""` over REST):
 
   ```go
   advanced, err := boxlite.NewAdvancedBoxOptions()

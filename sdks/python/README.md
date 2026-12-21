@@ -389,7 +389,7 @@ Configuration options for creating a box.
   multiple entries share the same secret value. Each template must contain exactly one `{value}`.
   `headers` is a required keyword argument; omission, `None`, empty maps and strings are rejected.
 - `advanced: AdvancedBoxOptions | None` - Expert-only container options
-  - `vmm: Literal["libkrun", "native"] | None` - VMM backend (`None` keeps the `libkrun` default; invalid values raise `InvalidArgumentError`); persisted and exposed on `BoxInfo.vmm`
+  - `vmm: Literal["libkrun", "native"] | None` - Local-runtime VMM backend (`None` keeps the `libkrun` default; invalid values raise `InvalidArgumentError`; REST rejects it); persisted and exposed on `BoxInfo.vmm` (`None` over REST)
   - `capabilities.add: List[str]` - Capabilities added to BoxLite's baseline
   - `capabilities.drop: List[str]` - Capabilities removed from the resulting set
 - `auto_delete: int | None` - `0` keeps the box after stop; above `0`, a REST runtime deletes it that many seconds after stop and a local runtime at stop. Default `None` keeps the runtime's default (`auto_remove` locally)

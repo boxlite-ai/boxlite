@@ -104,8 +104,7 @@ static pid_t start_info_server(uint16_t *port) {
         "{\"box_id\":\"box1\",\"name\":\"demo\",\"status\":\"stopped\","
         "\"created_at\":\"2026-07-14T00:00:00Z\","
         "\"updated_at\":\"2026-07-15T00:00:00Z\",\"pid\":null,"
-        "\"image\":\"alpine:latest\",\"cpus\":2,\"memory_mib\":512,"
-        "\"vmm\":\"native\"}";
+        "\"image\":\"alpine:latest\",\"cpus\":2,\"memory_mib\":512}";
     serve_box_response(listener, attached);
     serve_box_response(listener, current);
     close(listener);
@@ -130,8 +129,7 @@ static void on_info(CBoxInfo *info, CBoxliteError *error, void *user_data) {
     request->saw_expected_info =
         strcmp(info->id, "box1") == 0 && strcmp(info->status, "stopped") == 0 &&
         info->running == 0 && info->pid == 0 && info->cpus == 2 &&
-        info->memory_mib == 512 && info->started_at == 0 && info->vmm != NULL &&
-        strcmp(info->vmm, "native") == 0;
+        info->memory_mib == 512 && info->started_at == 0 && info->vmm == NULL;
     boxlite_free_box_info(info);
   }
   request->done = 1;

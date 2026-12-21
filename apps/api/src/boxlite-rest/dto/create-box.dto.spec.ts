@@ -588,15 +588,3 @@ describe('CreateBoxDto secrets', () => {
     expect(errors[0]?.children?.[0]?.children?.[0]?.constraints).toHaveProperty('isNotEmpty')
   })
 })
-
-describe('CreateBoxDto vmm policy', () => {
-  it('accepts requests that omit advanced.vmm', async () => {
-    const errors = await validate(plainToInstance(CreateBoxDto, { image: 'alpine:latest', advanced: {} }))
-    expect(errors).toHaveLength(0)
-  })
-
-  it.each(['libkrun', 'native'])('rejects advanced.vmm=%s for cloud boxes', async (vmm) => {
-    const errors = await validate(plainToInstance(CreateBoxDto, { image: 'alpine:latest', advanced: { vmm } }))
-    expect(JSON.stringify(errors)).toContain('vmm selection is not supported for cloud boxes')
-  })
-})

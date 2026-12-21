@@ -4,7 +4,7 @@
 
 ## TL;DR
 
-Promote VMM selection (`libkrun` or `native`) to a formal `vmm` option across Rust, CLI, Python, Node/TS, Go, C, and REST while removing `ExperimentalFeature::NativeVmm` completely and preserving `libkrun` as the default.
+Promote VMM selection (`libkrun` or `native`) to a formal local-only `vmm` option across Rust, CLI, Python, Node/TS, Go, and C while removing `ExperimentalFeature::NativeVmm` completely, keeping REST/OpenAPI untouched, and preserving `libkrun` as the default.
 
 ## Problem
 
@@ -13,45 +13,47 @@ Previously, VMM selection lived behind `ExperimentalFeature::NativeVmm` (`src/bo
 
 This caused five concrete gaps:
 
-- **No cross-surface entry point**: CLI (`create`/`run`), Python, Node/TS, Go, C, and REST had no API to select a VMM.
+- **No cross-surface local entry point**: CLI (`create`/`run`), Python, Node/TS, Go, and C had no API to select a VMM.
 - **Explicit default blocked**: `require_for_options` checked `options.advanced.engine.is_some()`, so even explicit `Some(VmmKind::Libkrun)` failed without `ExperimentalFeature::NativeVmm`.
 - **Redundant experimental gate on mounts**: Runtime directory mounts (`boxlite mount`) already enforce `EngineCapabilities.hot_mounts`, Linux x86_64 platform checks, and `CAP_SYS_ADMIN` restrictions, making `ExperimentalFeature::NativeVmm` redundant once VMM selection is formal.
 - **Serde casing mismatch**: `VmmKind` (`src/boxlite/src/vmm/mod.rs`) serialized in PascalCase (`"Libkrun"`, `"Native"`), while `FromStr`, `as_checkpoint_engine_id`, and every other BoxLite wire enum (`MountType`, `NetworkMode`, `RegistryTransport`, `CheckpointKind`) use lowercase.
-- **No metadata visibility**: `BoxInfo` (`src/boxlite/src/runtime/types.rs`) and `boxlite inspect` did not report which VMM owns a box, even though `BoxConfig.engine_kind` persists it.
+- **No metadata visibility**: `BoxInfo` (`src/boxlite/src/runtime/types.rs`) and `boxlite inspect` did not report which VMM owns a local box, even though `BoxConfig.engine_kind` persists it.
 
 ## Scope
 
 ### Goals
 
-- Expose formal VMM selection (`vmm`: `libkrun` or `native`, default preserved as `libkrun`) across Rust, CLI, Python, Node/TS, Go, C, and REST/OpenAPI.
+- Expose formal local-only VMM selection (`vmm`: `libkrun` or `native`, default preserved as `libkrun`) across all six local surfaces: Rust, CLI, Python, Node/TS, Go, and C.
 - Completely remove `ExperimentalFeature::NativeVmm` (`"native-vmm"`) and `boxlite::experimental::native_vmm`; only `custom-kernel` and `nested-virtualization` remain in `ExperimentalFeature` / `BOXLITE_EXPERIMENTAL`.
-- Expose the persisted VMM on `BoxInfo.vmm`, `boxlite inspect` (`Vmm`), and the REST `Box.vmm` schema.
-- Preserve wire and storage compatibility with existing persisted boxes (`advanced.engine` JSON key and PascalCase `"Libkrun"` / `"Native"` values), `.boxlite` archives, existing stable contracts (`engine_unavailable` error code, `memory_checkpoint.engine`, `BoxConfig.engine_kind`), and older REST servers.
+- Expose the persisted VMM on `BoxInfo.vmm` and `boxlite inspect` (`Vmm`) for local boxes (`None` / unknown over REST).
+- Preserve storage compatibility with existing persisted boxes (`advanced.engine` JSON key and PascalCase `"Libkrun"` / `"Native"` values), `.boxlite` archives, and existing stable contracts (`engine_unavailable` error code, `memory_checkpoint.engine`, `BoxConfig.engine_kind`).
+- Keep `openapi/box.openapi.yaml`, `apps/api`, `openapi/reference-server`, and `boxlite serve` create/box schemas unchanged; `RestRuntime` rejects `advanced.vmm` just like `advanced.kernel`.
 
 ### Hard constraints
 
-- Omitting `vmm` keeps `libkrun` as default and omits `vmm` from serialized JSON manifests and REST requests (`additionalProperties: false` on `CreateBoxRequest`).
+- Omitting `vmm` keeps `libkrun` as default and omits `vmm` from serialized JSON manifests (`skip_serializing_if = "Option::is_none"`).
 - Existing persisted SQLite `box_config` rows and `.boxlite` archives containing `{"advanced":{"engine":"Native"}}` or PascalCase `"Libkrun"` / `"Native"` deserialize cleanly via `#[serde(alias = "engine")]` and per-variant serde aliases without migration.
 - Existing stable contracts — `engine_unavailable` (OpenAPI/SDK error code), `memory_checkpoint.engine` (archive manifest field), and `BoxConfig.engine_kind` (persisted SQLite field) — remain unchanged.
-- VMM choice is immutable after box creation; `get_or_create` refuses cross-VMM reuse, and `--checkpoint` creation refuses any explicit `vmm` override.
-- Hosted cloud API (`apps/api`) fails closed on client-supplied `advanced.vmm`, and untrusted REST archive imports continue rejecting `advanced.vmm`.
+- VMM choice is immutable after box creation; local `get_or_create` refuses cross-VMM reuse, and `--checkpoint` creation refuses any explicit `vmm` override.
+- `RestRuntime` rejects `advanced.vmm.is_some()` with `BoxliteError::Unsupported("vmm selection (advanced.vmm) is only supported by the local runtime")`, and untrusted REST archive imports continue rejecting `advanced.vmm`.
 
 ### Non-goals
 
+- Exposing `vmm` in REST, OpenAPI (`openapi/box.openapi.yaml`), `apps/api`, `openapi/reference-server`, or `boxlite serve`. Future cloud VMM rollout is operator-controlled inside `apps/runner` via the Go SDK (`advanced.SetVmm(...)`) without changing the public HTTP contract.
 - Bundling a default kernel for `native` (selecting `advanced.kernel` continues to require `ExperimentalFeature::CustomKernel`).
-- Exposing unimplemented `VmmKind::Firecracker` on public CLI, SDK, or OpenAPI surfaces.
+- Exposing unimplemented `VmmKind::Firecracker` on public CLI or SDK surfaces.
 - Changing the default VMM from `libkrun` to `native`.
 
 ### Acceptance
 
-- All seven surfaces (Rust, CLI, Python, Node/TS, Go, C, REST/OpenAPI) accept `"libkrun"`, `"native"`, or omitted/default, and reject unknown values with `InvalidArgument` (`InvalidArgumentError` in Python; `Unsupported` for Rust `VmmKind::Firecracker`).
+- All six local surfaces (Rust, CLI, Python, Node/TS, Go, C) accept `"libkrun"`, `"native"`, or omitted/default, and reject unknown values with `InvalidArgument` (`InvalidArgumentError` in Python; `Unsupported` for Rust `VmmKind::Firecracker`).
 - `BOXLITE_EXPERIMENTAL` and `ExperimentalFeature` contain only `custom-kernel` and `nested-virtualization`; `boxlite mount` is visible and relies directly on engine `hot_mounts` and security checks.
-- Default REST requests omit `advanced.vmm`; explicit requests send `"libkrun"` or `"native"`.
-- `BoxInfo.vmm` and `boxlite inspect` (`Vmm`) report the box's VMM; legacy `"engine"` keys and PascalCase records deserialize cleanly.
+- `openapi/` and `apps/api/` have zero diff against `main`; `RestRuntime::create` and `RestRuntime::get_or_create` reject `advanced.vmm.is_some()` with `Unsupported`; REST `BoxInfo.vmm` is `None` (`undefined` / `""` / `NULL`).
+- Local `BoxInfo.vmm` and `boxlite inspect` (`Vmm`) report the box's VMM; legacy `"engine"` keys and PascalCase records deserialize cleanly.
 
 ## Related work and lessons
 
-We evaluated **28 projects** across three categories against primary documentation. No single cross-industry flag name exists because container tools use `runtime` while VM managers split across `vm-type`, `provider`, `driver`, and `platform`. However, mature implementations strongly converge on two rules: **per-instance create-time selection persisted with the instance** for local VMMs, and **omitted default plus server-side admission** for multi-tenant REST APIs.
+We evaluated **28 projects** across three categories against primary documentation. No single cross-industry flag name exists because container tools use `runtime` while VM managers split across `vm-type`, `provider`, `driver`, and `platform`. However, mature implementations strongly converge on two rules: **per-instance create-time selection persisted with the instance** for local VMMs, and **operator-opaque VMM selection (no public HTTP knob)** for cloud sandbox APIs.
 
 ### Categorized competitor inventory (28 projects)
 
@@ -94,41 +96,40 @@ We evaluated **28 projects** across three categories against primary documentati
 | Per-instance `--vm-type` / `vmType` | Lima, Colima, Finch, Rancher Desktop | Lowercase tokens (`qemu`, `vz`, `krunkit`) and immutability fit VM lifecycles, but `"vm-type"` clashes with BoxLite's "box" vocabulary. | Adapt | Adopt immutable lowercase tokens; name the option `vmm`. |
 | Create-time-only `--provider` | Vagrant | Passed once at `up` and remembered for `ssh`/`halt`/`destroy`; `"provider"` conflicts with cloud/auth provider terms. | Adapt | Apply `--vmm` only on `create`/`run`, never on `start`/`stop`/`exec`/`rm`. |
 | Daemon/host-global `driver` / `provider` | Multipass (`local.driver`), Podman Machine (`CONTAINERS_MACHINE_PROVIDER`) | Switching Multipass `local.driver` hides existing VMs under other drivers; Podman shares one VM across containers. | Reject | BoxLite runs one VM per box; per-box persistence avoids split namespaces. Borrow Podman's `"libkrun"` value spelling. |
-| Operator-configured VMM / `RuntimeClass` | Kata Containers, CRI-O, Kubernetes, gVisor, libvirt, OpenSandbox | Separates multi-tenant caller requests from host hypervisor binaries so servers control allowed VMMs. | Adapt | REST servers validate `advanced.vmm` and fail closed when unsupported (hosted API rejects client VMM override). |
-| No public VMM selector | Microsandbox, Apple `container`, Fly.io, E2B, Daytona, Modal, Vercel Sandbox, CodeSandbox SDK, Runloop, Blaxel, OrbStack, Incus | Keeps cloud and single-backend APIs minimal and protects operator policy, but prevents local multi-VMM selection and qualification. | Adapt | Omit `vmm` by default on REST; preserve zero-knob defaults for everyday users. |
-| **Pick:** `advanced.vmm` + flat CLI `--vmm` + flat `BoxInfo.vmm` | BoxLite (`VmmKind`, `boxlite-vmm`, `privileged`, `capabilities` precedent) | Unambiguously names the VMM layer, aligns with `VmmKind` and `boxlite-vmm`, avoids `BoxliteRuntime` / `engine` ambiguity, and keeps legacy `advanced.engine` JSON readable via serde alias. | **Pick** | Clear domain naming, zero breaking migration, and consistent across all seven surfaces. |
+| Operator-configured VMM / `RuntimeClass` | Kata Containers, CRI-O, Kubernetes, gVisor, libvirt, OpenSandbox | Separates multi-tenant caller requests from host hypervisor binaries so operators control cloud VMMs. | Adopt for cloud | Keep VMM out of public REST/OpenAPI; cloud rollout runs silently via `apps/runner` (Go SDK `SetVmm`). |
+| No public cloud VMM selector | Microsandbox, Apple `container`, Fly.io, E2B, Daytona, Modal, Vercel Sandbox, CodeSandbox SDK, Runloop, Blaxel, OrbStack, Incus | Every hosted cloud sandbox keeps VMM selection operator-opaque; avoids public OpenAPI churn and security surface expansion. | Adopt for REST | Keep `vmm` local-only across the 6 local surfaces; `RestRuntime` rejects `advanced.vmm` like `advanced.kernel`. |
+| **Pick:** Local-only `advanced.vmm` + flat CLI `--vmm` + flat `BoxInfo.vmm` | BoxLite (`VmmKind`, `boxlite-vmm`, `advanced.kernel`, `privileged`, `capabilities` precedent) | Unambiguously names the VMM layer, aligns with `VmmKind` and `boxlite-vmm`, avoids `BoxliteRuntime` / `engine` ambiguity, keeps OpenAPI unchanged, and preserves legacy `advanced.engine` JSON via serde alias. | **Pick** | Clear domain naming, zero OpenAPI churn, zero breaking migration, and consistent across all six local surfaces. |
 
 ### Naming and placement trade-offs
 
-| Dimension | `advanced.vmm` + CLI `--vmm` (**Pick**) | `advanced.engine` + CLI `--engine` | Top-level `BoxOptions.vmm` |
+| Dimension | Local-only `advanced.vmm` + CLI `--vmm` (**Pick**) | `advanced.engine` + CLI `--engine` | Top-level `BoxOptions.vmm` |
 |---|---|---|---|
-| Domain clarity | Exact match for `VmmKind` and `boxlite-vmm`; zero collision with `BoxliteRuntime` or `platform` | Generic term ("engine" can mean container engine, runtime, or VMM) | Clear name, but expands top-level `BoxOptions` for an expert knob |
+| Domain clarity | Exact match for `VmmKind` and `boxlite-vmm`; zero collision with `BoxliteRuntime` or `platform` | Generic term ("engine" can mean container engine, runtime, or VMM) | Clear name, but expands top-level `BoxOptions` for an expert local-only knob |
 | Persisted compatibility | `#[serde(alias = "engine")]` reads legacy persisted `advanced.engine` JSON seamlessly | Direct match, no alias needed | Needs dual-field precedence + conflict checks against `advanced.*` |
+| REST / OpenAPI scope | Local-only, matching `advanced.kernel` & `advanced.security`; zero OpenAPI/cloud surface churn | Same if local-only | Implies cross-runtime portability across REST |
 | Existing stable contracts | Preserves `engine_unavailable` error code, `memory_checkpoint.engine`, and `BoxConfig.engine_kind` untouched | Same | Same |
-| SDK convention alignment | Matches `privileged` and `capabilities` (`advanced.*` on create, flat on CLI & `BoxInfo`) | Matches `privileged` / `capabilities` | Diverges from `sdks/node/src/advanced_options.rs` nesting rule |
+| SDK convention alignment | Matches `privileged`, `capabilities`, and `kernel` (`advanced.*` on create, flat on CLI & `BoxInfo`) | Matches `privileged` / `capabilities` | Diverges from `sdks/node/src/advanced_options.rs` nesting rule |
 
 ### Key lessons applied
 
 - **Avoid Multipass's namespace split**: Persisting `engine_kind` per box lets `libkrun` and `native` boxes coexist in one `boxlite list`.
 - **Match Vagrant's create-only ergonomics**: Callers pass `--vmm` only on `create` or `run`; `start`, `stop`, `exec`, `inspect`, and `rm` use the saved VMM automatically.
 - **Avoid Docker/Podman's `runtime` collision**: Naming the formal option `vmm` aligns with `VmmKind` and `boxlite-vmm` while leaving `BoxliteRuntime` unambiguous.
-- **Respect the cloud trust boundary (E2B, Daytona, Fly.io, Modal, Vercel, CodeSandbox, Runloop, Blaxel)**: REST requests omit `vmm` when unset, `boxlite serve` honors `advanced.vmm`, and hosted `apps/api` fails closed with `"vmm selection is not supported for cloud boxes"`.
+- **Match every cloud sandbox peer (E2B, Daytona, Fly.io, Modal, Vercel, CodeSandbox, Runloop, Blaxel)**: Cloud VMM selection is operator policy, not a public HTTP knob. BoxLite keeps `vmm` local-only (matching `advanced.kernel`), rejects `advanced.vmm` in `RestRuntime`, leaves OpenAPI untouched, and enables silent cloud rollout inside `apps/runner` via Go SDK `advanced.SetVmm(...)`.
 
 ## How it works
 
-A caller optionally passes `vmm` (`libkrun` or `native`) at box creation; BoxLite persists the resolved `VmmKind` on `BoxConfig.engine_kind`, enforces immutability on reuse, and exposes it on `BoxInfo.vmm` and `boxlite inspect` (`Vmm`).
+A local caller optionally passes `vmm` (`libkrun` or `native`) at box creation; the local runtime persists the resolved `VmmKind` on `BoxConfig.engine_kind`, enforces immutability on reuse, and exposes it on `BoxInfo.vmm` and `boxlite inspect` (`Vmm`). `RestRuntime` rejects `advanced.vmm` before sending any HTTP request and reports `BoxInfo.vmm` as `None`.
 
 ```mermaid
 flowchart LR
     CLI["CLI: --vmm libkrun|native"] --> Opts["BoxOptions.advanced.vmm: Option&lt;VmmKind&gt;"]
-    SDK["SDKs (Rust / Py / Node / Go / C)"] --> Opts
-    REST["REST: CreateBoxRequest.advanced.vmm"] --> Opts
+    SDK["Local SDKs (Rust / Py / Node / Go / C)"] --> Opts
     Opts --> Local["Local Runtime: unwrap_or_default() -&gt; Libkrun"]
-    Opts --> Remote["RestRuntime: omit if None; send lowercase if Some"]
+    Opts --> Remote["RestRuntime: reject advanced.vmm (Unsupported)"]
     Local --> DB["Persisted BoxConfig.engine_kind"]
-    Remote --> Server["boxlite serve (supports vmm) / apps/api (fail closed)"]
-    DB --> Info["BoxInfo.vmm / Box.vmm / inspect .Vmm"]
-    Server --> Info
+    DB --> Info["Local BoxInfo.vmm / inspect .Vmm"]
+    Runner["Cloud apps/runner (Go SDK SetVmm)"] -.-> Local
 ```
 
 ### Core model and compatibility
@@ -138,20 +139,21 @@ flowchart LR
 - **Formatting and validation**: `VmmKind::as_str(self) -> &'static str` and `Display` emit lowercase `"libkrun"`, `"native"`, and `"firecracker"`. `VmmKind::parse_selectable(&str)` accepts only `"libkrun"` and `"native"`, rejecting unknown or unimplemented strings (including `"firecracker"`) with `BoxliteError::InvalidArgument` (`expected "libkrun" or "native"`). In Rust, `VmmKind::validate_selectable(self)` rejects `VmmKind::Firecracker` with `BoxliteError::Unsupported`.
 - **Default behavior**: `None` (or omitted/`""` on FFI/Go) resolves to `VmmKind::Libkrun` and is omitted during serialization (`skip_serializing_if = "Option::is_none"`).
 - **Complete removal of `ExperimentalFeature::NativeVmm`**: `ExperimentalFeature` contains only `CustomKernel` (`"custom-kernel"`) and `NestedVirtualization` (`"nested-virtualization"`). Runtime directory mounts (`boxlite mount`, `LiteBox::mount()`, `boxlite serve` `/mounts`) rely directly on `EngineCapabilities.hot_mounts`, platform checks, and `CAP_SYS_ADMIN` checks without an experimental token. Passing a custom kernel in `advanced.kernel` continues to require `ExperimentalFeature::CustomKernel`.
-- **Immutability and checkpoint guard**: Both local and REST `get_or_create` refuse cross-VMM reuse. Checkpoint creation (`--checkpoint` / `RootfsSpec::Checkpoint`) rejects any explicit `vmm` override across Rust, CLI, C, Go, Python, and Node.
-- **Metadata exposure**: `BoxInfo.vmm: Option<VmmKind>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) is populated with `Some(config.engine_kind)` locally and mapped from `Box.vmm` over REST. Older servers or records omitting `vmm` decode as `None`.
+- **Local-only boundary**: `BoxOptions::sanitize_remote` in `RestRuntime` rejects `advanced.vmm.is_some()` with `BoxliteError::Unsupported("vmm selection (advanced.vmm) is only supported by the local runtime")` — identical in placement and semantics to `advanced.kernel` and `advanced.nested_virtualization`. Untrusted REST archive imports (`import.rs`) continue rejecting `advanced.vmm`.
+- **Immutability and checkpoint guard**: Local `get_or_create` refuses cross-VMM reuse. Checkpoint creation (`--checkpoint` / `RootfsSpec::Checkpoint`) rejects any explicit `vmm` override across Rust, CLI, C, Go, Python, and Node.
+- **Metadata exposure**: `BoxInfo.vmm: Option<VmmKind>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) is populated with `Some(config.engine_kind)` locally and set to `None` over REST (since `Box` in OpenAPI does not expose VMM internals).
 
 ### Cross-surface API contract
 
-| Surface | Create option | Values | Invalid input error | Read metadata |
+| Surface | Create option (local runtime only) | Values | Invalid input error | Read metadata |
 |---|---|---|---|---|
-| Rust | `options.advanced.vmm: Option<VmmKind>` | `VmmKind::Libkrun`, `VmmKind::Native` | `BoxliteError::InvalidArgument` (`parse_selectable`) / `BoxliteError::Unsupported` (`validate_selectable` on `Firecracker`) | `info.vmm: Option<VmmKind>` |
-| CLI | `--vmm <VMM>` on `CreateArgs` & `RunArgs` | `libkrun`, `native` (`VmmArg` `ValueEnum`) | Clap value validation error | `boxlite inspect` → `Vmm` (`"libkrun"`, `"native"`, or `null`) |
-| Python | `AdvancedBoxOptions(..., vmm=None)` | `"libkrun"`, `"native"`, `None` | `InvalidArgumentError` | `info.vmm: str \| None` |
-| Node/TS | `advanced: { vmm?: BoxVmm }` | `"libkrun" \| "native"` (`BoxVmm`) | `napi::Error` (`InvalidArgument`) | `info.vmm?: string` (`undefined` when absent) |
-| Go | `advanced.SetVmm(boxlite.Vmm) error` | `VmmLibkrun`, `VmmNative`, `""` | `*boxlite.Error` (`InvalidArgument`) | `info.Vmm` (`Vmm`, `""` when unknown) |
-| C | `boxlite_advanced_options_set_vmm(adv, vmm, &err)` | `"libkrun"`, `"native"`, `NULL` / `""` | `BoxliteErrorCode::InvalidArgument` | `info->vmm` (`char *`, `NULL` when unknown; freed by `boxlite_free_box_info`) |
-| REST / OpenAPI | `CreateBoxRequest.advanced.vmm` (`VmmKind`) | `"libkrun"`, `"native"` (omitted if unset) | HTTP 400 (`InvalidArgument` / validation) | `Box.vmm` (non-nullable optional; omitted when unknown) |
+| Rust | `options.advanced.vmm: Option<VmmKind>` | `VmmKind::Libkrun`, `VmmKind::Native` | `BoxliteError::InvalidArgument` (`parse_selectable`) / `BoxliteError::Unsupported` (`validate_selectable` on `Firecracker`) | `info.vmm: Option<VmmKind>` (`None` over REST) |
+| CLI | `--vmm <VMM>` on `CreateArgs` & `RunArgs` | `libkrun`, `native` (`VmmArg` `ValueEnum`) | Clap value validation error | `boxlite inspect` → `Vmm` (`"libkrun"`, `"native"`, or `null` over REST) |
+| Python | `AdvancedBoxOptions(..., vmm=None)` | `"libkrun"`, `"native"`, `None` | `InvalidArgumentError` | `info.vmm: str \| None` (`None` over REST) |
+| Node/TS | `advanced: { vmm?: BoxVmm }` | `"libkrun" \| "native"` (`BoxVmm`) | `napi::Error` (`InvalidArgument`) | `info.vmm?: string` (`undefined` over REST) |
+| Go | `advanced.SetVmm(boxlite.Vmm) error` | `VmmLibkrun`, `VmmNative`, `""` | `*boxlite.Error` (`InvalidArgument`) | `info.Vmm` (`Vmm`, `""` over REST) |
+| C | `boxlite_advanced_options_set_vmm(adv, vmm, &err)` | `"libkrun"`, `"native"`, `NULL` / `""` | `BoxliteErrorCode::InvalidArgument` | `info->vmm` (`char *`, `NULL` over REST; freed by `boxlite_free_box_info`) |
+| REST / OpenAPI | Unsupported (`RestRuntime` rejects `advanced.vmm`) | N/A (not exposed in OpenAPI) | `BoxliteError::Unsupported` | Not exposed (`BoxInfo.vmm` decodes as `None`) |
 
 ### Concrete usage examples
 
@@ -192,7 +194,7 @@ const options: JsBoxOptions = {
 };
 ```
 
-**Go:**
+**Go (local & cloud `apps/runner`):**
 ```go
 advanced, err := boxlite.NewAdvancedBoxOptions()
 if err != nil {
@@ -214,30 +216,19 @@ boxlite_options_set_advanced(opts, advanced);
 boxlite_advanced_options_free(advanced);
 ```
 
-**REST (`POST /v1/{prefix}/boxes`):**
-```json
-{
-  "image": "alpine:latest",
-  "advanced": {
-    "vmm": "native"
-  }
-}
-```
-When `vmm` is unset, `advanced.vmm` is omitted from the JSON body so older servers (`additionalProperties: false`) keep working unchanged.
-
 ### Secondary changes
 
 - **C ABI stability**: `boxlite_advanced_options_set_vmm` takes `const char *` (matching `checkpoints.rs`) so future VMMs never break enum ABI. `CBoxInfo.vmm` is appended after `resolved_image_size` (verified by `_Static_assert` in `sdks/c/tests/test_info.c`) and freed by `boxlite_free_box_info`.
-- **REST servers**: `boxlite serve` and `openapi/reference-server/server.py` accept `advanced.vmm` and return `vmm` on `BoxResponse`. Hosted `apps/api` validates `VmmKind` against OpenAPI and fails closed on client-supplied `advanced.vmm` (`"vmm selection is not supported for cloud boxes"`).
+- **Cloud rollout path**: Because `apps/runner` creates local boxes through the Go SDK (`advanced.SetVmm(...)`), hosted deployments can roll out `native` silently per runner/pool without adding a public VMM parameter to `openapi/box.openapi.yaml`.
 - **No ambient `BOXLITE_VMM` env var**: CLI VMM selection is flag-only so ambient shell variables cannot silently break named `get_or_create` reuse or scripts.
 
 ## Validation
 
 | Claim or risk | Check | Expected result | Status |
 |---|---|---|---|
-| Backward-compatible deserialization of legacy `advanced.engine` key & PascalCase `VmmKind` values | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite --features "rest test-support" --lib -- vmm:: experimental:: runtime::options::tests runtime::import::tests rest::runtime::tests rest::types::tests litebox::init::plan_tests runtime::rt_impl::tests::get_or_create_rejects_another_engine` | Legacy `{"advanced":{"engine":"Native"}}` / `"Libkrun"` deserialize into `advanced.vmm` and re-serialize as `{"advanced":{"vmm":"native"}}`; REST omits `vmm` when `None` and enforces 9-case `get_or_create` matrix | Observed (408 passed, 0 failed, 6 ignored) |
-| CLI `--vmm` parsing, error handling, `--checkpoint` conflict, and `inspect` `.Vmm` output | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite-cli --bin boxlite -- --skip ssh_local_install_config --test-threads=4` | Valid values map to `advanced.vmm`; invalid value and `--checkpoint` combo fail; `inspect` prints `Vmm`; `mount` visible without `BOXLITE_EXPERIMENTAL` | Observed (467 passed, 0 failed, 1 ignored) |
-| OpenAPI 3.1 schema, nullability, and cloud DTO fail-closed rejection | `make test:apps:api TEST_FILES="boxlite-openapi.spec\|create-box.dto.spec"` & `openapi/reference-server` `unittest` (`test_handle_cache`) | Accepts omission, `"libkrun"`, `"native"`; rejects `null`/unknown/extra keys; cloud DTO refuses `vmm` (`"vmm selection is not supported for cloud boxes"`) | Observed (140 + 30 passed, 0 failed) |
-| C and Go SDK option validation, ABI offset, memory freeing, checkpoint guard, and `BoxInfo.vmm` / `BoxInfo.Vmm` | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite-c --lib`, `make test:unit:c` (`ctest -L unit`), `make test:unit:go` (`TestVmm\|TestCBoxInfo\|TestAdvancedOptions\|TestCheckpoint\|TestBoxOptions`) | All `vmm` valid/reset/invalid/checkpoint/leak/REST round-trip tests pass; `CBoxInfo.vmm` offset pinned | Observed (187 C-Rust + 10 C + Go PASS) |
-| Python and Node/TS SDK option validation, `SimpleBox` forwarding, checkpoint guard, and `BoxInfo.vmm` | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite-python --no-default-features --lib`, `cargo test -p boxlite-node --lib`, `vitest` (`tests/options.test.ts`), `tsc`, `prettier`, `ruff` | `InvalidArgumentError` / `InvalidArgument` on invalid values; `BoxInfo.vmm` returns `None` / `undefined` when absent | Observed (60 Py + 62 Node-Rust + 40 vitest passed, `tsc`/`prettier`/`ruff` PASS) |
-| Complete removal of `ExperimentalFeature::NativeVmm` (`"native-vmm"`) & 5-crate clippy check | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite --features "native test-support" --lib -- litebox::box_impl::mounts litebox::mounts::tests` + `cargo clippy -- -D warnings` on `boxlite`, `boxlite-cli`, `boxlite-c`, `boxlite-python`, `boxlite-node` + `cargo fmt --check` | `mount` works without `BOXLITE_EXPERIMENTAL=native-vmm`; `"native-vmm"` rejected as unknown; 0 clippy warnings/errors across all 5 crates | Observed (17 native-mounts passed, 5-crate clippy 0 warnings, `cargo fmt --check` PASS) |
+| Backward-compatible deserialization of legacy `advanced.engine` key & PascalCase `VmmKind` values | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite --features "rest test-support" --lib -- vmm:: experimental:: runtime::options::tests runtime::import::tests` | Legacy `{"advanced":{"engine":"Native"}}` / `"Libkrun"` deserialize into `advanced.vmm` and re-serialize as `{"advanced":{"vmm":"native"}}` | Observed (re-verify after REST trim) |
+| Local-only REST refusal & zero OpenAPI/cloud diff | `git diff origin/main -- openapi/ apps/api/` + `cargo test -p boxlite --features "rest test-support" --lib -- rest::runtime::tests rest::types::tests` | Empty diff on `openapi/` and `apps/api/`; `RestRuntime` rejects `advanced.vmm` (`Unsupported`) and reports `BoxInfo.vmm == None` | Planned (pending REST trim test run) |
+| CLI `--vmm` parsing, error handling, `--checkpoint` conflict, and `inspect` `.Vmm` output | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite-cli --bin boxlite -- --skip ssh_local_install_config --test-threads=4` | Valid values map to `advanced.vmm`; invalid value and `--checkpoint` combo fail; `inspect` prints `Vmm`; `mount` visible without `BOXLITE_EXPERIMENTAL` | Planned (re-verify after `serve` trim) |
+| C and Go SDK option validation, ABI offset, memory freeing, checkpoint guard, and `BoxInfo.vmm` / `BoxInfo.Vmm` | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite-c --lib`, `make test:unit:c` (`ctest -L unit`), `make test:unit:go` | All local `vmm` valid/reset/invalid/checkpoint/leak tests pass; REST `SetVmm` rejected (`Unsupported`); `CBoxInfo.vmm` offset pinned | Planned (update C/Go REST unit tests for local-only) |
+| Python and Node/TS SDK option validation, `SimpleBox` forwarding, checkpoint guard, and `BoxInfo.vmm` | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite-python --no-default-features --lib`, `cargo test -p boxlite-node --lib`, `vitest`, `tsc`, `prettier`, `ruff` | `InvalidArgumentError` / `InvalidArgument` on invalid values; `BoxInfo.vmm` returns `None` / `undefined` when absent | Observed (60 Py + 62 Node-Rust + 40 vitest passed) |
+| Complete removal of `ExperimentalFeature::NativeVmm` (`"native-vmm"`) & 5-crate clippy check | `BOXLITE_DEPS_STUB=1 cargo test -p boxlite --features "native test-support" --lib -- litebox::box_impl::mounts litebox::mounts::tests` + `cargo clippy -- -D warnings` on all 5 Rust crates | `mount` works without `BOXLITE_EXPERIMENTAL=native-vmm`; `"native-vmm"` rejected as unknown; 0 clippy warnings/errors | Observed (17 native-mounts passed; re-verify clippy after REST trim) |
