@@ -113,16 +113,15 @@ function AccountPreference({
       const accountQueries = { queryKey: accountQueryKey }
       await queryClient.cancelQueries(accountQueries)
       if (decision.allowed === false) clearSignupSource()
-      // Withdraw everywhere immediately. Only a scoped read can authorize a new start.
+      // A cache write counts as a fetch after mount, even in a newly selected organization.
+      // Clear replay permission until the new scoped response confirms the creator's choice.
       queryClient.setQueriesData<ConsolePreference>(accountQueries, (cached) => {
         if (!cached) return
-        const usage = decision.allowed !== false && cached.usage
-        const recordingEnabled = usage && decision.recording && cached.recordingEnabled
         return {
           ...decision,
-          usage,
-          recordingEnabled,
-          enabledFrom: recordingEnabled && decision.allowed === true ? cached.enabledFrom : null,
+          usage: decision.allowed !== false && cached.usage,
+          recordingEnabled: false,
+          enabledFrom: null,
         }
       })
       void queryClient.invalidateQueries(accountQueries)

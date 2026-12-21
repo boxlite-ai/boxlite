@@ -256,6 +256,7 @@ Turning usage analytics off pushes an all-denied consent update. Turning it back
 #### Session recordings and error reports
 
 The Console loads the bundled recorder only when a fresh organization preference read returns `recordingEnabled: true`.
+Saving any switch pauses capture until the API confirms the current organization's preferences, even if the save began in another organization.
 PostHog project settings control replay availability, sampling and minimum duration.
 
 Unhandled errors also require current version 2 grants from both parties. A refusal applies at any version.

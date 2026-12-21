@@ -252,6 +252,37 @@ it('waits for a fresh read when returning to a previously allowed organization',
   expect(record).not.toHaveBeenCalledWith('organization', true, expect.anything())
 })
 
+it('cannot authorize recording from a late account save while the new organization is pending', async () => {
+  allowed = true
+  await mount()
+  expect(record).toHaveBeenLastCalledWith('organization', true, true)
+  organizationId = 'another'
+  await mount()
+  const save = Promise.withResolvers<unknown>()
+  http.put.mockReturnValueOnce(save.promise)
+  await click(reports, 'switch')
+  expect(http.put).toHaveBeenCalledWith(...saved('reports', false))
+
+  record.mockClear()
+  organizationId = 'organization'
+  const scopedRead = Promise.withResolvers<unknown>()
+  http.get.mockReturnValue(scopedRead.promise)
+  await mount()
+  await act(async () => {
+    save.resolve({ data: { allowed: null, recording: true, version: analyticsNoticeVersion, decidedAt: null } })
+    await pause()
+  })
+  expect(http.get).toHaveBeenCalledTimes(4)
+  expect(record).not.toHaveBeenCalledWith('organization', true, expect.anything())
+  await act(async () => {
+    scopedRead.resolve({
+      data: { allowed: null, recording: true, usage: true, recordingEnabled: false, enabledFrom: null },
+    })
+    await pause()
+  })
+  expect(record).not.toHaveBeenCalledWith('organization', true, expect.anything())
+})
+
 it('cannot restart from a stale recording decision after withdrawal and an A → B → A switch', async () => {
   await mount()
   const stale = Promise.withResolvers<unknown>()
