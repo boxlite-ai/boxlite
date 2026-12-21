@@ -202,14 +202,18 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-Usage analytics is on by default. Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change it. Each choice covers the signed-in account and organizations it created.
+Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change the defaults for new and existing accounts.
+Each switch shows the signed-in account's choice, which also applies to organizations the account created.
 
-| Switch                                   | Default | Off saves                                                         | On saves                              |
-| ---------------------------------------- | ------- | ----------------------------------------------------------------- | ------------------------------------- |
-| **Usage analytics**                      | On      | `allowed=false`: no PostHog events, no Tag Manager, no recordings | Clears the choice back to the default |
-| **Session recordings and error reports** | Off     | Clears the choice back to the default                             | A grant (`allowed=true`)              |
+| Switch | Default | What turning it off does |
+| --- | --- | --- |
+| Usage analytics | On | Stops usage events, Tag Manager, recordings and reports. Preserves the recording preference. |
+| Session recordings | On | Stops recordings and withdraws the reporting grant. Usage analytics continues. |
+| Error reports and signup attribution | Off | Stops sharing browser errors and signup sources. Recordings continue. |
 
-A member's "off" or the organization creator's "off" stops collection (see the [API contract](../api/README.md#querying-activity-in-posthog)).
+Either the member or the organization creator can veto recording.
+For example, if the creator disables recording, a member's switch can still show **On** for their own account.
+The [API relay](../api/README.md#console-recordings-relay) drops their recordings for that organization.
 
 #### Joining boxlite.ai visits
 
@@ -224,7 +228,7 @@ The Console's posthog-js uses the website's project key and `localStorage` persi
 
 Server events use the same OIDC subject as their distinct ID, so they join that person. Logout calls `posthog.reset()`, so the next sign-in starts from a new anonymous ID.
 
-Only `$identify`, `$create_alias` and `$groupidentify` pass `before_send`. They keep route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
+For identity, `before_send` passes only `$identify`, `$create_alias` and `$groupidentify`. They keep route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
 
 Requests go through the first-party `/ingest` on the Console's own origin (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
 
@@ -251,21 +255,25 @@ Turning usage analytics off pushes an all-denied consent update. Turning it back
 
 #### Session recordings and error reports
 
-Masked session recordings and unhandled browser errors need the **Session recordings and error reports** grant from both the member and the organization creator. The notice is version 2, so a grant saved under version 1 counts as no choice; a saved refusal still applies.
+The Console loads the bundled recorder only when a fresh organization preference read returns `recordingEnabled: true`.
+PostHog project settings control replay availability, sampling and minimum duration.
 
-Recording starts only after the API confirms the scoped grant, not on the pending switch. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+Unhandled errors also require current version 2 grants from both parties. A refusal applies at any version.
 
-A recording keeps page layout and element attributes:
+```text
+Signed-in member → organization preference → eligible → recorder → authenticated relay
+                                         ↘ denied or unreadable → stop recording
+```
 
-- Every text node and input is masked; terminals (`.xterm`), iframes, canvases and videos are blocked.
-- Page URLs become the route template, such as `https://<console>/dashboard/apps/:appId`.
-- Element attributes are recorded as rendered, because posthog-js 1.373.5 cannot mask them: a `title` such as an API key's name, or a link `href` with a Box ID.
-- The recorder's copy of the SDK configuration, which holds the relay's bearer header, and the first-visit person properties are removed before sending.
-- Console logs, network headers and bodies are never recorded. The options are pinned in `src/lib/console-recording.ts`, so PostHog project settings cannot widen them. Sampling and minimum duration follow the PostHog project.
+The [masking rules](src/lib/replay-masking.ts) protect free text, credentials and customer content by default.
 
-Error reports keep the route template, drop referrers, session-entry fields and breadcrumb steps, and strip query strings and fragments from URLs in error messages.
+- Mark a reviewed static label on its direct element with `data-replay-label`. Only matching text appears. A label on a parent cannot expose child content.
+- Only marked CPU, memory, disk and duration inputs expose bounded numeric values. The initial value and subsequent edits use the same check.
+- Terminals, iframes, canvases, videos and file inputs are blocked. Titles, link targets, inline styles and custom data attributes are masked. Layout classes, stylesheet content and selected icon geometry support rendering.
+- Page URLs become route templates such as `https://<console>/dashboard/apps/:appId`. The Console excludes logs, network headers and bodies, the SDK configuration containing relay credentials, and first-visit person properties.
 
-Withdrawal, an organization switch or sign-out stops recording and error capture and returns posthog-js to the PostHog host. PostHog storage stays in memory, so each page load starts a new recording.
+Error reports drop referrers, session-entry fields and breadcrumb steps. They strip query strings and fragments from URLs in error messages.
+Withdrawal, an organization switch, token loss or sign-out stops recording, clears relay credentials and restores the first-party `/ingest` proxy.
 
 ### Webhook
 

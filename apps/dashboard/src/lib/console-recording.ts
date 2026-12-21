@@ -1,8 +1,8 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import type { CaptureResult, PostHog, PostHogConfig } from 'posthog-js'
 import { consolePage } from '@/hooks/useConsoleAnalytics'
+import { replayMasking } from './replay-masking'
 
-const forwardedEvents = new Set(['$snapshot', '$exception'])
 const identityEvents = new Set(['$identify', '$create_alias', '$groupidentify'])
 const droppedProperties = [
   '$referrer',
@@ -13,8 +13,8 @@ const droppedProperties = [
   '$exception_steps',
 ]
 const urlSuffix = /(https?:\/\/[^\s?#'"]+)[?#][^\s'"]*/g
-// True only between a verified grant and its end; `beforeSend` drops recordings otherwise.
-let granted = false
+let recording = false
+let reportsAllowed = false
 // True while the account's usage analytics is on; `beforeSend` drops identity events otherwise.
 let identityAllowed = false
 
@@ -46,9 +46,7 @@ export const recordingOptions: Partial<PostHogConfig> = {
   disable_session_recording: true,
   enable_recording_console_log: false,
   session_recording: {
-    maskAllInputs: true,
-    maskTextSelector: '*',
-    blockSelector: '.xterm, iframe, canvas, video',
+    ...replayMasking,
     captureCanvas: { recordCanvas: false },
     recordCrossOriginIframes: false,
     recordHeaders: false,
@@ -69,7 +67,7 @@ function scrubPage(properties: Record<string, unknown>) {
 }
 
 /**
- * Passes identity events while usage is on, and recordings and exceptions while replay is granted,
+ * Passes identity events, snapshots and exceptions under their respective permissions,
  * with URLs reduced to templates. Identity events keep `$set` (such as email) and the website's
  * `$initial_utm_*` from `$set_once`; other events omit the person envelope, which carries first-visit URLs.
  */
@@ -89,7 +87,7 @@ export function beforeSend(event: CaptureResult | null): CaptureResult | null {
       ...(campaign.length && { $set_once: Object.fromEntries(campaign) }),
     }
   }
-  if (!granted || !forwardedEvents.has(event.event)) return null
+  if (!recording || (event.event !== '$snapshot' && !(reportsAllowed && event.event === '$exception'))) return null
   const properties = { ...event.properties }
   const sent = { uuid: event.uuid, event: event.event, timestamp: event.timestamp, properties }
   if (event.event === '$snapshot') {
@@ -109,25 +107,27 @@ export function beforeSend(event: CaptureResult | null): CaptureResult | null {
  * posthog-js attaches `request_headers` to every request, so flags move to the relay too:
  * the bearer token must never reach PostHog.
  */
-export function startConsoleRecording(posthog: PostHog, relay: string, token: string) {
-  granted = true
+export function startConsoleRecording(posthog: PostHog, relay: string, token: string, reports = false) {
+  recording = true
+  reportsAllowed = reports
   posthog.set_config({
     api_host: relay,
     flags_api_host: relay,
     request_headers: { Authorization: `Bearer ${token}` },
     disable_session_recording: false,
-    capture_exceptions: { capture_unhandled_errors: true, capture_unhandled_rejections: true },
+    capture_exceptions: reports && { capture_unhandled_errors: true, capture_unhandled_rejections: true },
   })
   posthog.opt_in_capturing({ captureEventName: false })
 }
 
 /** Replaces the relay's bearer token; ignored unless recording. */
 export function refreshRecordingToken(posthog: PostHog, token: string) {
-  if (granted) posthog.set_config({ request_headers: { Authorization: `Bearer ${token}` } })
+  if (recording) posthog.set_config({ request_headers: { Authorization: `Bearer ${token}` } })
 }
 
 export function stopConsoleRecording(posthog: PostHog, host: string) {
-  granted = false
+  recording = false
+  reportsAllowed = false
   posthog.set_config({
     api_host: host,
     flags_api_host: host,

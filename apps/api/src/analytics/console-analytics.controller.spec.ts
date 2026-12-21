@@ -33,6 +33,7 @@ describe('Console analytics HTTP boundary', () => {
   const consent = {
     claimSignupOrganization: jest.fn(async (): Promise<string | undefined> => undefined),
     decide,
+    setPreference: jest.fn(async () => ({ allowed: null, recording: false })),
     preference: jest.fn(async () => ({ allowed: true })),
     consolePreference: jest.fn(async () => ({ allowed: true, enabledFrom: null })),
     requireMember: jest.fn(async (id, organization) => {
@@ -235,6 +236,21 @@ describe('Console analytics HTTP boundary', () => {
     }
     expect(decide).toHaveBeenCalledTimes(2)
   })
+  it('changes one known setting for the authenticated account at the current notice version', async () => {
+    const path = '/analytics/preferences'
+    const choice = { setting: 'recording', enabled: false, version: analyticsNoticeVersion }
+    expect((await request(path, 'PUT', undefined, choice)).status).toBe(401)
+    for (const invalid of [{ version: 1 }, { setting: 'legacy' }, { enabled: null }, { enabled: 'true' }]) {
+      expect((await request(path, 'PUT', bearer, { ...choice, ...invalid })).status).toBe(400)
+    }
+    expect(consent.setPreference).not.toHaveBeenCalled()
+    for (const setting of ['usage', 'recording', 'reports']) {
+      const response = await request(path, 'PUT', bearer, { ...choice, setting, userId: 'outsider' })
+      expect(response.status).toBe(200)
+      expect(consent.setPreference).toHaveBeenLastCalledWith('member', setting, false)
+    }
+  })
+
   it('accepts only known templates and controls for the member’s organization', async () => {
     const events = '/analytics/organizations/' + org + '/console-events'
     const page = { event: '$pageview', page: '/dashboard/boxes', occurredAt: new Date().toISOString() }

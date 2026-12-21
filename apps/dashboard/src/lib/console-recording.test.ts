@@ -46,13 +46,19 @@ describe('Console recording', () => {
     expect(recordingOptions.session_recording?.blockSelector).toContain('.xterm')
   })
 
-  it('drops every event until a grant starts recording', () => {
+  it('drops every event until recording starts', () => {
     expect(beforeSend(event('$snapshot'))).toBeNull()
     expect(beforeSend(event('$exception'))).toBeNull()
   })
 
-  it('passes only recordings and scrubbed exceptions while granted', () => {
+  it('passes snapshots without granting error reporting by default', () => {
     startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token')
+    expect(beforeSend(event('$snapshot', { $snapshot_data: [1] }))?.properties).toEqual({ $snapshot_data: [1] })
+    expect(beforeSend(event('$exception'))).toBeNull()
+  })
+
+  it('passes only recordings and scrubbed exceptions while granted', () => {
+    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token', true)
     for (const name of ['$pageview', '$identify', '$groupidentify', '$feature_flag_called', '$opt_in'])
       expect(beforeSend(event(name))).toBeNull()
     expect(beforeSend(event('$snapshot', { $snapshot_data: [1] }))?.properties).toEqual({ $snapshot_data: [1] })
@@ -95,7 +101,7 @@ describe('Console recording', () => {
   })
 
   it('drops session entry URLs and referrers from exceptions', () => {
-    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token')
+    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token', true)
     const sent = beforeSend(
       event('$exception', {
         $session_entry_url: 'https://console.test/dashboard/apps/a1?token=secret',

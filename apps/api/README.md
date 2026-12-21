@@ -1840,7 +1840,9 @@ Product analytics is on by default; a saved "off" withdraws it.
 An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
 
 Events keep their user distinct IDs, so they join the person the Console identifies with the same OIDC subject, including that person's earlier boxlite.ai visits.
-Session recordings, error reports (the Console relay) and signup attribution still need current grants from every subject.
+
+Masked [Console recordings](#console-recordings-relay) default to on unless either party disables usage or recording.
+Error reports and signup attribution require current grants from every subject.
 An unknown subject or an unavailable decision produces no PostHog event.
 
 Operational logging, metering and functional flag evaluation run independently.
@@ -1933,7 +1935,37 @@ It forwards only the body and content type, with an 8 MB cap. It never forwards 
 
 ### Console recordings relay
 
-The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT. The relay calls `AnalyticsConsentService.dispatch` with the member and organization, so the member and creator grants must both predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
+The Console sends batches under `/api/analytics/organizations/<id>/posthog/` with the member's JWT.
+The relay checks membership and drops ineligible batches with HTTP 204 so posthog-js does not retry them.
+
+| Endpoint | Data | Required decision |
+| --- | --- | --- |
+| `POST s/` | Masked snapshots | A fresh database read confirms a known creator and neither party disabled usage or recording |
+| `POST e/` | Browser errors | Both current reporting grants predate the request, checked through `AnalyticsConsentService.dispatch` |
+
+`GET /api/analytics/organizations/<id>/consent` returns the member's own `recording` switch and the organization's effective `usage`, `recordingEnabled` and `enabledFrom`.
+For example, a member and creator without saved choices get recording and usage enabled, with `enabledFrom: null` because reports are off.
+
+`PUT /api/analytics/preferences` changes one account switch per request.
+For example, `{"setting":"recording","enabled":false,"version":2}` saves a recording refusal without disabling usage.
+
+| Action | Effect on the reporting grant |
+| --- | --- |
+| Enable `reports` with usage and recording on | Creates a grant. The later of the member and creator grant times determines `enabledFrom`. |
+| Repeat an enable | Preserves the grant timestamp |
+| Disable `reports`, `recording` or `usage` | Withdraws the grant and clears `enabledFrom` |
+| Restore usage or recording | Leaves reports off. Restoring usage preserves any recording refusal. |
+| Grant reports again | Starts a fresh grant at the new decision time |
+
+Older Consoles send `PUT /api/analytics/consent`. A null choice saves usage alone, true enables all three switches and false disables usage.
+The [storage contract](../../docs/contributing/architecture/platform/schema.md#console-analytics-preferences) describes compatibility during rollout.
+
+**Before deployment**, reconcile the published privacy notice, `LEGAL_PRIVACY_VERSION` and any applicable regional consent requirements.
+An earlier recording-only withdrawal that deleted the row is indistinguishable from an untouched account. Both receive the default.
+
+- **Staging** — Inspect a sampled replay and verify that snapshots use `s/` and opted-in errors use `e/`. The authenticated relay does not handle a project override to `i/v0/e/`.
+- **Rollout** — Apply the migration and finish rolling out the API before deploying the Console.
+- **Rollback** — Roll back the Console first, retain the schema and block legacy consent writes while running an API that deletes null decisions.
 
 While recording, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
 
@@ -1953,7 +1985,7 @@ Use public campaign labels for `utm_source`, `ref`, `utm_medium`, `utm_campaign`
 
 An identifier that fits the same format can also pass, so keep personal identifiers and secrets out of campaign links. For browser referrers, the Console keeps only the external hostname and skips login callbacks.
 
-Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
+Signup attribution requires **Error reports and signup attribution**. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
 
 The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It marks the claim in the existing consent row and submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
 

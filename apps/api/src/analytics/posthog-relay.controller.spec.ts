@@ -16,6 +16,10 @@ describe('PostHog relay', () => {
   const dispatched: { subjects: AnalyticsSubjects; at: Date; purpose?: string }[] = []
   let granted = true
   const consent = {
+    consolePreference: jest.fn(async (id: string, organization: string) => {
+      if (id !== 'member' || organization !== org) throw new ForbiddenException()
+      return { recordingEnabled: true, enabledFrom: null }
+    }),
     requireMember: jest.fn(async (id: string, organization: string) => {
       if (id !== 'member' || organization !== org) throw new ForbiddenException()
     }),
@@ -105,16 +109,16 @@ describe('PostHog relay', () => {
     await new Promise<void>((r) => jwks.close(() => r()))
   })
 
-  it('forwards a granted batch byte for byte without credentials, cookies or the client address', async () => {
+  it('forwards authorized snapshots without a reports grant, credentials, cookies or the client address', async () => {
+    granted = false
     const body = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0x00, 0x7f])
     const res = await post(`${org}/posthog/s/?compression=gzip-js&ver=1.373.5`, body, {
       Cookie: 'session=secret; ph_x=1',
       'X-Forwarded-For': '203.0.113.9',
     })
     expect(res.status).toBe(200)
-    expect(dispatched).toEqual([
-      { subjects: { users: ['member'], organizations: [org] }, at: expect.any(Date), purpose: 'granted' },
-    ])
+    expect(consent.consolePreference).toHaveBeenLastCalledWith('member', org)
+    expect(dispatched).toHaveLength(0)
     expect(received).toHaveLength(1)
     expect(received[0].url).toBe('/s/?ip=0&compression=gzip-js')
     expect(received[0].body).toEqual(body)
@@ -122,6 +126,15 @@ describe('PostHog relay', () => {
     expect(received[0].headers).not.toHaveProperty('cookie')
     expect(received[0].headers).not.toHaveProperty('authorization')
     expect(received[0].headers).not.toHaveProperty('x-forwarded-for')
+  })
+
+  it('checks recording again on each batch and never forwards a denied or unreadable decision', async () => {
+    expect((await post(`${org}/posthog/s/`, 'first')).status).toBe(200)
+    consent.consolePreference.mockResolvedValueOnce({ recordingEnabled: false, enabledFrom: null })
+    expect((await post(`${org}/posthog/s/`, 'second')).status).toBe(204)
+    consent.consolePreference.mockRejectedValueOnce(new ForbiddenException())
+    expect((await post(`${org}/posthog/s/`, 'third')).status).toBe(403)
+    expect(received.map((r) => r.body.toString())).toEqual(['first'])
   })
 
   it('forwards only known query parameters with known values', async () => {
@@ -147,7 +160,9 @@ describe('PostHog relay', () => {
     granted = false
     const res = await post(`${org}/posthog/e/`, '{"event":"$exception"}')
     expect(res.status).toBe(204)
-    expect(dispatched).toHaveLength(1)
+    expect(dispatched).toEqual([
+      { subjects: { users: ['member'], organizations: [org] }, at: expect.any(Date), purpose: 'granted' },
+    ])
     expect(received).toHaveLength(0)
   })
 

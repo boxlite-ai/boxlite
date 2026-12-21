@@ -16,6 +16,8 @@ import { AuthGuard } from '@nestjs/passport'
 import { IsBoolean, IsIn, IsISO8601, IsOptional, IsString, Matches, MaxLength, ValidateIf } from 'class-validator'
 import {
   analyticsNoticeVersion,
+  analyticsSettings,
+  type AnalyticsSetting,
   billingTabs,
   consoleActions,
   consoleControls,
@@ -40,8 +42,14 @@ import { AnalyticsConsentService } from './services/analytics-consent.service'
 import { logSignupAttribution, logSignupAttributionSkip, signupAttributionEvent } from './signup-attribution-log'
 
 class ConsentChoice {
-  /** `null` clears the saved choice, so the default applies again. */
+  /** Older Consoles send null for usage without recording. */
   @ValidateIf((_input, value) => value !== null) @IsBoolean() allowed: boolean | null
+  @IsIn([analyticsNoticeVersion]) version: number
+}
+
+class PreferenceChange {
+  @IsIn(analyticsSettings) setting: AnalyticsSetting
+  @IsBoolean() enabled: boolean
   @IsIn([analyticsNoticeVersion]) version: number
 }
 
@@ -90,6 +98,11 @@ export class ConsoleAnalyticsController {
   @Put('consent')
   decide(@AuthContext() actor: Principal, @Body() choice: ConsentChoice) {
     return this.consent.decide(actor.userId, choice.allowed)
+  }
+
+  @Put('preferences')
+  setPreference(@AuthContext() actor: Principal, @Body() choice: PreferenceChange) {
+    return this.consent.setPreference(actor.userId, choice.setting, choice.enabled)
   }
 
   @Post('signup-source')

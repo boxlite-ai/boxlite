@@ -14,10 +14,14 @@ vi.mock('./useConfig', () => ({
   useConfig: () => ({ apiUrl: 'https://api.console.test/api', posthog: { host: 'https://us.posthog.com' } }),
 }))
 vi.mock('posthog-js/dist/posthog-recorder', () => ({}))
-vi.mock('posthog-js/dist/exception-autocapture', () => ({}))
+const loadReports = vi.hoisted(() => Promise.withResolvers<void>())
+vi.mock('posthog-js/dist/exception-autocapture', async () => {
+  await loadReports.promise
+  return {}
+})
 
-function Console({ enabledFrom }: { enabledFrom: string | null }) {
-  useConsoleRecording('org-1', enabledFrom)
+function Console({ recording, reports }: { recording: boolean; reports: boolean }) {
+  useConsoleRecording('org-1', recording, reports)
   return null
 }
 
@@ -25,8 +29,8 @@ describe('useConsoleRecording', () => {
   const relay = 'https://api.console.test/api/analytics/organizations/org-1/posthog'
   let container: HTMLDivElement
   let root: Root
-  const render = async (enabledFrom: string | null) => {
-    await act(async () => root.render(<Console enabledFrom={enabledFrom} />))
+  const render = async (recording: boolean, reports = false) => {
+    await act(async () => root.render(<Console recording={recording} reports={reports} />))
   }
 
   beforeEach(() => {
@@ -39,26 +43,41 @@ describe('useConsoleRecording', () => {
 
   afterEach(() => act(() => root.unmount()))
 
-  it('does nothing without a verified grant', async () => {
-    await render(null)
+  it('does nothing without a scoped recording decision', async () => {
+    await render(false)
     expect(posthog.set_config).not.toHaveBeenCalled()
     expect(posthog.opt_in_capturing).not.toHaveBeenCalled()
   })
 
-  it('starts through the relay on a grant and follows token refreshes', async () => {
-    await render('2026-12-12T00:00:00.000Z')
+  it('starts through the relay without exceptions by default and follows token refreshes', async () => {
+    await render(true)
     expect(posthog.set_config).toHaveBeenCalledWith(
-      expect.objectContaining({ api_host: relay, request_headers: { Authorization: 'Bearer first' } }),
+      expect.objectContaining({
+        api_host: relay,
+        request_headers: { Authorization: 'Bearer first' },
+        disable_session_recording: false,
+        capture_exceptions: false,
+      }),
     )
     expect(posthog.opt_in_capturing).toHaveBeenCalledWith({ captureEventName: false })
     auth.user = { access_token: 'second' }
-    await render('2026-12-12T00:00:00.000Z')
+    await render(true)
     expect(posthog.set_config).toHaveBeenLastCalledWith({ request_headers: { Authorization: 'Bearer second' } })
   })
 
-  it('stops and returns to PostHog when the grant ends, leaving the usage opt-in alone', async () => {
-    await render('2026-12-12T00:00:00.000Z')
-    await render(null)
+  it('cancels a pending start on withdrawal and stops an active recorder on token loss', async () => {
+    await render(true, true)
+    await render(false)
+    loadReports.resolve()
+    await vi.dynamicImportSettled()
+    expect(posthog.set_config).not.toHaveBeenCalled()
+
+    await render(true, true)
+    expect(posthog.set_config).toHaveBeenCalledWith(
+      expect.objectContaining({ capture_exceptions: expect.objectContaining({ capture_unhandled_errors: true }) }),
+    )
+    auth.user = undefined
+    await render(true, true)
     expect(posthog.set_config).toHaveBeenLastCalledWith(
       expect.objectContaining({ api_host: 'https://console.test/ingest', request_headers: {} }),
     )

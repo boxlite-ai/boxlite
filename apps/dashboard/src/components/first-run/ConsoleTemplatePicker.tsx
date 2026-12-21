@@ -97,7 +97,7 @@ export function ConsoleTemplatePicker() {
           <Tabs value={category} onValueChange={setCategory} className="min-w-0 max-w-full">
             <TabsList variant="segmented" aria-label="Environment category" className="h-auto flex-wrap gap-1">
               {TEMPLATE_CATEGORIES.map((item) => (
-                <TabsTrigger key={item} value={item} className="ml-0 h-9 px-3">
+                <TabsTrigger key={item} value={item} data-replay-label={item} className="ml-0 h-9 px-3">
                   <TabIcon name={CATEGORY_ICONS[item]} />
                   {item}
                 </TabsTrigger>
@@ -138,7 +138,9 @@ export function ConsoleTemplatePicker() {
               >
                 <div className="flex items-center gap-2.5">
                   <TemplateIcon id={item.id} />
-                  <span className="font-display text-meta font-semibold">{item.name}</span>
+                  <span className="font-display text-meta font-semibold" data-replay-label={item.name}>
+                    {item.name}
+                  </span>
                   {activeId === item.id && <span className="ml-auto text-meta text-brand">✓</span>}
                 </div>
                 <p className="mt-2 font-display text-meta leading-relaxed text-muted-foreground">{item.description}</p>
@@ -191,6 +193,7 @@ export function ConsoleTemplatePicker() {
             className="w-full justify-center py-2.5"
             disabled={!canCreate || busy || !validTemplateImage(image) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)}
             data-console-action="quickstart_template_create_click"
+            data-replay-label="Create Box"
             onClick={() => void deploy()}
           >
             {busy ? 'Creating Box…' : 'Create Box'}
