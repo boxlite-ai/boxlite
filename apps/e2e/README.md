@@ -893,8 +893,12 @@ Boxes and checkpoints in place. The environment owner handles drain and cleanup.
 ### Dual Runner CI
 
 The Linux x64 Go Tests job runs these cases with the existing Runner KVM
-tests whenever the Go suite is selected. Drafts defer Test. Both Runner
-versions use the job's restored Go archive and debug runtime.
+tests whenever the Go suite is selected. Drafts defer Test. Runner A
+starts with the published Linux x64 v0.17.2 binary. Setup verifies the
+archive against a pinned SHA-256 digest before extraction and reads the
+matching Agent installation files from a sparse checkout. Both versions
+use the restored debug runtime. Only the current Runner links against
+the job's Go archive.
 
 The suite uses a fresh GitHub-hosted machine
 with KVM, FUSE, Docker Compose and systemd. The two services have separate

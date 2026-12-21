@@ -13,7 +13,6 @@ from xml.etree import ElementTree
 
 import local
 
-LEGACY = local.ROOT / "target/legacy"
 A = "boxlite-e2e"
 B = "boxlite-e2e-b"
 REPORT = local.STATE / "agent-lifecycle.xml"
@@ -191,7 +190,7 @@ def main():
             local.compose(["up", "-d"], env)
             local.wait_dependencies(env)
             local.create_bucket(env)
-            local.start(env, start_runner=lambda: a.start(env, LEGACY / "target/e2e/bin/runner"))
+            local.start(env, start_runner=lambda: a.start(env, local.STATE / "bin/boxlite-runner"))
             local.fixture(env)
             asyncio.run(exercise(env, a, b))
             pair = Placement(a, b, env)

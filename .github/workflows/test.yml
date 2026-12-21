@@ -1016,7 +1016,13 @@ jobs:
 
       - uses: actions/checkout@v5
         with:
-          ref: 5287de273e99bd4364c44357d6d70a3e35e3db26
+          # Only the installation files from v0.17.2 are needed.
+          ref: 97af9a7f9b226d7d9e52bcce3f1e3a1487377fbc
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /apps/infra/mdeploy/runner-codex/
+            /apps/infra/mdeploy/runner-opencode/
+            /src/boxlite/src/agents/home.sh
           path: target/legacy
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -1038,7 +1044,7 @@ jobs:
           make _ensure-kvm
           timeout 5m make _coverage-go-kvm
 
-          # The restored runtime and Go archive serve both Runner versions.
+          # The current Runner uses the restored Go archive.
           test -c /dev/fuse
           corepack enable
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
@@ -1049,9 +1055,6 @@ jobs:
           echo user_allow_other | sudo tee -a /etc/fuse.conf
           make test:e2e:deps test:e2e:deps:apps
           make test:e2e:build:python test:e2e:build:runner test:e2e:build:proxies
-          mkdir -p target/legacy/target
-          ln -s "$PWD/target/debug" target/legacy/target/debug
-          make -C target/legacy test:e2e:build:runner E2E_STATE_DIR="$PWD/target/legacy/target/e2e"
           bash apps/e2e/prepare_agents.sh target/e2e
           .venv-e2e/bin/python apps/e2e/dual_runner.py
       - uses: actions/upload-artifact@v4

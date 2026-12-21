@@ -2,7 +2,16 @@
 # Assemble both installation layouts from the matching checkout's pinned releases.
 set -euo pipefail
 state=$1
-mkdir -p "$state"
+mkdir -p "$state/bin"
+
+# Pin the published Runner independently of the SDK built by this checkout.
+archive=$state/boxlite-runner-v0.17.2-linux-amd64.tar.gz
+digest=cd5f96fdec1a8f2d1c0716aa613db84e8ad59f0a7e4b9c04f3594d9a0218c8b0
+curl --fail --location --retry 3 --proto '=https' -o "$archive" \
+  "https://github.com/boxlite-ai/boxlite/releases/download/v0.17.2/${archive##*/}"
+printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+tar -xzf "$archive" -C "$state/bin" boxlite-runner
+test -x "$state/bin/boxlite-runner"
 
 install_release() {
   local tree=$1 layout=$2 name=$3 dir manifest version archive digest release
