@@ -33,7 +33,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 runtime_dir=$(bash "$script_dir/cargo-runtime-dir.sh" -p boxlite-cli --release)
-for binary in boxlite-shim boxlite-guest guest-mke2fs guest-resize2fs; do
+for binary in boxlite-shim boxlite-telemetry-upload boxlite-guest guest-mke2fs guest-resize2fs; do
     if [[ ! -f "$runtime_dir/$binary" || ! -s "$runtime_dir/$binary" || ! -x "$runtime_dir/$binary" ]]; then
         printf 'Missing or invalid runtime executable: %s\n' "$runtime_dir/$binary" >&2
         exit 1
