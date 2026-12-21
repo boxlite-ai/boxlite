@@ -614,4 +614,29 @@ describe('JobStateHandlerService CREATE_BOX completion image pin', () => {
     expect(h.boxRepository.recoverFromCreateTimeout).toHaveBeenCalledTimes(1)
     expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
   })
+
+  // A box that already STARTED via a stalled start takes its pin only from the
+  // runner that still owns the row: the digest a foreign runner reports is that
+  // runner's own platform build. Losing the mismatch guard would file a
+  // wrong-architecture digest under the owning runner's account behind a
+  // green suite.
+  it('pins nothing on the stalled-start cold path when the runner no longer owns the box', async () => {
+    const h = makePinService(null)
+    h.boxRepository.findOne = jest.fn().mockResolvedValue({ ...box, runnerId: 'runner-2' })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  // A non-Error rejection exercises the String(error) arm of the failure log;
+  // the completion itself must still apply.
+  it('keeps the completion applied when the pin write rejects with a non-Error', async () => {
+    const h = makePinService(box)
+    h.curatedImagePins.remember = jest.fn().mockRejectedValue('redis down')
+
+    await expect(h.service.handleJobCompletion(create(), digest)).resolves.toBeUndefined()
+
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
 })

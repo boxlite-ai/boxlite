@@ -131,3 +131,23 @@ func writeStoppedBoxArchive(t *testing.T, image string) string {
 	}
 	return path
 }
+
+// TestBoxliteAdapterPendingImageReport pins the CREATE_BOX completion's
+// capability: the adapter must forward the owed-report lookup to the boxlite
+// client rather than answer from its own state.
+func TestBoxliteAdapterPendingImageReport(t *testing.T) {
+	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir()})
+	var runtimeErr *sdk.Error
+	if errors.As(err, &runtimeErr) && runtimeErr.Code == sdk.ErrUnsupported {
+		t.Skipf("runtime could not start (infrastructure prerequisite): %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	var reporter ImageDigestReporter = NewBoxliteAdapter(client)
+	if _, owed := reporter.PendingImageReport("no-such-box"); owed {
+		t.Fatal("fresh client owed an image report for a box it never created")
+	}
+}
