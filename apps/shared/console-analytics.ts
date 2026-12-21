@@ -123,6 +123,8 @@ export function validOnboardingInteraction({
 export const billingTabs = ['overview', 'plans', 'usage', 'wallet']
 export const consoleControls = ['a', 'button', 'menuitem', 'tab']
 export const analyticsNoticeVersion = 2
+export const errorFormatHeader = 'X-BoxLite-Error-Format'
+export const redactedErrorFormat = 'redacted-v1'
 
 export const analyticsSettings = ['usage', 'recording', 'reports', 'signup'] as const
 export type AnalyticsSetting = (typeof analyticsSettings)[number]

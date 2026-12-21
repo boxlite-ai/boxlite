@@ -54,7 +54,7 @@ import {
   AlertDialogCancel,
   AlertDialogAction,
 } from '@/components/ui/alert-dialog'
-import { Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, matchPath, useLocation } from 'react-router-dom'
 
@@ -178,6 +178,7 @@ function ThemeMenuItems({ theme, setTheme }: { theme: Theme; setTheme: (theme: T
 }
 
 const NAVIGATION_EXPANDED_KEY = 'boxlite-navigation-expanded'
+const NAVIGATION_WIDTH = { compact: 'w-[64px]', expanded: 'w-[224px]' }
 const CURRENT_NAV_ITEM_CLASS = 'bg-sidebar-accent font-medium text-sidebar-accent-foreground hover:bg-sidebar-accent'
 
 /** Storage may be unavailable; the navigation still defaults to a usable compact rail. */
@@ -495,15 +496,17 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       </AlertDialog>
       <aside
         aria-label="Feature navigation"
-        style={{ '--navigation-width': expanded ? '224px' : '64px' } as CSSProperties}
-        className="sticky top-[var(--app-banner-height,0px)] z-[45] hidden h-[calc(100svh_-_var(--app-banner-height,0px))] w-[var(--navigation-width)] shrink-0 font-sans text-body md:block"
+        className={cn(
+          'sticky top-[var(--app-banner-height,0px)] z-[45] hidden h-[calc(100svh_-_var(--app-banner-height,0px))] shrink-0 font-sans text-body md:block',
+          expanded ? NAVIGATION_WIDTH.expanded : NAVIGATION_WIDTH.compact,
+        )}
       >
         <div
           ref={panelRef}
           data-state={expanded ? 'expanded' : peeking ? 'preview' : 'compact'}
-          style={{ width: showLabels ? '224px' : '64px' }}
           className={cn(
             'absolute inset-y-0 left-0 flex flex-col items-center border-r border-sidebar-border bg-sidebar pb-3',
+            showLabels ? NAVIGATION_WIDTH.expanded : NAVIGATION_WIDTH.compact,
             peeking && !expanded && 'shadow-[8px_0_24px_-12px_rgba(0,0,0,0.3)] bg-popover',
           )}
           onPointerEnter={() => {

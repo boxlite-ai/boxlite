@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import type { CaptureResult, PostHog, PostHogConfig } from 'posthog-js'
 import { consolePage } from '@/hooks/useConsoleAnalytics'
+import { errorFormatHeader, redactedErrorFormat } from '../../../shared/console-analytics'
 import { replayMasking } from './replay-masking'
 
 const identityEvents = new Set(['$identify', '$create_alias', '$groupidentify'])
@@ -106,6 +107,10 @@ export function beforeSend(event: CaptureResult | null): CaptureResult | null {
   return sent
 }
 
+function relayHeaders(token: string) {
+  return { Authorization: `Bearer ${token}`, [errorFormatHeader]: redactedErrorFormat }
+}
+
 /**
  * Sends recordings and unhandled errors through the API relay, which checks consent again.
  * posthog-js attaches `request_headers` to every request, so flags move to the relay too:
@@ -122,7 +127,7 @@ export function startConsoleRecording(
   posthog.set_config({
     api_host: relay,
     flags_api_host: relay,
-    request_headers: { Authorization: `Bearer ${token}` },
+    request_headers: relayHeaders(token),
     disable_session_recording: !recording,
     capture_exceptions: reportsAllowed && { capture_unhandled_errors: true, capture_unhandled_rejections: true },
   })
@@ -131,7 +136,7 @@ export function startConsoleRecording(
 
 /** Refresh the bearer token only while using the authenticated relay. */
 export function refreshRecordingToken(posthog: PostHog, token: string) {
-  if (recording || reportsAllowed) posthog.set_config({ request_headers: { Authorization: `Bearer ${token}` } })
+  if (recording || reportsAllowed) posthog.set_config({ request_headers: relayHeaders(token) })
 }
 
 export function stopConsoleRecording(posthog: PostHog, host: string) {

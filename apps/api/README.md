@@ -1938,7 +1938,7 @@ The relay checks membership and drops ineligible batches with HTTP 204 so postho
 | Endpoint | Data | Required decision |
 | --- | --- | --- |
 | `POST s/` | Masked snapshots | Neither the member nor creator has disabled recording |
-| `POST e/` | Redacted browser errors | Neither has disabled error reports |
+| `POST e/` | Redacted browser errors | Neither has disabled reports and the Console declares the redacted format |
 
 Each batch needs a fresh database check, a known creator and usage enabled for both people.
 `GET /api/analytics/organizations/<id>/consent` returns the member's own `recording`, `reports` and `signup` choices.
@@ -1973,8 +1973,16 @@ For example, `{"setting":"signup","enabled":false,"version":2}` stops signup att
 Older Consoles receive `enabledFrom` only when both people explicitly granted reports at the current version and both browser features are eligible. Its value is the later error grant time.
 Otherwise the API returns null.
 
-In older Consoles, a null choice on `PUT /api/analytics/consent` selects usage alone and turns off signup attribution.
-True grants both browser features and false disables usage. Neither overrides a saved signup refusal.
+Older Consoles use `PUT /api/analytics/consent` to combine choices. Existing rows do not identify which Console wrote them, so the upgrade protects all of them.
+For new rows, the first independent save through `PUT /api/analytics/preferences` turns on the same protection.
+
+| Combined choice | New rows before an independent save | Protected rows |
+| --- | --- | --- |
+| `false` | Disable usage | Disable usage |
+| `null` | Enable usage alone | Keep usage off if disabled. Otherwise disable recording, reports and signup. |
+| `true` | Enable usage, recording and reports. Preserve signup. | Keep all saved choices. |
+
+For example, a delayed combined grant cannot undo a creator's independent recording refusal. Use the updated Console to re-enable a protected feature.
 
 #### Rollout and rollback
 
@@ -1987,13 +1995,18 @@ Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy 
 
 [Registration consent](#registration-consent) covers new accounts. Updating the version does not prompt existing users again or collect separate permission for replay.
 
-1. **Migration** — Apply the schema before upgrading the API. Existing choices retain their version. The migration alone starts no collection.
-2. **First activation** — The first upgraded API instance can accept eligible snapshots, errors and signup claims under the new defaults. Route older consent writes exclusively to upgraded instances or pause those writes.
-3. **Mixed versions** — Route scoped reads, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
-4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. The authenticated relay does not handle a project override to `i/v0/e/`.
+1. **Migration** — Pause both preference write routes and error forwarding. Apply the [grant restriction](src/migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration.ts) after the recording migration, including on databases that already have the recording columns. Neither migration starts collection.
+2. **First activation** — The first API instance with the new defaults can accept eligible snapshots, errors and signup claims. Resume writes and error forwarding only on instances enforcing both the grant restriction and the error format.
+3. **Mixed versions** — Route scoped reads, both preference routes, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
+4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
 5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
 
 #### Relay traffic
+
+The authenticated `e/` route requires `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing that route in older tabs.
+The marker identifies Consoles that redact errors before sending them.
+
+The relay streams the body without inspecting its fields and strips the marker before forwarding. A client that falsely declares the format can still send arbitrary fields.
 
 While recording or reporting, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
 

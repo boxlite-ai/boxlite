@@ -4,6 +4,7 @@ import { Controller, Get, NotFoundException, Param, ParseUUIDPipe, Post, Req, Re
 import { ApiExcludeController } from '@nestjs/swagger'
 import { AuthGuard } from '@nestjs/passport'
 import type { Request, Response } from 'express'
+import { errorFormatHeader, redactedErrorFormat } from '../../../shared/console-analytics'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
 import type { AuthContext as Principal } from '../common/interfaces/auth-context.interface'
 import { TypedConfigService } from '../config/typed-config.service'
@@ -109,6 +110,8 @@ export class PostHogRelayController {
     const host = this.requireHost()
     const { recordingEnabled, reportsEnabled } = await this.consent.consolePreference(actor.userId, org)
     if (!(endpoint === 's' ? recordingEnabled : reportsEnabled)) return discard(req, res, 204)
+    // Older Consoles can send exception messages and stacks through the same authenticated route.
+    if (endpoint === 'e' && req.get(errorFormatHeader) !== redactedErrorFormat) return discard(req, res, 204)
     if (Number(req.headers['content-length']) > relayBodyLimitBytes) return discard(req, res, 413)
     const upstream = await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)
     passRetryAfter(res, upstream)

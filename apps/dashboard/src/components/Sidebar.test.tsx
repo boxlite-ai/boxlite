@@ -8,6 +8,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { replayMasking } from '@/lib/replay-masking'
 import { Sidebar } from './Sidebar'
 
 vi.mock('./billing/SidebarBalance', () => ({ SidebarBalance: () => null }))
@@ -182,10 +183,19 @@ describe('Sidebar primary navigation', () => {
     expect(profileAvatar().getAttribute('aria-hidden')).toBe('true')
   })
 
+  function expectReplayWidths(railPx: number, panelPx: number) {
+    const widths = Array.from(document.querySelectorAll('aside, aside > div'), (element) => {
+      const classes = replayMasking.maskAttributeFn('class', element.className, element)
+      return classes.split(' ').find((token) => token.startsWith('w-'))
+    })
+    expect(widths).toEqual([`w-[${railPx}px]`, `w-[${panelPx}px]`])
+  }
+
   it('expands without changing the active route and restores the saved preference', () => {
     renderRoute('/dashboard/boxes/example')
     const toggle = document.querySelector<HTMLButtonElement>('[aria-label="Expand navigation"]')!
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expectReplayWidths(64, 64)
     act(() => toggle.click())
     expect(document.querySelector('[aria-label="Collapse navigation"]')?.getAttribute('aria-expanded')).toBe('true')
     expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('true')
@@ -251,8 +261,7 @@ describe('Sidebar primary navigation', () => {
     expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
     const panel = document.querySelector<HTMLElement>('aside > div')!
     expect(panel.dataset.state).toBe('preview')
-    expect(panel.style.width).toBe('224px')
-    expect(panel.parentElement?.style.getPropertyValue('--navigation-width')).toBe('64px')
+    expectReplayWidths(64, 224)
   })
 
   it('ignores touch hover and cancels a brief mouse pass', () => {
@@ -293,7 +302,7 @@ describe('Sidebar primary navigation', () => {
     act(() => logo.click())
     act(() => vi.advanceTimersByTime(500))
     expect(document.querySelector('[aria-label="Collapse navigation"]')).not.toBeNull()
-    expect(document.querySelector<HTMLElement>('aside')?.style.getPropertyValue('--navigation-width')).toBe('224px')
+    expectReplayWidths(224, 224)
     expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('true')
   })
 
