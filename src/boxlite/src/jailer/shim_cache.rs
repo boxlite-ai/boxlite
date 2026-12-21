@@ -63,6 +63,7 @@ static STAGE_FLIGHTS: LazyLock<Mutex<StageFlights>> = LazyLock::new(Mutex::defau
 struct AsyncFlightKey {
     cache_dir: PathBuf,
     source_key: PathBuf,
+    companion_prefix: Option<&'static str>,
     fingerprints: Vec<FileFingerprint>,
 }
 type AsyncStageFlight = tokio::sync::OnceCell<Result<PathBuf, AsyncStageError>>;
@@ -612,8 +613,8 @@ fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
 }
 
 /// Async entry point: hits `try_stage_shim_cached` inline, or coalesces cold misses
-/// per `(cache_dir, source_key, fingerprints)` wave so at most one `spawn_blocking`
-/// runs while the initializing caller stays active.
+/// per `(cache_dir, source_key, companion_prefix, fingerprints)` wave so at most one
+/// `spawn_blocking` runs while the initializing caller stays active.
 pub(crate) async fn stage_shim_async_with_prefix(
     shim_path: &Path,
     cache_dir: &Path,
@@ -662,6 +663,7 @@ async fn stage_shim_async_with<Fut: std::future::Future<Output = BoxliteResult<P
     let key = AsyncFlightKey {
         cache_dir: canonicalize_with_missing_tail(cache_dir),
         source_key: sources.source_key.clone(),
+        companion_prefix,
         fingerprints: sources.files.clone(),
     };
     let flight = {
@@ -1686,11 +1688,16 @@ mod tests {
         stage_with(shim, cache, now, digest_at).unwrap()
     }
 
-    fn test_flight_key(shim: &Path, cache: &Path) -> AsyncFlightKey {
-        let s = resolve_shim_sources(shim, Some("libkrunfw.")).unwrap();
+    fn test_flight_key(
+        shim: &Path,
+        cache: &Path,
+        companion_prefix: Option<&'static str>,
+    ) -> AsyncFlightKey {
+        let s = resolve_shim_sources(shim, companion_prefix).unwrap();
         AsyncFlightKey {
             cache_dir: canonicalize_with_missing_tail(cache),
             source_key: s.source_key,
+            companion_prefix,
             fingerprints: s.files,
         }
     }
@@ -1747,7 +1754,7 @@ mod tests {
         fail: bool,
     ) -> (Vec<BoxliteResult<PathBuf>>, u64, Arc<RwLock<()>>) {
         let (lock, calls) = (Arc::new(RwLock::new(())), Arc::new(AtomicU64::new(0)));
-        let key = test_flight_key(shim, cache);
+        let key = test_flight_key(shim, cache, Some("libkrunfw."));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
         let (go_tx, go_rx) = tokio::sync::watch::channel(false);
         let handles: Vec<_> = (0..n)
@@ -1798,6 +1805,15 @@ mod tests {
         assert_eq!(hot, paths[0]);
     }
 
+    #[test]
+    fn async_flight_key_separates_companion_policies() {
+        let (_root, shim, cache) = fixture();
+        let krun = test_flight_key(&shim, &cache, Some("libkrunfw."));
+        let native = test_flight_key(&shim, &cache, None);
+
+        assert!(krun != native);
+    }
+
     #[tokio::test]
     async fn stage_shim_async_shares_error_and_retries_fresh_on_next_wave() {
         let (_root, shim, cache) = fixture();
@@ -1823,7 +1839,7 @@ mod tests {
     #[tokio::test]
     async fn stage_shim_async_leader_abort_hands_off_and_reclaims() {
         let (_root, shim, cache) = fixture();
-        let key = test_flight_key(&shim, &cache);
+        let key = test_flight_key(&shim, &cache, Some("libkrunfw."));
         let (lock, calls) = (Arc::new(RwLock::new(())), Arc::new(AtomicU64::new(0)));
         let spawn_pending = |tx: tokio::sync::mpsc::Sender<()>| {
             let (s, c, l, n) = (shim.clone(), cache.clone(), lock.clone(), calls.clone());
