@@ -67,6 +67,7 @@ impl MountControlClient {
     }
 
     /// The export registered under `request_id`, if any.
+    #[cfg(test)]
     pub(crate) fn find_registered(
         &self,
         request_id: MountRequestId,

@@ -82,7 +82,7 @@ on failure.
 
 ### Codex on a provisioned Runner
 
-On a GCP dev or prod Runner with managed Codex installed, create a fresh Linux
+On a GCP Runner with managed Codex installed, create a fresh Linux
 amd64 Box using the BoxLite agent base image. The Runner mounts Codex
 0.177.4 and its launch scripts read-only when it creates the Box.
 The managed entry point is `/opt/boxlite/agents/codex/bin/codex`.
@@ -93,8 +93,12 @@ Keep user volumes outside this directory and its ancestors. On x86_64
 libkrun Runners with nine baseline devices and eleven MMIO slots, this
 leaves room for one user directory volume. An
 existing Box without this mount must be recreated. The image needs a
-writable home, a CA trust store, `sh`, `curl`, standard core utilities
-and readable `/proc`. A Codex installation on PATH does not override the
+writable home, a CA trust store, `sh`, standard core utilities
+and readable `/proc`. The managed package includes a readiness probe
+for images without `curl`. The service and SDK read the same token under
+`CODEX_HOME`, which defaults to `$HOME/.codex`. If `HOME` is unset or empty,
+the Agent shell looks up the effective UID in `/etc/passwd`.
+A Codex installation on PATH does not override the
 managed release.
 
 Configure the model and credentials inside the Box before starting work.
@@ -127,6 +131,9 @@ the final answer and check `result["status"]` and `result["error"]` for a
 failed turn. A rejected request fails Create or Send directly. A timeout
 while waiting leaves the turn running. Use `turn.steer(text)` to add input
 or `turn.interrupt()` to request cancellation, then wait for the outcome.
+While the live connection is tracking a running turn, a provisional
+`interrupted` history entry does not end the wait. Once the service reports
+completion, the next history read can confirm cancellation.
 
 To resume, use `await box.agents.get(agent_id)` on the original Box.
 The `codex_` prefix selects the service. The native thread must exist in
@@ -156,17 +163,18 @@ structured Send data are unsupported.
 
 ### OpenCode on a provisioned Runner
 
-On [GCP dev and prod Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp),
+On [GCP Runners](../../apps/infra/docs/runners.md#managed-opencode-on-gcp),
 the Runner adds a read-only bind for the CLI and service scripts when creating
 ordinary and privileged Boxes. Recreate older Boxes to receive the bind.
 On hosted Create and Get the SDK's OpenCode adapter checks the service
 and starts it inside the Box when needed.
 
-The default base, Python and Node images get the managed CLI first on PATH.
-For a custom image, provide a writable `HOME` or `XDG_STATE_HOME` and set
-`PATH` in the Box environment so the Runner can prepend the managed directory.
-If omitted, the custom image's own PATH must already resolve the mounted CLI.
-The image needs Linux x64 glibc, AVX2, `sh`, `sed`, `tr`, `rm` and readable `/proc`.
+The Agent shell puts the mounted CLI first on `PATH`. If `HOME` is empty
+or unset, it uses the effective user's home from `/etc/passwd`. Provide
+a writable `HOME` or `XDG_STATE_HOME` when that account has no writable home.
+The launcher checks for the musl loader first, then the glibc loader.
+It uses bundled C++ libraries for musl. The image needs Linux x64, AVX2,
+`sh`, `id`, `sed`, `tr`, `rm` and readable `/proc`.
 Provide model configuration, credentials and network access as usual.
 
 ### OpenCode on a local runtime

@@ -3,9 +3,6 @@
 use super::VmmMetrics;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-/// The startup guard retains stop authority until the live state is committed.
-pub(crate) type SharedVmmHandler = std::sync::Arc<std::sync::Mutex<Box<dyn VmmHandler>>>;
-
 /// Trait for runtime operations on a running VM.
 ///
 /// Separates runtime operations (stop, metrics) from spawning operations (VmmController).
@@ -18,14 +15,19 @@ pub(crate) type SharedVmmHandler = std::sync::Arc<std::sync::Mutex<Box<dyn VmmHa
 /// - Get process ID
 ///
 /// Other metadata (transport, boot duration) is stored in BoxConfig/BoxMetrics.
+///
+/// The box lifecycle holds a [`crate::vmm::VmHandle`] instead, which carries the
+/// recorded identity of one shim run; this trait stays the engine-agnostic
+/// entry for callers that only know a PID.
 pub trait VmmHandler: Send {
-    /// Clone the run handle so callers can release the handler lock before awaiting stop.
+    /// The handle of the recorded shim run, when this handler manages one.
     fn vm_handle(&self) -> Option<crate::vmm::VmHandle> {
         None
     }
 
     /// Stop the VM.
     fn stop(&mut self) -> BoxliteResult<()>;
+
     /// Capture VM memory for a full checkpoint in the destination directory.
     fn capture_memory_checkpoint(&self, _dest_dir: &std::path::Path) -> BoxliteResult<()> {
         Err(BoxliteError::Unsupported(

@@ -39,9 +39,6 @@ vi.mock('@/hooks/queries/billingQueries', () => ({
   useOwnerWalletQuery: () => ({ data: state.wallet }),
   useOwnerTrialEligibilityQuery: () => ({ data: state.offers, isSuccess: true, isFetching: false }),
 }))
-vi.mock('@/components/ProductAnalyticsPreferences', () => ({
-  WelcomeAnalyticsConsent: () => <p data-testid="analytics-consent">analytics opt-in</p>,
-}))
 vi.mock('@/hooks/mutations/useUpgradePlanMutation', () => ({
   useUpgradePlanMutation: () => ({ mutateAsync: state.upgrade }),
 }))
@@ -289,14 +286,4 @@ it('keeps the catalog name for an unrecognized trial plan', async () => {
   } finally {
     starter.name = 'Starter'
   }
-})
-
-it('asks for the product analytics opt-in on the first visit only', async () => {
-  billingWithoutCard()
-  await mount()
-  expect(dialog()!.querySelector('[data-testid="analytics-consent"]')).not.toBeNull()
-  await clickOutside()
-  await remount()
-  expect(dialog()!.textContent).toContain('Add payment method')
-  expect(dialog()!.querySelector('[data-testid="analytics-consent"]')).toBeNull()
 })

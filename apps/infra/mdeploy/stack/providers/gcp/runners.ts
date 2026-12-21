@@ -360,7 +360,7 @@ udevadm trigger --name-match=kvm || true`,
     const preserveBootGrant = preservePolicyGrant || startup.phase === 'policy' || startup.phase === 'full-policy'
     const build = request.binary.transport === 'gcs'
     const manual = startup.manualPolicy
-    const agents = managedAgentsEnabled($app.stage, request.binary.transport)
+    const agents = managedAgentsEnabled(request.binary.transport)
     const policyNeedsGrant = build || (manual ? usesStagedAgent(manual) : startup.manualBoot?.needsAgentGrant ?? agents)
     const consumers = new Set(recorded.filter(r => r.dependencies?.includes(artifactGrant)).map(r => r.urn))
     const hasGrant = recorded.some(r => r.urn === artifactGrant)

@@ -89,6 +89,14 @@ Run against an API/runner built from this branch with checkpoint storage enabled
 make test:e2e E2E_ARGS=cases/test_checkpoints.py
 ```
 
+The managed local stack provides this storage. `local.py` runs a `fake-gcs-server`
+Compose service (`gcs`, bound to `127.0.0.1:34444` and kept in the `gcs` volume),
+creates its `boxlite-e2e-checkpoints` bucket, and configures the API and runner as a
+deployed stage: `CHECKPOINTS_ENABLED=true`,
+`CHECKPOINT_ARCHIVE_PREFIX=gs://boxlite-e2e-checkpoints/checkpoints/`, and
+`STORAGE_EMULATOR_HOST` pointing at that service. The case then runs real guests
+against emulated object storage.
+
 Use the existing environment/profile authentication described below. The case
 requires `capabilities.checkpoints_enabled=true`; absence fails before creating
 a Box. It uses unique `e2e-` resource names, retains the suite's bounded Box
@@ -256,7 +264,7 @@ a newly available Podman socket never changes the selected engine automatically.
 
 The launcher script tests keep real `/proc` process checks Linux-only and mock process discovery in platform-independent lifecycle tests. Each simulated shim signals readiness before startup cleanup inspects its Linux process identity. Runtime process tests resolve `sleep` through `PATH`, preserving its executable name for multicall coreutils on NixOS; neither `/bin/sleep` nor a renamed sleep applet is required.
 
-Nix is optional: install the same tools with the distro and run the same commands. Host prerequisites remain Docker with Compose v2, `/dev/kvm`, and (for volumes) `/dev/fuse`, `mount-s3` and `user_allow_other` in `/etc/fuse.conf`. The devshell includes `docker-compose`; Ubuntu can use `docker-compose-v2`. The bootstrap instructions below are the legacy Ubuntu system-service path and are no longer used by `make test:e2e:setup`.
+Nix is optional: install the same tools with the distro and run the same commands. Host prerequisites remain Docker with Compose v2, `/dev/kvm`, and (for volumes) `/dev/fuse`, `mount-s3` and `user_allow_other` in `/etc/fuse.conf`. The devshell includes `docker-compose`; Ubuntu can use `docker-compose-v2`. On hosts whose default primary group is not GID 1000, such as NixOS `isNormalUser = true` accounts that use `users` (GID 100), run volume E2E tests with primary GID 1000 so unprivileged libkrun virtio-fs permits guest writes. The bootstrap instructions below are the legacy Ubuntu system-service path and are no longer used by `make test:e2e:setup`.
 
 ## Prereqs
 

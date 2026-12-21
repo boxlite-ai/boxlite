@@ -258,10 +258,10 @@ test("the engine's progress spinner does not reach the log", async () => {
   )
 })
 
-test('production release verifies agent archives before apply and leaves previews read-only', async () => {
+for (const target of ['prod', 'stage', 'preview']) test(`GCP ${target} verifies agent archives before apply and leaves diffs read-only`, async () => {
   const calls: string[] = []
   const run = (intent: 'diff' | 'deploy', corrupt = false) => pulumiDeploy({
-    intent, config, scope: scope({ home: 'gcp', stage: 'prod', project: 'example-prod' }),
+    intent, config, scope: scope({ home: 'gcp', stage: target, project: `example-${target}` }),
     identity: identity('gcp') as any, state: { bucket: 'state' },
     stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'test', RUNNER_ARTIFACT_SOURCE: 'release' },
     log: () => {},
@@ -280,5 +280,5 @@ test('production release verifies agent archives before apply and leaves preview
   await run('diff')
   await assert.rejects(run('deploy', true), /archive mismatch/)
   await run('deploy')
-  assert.deepEqual(calls, ['preview', 'prod/example-prod', 'prod/example-prod', 'apply'])
+  assert.deepEqual(calls, ['preview', `${target}/example-${target}`, `${target}/example-${target}`, 'apply'])
 })

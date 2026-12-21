@@ -47,26 +47,28 @@ impl VmmConfig {
     }
 }
 
-/// Internal trait for engine-specific VMM instance implementations.
-pub(crate) trait VmmInstanceImpl {
-    /// Transfer control to the Box and run until it exits.
-    fn enter(self: Box<Self>) -> BoxliteResult<()>;
-}
-
 /// A configured VMM instance ready to be executed.
 ///
-/// VmmInstance represents a fully configured Box that has been created
+/// `VmmInstance` represents a fully configured Box that has been created
 /// but not yet started. Call `enter()` to transfer control to the Box.
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
 pub struct VmmInstance {
-    /// Internal engine-specific implementation
-    inner: Box<dyn VmmInstanceImpl>,
+    run: super::lifecycle::VmRun,
 }
 
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
 impl VmmInstance {
-    /// Create a new VmmInstance from an engine-specific implementation.
-    #[allow(dead_code)] // Used by engine implementations (e.g., krun) behind feature gates
-    pub(crate) fn new(inner: Box<dyn VmmInstanceImpl>) -> Self {
-        Self { inner }
+    /// Create a new VmmInstance from its prepared run.
+    pub(crate) fn new(run: super::lifecycle::VmRun) -> Self {
+        Self { run }
     }
 
     /// Transfer control to the Box and run until it exits.
@@ -79,7 +81,45 @@ impl VmmInstance {
     /// * `Ok(())` - Box exited successfully (if process takeover allows return)
     /// * `Err(...)` - Box failed to start or encountered an error
     pub fn enter(self) -> BoxliteResult<()> {
-        self.inner.enter()
+        self.run.run().map(|_| ()).map_err(Into::into)
+    }
+
+    /// A stop request for this run, for the shim's signal thread.
+    ///
+    /// The returned function reports `true` only when the VM of this run has
+    /// registered its control object and accepted the stop. It reports `false`
+    /// while the VM is not built, after the run ended, for an engine that
+    /// registers no control object, or when the stop fails; the caller then
+    /// keeps its own signal path. The function owns its handle, so it may
+    /// outlive the instance, and it never waits for the control listener or
+    /// for the guest.
+    pub fn stop_callback(&self) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
+        let stop = self.run.stop_handle();
+        move || {
+            stop.stop_if_ready().unwrap_or_else(|error| {
+                tracing::warn!(%error, "VM stop failed, falling back to SIGTERM");
+                false
+            })
+        }
+    }
+}
+
+/// A build without an engine cannot create an instance.
+#[cfg(not(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+)))]
+pub enum VmmInstance {}
+
+#[cfg(not(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+)))]
+impl VmmInstance {
+    pub fn enter(self) -> BoxliteResult<()> {
+        match self {}
     }
 }
 

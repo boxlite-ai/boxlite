@@ -81,6 +81,10 @@ image pulling, Box startup) is deferred until first use.
 2. First API call triggers initialization pipeline
 3. Pipeline: filesystem layout → boot assets + rootfs prep → Box spawn → guest ready
 
+On start or restart, `VmmSpawn` binds the host Ready socket before launching the
+VM, so an early one-shot connection queues on the same listener that
+`GuestConnect` accepts from. Reattaching to a running Box skips this handshake.
+
 Custom kernels are an [RC feature](../../guides/custom-kernel.md). They are
 prepared by the initialization pipeline, not by the VMM controller. The pipeline
 copies the kernel and optional initramfs into an immutable per-box generation,
@@ -438,8 +442,24 @@ channel cache so the next service interface lookup lazily establishes a fresh
 transport connection (for example, after a VM restore invalidates the previous
 channel). Existing interface handles keep their channel and in-flight RPCs are
 not replayed; when no channel is cached and no connect is in flight, `reset` is
-an immediate no-op. Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection`
-for delayed-listener, timeout, channel-reset, and permanent-error regressions.
+an immediate no-op.
+
+The guest connection, the gvproxy control client, and the VMM resize socket client
+(`request_resize` in `src/boxlite/src/vmm/vmm_socket.rs`) write through
+`NoSigpipeUnixStream` (`src/boxlite/src/util/unix_stream.rs`). The Box tunnel
+(`BoxInternalTunnel` in `src/boxlite/src/net/mod.rs`) keeps its `UnixStream`,
+because an SDK receives that socket's fd, and sends through the same helper.
+A vectored write on a Unix socket is a `writev`, which raises `SIGPIPE` once the
+peer has closed, and a host that embeds `libboxlite` behind a Go or CGO runtime
+keeps that signal lethal on threads it does not own: the process ends with no
+panic. On Linux each write is instead a `sendmsg` with `MSG_NOSIGNAL`; on macOS
+the socket carries `SO_NOSIGPIPE`. A closed peer is therefore an `EPIPE` error on
+the writing task.
+
+Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=closed_peer` for the
+closed-peer regressions of the guest connection and the Box tunnel, and
+`BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection` for
+delayed-listener, timeout, channel-reset, and permanent-error regressions.
 
 ### Guest agent
 
@@ -528,14 +548,21 @@ Represents a configured Box ready to execute:
 
 ```rust
 pub struct VmmInstance {
-    inner: Box<dyn VmmInstanceImpl>,
+    run: VmRun,
 }
 
 impl VmmInstance {
     /// Transfer control to the Box (may never return)
     pub fn enter(self) -> BoxliteResult<()>;
+
+    /// Stop request for the shim's signal thread; `true` once accepted
+    pub fn stop_callback(&self) -> impl Fn() -> bool + Send + 'static + use<>;
 }
 ```
+
+`VmRun` holds the instance of one run and its control listener. Engines whose
+VM registers a control object accept Stop through it; the others report no
+control and the shim keeps its signal path.
 
 ### libkrun (Krun Vmm)
 
@@ -564,8 +591,8 @@ Current production Vmm implementation using libkrun hypervisor.
 
 To add a new Vmm implementation:
 
-1. Implement `Vmm` trait
-2. Implement `VmmInstanceImpl` for the instance type
+1. Implement `VmInstance` for the instance type and submit its `VmRegistration`
+2. Implement `Vmm` trait; `create` returns `VmmInstance::new(VmRun::create(spec)?)`
 3. Register in `VmmFactory`
 4. Add `VmmKind` variant
 

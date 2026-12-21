@@ -1331,7 +1331,7 @@
   },
   "dashboard/src/components/tests/WelcomeDialog.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 18
+      "count": 15
     }
   },
   "dashboard/src/components/ui/field.tsx": {

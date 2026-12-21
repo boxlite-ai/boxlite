@@ -165,6 +165,28 @@ func (s *recoveredOutput) attach(_ context.Context, _ string, stdout, stderr io.
 	return &s.stream, &s.stdin, nil
 }
 
+func TestAttachMainInventory(t *testing.T) {
+	m := newQuietManager(t)
+	s := &recoveredOutput{}
+	s.entries = []sdk.ExecutionInfo{{ExecutionID: "other"}}
+	if _, id, err := m.attachMain(t.Context(), s, "box"); id != "" || !errors.Is(err, ErrExecNotFound) {
+		t.Fatalf("missing main: id=%q, err=%v", id, err)
+	}
+	e := registerStub(t, m, "guest-id", &stubExecHandle{})
+	e.BoxID = "box"
+	e.recovered = true
+	s.entries = append(s.entries, sdk.ExecutionInfo{ExecutionID: e.ID, IsMainSession: true})
+	if _, _, err := m.attachMain(t.Context(), s, "another"); !errors.Is(err, ErrBoxMismatch) {
+		t.Fatalf("cross-box attach: %v", err)
+	}
+	for range 2 {
+		got, _, err := m.attachMain(t.Context(), s, "box")
+		if err != nil || got != e || s.claims != 1 {
+			t.Fatalf("main = %p, want %p with one reader, claims=%d, err=%v", got, e, s.claims, err)
+		}
+	}
+}
+
 func TestExecManagerRecoveredOutputDrainsOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name                string

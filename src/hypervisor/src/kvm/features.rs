@@ -30,6 +30,11 @@ const SGX_LC_MSRS: &[u32] = &[0x8c, 0x8d, 0x8e, 0x8f];
 // Linux x86_64 _IOWR(KVMIO, 0x02, struct kvm_msr_list).
 const KVM_GET_MSR_INDEX_LIST: libc::c_ulong = 0xc004_ae02;
 
+/// KVM rejects a `KVM_GET_MSRS` or `KVM_SET_MSRS` request whose entry count
+/// reaches `KVM_MAX_MSR_ENTRIES` (256) with `E2BIG`, so one ioctl carries at
+/// most 255 entries.
+pub(super) const MAX_MSR_BATCH_ENTRIES: usize = KVM_MAX_MSR_ENTRIES - 1;
+
 pub(super) fn kvm_msr_index_list(kvm: &Kvm) -> io::Result<Vec<u32>> {
     query_msr_index_list_with(MAX_SNAPSHOT_MSR_ENTRIES, |buf| {
         // SAFETY: the aligned buffer holds the u32 header and the number of
@@ -317,28 +322,55 @@ fn msr_buffer(entries: &[X86Msr]) -> io::Result<Msrs> {
     Ok(buffer)
 }
 
-/// Probe one index at a time: a short batch read stops at the first unavailable
-/// MSR and would lose every subsequent register (notably CPUID-gated PMU MSRs).
-/// Probe the VM's filtered list of KVM-advertised and supplemental indices.
+/// Captures the VM's filtered list of KVM-advertised and supplemental indices.
+///
+/// One batch carries up to [`MAX_MSR_BATCH_ENTRIES`] indices. `KVM_GET_MSRS`
+/// stops at the first index the vCPU's CPUID or MCE configuration does not
+/// implement and reports only how many it filled, so a short read skips that
+/// index and resumes with the next one instead of losing later registers
+/// (notably CPUID-gated PMU MSRs).
 pub(super) fn snapshot_msrs(
     fd: &kvm_ioctls::VcpuFd,
     indices: &[u32],
 ) -> io::Result<Vec<kvm_msr_entry>> {
-    let mut entries = Vec::new();
-    for &index in indices {
-        if is_excluded_msr(index) {
-            continue;
+    snapshot_msrs_with(indices, |msrs| fd.get_msrs(msrs).map_err(io::Error::from))
+}
+
+/// Batching loop shared by [`snapshot_msrs`] and its tests.
+///
+/// `read` must stop at the first unavailable index, as `KVM_GET_MSRS` does,
+/// and return how many entries it filled. The result matches probing one
+/// index per ioctl: the same entries, values and order.
+fn snapshot_msrs_with(
+    indices: &[u32],
+    mut read: impl FnMut(&mut Msrs) -> io::Result<usize>,
+) -> io::Result<Vec<kvm_msr_entry>> {
+    let indices: Vec<u32> = indices
+        .iter()
+        .copied()
+        .filter(|&index| !is_excluded_msr(index))
+        .collect();
+    let mut entries = Vec::with_capacity(indices.len());
+    let mut pos = 0;
+    while pos < indices.len() {
+        let end = (pos + MAX_MSR_BATCH_ENTRIES).min(indices.len());
+        let batch_len = end - pos;
+        let mut msrs =
+            Msrs::new(batch_len).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        for (entry, &index) in msrs.as_mut_slice().iter_mut().zip(&indices[pos..end]) {
+            entry.index = index;
         }
-        let mut msr = Msrs::from_entries(&[kvm_msr_entry {
-            index,
-            ..Default::default()
-        }])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        match fd.get_msrs(&mut msr).map_err(io::Error::from)? {
-            0 => {} // Unavailable under this vCPU's CPUID/MCE configuration.
-            1 => entries.push(msr.as_slice()[0]),
-            _ => return Err(io::Error::other("invalid MSR read count")),
+        let read_count = read(&mut msrs)?;
+        if read_count > batch_len {
+            return Err(io::Error::other("invalid MSR read count"));
         }
+        entries.extend_from_slice(&msrs.as_slice()[..read_count]);
+        pos = if read_count == batch_len {
+            end
+        } else {
+            // The kernel stopped at `pos + read_count`; skip that index.
+            pos + read_count + 1
+        };
     }
     Ok(entries)
 }
@@ -828,6 +860,226 @@ mod tests {
             let entries = vec![entry; len];
             assert_eq!(snapshot_cpuid(&entries).unwrap().as_slice(), entries);
         }
+    }
+
+    fn msr_value(index: u32) -> u64 {
+        0x1000 + u64::from(index)
+    }
+
+    /// Independent reference: the previous one-ioctl-per-index capture. A
+    /// short batch read must produce exactly these entries and values.
+    fn probe_one_index_at_a_time(indices: &[u32], unavailable: &[u32]) -> Vec<kvm_msr_entry> {
+        let mut entries = Vec::new();
+        for &index in indices {
+            if is_excluded_msr(index) || unavailable.contains(&index) {
+                continue;
+            }
+            entries.push(kvm_msr_entry {
+                index,
+                data: msr_value(index),
+                ..Default::default()
+            });
+        }
+        entries
+    }
+
+    /// Stands in for `KVM_GET_MSRS`: fills in order and stops at `unavailable`.
+    /// Records every requested batch, not only the entries it filled, so a
+    /// test can assert where the next batch starts.
+    fn batch_reader<'a>(
+        unavailable: &'a [u32],
+        calls: &'a mut Vec<Vec<u32>>,
+    ) -> impl FnMut(&mut Msrs) -> io::Result<usize> + 'a {
+        move |msrs| {
+            let mut read = 0;
+            let entries = msrs.as_mut_slice();
+            for entry in entries.iter_mut() {
+                if unavailable.contains(&entry.index) {
+                    break;
+                }
+                entry.data = msr_value(entry.index);
+                read += 1;
+            }
+            calls.push(entries.iter().map(|entry| entry.index).collect());
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn snapshot_msrs_batches_long_index_lists() {
+        let indices: Vec<u32> = (0x1000..0x1000 + 600).collect();
+        let mut calls = Vec::new();
+        let entries = snapshot_msrs_with(&indices, batch_reader(&[], &mut calls)).unwrap();
+
+        assert_eq!(entries, probe_one_index_at_a_time(&indices, &[]));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].len(), MAX_MSR_BATCH_ENTRIES);
+        assert_eq!(calls[1].len(), MAX_MSR_BATCH_ENTRIES);
+        assert_eq!(calls[2].len(), indices.len() - 2 * MAX_MSR_BATCH_ENTRIES);
+    }
+
+    #[test]
+    fn snapshot_msrs_resumes_after_unavailable_indices() {
+        let cases: &[(&[u32], &[u32], &[u32])] = &[
+            (&[1, 2, 3, 4, 5], &[3], &[1, 2, 4, 5]),
+            (&[1, 2, 3], &[1], &[2, 3]),
+            (&[1, 2, 3], &[3], &[1, 2]),
+            (&[1, 2, 3, 4, 5], &[2, 3], &[1, 4, 5]),
+            (&[1, 2], &[1, 2], &[]),
+        ];
+        for &(indices, unavailable, expected) in cases {
+            let mut calls = Vec::new();
+            let entries =
+                snapshot_msrs_with(indices, batch_reader(unavailable, &mut calls)).unwrap();
+
+            let captured: Vec<_> = entries.iter().map(|entry| entry.index).collect();
+            assert_eq!(captured, expected, "unavailable {unavailable:?}");
+            assert_eq!(entries, probe_one_index_at_a_time(indices, unavailable));
+            for entry in &entries {
+                assert_eq!(entry.data, msr_value(entry.index));
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_msrs_requests_the_whole_batch_then_resumes_after_the_rejection() {
+        let mut calls = Vec::new();
+        let entries = snapshot_msrs_with(&[1, 2, 3, 4, 5], batch_reader(&[3], &mut calls)).unwrap();
+
+        // Index 3 is rejected, so the second batch starts at index 4: the
+        // rejected index is skipped once, not retried.
+        assert_eq!(calls, [vec![1, 2, 3, 4, 5], vec![4, 5]]);
+        assert_eq!(
+            entries.iter().map(|entry| entry.index).collect::<Vec<_>>(),
+            [1, 2, 4, 5]
+        );
+    }
+
+    #[test]
+    fn snapshot_msrs_matches_probing_across_batch_boundaries() {
+        let base = 0x1000;
+        let indices: Vec<u32> = (base..base + 300).collect();
+        let unavailable = [base, base + 254, base + 255, base + 299];
+        let mut calls = Vec::new();
+        let entries = snapshot_msrs_with(&indices, batch_reader(&unavailable, &mut calls)).unwrap();
+
+        assert_eq!(entries, probe_one_index_at_a_time(&indices, &unavailable));
+        assert_eq!(entries.len(), indices.len() - unavailable.len());
+        // A rejected index is skipped once, never retried: four batches, no loop.
+        assert_eq!(calls.len(), 4);
+    }
+
+    #[test]
+    fn snapshot_msrs_filters_excluded_indices_before_reading() {
+        let indices = [0x800, 0x10, 0xfe, 0xbff, 0xc00, 0x4000_0000];
+        let mut calls = Vec::new();
+        let entries = snapshot_msrs_with(&indices, batch_reader(&[], &mut calls)).unwrap();
+
+        assert_eq!(calls, [vec![0x10, 0xc00]]);
+        assert_eq!(entries, probe_one_index_at_a_time(&indices, &[]));
+    }
+
+    #[test]
+    fn snapshot_msrs_reads_nothing_for_an_empty_list() {
+        let mut calls = Vec::new();
+        let entries = snapshot_msrs_with(&[], batch_reader(&[], &mut calls)).unwrap();
+
+        assert!(entries.is_empty());
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn snapshot_msrs_propagates_read_errors() {
+        let error = snapshot_msrs_with(&[0x10], |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn snapshot_msrs_rejects_a_count_above_the_batch() {
+        let error = snapshot_msrs_with(&[0x10], |msrs| Ok(msrs.as_slice().len() + 1)).unwrap_err();
+
+        assert_eq!(error.to_string(), "invalid MSR read count");
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+    fn snapshot_msrs_batches_real_reads_and_resumes_after_a_rejection() {
+        const FS_BASE: u32 = 0xc000_0100;
+        let kvm = Kvm::new().unwrap();
+        let mut indices = build_snapshot_msr_indices(&kvm_msr_index_list(&kvm).unwrap()).to_vec();
+        // Include a stable non-advertised register to compare captured values,
+        // and force a short read at a known position.
+        indices.insert(5, FS_BASE);
+        indices.insert(10, u32::MAX);
+        let vm = super::super::KvmVm::new().unwrap();
+        let mut cpu = vm.create_vcpu(0).unwrap();
+        cpu.set_cpu_features(
+            vm.supported_cpuid(),
+            &[X86Msr {
+                index: FS_BASE,
+                value: 0x1234_5678,
+            }],
+        )
+        .unwrap();
+
+        let mut expected = Vec::new();
+        for &index in &indices {
+            let mut msr = Msrs::from_entries(&[kvm_msr_entry {
+                index,
+                ..Default::default()
+            }])
+            .unwrap();
+            if cpu.fd.get_msrs(&mut msr).unwrap() == 1 {
+                expected.push(msr.as_slice()[0]);
+            }
+        }
+
+        // Count the batches while capturing the same list.
+        let mut calls = 0;
+        let entries = snapshot_msrs_with(&indices, |msrs| {
+            calls += 1;
+            cpu.fd.get_msrs(msrs).map_err(io::Error::from)
+        })
+        .unwrap();
+
+        let captured: Vec<_> = entries.iter().map(|entry| entry.index).collect();
+        let expected_indices: Vec<_> = expected.iter().map(|entry| entry.index).collect();
+        assert_eq!(captured, expected_indices);
+        let fs_base = |entries: &[kvm_msr_entry]| {
+            entries
+                .iter()
+                .find(|entry| entry.index == FS_BASE)
+                .map(|entry| entry.data)
+        };
+        assert_eq!(fs_base(&entries), Some(0x1234_5678));
+        assert_eq!(fs_base(&entries), fs_base(&expected));
+        // One call per full batch plus one per rejected index, never one per
+        // MSR, whatever the advertised list size on this host.
+        let rejected = indices.len() - expected.len();
+        assert!(rejected >= 1);
+        assert!(calls <= rejected + indices.len().div_ceil(MAX_MSR_BATCH_ENTRIES));
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+    fn msr_batches_at_the_kvm_limit_are_rejected_with_e2big() {
+        let vm = super::super::KvmVm::new().unwrap();
+        let cpu = vm.create_vcpu(0).unwrap();
+        let mut msrs = Msrs::new(MAX_MSR_BATCH_ENTRIES + 1).unwrap();
+        for entry in msrs.as_mut_slice() {
+            entry.index = 0x10;
+        }
+
+        // KVM checks `nmsrs >= KVM_MAX_MSR_ENTRIES` before reading or writing
+        // any entry, for both operations, so 255 is the largest useful batch.
+        let read = cpu.fd.get_msrs(&mut msrs).unwrap_err();
+        assert_eq!(read.errno(), libc::E2BIG);
+        let write = cpu.fd.set_msrs(&msrs).unwrap_err();
+        assert_eq!(write.errno(), libc::E2BIG);
     }
 
     #[test]

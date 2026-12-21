@@ -25,6 +25,14 @@ impl ProcessInstance {
         Self::start_time_for(pid).map(|start_time| Self { pid, start_time })
     }
 
+    pub(super) fn is_group_leader(&self) -> Result<bool, Errno> {
+        match getpgid(Some(self.pid)) {
+            Ok(group) => Ok(group == self.pid),
+            Err(Errno::ESRCH) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Signal only when this PID still belongs to the process captured at spawn.
     pub(super) fn signal(&self, signal: Signal, process_group: bool) -> Result<bool, Errno> {
         if !self.is_current() {
@@ -32,10 +40,8 @@ impl ProcessInstance {
         }
 
         let target = if process_group {
-            match getpgid(Some(self.pid)) {
-                Ok(group) if group == self.pid => {}
-                Ok(_) | Err(Errno::ESRCH) => return Ok(false),
-                Err(error) => return Err(error),
+            if !self.is_group_leader()? {
+                return Ok(false);
             }
             Pid::from_raw(-self.pid.as_raw())
         } else {

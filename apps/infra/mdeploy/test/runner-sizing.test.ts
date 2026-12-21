@@ -410,7 +410,7 @@ test('GCP converges one independent reader on new and existing runners only with
   }
 })
 
-for (const stage of ['dev', 'prod', 'stage']) {
+for (const stage of ['dev', 'prod', 'stage', 'preview']) {
   test(`GCP ${stage} release keeps policy access only for managed agents`, t => {
     const { resources, output } = captureResources(t, stage)
     const request = requestFor()
@@ -421,13 +421,13 @@ for (const stage of ['dev', 'prod', 'stage']) {
     const assignment = resources.get('RunnerBinary')
     assert.ok(assignment)
     const ids = assignment.args.osPolicies.map((policy: any) => policy.id)
-    for (const id of ['runner-codex', 'runner-opencode']) assert.equal(ids.includes(id), stage !== 'stage')
-    assert.equal(resources.has('RunnerArtifactsRead'), stage !== 'stage')
-    assert.equal(assignment.options.dependsOn.some((d: any) => d.id.value === 'RunnerArtifactsRead'), stage !== 'stage')
+    for (const id of ['runner-codex', 'runner-opencode']) assert.ok(ids.includes(id), id)
+    assert.ok(resources.has('RunnerArtifactsRead'))
+    assert.ok(assignment.options.dependsOn.some((d: any) => d.id.value === 'RunnerArtifactsRead'))
   })
 }
 
 test('S3 is ineligible and manual Codex-only policies retain read access', () => {
-  assert.equal(managedAgentsEnabled('prod', 's3'), false)
+  assert.equal(managedAgentsEnabled('s3'), false)
   assert.ok(usesStagedAgent({ resourceName: 'RunnerBinary', osPolicies: [{ id: 'runner-codex' } as any] }))
 })

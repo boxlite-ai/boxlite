@@ -289,6 +289,10 @@ impl<H: HostVm> Vm<H> {
             |chipset, ctx, host_vm| devices(chipset, ctx, &mut config, host_vm),
         )?;
         vm.vcpu_count = config.vcpu_count;
+        #[cfg(target_arch = "x86_64")]
+        {
+            vm.control.max_vcpus = config.vcpu_count;
+        }
         vm.boot_regs = boot(&vm.ram, &config)?;
         Ok(vm)
     }
@@ -344,6 +348,7 @@ impl<H: HostVm> Vm<H> {
                 vm.devices_paused = true;
             }
         }
+        vm.control.max_vcpus = vm.vcpu_count;
         vm.restore = Some(Box::new(machine));
         Ok(vm)
     }
@@ -440,27 +445,15 @@ impl<H: HostVm> Vm<H> {
 #[cfg(target_arch = "x86_64")]
 impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
     fn run_vcpus(&mut self) -> Result<VmExit> {
-        use std::{
-            io::ErrorKind,
-            panic::{self, AssertUnwindSafe},
-            thread,
-            time::Duration,
-        };
-
-        use boxlite_hypervisor::VcpuHandle;
+        use std::thread;
 
         use crate::{
-            events::{Event, RECHECK},
-            lifecycle::{DriveAction, VmStatus},
-            vcpu::{StartGate, Startup, Workers},
+            events::Event,
+            lifecycle::DriveAction,
+            vcpu::{Startup, VcpuRun, Workers},
         };
 
-        const KICK_RETRY: Duration = Duration::from_millis(10);
-
-        fn retryable_kick(error: &boxlite_hypervisor::Error) -> bool {
-            matches!(error, boxlite_hypervisor::Error::KickVcpu { source, .. }
-                if matches!(source.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted))
-        }
+        let host_vm = self.host_vm.as_deref().expect("live VM has a host VM");
 
         let exit_from_event = |event| match event {
             Event::StopRequested => Ok(VmExit::StopRequested),
@@ -472,7 +465,6 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
             .events
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        let host_vm = self.host_vm.as_deref().expect("live VM has a host VM");
         let startup = Startup::Boot(&self.boot_regs, self.lifecycle.nesting);
         #[cfg(target_os = "linux")]
         let startup = self.restore.as_deref().map_or(startup, Startup::Restore);
@@ -489,88 +481,40 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
         }
 
         self.fresh_vm = false;
-        let gate = StartGate::default();
-        let kicks = Mutex::new(Vec::new());
         let vcpus = Workers {
             host_vm,
-            vcpu_count: self.vcpu_count,
+            boot_count: self.vcpu_count,
             startup,
             chipset: self.chipset.as_ref().expect("live VM has a chipset"),
             sender: &self.sender,
             lifecycle: &self.lifecycle,
-            kicks: &kicks,
-            gate: &gate,
         };
         let event = thread::scope(|scope| {
-            // Release workers before the scope joins them, including on unwind.
-            struct StopVcpus<'a, H: VcpuHandle> {
-                lifecycle: &'a Lifecycle,
-                gate: &'a StartGate,
-                kicks: &'a Mutex<Vec<H>>,
+            let mut workers = VcpuRun::new(&vcpus);
+            if let Err(error) = workers.spawn_boot(scope) {
+                vcpus.sender.send(Event::VcpuFailed(error));
             }
-
-            impl<H: VcpuHandle> Drop for StopVcpus<'_, H> {
-                fn drop(&mut self) {
-                    self.gate.abort();
-                    self.lifecycle.mark_stopping();
-                    // Late registrations cannot enter the guest after the stop latch.
-                    let mut pending = std::mem::take(
-                        &mut *self.kicks.lock().unwrap_or_else(PoisonError::into_inner),
-                    );
-                    while !pending.is_empty() {
-                        pending.retain(|kick| {
-                            match panic::catch_unwind(AssertUnwindSafe(|| kick.kick())) {
-                                Ok(Ok(())) => {}
-                                Ok(Err(error)) if retryable_kick(&error) => return true,
-                                Ok(Err(error)) => tracing::warn!(%error, "failed to kick a vCPU"),
-                                Err(_) => tracing::warn!("vCPU kick panicked during shutdown"),
-                            }
-                            false
-                        });
-                        if !pending.is_empty() {
-                            thread::sleep(KICK_RETRY);
-                        }
-                    }
-                }
-            }
-
-            let _stop = StopVcpus {
-                lifecycle: &self.lifecycle,
-                gate: &gate,
-                kicks: &kicks,
-            };
-            for id in 0..vcpus.vcpu_count {
-                let vcpus = &vcpus;
-                let spawned = thread::Builder::new()
-                    .name(format!("vcpu{id}"))
-                    .spawn_scoped(scope, move || vcpus.run(id));
-                if let Err(source) = spawned {
-                    let vcpu = id.into();
-                    vcpus
-                        .sender
-                        .send(Event::VcpuFailed(Error::SpawnVcpu { vcpu, source }));
-                    gate.abort();
-                    break;
-                }
-            }
-            let mut pending_kicks = 0u64;
-            let mut gate_settled = false;
             let mut devices_paused = self.devices_paused;
             loop {
-                let wait = if pending_kicks != 0 {
-                    KICK_RETRY
-                } else {
-                    RECHECK
-                };
-                match events.wait(Some(wait)) {
-                    Ok(Some(event)) => break Ok(event),
-                    Err(error) => break Err(Error::EventLoop(error)),
-                    Ok(None) => {}
+                if let Some(event) = events
+                    .wait(Some(workers.interval()))
+                    .map_err(Error::EventLoop)?
+                {
+                    break Ok::<_, Error>(event);
                 }
-                let mut kick_all = false;
-                match self.lifecycle.poll_drive(self.vcpu_count) {
-                    DriveAction::Idle => {}
-                    DriveAction::KickVcpus => kick_all = true,
+                match workers.drive(scope, || {
+                    #[cfg(target_os = "linux")]
+                    if let Startup::Restore(machine) = vcpus.startup {
+                        install_platform(|| host_vm.restore_after_vcpus(&machine.platform))?;
+                        if self.lifecycle.can_resume_at_startup() {
+                            let workers =
+                                self.workers.as_ref().expect("live VM has virtio workers");
+                            resume_devices_if_needed(&mut devices_paused, workers, vcpus.chipset)?;
+                        }
+                    }
+                    Ok(())
+                }) {
+                    DriveAction::Idle | DriveAction::KickVcpus => {}
                     DriveAction::PauseDevices(epoch) => {
                         let workers = self.workers.as_ref().expect("live VM has virtio workers");
                         match pause_devices_if_needed(&mut devices_paused, workers, vcpus.chipset) {
@@ -595,73 +539,20 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                         }
                     }
                 }
-                if kick_all || pending_kicks != 0 {
-                    if self.lifecycle.status() != VmStatus::Pausing || vcpus.sender.is_stopping() {
-                        pending_kicks = 0;
-                    } else {
-                        let kicks = kicks.lock().unwrap_or_else(PoisonError::into_inner);
-                        // Startup only appends handles, so their indices stay stable.
-                        for (index, kick) in kicks.iter().enumerate() {
-                            let bit = 1u64 << index;
-                            if !kick_all && pending_kicks & bit == 0 {
-                                continue;
-                            }
-                            match kick.kick() {
-                                Ok(()) => pending_kicks &= !bit,
-                                Err(error) if retryable_kick(&error) => {
-                                    pending_kicks |= bit;
-                                }
-                                Err(error) => {
-                                    vcpus.sender.send(Event::VcpuFailed(error.into()));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                // Drive a pending pause before opening the gate so workers
-                // see it at their first checkpoint.
-                if !gate_settled && gate.is_ready(vcpus.vcpu_count) && !vcpus.sender.is_stopping() {
-                    gate_settled = true;
-                    let installed = match vcpus.startup {
-                        Startup::Boot(..) => Ok(()),
-                        #[cfg(target_os = "linux")]
-                        Startup::Restore(machine) => {
-                            install_platform(|| host_vm.restore_after_vcpus(&machine.platform))
-                        }
-                    };
-                    #[cfg(target_os = "linux")]
-                    let installed = installed.and_then(|()| {
-                        if devices_paused && self.lifecycle.status() == VmStatus::Running {
-                            let workers =
-                                self.workers.as_ref().expect("live VM has virtio workers");
-                            resume_devices_if_needed(&mut devices_paused, workers, vcpus.chipset)
-                        } else {
-                            Ok(())
-                        }
-                    });
-                    match installed {
-                        Ok(()) => gate.release(),
-                        Err(error) => {
-                            vcpus.sender.send(Event::VcpuFailed(error));
-                            gate.abort();
-                        }
-                    }
-                }
                 #[cfg(target_os = "linux")]
                 export::drive(
                     vcpus.lifecycle,
                     vcpus.chipset,
                     vcpus.host_vm,
                     &self.ram,
-                    self.vcpu_count,
+                    self.control.max_vcpus,
                 );
             }
         })?;
         exit_from_event(event)
     }
 
-    /// Runs every vCPU on its own thread until the first event ends the VM,
+    /// Runs every granted vCPU on its own thread until the first event ends the VM,
     /// stops and joins them all, shuts the virtio workers down, and returns
     /// how the VM ended. Workers that do not shut down fail a run that
     /// otherwise ended cleanly. A VM runs once; a second call fails with

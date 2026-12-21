@@ -372,7 +372,7 @@ Configuration options for creating a box.
 - `cpus: float` - CPU allocation (default: 1, range: 0.125–16, step: 0.001); fractions require a Linux execution host
 - `memory_mib: int` - Memory in MiB (default: 512, range: 128-65536)
 - `disk_size_gb: int | None` - Container disk size in GB, never smaller than the image (default: None, the image size)
-- `working_dir: str` - Working directory in container (default: `"/root"`)
+- `working_dir: str | None` - Defaults to `None`, which uses the image's `WORKDIR` or `/` if the image specifies none.
 - `env: List[Tuple[str, str]]` - Environment variables as (key, value) pairs
 - `volumes: List[Tuple | Dict]` - Volume mounts; a tuple is a host bind, a dict takes `managed_volume` (id or name) or `host_path`
   - `read_only` is a bool and defaults to `False`

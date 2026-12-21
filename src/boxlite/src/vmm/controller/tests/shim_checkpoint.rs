@@ -284,9 +284,11 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
     spec.checkpoint_restore = None;
     spec.nested_virtualization = false;
     spec.guest_rootfs.strategy = crate::rootfs::guest::Strategy::Direct;
+    spec.kernel = None;
     assert!(matches!(
         spec.validate_capabilities(),
-        Err(VmmError::Unsupported(_))
+        Err(VmmError::Unsupported(message))
+            if message.contains("advanced.kernel") && message.contains("virtio-fs root")
     ));
     spec.engine = VmmKind::Libkrun;
     spec.validate_capabilities().unwrap();

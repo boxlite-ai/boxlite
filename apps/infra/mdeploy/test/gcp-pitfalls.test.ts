@@ -30,7 +30,7 @@ import {
   MACHINE as CLICKHOUSE_MACHINE,
   clickHouseStartupScript,
 } from '../stack/providers/gcp/clickhouse.ts'
-import { MACHINE as DATABASE_MACHINE } from '../stack/providers/gcp/database.ts'
+import { cloudSqlMachine, MACHINE as DATABASE_MACHINE } from '../stack/providers/gcp/database.ts'
 import { gcpStackProviders } from '../stack/providers/gcp/index.ts'
 import {
   GKE_POD_CIDR,
@@ -1061,22 +1061,22 @@ test('a Pod outlives the window its endpoint is drained for', () => {
 
 // ── the database's machine ──────────────────────────────────────────────────
 
-test('every Cloud SQL size names its edition beside its tier', () => {
-  /*
-   * `Invalid Tier (db-f1-micro) for (ENTERPRISE_PLUS) Edition`. A PostgreSQL 16
-   * instance defaults to ENTERPRISE_PLUS, which takes only the predefined
-   * `db-perf-optimized-N-*` machines — so a shared-core or custom tier with the
-   * edition left unset is refused at create time, every time.
-   */
-  for (const [size, machine] of Object.entries(DATABASE_MACHINE)) {
-    assert.ok(machine.edition, `${size} leaves the edition to the API`)
-    const predefined = machine.tier.startsWith('db-perf-optimized-')
-    assert.equal(
-      machine.edition,
-      predefined ? 'ENTERPRISE_PLUS' : 'ENTERPRISE',
-      `${size} pairs ${machine.tier} with ${machine.edition}`,
-    )
+test('direct Cloud SQL tiers and aliases default to Enterprise', () => {
+  for (const tier of ['db-f1-micro', 'db-g1-small', 'db-custom-4-15360', 'db-custom-8-32768'] as const) {
+    assert.deepEqual(cloudSqlMachine(tier), { tier, edition: 'ENTERPRISE' })
   }
+  assert.deepEqual(cloudSqlMachine('small'), cloudSqlMachine('db-f1-micro'))
+  assert.deepEqual(cloudSqlMachine('standard'), cloudSqlMachine('db-g1-small'))
+  assert.deepEqual(cloudSqlMachine('medium'), cloudSqlMachine('db-custom-2-7680'))
+})
+
+test('an explicit Cloud SQL edition preserves the selected tier', () => {
+  const tier = 'db-perf-optimized-N-4'
+  assert.deepEqual(cloudSqlMachine(tier, 'ENTERPRISE_PLUS'), { tier, edition: 'ENTERPRISE_PLUS' })
+  assert.deepEqual(cloudSqlMachine('medium', 'ENTERPRISE_PLUS'), {
+    tier: 'db-custom-2-7680',
+    edition: 'ENTERPRISE_PLUS',
+  })
 })
 
 test('each database size still names the tier its stages were sized against', () => {
@@ -1084,21 +1084,17 @@ test('each database size still names the tier its stages were sized against', ()
    * A size is a name a stage declares, and the name lives outside this
    * repository — in each stage's GitHub Environment. So a respelt tier here is
    * not a compile error anywhere: the stage keeps declaring what it declared,
-   * and the next apply moves its database. The edition check above passes any
-   * spelling that pairs correctly, which is every spelling.
+   * and the next apply moves its database.
    *
    * `standard` was added rather than `small` being redefined, precisely so no
    * existing declaration changed meaning. Pinning the pairs is what keeps that
    * true.
    */
-  assert.deepEqual(
-    Object.fromEntries(Object.entries(DATABASE_MACHINE).map(([size, machine]) => [size, machine.tier])),
-    {
-      small: 'db-f1-micro',
-      standard: 'db-g1-small',
-      medium: 'db-custom-2-7680',
-    },
-  )
+  assert.deepEqual(DATABASE_MACHINE, {
+    small: 'db-f1-micro',
+    standard: 'db-g1-small',
+    medium: 'db-custom-2-7680',
+  })
 })
 
 test('the instance is told to log connections, so a silent Postgres means something', () => {

@@ -122,7 +122,7 @@ adapter checks the service and starts it as needed.
 
 ## Managed Codex
 
-GCP dev and prod stage the pinned Linux amd64 release from
+Runner deployments in every GCP stage prepare the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
 archive, package tree, executable, scripts and notices before publishing the release. The Runner allows only the paths in `pkg/boxlite/codex-package.txt` and its launch files and notices. Regenerate the package list from regular members of the verified archive on upgrades.
 The shared mount exposes Codex at `/opt/boxlite/agents/codex`
@@ -430,6 +430,7 @@ process inside a VM. The endpoints below split create / status / kill
 | -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
 | `POST`   | `exec`                  | `BoxliteExec`           | Async execution (`201 {execution_id}`) or synchronous (`sync: true` → `200 SyncExecResponse`) |
 | `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
+| `GET`    | `attach`                | `BoxliteBoxAttach`      | Connect to the running main process                            |
 | `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
 | `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
 | `POST`   | `executions/:id/signal` | `BoxliteExecSignal`     | Send a cooperative signal (whitelist)                           |
@@ -629,6 +630,15 @@ transition and which entry point triggers each.
 `GET /v1/boxes/{box_id}/executions/{exec_id}/attach` upgrades to a
 WebSocket carrying stdin, stdout, stderr, and control on one connection.
 
+`GET /v1/boxes/{box_id}/attach` selects the running main command and returns
+its `x-boxlite-execution-id` on upgrade. Both routes share one output reader
+and one client slot. A missing main session returns 404. A second client gets 409.
+
+On either route, `stdin=0` or `stdin=false` makes just that socket read-only.
+The first signal, resize and stdin EOF of each kind receive `read_only_attach`.
+Binary input receives that error followed by close code 1008. Omit `stdin` or
+use `1` or `true` for a writable connection. Other or repeated values return 400.
+
 ```
 Client → Server                       Server → Client
 ─────────────────                     ─────────────────
@@ -678,9 +688,15 @@ counts are logged — never headers, the request URL, stdin or output.
 
 | Line | Level | When |
 | --- | --- | --- |
-| `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
-| `boxlite exec attach refused` | WARN | Attach slot claim refused |
+| `boxlite exec attach session ended` | INFO for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
+| `boxlite exec attach refused` | WARN | Invalid query, failed Box or execution lookup, or refused slot claim |
 | `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
+
+For handshake failures, match `trace_id` (when present) to the API trace.
+`stage`, `status` and `reason` distinguish a busy slot (`claim`, 409,
+`slot_occupied`) from an execution lookup failure (`resolve`, 404, `not_found`).
+Once the guest identifies the main execution, `execId` stays in the refusal log
+even if the Runner cannot open its output reader.
 
 The session-end line carries `boxId`, `execId`, `reason`, the first
 error's text, the client's Close status code when there was one, how long
@@ -696,6 +712,7 @@ A client Close that ends a running exec still includes its close details.
 | --- | --- |
 | `exec_done` | The exec finished; the exit frame was sent (or its drain timed out). |
 | `client_close` | The client sent a WebSocket Close frame. |
+| `read_only_attach` | The client sent binary input to a read-only connection (1008). |
 | `pong_timeout` | No frame from the client for 45 s (3 × keepalive). On a still-running exec this means the client stopped reading. |
 | `read_error` | Any other read failure: a dropped socket, a reset, a killed client process. These cannot be told apart from a network cut. |
 | `write_failed` | An output frame or a keepalive Ping could not be written. |
@@ -706,6 +723,59 @@ A client Close that ends a running exec still includes its close details.
 The `/metrics` endpoint exposes these events under `exec_attach_sessions_total{reason}`
 and `exec_attach_refusals_total{reason}`. Slot refusal reasons are `slot_occupied`,
 `reaping`, and `transport_lost`.
+
+#### Exec lifecycle logs
+
+Every async exec started through `POST /exec` leaves one line when the runner
+accepts it and one when it ends. A start the handler refuses leaves one line
+saying why. With the attach lines above, a query can count per `execId` how
+many execs reached a terminal state.
+
+A request with `sync: true` bypasses `ExecManager` and leaves neither line.
+It leaves a refusal line only when its body fails to decode, which is checked
+before the sync and async paths split.
+
+| Line | Level | When |
+| --- | --- | --- |
+| `boxlite exec accepted` | INFO | The SDK returns the execution ID |
+| `boxlite exec finished` | INFO | The process has exited and its output is drained |
+| `boxlite exec start refused` | WARN | The handler refuses a start |
+
+`accepted` carries `boxId`, `execId`, `tty` and `timeoutMs` (`0` is
+unbounded). `finished` carries `boxId`, `execId`, `exitCode` and
+`durationMs`, plus what applies:
+
+- `termination`: who ended the exec when the runner did. `client_kill` is
+  `DELETE /executions/{id}`; `reaper` is a signal or kill from the cleanup
+  loop. It is absent when the process exited on its own and when a client
+  signal sent through `POST /signal` ended it. `client_kill` outranks
+  `reaper` whichever came first: a client kill that the cleanup loop
+  finishes stays a `client_kill`.
+  A reattach drops a pending `reaper` signal with the escalation clock it
+  resets, so a signal the process ignored is not held against it.
+- `error`: `Wait` failed, for example because the box stopped. That exit is
+  not confirmed: count as an exit only a line without `error`.
+- `recovered=true`: the runner process did not start the exec; the manager
+  found it on the box, so it has no `durationMs`.
+
+`boxlite exec start refused` carries `boxId`, `stage`, `status` and a fixed
+`reason` per the table below. From `box_lookup` on they are the status and
+error code of the response the client gets, so any other SDK error class
+appears as the client sees it. It carries no error text at any status: a
+start failure reports what the guest said, which can quote an environment
+value or container init output.
+
+| `stage` | `status` | `reason` |
+| --- | --- | --- |
+| `runner` | 500 | `internal` |
+| `decode` | 400 | `invalid_request` |
+| `box_lookup` | 502 | `upstream_unavailable` |
+| `start` | 409 | `stopped`, `invalid_state` |
+| `start` | 400 | `invalid_argument` |
+| `start` | 500 | `internal` |
+
+Nothing from the request is logged: no command, arguments, environment,
+user or working directory, and no stdin or output.
 
 #### Reaping policy
 

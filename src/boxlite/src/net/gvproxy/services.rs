@@ -31,6 +31,7 @@ use crate::net::{
     BoxInternalTunnel, DnsZoneSpec, Forward, NetworkBackend, NetworkBackendConfig,
     NetworkBackendSpec, NetworkBackendStats, TransportProtocol,
 };
+use crate::util::NoSigpipeUnixStream;
 
 /// Upper bound on a single control exchange. A bound-but-unserved socket (the
 /// tiny window between `listen` and `serve` in the shim) must never hang a call.
@@ -136,8 +137,11 @@ impl GvproxyBackend {
         unconfirmed: &mut bool,
     ) -> BoxliteResult<(u16, String)> {
         let exchange = async move {
+            // gvproxy closes the socket once it has replied; a write that races
+            // that close must fail instead of raising `SIGPIPE`.
             let stream = UnixStream::connect(&self.control_socket_path)
                 .await
+                .and_then(NoSigpipeUnixStream::new)
                 .map_err(|e| {
                     BoxliteError::Network(format!(
                         "gvproxy services connect {} failed: {e}",

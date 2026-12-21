@@ -14,6 +14,7 @@ Name | Type | Description | Notes
 **webhooksEnabled** | **boolean** | Whether webhooks are enabled on this deployment | [optional] [default to undefined]
 **announcements** | [**{ [key: string]: Announcement; }**](Announcement.md) | System announcements | [default to undefined]
 **pylonAppId** | **string** | Pylon application ID | [optional] [default to undefined]
+**googleTagManagerId** | **string** | Google Tag Manager container ID the Console loads for usage analytics | [optional] [default to undefined]
 **proxyTemplateUrl** | **string** | Proxy template URL | [default to undefined]
 **dashboardUrl** | **string** | Dashboard URL | [default to undefined]
 **maintananceMode** | **boolean** | Whether maintenance mode is enabled | [default to undefined]
@@ -37,6 +38,7 @@ const instance: BoxliteConfiguration = {
     webhooksEnabled,
     announcements,
     pylonAppId,
+    googleTagManagerId,
     proxyTemplateUrl,
     dashboardUrl,
     maintananceMode,

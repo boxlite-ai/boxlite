@@ -1,8 +1,9 @@
 //! Task: VMM Spawn - Build config and start the boxlite-shim subprocess.
 //!
 //! Builds VMM InstanceSpec from prepared components, then spawns a new VM
-//! subprocess and returns a handler for runtime operations.
+//! subprocess and returns its handle for runtime operations.
 
+use super::guest_connect::bind_ready_listener;
 use super::guest_entrypoint::GuestEntrypointBuilder;
 use super::{InitCtx, log_task_error, task_start};
 use crate::disk::DiskFormat;
@@ -18,8 +19,8 @@ use crate::runtime::options::{BoxOptions, NetworkSpec};
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::ContainerID;
 use crate::util::find_binary;
-use crate::vmm::controller::{ShimController, VmmController, VmmHandler};
-use crate::vmm::{Entrypoint, InstanceSpec, PreparedKernel, VmmKind};
+use crate::vmm::controller::ShimController;
+use crate::vmm::{Entrypoint, InstanceSpec, PreparedKernel, VmHandle, VmmKind};
 use crate::volumes::{
     ContainerMount, ContainerVolumeManager, GuestVolumeManager, stage_single_file,
 };
@@ -112,16 +113,20 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
+        // The guest sends Ready once, so listen before it can start.
+        let ready_listener = bind_ready_listener(&instance_spec.ready_transport)
+            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
         let ca_cert_pem = instance_spec
             .network_backend_spec
             .as_ref()
             .and_then(|s| s.ca_cert_pem.clone());
-        let handler = spawn_vm(&box_id, instance_spec, &inputs)
+        let vm = spawn_vm(&box_id, instance_spec, &inputs)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
         let mut ctx = ctx.lock().await;
-        ctx.guard.set_handler(handler);
+        ctx.guard.set_vm(vm);
+        ctx.ready_listener = Some(ready_listener);
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
         ctx.container_mounts = Some(container_mounts);
@@ -209,39 +214,60 @@ async fn build_config(
         need_resize,        // Only on fresh start with custom disk size
     };
 
-    // Add user volumes via ContainerVolumeManager
+    use crate::litebox::init::types::ResolvedShareKind;
+    let aggregate = crate::vmm::VmHandle::engine_capabilities(*engine_kind).aggregate_mounts;
+    if aggregate {
+        let files = user_volumes.iter().filter_map(|vol| match &vol.kind {
+            ResolvedShareKind::SingleFile { file_name } => {
+                Some((vol.tag.as_str(), file_name.as_str()))
+            }
+            _ => None,
+        });
+        crate::volumes::clear_shared_staging(&layout.mounts_dir(), files)?;
+    }
+    let mut volume_access = Vec::new();
     let mut container_mgr = ContainerVolumeManager::new(&mut volume_mgr);
     for vol in &user_volumes {
         // The share directory and payload describe one resolved mount kind.
         // Single files get an isolated staged directory; managed subdirectories
         // stay inside the volume payload and are pinned by the guest.
-        let (share_dir, payload) = match &vol.kind {
-            crate::litebox::init::types::ResolvedShareKind::Directory => (
+        let (share_dir, payload, needs_grant) = match &vol.kind {
+            ResolvedShareKind::Directory => (
                 vol.host_path.clone(),
                 crate::volumes::ContainerMountPayload::WholeDirectory,
+                false,
             ),
-            crate::litebox::init::types::ResolvedShareKind::SingleFile { file_name } => {
-                let staging_dir = layout.shared_dir().join("user-volumes").join(&vol.tag);
+            ResolvedShareKind::SingleFile { file_name } => {
+                let staging_dir = layout.single_file_dir(&vol.tag, aggregate);
                 stage_single_file(&staging_dir, &vol.host_path, file_name, vol.read_only)?;
                 (
                     staging_dir,
                     crate::volumes::ContainerMountPayload::SingleFile {
                         file_name: file_name.clone(),
                     },
+                    aggregate,
                 )
             }
-            crate::litebox::init::types::ResolvedShareKind::ManagedDirectory => (
+            ResolvedShareKind::ManagedDirectory => (
                 vol.host_path.clone(),
                 crate::volumes::ContainerMountPayload::WholeDirectory,
+                true,
             ),
-            crate::litebox::init::types::ResolvedShareKind::ManagedSubDirectory { sub_path } => (
+            ResolvedShareKind::ManagedSubDirectory { sub_path } => (
                 vol.host_path.clone(),
                 crate::volumes::ContainerMountPayload::ManagedSubDirectory {
                     sub_path: sub_path.clone(),
                     create_missing: vol.create_missing,
                 },
+                true,
             ),
         };
+        if needs_grant {
+            volume_access.push(crate::jailer::PathAccess {
+                path: share_dir.clone(),
+                writable: !vol.read_only,
+            });
+        }
         container_mgr.add_volume(
             container_id.as_str(),
             &vol.tag,
@@ -283,21 +309,6 @@ async fn build_config(
     let network_backend =
         build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
-
-    let volume_access = user_volumes
-        .iter()
-        .filter(|volume| {
-            matches!(
-                volume.kind,
-                crate::litebox::init::types::ResolvedShareKind::ManagedDirectory
-                    | crate::litebox::init::types::ResolvedShareKind::ManagedSubDirectory { .. }
-            )
-        })
-        .map(|volume| crate::jailer::PathAccess {
-            path: volume.host_path.clone(),
-            writable: !volume.read_only,
-        })
-        .collect();
 
     // Assemble VMM instance spec
     let instance_spec = InstanceSpec {
@@ -529,13 +540,25 @@ fn warn_cpus_beyond_guest_kernel(options: &BoxOptions) {
     }
 }
 
-/// Spawn VM subprocess and return handler.
+/// Spawn the VM subprocess and return its handle. Both engines start through
+/// `VmHandle::start`, which records the identity stop and recovery verify.
 async fn spawn_vm(
     box_id: &BoxID,
     config: InstanceSpec,
     inputs: &VmmSpawnInputs,
-) -> BoxliteResult<Box<dyn VmmHandler>> {
-    let mut controller = ShimController::new(
+) -> BoxliteResult<VmHandle> {
+    #[cfg(test)]
+    if let Ok(result) = tests::START_VM.try_with(|start| start(&config)) {
+        result?;
+        return Ok(VmHandle::from_pid(crate::vmm::VmIdentity {
+            box_id: box_id.clone(),
+            layout: inputs.layout.clone(),
+            engine: inputs.engine_kind,
+            process: crate::util::PidRecord::current(),
+        }));
+    }
+
+    let controller = ShimController::new(
         find_binary("boxlite-shim")?,
         inputs.engine_kind,
         box_id.clone(),
@@ -543,12 +566,7 @@ async fn spawn_vm(
         inputs.layout.clone(),
     )?;
 
-    if inputs.engine_kind == VmmKind::Libkrun {
-        return Ok(Box::new(
-            crate::vmm::VmHandle::start(&controller, config).await?,
-        ));
-    }
-    controller.start(&config).await
+    Ok(VmHandle::start(&controller, config).await?)
 }
 
 #[cfg(test)]
@@ -556,6 +574,65 @@ mod tests {
     use super::*;
     use crate::images::ContainerImageConfig;
     use crate::runtime::options::{PortProtocol, PortSpec};
+
+    tokio::task_local! {
+        pub(super) static START_VM: fn(&InstanceSpec) -> BoxliteResult<()>;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guest_ready_sent_at_vm_start_is_accepted() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (ctx, layout, _) =
+            super::super::guest_connect::tests::test_guest_connect_ctx(dir.path(), false);
+        let result = async {
+            START_VM
+                .scope(
+                    |spec| {
+                        let BoxTransport::Unix { socket_path } = &spec.ready_transport else {
+                            panic!()
+                        };
+                        drop(std::os::unix::net::UnixStream::connect(socket_path).unwrap());
+                        Ok(())
+                    },
+                    Box::new(VmmSpawnTask).run(ctx.clone()),
+                )
+                .await?;
+            Box::new(super::super::guest_connect::GuestConnectTask)
+                .run(ctx)
+                .await
+        }
+        .await;
+        layout.sockets().remove();
+        result.expect("GuestConnect must accept the Ready sent during VM start");
+    }
+
+    #[tokio::test]
+    async fn spawn_vm_failure_releases_ready_listener_and_allows_rebind() {
+        use std::os::unix::net::UnixStream;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (ctx, layout, config) =
+            super::super::guest_connect::tests::test_guest_connect_ctx(dir.path(), false);
+        let ready_transport = config.ready_transport();
+        let BoxTransport::Unix { socket_path } = &ready_transport else {
+            panic!()
+        };
+        let result = START_VM
+            .scope(
+                |_| Err(BoxliteError::Engine("simulated fail".into())),
+                Box::new(VmmSpawnTask).run(ctx.clone()),
+            )
+            .await;
+        let rebind_ok = result.is_err() && ctx.lock().await.ready_listener.is_none() && {
+            assert_eq!(
+                UnixStream::connect(socket_path).unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionRefused
+            );
+            let _l = bind_ready_listener(&ready_transport).unwrap();
+            UnixStream::connect(socket_path).is_ok()
+        };
+        layout.sockets().remove();
+        assert!(result.is_err() && rebind_ok);
+    }
 
     #[test]
     fn reports_only_exposed_tcp_ports_without_explicit_publication() {

@@ -37,7 +37,7 @@ pub(crate) fn spawn(engine: VmmKind, transport: BoxTransport) {
 }
 
 fn enabled_for(engine: VmmKind) -> bool {
-    cfg!(target_os = "linux") && engine == VmmKind::Native
+    boxlite::vmm::VmHandle::engine_capabilities(engine).clock_sync
 }
 
 #[cfg(target_os = "linux")]
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn only_native_uses_the_shim_clock_worker() {
-        assert!(enabled_for(VmmKind::Native));
+        assert_eq!(enabled_for(VmmKind::Native), cfg!(target_arch = "x86_64"));
         assert!(!enabled_for(VmmKind::Libkrun));
         assert!(!enabled_for(VmmKind::Firecracker));
     }
