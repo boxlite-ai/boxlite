@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
@@ -7,6 +7,7 @@ import { Logo, LogoText } from './Logo'
 
 const dashboard = join(__dirname, '../..')
 const repo = join(dashboard, '../..')
+const kit = join(repo, 'assets/logo')
 const artwork = import.meta.glob<string>('./boxlite-*.svg', { eager: true, import: 'default' })
 
 function readSvg(file: string) {
@@ -14,6 +15,57 @@ function readSvg(file: string) {
 }
 
 describe('BoxLite artwork', () => {
+  it('keeps both eyes at least 1.5 px wide on a 24 px symbol canvas', () => {
+    const icons = Object.keys(artwork).filter((path) => path.includes('boxlite-icon-'))
+    expect(icons).toHaveLength(2)
+    for (const file of icons) {
+      const svg = readSvg(join(__dirname, file))
+      const height = Number(svg.documentElement.getAttribute('viewBox')?.split(' ')[3])
+      const eyes = svg.querySelectorAll('#scout-eyes rect')
+      expect(eyes).toHaveLength(2)
+      for (const eye of eyes) expect((Number(eye.getAttribute('width')) * 24) / height).toBeGreaterThanOrEqual(1.5)
+    }
+  })
+
+  it('ships each flat kit symbol in the dashboard', () => {
+    for (const [mode, suffix] of [
+      ['light', ''],
+      ['dark', '-dark'],
+    ]) {
+      const symbol = readFileSync(join(kit, `boxlite-symbol${suffix}.svg`), 'utf8')
+      expect(symbol).not.toMatch(/gradient/i)
+      expect(readFileSync(join(__dirname, `boxlite-icon-on-${mode}.svg`), 'utf8')).toBe(symbol)
+    }
+  })
+
+  it('exports the display PNGs at four times their layout sizes', () => {
+    for (const [name, width, height] of [
+      ['icon', 84, 96],
+      ['lockup', 304, 96],
+      ['lockup-stacked', 161, 144],
+      ['symbol', 48, 48],
+    ] as const) {
+      for (const theme of ['', '-dark']) {
+        const png = readFileSync(join(kit, `boxlite-${name}${theme}.png`))
+        expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([width * 4, height * 4])
+      }
+    }
+  })
+
+  it('keeps every print vector in a single fixed ink', () => {
+    const directory = join(kit, 'one-ink')
+    const files = readdirSync(directory).filter((file) => file.endsWith('.svg'))
+    for (const file of files) {
+      const source = readFileSync(join(directory, file), 'utf8')
+      expect(source).not.toContain('@media')
+      expect(new Set(source.match(/#[0-9a-f]{6}/gi))).toEqual(
+        new Set([file.endsWith('-white.svg') ? '#FFFFFF' : '#000000']),
+      )
+    }
+    expect(files).toContain('boxlite-favicon-black.svg')
+    expect(files).toContain('boxlite-favicon-white.svg')
+  })
+
   it.each([
     ['symbol', <Logo />, 'boxlite-icon'],
     ['wordmark', <LogoText />, 'boxlite'],
@@ -21,7 +73,7 @@ describe('BoxLite artwork', () => {
     const host = document.createElement('div')
     host.innerHTML = renderToStaticMarkup(element)
     const images = Array.from(host.querySelectorAll('img'), (image) => image.getAttribute('src'))
-    const files = [`./${prefix}-black.svg`, `./${prefix}-light.svg`]
+    const files = [`./${prefix}-on-light.svg`, `./${prefix}-on-dark.svg`]
     expect(images).toEqual(files.map((file) => artwork[file]))
     for (const file of files) {
       const svg = readSvg(join(__dirname, file))

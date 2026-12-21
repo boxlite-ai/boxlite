@@ -2,6 +2,8 @@
 // Copyright (c) 2026 BoxLite AI
 
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 
@@ -96,7 +98,7 @@ function field(code: string, name: string, browser: ReturnType<typeof page>, par
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5))
 
-test('the link Form carries the login page font, logo and styles for a configured tenant', () => {
+test('the link Form carries the login font, compact logo and styles for a configured tenant', () => {
   const form = loadAccountLinkForm(DEV_TENANT)
   for (const id of ['account', 'cancel']) assert.doesNotMatch(customCode(form, id), /__[A-Z_]+_JSON__/)
 
@@ -142,6 +144,10 @@ test('the address field puts the logo above the heading once, even when the head
   first.resolveParams()
   assert.equal(early.heading.above.length, 1)
   assert.match(early.heading.above[0].src, /^https:\/\/dev\.boxlite\.ai\/auth0\/[^/]+\.png$/)
+  const logo = new URL(early.heading.above[0].src)
+  const png = readFileSync(join(import.meta.dirname, '../../dashboard/public', logo.pathname))
+  assert.match(early.head[0].textContent, /#bl-link-logo\s*\{[^}]*height:\s*36px/)
+  assert.equal(png.readUInt32BE(20), 72, 'the 36 px account link logo uses a dedicated 2× export')
 
   const late = page()
   const second = field(code, 'linkAccountField', late, {})

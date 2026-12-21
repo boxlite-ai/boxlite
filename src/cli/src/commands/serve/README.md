@@ -10,7 +10,7 @@ sessions.
 ```bash
 boxlite serve                      # listen on 127.0.0.1:8100 (permissive)
 boxlite serve --port 9090          # custom port
-boxlite serve --api-key dev-key    # require Bearer dev-key (else 401)
+boxlite serve --api-key dev-key    # protect API requests with a bearer key or console session
 boxlite serve --host 0.0.0.0 --api-key "$KEY"  # expose on the network (key required)
 ```
 

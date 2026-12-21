@@ -407,6 +407,7 @@ test('the dashboard ships only the documented content-addressed Auth0 assets', (
     'boxlite-black-3f7875da.png': '3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656',
     'boxlite-light-c485e4f9.png': 'c485e4f986928cfc9a7189735676fdbebbb5fc7756e4769612ab0e22459eb52a',
     'boxlite-light-e912d3c8.png': 'e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100',
+    'boxlite-link-624b304d.png': '624b304dff1a2038820ab209a23171b71bb58bd1703bff20099272b8f923b156',
     'github-invertocat-white-ccd84c89.svg': 'ccd84c89b1056345608fc3489357f8acc7397e49a3cdc2d418b6c8016911d47b',
     'ibm-plex-mono-400-ba204497.woff2': 'ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350',
   }

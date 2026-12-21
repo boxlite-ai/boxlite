@@ -815,7 +815,7 @@ function signInView() {
   const token = h('input.input.mono', { id: 'token', type: 'password', autocomplete: 'off', required: true });
   const error = h('span.error', { id: 'token-err', hidden: true });
   main.replaceChildren(h('div.signin', {},
-    h('img', { src: '/ui/logo.svg', alt: 'BoxLite', width: 42, height: 48 }),
+    h('img', { src: '/ui/logo.svg', alt: 'BoxLite', width: 48, height: 48 }),
     h('pre.term', { style: 'min-height:0' }, '$ boxlite serve --api-key …'),
     h('form', {
       onsubmit: async (e) => {

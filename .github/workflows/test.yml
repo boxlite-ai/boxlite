@@ -54,6 +54,8 @@ on:
       - 'apps/image-service/**'
       - 'apps/secret-server/**'
       - 'apps/dashboard/**'
+      - 'assets/logo/**'
+      - '.github/assets/boxlite-banner-*.png'
       - 'apps/libs/api-client/**'
       - 'apps/runner/**'
       - 'apps/go.work'
@@ -321,6 +323,9 @@ jobs:
             dashboard:
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
               - 'apps/dashboard/**/!(*.md)'
+              - 'assets/logo/**/!(*.md)'
+              - 'src/cli/web/favicon.svg'
+              - 'src/cli/web/favicon.ico'
               - 'apps/shared/**/!(*.md)'
               - 'apps/libs/api-client/**/!(*.md)'
               - 'apps/package.json'
@@ -349,6 +354,7 @@ jobs:
               - '.github/workflows/test.yml'
             infra:
               - 'apps/infra/**/!(*.md)'
+              - 'apps/dashboard/public/auth0/**'
               - '.github/**/!(*.md)'
               - 'sdks/python/pyproject.toml'
               - 'Makefile'

@@ -374,6 +374,11 @@ The Go lint job retains formatting checks. SDK and API test filters exclude Mark
 the Make recipes they execute. When Test plans suites, its changes job parses every Make include with `make -n help`.
 Client drift and VM E2E triggers also exclude Markdown-only changes.
 
+Logo kit and CLI favicon edits select the dashboard tests because they compare
+the shipped icons with the kit. Changes to dashboard Auth0 assets also select
+the infrastructure tests, which verify every published file and its hash.
+The infrastructure suite checks the README banner sizes on banner-only changes.
+
 Client drift checks watch API code, shared libraries, generators and workspace configuration.
 Guest artifact qualification runs only weekly or when manually dispatched, retaining all five
 platform/profile combinations. PR, push, and merge-queue runs skip that job; use
