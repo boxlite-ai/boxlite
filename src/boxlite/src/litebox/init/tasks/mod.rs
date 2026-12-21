@@ -66,3 +66,5 @@ pub use guest_rootfs::GuestRootfsTask;
 pub use port_publish::PortPublishTask;
 pub use vmm_attach::VmmAttachTask;
 pub use vmm_spawn::VmmSpawnTask;
+#[cfg(test)]
+pub(super) use vmm_spawn::deliver_restore_permit;

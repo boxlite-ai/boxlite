@@ -682,11 +682,27 @@ fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
 impl VmHandle {
     /// A successful spawn does not imply guest readiness.
     pub async fn start(ctx: &ShimController, spec: InstanceSpec) -> VmmResult<Self> {
+        Self::start_inner(ctx, spec, None).await
+    }
+
+    pub(crate) async fn start_restore(
+        ctx: &ShimController,
+        spec: InstanceSpec,
+        permit: impl FnOnce(u32) -> BoxliteResult<()> + Send,
+    ) -> VmmResult<Self> {
+        Self::start_inner(ctx, spec, Some(Box::new(permit))).await
+    }
+
+    async fn start_inner(
+        ctx: &ShimController,
+        spec: InstanceSpec,
+        permit: Option<super::spawn::BeforeWrite<'_>>,
+    ) -> VmmResult<Self> {
         if spec.box_id != ctx.box_id.as_str() || spec.engine != ctx.engine_type {
             return Err(BoxliteError::InvalidArgument("invalid instance identity".into()).into());
         }
         spec.validate_capabilities()?;
-        let mut handler = ctx.spawn(&spec).await?;
+        let mut handler = ctx.spawn_inner(&spec, permit).await?;
         let pid = handler.pid();
         let identity = VmIdentity {
             box_id: ctx.box_id.clone(),
@@ -726,9 +742,27 @@ impl VmmController for ShimController {
 
 impl ShimController {
     async fn spawn(&self, config: &InstanceSpec) -> BoxliteResult<ShimHandler> {
+        self.spawn_inner(config, None).await
+    }
+
+    async fn spawn_inner(
+        &self,
+        config: &InstanceSpec,
+        permit: Option<super::spawn::BeforeWrite<'_>>,
+    ) -> BoxliteResult<ShimHandler> {
         if config.checkpoint_restore.is_some() {
             self.engine_type
                 .validate_memory_checkpoint("restore", config.nested_virtualization)?;
+            // A launcher's PID is not proof of exit for a wrapped process tree.
+            if permit.is_none() || self.options.advanced.security.jailer_enabled {
+                return Err(BoxliteError::Unsupported(
+                    "restore requires a direct, authorized launch".into(),
+                ));
+            }
+        } else if permit.is_some() {
+            return Err(BoxliteError::InvalidState(
+                "missing checkpoint restore spec".into(),
+            ));
         }
 
         tracing::debug!(
@@ -811,7 +845,13 @@ impl ShimController {
         .with_nested_virtualization(config.nested_virtualization)
         .with_volume_access(config.volume_access.clone())
         .with_extra_ro_paths(collect_extra_ro_paths(config));
-        let spawned = spawner.spawn_async(&config_json, config.detach).await?;
+        let spawned = if permit.is_some() {
+            spawner
+                .spawn_with_permit(&config_json, config.detach, permit)
+                .await?
+        } else {
+            spawner.spawn_async(&config_json, config.detach).await?
+        };
         // spawn_duration: time to create Box subprocess
         let shim_spawn_duration = shim_spawn_start.elapsed();
 
