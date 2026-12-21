@@ -203,6 +203,21 @@ describe('Console analytics HTTP boundary', () => {
     expect(entries[0][1]).toEqual({ users: ['member'], organizations: [org] })
   })
 
+  it.each([
+    ['source', 'blt_example'],
+    ['medium', 'blk_live_example'],
+    ['campaign', 'custom_test_example'],
+    ['content', 'BLK_SVC_example'],
+  ])('rejects credential-shaped %s before a signup claim or capture', async (field, value) => {
+    consent.claimSignupOrganization.mockClear()
+    capture.mockClear()
+    const input = { source: 'docs', kind: 'utm', enteredAt: new Date().toISOString(), [field]: value }
+    const response = await request('/analytics/signup-source', 'POST', bearer, input)
+    expect(response.status).toBe(400)
+    expect(consent.claimSignupOrganization).not.toHaveBeenCalled()
+    expect(capture).not.toHaveBeenCalled()
+  })
+
   it('uses the authenticated person and rejects unsupported notice versions and service tokens', async () => {
     for (const credential of [undefined, 'service-api-key']) {
       expect(
@@ -241,7 +256,7 @@ describe('Console analytics HTTP boundary', () => {
       expect((await request(path, 'PUT', bearer, { ...choice, ...invalid })).status).toBe(400)
     }
     expect(consent.setPreference).not.toHaveBeenCalled()
-    for (const setting of ['usage', 'recording', 'reports']) {
+    for (const setting of ['usage', 'recording', 'reports', 'signup']) {
       const response = await request(path, 'PUT', bearer, { ...choice, setting, userId: 'outsider' })
       expect(response.status).toBe(200)
       expect(consent.setPreference).toHaveBeenLastCalledWith('member', setting, false)

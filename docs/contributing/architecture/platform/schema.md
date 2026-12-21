@@ -35,18 +35,19 @@ control plane through `runner` telemetry columns, `job` results and CPU incident
 ## Console analytics preferences
 
 `product_analytics_consent.user_id` is the primary key and references `user.id` with cascading deletion.
-No row means usage, masked recording, error reporting and signup attribution are on.
+Without a row, usage, recording, error reports and signup attribution default to on. Defaults do not create an explicit grant.
 
 | Column | Meaning |
 | --- | --- |
-| `recording` | Non-null boolean defaulting to true. False blocks recording independently of usage. |
-| `reports` | Non-null boolean defaulting to true. False stops error reports and signup attribution without stopping recording. |
-| `allowed` | False blocks all collection. True records an explicit grant at the current notice version. Null applies the independent switches without recording a grant. |
+| `recording` | True by default. False blocks replay alone. |
+| `reports` | True by default. False blocks browser error reports alone. |
+| `signup` | True by default. False blocks signup attribution alone. |
+| `allowed` | False blocks all analytics. True at the current version records an explicit reporting grant for older clients. Null applies the switches without an explicit grant. |
 | `notice_version` | The `analytics_null_notice` check requires zero for null decisions so older version-based readers cannot infer a grant. |
 | `decided_at` | Decision timestamp. Repeating an active grant preserves its start time. |
 | `signup_claimed` | A successful signup claim sets this flag. Preference changes preserve it. |
 
-The [recording migration](../../../../apps/api/src/migrations/pre-deploy/1797800000000-add-recording-preference-migration.ts) refuses to drop stored opt-outs.
+The [recording migration](../../../../apps/api/src/migrations/pre-deploy/1797800000000-add-recording-preference-migration.ts) refuses rollback when the combined schema cannot represent a saved choice.
 See the [API rollout instructions](../../../../apps/api/README.md#console-recordings-relay) before deploying or rolling back.
 
 ## Experimental CI authorization state

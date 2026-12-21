@@ -207,13 +207,19 @@ Each switch shows the signed-in account's choice, which also applies to organiza
 
 | Switch | Default | What turning it off does |
 | --- | --- | --- |
-| Usage analytics | On | Stops all collection and preserves separate recording and reporting refusals. |
-| Session recordings | On | Stops replay alone. Usage, error reports and signup attribution continue. |
-| Error reports and signup attribution | On | Stops sharing browser errors and signup sources. Recordings continue. |
+| Usage analytics | On | Stops all analytics and preserves the other three switches. |
+| Session recordings | On | Stops only masked replay. |
+| Error reports | On | Stops only redacted browser errors. |
+| Signup attribution | On | Stops sharing the referring site or campaign. |
 
-Either the member or the organization creator can veto recording.
-For example, if the creator disables recording, a member's switch can still show **On** for their own account.
-The [API relay](../api/README.md#console-recordings-relay) drops their recordings for that organization.
+Either the member or organization creator can disable each feature.
+For example, your recording switch can show **On** while the creator's choice keeps recording off in that organization.
+The [API relay](../api/README.md#console-recordings-relay) checks every batch.
+
+Turning usage back on restores each saved choice. Without a saved choice, the default applies.
+Earlier recording-only withdrawals that deleted the preference row receive the same default.
+
+Use these defaults only with synthetic accounts and a local collector pending [release review](../api/README.md#rollout-and-rollback).
 
 #### Joining boxlite.ai visits
 
@@ -259,14 +265,15 @@ The Console loads the bundled recorder only when a fresh organization preference
 After the API acknowledges a save, capture pauses until a fresh read confirms the current organization's preferences, even if the save began in another organization.
 PostHog project settings control replay availability, sampling and minimum duration.
 
-The Console loads the error reporter and submits pending [signup attribution](../api/README.md#signup-attribution) only after a fresh `reportsEnabled: true` decision.
-Either party can turn off replay while leaving reports on, or turn off reports while leaving replay on.
+The Console loads the error reporter only after a fresh `reportsEnabled: true` decision.
+It submits pending [signup attribution](../api/README.md#signup-attribution) separately after a fresh `signupEnabled: true` decision.
 
 ```text
 Signed-in member → organization preference
-                   ├─ usage off or read failed → neither feature
+                   ├─ usage off or read failed → no capture or attribution
                    ├─ recording enabled → masked replay → authenticated relay
-                   └─ reports enabled → redacted errors → authenticated relay
+                   ├─ reports enabled → redacted errors → authenticated relay
+                   └─ signup enabled → eligible pending source → API claim
 ```
 
 The [masking rules](src/lib/replay-masking.ts) protect free text, credentials and customer content by default.
@@ -1174,6 +1181,11 @@ In the local mock preview, use `?preview=balance-subscription` for subscription-
 for an exhausted plan with wallet funding. Use `?preview=balance-empty` for exhausted wallet and
 plan allowance, or `?preview=balance-error` for a failed wallet read. These fixtures
 and the sidebar require no backend changes or new endpoints.
+
+Run `make test:apps:dashboard FILTER=UsageCostCard` from the repository root to
+check pricing, missing rates, the date limit and owner access. Keep the component
+import with the other imports. Vitest runs `vi.hoisted` before loading the component
+so the mock factories can share the same query spies and role.
 
 ## Neutral dark surfaces
 
