@@ -919,12 +919,26 @@ Cold boot from a disk copy if available, losing any unsaved memory.
 On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
 imports the files written by `control.export(state_path, memory_path)`. The
-constructor checks the exact file boundaries, machine state, `RestoreConfig`
+constructor checks that `memory_path` is a regular file matching the header's
+`ram_len`, validates the exact file boundaries, machine state, `RestoreConfig`
 disk and filesystem layout, and KVM GPA limit.
-The constructor loads and registers RAM, then attaches devices in boot slot
+The constructor maps `memory_path` read-only with `MAP_PRIVATE`
+(`PROT_READ | PROT_WRITE`) on demand so multiple restored VMs share clean
+file pages while guest writes remain isolated via copy-on-write, then registers
+RAM and attaches devices in boot slot
 order: legacy devices, `config.disks`, reporting balloon, `config.filesystem`,
 `config.vsock`, and `config.network`, then `virtio-console` when the state file
 holds its snapshot.
+`memory_path` is demand-paged rather than pre-read, so underlying I/O errors on
+later page faults occur at access time instead of being returned by
+`Vm::from_state`. Its backing inode must not be modified in place or truncated
+while any restored VM or any retained guest memory mapping remains live in the
+process address space—for example, when `unmap` fails or virtio worker shutdown
+times out and `Vm::drop` returns early—(remove with `unlink`, replace with
+`rename`), otherwise unfaulted reads may observe corrupted data or raise
+`SIGBUS`.
+Balloon free-page reporting uses `MADV_DONTNEED` on private file-backed
+mappings to discard COW dirty pages without modifying the snapshot file.
 It preserves the kernel command line, pauses virtio workers, and restores all
 saved device states while paused. Each active `virtio-blk` slot validates its
 saved `block_id` and disk geometry so swapped slots are rejected; verifying
@@ -1514,14 +1528,16 @@ The control snapshot includes both event-index fields even when EVENT_IDX is
 not negotiated. A ring at a RAM-region tail therefore also needs those two
 extra bytes in the same region; activation rejects it otherwise.
 
-The RAM owner supports only owned private-anonymous backing. It queries the real
+The RAM owner supports owned private backing (anonymous or file-backed). It queries the real
 host page size once per device and prepares inward complete host pages before
 the first syscall. Empty interiors skip `madvise`. `ReclaimPolicy`, passed to
 the device's constructor, selects the advice. `Immediate` (the default)
 discards the pages with `MADV_DONTNEED`
-before used length zero is published. `Lazy` marks them with `MADV_FREE` on
-Linux, so the kernel discards them only under memory pressure and a guest that
-reuses them first does not fault; on other hosts it falls back to `Immediate`.
+before used length zero is published. `Lazy` marks private anonymous pages with
+`MADV_FREE` on Linux, so the kernel discards them only under memory pressure and
+a guest that reuses them first does not fault; private file-backed mappings and
+other hosts use `MADV_DONTNEED` (`Immediate`), discarding COW dirty pages
+without modifying the backing file.
 With `Lazy`, used zero means the advice was applied, not that the backing is
 gone: an already-reported page that the guest never reuses may stay resident
 until pressure. Linux may skip a range that covers only part of a large folio;
