@@ -244,6 +244,7 @@ assemble_runtime() {
 
     print_step "Copying boxlite-shim... "
     cp "$SHIM_BINARY" "$RUNTIME_LIBS_DIR/"
+    cp "$PROJECT_ROOT/target/$PROFILE/boxlite-telemetry-upload" "$RUNTIME_LIBS_DIR/"
     echo "✓"
 
     print_step "Copying boxlite-guest... "
@@ -356,6 +357,7 @@ main() {
 
     detect_platform
     build_shim
+    make -C "$PROJECT_ROOT" build:telemetry PROFILE="$PROFILE"
     build_guest
     build_guest_deps
     collect_libraries

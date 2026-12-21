@@ -53,12 +53,12 @@ impl LibraryLoadPath {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn get(addr: Option<*const libc::c_void>) -> Option<PathBuf> {
+    pub(crate) fn get(addr: Option<*const libc::c_void>) -> Option<PathBuf> {
         Self::get_library_path_via_dladdr(Self::get as *const libc::c_void, addr)
     }
 
     #[cfg(target_os = "windows")]
-    fn get(addr: Option<*const libc::c_void>) -> Option<PathBuf> {
+    pub(crate) fn get(addr: Option<*const libc::c_void>) -> Option<PathBuf> {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         use std::ptr;

@@ -897,6 +897,18 @@ impl EmbeddedManifest {
 
         self.copy_prebuilt_binary(
             workspace_root,
+            "boxlite-telemetry-upload",
+            &profile,
+            |root, profile| {
+                let path = root
+                    .join("target")
+                    .join(profile)
+                    .join("boxlite-telemetry-upload");
+                path.is_file().then_some(path)
+            },
+        );
+        self.copy_prebuilt_binary(
+            workspace_root,
             "boxlite-shim",
             &profile,
             Self::find_prebuilt_shim,

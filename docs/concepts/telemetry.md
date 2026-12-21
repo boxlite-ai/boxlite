@@ -263,3 +263,7 @@ shared snapshot is due at 15:00 UTC.
 The sender checks the destination and opt-out again before sending.
 Redirects and automatic HTTP retries are disabled. A timeout, lost
 response or non-204 status leaves the snapshot pending.
+
+Build the helper with `make build:telemetry`. Release runtimes include
+`boxlite-telemetry-upload`. A missing helper leaves pending records on disk.
+It never re-executes a host Python, Node.js or Go program.
