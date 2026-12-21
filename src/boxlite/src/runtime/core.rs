@@ -356,6 +356,7 @@ impl BoxliteRuntime {
     }
 
     /// Persist a replacement under a trusted Runner key. Never adopt by name.
+    #[cfg(feature = "runner-internal")]
     #[doc(hidden)]
     pub async fn create_for_runner(
         &self,

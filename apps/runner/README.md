@@ -1517,6 +1517,10 @@ the local runtime separately from the archive. The runtime records this
 key with the new native ID in the same SQLite transaction. The key stays
 in the host configuration and never enters an exported archive.
 
+The Go bridge requires the `boxlite_runner` build tag. The C library enables
+the Rust `runner-internal` feature and keeps these symbols out of the public
+C header. Ordinary Rust and Go builds omit the Runner methods.
+
 ```text
 importing → SQLite stores B1 and its restore key → publish P → B1
                     │

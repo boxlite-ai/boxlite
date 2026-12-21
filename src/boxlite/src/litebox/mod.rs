@@ -83,6 +83,7 @@ pub struct LiteBox {
 
 impl LiteBox {
     /// Check host-only restore provenance against this exact native identity.
+    #[cfg(feature = "runner-internal")]
     #[doc(hidden)]
     pub fn matches_runner_restore(&self, key: &str) -> bool {
         let Ok(local) = Arc::clone(&self.box_backend)

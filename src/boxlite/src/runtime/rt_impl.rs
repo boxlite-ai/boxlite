@@ -2850,6 +2850,7 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         self.0.create(options, name).await
     }
 
+    #[cfg(feature = "runner-internal")]
     async fn create_for_runner(
         &self,
         options: crate::CreateBoxOptions,

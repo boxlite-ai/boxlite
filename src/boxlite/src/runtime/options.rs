@@ -1892,6 +1892,7 @@ impl BoxArchive {
     }
 
     /// Bind a trusted local Runner import to its restore operation.
+    #[cfg(feature = "runner-internal")]
     #[doc(hidden)]
     pub fn for_runner_restore(path: impl Into<PathBuf>, key: String) -> Self {
         Self {

@@ -186,12 +186,6 @@ func (r *Runtime) Shutdown(ctx context.Context, timeout time.Duration) error {
 
 // Create creates and returns a new box.
 func (r *Runtime) Create(ctx context.Context, image string, opts ...BoxOption) (*Box, error) {
-	return r.create(ctx, image, opts, func(options *C.CBoxliteOptions, data unsafe.Pointer, out *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		return C.boxlite_create_box(r.handle, options, C.cbCreateBox(), data, out)
-	})
-}
-
-func (r *Runtime) create(ctx context.Context, image string, opts []BoxOption, dispatch func(*C.CBoxliteOptions, unsafe.Pointer, *C.CBoxliteError) C.enum_BoxliteErrorCode) (*Box, error) {
 	r.ensureDrainRunning()
 
 	cfg := &boxConfig{}
@@ -208,7 +202,7 @@ func (r *Runtime) create(ctx context.Context, image string, opts []BoxOption, di
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
-	code := dispatch(cOpts, handleToPtr(h), &cerr)
+	code := C.boxlite_create_box(r.handle, cOpts, C.cbCreateBox(), handleToPtr(h), &cerr)
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
 		// boxlite_create_box consumes opts on success but not on synchronous failure.

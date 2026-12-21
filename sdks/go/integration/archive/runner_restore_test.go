@@ -3,6 +3,8 @@
 package archive_test
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -19,6 +21,14 @@ func TestCheckpointNativeRunnerOwnership(t *testing.T) {
 	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
 	source := checkpointSourceFixture(t, image)
 	const key = "target/1/operation"
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := rt.RunnerCreate(cancelled, image, key, boxlite.WithName("replacement")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled replacement returned %v", err)
+	}
+	if _, err := rt.RunnerCreate(ctx, "", key); err == nil {
+		t.Fatal("replacement accepted a missing image")
+	}
 	for _, invalid := range []string{"", key + "\x00suffix"} {
 		if _, err := rt.RunnerCreate(ctx, image, invalid); err == nil {
 			t.Errorf("create accepted invalid key %q", invalid)
@@ -32,6 +42,9 @@ func TestCheckpointNativeRunnerOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer created.Close()
+	if _, err := rt.RunnerCreate(ctx, image, key, boxlite.WithName("replacement")); err == nil {
+		t.Fatal("replacement adopted a Box with the same name")
+	}
 	restored, err := rt.RunnerRestore(ctx, source.Path, "candidate", key)
 	if err != nil {
 		t.Fatal(err)

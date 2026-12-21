@@ -254,6 +254,7 @@ impl BoxStore {
         self.save_with_origin(config, state, None)
     }
 
+    #[cfg(any(test, feature = "runner-internal"))]
     pub(crate) fn matches_restore(&self, id: &BoxID, key: &str) -> BoxliteResult<bool> {
         if key.is_empty() {
             return Ok(false);

@@ -14,6 +14,7 @@ extern bool boxlite_internal_runner_matches_restore(CBoxHandle*, const char*);
 import "C"
 import (
 	"context"
+	"runtime/cgo"
 	"unsafe"
 )
 
@@ -22,11 +23,43 @@ func (r *Runtime) RunnerCreate(ctx context.Context, image, key string, opts ...B
 	if err := validateArchiveArgument(key, "restore key", false); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cfg := &boxConfig{}
+	for _, option := range opts {
+		option(cfg)
+	}
+	options, err := buildCOptions(image, cfg)
+	if err != nil {
+		return nil, err
+	}
 	origin := toCString(key)
 	defer C.free(unsafe.Pointer(origin))
-	return r.create(ctx, image, opts, func(options *C.CBoxliteOptions, data unsafe.Pointer, out *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		return C.boxlite_internal_runner_create(r.handle, options, origin, C.cbCreateBox(), data, out)
-	})
+	r.ensureDrainRunning()
+	result := make(chan handleResult[*C.CBoxHandle], 1)
+	handle := registerHandleForDispatch(cgo.NewHandle(result))
+	var cerr C.CBoxliteError
+	if C.boxlite_internal_runner_create(r.handle, options, origin, C.cbCreateBox(), handleToPtr(handle), &cerr) != C.Ok {
+		deleteHandleForDispatch(handle)
+		C.boxlite_options_free(options)
+		return nil, freeError(&cerr)
+	}
+
+	// Only a fresh replacement can arrive on this callback, never an adopted Box.
+	select {
+	case completed := <-result:
+		if completed.err != nil {
+			return nil, completed.err
+		}
+		return newBoxFromHandle(r, completed.value, cfg.name), nil
+	case <-ctx.Done():
+		abandonAsync(result, handle, r.closing, r.forceRemoveOrphanBox)
+		return nil, ctx.Err()
+	case <-r.closing:
+		abandonAsync(result, handle, r.closing, r.forceRemoveOrphanBox)
+		return nil, ErrRuntimeClosed
+	}
 }
 
 // RunnerRestore supplies provenance from a trusted restore request, outside the archive.
