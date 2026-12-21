@@ -104,15 +104,12 @@ impl Source {
         }
     }
 
-    pub fn active_endpoint(&self) -> Option<Url> {
-        let settings = self.read().ok()?;
-        (settings.disabled_by.is_none() && settings.enabled != Some(false))
-            .then_some(settings.endpoint)
-    }
-
     fn read(&self) -> io::Result<Settings> {
         let config = load(&self.home)?;
-        let enabled = enabled(&config)?;
+        let enabled = match (enabled(&config)?, super::usage::user_enabled()?) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (local, shared) => local.or(shared),
+        };
         let (raw, source) = match (self.env_url.as_ref(), config.get("endpoint")) {
             (Some(value), _) => (value.to_str(), ENV),
             (None, Some(value)) => (value.as_str(), FILE),

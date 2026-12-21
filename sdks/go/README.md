@@ -11,12 +11,13 @@ for session and turn methods, grouped options and error handling.
 
 ## Install
 
-**Local usage reporting is on by default.** Call `boxlite.SetTelemetryEnabled(false)`
-before creating a runtime to opt out for this process. By default, BoxLite sends random IDs, SDK and version,
-OS, architecture, time zone, operation times and results, including exit codes and durations, to
-`opensource.telemetry.boxlite.ai` to measure usage and reliability. The receiver can infer country
-from the connection IP. Unsent events expire after 24 hours. The proposed receiver retention is
-30 days. [Reporting controls and fields](../../docs/concepts/telemetry.md).
+**Usage reporting is on by default across local and remote clients.**
+Set `BOXLITE_TELEMETRY=off` before use to opt out. The service receives
+a persistent user UUID, counts and sampled Box operations.
+
+The default receiver at `telemetry.boxlite.ai` can retain the full exit
+IP and city-level location without automatic expiry.
+[Reporting controls and fields](../../docs/concepts/telemetry.md).
 
 ```bash
 go get github.com/boxlite-ai/boxlite/sdks/go

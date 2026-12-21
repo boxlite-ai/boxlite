@@ -1461,7 +1461,6 @@ async fn telemetry_only_completes_a_guest_exit_even_when_both_results_are_minus_
         assert_eq!(start.body["events"][0]["event"], "box.exec");
         assert!(!start.body.to_string().contains("private-"));
         let parent = start.body["events"][0]["event_id"].clone();
-        start.accept().await;
         if cancel {
             shutdown.cancel();
         } else {
@@ -1485,9 +1484,7 @@ async fn telemetry_only_completes_a_guest_exit_even_when_both_results_are_minus_
             assert_eq!(event["exec_event_id"], parent);
             assert_eq!(event["exit_code"], -1);
             assert_eq!(event["success"], false);
-            exit.accept().await;
         }
         receiver.idle().await;
     }
-    collector.finish();
 }

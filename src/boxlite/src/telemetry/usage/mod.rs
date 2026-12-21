@@ -2,11 +2,43 @@
 mod counts;
 mod events;
 mod launcher;
+mod record;
 mod rotation;
 mod schedule;
 mod state;
 mod upload;
 pub use upload::send;
+
+pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
+    let state = state::State::acquire(&directory()?)?;
+    state::save(&state.root.join("enabled.json"), &enabled)?;
+    let pending = state.root.join("pending");
+    if !enabled && pending.try_exists()? {
+        std::fs::remove_dir_all(pending)?;
+    }
+    Ok(())
+}
+
+pub(super) fn user_enabled() -> std::io::Result<Option<bool>> {
+    if cfg!(test) {
+        return Ok(None);
+    }
+    state::read(&directory()?.join("enabled.json"))
+}
+
+/// Claim a notice only for an interactive, enabled CLI invocation.
+pub fn claim_notice(home: &Path) -> std::io::Result<bool> {
+    if upload::allowed(home)?.is_none() {
+        return Ok(false);
+    }
+    let state = state::State::acquire(&directory()?)?;
+    let path = state.root.join("notice.json");
+    if state::read::<u8>(&path)? == Some(4) {
+        return Ok(false);
+    }
+    state::save(&path, &4)?;
+    Ok(true)
+}
 
 use super::Sdk;
 pub use counts::Backend;
@@ -23,6 +55,9 @@ struct Origin {
     home: PathBuf,
     context: Context,
     namespace: String,
+    timer: std::sync::OnceLock<()>,
+    #[cfg(test)]
+    root: PathBuf,
 }
 
 impl Usage {
@@ -46,6 +81,9 @@ impl Usage {
         };
         Self(Context::new(sdk, backend).map(|context| {
             Arc::new(Origin {
+                timer: Default::default(),
+                #[cfg(test)]
+                root: home.join("test-state"),
                 context,
                 home: home.into(),
                 namespace: counts::digest(

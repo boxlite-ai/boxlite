@@ -146,13 +146,20 @@ impl LiteBox {
     }
 
     pub async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
-        self.box_backend.exec(command).await
+        let mut execution = self.box_backend.exec(command).await?;
+        self.usage.count(&["execution.start", "opt.exec.async"]);
+        execution.usage = self.usage.clone();
+        if self.usage.remote() {
+            execution.trace =
+                std::sync::Arc::new(parking_lot::Mutex::new(self.usage.accepted(&self.id)));
+        }
+        Ok(execution)
     }
 
     /// Run a non-interactive command to completion with a 1 MiB capture limit per stream.
     /// The command timeout defaults to 30 seconds.
     pub async fn exec_sync(&self, command: BoxCommand) -> BoxliteResult<SyncExecResult> {
-        self.box_backend.exec_sync(command, None).await
+        self.run_sync(command, None).await
     }
 
     /// Run a non-interactive command with a custom capture limit per stream.
@@ -162,9 +169,22 @@ impl LiteBox {
         command: BoxCommand,
         max_output_bytes: usize,
     ) -> BoxliteResult<SyncExecResult> {
-        self.box_backend
-            .exec_sync(command, Some(max_output_bytes))
-            .await
+        self.run_sync(command, Some(max_output_bytes)).await
+    }
+
+    async fn run_sync(
+        &self,
+        command: BoxCommand,
+        limit: Option<usize>,
+    ) -> BoxliteResult<SyncExecResult> {
+        let result = self.box_backend.exec_sync(command, limit).await?;
+        self.usage.count(&["execution.start", "opt.exec.sync"]);
+        if self.usage.remote()
+            && let Some(trace) = self.usage.accepted(&self.id)
+        {
+            trace.completed(result.exit_code);
+        }
+        Ok(result)
     }
 
     /// Get the live execution namespace without starting the box.

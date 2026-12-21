@@ -71,6 +71,9 @@ fn main() {
 /// status. Errors print their cause chain and return one without exiting early.
 async fn run_cli(mut cli: Cli) -> i32 {
     let initialization = contexts::initialize(&mut cli);
+    if initialization.is_ok() {
+        show_usage_notice(&cli);
+    }
     if let cli::Commands::App(args) = cli.command {
         let json = args.json;
         if let Err(error) = initialization {
@@ -392,5 +395,29 @@ mod tests {
             prepare_serve_log_dir(tmp.path()).expect("mkdir on writable tempdir should succeed");
         assert_eq!(logs_dir, tmp.path().join("logs"));
         assert!(logs_dir.is_dir(), "logs dir should exist after mkdir");
+    }
+}
+
+fn show_usage_notice(cli: &Cli) {
+    use std::io::IsTerminal;
+    if matches!(
+        cli.command,
+        cli::Commands::Telemetry(_) | cli::Commands::Completion(_)
+    ) || !std::io::stderr().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || std::env::var_os("CI").is_some()
+        || std::env::args_os().any(|s| {
+            matches!(
+                s.to_str(),
+                Some("--quiet" | "-q" | "--json" | "--format" | "--format=json")
+            )
+        })
+    {
+        return;
+    }
+    if let Ok(opts) = cli.global.resolve_runtime_options()
+        && boxlite::telemetry::usage::claim_notice(&opts.home_dir).unwrap_or(false)
+    {
+        eprintln!("{}", commands::telemetry::NOTICE);
     }
 }
