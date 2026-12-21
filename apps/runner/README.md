@@ -1649,6 +1649,15 @@ Optional features are toggled by env vars:
   username to `runner`. A proxy host also listed in `INSECURE_REGISTRIES` is
   reached over HTTP.
 
+The packaged systemd unit and the cloud boot script keep per-entity lock files on
+tmpfs: `RuntimeDirectory=boxlite` creates `/run/boxlite`, and
+`BOXLITE_LOCKS_DIR=/run/boxlite/locks` hands it to the runtime. Allocating a lock
+is a metadata operation; on the home's disk a checkpoint import or a box removal
+turns it into seconds of queueing for every concurrent create. Recovery rebuilds
+the lock set from the database on each start, so the directory need not survive a
+stop. A runner started by hand without the variable keeps
+`<BOXLITE_HOME_DIR>/locks`.
+
 Cloud hosts use the [shared runner boot logic](../infra/mdeploy/stack/runner-boot.ts)
 with cloud-specific providers; the retained AWS stack has its own bootstrap path. For local
 development against the Rust SDK directly, see `boxlite serve` at

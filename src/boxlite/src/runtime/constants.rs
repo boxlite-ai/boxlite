@@ -18,6 +18,10 @@ pub mod guest_paths {
 pub mod envs {
     pub const BOXLITE_HOME: &str = "BOXLITE_HOME";
 
+    /// Directory for per-entity lock files instead of `<BOXLITE_HOME>/locks`.
+    /// Point it at a tmpfs so lock allocation never waits on the data disk.
+    pub const BOXLITE_LOCKS_DIR: &str = "BOXLITE_LOCKS_DIR";
+
     /// REST API base URL (required for REST mode).
     #[cfg(feature = "rest")]
     pub const BOXLITE_REST_URL: &str = "BOXLITE_REST_URL";

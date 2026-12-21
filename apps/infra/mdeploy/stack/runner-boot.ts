@@ -54,6 +54,17 @@ export const RUNNER_ENV_FILE = '/etc/boxlite/runner.env'
 export const RUNNER_HOME = '/var/lib/boxlite'
 
 /**
+ * Where the unit keeps per-entity lock files, on the host's tmpfs.
+ *
+ * Allocating a lock is a metadata operation; on the home's disk a checkpoint
+ * import or a box removal turns it into seconds of queueing for every
+ * concurrent create. The unit owns `/run/boxlite` through `RuntimeDirectory`,
+ * and the runner rebuilds the lock set from its database on every start, so
+ * the directory need not survive a stop.
+ */
+export const RUNNER_LOCKS_DIR = '/run/boxlite/locks'
+
+/**
  * The control-plane address as the unit spells it.
  *
  * One rule in one place: the boot script writes it and the policy that keeps it
@@ -177,6 +188,7 @@ export const renderRunnerBoot = (input: BootInput): string => {
     API_VERSION: '2',
     API_PORT: String(input.port),
     BOXLITE_HOME_DIR: RUNNER_HOME,
+    BOXLITE_LOCKS_DIR: RUNNER_LOCKS_DIR,
     OTEL_LOGGING_ENABLED: 'true',
     OTEL_TRACING_ENABLED: 'true',
     OTEL_EXPORTER_OTLP_ENDPOINT: input.otlpUrl,
@@ -280,6 +292,9 @@ RestartSec=5
 # The runner budgets 30s internally to stop its VMs; 60s leaves headroom for
 # in-flight handlers and the deferred close.
 TimeoutStopSec=60
+# Lock files on tmpfs; the unit owns the directory and removes it on stop.
+RuntimeDirectory=boxlite
+RuntimeDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

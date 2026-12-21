@@ -119,6 +119,7 @@ mod tests {
         let global = GlobalFlags {
             debug: false,
             home: None,
+            locks_dir: None,
             registry: vec![],
             config: None,
             url: None,

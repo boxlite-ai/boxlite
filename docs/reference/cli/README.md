@@ -149,6 +149,7 @@ Commands without shared options omit the global section.
 |------|-------|---------|-------------|
 | `--debug` | all commands except `completion` | `RUST_LOG` (lower precedence) | Enable debug output. |
 | `--home PATH` | local runtime + credentials + contexts | `BOXLITE_HOME` | Absolute runtime data, credential, and context preference directory. |
+| `--locks-dir PATH` | local runtime | `BOXLITE_LOCKS_DIR` | Absolute directory for per-entity lock files instead of `<home>/locks`; use a tmpfs path on a host with heavy disk I/O. |
 | `--registry REGISTRY` | `run`, `create`, `pull`, `serve` | — | Image registry hostname; repeatable and prepended to config. |
 | `--config PATH` | local-capable commands | — | JSON runtime config (see [Configuration File](#configuration-file)). |
 | `--url URL` | REST-capable commands | `BOXLITE_REST_URL` | Select a REST API server. |
@@ -159,8 +160,8 @@ Commands without shared options omit the global section.
 
 1. On dual-backend commands, a REST URL from the selected context or URL override
    selects REST; local runtime config is then unused. See [context precedence](#boxlite-context).
-2. Otherwise, `--config` is the base, `--home` overrides `home_dir`, and
-   `--registry` values are prepended to `image_registries`.
+2. Otherwise, `--config` is the base, `--home` overrides `home_dir`, `--locks-dir` overrides
+   `locks_dir`, and `--registry` values are prepended to `image_registries`.
 3. `serve`, `pull`, `images`, `info`, and `logs` always use the embedded local runtime.
 
 ---
@@ -170,6 +171,7 @@ Commands without shared options omit the global section.
 | Variable | Read by | Description |
 |----------|---------|-------------|
 | `BOXLITE_HOME` | `--home` | Runtime data, credentials, and context preferences; equivalent to `--home` |
+| `BOXLITE_LOCKS_DIR` | `--locks-dir` | Per-entity lock directory instead of `<home>/locks`; equivalent to `--locks-dir` |
 | `BOXLITE_REST_URL` | `--url` | REST server endpoint; equivalent to `--url` |
 | `BOXLITE_API_KEY` | REST runtime | Long-lived API key sent as `Authorization: Bearer`. Overrides any stored credentials. |
 | `BOXLITE_CONTEXT` | context selection | Override the saved current context |

@@ -23,6 +23,17 @@ use std::fmt;
 pub struct BoxliteOptions {
     #[serde(default = "default_home_dir")]
     pub home_dir: PathBuf,
+    /// Directory for per-entity lock files, with disk locks in `disk/` beneath it.
+    ///
+    /// `None` (default) keeps `<home_dir>/locks` on the home's filesystem. Point
+    /// it at a tmpfs such as `/run/boxlite/locks` when the home shares a disk
+    /// with image and checkpoint I/O: allocating a lock is a metadata operation,
+    /// and a busy disk turns it into seconds of queueing for every concurrent
+    /// create. Startup recovery deletes every lock file in it and rebuilds the
+    /// set from the database, so the directory need not survive a reboot. Use
+    /// one directory per home. Reads `BOXLITE_LOCKS_DIR` when unset.
+    #[serde(default = "default_locks_dir", skip_serializing_if = "Option::is_none")]
+    pub locks_dir: Option<PathBuf>,
     /// OCI registry configuration for image pulls.
     ///
     /// Use this to configure registry transport, TLS verification, auth, and
@@ -210,13 +221,53 @@ fn default_home_dir() -> PathBuf {
         })
 }
 
+fn default_locks_dir() -> Option<PathBuf> {
+    locks_dir_from_env(std::env::var_os(const_envs::BOXLITE_LOCKS_DIR))
+}
+
+/// The `BOXLITE_LOCKS_DIR` value; unset or empty keeps the default location.
+fn locks_dir_from_env(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
 impl Default for BoxliteOptions {
     fn default() -> Self {
         Self {
             home_dir: default_home_dir(),
+            locks_dir: default_locks_dir(),
             image_registries: Vec::new(),
             image_registry_proxy: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod locks_dir_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn locks_dir_env_unset_or_empty_keeps_the_default_location() {
+        assert_eq!(locks_dir_from_env(None), None);
+        assert_eq!(locks_dir_from_env(Some("".into())), None);
+        assert_eq!(
+            locks_dir_from_env(Some("/run/boxlite/locks".into())),
+            Some(PathBuf::from("/run/boxlite/locks"))
+        );
+    }
+
+    #[test]
+    fn locks_dir_round_trips_and_stays_out_of_the_json_when_unset() {
+        let options: BoxliteOptions =
+            serde_json::from_value(json!({ "locks_dir": "/run/boxlite/locks" })).unwrap();
+        assert_eq!(options.locks_dir, Some(PathBuf::from("/run/boxlite/locks")));
+
+        let value = serde_json::to_value(BoxliteOptions {
+            locks_dir: None,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(value.get("locks_dir").is_none(), "{value}");
     }
 }
 

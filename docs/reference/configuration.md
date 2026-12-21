@@ -489,6 +489,21 @@ Base directory for BoxLite runtime data.
 runtime = boxlite.Boxlite(boxlite.Options(home_dir="/custom/path"))
 ```
 
+### `locks_dir: str`
+
+Directory for per-entity lock files, with disk locks in `disk/` beneath it. Unset, locks
+live in `<home_dir>/locks`. Set it to a tmpfs path such as `/run/boxlite/locks` when the home
+shares a disk with image and checkpoint I/O: allocating a lock is a metadata operation, and a busy
+disk turns it into seconds of queueing for every concurrent create. Startup recovery deletes every
+lock file in it and rebuilds the set from the database, so the directory need not survive a reboot.
+Use one directory per home. Relative paths fail runtime creation. Available in Rust
+`BoxliteOptions`, the CLI `--locks-dir` flag and `--config` file; Python and Node SDKs set it
+through the environment variable.
+
+**Default:** `<home_dir>/locks`
+
+**Override:** Set `BOXLITE_LOCKS_DIR` environment variable
+
 ### `image_registry_proxy`
 
 Proxy for image pulls, with `http_proxy`, `https_proxy`, and `no_proxy` fields. Unset, pulls read the proxy environment variables. Set, it replaces all of them for pulls. Invalid settings fail runtime creation. Available in Rust `BoxliteOptions` and the CLI `--config` file.
@@ -508,6 +523,19 @@ Override default runtime home directory.
 **Example:**
 ```bash
 export BOXLITE_HOME=/custom/boxlite
+python script.py
+```
+
+### `BOXLITE_LOCKS_DIR`
+
+Directory for per-entity lock files instead of `<BOXLITE_HOME>/locks`. Set it to a tmpfs path when
+the home shares a disk with heavy image or checkpoint I/O; see [`locks_dir`](#locks_dir-str). An
+explicit `locks_dir` option or `--locks-dir` takes precedence. The runtime treats an unset or empty
+value as unset.
+
+**Example:**
+```bash
+export BOXLITE_LOCKS_DIR=/run/boxlite/locks
 python script.py
 ```
 

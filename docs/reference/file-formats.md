@@ -1,6 +1,8 @@
 # File formats
 
 BoxLite keeps boxes, images, and its database under its home directory, `~/.boxlite` by default.
+The lock directory is the one exception: `BOXLITE_LOCKS_DIR` can place it on a tmpfs, because
+startup rebuilds every lock file from the database.
 
 ## Home directory
 
@@ -45,7 +47,7 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 │       └── _data/             # Payload exposed to boxes over virtio-fs
 ├── db/
 │   └── boxlite.db             # SQLite: boxes, images, base disks, snapshots
-├── locks/                     # Per-box lifecycle lock files
+├── locks/                     # Per-box lifecycle lock files (or BOXLITE_LOCKS_DIR, e.g. on tmpfs)
 │   ├── <id>                   # Persisted box lock ID
 │   └── disk/
 │       └── <id>               # Disk operations, same ID in a separate namespace

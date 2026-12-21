@@ -1073,6 +1073,12 @@ pub struct GlobalFlags {
     #[arg(long, global = true, env = "BOXLITE_HOME")]
     pub home: Option<std::path::PathBuf>,
 
+    /// Absolute directory for per-entity lock files instead of <home>/locks.
+    ///
+    /// Point it at a tmpfs so lock allocation never waits on the data disk.
+    #[arg(long, global = true, env = "BOXLITE_LOCKS_DIR", value_name = "PATH")]
+    pub locks_dir: Option<std::path::PathBuf>,
+
     /// Image registry to use (can be specified multiple times)
     #[arg(long, global = true, value_name = "REGISTRY")]
     pub registry: Vec<String>,
@@ -1142,7 +1148,7 @@ impl GlobalFlags {
         &self.experimental_features
     }
 
-    /// Resolve runtime options from config file and CLI overrides (--home, --registry).
+    /// Resolve runtime options from config file and CLI overrides (--home, --locks-dir, --registry).
     pub fn resolve_runtime_options(&self) -> anyhow::Result<BoxliteOptions> {
         let mut options = if let Some(config_path) = &self.config {
             crate::config::load_config(Path::new(config_path))?
@@ -1152,6 +1158,10 @@ impl GlobalFlags {
 
         if let Some(cli_home) = &self.home {
             options.home_dir = cli_home.clone();
+        }
+
+        if let Some(cli_locks_dir) = &self.locks_dir {
+            options.locks_dir = Some(cli_locks_dir.clone());
         }
 
         if !self.registry.is_empty() {
@@ -2315,6 +2325,7 @@ mod tests {
         fs::write(
             &config_path,
             r#"{
+                "locks_dir": "/run/config/locks",
                 "image_registries": [
                     {
                         "host": "registry.local:5000",
@@ -2326,9 +2337,10 @@ mod tests {
         )
         .unwrap();
 
-        let flags = GlobalFlags {
+        let mut flags = GlobalFlags {
             debug: false,
             home: Some(temp_dir.path().join("home")),
+            locks_dir: Some(temp_dir.path().join("run/locks")),
             registry: vec!["cli.registry.local".to_string()],
             config: Some(config_path.display().to_string()),
             url: None,
@@ -2343,11 +2355,24 @@ mod tests {
 
         assert_eq!(options.home_dir, temp_dir.path().join("home"));
         assert_eq!(
+            options.locks_dir,
+            Some(temp_dir.path().join("run/locks")),
+            "--locks-dir overrides the config file"
+        );
+        assert_eq!(
             options.image_registries,
             vec![
                 ImageRegistry::https("cli.registry.local").with_search(true),
                 ImageRegistry::http("registry.local:5000").with_search(true),
             ]
+        );
+
+        flags.locks_dir = None;
+        let options = flags.resolve_runtime_options().unwrap();
+        assert_eq!(
+            options.locks_dir,
+            Some(std::path::PathBuf::from("/run/config/locks")),
+            "the config file value stands without --locks-dir"
         );
     }
 
@@ -2359,6 +2384,7 @@ mod tests {
         GlobalFlags {
             debug: false,
             home: None,
+            locks_dir: None,
             registry: vec![],
             config: None,
             url: url.map(str::to_string),

@@ -100,7 +100,8 @@ impl FsLayoutConfig {
 /// Filesystem layout for the BoxLite home directory.
 ///
 /// All runtime data lives under a single home directory (`~/.boxlite/` by default,
-/// overridable via `BOXLITE_HOME`). This layout manages the top-level structure
+/// overridable via `BOXLITE_HOME`), except the lock directory, which may sit on a
+/// tmpfs via `BOXLITE_LOCKS_DIR`. This layout manages the top-level structure
 /// and delegates per-box and per-image layouts to their respective types.
 ///
 /// # Directory Structure
@@ -124,7 +125,7 @@ impl FsLayoutConfig {
 /// │   └── {nanoid}.ext4                        # Guest rootfs cache
 /// ├── volumes/                             # Managed local volumes and legacy anonymous binds
 /// │   └── {volume_id}/                         # .metadata.json + _data/
-/// ├── locks/                               # Per-entity lock files
+/// ├── locks/                               # Per-entity lock files (BOXLITE_LOCKS_DIR moves it)
 /// ├── logs/                                # Home-level logs
 /// └── tmp/                                 # Transient temp files (same-fs for rename)
 /// ```
@@ -135,11 +136,24 @@ impl FsLayoutConfig {
 pub struct FilesystemLayout {
     home_dir: PathBuf,
     config: FsLayoutConfig,
+    /// Overrides `<home_dir>/locks`; lock files are rebuilt from the database at
+    /// startup, so this may be a tmpfs that a reboot clears.
+    locks_dir: Option<PathBuf>,
 }
 
 impl FilesystemLayout {
     pub fn new(home_dir: PathBuf, config: FsLayoutConfig) -> Self {
-        Self { home_dir, config }
+        Self {
+            home_dir,
+            config,
+            locks_dir: None,
+        }
+    }
+
+    /// Place the per-entity lock directory somewhere other than `<home_dir>/locks`.
+    pub fn with_locks_dir(mut self, locks_dir: Option<PathBuf>) -> Self {
+        self.locks_dir = locks_dir;
+        self
     }
 
     pub fn home_dir(&self) -> &Path {
@@ -206,12 +220,16 @@ impl FilesystemLayout {
         self.home_dir.join("bases")
     }
 
-    /// Per-entity locks directory: ~/.boxlite/locks
+    /// Per-entity locks directory: ~/.boxlite/locks, or `BOXLITE_LOCKS_DIR`.
     ///
     /// Contains lock files managed by FileLockManager for multiprocess-safe
-    /// locking of individual entities (boxes, volumes, etc.).
+    /// locking of individual entities (boxes, volumes, etc.). Only the kernel
+    /// flock state and startup recovery give these files meaning, so the
+    /// directory can live on a tmpfs away from the home's disk.
     pub fn locks_dir(&self) -> PathBuf {
-        self.home_dir.join(dirs::LOCKS_DIR)
+        self.locks_dir
+            .clone()
+            .unwrap_or_else(|| self.home_dir.join(dirs::LOCKS_DIR))
     }
 
     /// Disk-operation locks, separate from lifecycle admission.
@@ -250,6 +268,9 @@ impl FilesystemLayout {
 
         std::fs::create_dir_all(self.image_layout().disk_images_dir())
             .map_err(|e| BoxliteError::Storage(format!("failed to create disk-images dir: {e}")))?;
+
+        std::fs::create_dir_all(self.locks_dir())
+            .map_err(|e| BoxliteError::Storage(format!("failed to create locks dir: {e}")))?;
 
         self.validate_same_filesystem()?;
 
@@ -1047,6 +1068,36 @@ mod tests {
         assert!(layout.bases_dir().exists());
         assert!(layout.temp_dir().exists());
         assert!(layout.boxes_dir().exists());
+    }
+
+    #[test]
+    fn test_locks_dir_defaults_to_home_and_can_move() {
+        let home = PathBuf::from("/home/user/.boxlite");
+        let layout = FilesystemLayout::new(home.clone(), FsLayoutConfig::without_bind_mount());
+        assert_eq!(layout.locks_dir(), home.join("locks"));
+        assert_eq!(layout.disk_locks_dir(), home.join("locks/disk"));
+
+        let layout = layout.with_locks_dir(Some(PathBuf::from("/run/boxlite/locks")));
+        assert_eq!(layout.locks_dir(), PathBuf::from("/run/boxlite/locks"));
+        assert_eq!(
+            layout.disk_locks_dir(),
+            PathBuf::from("/run/boxlite/locks/disk")
+        );
+    }
+
+    #[test]
+    fn test_prepare_creates_locks_dir_outside_home() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let locks = dir.path().join("run/locks");
+        let layout = FilesystemLayout::new(
+            dir.path().join("home"),
+            FsLayoutConfig::without_bind_mount(),
+        )
+        .with_locks_dir(Some(locks.clone()));
+        layout.prepare().unwrap();
+
+        assert!(locks.is_dir());
+        assert!(!dir.path().join("home/locks").exists());
     }
 
     #[test]

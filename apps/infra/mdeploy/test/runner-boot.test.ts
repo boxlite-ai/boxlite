@@ -11,6 +11,7 @@ import test from 'node:test'
 import {
   RUNNER_ENV_FILE,
   RUNNER_HOME,
+  RUNNER_LOCKS_DIR,
   renderRunnerBoot,
   runnerApiUrl,
   type BootPlatform,
@@ -152,6 +153,20 @@ test('the unit will not start without the mount its home is on', () => {
   const unit = script.slice(unitStart, script.indexOf('[Service]', unitStart))
   assert.match(unit, new RegExp(`^RequiresMountsFor=${RUNNER_HOME}$`, 'm'))
   assert.match(script, new RegExp(`^BOXLITE_HOME_DIR=${RUNNER_HOME}$`, 'm'))
+})
+
+test('lock files sit on tmpfs, off the disk boxes write to', () => {
+  // Allocating a lock is a metadata operation. On the home's disk a checkpoint
+  // import or a box removal turns it into seconds of queueing for every create.
+  // Recovery rebuilds the lock set from the database, so tmpfs is safe.
+  const script = render()
+  assert.match(script, new RegExp(`^BOXLITE_LOCKS_DIR=${RUNNER_LOCKS_DIR}$`, 'm'))
+  // The kernel wrapper earlier in the script spells [Service] too; the unit
+  // is the heredoc that writes the service file.
+  const unitStart = script.indexOf('cat > /etc/systemd/system/boxlite-runner.service')
+  const serviceStart = script.indexOf('[Service]', unitStart)
+  const service = script.slice(serviceStart, script.indexOf('[Install]', serviceStart))
+  assert.match(service, /^RuntimeDirectory=boxlite$/m)
 })
 
 test('the unit reads its settings from a file, not from lines appended after [Install]', () => {
@@ -321,6 +336,7 @@ test('invalid maps and deployment-owned keys fail before rendering boot or polic
     'OTEL_LOGGING_ENABLED',
     'OTEL_TRACING_ENABLED',
     'BOXLITE_KERNEL_PATH',
+    'BOXLITE_LOCKS_DIR',
     'PATH',
     'BOXLITE_RUNNER_ENV',
   ]) {

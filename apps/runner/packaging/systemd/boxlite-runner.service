@@ -16,6 +16,14 @@ ExecStart=/opt/boxlite/runner
 # Environment file for configuration
 EnvironmentFile=-/etc/boxlite/runner.env
 
+# Per-entity lock files live on tmpfs: allocating a lock is a metadata
+# operation, and on the data disk a checkpoint import or a box removal turns
+# it into seconds of queueing for every concurrent create. Recovery rebuilds
+# the lock set from the database on every start.
+RuntimeDirectory=boxlite
+RuntimeDirectoryMode=0700
+Environment=BOXLITE_LOCKS_DIR=/run/boxlite/locks
+
 # Restart policy
 Restart=on-failure
 RestartSec=5s

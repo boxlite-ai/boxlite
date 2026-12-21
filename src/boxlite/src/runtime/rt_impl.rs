@@ -602,6 +602,14 @@ impl RuntimeImpl {
                 options.home_dir.display()
             )));
         }
+        if let Some(locks_dir) = &options.locks_dir
+            && !locks_dir.is_absolute()
+        {
+            return Err(BoxliteError::Internal(format!(
+                "locks_dir must be absolute path, got: {}",
+                locks_dir.display()
+            )));
+        }
         // Before the home exists, so a bad proxy leaves nothing behind.
         if let Some(proxy) = &options.image_registry_proxy {
             crate::images::image_registry_proxy::validate(proxy)?;
@@ -613,7 +621,8 @@ impl RuntimeImpl {
         #[cfg(not(target_os = "linux"))]
         let fs_config = FsLayoutConfig::without_bind_mount();
 
-        let layout = FilesystemLayout::new(options.home_dir.clone(), fs_config);
+        let layout = FilesystemLayout::new(options.home_dir.clone(), fs_config)
+            .with_locks_dir(options.locks_dir.clone());
 
         layout.prepare().map_err(|e| {
             BoxliteError::Storage(format!(
@@ -5491,6 +5500,10 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/disk_lock.rs"]
 mod disk_lock_tests;
+
+#[cfg(test)]
+#[path = "tests/locks_dir.rs"]
+mod locks_dir_tests;
 
 #[cfg(test)]
 #[path = "tests/force_remove_exec_wait.rs"]
