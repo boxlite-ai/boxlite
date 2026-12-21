@@ -12,6 +12,7 @@ mod event;
 mod http;
 mod queue;
 mod store;
+pub mod usage;
 mod worker;
 
 #[cfg(test)]

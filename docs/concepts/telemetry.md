@@ -233,3 +233,13 @@ local references. Omit oversized groups. Count successful calls regardless
 of sampling.
 
 Never send resource IDs, arguments, file contents or credentials.
+
+### User state
+
+Linux uses `$XDG_STATE_HOME/boxlite/telemetry` (default
+`~/.local/state/boxlite/telemetry`). macOS uses
+`~/Library/Application Support/BoxLite/telemetry`. Use a private directory
+on a local filesystem with working locks.
+
+Keep this directory across SDK upgrades. Exclude it from machine images
+to avoid copying one user's UUID to other machines.

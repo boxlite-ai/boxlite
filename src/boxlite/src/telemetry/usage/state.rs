@@ -1,0 +1,135 @@
+//! Short critical sections on a stable inode serialize unrelated SDK processes.
+//! All paths used below are generated locally. No network work holds this lock.
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Serialize, de::DeserializeOwned};
+use uuid::Uuid;
+
+pub fn directory() -> io::Result<PathBuf> {
+    let base = if cfg!(target_os = "macos") {
+        dirs::data_dir().map(|path| path.join("BoxLite"))
+    } else {
+        dirs::state_dir().map(|path| path.join("boxlite"))
+    };
+    base.filter(|path| path.is_absolute())
+        .map(|path| path.join("telemetry"))
+        .ok_or_else(|| io::Error::other("no user state directory"))
+}
+
+pub(super) struct State {
+    _lock: File,
+    pub root: PathBuf,
+}
+
+pub(super) fn open_private(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(path)
+}
+
+pub(super) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn save(path: &Path, record: &impl Serialize) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&serde_json::to_vec(record)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    File::open(dir)?.sync_all()
+}
+
+impl State {
+    pub fn acquire(root: &Path) -> io::Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)?;
+        let meta = root.symlink_metadata()?;
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let file = open_private(&root.join("state.lock"))?;
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        _lock: file,
+                        root: root.to_owned(),
+                    });
+                }
+                Err(fs::TryLockError::WouldBlock)
+                    if start.elapsed() < Duration::from_millis(50) =>
+                {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub fn identity(&self) -> io::Result<Uuid> {
+        let path = self.root.join("identity.json");
+        if let Some(id) = read::<Uuid>(&path)? {
+            return Ok(id);
+        }
+        if self.root.join("pending").try_exists()? {
+            return Err(io::Error::other("missing identity for pending telemetry"));
+        }
+        let id = Uuid::new_v4();
+        save(&path, &id)?;
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_identity_survives_contention_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let id = std::thread::scope(|s| {
+            let tasks: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| State::acquire(&root).unwrap().identity().unwrap()))
+                .collect();
+            let ids: Vec<_> = tasks.into_iter().map(|task| task.join().unwrap()).collect();
+            assert!(ids.iter().all(|id| *id == ids[0]));
+            ids[0]
+        });
+        assert_eq!(State::acquire(&root).unwrap().identity().unwrap(), id);
+        fs::create_dir(root.join("pending")).unwrap();
+        fs::remove_file(root.join("identity.json")).unwrap();
+        assert!(State::acquire(&root).unwrap().identity().is_err());
+    }
+
+    #[test]
+    fn damaged_identity_and_symlink_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let state = State::acquire(&root).unwrap();
+        fs::write(root.join("identity.json"), b"bad").unwrap();
+        assert!(state.identity().is_err());
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(State::acquire(&alias).is_err());
+    }
+}
