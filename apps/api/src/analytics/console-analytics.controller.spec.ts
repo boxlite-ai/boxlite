@@ -145,17 +145,28 @@ describe('Console analytics HTTP boundary', () => {
     expect(capture).not.toHaveBeenCalled()
     expect((await request(path, 'POST', bearer, input)).status).toBe(204)
     expect(capture).not.toHaveBeenCalled()
+    consent.claimSignupOrganization.mockResolvedValueOnce(org)
+    const midnight = new Date().setUTCHours(0, 0, 0, 0)
+    const source = { ...utm, enteredAt: new Date(midnight - 60_000).toISOString() }
+    const clock = jest.spyOn(Date, 'now')
+    try {
+      for (const receivedAt of [midnight - 1, midnight + 1]) {
+        clock.mockReturnValue(receivedAt)
+        expect((await request(path, 'POST', bearer, source)).status).toBe(204)
+      }
+    } finally {
+      clock.mockRestore()
+    }
     const signupLogs = logs
       .flatMap((line) => line.trim().split('\n'))
       .map((line) => JSON.parse(line))
       .filter((entry) => entry['event.name'] === 'signup.attribution')
-    const hostReceipt = { outcome: 'received', 'signup.source_type': 'referrer', 'signup.source': 'www.linkedin.com' }
     expect(signupLogs).toMatchObject([
       { outcome: 'skipped', reason: 'invalid_source' },
-      hostReceipt,
       { outcome: 'skipped', reason: 'invalid_entry_time' },
-      hostReceipt,
       { outcome: 'skipped', reason: 'expired_entry_time' },
+      { outcome: 'skipped', reason: 'analytics_disabled' },
+      { outcome: 'skipped', reason: 'claim_not_accepted' },
       {
         outcome: 'received',
         'signup.source': 'linkedin',
@@ -163,8 +174,6 @@ describe('Console analytics HTTP boundary', () => {
         'signup.medium': 'social',
         'signup.campaign': 'winter_26',
       },
-      { outcome: 'skipped', reason: 'analytics_disabled' },
-      hostReceipt,
       { outcome: 'skipped', reason: 'claim_not_accepted' },
     ])
     const otlp = exporter
@@ -176,22 +185,10 @@ describe('Console analytics HTTP boundary', () => {
         .filter((row) => row.outcome === 'received')
         .map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => key.startsWith('signup.'))))
     expect(receiptFields(otlp)).toEqual(receiptFields(signupLogs))
-    expect(JSON.stringify([...signupLogs, ...otlp])).not.toMatch(/private-content|private-path/)
-    consent.claimSignupOrganization.mockResolvedValueOnce(org)
-    const midnight = new Date().setUTCHours(0, 0, 0, 0)
-    const source = { ...input, enteredAt: new Date(midnight - 60_000).toISOString() }
-    const clock = jest.spyOn(Date, 'now')
-    try {
-      for (const receivedAt of [midnight - 1, midnight + 1]) {
-        clock.mockReturnValue(receivedAt)
-        expect((await request(path, 'POST', bearer, source)).status).toBe(204)
-      }
-    } finally {
-      clock.mockRestore()
-    }
+    expect(JSON.stringify([...signupLogs, ...otlp])).not.toMatch(/private-content|private-path|www\.linkedin\.com/)
     expect(
       exporter.getFinishedLogRecords().filter((entry) => entry.body === 'signup.attribution received'),
-    ).toHaveLength(6)
+    ).toHaveLength(1)
     expect(consent.claimSignupOrganization).toHaveBeenCalledTimes(3)
     const entries = capture.mock.calls.splice(0)
     expect(entries).toHaveLength(1)
@@ -201,7 +198,7 @@ describe('Console analytics HTTP boundary', () => {
       distinctId: 'member',
       groups: { organization: org },
       uuid: expect.any(String),
-      properties: { 'signup.source': 'www.linkedin.com', 'signup.source_type': 'referrer' },
+      properties: { 'signup.source': 'linkedin', 'signup.source_type': 'utm', 'signup.content': 'private-content' },
     })
     expect(entries[0][1]).toEqual({ users: ['member'], organizations: [org] })
   })

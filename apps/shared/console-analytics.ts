@@ -132,6 +132,7 @@ export type AnalyticsPreference = {
   allowed: boolean | null
   /** Account recording switch, before the usage and organization checks. */
   recording: boolean
+  reports: boolean
   version: number
   decidedAt: string | null
 }

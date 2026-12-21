@@ -17,21 +17,22 @@ type Decision = {
   notice_version: number | null
   decided_at: Date | null
   recording: boolean | null
+  reports: boolean | null
 }
+type ScopedDecision = Decision & { since: Date | null; usage: boolean; recordable: boolean; reportable: boolean }
 type Subject = 'creator' | 'grant'
-/** `granted` needs a grant from every subject; `product` sends unless someone declined. */
-export type AnalyticsPurpose = 'granted' | 'product'
+export type AnalyticsPurpose = 'reports' | 'product'
 const ttlMs = 30_000
-// A cached grant is the grant time in milliseconds, `off`, or empty when no current choice exists.
-const declined = 'off'
+// Cache a grant time in milliseconds, default, usage only, off, or empty for a missing subject.
 export const analyticsConsentCacheKey = (kind: Subject, id: string) =>
-  `analytics:consent:v${analyticsNoticeVersion}:s2:${kind}:${id}`
+  `analytics:consent:v${analyticsNoticeVersion}:s3:${kind}:${id}`
 
 function preference(row?: Decision) {
   const current = row?.allowed === false || (row?.allowed === true && row.notice_version === analyticsNoticeVersion)
   return {
     allowed: current ? row.allowed : null,
     recording: row?.recording ?? true,
+    reports: row?.reports ?? true,
     version: analyticsNoticeVersion,
     decidedAt: current ? row.decided_at!.toISOString() : null,
   }
@@ -71,7 +72,7 @@ export class AnalyticsConsentService {
 
   async preference(userId: string) {
     const [row]: Decision[] = await this.db.query(
-      'SELECT allowed, recording, notice_version, decided_at FROM product_analytics_consent WHERE user_id = $1',
+      'SELECT allowed, recording, reports, notice_version, decided_at FROM product_analytics_consent WHERE user_id = $1',
       [userId],
     )
     return preference(row)
@@ -79,40 +80,31 @@ export class AnalyticsConsentService {
 
   /** Older Consoles combine recording and reports. Null means usage alone. */
   decide(userId: string, allowed: boolean | null) {
-    return allowed === false
-      ? this.setPreference(userId, 'usage', false)
-      : this.save(userId, 'legacy', allowed === true)
+    return this.setPreference(userId, allowed === false ? 'usage' : 'legacy', allowed === true)
   }
 
-  setPreference(userId: string, setting: AnalyticsSetting, enabled: boolean) {
-    return this.save(userId, setting, enabled)
-  }
-
-  private async save(userId: string, setting: AnalyticsSetting | 'legacy', enabled: boolean) {
-    const grant = enabled && (setting === 'reports' || setting === 'legacy')
-    const allowed = setting === 'usage' && !enabled ? false : grant ? true : null
+  async setPreference(userId: string, setting: AnalyticsSetting | 'legacy', enabled: boolean) {
     const recording = setting === 'recording' || setting === 'legacy' ? enabled : null
-    // Evaluate prerequisites against the locked row. A stale dependent switch cannot
-    // undo an opt-out, and repeated enables cannot move a report grant's start time.
+    const reports = setting === 'reports' || setting === 'legacy' ? enabled : null
+    const allowed = setting === 'usage' && !enabled ? false : reports || null
+    // Evaluate against the locked row so a concurrent refusal wins. Recording never changes a grant.
+    const keepDecision = `($6 = 'recording' OR ($6 = 'reports' AND c.allowed IS FALSE)
+      OR (c.allowed, c.notice_version) IS NOT DISTINCT FROM (excluded.allowed, excluded.notice_version))`
     const [row]: Decision[] = await this.db.query(
-      `INSERT INTO product_analytics_consent AS existing (user_id, allowed, notice_version, recording)
-       VALUES ($1, $2, $3, coalesce($4, true))
+      `INSERT INTO product_analytics_consent AS c (user_id, allowed, notice_version, recording, reports)
+       VALUES ($1, $2, $3, coalesce($4, true), coalesce($5, true))
        ON CONFLICT (user_id) DO UPDATE SET
-         recording = coalesce($4, existing.recording),
-         allowed = CASE WHEN $5 = 'recording' AND existing.allowed IS FALSE THEN false ELSE excluded.allowed END,
-         notice_version = CASE WHEN $5 = 'recording' AND existing.allowed IS FALSE
-                               THEN existing.notice_version ELSE excluded.notice_version END,
-         decided_at = clock_timestamp()
-       WHERE CASE $5
-         WHEN 'usage' THEN (existing.allowed IS FALSE) <> (excluded.allowed IS FALSE)
-         WHEN 'recording' THEN existing.recording <> excluded.recording
-                              AND (NOT excluded.recording OR existing.allowed IS DISTINCT FROM false)
-         WHEN 'reports' THEN existing.allowed IS DISTINCT FROM false AND existing.recording
+         recording = coalesce($4, c.recording), reports = coalesce($5, c.reports),
+         allowed = CASE WHEN ${keepDecision} THEN c.allowed ELSE excluded.allowed END,
+         notice_version = CASE WHEN ${keepDecision} THEN c.notice_version ELSE excluded.notice_version END,
+         decided_at = CASE WHEN ${keepDecision} THEN c.decided_at ELSE clock_timestamp() END
+       WHERE CASE $6
+         WHEN 'usage' THEN (c.allowed IS FALSE) <> (excluded.allowed IS FALSE)
          WHEN 'legacy' THEN true
-       END AND (existing.allowed, existing.notice_version, existing.recording)
-               IS DISTINCT FROM (excluded.allowed, excluded.notice_version, coalesce($4, existing.recording))
-       RETURNING allowed, recording, notice_version, decided_at`,
-      [userId, allowed, allowed === null ? 0 : analyticsNoticeVersion, recording, setting],
+         ELSE c.allowed IS NOT FALSE OR NOT coalesce($4, $5)
+       END
+       RETURNING allowed, recording, reports, notice_version, decided_at`,
+      [userId, allowed, allowed === null ? 0 : analyticsNoticeVersion, recording, reports, setting],
     )
     // A saved preference stands even when best-effort cache invalidation fails.
     if (this.redis.status === 'ready') {
@@ -123,17 +115,20 @@ export class AnalyticsConsentService {
 
   async claimSignupOrganization(userId: string, enteredAt: Date): Promise<string | undefined> {
     const [row]: { id: string }[] = await this.db.query(
-      `WITH claimed AS (
-         UPDATE product_analytics_consent c SET signup_claimed = true
+      `WITH eligible AS (
+         SELECT o.id
          FROM "user" u
          JOIN organization_user m ON m."userId" = u.id AND m."isDefaultForUser"
          JOIN organization o ON o.id = m."organizationId" AND o."createdBy" = u.id
-         WHERE u.id = $1 AND c.user_id = u.id AND c.allowed AND c.notice_version = $3 AND NOT c.signup_claimed
-           AND u."createdAt" BETWEEN $2 AND CURRENT_TIMESTAMP
+         WHERE u.id = $1 AND u."createdAt" BETWEEN $2 AND CURRENT_TIMESTAMP
            AND $2::timestamptz > CURRENT_TIMESTAMP - INTERVAL '24 hours'
-         RETURNING o.id
-       ) SELECT id FROM claimed`,
-      [userId, enteredAt, analyticsNoticeVersion],
+       )
+       INSERT INTO product_analytics_consent AS c (user_id, notice_version, signup_claimed)
+       SELECT $1, 0, true FROM eligible
+       ON CONFLICT (user_id) DO UPDATE SET signup_claimed = true
+       WHERE c.allowed IS NOT FALSE AND c.reports AND NOT c.signup_claimed
+       RETURNING (SELECT id FROM eligible) AS id`,
+      [userId, enteredAt],
     )
     return row?.id
   }
@@ -147,14 +142,15 @@ export class AnalyticsConsentService {
   }
 
   async consolePreference(userId: string, organizationId: string) {
-    const [row]: (Decision & { since: Date | null; usage: boolean; recordable: boolean })[] = await this.db.query(
-      `SELECT person.allowed, person.notice_version, person.decided_at, person.recording,
+    const [row]: ScopedDecision[] = await this.db.query(
+      `SELECT person.allowed, person.notice_version, person.decided_at, person.recording, person.reports,
          CASE WHEN person.allowed AND creator.allowed AND person.notice_version = $3 AND creator.notice_version = $3
               THEN greatest(person.decided_at, creator.decided_at) END AS since,
-         person.allowed IS DISTINCT FROM false AND creator.allowed IS DISTINCT FROM false AS usage,
-         owner.id IS NOT NULL AND person.recording IS DISTINCT FROM false
-           AND creator.recording IS DISTINCT FROM false AS recordable
+         person.allowed IS NOT FALSE AND creator.allowed IS NOT FALSE AS usage,
+         owner.id IS NOT NULL AND person.recording IS NOT FALSE AND creator.recording IS NOT FALSE AS recordable,
+         owner.id IS NOT NULL AND person.reports IS NOT FALSE AND creator.reports IS NOT FALSE AS reportable
        FROM organization_user member JOIN organization o ON o.id = member."organizationId"
+       JOIN "user" actor ON actor.id = member."userId"
        LEFT JOIN "user" owner ON owner.id = o."createdBy"
        LEFT JOIN product_analytics_consent person ON person.user_id = member."userId"
        LEFT JOIN product_analytics_consent creator ON creator.user_id = o."createdBy"
@@ -163,11 +159,13 @@ export class AnalyticsConsentService {
     )
     if (!row) throw new ForbiddenException('Organization membership required')
     const recordingEnabled = row.usage && row.recordable
+    const reportsEnabled = row.usage && row.reportable
     return {
       ...preference(row),
       usage: row.usage,
       recordingEnabled,
-      enabledFrom: recordingEnabled && row.since ? row.since.toISOString() : null,
+      reportsEnabled,
+      enabledFrom: recordingEnabled && reportsEnabled && row.since ? row.since.toISOString() : null,
     }
   }
 
@@ -189,10 +187,11 @@ export class AnalyticsConsentService {
       const sql =
         kind === 'creator'
           ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
-          : `SELECT CASE WHEN NOT allowed THEN '${declined}'
+          : `SELECT CASE WHEN NOT allowed THEN 'off'
+                WHEN NOT reports THEN 'usage'
                 WHEN allowed IS TRUE AND notice_version = $2
-                  THEN ceil(extract(epoch FROM decided_at) * 1000)::bigint::text END AS value
-           FROM product_analytics_consent WHERE user_id = $1`
+                  THEN ceil(extract(epoch FROM decided_at) * 1000)::bigint::text ELSE 'default' END AS value
+             FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
       const [row]: { value: string | null }[] = await this.db.query(
         sql,
         kind === 'creator' ? [id] : [id, analyticsNoticeVersion],
@@ -246,10 +245,10 @@ export class AnalyticsConsentService {
       if (!users.size) return skip('no_subjects')
       for (const user of users) {
         const grant = await this.subject('grant', user, admitCold)
-        if (grant === null) return skip('consent_unavailable')
-        if (grant === declined) return skip('consent_declined')
-        if (purpose === 'granted' && !(/^\d+$/.test(grant) && Number(grant) <= at)) {
-          return skip(grant ? 'consent_after_event' : 'consent_grant_unavailable')
+        if (!grant) return skip('consent_unavailable')
+        if (grant === 'off' || (purpose === 'reports' && grant === 'usage')) return skip('consent_declined')
+        if (purpose === 'reports' && grant !== 'default' && !(/^\d+$/.test(grant) && Number(grant) <= at)) {
+          return skip('consent_after_event')
         }
       }
     } finally {

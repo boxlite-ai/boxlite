@@ -35,12 +35,13 @@ control plane through `runner` telemetry columns, `job` results and CPU incident
 ## Console analytics preferences
 
 `product_analytics_consent.user_id` is the primary key and references `user.id` with cascading deletion.
-No row means usage and masked recording are on, with error reporting and signup attribution off.
+No row means usage, masked recording, error reporting and signup attribution are on.
 
 | Column | Meaning |
 | --- | --- |
 | `recording` | Non-null boolean defaulting to true. False blocks recording independently of usage. |
-| `allowed` | False blocks all collection. True grants reporting at the current notice version. Null permits usage without granting reports. |
+| `reports` | Non-null boolean defaulting to true. False stops error reports and signup attribution without stopping recording. |
+| `allowed` | False blocks all collection. True records an explicit grant at the current notice version. Null applies the independent switches without recording a grant. |
 | `notice_version` | The `analytics_null_notice` check requires zero for null decisions so older version-based readers cannot infer a grant. |
 | `decided_at` | Decision timestamp. Repeating an active grant preserves its start time. |
 | `signup_claimed` | A successful signup claim sets this flag. Preference changes preserve it. |

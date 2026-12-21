@@ -4,6 +4,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeSend } from '@/lib/console-recording'
 import { useConsoleRecording } from './useConsoleRecording'
 
 const posthog = { set_config: vi.fn(), opt_in_capturing: vi.fn(), opt_out_capturing: vi.fn() }
@@ -49,7 +50,7 @@ describe('useConsoleRecording', () => {
     expect(posthog.opt_in_capturing).not.toHaveBeenCalled()
   })
 
-  it('starts through the relay without exceptions by default and follows token refreshes', async () => {
+  it('starts through the relay with reports declined and follows token refreshes', async () => {
     await render(true)
     expect(posthog.set_config).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -82,5 +83,19 @@ describe('useConsoleRecording', () => {
       expect.objectContaining({ api_host: 'https://console.test/ingest', request_headers: {} }),
     )
     expect(posthog.opt_out_capturing).not.toHaveBeenCalled()
+  })
+
+  it('sends exceptions and rejects snapshots when only reports are enabled', async () => {
+    loadReports.resolve()
+    await render(false, true)
+    await vi.dynamicImportSettled()
+    expect(posthog.set_config.mock.lastCall?.[0]).toMatchObject({
+      api_host: relay,
+      disable_session_recording: true,
+      capture_exceptions: { capture_unhandled_errors: true },
+    })
+    const event = { uuid: 'id', properties: {}, event: '$exception' }
+    expect(beforeSend(event)).not.toBeNull()
+    expect(beforeSend({ ...event, event: '$snapshot' })).toBeNull()
   })
 })

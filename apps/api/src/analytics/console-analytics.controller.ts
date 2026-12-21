@@ -112,13 +112,6 @@ export class ConsoleAnalyticsController {
       logSignupAttributionSkip('invalid_source')
       throw new BadRequestException('Invalid signup source')
     }
-    const sourceFields = {
-      'signup.source': input.source.toLowerCase(),
-      'signup.source_type': input.kind,
-      ...(input.medium && { 'signup.medium': input.medium }),
-      ...(input.campaign && { 'signup.campaign': input.campaign }),
-    }
-    logSignupAttribution({ outcome: 'received', ...sourceFields })
     const enteredAt = new Date(input.enteredAt)
     const age = Date.now() - enteredAt.getTime()
     if (!Number.isFinite(age) || age < 0) return logSignupAttributionSkip('invalid_entry_time')
@@ -126,6 +119,13 @@ export class ConsoleAnalyticsController {
     if (!this.analytics.enabled) return logSignupAttributionSkip('analytics_disabled')
     const organizationId = await this.consent.claimSignupOrganization(actor.userId, enteredAt)
     if (!organizationId) return logSignupAttributionSkip('claim_not_accepted')
+    const sourceFields = {
+      'signup.source': input.source.toLowerCase(),
+      'signup.source_type': input.kind,
+      ...(input.medium && { 'signup.medium': input.medium }),
+      ...(input.campaign && { 'signup.campaign': input.campaign }),
+    }
+    logSignupAttribution({ outcome: 'received', ...sourceFields })
     this.analytics.capture(
       {
         event: signupAttributionEvent,

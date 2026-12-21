@@ -10,18 +10,21 @@ import {
 } from '@/lib/console-recording'
 import { useConfig } from './useConfig'
 
-const loadExtensions = (reports: boolean) =>
-  Promise.all([import('posthog-js/dist/posthog-recorder'), reports && import('posthog-js/dist/exception-autocapture')])
+const loadExtensions = (recording: boolean, reports: boolean) =>
+  Promise.all([
+    recording && import('posthog-js/dist/posthog-recorder'),
+    reports && import('posthog-js/dist/exception-autocapture'),
+  ])
 
-/** The scoped recording decision and explicit error grant come from the same API read. */
+/** Both decisions come from the same organization preference read. */
 export function useConsoleRecording(organizationId: string, recording: boolean, reports: boolean) {
   const posthog = usePostHog()
   const { apiUrl, posthog: settings } = useConfig()
   const token = useAuth().user?.access_token
   const latestToken = useRef(token)
-  // When recording stops, posthog-js returns to the first-party proxy.
+  // When both features stop, posthog-js returns to the first-party proxy.
   const host = settings?.host && posthogProxy()
-  const active = recording && !!token
+  const active = (recording || reports) && !!token
 
   useEffect(() => {
     latestToken.current = token
@@ -33,10 +36,10 @@ export function useConsoleRecording(organizationId: string, recording: boolean, 
     let live = true
     let started = false
     const relay = `${apiUrl}/analytics/organizations/${encodeURIComponent(organizationId)}/posthog`
-    void loadExtensions(reports)
+    void loadExtensions(recording, reports)
       .then(() => {
         if (!live || !latestToken.current) return
-        startConsoleRecording(posthog, relay, latestToken.current, reports)
+        startConsoleRecording(posthog, relay, latestToken.current, { recording, reports })
         started = true
       })
       .catch(() => {})
@@ -44,5 +47,5 @@ export function useConsoleRecording(organizationId: string, recording: boolean, 
       live = false
       if (started) stopConsoleRecording(posthog, host)
     }
-  }, [active, reports, posthog, host, apiUrl, organizationId])
+  }, [active, recording, reports, posthog, host, apiUrl, organizationId])
 }

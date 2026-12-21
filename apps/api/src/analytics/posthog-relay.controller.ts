@@ -26,9 +26,8 @@ export function posthogUpstream(host: string, target: 'api' | 'assets'): string 
 }
 
 /**
- * Checks the member and creator's recording preferences for snapshots and explicit
- * grants for exceptions. Only the body and its content type
- * leave the API: no cookies, credentials or client address.
+ * Checks membership and both parties' preferences for every batch.
+ * Only the body and its content type leave the API.
  */
 @ApiExcludeController()
 @UseGuards(AuthGuard('jwt'))
@@ -66,7 +65,7 @@ export class PostHogRelayController {
   }
 
   /**
-   * While recording, posthog-js sends every request to the relay, because its request headers
+   * While recording or reporting, posthog-js sends every request to the relay, because its request headers
    * would otherwise carry the bearer token to PostHog. Flags stay available to every member.
    */
   @Post('flags')
@@ -108,27 +107,12 @@ export class PostHogRelayController {
 
   private async capture(actor: Principal, org: string, endpoint: 'e' | 's', req: Request, res: Response) {
     const host = this.requireHost()
-    const send = async () => {
-      const upstream = await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)
-      passRetryAfter(res, upstream)
-      res.status(upstream.status).end()
-    }
-    if (endpoint === 's') {
-      const { recordingEnabled } = await this.consent.consolePreference(actor.userId, org)
-      if (!recordingEnabled) return discard(req, res, 204)
-    } else {
-      await this.consent.requireMember(actor.userId, org)
-    }
+    const { recordingEnabled, reportsEnabled } = await this.consent.consolePreference(actor.userId, org)
+    if (!(endpoint === 's' ? recordingEnabled : reportsEnabled)) return discard(req, res, 204)
     if (Number(req.headers['content-length']) > relayBodyLimitBytes) return discard(req, res, 413)
-    if (endpoint === 's') return send()
-    const sent = await this.consent.dispatch(
-      { users: [actor.userId], organizations: [org] },
-      new Date(),
-      send,
-      undefined,
-      'granted',
-    )
-    if (!sent) discard(req, res, 204)
+    const upstream = await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)
+    passRetryAfter(res, upstream)
+    res.status(upstream.status).end()
   }
 
   private requireHost(): string {

@@ -207,9 +207,9 @@ Each switch shows the signed-in account's choice, which also applies to organiza
 
 | Switch | Default | What turning it off does |
 | --- | --- | --- |
-| Usage analytics | On | Stops usage events, Tag Manager, recordings and reports. Preserves the recording preference. |
-| Session recordings | On | Stops recordings and withdraws the reporting grant. Usage analytics continues. |
-| Error reports and signup attribution | Off | Stops sharing browser errors and signup sources. Recordings continue. |
+| Usage analytics | On | Stops all collection and preserves separate recording and reporting refusals. |
+| Session recordings | On | Stops replay alone. Usage, error reports and signup attribution continue. |
+| Error reports and signup attribution | On | Stops sharing browser errors and signup sources. Recordings continue. |
 
 Either the member or the organization creator can veto recording.
 For example, if the creator disables recording, a member's switch can still show **On** for their own account.
@@ -256,14 +256,17 @@ Turning usage analytics off pushes an all-denied consent update. Turning it back
 #### Session recordings and error reports
 
 The Console loads the bundled recorder only when a fresh organization preference read returns `recordingEnabled: true`.
-Saving any switch pauses capture until the API confirms the current organization's preferences, even if the save began in another organization.
+After the API acknowledges a save, capture pauses until a fresh read confirms the current organization's preferences, even if the save began in another organization.
 PostHog project settings control replay availability, sampling and minimum duration.
 
-Unhandled errors also require current version 2 grants from both parties. A refusal applies at any version.
+The Console loads the error reporter and submits pending [signup attribution](../api/README.md#signup-attribution) only after a fresh `reportsEnabled: true` decision.
+Either party can turn off replay while leaving reports on, or turn off reports while leaving replay on.
 
 ```text
-Signed-in member → organization preference → eligible → recorder → authenticated relay
-                                         ↘ denied or unreadable → stop recording
+Signed-in member → organization preference
+                   ├─ usage off or read failed → neither feature
+                   ├─ recording enabled → masked replay → authenticated relay
+                   └─ reports enabled → redacted errors → authenticated relay
 ```
 
 The [masking rules](src/lib/replay-masking.ts) protect free text, credentials and customer content by default.
@@ -273,8 +276,9 @@ The [masking rules](src/lib/replay-masking.ts) protect free text, credentials an
 - Terminals, iframes, canvases, videos and file inputs are blocked. Titles, link targets, inline styles and custom data attributes are masked. Layout classes, stylesheet content and selected icon geometry support rendering.
 - Page URLs become route templates such as `https://<console>/dashboard/apps/:appId`. The Console excludes logs, network headers and bodies, the SDK configuration containing relay credentials, and first-visit person properties.
 
-Error reports drop referrers, session-entry fields and breadcrumb steps. They strip query strings and fragments from URLs in error messages.
-Withdrawal, an organization switch, token loss or sign-out stops recording, clears relay credentials and restores the first-party `/ingest` proxy.
+Browser error reports keep standard error types, route templates and the identifiers needed to associate an error with its session. The Console drops error messages, stack traces, breadcrumbs and custom metadata, including those on chained causes.
+
+An organization switch, token loss, sign-out or disabling both features clears relay credentials and restores the first-party `/ingest` proxy.
 
 ### Webhook
 

@@ -19,11 +19,12 @@ import {
 } from '../../../shared/console-analytics'
 
 /** `usage` is false when the member or the organization creator turned analytics off. */
-type ConsolePreference = AnalyticsPreference & { usage: boolean; recordingEnabled: boolean; enabledFrom: string | null }
+type ConsolePreference = AnalyticsPreference & { usage: boolean; recordingEnabled: boolean; reportsEnabled: boolean }
 type Choice = {
-  /** The account's saved choice: `true` granted, `false` off, `null` the default. */
+  /** A false choice blocks all analytics at any notice version. */
   allowed: boolean | null | undefined
   recording: boolean
+  reports: boolean
   saving: AnalyticsSetting | null
   loadError: string | null
   saveError: string | null
@@ -89,15 +90,16 @@ function AccountPreference({
   const usageFrom = usage === undefined ? undefined : usage ? usageFromStart : null
   useConsoleAnalytics(organizationId, posthogEnabled ? usageFrom : null)
   // A cached answer from a previous visit cannot start recording in a new scope.
-  const record = posthogEnabled && usage === true && query.isFetchedAfterMount && query.data?.recordingEnabled === true
-  useConsoleRecording(organizationId, record, record && !!query.data?.enabledFrom)
+  const ready = posthogEnabled && usage === true && query.isFetchedAfterMount
+  const reports = ready && query.data?.reportsEnabled === true
+  useConsoleRecording(organizationId, ready && query.data?.recordingEnabled === true, reports)
   useTagManager(usage)
   useConsoleIdentity(posthogEnabled ? usage : undefined)
 
   useEffect(() => {
-    const source = takeSignupSource(sub, query.isError ? undefined : allowed)
+    const source = takeSignupSource(sub, query.isError || !query.isFetchedAfterMount ? undefined : reports)
     if (source) void api.axiosInstance.post('/analytics/signup-source', source, { timeout: 2000 }).catch(() => {})
-  }, [api, sub, allowed, query.isError])
+  }, [api, sub, reports, query.isError, query.isFetchedAfterMount])
 
   const save = async (setting: AnalyticsSetting, enabled: boolean) => {
     if (savingRef.current) return
@@ -112,7 +114,7 @@ function AccountPreference({
       })
       const accountQueries = { queryKey: accountQueryKey }
       await queryClient.cancelQueries(accountQueries)
-      if (decision.allowed === false) clearSignupSource()
+      if (decision.allowed === false || !decision.reports) clearSignupSource()
       // A cache write counts as a fetch after mount, even in a newly selected organization.
       // Clear replay permission until the new scoped response confirms the creator's choice.
       queryClient.setQueriesData<ConsolePreference>(accountQueries, (cached) => {
@@ -121,7 +123,7 @@ function AccountPreference({
           ...decision,
           usage: decision.allowed !== false && cached.usage,
           recordingEnabled: false,
-          enabledFrom: null,
+          reportsEnabled: false,
         }
       })
       void queryClient.invalidateQueries(accountQueries)
@@ -137,6 +139,7 @@ function AccountPreference({
       value={{
         allowed,
         recording: query.data?.recording === true,
+        reports: query.data?.reports === true,
         saving,
         save,
         loadError: query.isError ? 'Could not load your preference.' : null,
@@ -207,7 +210,6 @@ export function ProductAnalyticsSettings() {
   const choice = useContext(Preferences)
   const error = choice?.saveError ?? choice?.loadError
   const usage = choice?.allowed !== false
-  const recording = usage && !!choice?.recording
   return (
     <section data-analytics-preferences aria-labelledby="privacy-preferences" className="border border-border p-5">
       <h2 id="privacy-preferences" data-replay-label="Privacy Preferences" className="text-em font-semibold">
@@ -225,7 +227,7 @@ export function ProductAnalyticsSettings() {
         id="session-recordings"
         label="Session recordings"
         description="On by default with usage analytics. PostHog can replay clicks, navigation and selected Box settings. Free text, secrets and terminal content stay hidden. You or the organization creator can turn recording off."
-        checked={recording}
+        checked={usage && !!choice?.recording}
         disabled={!usage}
         choice={choice}
         setting="recording"
@@ -233,9 +235,9 @@ export function ProductAnalyticsSettings() {
       <PreferenceSwitch
         id="error-reports"
         label="Error reports and signup attribution"
-        description="Off by default. Shares browser errors and how you found BoxLite with PostHog. Requires session recordings."
-        checked={recording && choice?.allowed === true}
-        disabled={!recording}
+        description="On by default with usage analytics. Shares the error type, Console page and how you found BoxLite with PostHog. Error messages and stack traces stay hidden."
+        checked={usage && !!choice?.reports}
+        disabled={!usage}
         choice={choice}
         setting="reports"
       />

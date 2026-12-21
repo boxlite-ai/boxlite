@@ -12,7 +12,7 @@ const droppedProperties = [
   '$initial_current_url',
   '$exception_steps',
 ]
-const urlSuffix = /(https?:\/\/[^\s?#'"]+)[?#][^\s'"]*/g
+const errorTypes = ['TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'URIError', 'AggregateError']
 let recording = false
 let reportsAllowed = false
 // True while the account's usage analytics is on; `beforeSend` drops identity events otherwise.
@@ -87,7 +87,7 @@ export function beforeSend(event: CaptureResult | null): CaptureResult | null {
       ...(campaign.length && { $set_once: Object.fromEntries(campaign) }),
     }
   }
-  if (!recording || (event.event !== '$snapshot' && !(reportsAllowed && event.event === '$exception'))) return null
+  if (!(recording && event.event === '$snapshot') && !(reportsAllowed && event.event === '$exception')) return null
   const properties = { ...event.properties }
   const sent = { uuid: event.uuid, event: event.event, timestamp: event.timestamp, properties }
   if (event.event === '$snapshot') {
@@ -95,9 +95,13 @@ export function beforeSend(event: CaptureResult | null): CaptureResult | null {
     return sent
   }
   scrubPage(properties)
-  properties.$exception_list = properties.$exception_list?.map((entry: { value?: string }) => ({
-    ...entry,
-    value: entry.value?.replace(urlSuffix, '$1'),
+  // Exception causes, stack frames and SDK metadata can all contain customer content.
+  const { token, distinct_id, $session_id, $window_id, $current_url, $pathname, $exception_list } = properties
+  const errors = Array.isArray($exception_list) ? $exception_list : []
+  sent.properties = { token, distinct_id, $session_id, $window_id, $current_url, $pathname }
+  sent.properties.$exception_list = errors.map((entry) => ({
+    type: errorTypes.includes(entry?.type) ? entry.type : 'Error',
+    value: '[redacted]',
   }))
   return sent
 }
@@ -107,22 +111,27 @@ export function beforeSend(event: CaptureResult | null): CaptureResult | null {
  * posthog-js attaches `request_headers` to every request, so flags move to the relay too:
  * the bearer token must never reach PostHog.
  */
-export function startConsoleRecording(posthog: PostHog, relay: string, token: string, reports = false) {
-  recording = true
-  reportsAllowed = reports
+export function startConsoleRecording(
+  posthog: PostHog,
+  relay: string,
+  token: string,
+  permissions: { recording: boolean; reports: boolean },
+) {
+  recording = permissions.recording
+  reportsAllowed = permissions.reports
   posthog.set_config({
     api_host: relay,
     flags_api_host: relay,
     request_headers: { Authorization: `Bearer ${token}` },
-    disable_session_recording: false,
-    capture_exceptions: reports && { capture_unhandled_errors: true, capture_unhandled_rejections: true },
+    disable_session_recording: !recording,
+    capture_exceptions: reportsAllowed && { capture_unhandled_errors: true, capture_unhandled_rejections: true },
   })
   posthog.opt_in_capturing({ captureEventName: false })
 }
 
-/** Replaces the relay's bearer token; ignored unless recording. */
+/** Refresh the bearer token only while using the authenticated relay. */
 export function refreshRecordingToken(posthog: PostHog, token: string) {
-  if (recording) posthog.set_config({ request_headers: { Authorization: `Bearer ${token}` } })
+  if (recording || reportsAllowed) posthog.set_config({ request_headers: { Authorization: `Bearer ${token}` } })
 }
 
 export function stopConsoleRecording(posthog: PostHog, host: string) {
