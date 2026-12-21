@@ -793,6 +793,58 @@ class WebSocketAttachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text_frames, [{"type": "exit", "exit_code": 0}])
         self.assertEqual(sent[-1], {"type": "websocket.close", "code": 1000, "reason": ""})
 
+    async def test_attach_recovers_output_for_finished_execution(self) -> None:
+        async def _control_stdout():
+            if False:
+                yield b""
+
+        async def _retained_stdout():
+            yield "retained\n"
+
+        async def _empty_stderr():
+            if False:
+                yield b""
+
+        control_execution = SimpleNamespace(
+            stdout=lambda: _control_stdout(),
+            stderr=lambda: _empty_stderr(),
+            wait=AsyncMock(return_value=SimpleNamespace(exit_code=0, error_message=None)),
+        )
+        attached_execution = SimpleNamespace(
+            stdout=_retained_stdout,
+            stderr=_empty_stderr,
+            stdin=lambda: SimpleNamespace(send_input=AsyncMock(), close=AsyncMock()),
+            wait=AsyncMock(return_value=SimpleNamespace(exit_code=0, error_message=None)),
+        )
+        handle = _make_box_handle("box-1")
+        handle.executions = MagicMock(
+            return_value=SimpleNamespace(attach=AsyncMock(return_value=attached_execution))
+        )
+        SERVER.state.active_boxes_by_id["box-1"] = handle
+        active = SERVER.ActiveExecution(
+            the_execution=control_execution,
+            box_id="box-1",
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            output_queue=None,
+        )
+        SERVER.state.active_executions["exec-finished-recovered"] = active
+        await SERVER.watch_execution(active)
+
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-finished-recovered/attach",
+            incoming=[],
+        )
+
+        handle.executions.return_value.attach.assert_awaited_once_with(
+            "exec-finished-recovered", stdin=True
+        )
+        binary_frames = [m["bytes"] for m in sent if m["type"] == "websocket.send" and "bytes" in m]
+        self.assertEqual(binary_frames, [b"\x01retained\n"])
+        text_frames = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send" and "text" in m]
+        self.assertEqual(text_frames, [{"type": "exit", "exit_code": 0}])
+
     async def test_attach_forwards_stdin_and_control_frames(self) -> None:
         done = asyncio.Event()
         stdin = SimpleNamespace(send_input=AsyncMock(), close=AsyncMock())

@@ -1482,7 +1482,7 @@ async def attach_execution(
         # Read-only is enforced per WebSocket session, not on the handle. Stdin closed
         # by `stdin_eof` stays closed for the execution.
         needs_streams = active.output_queue is None
-        if needs_streams and not active.done_event.is_set():
+        if needs_streams:
             try:
                 box_handle = await get_box_or_404(box_id)
                 attached_exec = await box_handle.executions().attach(exec_id, stdin=True)
