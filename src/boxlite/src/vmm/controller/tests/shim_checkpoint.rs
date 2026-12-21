@@ -205,11 +205,15 @@ fn vm_contract_capabilities_describe_wired_operations() {
         krun.builtin_kernel && krun.shared_rootfs && krun.disk_rootfs && krun.online_disk_snapshot
     );
     assert!(!krun.control_stop && !krun.clock_sync && !krun.disk_resize && !krun.hot_mounts);
-    assert!(!native.builtin_kernel && !native.shared_rootfs && !native.online_disk_snapshot);
+    assert!(
+        native.control_stop
+            && !native.builtin_kernel
+            && !native.shared_rootfs
+            && !native.online_disk_snapshot
+    );
     let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     assert_eq!(native.nested_virtualization, supported);
     assert_eq!(native.disk_rootfs, supported);
-    assert_eq!(native.control_stop, supported);
     assert_eq!(native.clock_sync, supported);
     assert_eq!(native.disk_resize, supported);
     assert_eq!(

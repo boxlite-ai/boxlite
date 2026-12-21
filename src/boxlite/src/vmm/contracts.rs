@@ -86,7 +86,7 @@ impl EngineCapabilities {
             },
             VmmKind::Native => Self {
                 disk_rootfs: linux_x86,
-                control_stop: linux_x86,
+                control_stop: true,
                 clock_sync: linux_x86,
                 aggregate_mounts: linux_x86,
                 persisted_mounts: linux_x86,

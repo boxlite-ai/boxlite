@@ -183,6 +183,83 @@ fn fake_kernel() -> Vec<u8> {
     b"\x7fELF-stand-in".to_vec()
 }
 
+/// Minimal x86_64 ELF64 image with one `PT_LOAD` segment holding `jmp .` (`eb fe`).
+fn spin_elf_kernel() -> Vec<u8> {
+    const ENTRY: u64 = 0x10_0000;
+    let mut image = vec![0u8; 0x102];
+    image[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    image[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    image[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    image[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    image[24..32].copy_from_slice(&ENTRY.to_le_bytes());
+    image[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    image[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    image[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    image[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    // Program header 0 at offset 64: PT_LOAD, RX, offset 0x100 -> paddr ENTRY.
+    image[64..68].copy_from_slice(&1u32.to_le_bytes());
+    image[68..72].copy_from_slice(&5u32.to_le_bytes());
+    image[72..80].copy_from_slice(&0x100u64.to_le_bytes());
+    image[80..88].copy_from_slice(&(ENTRY + 0xffff_8000_0000_0000).to_le_bytes());
+    image[88..96].copy_from_slice(&ENTRY.to_le_bytes());
+    image[96..104].copy_from_slice(&2u64.to_le_bytes());
+    image[104..112].copy_from_slice(&2u64.to_le_bytes());
+    image[112..120].copy_from_slice(&1u64.to_le_bytes());
+    image[0x100..0x102].copy_from_slice(&[0xeb, 0xfe]);
+    image
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 with /dev/kvm"]
+fn native_control_pauses_resumes_and_reports_status_on_kvm() {
+    use std::sync::{Arc, mpsc};
+
+    use super::engine::NativeVmmInstance;
+    use crate::vmm::{RunContext, VmControl, VmExitReason, VmInstance, VmStatus, VmmError};
+
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&spin_elf_kernel(), None);
+    let spec = test_box.spec(Some(kernel));
+    let instance = Box::new(NativeVmmInstance::create(spec).unwrap());
+
+    let (tx, rx) = mpsc::channel::<Arc<dyn VmControl>>();
+    let runner = std::thread::spawn(move || {
+        instance.run(RunContext::new(move |control| {
+            tx.send(control).unwrap();
+            Ok(())
+        }))
+    });
+
+    let control = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while control.status().unwrap() != VmStatus::Running {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "VM did not reach Running: {:?}",
+            control.status()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(matches!(
+        control.resume(),
+        Err(VmmError::Runtime(BoxliteError::InvalidState(_)))
+    ));
+    control.pause(Duration::from_secs(5)).unwrap();
+    assert_eq!(control.status().unwrap(), VmStatus::Paused);
+    assert!(matches!(
+        control.pause(Duration::from_secs(5)),
+        Err(VmmError::Runtime(BoxliteError::InvalidState(_)))
+    ));
+
+    control.resume().unwrap();
+    assert_eq!(control.status().unwrap(), VmStatus::Running);
+
+    control.stop().unwrap();
+    assert_eq!(runner.join().unwrap().unwrap(), VmExitReason::StopRequested);
+    assert_eq!(control.status().unwrap(), VmStatus::Exited);
+}
+
 #[test]
 fn a_missing_kernel_and_a_virtiofs_root_are_unsupported() {
     let test_box = TestBox::new();

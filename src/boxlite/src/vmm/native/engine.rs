@@ -40,7 +40,7 @@ impl Native {
 }
 
 /// A configured native VM, ready to run.
-struct NativeVmmInstance {
+pub(super) struct NativeVmmInstance {
     config: VmConfig,
     console: Option<PathBuf>,
 }

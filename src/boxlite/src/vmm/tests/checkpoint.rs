@@ -55,7 +55,7 @@ fn vmm_kind_memory_checkpoint_fail_closed_and_engine_id() {
     // Fail-closed: all engines including Libkrun must return None until enabled in a later PR.
     for kind in [VmmKind::Libkrun, VmmKind::Firecracker, VmmKind::Native] {
         assert_eq!(kind.memory_checkpoint_platform(), None);
-        for action in ["export", "restore"] {
+        for action in ["export", "restore", "unknown"] {
             for nested in [false, true] {
                 assert!(
                     matches!(

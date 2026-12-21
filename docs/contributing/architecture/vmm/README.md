@@ -135,8 +135,7 @@ process cleanup even if the RPC fails or times out. A guest reply alone
 does not establish that the VM has exited.
 
 After guest shutdown succeeds, engines that declare
-`EngineCapabilities::control_stop` (Linux x86-64 Native) accept Stop on
-`vmm.sock`. The host reserves part of the remaining shutdown budget for signals
+`EngineCapabilities::control_stop` (Native) accept Stop on `vmm.sock`. The host reserves part of the remaining shutdown budget for signals
 and reaping. Without a guest acknowledgment, including synchronous cleanup, the
 host uses SIGTERM so the shim can request a guest flush before stopping the VM.
 The shim can stop its registered control directly even when a device request
