@@ -27,6 +27,8 @@ type UpdateJobStatus struct {
 	ErrorMessage *string `json:"errorMessage,omitempty"`
 	// Result metadata for the job
 	ResultMetadata *string `json:"resultMetadata,omitempty"`
+	// Image the runner resolved while creating this box. The control plane pins that build for the reporting runner, so later creations of the same reference skip the registry manifest check. Omitted by runners that do not report it and by failed creates.
+	ReportedImage map[string]interface{} `json:"reportedImage,omitempty"`
 	AdditionalProperties map[string]interface{}
 }
 
@@ -138,6 +140,38 @@ func (o *UpdateJobStatus) SetResultMetadata(v string) {
 	o.ResultMetadata = &v
 }
 
+// GetReportedImage returns the ReportedImage field value if set, zero value otherwise.
+func (o *UpdateJobStatus) GetReportedImage() map[string]interface{} {
+	if o == nil || IsNil(o.ReportedImage) {
+		var ret map[string]interface{}
+		return ret
+	}
+	return o.ReportedImage
+}
+
+// GetReportedImageOk returns a tuple with the ReportedImage field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *UpdateJobStatus) GetReportedImageOk() (map[string]interface{}, bool) {
+	if o == nil || IsNil(o.ReportedImage) {
+		return map[string]interface{}{}, false
+	}
+	return o.ReportedImage, true
+}
+
+// HasReportedImage returns a boolean if a field has been set.
+func (o *UpdateJobStatus) HasReportedImage() bool {
+	if o != nil && !IsNil(o.ReportedImage) {
+		return true
+	}
+
+	return false
+}
+
+// SetReportedImage gets a reference to the given map[string]interface{} and assigns it to the ReportedImage field.
+func (o *UpdateJobStatus) SetReportedImage(v map[string]interface{}) {
+	o.ReportedImage = v
+}
+
 func (o UpdateJobStatus) MarshalJSON() ([]byte, error) {
 	toSerialize,err := o.ToMap()
 	if err != nil {
@@ -154,6 +188,9 @@ func (o UpdateJobStatus) ToMap() (map[string]interface{}, error) {
 	}
 	if !IsNil(o.ResultMetadata) {
 		toSerialize["resultMetadata"] = o.ResultMetadata
+	}
+	if !IsNil(o.ReportedImage) {
+		toSerialize["reportedImage"] = o.ReportedImage
 	}
 
 	for key, value := range o.AdditionalProperties {
@@ -201,6 +238,7 @@ func (o *UpdateJobStatus) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "status")
 		delete(additionalProperties, "errorMessage")
 		delete(additionalProperties, "resultMetadata")
+		delete(additionalProperties, "reportedImage")
 		o.AdditionalProperties = additionalProperties
 	}
 
