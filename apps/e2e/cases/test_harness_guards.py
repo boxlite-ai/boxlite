@@ -5,7 +5,7 @@ shared organization, both of which are otherwise invisible until they fail in
 the way they are meant to prevent:
 
   * the lifetime this suite puts on every box it creates (`conftest`)
-  * checkpoint cleanup through pending state changes and completed deletion
+  * Box cleanup after partial startup, transient failures and pending state changes
   * the rule that decides what `apps/e2e/sweep.py` deletes
 
 Every case here is pure: no API, no box, no credential. They belong in this
@@ -17,16 +17,14 @@ rejects) got shipped in the first place.
 from __future__ import annotations
 
 import asyncio
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import boxlite
 import pytest
 import test_checkpoints as checkpoint_case
-
 from conftest import (
     E2E_AUTO_DELETE_SECONDS,
     E2E_AUTO_STOP_SECONDS,
@@ -37,9 +35,10 @@ from conftest import (
     with_bounded_lifetime,
 )
 
+import boxlite
+
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import sweep as sweep_mod  # noqa: E402
-
 
 NOW = datetime(2026, 9, 21, 12, 0, tzinfo=timezone.utc)
 
@@ -453,3 +452,99 @@ class _FailingListRuntime:
 async def test_a_list_error_is_not_read_as_unlisted():
     with pytest.raises(RuntimeError, match="list failed"):
         await wait_until_unlisted(_FailingListRuntime(), ["abcdefghijkl"], timeout=5, interval=0)
+
+
+@pytest.mark.asyncio
+async def test_shared_box_retries_network_and_confirms_deletion():
+    from boxlite.errors import NetworkError
+    from conftest import box
+
+    owned = SimpleNamespace(id="owned")
+    runtime = SimpleNamespace(
+        create=AsyncMock(return_value=owned),
+        remove=AsyncMock(side_effect=[NetworkError("offline"), None]),
+        get_info=AsyncMock(side_effect=[owned, owned, None]),
+    )
+    fixture = box.__wrapped__(runtime, "alpine")
+    await anext(fixture)
+    with pytest.raises(StopAsyncIteration):
+        await anext(fixture)
+    assert runtime.remove.await_count == 2
+    runtime.remove.assert_awaited_with(owned.id, force=True)
+    assert runtime.get_info.await_count == 3
+    runtime.get_info.assert_awaited_with(owned.id)
+
+
+@pytest.mark.asyncio
+async def test_shared_box_reports_permanent_delete_error():
+    from conftest import box
+
+    owned = SimpleNamespace(id="owned")
+    runtime = SimpleNamespace(
+        create=AsyncMock(return_value=owned),
+        get_info=AsyncMock(return_value=owned),
+        remove=AsyncMock(side_effect=boxlite.InvalidArgumentError("denied")),
+    )
+    fixture = box.__wrapped__(runtime, "alpine")
+    await anext(fixture)
+    with pytest.raises(boxlite.InvalidArgumentError, match="denied"):
+        await anext(fixture)
+    runtime.remove.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["simple", "code"])
+async def test_partial_start_removes_created_box(kind, tmp_path):
+    import test_box_management as management
+
+    owned = AsyncMock()
+    owned.id = "partial"
+    owned.__aenter__.side_effect = RuntimeError("startup failed")
+    runtime = SimpleNamespace(
+        create=AsyncMock(return_value=owned),
+        get_info=AsyncMock(side_effect=[owned, None]),
+        remove=AsyncMock(),
+    )
+    with pytest.raises(RuntimeError, match="startup failed"):
+        if kind == "simple":
+            await management.test_simplebox_explicit_lifecycle(runtime, "alpine")
+        else:
+            await management.test_codebox_script_reads_guest_file(runtime, tmp_path)
+    runtime.remove.assert_awaited_once_with(owned.id, force=True)
+    name = runtime.create.await_args.kwargs["name"]
+    assert name.startswith(E2E_BOX_NAME_PREFIX)
+    assert runtime.get_info.await_args_list[0].args == (name,)
+    runtime.get_info.assert_awaited_with(owned.id)
+
+
+@pytest.mark.asyncio
+async def test_shared_box_bounds_persistent_network_failure():
+    from boxlite.errors import NetworkError
+    from conftest import box
+
+    owned = SimpleNamespace(id="owned")
+    runtime = SimpleNamespace(
+        create=AsyncMock(return_value=owned),
+        get_info=AsyncMock(return_value=owned),
+        remove=AsyncMock(side_effect=NetworkError("offline")),
+    )
+    fixture = box.__wrapped__(runtime, "alpine")
+    await anext(fixture)
+    with pytest.raises(NetworkError, match="offline"):
+        await anext(fixture)
+    assert runtime.remove.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_start_conflict_leaves_existing_box_alone():
+    import test_box_management as management
+    from boxlite.errors import AlreadyExistsError
+
+    runtime = SimpleNamespace(
+        create=AsyncMock(side_effect=AlreadyExistsError("name taken")),
+        get_info=AsyncMock(return_value=SimpleNamespace(id="another-box")),
+        remove=AsyncMock(),
+    )
+    with pytest.raises(AlreadyExistsError):
+        await management.test_simplebox_explicit_lifecycle(runtime, "alpine")
+    runtime.remove.assert_not_awaited()

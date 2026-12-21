@@ -8,10 +8,12 @@ controller surfaces.
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from urllib.parse import urlencode
 
 import pytest
-from boxlite.errors import UnsupportedError
+from box_cleanup import remove_box
+from boxlite.errors import AlreadyExistsError, UnsupportedError
 from conftest import bound_box_lifetime, e2e_box_name, wait_for_box_state
 from network_fixtures import eventually_status, prepare, ready, service_box
 from preview import api
@@ -35,7 +37,7 @@ async def test_create_named_box(rt, image):
             f"name not propagated: got {getattr(info,'name',None)!r}"
         )
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 @pytest.mark.asyncio
@@ -63,7 +65,7 @@ async def test_list_info_includes_created_box(rt, image, box, e2e_auth):
             assert page.get("next_page_token"), "inventory ended before both Boxes appeared"
             query = {"pageSize": 100, "pageToken": page["next_page_token"]}
     finally:
-        await rt.remove(second.id, force=True)
+        await remove_box(rt, second.id)
 
 
 @pytest.mark.asyncio
@@ -87,7 +89,7 @@ async def test_box_options_env_propagates_through_rest(rt, image):
             f"env from BoxOptions did not reach the guest: {out!r}"
         )
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 @pytest.mark.asyncio
@@ -125,30 +127,41 @@ async def test_named_box_reuse_checks_privilege(rt, image):
         with pytest.raises(UnsupportedError, match="requested privileged=true"):
             await rt.get_or_create(incompatible, name=name)
     finally:
-        await rt.remove(original.id, force=True)
+        await remove_box(rt, original.id)
+
+
+@asynccontextmanager
+async def started_client(rt, client_type, **options):
+    # The SDK exposes client.id only after the guest has started.
+    name = e2e_box_name()
+    client = client_type(runtime=rt, name=name, **options)
+    try:
+        await client.start()
+    except AlreadyExistsError:
+        raise
+    except BaseException:
+        await remove_box(rt, name)
+        raise
+
+    box_id = client.id
+    try:
+        yield client
+    finally:
+        await remove_box(rt, box_id)
 
 
 async def test_simplebox_explicit_lifecycle(rt, image):
-    client = boxlite.SimpleBox(runtime=rt, image=image, auto_remove=False)
-    await client.start()
-    box_id = client.id
-    try:
+    async with started_client(rt, boxlite.SimpleBox, image=image, auto_remove=False) as client:
+        box_id = client.id
         await wait_for_box_state(rt, box_id, "running")
         await client.shutdown()
         await wait_for_box_state(rt, box_id, "stopped")
-    finally:
-        await rt.remove(box_id, force=True)
 
 
 async def test_codebox_script_reads_guest_file(rt, tmp_path):
     script = tmp_path / "read.py"
     script.write_text("print(open('/tmp/result').read())\n", encoding="utf-8")
-    client = boxlite.CodeBox(runtime=rt)
-    await client.start()
-    box_id = client.id
-    try:
+    async with started_client(rt, boxlite.CodeBox) as client:
         output = await client.run("print(open('/tmp/result', 'w').write(str(6 * 7)))")
         assert output.strip() == "2"
         assert (await client.run_script(str(script))).strip() == "42"
-    finally:
-        await rt.remove(box_id, force=True)

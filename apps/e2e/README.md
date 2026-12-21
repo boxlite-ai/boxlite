@@ -763,7 +763,15 @@ what killed the last dev run before this was fixed — run 30787280531: 53
 failures, every one `Organization quota exceeded: disk limit exceeded (max
 512GB)`.
 
-Two things keep that from recurring:
+Use `box_cleanup.remove_box(rt, key)` for teardown. It resolves an owned name
+to an ID, requests forced deletion and checks that the ID disappears. A pending
+state change can delay deletion. Cleanup fails after three transient errors
+or 30 seconds, and reports other errors immediately. SimpleBox and CodeBox
+cases choose a random name before startup so a partial start can be cleaned
+up even when the SDK cannot expose the ID. A name conflict leaves the existing
+Box alone.
+
+Two safeguards also cover interrupted runs:
 
 - `conftest.bound_box_lifetime` fills in `auto_stop` / `auto_delete` on every
   box created through the SDK, and `conftest.with_bounded_lifetime` names and

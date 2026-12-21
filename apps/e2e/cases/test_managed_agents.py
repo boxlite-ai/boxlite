@@ -7,6 +7,7 @@ import secrets
 from contextlib import asynccontextmanager
 
 import pytest
+from box_cleanup import remove_box
 from conftest import drain, wait_for_box_state
 from e2e_auth import auth_context
 
@@ -67,7 +68,7 @@ async def managed_box(rt):
         await box.start()
         yield box
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 async def wait_for_turn(agent, turn_id, expected):

@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from box_cleanup import remove_box
 from boxlite.errors import InvalidStateError
 
 import boxlite
@@ -124,7 +125,7 @@ async def test_ssh_through_cli_forwarding(rt, image, cli, keys, processes, ssh_e
         assert not status.enabled and status.generation == 2
         await asyncio.wait_for(session.wait(), 30)
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 async def test_saved_ssh_listener_can_be_reenabled(rt, image, keys, processes):
@@ -142,7 +143,7 @@ async def test_saved_ssh_listener_can_be_reenabled(rt, image, keys, processes):
         finally:
             await forwarder.close()
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 async def _check_reenable(box, processes, keys, port, configured):
@@ -191,7 +192,7 @@ async def test_ssh_status_reports_disabled_and_disable_rejects_stopped_box(rt, i
         assert (status.enabled, status.generation, status.listen_address) == (False, 0, "")
         assert (status.host_public_key, status.host_key_fingerprint) == ("", "")
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 @pytest.fixture
@@ -215,7 +216,7 @@ async def ssh_box(rt, image):
         await box.start()
         yield box
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 async def test_cli_ssh_controls_and_proxy(ssh_box, cli, keys, ssh_env):

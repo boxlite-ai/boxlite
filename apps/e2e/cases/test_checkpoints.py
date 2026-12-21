@@ -14,6 +14,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
+from box_cleanup import remove_box
 from conftest import E2E_AUTO_DELETE_SECONDS, E2E_AUTO_STOP_SECONDS, drain
 from e2e_auth import request_json
 
@@ -37,32 +38,6 @@ async def wait_stopped(rt, key):
         await asyncio.wait_for(wait(), timeout=LIFECYCLE_TIMEOUT_SECONDS)
     except asyncio.TimeoutError as error:
         raise AssertionError(f"Box {key} did not stop within {LIFECYCLE_TIMEOUT_SECONDS}s") from error
-
-
-async def remove_box(rt, key):
-    async def remove():
-        info = await rt.get_info(key)
-        if info is None:
-            return
-        # Admission renames the Box; only its stable ID proves deletion finished.
-        box_id = info.id
-        while True:
-            try:
-                await rt.remove(box_id, force=True)
-                break
-            except boxlite.NotFoundError:
-                return
-            except boxlite.InvalidArgumentError as error:
-                if "state change in progress" not in str(error).lower():
-                    raise
-                await asyncio.sleep(0.2)
-        while await rt.get_info(box_id) is not None:
-            await asyncio.sleep(0.2)
-
-    try:
-        await asyncio.wait_for(remove(), timeout=LIFECYCLE_TIMEOUT_SECONDS)
-    except asyncio.TimeoutError as error:
-        raise AssertionError(f"Box {key} was not removed within {LIFECYCLE_TIMEOUT_SECONDS}s") from error
 
 
 async def ready_checkpoint(checkpoints, key):
@@ -100,9 +75,7 @@ async def checkpoint_resources(rt):
     # Removing the copy first also releases failed import-use records.
     for key in ["copy", "source"]:
         try:
-            await remove_box(rt, names[key])
-        except boxlite.NotFoundError:
-            pass
+            await remove_box(rt, names[key], timeout=LIFECYCLE_TIMEOUT_SECONDS)
         except Exception as error:
             failures.append(f"{names[key]}: {error}")
     try:

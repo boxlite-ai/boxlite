@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import asyncio
 
-import boxlite
 import pytest
-
+from box_cleanup import remove_box
 from conftest import drain, wait_for_box_state, wait_until_unlisted
 
+import boxlite
 
 # ── stop / start preserves data ────────────────────────────────────
 
@@ -245,4 +245,4 @@ async def test_fractional_cpu_survives_restart(rt, image):
         assert (await asyncio.wait_for(probe.wait(), 15)).exit_code == 0, stderr
         assert int(stdout) == 1
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)

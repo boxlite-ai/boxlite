@@ -26,10 +26,11 @@ import pytest_asyncio
 import boxlite
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
+from box_cleanup import remove_box
 from e2e_auth import auth_context, credentials_path, load_profile
-from images import default_image
 from http_frames import UnexpectedTunnelEOF
-from path_verification import runner_journal_seek, runner_hits_for_box
+from images import default_image
+from path_verification import runner_hits_for_box, runner_journal_seek
 
 DEFAULT_IMAGE = default_image()
 
@@ -286,11 +287,10 @@ def image() -> str:
 async def box(rt, image):
     """Create a box per test, auto-removed on teardown."""
     b = await rt.create(boxlite.BoxOptions(image=image, auto_remove=True))
-    yield b
     try:
-        await rt.remove(b.id, force=True)
-    except Exception:
-        pass
+        yield b
+    finally:
+        await remove_box(rt, b.id)
 
 
 # ─── helpers shared across cases ────────────────────────────────────────────

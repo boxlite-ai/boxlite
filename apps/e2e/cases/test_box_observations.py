@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from box_cleanup import remove_box
 from conftest import drain, e2e_box_name, wait_for_box_state, wait_until_unlisted
 from preview import api
 
@@ -31,7 +32,7 @@ async def test_box_exists_by_id_and_name(rt, image, e2e_auth):
         by_id = await api(e2e_auth, "HEAD", path)
         named = await api(e2e_auth, "HEAD", f"boxes/{name}")
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
     assert not await wait_until_unlisted(rt, [box.id])
     deleted = await api(e2e_auth, "HEAD", path)
@@ -69,7 +70,7 @@ async def test_archived_box_usage_survives_delete(rt, image, e2e_auth):
             assert period["disk_gib"] == 4
         assert starts == sorted(starts)
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
     assert not await wait_until_unlisted(rt, [box.id])
     archived = (await _get(e2e_auth, path))["periods"]
@@ -139,7 +140,7 @@ async def test_live_execution_inventory_and_status(rt, image, e2e_auth):
         assert await inventory() == []
         assert (await rt.get_info(box.id)).state.status == "stopped"
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 @pytest.mark.skipif(
@@ -169,7 +170,7 @@ async def test_rust_box_exists_tracks_both_identifiers(rt, image, e2e_auth):
         assert exists(box.id) == {"id": True, "name": True}
         assert (await rt.get_info(box.id)).state.status == "stopped"
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
     assert not await wait_until_unlisted(rt, [box.id])
     assert exists(box.id) == {"id": False, "name": False}
 
