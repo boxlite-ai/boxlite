@@ -61,6 +61,40 @@ pub struct GuestInitTask {
 struct GuestBootstrapConfig {
     guest: GuestInitConfig,
     container: ContainerInitConfig,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    memory: Option<MemoryBootstrap>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct MemoryBootstrap {
+    runtime: crate::runtime::rt_impl::SharedRuntimeImpl,
+    config: crate::litebox::config::BoxConfig,
+    layout: crate::runtime::layout::BoxFilesystemLayout,
+    vm: crate::vmm::VmHandle,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl MemoryBootstrap {
+    fn for_options(
+        ctx: &crate::litebox::init::types::InitPipelineContext,
+    ) -> BoxliteResult<Option<Self>> {
+        if ctx.config.engine_kind != crate::vmm::VmmKind::Native {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            runtime: ctx.runtime.clone(),
+            config: ctx.config.clone(),
+            layout: ctx
+                .layout
+                .clone()
+                .ok_or_else(|| BoxliteError::Internal("missing Box layout".into()))?,
+            vm: ctx
+                .guard
+                .vm()
+                .cloned()
+                .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?,
+        }))
+    }
 }
 
 #[async_trait]
@@ -159,6 +193,8 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
     };
     let advanced = ctx.config.options.advanced.resolve_container_security()?;
     Ok(GuestBootstrapConfig {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        memory: MemoryBootstrap::for_options(&ctx)?,
         guest: GuestInitConfig {
             volumes: if crate::vmm::VmHandle::engine_capabilities(ctx.config.engine_kind)
                 .aggregate_mounts
@@ -318,6 +354,20 @@ async fn run_guest_init_rpc(
             }
         }
     };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(memory) = bootstrap.memory
+        && let Some(active_mib) = crate::litebox::memory_resize::restore(
+            &memory.runtime.box_manager,
+            &memory.config,
+            &memory.layout,
+            &memory.vm,
+            &guest_session,
+        )
+        .await?
+    {
+        bootstrap.container.resources.memory_limit_bytes = i64::from(active_mib) << 20;
+    }
 
     let guest_init = GuestInitRequest::from(bootstrap.guest);
     let container_init = ContainerInitRequest::from(bootstrap.container);
@@ -584,6 +634,22 @@ mod tests {
             Err(tonic::Status::unimplemented("not used by these tests"))
         }
 
+        async fn memory_observation(
+            &self,
+            _: tonic::Request<boxlite_shared::MemoryObservationRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::MemoryObservationResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("memory observation"))
+        }
+
+        async fn set_container_memory_limit(
+            &self,
+            _: tonic::Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::SetContainerMemoryLimitResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used by these tests"))
+        }
+
         async fn resize_filesystem(
             &self,
             _: tonic::Request<boxlite_shared::ResizeFilesystemRequest>,
@@ -646,6 +712,8 @@ mod tests {
 
     pub(super) fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
         GuestBootstrapConfig {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            memory: None,
             guest: GuestInitConfig {
                 volumes: vec![],
                 network: None,
@@ -1000,6 +1068,77 @@ mod tests {
             assert!(acc.is_err(), "preconnect must stop (cancel={cancel})");
             drop(ctx);
         }
+    }
+
+    #[test]
+    fn container_resources_always_use_boot_memory_mib() {
+        let mut opts = BoxOptions {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        opts.advanced.vmm = Some(crate::vmm::VmmKind::Native);
+        assert_eq!(
+            container_resources(&opts).unwrap().memory_limit_bytes,
+            512 * 1024 * 1024
+        );
+
+        opts.memory_mib = None;
+        assert_eq!(
+            container_resources(&opts).unwrap().memory_limit_bytes,
+            i64::from(DEFAULT_MEMORY_MIB) << 20
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn memory_restore_runs_before_bootstrap_and_failure_blocks_bootstrap() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: home.path().to_path_buf(),
+                image_registries: vec![],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = crate::runtime::id::BoxIDMint::mint();
+        let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+        layout.prepare().unwrap();
+        let (child, vm) =
+            crate::vmm::controller::stand_in_shim(&layout, &id, crate::vmm::VmmKind::Native);
+        let _shim = crate::litebox::box_impl::ChildGuard(child);
+        std::fs::remove_file(layout.pid_file_path()).unwrap();
+        let config = crate::litebox::config::BoxConfig {
+            id,
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: crate::runtime::types::ContainerID::new(),
+            },
+            options: BoxOptions {
+                memory_mib: Some(512),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+
+        let mut bootstrap = bootstrap_for_version_gate();
+        bootstrap.memory = Some(MemoryBootstrap {
+            runtime: Arc::clone(&runtime),
+            config,
+            layout,
+            vm,
+        });
+
+        let (result, served) = run_with_served_guest(
+            guest_with_bootstrap("0.15.0", true, tonic::Code::Ok),
+            bootstrap,
+            false,
+        )
+        .await;
+        assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+        assert_eq!(*served.bootstrap_calls.lock().unwrap(), 0);
     }
 }
 

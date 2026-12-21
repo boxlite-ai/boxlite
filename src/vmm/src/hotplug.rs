@@ -25,7 +25,9 @@ use std::{
 };
 
 use boxlite_hypervisor::{MemoryRegion, Vm};
-use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryRegion, GuestRegionMmap};
+use vm_memory::{
+    GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion, GuestRegionMmap,
+};
 
 use crate::memory::{GuestMemoryMmap, GuestMemoryView};
 
@@ -151,6 +153,15 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
         self.slots.iter().flatten().count() as u64 * SLOT_SIZE
     }
 
+    pub(crate) fn retained_empty_mapped_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .zip(self.plugged.as_chunks::<BLOCKS_PER_SLOT>().0)
+            .filter(|(mapping, blocks)| mapping.is_some() && !blocks.iter().any(|&plugged| plugged))
+            .count() as u64
+            * SLOT_SIZE
+    }
+
     /// The block indexes of `count` blocks at `addr`, or `None` when the range
     /// is empty, misaligned or outside the window.
     pub(crate) fn blocks(&self, addr: u64, count: u16) -> Option<Range<usize>> {
@@ -172,11 +183,27 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
         }
     }
 
-    /// Plugs `blocks`, mapping and registering every slot they need. A failure
-    /// unregisters the slots this call added and leaves every block unplugged.
+    /// Plugs `blocks`, mapping and registering every slot they need. If mapping
+    /// fails, rollback retains backing for any slot KVM cannot unregister.
+    /// The block state is unchanged on failure.
     pub(crate) fn plug(&mut self, blocks: Range<usize>) -> io::Result<()> {
+        let slots = slots_of(&blocks);
+        // A failed rollback may leave an unpublished but registered slot.
+        // Reusing it as a published slot would expose RAM through an incomplete view.
+        let touches_unpublished_slot = {
+            let view = self.view.memory();
+            slots
+                .clone()
+                .filter_map(|slot| self.slots[slot].as_ref())
+                .any(|region| !view.address_in_range(region.start_addr()))
+        };
+        if touches_unpublished_slot {
+            return Err(io::Error::other(
+                "a failed hotplug rollback retained an unpublished KVM mapping",
+            ));
+        }
         let mut added = Vec::new();
-        for slot in slots_of(&blocks) {
+        for slot in slots {
             if self.slots[slot].is_some() {
                 continue;
             }
@@ -235,28 +262,55 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
                 emptied.push((slot, region));
             }
         }
-        if !emptied.is_empty() {
-            let removed: Vec<_> = emptied.iter().map(|(_, r)| r.start_addr()).collect();
-            // Removal cannot fail: KVM no longer maps these slots, so the view
-            // and the slot records must follow. A region already missing from
-            // the view counts as removed.
-            let Ok(()) = self.publish::<Infallible>(|map| {
-                Ok(removed.iter().fold(map, |map, &start| {
-                    map.remove_region(start, SLOT_SIZE)
-                        .map(|(map, _)| map)
-                        .unwrap_or(map)
-                }))
-            });
-            for (slot, _) in emptied {
-                self.slots[slot] = None;
+        self.remove_empty_slots(emptied);
+        result
+    }
+
+    /// Unregisters and removes any mapped slot whose blocks are all unplugged.
+    pub(crate) fn reclaim_empty_slots(&mut self) -> io::Result<()> {
+        let mut emptied = Vec::new();
+        let mut result = Ok(());
+        for slot in 0..self.slots.len() {
+            let Some(region) = self.slots[slot].clone() else {
+                continue;
+            };
+            let whole = slot * BLOCKS_PER_SLOT..(slot + 1) * BLOCKS_PER_SLOT;
+            if self.plugged[whole].iter().any(|&p| p) {
+                continue;
+            }
+            if let Err(error) = self.vm.unmap_memory(&kvm_region(&region)) {
+                result = Err(io::Error::other(error));
+            } else {
+                emptied.push((slot, region));
             }
         }
+        self.remove_empty_slots(emptied);
         result
     }
 
     /// Unplugs every block.
     pub(crate) fn unplug_all(&mut self) -> io::Result<()> {
         self.unplug(0..self.plugged.len())
+    }
+
+    fn remove_empty_slots(&mut self, emptied: Vec<(usize, Arc<GuestRegionMmap>)>) {
+        if emptied.is_empty() {
+            return;
+        }
+        let removed: Vec<_> = emptied.iter().map(|(_, r)| r.start_addr()).collect();
+        // Removal cannot fail: KVM no longer maps these slots, so the view
+        // and the slot records must follow. A region already missing from
+        // the view counts as removed.
+        let Ok(()) = self.publish::<Infallible>(|map| {
+            Ok(removed.iter().fold(map, |map, &start| {
+                map.remove_region(start, SLOT_SIZE)
+                    .map(|(map, _)| map)
+                    .unwrap_or(map)
+            }))
+        });
+        for (slot, _) in emptied {
+            self.slots[slot] = None;
+        }
     }
 
     fn map_slot(&self, slot: usize) -> io::Result<Arc<GuestRegionMmap>> {
@@ -271,11 +325,11 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
         Ok(region)
     }
 
-    /// Unregisters a slot that never reached the view; leaks it on failure.
-    fn release(&self, slot: usize, region: Arc<GuestRegionMmap>) {
+    /// Unregisters an unpublished slot, retaining ownership if KVM still maps it.
+    fn release(&mut self, slot: usize, region: Arc<GuestRegionMmap>) {
         if self.vm.unmap_memory(&kvm_region(&region)).is_err() {
-            tracing::warn!(slot, "leaking a hotplug slot KVM may still map");
-            std::mem::forget(region);
+            tracing::warn!(slot, "retaining a hotplug slot KVM may still map");
+            self.slots[slot] = Some(region);
         }
     }
 

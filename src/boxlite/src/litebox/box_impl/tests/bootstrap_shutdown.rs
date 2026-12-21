@@ -209,6 +209,20 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
         Err(tonic::Status::unimplemented("unused"))
     }
 
+    async fn memory_observation(
+        &self,
+        _: Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<Response<boxlite_shared::MemoryObservationResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_container_memory_limit(
+        &self,
+        _: Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+    ) -> Result<Response<boxlite_shared::SetContainerMemoryLimitResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn resize_filesystem(
         &self,
         _: Request<boxlite_shared::ResizeFilesystemRequest>,

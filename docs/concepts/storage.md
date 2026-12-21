@@ -125,14 +125,13 @@ two independent formats and version namespaces:
      | `6` | Fractional CPUs |
      | `7` | Managed/typed mounts |
 
-   - Future disk-only versions (`>= 8`, such as planned `max_memory_mib`
-     support) use `"format": "disk"` and `"format_version": <n>` without
-     top-level `"version"` or `"memory_checkpoint"`, so older importers fail
-     closed due to the missing required `"version"` field and disk-only
-     evolution stays decoupled from full memory checkpoints. Any
-     `"memory_checkpoint"` field on a `"format": "disk"` manifest (including
-     `null`) is rejected as a format error. The current build supports
-     disk-only archives through version `7`.
+   - Future disk-only versions (`>= 8`) use `"format": "disk"` and
+     `"format_version": <n>` without top-level `"version"` or
+     `"memory_checkpoint"`, so older importers fail closed due to the missing
+     required `"version"` field and disk-only evolution stays decoupled from full
+     memory checkpoints. Any `"memory_checkpoint"` field on a `"format": "disk"`
+     manifest (including `null`) is rejected as a format error. The current
+     build supports disk-only archives through version `7`.
 
 2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
    - Use `"format": "full"` and `"format_version": 1`

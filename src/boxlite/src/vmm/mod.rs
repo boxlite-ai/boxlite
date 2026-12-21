@@ -24,9 +24,12 @@ pub mod factory;
     not(any(
         test,
         feature = "krun",
-        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    expect(dead_code, reason = "only the engines rewrite the guest arguments")
+    expect(
+        dead_code,
+        reason = "only the engines and native command-line budgeting rewrite the guest arguments"
+    )
 )]
 pub(crate) mod guest_args;
 pub(crate) mod guest_artifacts;
@@ -42,6 +45,11 @@ pub mod krun;
 pub(crate) mod lifecycle;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod native;
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+pub(crate) mod native_cmdline;
 pub mod registry;
 #[cfg(unix)]
 pub(crate) mod vmm_socket;
@@ -386,10 +394,10 @@ pub struct Entrypoint {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) fn instance_spec() -> InstanceSpec {
+    pub(crate) fn instance_spec() -> InstanceSpec {
         let box_id = crate::BoxIDMint::mint().to_string();
         let home_dir = std::env::temp_dir().join(&box_id);
         InstanceSpec {

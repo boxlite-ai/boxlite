@@ -206,6 +206,7 @@ impl BoxStore {
                       ELSE json_set(?3, '$.outbound_control', json -> '$.outbound_control') END, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
+                 '$.memory_resize', json_extract(json, '$.memory_resize'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
              WHERE id = ?4",
             params![state.status.as_str(), state.pid, json, box_id, mounts],
@@ -219,6 +220,93 @@ impl BoxStore {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn memory_resize_startup_connection(&self) -> rusqlite::Result<Connection> {
+        let conn = self.db.open_separate(
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+            Duration::from_millis(500),
+        )?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        Ok(conn)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn parse_memory_resize(
+        body: Option<String>,
+    ) -> BoxliteResult<Option<crate::litebox::state::MemoryResizeState>> {
+        body.map(|json| {
+            serde_json::from_str(&json).map_err(|error| BoxliteError::Database(error.to_string()))
+        })
+        .transpose()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn memory_resize(
+        &self,
+        box_id: &str,
+    ) -> BoxliteResult<Option<crate::litebox::state::MemoryResizeState>> {
+        let body: Option<String> = self.db.try_operation(|conn| {
+            conn.query_row(
+                "SELECT json_extract(json, '$.memory_resize') FROM box_state WHERE id = ?1",
+                [box_id],
+                |row| row.get(0),
+            )
+        })?;
+        Self::parse_memory_resize(body)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn memory_resize_for_startup(
+        &self,
+        box_id: &str,
+    ) -> BoxliteResult<Option<crate::litebox::state::MemoryResizeState>> {
+        let conn = db_err!(self.memory_resize_startup_connection())?;
+        let body: Option<String> = db_err!(conn.query_row(
+            "SELECT json_extract(json, '$.memory_resize') FROM box_state WHERE id = ?1",
+            [box_id],
+            |row| row.get(0),
+        ))?;
+        Self::parse_memory_resize(body)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_memory_resize(
+        &self,
+        box_id: &str,
+        state: crate::litebox::state::MemoryResizeState,
+    ) -> BoxliteResult<()> {
+        let body = serde_json::to_string(&state)
+            .map_err(|error| BoxliteError::Database(error.to_string()))?;
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json = json_set(json, '$.memory_resize', json(?1)) WHERE id = ?2",
+                params![body, box_id],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_memory_resize_for_startup(
+        &self,
+        box_id: &str,
+        state: crate::litebox::state::MemoryResizeState,
+    ) -> BoxliteResult<()> {
+        let body = serde_json::to_string(&state)
+            .map_err(|error| BoxliteError::Database(error.to_string()))?;
+        let conn = db_err!(self.memory_resize_startup_connection())?;
+        let changed = db_err!(conn.execute(
+            "UPDATE box_state SET json = json_set(json, '$.memory_resize', json(?1)) WHERE id = ?2",
+            params![body, box_id],
+        ))?;
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.into()));
+        }
+        Ok(())
+    }
     /// Save a completed resize target in box state.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn update_disk_size(&self, box_id: &str, disk_size_gb: u64) -> BoxliteResult<()> {
@@ -1519,5 +1607,109 @@ mod tests {
             "legacy-box",
             "01HJK",
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn memory_resize_round_trips_preserves_across_state_updates_and_rejects_missing_or_corrupt() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let mut state = BoxState::new();
+        store.save(&config, &state).unwrap();
+
+        assert!(store.memory_resize(TEST_ID_1).unwrap().is_none());
+
+        let resize_state = crate::litebox::state::MemoryResizeState {
+            shim: crate::util::PidRecord {
+                pid: 4242,
+                start_time: Some(99),
+            },
+            baseline_bytes: 500 << 20,
+            completed_mib: 768,
+            pending_mib: Some(1024),
+        };
+        let assert_matches = |loaded: crate::litebox::state::MemoryResizeState| {
+            assert_eq!(loaded.shim, resize_state.shim);
+            assert_eq!(loaded.baseline_bytes, resize_state.baseline_bytes);
+            assert_eq!(loaded.completed_mib, resize_state.completed_mib);
+            assert_eq!(loaded.pending_mib, resize_state.pending_mib);
+        };
+        store.update_memory_resize(TEST_ID_1, resize_state).unwrap();
+        assert_matches(store.memory_resize(TEST_ID_1).unwrap().unwrap());
+
+        state.set_status(BoxStatus::Running);
+        store.update_state(TEST_ID_1, &state).unwrap();
+        assert_matches(store.memory_resize(TEST_ID_1).unwrap().unwrap());
+
+        assert!(matches!(
+            store.update_memory_resize("missing-box", resize_state),
+            Err(BoxliteError::NotFound(_))
+        ));
+
+        store
+            .db
+            .conn()
+            .execute(
+                "UPDATE box_state SET json = json_set(json, '$.memory_resize', json('{\"bad\":1}')) WHERE id = ?1",
+                [TEST_ID_1],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.memory_resize(TEST_ID_1),
+            Err(BoxliteError::Database(_))
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn memory_resize_startup_uses_separate_connection_while_shared_conn_is_held() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let state = BoxState::new();
+        store.save(&config, &state).unwrap();
+
+        let resize_state = crate::litebox::state::MemoryResizeState {
+            shim: crate::util::PidRecord {
+                pid: 5151,
+                start_time: Some(77),
+            },
+            baseline_bytes: 500 << 20,
+            completed_mib: 1024,
+            pending_mib: None,
+        };
+
+        // Hold the shared in-process connection mutex (simulating a concurrent list_info()).
+        let _held = store.db.conn();
+
+        // Online resize paths still fail fast when the shared connection is busy.
+        assert!(matches!(
+            store.memory_resize(TEST_ID_1),
+            Err(BoxliteError::Database(ref msg)) if msg.contains("busy")
+        ));
+        assert!(matches!(
+            store.update_memory_resize(TEST_ID_1, resize_state),
+            Err(BoxliteError::Database(ref msg)) if msg.contains("busy")
+        ));
+
+        // Startup paths bypass the shared mutex via a separate connection and succeed.
+        assert!(
+            store
+                .memory_resize_for_startup(TEST_ID_1)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .update_memory_resize_for_startup(TEST_ID_1, resize_state)
+            .unwrap();
+        let loaded = store.memory_resize_for_startup(TEST_ID_1).unwrap().unwrap();
+        assert_eq!(loaded.shim, resize_state.shim);
+        assert_eq!(loaded.baseline_bytes, resize_state.baseline_bytes);
+        assert_eq!(loaded.completed_mib, resize_state.completed_mib);
+        assert_eq!(loaded.pending_mib, resize_state.pending_mib);
+
+        assert!(matches!(
+            store.update_memory_resize_for_startup("missing-box", resize_state),
+            Err(BoxliteError::NotFound(_))
+        ));
     }
 }
