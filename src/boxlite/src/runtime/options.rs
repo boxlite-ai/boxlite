@@ -1939,7 +1939,10 @@ pub struct SnapshotOptions {}
 /// Options for exporting a box archive. The default exports disks only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportOptions {
-    /// Request a full checkpoint including VM memory. Currently unsupported.
+    /// Include live VM memory and device state (full checkpoint archive, `format: "full"`).
+    ///
+    /// Targets the `native` engine on Linux x86_64 (KVM) without nested virtualization.
+    /// Remains fail-closed until native engine checkpoint wiring is enabled.
     pub include_memory: bool,
 }
 

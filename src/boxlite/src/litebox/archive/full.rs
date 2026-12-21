@@ -164,7 +164,6 @@ impl FullCheckpointManifest {
 }
 
 /// Build a zstd-compressed `.boxlite` archive carrying a full memory/device checkpoint (`format: "full"`).
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) fn build_full_archive(
     output_path: &Path,
     manifest: &FullCheckpointManifest,

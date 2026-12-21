@@ -16,7 +16,6 @@ use crate::vmm::vmm_socket::ControlError;
 use crate::vmm::{CheckpointFiles, CheckpointTarget, InstanceSpec};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const CHECKPOINT_CAPTURE_DIRNAME: &str = "checkpoint";
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -25,12 +24,10 @@ const TEMP_CAPTURE_DIRNAME: &str = ".checkpoint.tmp";
 #[cfg_attr(not(test), allow(dead_code))]
 const OLD_CAPTURE_DIRNAME: &str = ".checkpoint.old";
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn checkpoint_capture_dir(box_tmp_dir: &Path) -> PathBuf {
     box_tmp_dir.join(CHECKPOINT_CAPTURE_DIRNAME)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn checkpoint_capture_files(box_tmp_dir: &Path) -> CheckpointFiles {
     CheckpointFiles::in_dir(checkpoint_capture_dir(box_tmp_dir))
 }
@@ -44,14 +41,9 @@ pub(crate) struct VmmRuntimePaths {
         allow(dead_code)
     )]
     pub(crate) vmm_socket_path: PathBuf,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) box_tmp_dir: PathBuf,
 }
 
-#[cfg_attr(
-    not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
-    allow(dead_code)
-)]
 pub(crate) fn resolve_vmm_paths(spec: &InstanceSpec) -> BoxliteResult<VmmRuntimePaths> {
     let box_dir = spec
         .exit_file
@@ -196,7 +188,6 @@ fn reject_symlink(path: &Path) -> Result<(), ControlError> {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(test), allow(dead_code))]
 fn path_to_cstring(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
@@ -251,7 +242,6 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn clear_errno() {
     #[cfg(target_os = "linux")]
     // SAFETY: __errno_location returns the current thread's errno slot.
@@ -265,8 +255,7 @@ fn clear_errno() {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn remove_capture_dir_ignore_not_found(dir: &Path) -> io::Result<()> {
+pub(crate) fn remove_capture_dir_ignore_not_found(dir: &Path) -> io::Result<()> {
     let file = match File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -280,7 +269,6 @@ fn remove_capture_dir_ignore_not_found(dir: &Path) -> io::Result<()> {
     remove_empty_dir(dir)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn remove_dir_contents_owned(fd: std::os::fd::RawFd) -> io::Result<()> {
     // SAFETY: caller transfers ownership of an open directory fd to fdopendir.
     let dirp = unsafe { libc::fdopendir(fd) };
@@ -382,7 +370,6 @@ fn remove_dir_contents_owned(fd: std::os::fd::RawFd) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(test), allow(dead_code))]
 fn remove_empty_dir(dir: &Path) -> io::Result<()> {
     let c_path = path_to_cstring(dir)?;
     // SAFETY: c_path is a valid NUL-terminated C string.
@@ -400,7 +387,6 @@ fn remove_empty_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-#[cfg_attr(not(test), allow(dead_code))]
 fn remove_empty_dir(dir: &Path) -> io::Result<()> {
     match fs::remove_dir(dir) {
         Ok(()) => Ok(()),
