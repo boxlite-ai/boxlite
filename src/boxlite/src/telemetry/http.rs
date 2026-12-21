@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use reqwest::{Client, StatusCode, header};
+use reqwest::{Client, StatusCode, Url, header};
 use serde::Deserialize;
 
 use super::queue::Outcome;
@@ -33,15 +33,14 @@ fn receipt(body: &[u8], count: usize) -> Outcome {
 
 pub(super) fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
-        .https_only(true)
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
 }
 
-pub(super) async fn post(client: Client, body: Vec<u8>, count: usize) -> Outcome {
+pub(super) async fn post(client: Client, endpoint: Url, body: Vec<u8>, count: usize) -> Outcome {
     let Ok(mut response) = client
-        .post(ENDPOINT)
+        .post(endpoint)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()

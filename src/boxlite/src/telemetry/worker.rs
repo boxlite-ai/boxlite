@@ -1,17 +1,17 @@
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::future::BoxFuture;
+use reqwest::Url;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    CHANNEL_SIZE, Input, PROCESS, Sdk,
+    CHANNEL_SIZE, Input, PROCESS, Sdk, config,
     event::Context,
-    http, preference,
+    http,
     queue::{Batch, Changes, Outcome, Pending, Queue},
 };
 
@@ -26,7 +26,7 @@ pub(super) struct Control {
 
 pub(super) struct Worker {
     pub control: Arc<Control>,
-    pub home: PathBuf,
+    pub source: config::Source,
     pub sdk: Sdk,
     pub installation: Option<Uuid>,
     pub queue: Queue,
@@ -47,10 +47,12 @@ impl Worker {
         runtime.shutdown_background();
     }
 
-    fn refresh_home(&self) -> bool {
-        let enabled = preference(&self.home).is_ok_and(|value| value.unwrap_or(true));
-        self.control.enabled.store(enabled, Ordering::Release);
-        enabled
+    fn refresh_home(&self) -> Option<Url> {
+        let endpoint = self.source.active_endpoint();
+        self.control
+            .enabled
+            .store(endpoint.is_some(), Ordering::Release);
+        endpoint
     }
 
     fn collect(
@@ -62,21 +64,24 @@ impl Worker {
     ) {
         // The operation thread uses a cached preference. Recheck before storing
         // anything, including while a previous batch is waiting for a response.
-        let allowed = self.refresh_home();
+        let endpoint = self.refresh_home();
         for message in input.drain(..) {
             match message {
                 Input::Forget => changes.forget = true,
-                Input::Event(event) if allowed => {
+                Input::Event(event) => {
+                    let Some(endpoint) = &endpoint else { continue };
                     let source = context.get_or_insert_with(|| {
                         Context::current(
                             *self.installation.get_or_insert_with(Uuid::new_v4),
                             self.sdk,
                         )
                     });
-                    self.queue
-                        .push(Pending::new(source.clone(), event), in_flight, changes);
+                    self.queue.push(
+                        Pending::new(source.clone(), event, endpoint.as_str()),
+                        in_flight,
+                        changes,
+                    );
                 }
-                Input::Event(_) => {}
             }
         }
     }
@@ -95,7 +100,7 @@ impl Worker {
         }
     }
 
-    fn take_ready(&mut self, wake: &mut Instant, changes: &mut Changes) -> Option<Batch> {
+    fn take_ready(&mut self, wake: &mut Instant, changes: &mut Changes) -> Option<(Url, Batch)> {
         if self.queue.ready.is_empty() || !*PROCESS.borrow() {
             return None;
         }
@@ -111,19 +116,18 @@ impl Worker {
             *wake = (*wake).min(Instant::now() + remaining);
             return None;
         }
-        if !self.refresh_home() {
-            return None;
-        }
+        let endpoint = self.refresh_home()?;
         self.queue.expire(now, changes);
-        self.queue.take_batch(changes)
+        let batch = self.queue.take_batch(endpoint.as_str(), changes)?;
+        Some((endpoint, batch))
     }
 
-    fn send(&mut self, body: Vec<u8>, count: usize) -> BoxFuture<'static, Outcome> {
+    fn send(&mut self, endpoint: Url, body: Vec<u8>, count: usize) -> BoxFuture<'static, Outcome> {
         if self.client.is_none() {
             self.client = http::client_builder().build().ok();
         }
         match &self.client {
-            Some(client) => Box::pin(http::post(client.clone(), body, count)),
+            Some(client) => Box::pin(http::post(client.clone(), endpoint, body, count)),
             None => Box::pin(std::future::ready(Outcome::Retry(None))),
         }
     }
@@ -167,9 +171,9 @@ impl Worker {
             };
             // Dispatch disk work before TLS setup. Neither task needs the other's result.
             self.persist(&mut changes);
-            if let Some(batch) = batch {
+            if let Some((endpoint, batch)) = batch {
                 in_flight = batch.entries;
-                request = Some(self.send(batch.body, in_flight.len()));
+                request = Some(self.send(endpoint, batch.body, in_flight.len()));
             }
             if closing && request.is_none() {
                 return;

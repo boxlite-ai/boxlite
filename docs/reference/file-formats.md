@@ -59,7 +59,9 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 
 [Local usage reporting](../concepts/telemetry.md) uses a separate database. The CLI creates
 `telemetry.json` when you save a preference with `boxlite telemetry enable` or
-`boxlite telemetry disable`. SDK switches only affect the calling process.
+`boxlite telemetry disable`. Its optional `endpoint` field sets a full HTTP or HTTPS receiver URL
+for this home. The default uses HTTPS. HTTP sends events in cleartext.
+`BOXLITE_TELEMETRY_URL` takes precedence. SDK switches only affect the calling process.
 
 Named volumes keep resource identity outside `_data`, so guest writes cannot alter their own id or
 creation metadata. Box configuration stores only the canonical volume id and mount declaration, not

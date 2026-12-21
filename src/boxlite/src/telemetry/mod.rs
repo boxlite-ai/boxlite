@@ -1,12 +1,13 @@
 //! Local Box telemetry. Only the native runtime owns a collector.
 //!
 //! ```text
-//! operation -> bounded channel -> sender -> HTTPS
+//! operation -> bounded channel -> sender -> HTTP or HTTPS
 //!                                  |  ^
 //!                              changes| replay at startup
 //!                                  v  |
 //!                               SQLite
 //! ```
+mod config;
 mod event;
 mod http;
 mod queue;
@@ -19,7 +20,6 @@ pub(crate) mod receiver;
 #[cfg(test)]
 mod tests;
 
-use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak, mpsc};
@@ -31,6 +31,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::BoxID;
+pub use config::{Settings, preference, set_preference, settings};
 use event::Event;
 pub(crate) use event::{Kind, Trigger};
 pub use http::ENDPOINT;
@@ -63,29 +64,6 @@ pub enum Sdk {
     Go,
     C,
     Unknown,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Preference {
-    enabled: bool,
-}
-
-/// None means the user has never set a preference for this home.
-pub fn preference(home: &Path) -> io::Result<Option<bool>> {
-    match std::fs::read(home.join("telemetry.json")) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice::<Preference>(&bytes)?.enabled)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Atomic replacement lets a serving runtime read the setting without its home lock.
-pub fn set_preference(home: &Path, enabled: bool) -> io::Result<()> {
-    std::fs::create_dir_all(home)?;
-    let file = tempfile::NamedTempFile::new_in(home)?;
-    serde_json::to_writer(&file, &Preference { enabled })?;
-    file.persist(home.join("telemetry.json"))?;
-    Ok(())
 }
 
 /// An offline example independent of the current home and host.
@@ -132,20 +110,19 @@ pub(crate) struct Telemetry(Option<Arc<Collector>>);
 
 impl Telemetry {
     pub(crate) fn new(home: &Path, sdk: Sdk) -> Self {
-        Self::connect(home, sdk, None)
+        Self::connect(config::Source::new(home), sdk, None)
     }
 
-    fn connect(home: &Path, sdk: Sdk, client: Option<reqwest::Client>) -> Self {
-        let stored = store::load(home).unwrap_or_else(|_| {
+    fn connect(source: config::Source, sdk: Sdk, client: Option<reqwest::Client>) -> Self {
+        let stored = store::load(&source.home).unwrap_or_else(|_| {
             tracing::debug!("Telemetry storage unavailable");
             store::Stored::default()
         });
         let references = Arc::new(Mutex::new(stored.refs));
         let control = Arc::new(Control::default());
-        control.enabled.store(
-            preference(home).is_ok_and(|v| v.unwrap_or(true)),
-            Ordering::Release,
-        );
+        control
+            .enabled
+            .store(source.active_endpoint().is_some(), Ordering::Release);
         let (tx, input) = tokio::sync::mpsc::channel(CHANNEL_SIZE);
         let (storage, writes) = mpsc::sync_channel(CHANNEL_SIZE);
         // The receiver disconnects when BOTH threads finish. Shutdown never joins
@@ -154,7 +131,7 @@ impl Telemetry {
         let writer_done = done.clone();
         let refs = references.clone();
         let deadline = control.deadline.clone();
-        let path = home.to_owned();
+        let path = source.home.clone();
         let _ = std::thread::Builder::new()
             .name("boxlite-telemetry-db".into())
             .spawn(move || {
@@ -163,7 +140,7 @@ impl Telemetry {
             });
         let worker = worker::Worker {
             control: control.clone(),
-            home: home.to_owned(),
+            source,
             sdk,
             installation: stored.installation,
             queue: stored.queue,

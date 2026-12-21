@@ -1,12 +1,13 @@
-//! Real HTTPS with a per-test certificate and loopback DNS override.
+//! Loopback HTTP and HTTPS with a per-test certificate and DNS override.
 use super::*;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 const HOST: &str = "opensource.telemetry.boxlite.ai";
+pub(super) const CUSTOM_HOST: &str = "reports.example.org";
 const LIMIT: Duration = Duration::from_secs(4);
 
 pub(crate) struct Receiver {
@@ -18,7 +19,8 @@ pub(crate) struct Receiver {
 impl Receiver {
     pub async fn bind() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cert = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
+        let cert =
+            rcgen::generate_simple_self_signed(vec![HOST.into(), CUSTOM_HOST.into()]).unwrap();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -31,6 +33,7 @@ impl Receiver {
         let client = http::client_builder()
             .no_proxy()
             .resolve(HOST, listener.local_addr().unwrap())
+            .resolve(CUSTOM_HOST, listener.local_addr().unwrap())
             .add_root_certificate(reqwest::Certificate::from_der(cert.cert.der()).unwrap())
             .build()
             .unwrap();
@@ -42,24 +45,53 @@ impl Receiver {
     }
 
     pub fn start(&self, home: &Path, sdk: Sdk) -> Telemetry {
-        Telemetry::connect(home, sdk, Some(self.client.clone()))
+        // A developer's shell must not redirect test traffic off loopback.
+        let source = config::Source {
+            home: home.into(),
+            env_url: None,
+        };
+        Telemetry::connect(source, sdk, Some(self.client.clone()))
     }
 
     pub async fn next(&self) -> Request {
-        timeout(LIMIT, self.read())
-            .await
-            .expect("no telemetry request")
+        self.next_at(HOST, "/v1/events").await
     }
 
-    async fn read(&self) -> Request {
-        let (stream, _) = self.listener.accept().await.unwrap();
-        let mut stream = BufReader::new(self.accept.accept(stream).await.unwrap());
+    pub(super) fn custom_authority(&self) -> String {
+        let port = self.listener.local_addr().unwrap().port();
+        format!("{CUSTOM_HOST}:{port}")
+    }
+
+    pub async fn next_at(&self, host: &str, path: &str) -> Request {
+        timeout(LIMIT, async {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            Self::read(self.accept.accept(stream).await.unwrap(), host, path).await
+        })
+        .await
+        .expect("no HTTPS telemetry request")
+    }
+
+    pub(super) async fn next_http_at(&self, host: &str, path: &str) -> Request<TcpStream> {
+        timeout(LIMIT, async {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            Self::read(stream, host, path).await
+        })
+        .await
+        .expect("no HTTP telemetry request")
+    }
+
+    async fn read<S: AsyncRead + Unpin>(stream: S, host: &str, path: &str) -> Request<S> {
+        let mut stream = BufReader::new(stream);
         let mut headers = String::new();
         while !headers.ends_with("\r\n\r\n") {
             assert!(stream.read_line(&mut headers).await.unwrap() > 0);
         }
+        assert_eq!(
+            headers.lines().next().unwrap(),
+            format!("POST {path} HTTP/1.1")
+        );
         let headers = headers.to_ascii_lowercase();
-        assert!(headers.starts_with("post /v1/events http/1.1\r\n"));
+        assert!(headers.contains(&format!("\r\nhost: {host}\r\n")));
         assert!(headers.contains("content-type: application/json"));
         assert!(!headers.contains("authorization:"));
         let length = headers
@@ -86,12 +118,12 @@ impl Receiver {
     }
 }
 
-pub(crate) struct Request {
+pub(crate) struct Request<S = TlsStream<TcpStream>> {
     pub body: Value,
-    stream: TlsStream<TcpStream>,
+    stream: S,
 }
 
-impl Request {
+impl<S: AsyncWrite + Unpin> Request<S> {
     pub async fn reply(mut self, status: u16, fields: &str, body: &str) {
         let response = format!(
             "HTTP/1.1 {status} Test\r\n{fields}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",

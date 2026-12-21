@@ -9,6 +9,7 @@ fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_boxlite"));
     command
         .env("BOXLITE_HOME", home)
+        .env_remove("BOXLITE_TELEMETRY_URL")
         .env("BOXLITE_REST_URL", "http://127.0.0.1:1")
         .arg("telemetry");
     command
@@ -23,7 +24,10 @@ fn telemetry_setting_is_per_home_and_survives_new_processes() {
         .arg("status")
         .assert()
         .success()
-        .stdout(contains("enabled (default)"));
+        .stdout(contains("enabled (default)"))
+        .stdout(contains(
+            "https://opensource.telemetry.boxlite.ai/v1/events (default)",
+        ));
     assert!(!home.exists());
     for _ in 0..2 {
         cli(&other)
@@ -54,6 +58,96 @@ fn telemetry_setting_is_per_home_and_survives_new_processes() {
         .success()
         .stdout(contains("enabled (user setting)"));
     assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+}
+
+#[test]
+fn telemetry_url_override_never_replaces_the_saved_destination_or_enables_reporting() {
+    let secure = "https://reports.example.org:8443/team/events";
+    let local = "http://127.0.0.1:4318/v1/events";
+    check_url_override(secure, "https://staging.example.org/ingest");
+    check_url_override(secure, local);
+    check_url_override(local, secure);
+}
+
+fn check_url_override(saved: &str, override_url: &str) {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let file = home.join("telemetry.json");
+    fs::write(&file, serde_json::json!({"endpoint": saved}).to_string()).unwrap();
+    cli(home)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("enabled (default)"))
+        .stdout(contains(format!("{saved} (telemetry.json)")));
+    for (action, enabled) in [("disable", false), ("enable", true)] {
+        cli(home)
+            .env("BOXLITE_TELEMETRY_URL", override_url)
+            .arg(action)
+            .assert()
+            .success();
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({"enabled": enabled, "endpoint": saved})
+        );
+        let state = if enabled { "enabled" } else { "disabled" };
+        cli(home)
+            .env("BOXLITE_TELEMETRY_URL", override_url)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(contains(format!("Telemetry: {state} (user setting)")))
+            .stdout(contains(format!("{override_url} (BOXLITE_TELEMETRY_URL)")));
+        cli(home)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(contains(format!("{saved} (telemetry.json)")));
+    }
+}
+
+#[test]
+fn telemetry_invalid_destination_does_not_fall_back_or_print_credentials() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let file = home.join("telemetry.json");
+    fs::write(&file, r#"{"enabled":true,"endpoint":"ftp://test.invalid"}"#).unwrap();
+    cli(home)
+        .arg("status")
+        .assert()
+        .failure()
+        .stderr(contains("telemetry.json"));
+    cli(home)
+        .env("BOXLITE_TELEMETRY_URL", "https://test.invalid/events")
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("https://test.invalid/events"));
+    fs::write(
+        &file,
+        r#"{"enabled":true,"endpoint":"https://local.example.org/events"}"#,
+    )
+    .unwrap();
+    for value in [
+        "",
+        "bad-url",
+        "ftp://test.invalid",
+        "http:test.invalid",
+        "http://user:private@test.invalid/events",
+        "https://user:private@test.invalid/events",
+    ] {
+        let result = cli(home)
+            .env("BOXLITE_TELEMETRY_URL", value)
+            .arg("status")
+            .assert()
+            .failure()
+            .stderr(contains("BOXLITE_TELEMETRY_URL"));
+        let output = result.get_output();
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("private"));
+        }
+    }
 }
 
 #[test]
