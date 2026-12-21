@@ -410,6 +410,48 @@ func TestMigrationDiscardWaitsForPhysicalCleanup(t *testing.T) {
 	}
 }
 
+func TestMigrationDiscardStopsAtAnUnverifiedDisk(t *testing.T) {
+	const id = "captured"
+	for _, failure := range []string{"delete", "unreadable directory", "still registered"} {
+		t.Run(failure, func(t *testing.T) {
+			var deletes atomic.Int32
+			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodDelete {
+					deletes.Add(1)
+					if failure == "delete" {
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"error":{"code":"invalid_state","message":"disk busy"}}`)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				_, _ = io.WriteString(w, checkpointWireBox(id, "target", "stopped", "app"))
+			})
+			root := filepath.Join(client.homeDir, "boxes")
+			disk := filepath.Join(root, id, "disk.qcow2")
+			if failure == "unreadable directory" {
+				// A regular file in place of the root makes Lstat fail even as root.
+				disk = root
+			}
+			if err := os.MkdirAll(filepath.Dir(disk), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(disk, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := client.DiscardMigrationSource(t.Context(), "target", id)
+			if err == nil || deletes.Load() != 1 {
+				t.Fatalf("unverified cleanup: deletes=%d err=%v", deletes.Load(), err)
+			}
+			if data, err := os.ReadFile(disk); err != nil || string(data) != "keep" {
+				t.Fatalf("cleanup changed unverified data: %q %v", data, err)
+			}
+		})
+	}
+}
+
 func TestMigrationDiscardNeverDeletesAReusedName(t *testing.T) {
 	var removed atomic.Bool
 	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
