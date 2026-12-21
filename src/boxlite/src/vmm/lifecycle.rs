@@ -84,7 +84,6 @@ impl Drop for Controls {
 enum State {
     #[default]
     Waiting,
-    PendingStop,
     Ready {
         control: Arc<dyn VmControl>,
         listener: Option<ControlListener>,
@@ -96,7 +95,10 @@ enum State {
 pub(crate) struct StopHandle(Arc<Mutex<State>>);
 
 impl StopHandle {
-    // A terminating signal thread cannot wait for a pending request to be replayed.
+    /// Stops the VM when its control is registered and reports whether it was.
+    ///
+    /// A signal thread that cannot stop the VM keeps its own fallback instead
+    /// of waiting for a control that may never come.
     pub(crate) fn stop_if_ready(&self) -> VmmResult<bool> {
         let control = match &*self.0.lock() {
             State::Ready { control, .. } => control.clone(),
@@ -104,18 +106,6 @@ impl StopHandle {
         };
         control.stop()?;
         Ok(true)
-    }
-
-    pub(crate) fn stop(&self) -> VmmResult<()> {
-        let control = match &mut *self.0.lock() {
-            state @ (State::Waiting | State::PendingStop) => {
-                *state = State::PendingStop;
-                return Ok(());
-            }
-            State::Ready { control, .. } => control.clone(),
-            State::Exited => return Err(VmmError::Unavailable(io::ErrorKind::NotConnected.into())),
-        };
-        control.stop()
     }
 }
 
@@ -126,20 +116,15 @@ impl Controls {
         socket: &Path,
         kind: VmmKind,
     ) -> VmmResult<()> {
-        let pending = {
+        {
             let mut state = shared.lock();
             if matches!(*state, State::Exited) {
                 return Err(VmmError::Unavailable(io::ErrorKind::NotConnected.into()));
             }
-            let pending = matches!(*state, State::PendingStop);
             *state = State::Ready {
-                control: control.clone(),
+                control,
                 listener: None,
             };
-            pending
-        };
-        if pending {
-            control.stop()?;
         }
         let state = Arc::downgrade(shared);
         let server = serve_control(socket, kind, move || match &*state.upgrade()?.lock() {

@@ -2,6 +2,45 @@
 use super::*;
 
 #[tokio::test]
+async fn live_turn_ignores_interrupted_history_until_completion() {
+    let (client, mut socket) = pair().await;
+    let session = Session::new(
+        client,
+        json!({"thread":{"id":THREAD}}),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let mut events = session.client.subscribe().unwrap();
+    session.client.started("live");
+    for expected in [AgentTurnStatus::Running, AgentTurnStatus::Cancelled] {
+        let history = async {
+            let read = receive(&mut socket, "thread/read").await;
+            write(
+                &mut socket,
+                json!({"id":read["id"],"result":{"thread":{"id":THREAD,
+                "turns":[{"id":"live","status":"interrupted","items":[]}]}}}),
+            )
+            .await;
+        };
+        let (state, ()) = tokio::join!(session.turn("live"), history);
+        let state = state.unwrap();
+        assert_eq!(state.status, expected);
+        assert_eq!(state.result.is_none(), expected == AgentTurnStatus::Running);
+        if expected == AgentTurnStatus::Running {
+            assert_eq!(session.client.active().as_deref(), Some("live"));
+            write(
+                &mut socket,
+                json!({"method":"turn/completed","params":{
+                "threadId":THREAD,"turn":{"id":"live","status":"interrupted"}}}),
+            )
+            .await;
+            assert_eq!(events.recv().await.unwrap().kind, "turn/completed");
+        }
+    }
+}
+
+#[tokio::test]
 async fn saturated_reads_release_capacity_when_callers_cancel() {
     let (client, mut socket) = pair().await;
     let read = || {

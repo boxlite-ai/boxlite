@@ -29,6 +29,9 @@ fn handle_control_op(
     op: ControlOp,
     _file: Option<File>,
 ) -> ControlResponse {
+    if !op.supported_by(caps) {
+        return Err(ControlError::Unsupported("device control".into()));
+    }
     match op {
         ControlOp::Vm { command } => match command {
             VmCommand::Pause => vm
@@ -39,7 +42,7 @@ fn handle_control_op(
             VmCommand::Save => Err(VmmError::Unsupported("save_checkpoint")),
         }
         .map_err(control_error),
-        ControlOp::ResizeDisk { block_id, bytes } if caps.disk_resize => vm
+        ControlOp::ResizeDisk { block_id, bytes } => vm
             .resize_disk(&block_id, bytes, ENGINE_TIMEOUT)
             .map(ControlReply::DiskSize)
             .map_err(|error| match error {
@@ -54,8 +57,52 @@ fn handle_control_op(
                 other => control_error(other),
             }),
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-        op if caps.hot_mounts => mount(vm, op, _file),
-        _ => Err(ControlError::Unsupported("device control".into())),
+        op => mount(vm, op, _file),
+    }
+}
+
+#[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn dispatch_checks_each_device_before_calling_the_engine() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Devices(AtomicUsize);
+    impl VmControl for Devices {
+        fn resize_disk(&self, _: &str, bytes: u64, _: Duration) -> crate::vmm::VmmResult<u64> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(bytes)
+        }
+        fn list_mounts(&self) -> crate::vmm::VmmResult<Vec<crate::vmm::ControlMount>> {
+            self.0.fetch_add(2, Ordering::Relaxed);
+            Ok(Vec::new())
+        }
+    }
+    for (disk_resize, hot_mounts) in [(false, false), (true, false), (false, true), (true, true)] {
+        let vm = Devices(AtomicUsize::new(0));
+        let caps = EngineCapabilities {
+            disk_resize,
+            hot_mounts,
+            ..Default::default()
+        };
+        let disk = ControlOp::ResizeDisk {
+            block_id: "vda".into(),
+            bytes: 4096,
+        };
+        let resize = handle_control_op(&vm, &caps, disk, None);
+        let list = handle_control_op(&vm, &caps, ControlOp::ListMounts, None);
+        if disk_resize {
+            assert!(matches!(resize, Ok(ControlReply::DiskSize(4096))));
+        } else {
+            assert!(matches!(resize, Err(ControlError::Unsupported(_))));
+        }
+        if hot_mounts {
+            assert!(matches!(list, Ok(ControlReply::Mounts(_))));
+        } else {
+            assert!(matches!(list, Err(ControlError::Unsupported(_))));
+        }
+        assert_eq!(
+            vm.0.load(Ordering::Relaxed),
+            disk_resize as usize + 2 * hot_mounts as usize
+        );
     }
 }
 

@@ -100,6 +100,7 @@ for (const intent of ['preview', 'up']) {
         run: args => run({ ...args, cwd: infra, environment, log: line => logs.push(line), checkLogin: async () => 0,
           targetWith: async ({ config, scope }) => gcpTarget({ config, scope, backend,
             identity: { assertUsableFor: async () => {}, childEnvironment: async () => ({ env: {} }) },
+            stageAgents: () => true,
             stateBucket: async () => 'fixture', createStackWith: async input => ({
               exportStack: async () => ({ deployment: { resources: [] } }),
               setAllConfig: async () => {},

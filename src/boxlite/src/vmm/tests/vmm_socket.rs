@@ -880,6 +880,7 @@ fn truncated_ancillary_fds_are_rejected_without_out_of_bounds_read() {
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 mod mounts {
     use super::*;
+    use crate::vmm::MountRegistration;
     use crate::vmm::controller::mount_control::{MountControlClient, MountRequestId, Registry};
     use boxlite_vmm::AggregateFs;
     use std::os::fd::AsRawFd;
@@ -889,6 +890,48 @@ mod mounts {
     const TIMEOUT: Duration = Duration::from_secs(5);
     const REQUEST_ID: MountRequestId = [7; 16];
 
+    /// Delivers one mount operation to the registry, as the native engine does.
+    fn deliver(
+        registry: &mut Registry,
+        tag: &str,
+        op: ControlOp,
+        directory: Option<File>,
+    ) -> ControlResponse {
+        let reply = match op {
+            ControlOp::RegisterMount {
+                source,
+                target,
+                read_only,
+                request_id,
+            } => match directory {
+                Some(directory) => registry
+                    .register(
+                        tag,
+                        MountRegistration {
+                            source,
+                            target,
+                            read_only,
+                            request_id,
+                        },
+                        directory,
+                    )
+                    .map(ControlReply::MountRegistered),
+                None => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            },
+            ControlOp::FindRegisteredMount { request_id } => Ok(ControlReply::RegisteredMount(
+                registry.find_registered(request_id),
+            )),
+            ControlOp::ListMounts => Ok(ControlReply::Mounts(registry.list())),
+            ControlOp::RemoveMount { export } => registry
+                .remove(tag, &export)
+                .map(|_| ControlReply::MountUpdated),
+            ControlOp::ResizeDisk { .. } | ControlOp::Vm { .. } => {
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            }
+        };
+        reply.map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
+    }
+
     fn fixture() -> (tempfile::TempDir, Arc<AggregateFs>, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vmm.sock");
@@ -897,9 +940,7 @@ mod mounts {
         boxlite_vmm::insert_aggregate(&tag, fs.clone());
         let mut registry = Registry::default();
         serve(&path, move |op, directory| {
-            registry
-                .request(&tag, op, directory)
-                .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
+            deliver(&mut registry, &tag, op, directory)
         })
         .unwrap();
         (dir, fs, path)
@@ -1046,13 +1087,10 @@ mod mounts {
         let mut dispatches = 0;
         let _ = answer(&runtime(), stream, owner_uid(), &mut |op, directory| {
             dispatches += 1;
-            registry
-                .request(tag, op, directory)
-                .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
+            deliver(&mut registry, tag, op, directory)
         });
-        assert_eq!(
-            registry.request(tag, ControlOp::ListMounts, None).unwrap(),
-            ControlReply::Mounts(vec![]),
+        assert!(
+            registry.list().is_empty(),
             "a descriptor beyond the request body must not publish a mount"
         );
         assert_eq!(dispatches, 0);
@@ -1133,9 +1171,7 @@ mod mounts {
                 owner,
                 move |op, directory| {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    registry
-                        .request(&tag, op, directory)
-                        .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
+                    deliver(&mut registry, &tag, op, directory)
                 },
                 std::thread::sleep,
             )
@@ -1172,62 +1208,4 @@ mod mounts {
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[tokio::test]
-async fn resize_client_validates_replies_and_reports_unsupported_shims() {
-    use boxlite_shared::BoxliteError;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vmm.sock");
-    assert!(matches!(
-        grow_disk(&path, "vda", 4096).await,
-        Err(BoxliteError::Unsupported(_))
-    ));
-    serve(&path, |op, _| match op {
-        ControlOp::ResizeDisk {
-            block_id,
-            bytes: 4096 | 8192,
-        } if block_id == "vda" => Ok(ControlReply::DiskSize(4096)),
-        _ => Err(ControlError::Unsupported("old engine".into())),
-    })
-    .unwrap();
-    grow_disk(&path, "vda", 4096).await.unwrap();
-    assert!(matches!(
-        grow_disk(&path, "vda", 8192).await,
-        Err(BoxliteError::Engine(_))
-    ));
-    assert!(matches!(
-        grow_disk(&path, "vda", 16384).await,
-        Err(BoxliteError::Unsupported(_))
-    ));
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[tokio::test]
-async fn an_http_client_reports_uncertainty_with_a_framed_shim() {
-    use boxlite_shared::BoxliteError;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vmm.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
-    let old_peer = async {
-        use tokio::io::AsyncReadExt;
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let length = stream.read_u32_le().await.unwrap();
-        assert_eq!(length, u32::from_le_bytes(*b"POST"));
-        assert!(length > 4096);
-    };
-    let (reply, ()) = timeout(CLIENT_TIMEOUT, async {
-        tokio::join!(grow_disk(&path, "vda", 4096), old_peer)
-    })
-    .await
-    .unwrap();
-    assert!(matches!(
-        reply,
-        Err(BoxliteError::Engine(message)) if message.contains("completion is unknown")
-            && message.contains("retry the target")
-            && message.contains("matching versions")
-    ));
 }

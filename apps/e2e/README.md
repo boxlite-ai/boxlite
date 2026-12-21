@@ -89,6 +89,14 @@ Run against an API/runner built from this branch with checkpoint storage enabled
 make test:e2e E2E_ARGS=cases/test_checkpoints.py
 ```
 
+The managed local stack provides this storage. `local.py` runs a `fake-gcs-server`
+Compose service (`gcs`, bound to `127.0.0.1:34444` and kept in the `gcs` volume),
+creates its `boxlite-e2e-checkpoints` bucket, and configures the API and runner as a
+deployed stage: `CHECKPOINTS_ENABLED=true`,
+`CHECKPOINT_ARCHIVE_PREFIX=gs://boxlite-e2e-checkpoints/checkpoints/`, and
+`STORAGE_EMULATOR_HOST` pointing at that service. The case then runs real guests
+against emulated object storage.
+
 Use the existing environment/profile authentication described below. The case
 requires `capabilities.checkpoints_enabled=true`; absence fails before creating
 a Box. It uses unique `e2e-` resource names, retains the suite's bounded Box
@@ -256,7 +264,7 @@ a newly available Podman socket never changes the selected engine automatically.
 
 The launcher script tests keep real `/proc` process checks Linux-only and mock process discovery in platform-independent lifecycle tests. Each simulated shim signals readiness before startup cleanup inspects its Linux process identity. Runtime process tests resolve `sleep` through `PATH`, preserving its executable name for multicall coreutils on NixOS; neither `/bin/sleep` nor a renamed sleep applet is required.
 
-Nix is optional: install the same tools with the distro and run the same commands. Host prerequisites remain Docker with Compose v2, `/dev/kvm`, and (for volumes) `/dev/fuse`, `mount-s3` and `user_allow_other` in `/etc/fuse.conf`. The devshell includes `docker-compose`; Ubuntu can use `docker-compose-v2`. The bootstrap instructions below are the legacy Ubuntu system-service path and are no longer used by `make test:e2e:setup`.
+Nix is optional: install the same tools with the distro and run the same commands. Host prerequisites remain Docker with Compose v2, `/dev/kvm`, and (for volumes) `/dev/fuse`, `mount-s3` and `user_allow_other` in `/etc/fuse.conf`. The devshell includes `docker-compose`; Ubuntu can use `docker-compose-v2`. On hosts whose default primary group is not GID 1000, such as NixOS `isNormalUser = true` accounts that use `users` (GID 100), run volume E2E tests with primary GID 1000 so unprivileged libkrun virtio-fs permits guest writes. The bootstrap instructions below are the legacy Ubuntu system-service path and are no longer used by `make test:e2e:setup`.
 
 ## Prereqs
 
@@ -463,6 +471,29 @@ moves to another target during the test is left intact and reported as a failure
 
 ## Filestore volume cases
 
+### Local NFS-Ganesha
+
+Start [standalone NFS](../infra-local/README.md#standalone-nfs) on the Linux
+runner host first. The runner must be able to mount as root. Leave
+`FILESTORE_INSTANCES` empty or unset, then run:
+
+```bash
+FILESTORE_LOCAL_MOCK=true make test:e2e E2E_ARGS='cases/test_filestore.py cases/test_volumes.py -k filestore'
+make test:e2e:down
+```
+
+`-k filestore` selects five lifecycle cases and twenty volume cases, including
+eleven shared with object storage. The mixed-backend case needs the local S3
+service too. Tests verify binary content and numeric ownership across Boxes,
+isolation of same-named files on distinct mounts, read-only mount flags,
+symlink rejection, stopped Box references, and retry after a second mount fails.
+The missing-subpath case first provisions the root with a writable mount, so a
+missing root cannot satisfy the same diagnostic. With the local mock enabled,
+missing Filestore configuration or a different instance fails the test.
+E2E does not stop Ganesha. Release all mounts before stopping it separately.
+
+### Instance selection and coverage
+
 `cases/test_filestore.py` covers **Filestore volumes** — Volume rows whose
 data directory lives on a Filestore NFS instance, created through
 `POST /volumes` with `storageBackend: "performance"` and an optional
@@ -477,14 +508,16 @@ is deployment env with no listing API, so one volume create attempt is the
 only honest probe). The gate's outcome decides the whole file:
 
 - **Configured instance** → the probe box and volume are deleted and
-  four cases run: the unknown-instance refusal is pinned, the happy path
+  five cases run: a reused name must get fresh storage, the unknown-instance refusal is pinned, the happy path
   (write → stop → start → read back) runs on the proven instance, two boxes
   prove data sharing (write in one, read in the other, read again after the
   first is destroyed), and the lifecycle rules are pinned (in-use refusal →
   409, free removal → 204, force re-delete → 204).
-- **No configured instance** → one warning —
-  `GCP FileStore instance=[auto-assignment] not available. Skip
-  test_filestore.py .` — and the entire module skips.
+- **No configured cloud instance**: the module skips with the API refusal.
+- **Filestore disabled in the cloud**: lifecycle and mount cases skip only for
+  the API's Filestore-specific `501 unsupported` response. Other 501 responses
+  and local 501 responses fail. The probe deletes a Box only if it attempted
+  creation, including when the API persisted a Box but returned an error.
 
 An explicitly exported `FILESTORE_E2E_INSTANCE` only pins which name the
 gate probes; a missing or unknown instance skips the module the same way —
@@ -498,7 +531,7 @@ the gate's skip conditions.
 
 All cases skip when the API key cannot attach volumes (403 without
 READ_VOLUMES + WRITE_VOLUMES), like the managed-volume cases. None is marked
-`smoke` because a real GCP instance and mount are deployment dependencies, not
+`smoke` because a working NFS instance and mount are deployment dependencies, not
 unit-test fixtures.
 
 The gate normally omits `instance` and lets the API hash-assign one of its

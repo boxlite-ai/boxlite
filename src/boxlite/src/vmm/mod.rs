@@ -39,13 +39,6 @@ pub mod krun;
     feature = "krun",
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "Native uses its own listener and libkrun takes over the process without a control"
-    )
-)]
 pub(crate) mod lifecycle;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod native;
@@ -116,12 +109,16 @@ pub enum VmmKind {
     Native,
 }
 
-#[allow(
-    dead_code,
-    reason = "used by memory checkpoint capability checks in subsequent PRs"
-)]
 impl VmmKind {
     /// Stable lowercase identifier for checkpoint metadata and diagnostics.
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "krun",
+            all(feature = "native", target_os = "linux", target_arch = "x86_64")
+        )),
+        allow(dead_code, reason = "only the engine lifecycle reads it")
+    )]
     pub(crate) fn as_checkpoint_engine_id(self) -> &'static str {
         match self {
             VmmKind::Libkrun => "libkrun",

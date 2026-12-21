@@ -24,7 +24,8 @@ const auth = vi.hoisted(() => ({
 }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({}) }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => auth }))
-vi.mock('posthog-js/react', () => ({ usePostHog: () => undefined }))
+const posthog = vi.hoisted(() => ({ reset: vi.fn() }))
+vi.mock('posthog-js/react', () => ({ usePostHog: () => posthog }))
 vi.mock('@/hooks/useConfig', () => {
   const config = { apiUrl: '/api' }
   return { useConfig: () => config }
@@ -89,6 +90,8 @@ describe('account exit regression', () => {
     expect(cachedBoxesAtRedirect).toBeUndefined()
     expect(auth.signoutRedirect).toHaveBeenCalledTimes(1)
     expect(auth.signoutRedirect).toHaveBeenCalledWith({ id_token_hint: 'id-token-hint' })
+    // The next sign-in must start anonymous, or PostHog refuses to merge into the new person.
+    expect(posthog.reset).toHaveBeenCalledTimes(1)
   })
   it('does not claim signed out or redirect when local clear fails', async () => {
     auth.removeUser.mockRejectedValue(new Error('storage blocked'))

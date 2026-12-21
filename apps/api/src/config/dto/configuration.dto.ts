@@ -211,6 +211,14 @@ export class ConfigurationDto {
   @IsOptional()
   pylonAppId?: string
 
+  @ApiPropertyOptional({
+    description: 'Google Tag Manager container ID the Console loads for usage analytics',
+    example: 'GTM-XXXXXXX',
+  })
+  @IsString()
+  @IsOptional()
+  googleTagManagerId?: string
+
   @ApiProperty({
     description: 'Proxy template URL',
     example: 'https://{{PORT}}-{{boxId}}.proxy.example.com',
@@ -311,6 +319,9 @@ export class ConfigurationDto {
     }
     if (configService.get('pylonAppId')) {
       this.pylonAppId = configService.get('pylonAppId')
+    }
+    if (configService.get('googleTagManagerId')) {
+      this.googleTagManagerId = configService.get('googleTagManagerId')
     }
     // TODO: announcements
     this.announcements = {}

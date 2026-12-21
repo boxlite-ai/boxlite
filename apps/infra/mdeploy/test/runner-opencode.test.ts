@@ -8,6 +8,8 @@ import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { renderStagedOpenCodePolicy } from '../stack/runner-opencode.ts'
+import { guestFile } from '../stack/guest-tools.ts'
+import { guestFixture } from './guest-tools-fixture.ts'
 
 const installer = fileURLToPath(new URL('../runner-opencode/install-opencode.sh', import.meta.url))
 const license = fileURLToPath(new URL('../runner-opencode/opencode.LICENSE', import.meta.url))
@@ -56,7 +58,7 @@ test('mounted scripts use only the adjacent CLI and keep state in the Box', (t) 
   const f = fixture(t)
   mkdirSync(f.destination)
   for (const name of ['setup.sh', 'common.sh', 'start.sh']) {
-    writeFileSync(join(f.destination, name), readFileSync(new URL(`../runner-opencode/${name}`, import.meta.url)))
+    writeFileSync(join(f.destination, name), guestFile('opencode', name))
   }
   const imageCli = join(f.bin, 'opencode')
   const cli = join(f.destination, 'opencode')
@@ -77,8 +79,9 @@ esac
     })
   assert.equal(run('setup.sh', 'true').stdout, 'remote\n')
   assert.equal(run('setup.sh').stdout, 'stopped\n')
-  assert.equal(run('setup.sh', 'false', '').status, 78)
-  assert.equal(run('setup.sh', 'false', f.bin, f.bin).status, 78)
+  // The account home must be resolved inside the guest, even for an unnamed image.
+  assert.equal(run('setup.sh', 'true', '').stdout, 'remote\n')
+  assert.equal(run('setup.sh', 'true', f.bin, f.bin).stdout, 'remote\n')
   assert.equal(run('start.sh').stdout, 'started\n')
   rmSync(cli)
   for (const name of ['setup.sh', 'start.sh']) {
@@ -123,12 +126,13 @@ for (const [variable, reason] of [
 test('dev host policy retries an unavailable archive and reuses the verified install', requiresTools('sha256sum', 'timeout'), (t) => {
   const f = fixture(t)
   const bucket = 'boxlite-dev-artifacts'
+  const tools = guestFixture(join(f.bin, 'fixtures'))
   const scripts = renderStagedOpenCodePolicy(bucket)
   const current = join(f.destination, 'current')
   const release = join(f.destination, openCode.version, openCode.platform)
   const archiveHash = digest(readFileSync(f.archive))
   const policy = (phase: 'validate' | 'enforce') =>
-    scripts[phase]
+    tools.render(scripts[phase])
       .replaceAll('/opt/boxlite/agents/opencode/', `${f.destination}/`)
       .replaceAll("bash \"$work/install.sh\" '/opt/boxlite/agents/opencode'", `bash "$work/install.sh" '${f.destination}'`)
       .replaceAll(openCode.archiveSha256, archiveHash)
@@ -137,6 +141,7 @@ test('dev host policy retries an unavailable archive and reuses the verified ins
     join(f.bin, 'gcloud'),
     `#!/bin/sh
 [ "$1 $2" = "storage cp" ] || exit 2
+${tools.command}
 [ "$3" = "gs://${bucket}/runner/opencode/${openCode.version}/${archiveHash}.tar.gz" ] || exit 3
 cp -- "$ARCHIVE_FIXTURE" "$4"
 `,
@@ -160,9 +165,9 @@ cp -- "$ARCHIVE_FIXTURE" "$4"
   assert.equal(installed.status, 100, installed.stderr)
   assert.match(installed.stdout, /Installed managed OpenCode/, installed.stderr)
   assert.equal(readlinkSync(current), release)
-  for (const name of ['setup.sh', 'common.sh', 'start.sh']) {
+  for (const name of ['setup.sh', 'common.sh', 'start.sh', 'launch.sh']) {
     const file = join(current, name)
-    const expected = readFileSync(new URL(`../runner-opencode/${name}`, import.meta.url))
+    const expected = guestFile('opencode', name)
     assert.deepEqual(readFileSync(file), expected)
     assert.equal(statSync(file).mode & 0o777, 0o555)
     rmSync(file)

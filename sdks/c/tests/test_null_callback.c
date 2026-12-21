@@ -13,16 +13,58 @@
  * receives `None` via NPO and the entrypoint returns InvalidArgument.
  */
 
+/* Darwin hides mkdtemp when the test build sets _XOPEN_SOURCE. */
+#ifndef _DARWIN_C_SOURCE
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "boxlite.h"
 #include <assert.h>
+#include <ftw.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+static char home_dir[PATH_MAX];
+
+static int remove_entry(const char *path, const struct stat *statbuf,
+                        int typeflag, struct FTW *ftwbuf) {
+  (void)statbuf;
+  (void)typeflag;
+  (void)ftwbuf;
+  return remove(path);
+}
+
+static void cleanup_home(void) {
+  if (nftw(home_dir, remove_entry, 32, FTW_DEPTH | FTW_PHYS) != 0) {
+    perror("remove runtime home");
+    abort();
+  }
+}
+
 static const char *temp_home_dir(void) {
-  /* Fixed path is fine for a single-process test; concurrent test runs are
-   * not part of the supported workflow for this suite. */
-  return "/tmp/boxlite-c-null-cb";
+  const char *tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) {
+    tmp = "/tmp";
+  }
+  int len =
+      snprintf( // NOLINT(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+          home_dir, sizeof(home_dir), "%s/boxlite-c-null-cb-XXXXXX", tmp);
+  if (len < 0 || (size_t)len >= sizeof(home_dir)) {
+    fputs("Runtime home path too long\n", stderr);
+    exit(1);
+  }
+  if (!mkdtemp(home_dir)) {
+    perror("mkdtemp");
+    exit(1);
+  }
+  if (atexit(cleanup_home) != 0) {
+    cleanup_home();
+    exit(1);
+  }
+  return home_dir;
 }
 
 static CBoxliteRuntime *new_runtime(void) {

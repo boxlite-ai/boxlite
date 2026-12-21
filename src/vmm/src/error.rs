@@ -55,6 +55,16 @@ pub enum Error {
     Snapshot(io::Error),
     /// The vCPU count is outside `1..=config::MAX_VCPUS`.
     InvalidVcpuCount(u8),
+    /// A grant found vCPU `vcpu` not parked.
+    VcpuNotParked { vcpu: u32 },
+    /// A revoke found vCPU `vcpu` not running.
+    VcpuNotRunning { vcpu: u32 },
+    /// A vCPU control request requires a running VM.
+    VmNotRunning,
+    /// CPU resize admission is temporarily busy.
+    VcpuResizeBusy,
+    /// The last transition may have changed grants and CPU resize is closed.
+    VcpuResizeUnsettled(Box<Error>),
     /// Opening or configuring filesystem exports failed.
     Filesystem(io::Error),
     /// Binding or configuring the host bridges failed.
@@ -149,6 +159,14 @@ impl fmt::Display for Error {
             Self::Vsock(_) => f.write_str("failed to configure vsock bridges"),
             Self::Filesystem(_) => f.write_str("failed to configure virtio-fs exports"),
             Self::InvalidVcpuCount(count) => write!(f, "invalid vCPU count: {count}"),
+            Self::VcpuNotParked { vcpu } => write!(f, "vCPU {vcpu} is not parked"),
+            Self::VcpuNotRunning { vcpu } => write!(f, "vCPU {vcpu} is not running"),
+            Self::VmNotRunning => f.write_str("the VM is not running"),
+            Self::VcpuResizeBusy => f.write_str("the VM cannot accept a vCPU resize yet"),
+            Self::VcpuResizeUnsettled(error) => write!(
+                f,
+                "vCPU resize closed after an unsettled transition: {error}"
+            ),
             Self::InvalidMemorySize(mib) => write!(f, "invalid memory size: {mib} MiB"),
             Self::GuestMemoryAddressLimit {
                 memory_mib,
@@ -231,8 +249,13 @@ impl fmt::Display for Error {
 impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::VcpuResizeUnsettled(error) => Some(error.as_ref()),
             Self::Control { .. }
             | Self::InvalidVcpuCount(_)
+            | Self::VcpuNotParked { .. }
+            | Self::VcpuNotRunning { .. }
+            | Self::VmNotRunning
+            | Self::VcpuResizeBusy
             | Self::InvalidMemorySize(_)
             | Self::GuestMemoryAddressLimit { .. }
             | Self::InvalidHotplugSize(_)

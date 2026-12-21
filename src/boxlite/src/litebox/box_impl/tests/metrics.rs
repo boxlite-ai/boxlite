@@ -151,20 +151,23 @@ impl NetworkBackend for MockNetwork {
     }
 }
 
-struct DummyHandler;
-impl VmmHandler for DummyHandler {
-    fn stop(&mut self) -> BoxliteResult<()> {
-        Ok(())
-    }
-    fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-        Ok(crate::vmm::controller::VmmMetrics::default())
-    }
-    fn is_running(&self) -> bool {
-        true
-    }
-    fn pid(&self) -> u32 {
-        1
-    }
+fn dummy_vm_handle(dir: &std::path::Path) -> crate::vmm::VmHandle {
+    let box_id = BoxID::parse("01HZX000000000000000000001").unwrap();
+    let layout = crate::runtime::layout::FilesystemLayout::new(
+        dir.to_path_buf(),
+        crate::runtime::layout::FsLayoutConfig::default(),
+    )
+    .box_layout(box_id.as_str(), false)
+    .unwrap();
+    crate::vmm::VmHandle::from_pid(crate::vmm::VmIdentity {
+        box_id,
+        layout,
+        engine: crate::vmm::VmmKind::Libkrun,
+        process: crate::util::PidRecord {
+            pid: 1,
+            start_time: None,
+        },
+    })
 }
 
 async fn spawn_guest(
@@ -370,7 +373,7 @@ async fn metrics_combines_guest_rpc_and_gvproxy_stats_and_computes_cpu_delta() {
         }),
     };
     let live = LiveState::new(
-        Arc::new(std::sync::Mutex::new(Box::new(DummyHandler))),
+        dummy_vm_handle(tmp.path()),
         session,
         Some(Box::new(net)),
         None,
@@ -419,7 +422,7 @@ async fn metrics_degrades_legacy_guest_to_none_while_keeping_network_stats() {
         }),
     };
     let live = LiveState::new(
-        Arc::new(std::sync::Mutex::new(Box::new(DummyHandler))),
+        dummy_vm_handle(tmp.path()),
         session,
         Some(Box::new(net)),
         None,
@@ -464,7 +467,7 @@ async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
     let tmp = TempDir::new_in("/tmp").unwrap();
     let (session, server) = spawn_guest(tmp.path(), guest).await;
     let live = LiveState::new(
-        Arc::new(std::sync::Mutex::new(Box::new(DummyHandler))),
+        dummy_vm_handle(tmp.path()),
         session,
         None,
         None,
@@ -523,7 +526,7 @@ async fn reset_cpu_baseline_prevents_computing_rate_across_pause() {
     let tmp = TempDir::new_in("/tmp").unwrap();
     let (session, server) = spawn_guest(tmp.path(), guest).await;
     let live = LiveState::new(
-        Arc::new(std::sync::Mutex::new(Box::new(DummyHandler))),
+        dummy_vm_handle(tmp.path()),
         session,
         None,
         None,

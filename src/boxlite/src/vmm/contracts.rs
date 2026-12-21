@@ -32,6 +32,9 @@ impl InstanceSpec {
             Strategy::Disk { .. } if caps.disk_rootfs => Ok(()),
             Strategy::Disk { .. } => Err(VmmError::Unsupported("disk rootfs")),
             _ if caps.shared_rootfs => Ok(()),
+            _ if self.engine == VmmKind::Native && self.kernel.is_none() => Err(
+                VmmError::Unsupported("booting without advanced.kernel and a virtio-fs root"),
+            ),
             _ => Err(VmmError::Unsupported("shared rootfs")),
         }
     }

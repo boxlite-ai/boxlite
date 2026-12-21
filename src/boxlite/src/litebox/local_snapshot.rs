@@ -47,7 +47,10 @@ impl LocalSnapshotBackend {
                 let status = self.inner.state.read().status;
                 let info = match status {
                     BoxStatus::Running
-                        if self.inner.config.engine_kind == crate::vmm::VmmKind::Libkrun =>
+                        if crate::vmm::VmHandle::engine_capabilities(
+                            self.inner.config.engine_kind,
+                        )
+                        .online_disk_snapshot =>
                     {
                         self.create_online(name).await?
                     }

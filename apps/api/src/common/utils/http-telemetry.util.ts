@@ -103,6 +103,7 @@ export function recordHttpRequestCompleted(input: {
   requestId?: string
   completedAt?: Date
   spanContext?: TelemetryContext
+  attachFailure?: { stage: string; reason: string }
 }): void {
   const completedAt = input.completedAt ?? new Date()
   const attributes: LogAttributes = {
@@ -118,6 +119,10 @@ export function recordHttpRequestCompleted(input: {
       ? { 'boxlite.exec.mode': input.execMode ?? 'unknown', 'boxlite.exec.replayed': input.execReplayed ?? false }
       : {}),
     ...(input.requestId ? { request_id: input.requestId } : {}),
+    ...(input.attachFailure && {
+      'attach.stage': input.attachFailure.stage,
+      'attach.reason': input.attachFailure.reason,
+    }),
   }
   logs.getLogger('boxlite.api.request').emit({
     severityNumber: SeverityNumber.INFO,

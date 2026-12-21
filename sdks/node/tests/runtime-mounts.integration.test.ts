@@ -20,6 +20,7 @@ const detail = `${collection}/by-target?target=%2Fworkspace%2Fa+%26+b`;
 const start = `/v1/boxes/${boxId}/start`;
 const boxInfo = {
   box_id: boxId,
+  name: boxId,
   status: "running",
   image: "alpine:latest",
   cpus: 1,

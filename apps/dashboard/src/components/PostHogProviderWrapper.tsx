@@ -5,7 +5,7 @@
  */
 
 import { useConfig } from '@/hooks/useConfig'
-import { beforeSend, recordingOptions } from '@/lib/console-recording'
+import { beforeSend, posthogProxy, recordingOptions } from '@/lib/console-recording'
 import { PostHogProvider } from 'posthog-js/react'
 import { FC, ReactNode } from 'react'
 
@@ -29,8 +29,11 @@ export const PostHogProviderWrapper: FC<PostHogProviderWrapperProps> = ({ childr
     <PostHogProvider
       apiKey={config.posthog.apiKey}
       options={{
-        api_host: config.posthog.host,
-        persistence: 'memory',
+        api_host: posthogProxy(),
+        ui_host: config.posthog.host,
+        // No cookie: tenant previews on other boxlite.ai subdomains could read a shared one.
+        // The website's anonymous ID arrives through the `#bl_ph` hand-off instead.
+        persistence: 'localStorage',
         autocapture: false,
         capture_pageview: false,
         capture_pageleave: false,

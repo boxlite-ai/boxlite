@@ -21,6 +21,7 @@ use tonic::{Request, Response, Status};
 struct GuestGate {
     fail: AtomicBool,
     control_refuses: AtomicBool,
+    control_fails: AtomicBool,
     control_reports_wrong_size: AtomicBool,
     control_calls: AtomicUsize,
     calls: AtomicUsize,
@@ -35,6 +36,7 @@ impl GuestGate {
         Arc::new(Self {
             fail: AtomicBool::new(true),
             control_refuses: AtomicBool::new(false),
+            control_fails: AtomicBool::new(false),
             control_reports_wrong_size: AtomicBool::new(false),
             control_calls: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
@@ -145,27 +147,12 @@ impl Guest for ResizeGuest {
     }
 }
 
-struct Handler;
-impl VmmHandler for Handler {
-    fn stop(&mut self) -> BoxliteResult<()> {
-        Ok(())
-    }
-    fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-        Ok(Default::default())
-    }
-    fn is_running(&self) -> bool {
-        true
-    }
-    fn pid(&self) -> u32 {
-        0
-    }
-}
-
 struct Fixture {
     bx: Arc<crate::LiteBox>,
     inner: Arc<BoxImpl>,
     home: tempfile::TempDir,
     server: JoinHandle<()>,
+    _shim: ChildGuard,
 }
 
 impl Fixture {
@@ -240,12 +227,18 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
         assert!(directory.is_none());
         let (block_id, bytes) = match op {
             ControlOp::ResizeDisk { block_id, bytes } => (block_id, bytes),
+            // No engine answers a stop here; the signal path ends the stand-in.
+            ControlOp::Vm { .. } => return Err(ControlError::Unsupported("no engine".into())),
+            #[cfg(feature = "native")]
             _ => panic!("expected a disk resize request"),
         };
         assert_eq!(block_id, "vda");
         control_gate.control_calls.fetch_add(1, Ordering::SeqCst);
         if control_gate.control_refuses.load(Ordering::SeqCst) {
             return Err(ControlError::InvalidInput("injected resize refusal".into()));
+        }
+        if control_gate.control_fails.load(Ordering::SeqCst) {
+            return Err(ControlError::Failed("device timed out".into()));
         }
         if Qcow2Helper::qcow2_virtual_size(&path).unwrap() < bytes {
             // Fake the device boundary with a real image made by production code.
@@ -282,8 +275,19 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
             .await
             .unwrap();
     });
+    let (child, vm) = crate::vmm::controller::stand_in_shim(&inner.layout, inner.id(), kind);
+    let shim = ChildGuard(child);
+    {
+        let mut state = inner.state.write();
+        state.pid = Some(vm.pid());
+        inner
+            .runtime
+            .box_manager
+            .save_box(inner.id(), &state)
+            .unwrap();
+    }
     let live = LiveState::new(
-        std::sync::Arc::new(std::sync::Mutex::new(Box::new(Handler))),
+        vm,
         GuestSession::new(BoxTransport::tcp(address.port())),
         None,
         None,
@@ -304,6 +308,7 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
         inner,
         home,
         server,
+        _shim: shim,
     }
 }
 
@@ -311,7 +316,7 @@ const SAVED_DISK_GIB: u64 = 20;
 const COPIED_DISK_BYTES: u64 = 22 << 30;
 const GROWN_DISK_BYTES: u64 = 24 << 30;
 
-async fn copy_fixture() -> (Fixture, tokio::process::Child) {
+async fn copy_fixture() -> Fixture {
     let gate = GuestGate::new();
     gate.fail.store(false, Ordering::SeqCst);
     gate.release.add_permits(1);
@@ -328,13 +333,13 @@ async fn copy_fixture() -> (Fixture, tokio::process::Child) {
         NetworkMode::Enabled
     );
 
-    vmm_socket::grow_disk(
-        &fixture.inner.layout.sockets().vmm_sock(),
-        "vda",
-        COPIED_DISK_BYTES,
-    )
-    .await
-    .unwrap();
+    fixture
+        .inner
+        .live_vm()
+        .unwrap()
+        .resize_disk(COPIED_DISK_BYTES, Duration::from_secs(15))
+        .await
+        .unwrap();
     let replacement = Qcow2Helper::create_cow_child_disk(
         &fixture.home.path().join("base.qcow2"),
         BackingFormat::Qcow2,
@@ -348,21 +353,7 @@ async fn copy_fixture() -> (Fixture, tokio::process::Child) {
         .set((replacement, Arc::downgrade(&fixture.inner)))
         .unwrap();
 
-    let shim = tokio::process::Command::new("sleep")
-        .arg("300")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut state = fixture.inner.state.write();
-    state.pid = Some(shim.id().unwrap());
     fixture
-        .inner
-        .runtime
-        .box_manager
-        .save_box(fixture.inner.id(), &state)
-        .unwrap();
-    drop(state);
-    (fixture, shim)
 }
 
 fn restore_source_network(fixture: &Fixture) {
@@ -396,7 +387,7 @@ fn assert_copied_disk_and_options(fixture: &Fixture, copied_disk: &Path, options
 
 #[tokio::test]
 async fn export_copy_uses_latest_saved_disk_size() {
-    let (fixture, _shim) = copy_fixture().await;
+    let fixture = copy_fixture().await;
     let archive = fixture
         .bx
         .export(
@@ -420,7 +411,7 @@ async fn export_copy_uses_latest_saved_disk_size() {
 
 #[tokio::test]
 async fn clone_copy_uses_latest_saved_disk_size() {
-    let (fixture, _shim) = copy_fixture().await;
+    let fixture = copy_fixture().await;
     let clone = fixture
         .bx
         .clone_box(Default::default(), None)
@@ -443,7 +434,7 @@ async fn clone_copy_uses_latest_saved_disk_size() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn online_capture_clones_from_local_set() {
-    let (fixture, _shim) = copy_fixture().await;
+    let fixture = copy_fixture().await;
     let local = tokio::task::LocalSet::new();
     let clone = local
         .run_until(fixture.bx.clone_box(Default::default(), None))
@@ -720,6 +711,109 @@ async fn resize_reports_partial_completion_after_database_failure_and_retries() 
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
     assert_eq!(gate.control_calls.load(Ordering::SeqCst), 2);
     assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn resize_rejects_invalid_targets_and_old_shims_before_the_guest() {
+    let gate = GuestGate::new();
+    let fixture = fixture(gate.clone(), VmmKind::Native).await;
+    let disk = fixture.inner.layout.disk_path();
+    // Absolute targets: growth only, within the limit.
+    for size in [0, 5, 1025] {
+        let error = fixture
+            .bx
+            .resize(crate::ResizeOptions {
+                disk_size_gb: Some(size),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BoxliteError::InvalidArgument(_)),
+            "{size} GiB: {error}"
+        );
+    }
+    assert_eq!(
+        gate.control_calls.load(Ordering::SeqCst),
+        0,
+        "the shim is asked for no invalid target"
+    );
+
+    // A shim of an older runtime has no control channel at the socket path.
+    std::fs::remove_file(fixture.inner.layout.sockets().vmm_sock()).unwrap();
+    let error = fixture
+        .bx
+        .resize(crate::ResizeOptions {
+            disk_size_gb: Some(20),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, BoxliteError::Unsupported(message) if message.contains("restart with the current runtime")),
+        "{error}"
+    );
+    assert_eq!(gate.control_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        Qcow2Helper::qcow2_virtual_size(&disk).unwrap(),
+        10_u64 << 30
+    );
+    assert_eq!(fixture.completed_disk_size_gb(), None);
+    // The allocation is still queried.
+    assert_eq!(
+        fixture
+            .bx
+            .resize(Default::default())
+            .await
+            .unwrap()
+            .disk_size_gb,
+        10
+    );
+}
+
+#[tokio::test]
+async fn resize_reports_an_unknown_capacity_after_a_device_failure_and_retries() {
+    let gate = GuestGate::new();
+    gate.fail.store(false, Ordering::SeqCst);
+    gate.release.add_permits(1);
+    gate.control_fails.store(true, Ordering::SeqCst);
+    let fixture = fixture(gate.clone(), VmmKind::Native).await;
+    let disk = fixture.inner.layout.disk_path();
+    let target = crate::ResizeOptions {
+        disk_size_gb: Some(20),
+    };
+    let error = fixture.bx.resize(target).await.unwrap_err();
+    let BoxliteError::Engine(message) = error else {
+        panic!("expected an engine failure, got {error}");
+    };
+    assert!(
+        message.contains("completion is unknown")
+            && message.contains("device timed out")
+            && message.contains("query allocation or retry the target"),
+        "{message}"
+    );
+    assert!(!message.contains("partially completed"), "{message}");
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        0,
+        "an unconfirmed growth does not reach the guest"
+    );
+    assert_eq!(fixture.completed_disk_size_gb(), None);
+    assert_eq!(
+        Qcow2Helper::qcow2_virtual_size(&disk).unwrap(),
+        10_u64 << 30
+    );
+
+    // The same target is requested again, and confirmed.
+    gate.control_fails.store(false, Ordering::SeqCst);
+    let grown = fixture.bx.resize(target).await.unwrap();
+    assert_eq!(grown, crate::BoxResources { disk_size_gb: 20 });
+    assert_eq!(fixture.completed_disk_size_gb(), Some(20));
+    assert_eq!(
+        Qcow2Helper::qcow2_virtual_size(&disk).unwrap(),
+        20_u64 << 30
+    );
+    assert_eq!(gate.control_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

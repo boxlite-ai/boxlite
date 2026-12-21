@@ -3,6 +3,7 @@ import type { CaptureResult, PostHog, PostHogConfig } from 'posthog-js'
 import { consolePage } from '@/hooks/useConsoleAnalytics'
 
 const forwardedEvents = new Set(['$snapshot', '$exception'])
+const identityEvents = new Set(['$identify', '$create_alias', '$groupidentify'])
 const droppedProperties = [
   '$referrer',
   '$referring_domain',
@@ -12,8 +13,23 @@ const droppedProperties = [
   '$exception_steps',
 ]
 const urlSuffix = /(https?:\/\/[^\s?#'"]+)[?#][^\s'"]*/g
-// True only between a verified grant and its end; `beforeSend` drops everything else.
+// True only between a verified grant and its end; `beforeSend` drops recordings otherwise.
 let granted = false
+// True while the account's usage analytics is on; `beforeSend` drops identity events otherwise.
+let identityAllowed = false
+
+/** Lets `$identify`, `$create_alias` and `$groupidentify` through while usage analytics is on. */
+export function allowIdentity(allowed: boolean) {
+  identityAllowed = allowed
+}
+
+/**
+ * The first-party `/ingest` on the Console's own origin, which forwards posthog-js to PostHog.
+ * Not the API host: it prefixes every path with `/api`, where the proxy does not exist.
+ */
+export function posthogProxy(): string {
+  return globalThis.location.origin + '/ingest'
+}
 
 /** A page URL reduced to its origin and Console route template, such as `/dashboard/boxes/:boxId`. */
 export function templateUrl(url: string): string {
@@ -45,22 +61,42 @@ export const recordingOptions: Partial<PostHogConfig> = {
 const isRecordedConfig = (entry: { type?: number; data?: { tag?: string } }) =>
   entry?.type === 5 && entry.data?.tag === '$posthog_config'
 
+function scrubPage(properties: Record<string, unknown>) {
+  for (const key of Object.keys(properties)) if (key.startsWith('$session_entry_')) delete properties[key]
+  for (const key of droppedProperties) delete properties[key]
+  properties.$current_url = templateUrl(String(properties.$current_url ?? ''))
+  properties.$pathname = consolePage(String(properties.$pathname ?? '')) ?? ''
+}
+
 /**
- * Passes only recordings and exceptions, only while granted, with URLs reduced to templates.
- * The returned event omits the `$set` / `$set_once` person envelope, which carries first-visit URLs.
+ * Passes identity events while usage is on, and recordings and exceptions while replay is granted,
+ * with URLs reduced to templates. Identity events keep `$set` (such as email) and the website's
+ * `$initial_utm_*` from `$set_once`; other events omit the person envelope, which carries first-visit URLs.
  */
 export function beforeSend(event: CaptureResult | null): CaptureResult | null {
-  if (!granted || !event || !forwardedEvents.has(event.event)) return null
+  if (!event) return null
+  if (identityEvents.has(event.event)) {
+    if (!identityAllowed) return null
+    const properties = { ...event.properties }
+    scrubPage(properties)
+    const campaign = Object.entries(event.$set_once ?? {}).filter(([key]) => key.startsWith('$initial_utm_'))
+    return {
+      uuid: event.uuid,
+      event: event.event,
+      timestamp: event.timestamp,
+      properties,
+      ...(event.$set && { $set: event.$set }),
+      ...(campaign.length && { $set_once: Object.fromEntries(campaign) }),
+    }
+  }
+  if (!granted || !forwardedEvents.has(event.event)) return null
   const properties = { ...event.properties }
   const sent = { uuid: event.uuid, event: event.event, timestamp: event.timestamp, properties }
   if (event.event === '$snapshot') {
     properties.$snapshot_data = properties.$snapshot_data?.filter?.((entry: never) => !isRecordedConfig(entry))
     return sent
   }
-  for (const key of Object.keys(properties)) if (key.startsWith('$session_entry_')) delete properties[key]
-  for (const key of droppedProperties) delete properties[key]
-  properties.$current_url = templateUrl(String(properties.$current_url ?? ''))
-  properties.$pathname = consolePage(String(properties.$pathname ?? '')) ?? ''
+  scrubPage(properties)
   properties.$exception_list = properties.$exception_list?.map((entry: { value?: string }) => ({
     ...entry,
     value: entry.value?.replace(urlSuffix, '$1'),
@@ -99,5 +135,4 @@ export function stopConsoleRecording(posthog: PostHog, host: string) {
     disable_session_recording: true,
     capture_exceptions: false,
   })
-  posthog.opt_out_capturing()
 }

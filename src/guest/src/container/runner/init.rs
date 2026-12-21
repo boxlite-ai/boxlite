@@ -56,6 +56,7 @@ impl RunnerRegistry {
                         notify.as_raw_fd(),
                     ])?;
                     process::credentials(&spec.process)?;
+                    process::enter_workdir(&spec.process.cwd, process::Workdir::Create)?;
                     Command::prepare(&spec.process)
                 };
                 let command = match setup() {

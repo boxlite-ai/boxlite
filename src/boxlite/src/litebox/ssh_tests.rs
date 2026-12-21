@@ -6,7 +6,6 @@ use crate::litebox::{
     config::{BoxConfig, ContainerRuntimeConfig},
 };
 use crate::runtime::rt_impl::RuntimeImpl;
-use crate::vmm::controller::VmmMetrics;
 use crate::{BoxIDMint, BoxOptions, BoxStatus, BoxliteOptions, ContainerID};
 use boxlite_shared as proto;
 use std::sync::Mutex;
@@ -151,29 +150,11 @@ impl proto::Container for MockService {
     }
 }
 
-struct TestHandler;
-impl VmmHandler for TestHandler {
-    /// Allow normal backend cleanup without stopping a real VM.
-    fn stop(&mut self) -> BoxliteResult<()> {
-        Ok(())
-    }
-    /// Supply neutral metrics because these tests exercise RPCs, not hypervisor accounting.
-    fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-        Ok(VmmMetrics::default())
-    }
-    /// Model a live VM while tests independently control the container's startup state.
-    fn is_running(&self) -> bool {
-        true
-    }
-    /// Use a sentinel PID because the fixture never spawns a VMM process.
-    fn pid(&self) -> u32 {
-        0
-    }
-}
-
 struct Fixture {
     ssh: SshHandle,
     backend: Arc<BoxImpl>,
+    /// The stand-in shim backing the fixture's VM handle.
+    _shim: crate::litebox::box_impl::ChildGuard,
     mock: Arc<Mock>,
     server: tokio::task::JoinHandle<()>,
     _home: tempfile::TempDir,
@@ -201,6 +182,11 @@ async fn fixture_with_container(started: bool) -> Fixture {
     })
     .unwrap();
     let id = BoxIDMint::mint();
+    let (shim, vm) = crate::vmm::controller::stand_in_shim(
+        &runtime.layout.box_layout(id.as_str(), false).unwrap(),
+        &id,
+        crate::vmm::VmmKind::Libkrun,
+    );
     let config = BoxConfig {
         box_home: runtime.layout.boxes_dir().join(id.as_str()),
         id,
@@ -217,7 +203,7 @@ async fn fixture_with_container(started: bool) -> Fixture {
     };
     let mut state = BoxState::new();
     state.status = BoxStatus::Running;
-    state.pid = Some(std::process::id());
+    state.pid = Some(shim.id());
     state.set_lock_id(runtime.lock_manager.allocate().unwrap());
     runtime.box_manager.add_box(&config, &state).unwrap();
     let backend = Arc::new(BoxImpl::new(
@@ -227,7 +213,7 @@ async fn fixture_with_container(started: bool) -> Fixture {
         runtime.shutdown_token.child_token(),
     ));
     let live = LiveState::new(
-        std::sync::Arc::new(std::sync::Mutex::new(Box::new(TestHandler))),
+        vm,
         GuestSession::new(backend.config.transport()),
         None,
         None,
@@ -264,6 +250,7 @@ async fn fixture_with_container(started: bool) -> Fixture {
     Fixture {
         ssh,
         backend,
+        _shim: crate::litebox::box_impl::ChildGuard(shim),
         mock,
         server,
         _home: home,

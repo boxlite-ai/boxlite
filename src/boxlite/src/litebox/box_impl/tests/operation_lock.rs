@@ -1929,7 +1929,7 @@ async fn stop_commit_tolerates_record_removed_after_lifecycle_admission() {
     // refreshed it. Exercise stop's commit phase, not a pre-admission NotFound.
     bx.with_operation(async {
         runtime.box_manager.remove_box(bx.id())?;
-        bx.stop_inner().await
+        bx.stop_inner(None).await
     })
     .await
     .unwrap();

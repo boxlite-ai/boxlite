@@ -26,7 +26,7 @@ func TestAgentLifecycleOpenCodeEnvironment(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
 		}
-		if req.Env["PATH"] != openCodeTarget+":/custom/bin" || req.Env["HOME"] != "/home/boxlite" {
+		if req.Env["PATH"] != openCodeTarget+":/custom/bin" || req.Env["HOME"] != "" {
 			t.Errorf("unexpected managed environment: %v", req.Env)
 		}
 		w.Header().Set("Content-Type", "application/json")

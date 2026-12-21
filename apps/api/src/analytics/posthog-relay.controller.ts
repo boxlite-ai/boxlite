@@ -11,7 +11,7 @@ import { AnalyticsConsentService } from './services/analytics-consent.service'
 
 /** posthog-js splits recording batches near 7 MB, so one request stays under this. */
 export const relayBodyLimitBytes = 8 * 1024 * 1024
-const relayTimeoutMs = 10_000
+export const relayTimeoutMs = 10_000
 
 /**
  * Where posthog-js would send a request for `host`: PostHog Cloud app hosts map to their
@@ -79,6 +79,7 @@ export class PostHogRelayController {
     const host = this.requireHost()
     await this.consent.requireMember(actor.userId, org)
     const upstream = await forward(req, `${posthogUpstream(host, 'api')}/flags/${query(req)}`)
+    passRetryAfter(res, upstream)
     res.status(upstream.status).type(upstream.type).send(upstream.body)
   }
 
@@ -109,9 +110,17 @@ export class PostHogRelayController {
     const host = this.requireHost()
     await this.consent.requireMember(actor.userId, org)
     if (Number(req.headers['content-length']) > relayBodyLimitBytes) return discard(req, res, 413)
-    const sent = await this.consent.dispatch({ users: [actor.userId], organizations: [org] }, new Date(), async () => {
-      res.status((await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)).status).end()
-    })
+    const sent = await this.consent.dispatch(
+      { users: [actor.userId], organizations: [org] },
+      new Date(),
+      async () => {
+        const upstream = await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)
+        passRetryAfter(res, upstream)
+        res.status(upstream.status).end()
+      },
+      undefined,
+      'granted',
+    )
     if (!sent) discard(req, res, 204)
   }
 
@@ -129,7 +138,7 @@ const forwardedParams: Record<string, string[]> = {
 }
 
 /** Rebuilds the upstream query from known values; geolocation stays off, as the client address is never sent. */
-function query(req: Request): string {
+export function query(req: Request): string {
   const params = new URLSearchParams({ ip: '0' })
   for (const [name, values] of Object.entries(forwardedParams)) {
     const value = values.find((known) => known === req.query[name])
@@ -143,8 +152,16 @@ function discard(req: Request, res: Response, status: number) {
   res.status(status).end()
 }
 
+/** Returns PostHog's `Retry-After` to the browser; posthog-js backs off on a 429 by it. */
+export function passRetryAfter(res: Response, upstream: { retryAfter?: string }) {
+  if (upstream.retryAfter) res.setHeader('Retry-After', upstream.retryAfter)
+}
+
 /** Streams the request body upstream, stopping at {@link relayBodyLimitBytes}. */
-async function forward(req: Request, url: string): Promise<{ status: number; type: string; body: Buffer }> {
+export async function forward(
+  req: Request,
+  url: string,
+): Promise<{ status: number; type: string; body: Buffer; retryAfter?: string }> {
   let size = 0
   const limited = new Transform({
     transform(chunk: Buffer, _encoding, done) {
@@ -162,7 +179,8 @@ async function forward(req: Request, url: string): Promise<{ status: number; typ
       signal: AbortSignal.timeout(relayTimeoutMs),
     } as RequestInit)
     const type = upstream.headers.get('content-type') ?? 'application/json'
-    return { status: upstream.status, type, body: Buffer.from(await upstream.arrayBuffer()) }
+    const retryAfter = upstream.headers.get('retry-after') ?? undefined
+    return { status: upstream.status, type, body: Buffer.from(await upstream.arrayBuffer()), retryAfter }
   } catch {
     req.unpipe(limited)
     req.resume()

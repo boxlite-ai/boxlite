@@ -191,6 +191,11 @@ type ManagedExec struct {
 	// (HUP/TERM). MarkConnected() rejects while set, closing the TOCTOU gap
 	// between tryEscalate releasing attachMu and Signal() reaching the process.
 	Escalating bool
+	// termination is who ended the exec when the runner did: a client kill
+	// or the cleanup loop. Empty while the process is left to exit itself.
+	// A reattach drops a pending cleanup-loop signal, as it resets the
+	// escalation clock. See logFinished.
+	termination string
 }
 
 // streamBusBacklogCap is the per-stream bounded-byte backlog size. ~256 KiB
@@ -450,6 +455,11 @@ func (m *ExecManager) start(ctx context.Context, source executionStarter, boxID 
 	exec.execution = handle
 	exec.stdinW = stdin
 	waitCtx := trace.ContextWithSpan(context.Background(), parentSpan)
+	m.mu.Lock()
+	m.execs[id] = exec
+	m.mu.Unlock()
+	slog.InfoContext(ctx, "boxlite exec accepted",
+		"boxId", boxID, "execId", id, "tty", opts.TTY, "timeoutMs", opts.Timeout.Milliseconds())
 
 	go func() {
 		defer close(exec.Done)
@@ -474,11 +484,8 @@ func (m *ExecManager) start(ctx context.Context, source executionStarter, boxID 
 			waitSpan.SetStatus(codes.Ok, "")
 		}
 		waitSpan.End()
+		exec.logFinished(false)
 	}()
-
-	m.mu.Lock()
-	m.execs[id] = exec
-	m.mu.Unlock()
 
 	return id, nil
 }
@@ -552,6 +559,43 @@ func (m *ExecManager) resolve(ctx context.Context, source executionSource, id, b
 		}
 		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, id)
 	}
+	return m.adopt(ctx, source, *info, boxID, cached)
+}
+
+// AttachMain uses the guest's live inventory, including after a Box restart.
+// The ID remains available for diagnostics if opening the known session fails.
+func (m *ExecManager) AttachMain(ctx context.Context, bx *boxlite.Box, boxID string) (*ManagedExec, string, error) {
+	return m.attachMain(ctx, sdkExecutionSource{box: bx}, boxID)
+}
+
+func (m *ExecManager) attachMain(ctx context.Context, source executionSource, boxID string) (*ManagedExec, string, error) {
+	sessions, err := source.list(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, info := range sessions {
+		if !info.IsMainSession {
+			continue
+		}
+		id := info.ExecutionID
+		exec, err := m.GetForBox(id, boxID)
+		if err != nil && !errors.Is(err, ErrExecNotFound) {
+			return nil, id, err
+		}
+		if exec == nil || exec.isDone() {
+			exec, err = m.adopt(ctx, source, info, boxID, exec)
+			if err != nil {
+				return nil, id, err
+			}
+		}
+		exec, err = m.attach(ctx, source, exec)
+		return exec, id, err
+	}
+	return nil, "", ErrExecNotFound
+}
+
+func (m *ExecManager) adopt(ctx context.Context, source executionSource, info boxlite.ExecutionInfo, boxID string, cached *ManagedExec) (*ManagedExec, error) {
+	id := info.ExecutionID
 	handle, err := source.get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -646,9 +690,49 @@ func (m *ExecManager) watchRecovered(execution *ManagedExec) {
 	_ = execution.execution.Close()
 	execution.handleMu.Unlock()
 	execution.ExitCode, execution.Err = code, err
+	execution.logFinished(true)
 	execution.stdoutBus.close()
 	execution.stderrBus.close()
 	close(execution.Done)
+}
+
+// Values of ManagedExec.termination.
+const (
+	terminationClientKill = "client_kill"
+	terminationReaper     = "reaper"
+)
+
+// logFinished writes the one terminal line of an exec. Callers run it once
+// Wait has returned and before Done closes, so an attach session that
+// observed the exit always finds the line.
+func (e *ManagedExec) logFinished(recovered bool) {
+	e.attachMu.Lock()
+	termination := e.termination
+	e.attachMu.Unlock()
+
+	args := []any{"boxId", e.BoxID, "execId", e.ID, "exitCode", e.ExitCode}
+	if recovered {
+		// The exec started before this process saw it, so its age here
+		// says nothing about how long it ran.
+		args = append(args, "recovered", true)
+	} else {
+		args = append(args, "durationMs", time.Since(e.created).Milliseconds())
+	}
+	if termination != "" {
+		args = append(args, "termination", termination)
+	}
+	if e.Err != nil {
+		args = append(args, "error", e.Err.Error())
+	}
+	slog.Info("boxlite exec finished", args...)
+}
+
+// noteReaper marks the cleanup loop as ending this exec, unless a client
+// kill already claimed it. The caller holds attachMu.
+func (e *ManagedExec) noteReaper() {
+	if e.termination == "" {
+		e.termination = terminationReaper
+	}
 }
 
 func (m *ExecManager) Signal(id string, sig int) error {
@@ -687,6 +771,7 @@ func (m *ExecManager) Kill(id string) error {
 
 	e.attachMu.Lock()
 	e.ReapingKill = true
+	e.termination = terminationClientKill
 	e.attachMu.Unlock()
 
 	e.handleMu.Lock()
@@ -899,6 +984,7 @@ func (e *ManagedExec) tryEscalate(now time.Time, reconnectGrace, shutdownGrace t
 		e.SignaledHUP = true
 		e.Escalating = true
 		e.LastDisconnectAt = now
+		e.noteReaper()
 		return escalateHUP
 	case !e.SignaledTERM:
 		if idleFor <= shutdownGrace {
@@ -907,12 +993,14 @@ func (e *ManagedExec) tryEscalate(now time.Time, reconnectGrace, shutdownGrace t
 		e.SignaledTERM = true
 		e.Escalating = true
 		e.LastDisconnectAt = now
+		e.noteReaper()
 		return escalateTERM
 	default:
 		if idleFor <= shutdownGrace {
 			return escalateNone
 		}
 		e.ReapingKill = true
+		e.noteReaper()
 		return escalateKILL
 	}
 }
@@ -963,6 +1051,9 @@ func (m *ExecManager) killAndEvict(e *ManagedExec) {
 		return
 	}
 
+	e.attachMu.Lock()
+	e.noteReaper()
+	e.attachMu.Unlock()
 	e.handleMu.Lock()
 	if !e.closed && e.execution != nil {
 		killCtx, killCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1023,6 +1114,9 @@ func (m *ExecManager) evictExited(e *ManagedExec) {
 
 // MarkConnected claims the single-attach slot. A failed claim snapshots the
 // occupant and reaper state under the same lock as the claim attempt.
+// A successful claim resets the escalation flags so a subsequent
+// disconnect starts a fresh reap clock, and drops a pending reaper
+// attribution with them: the client is back, so the signal did not end it.
 func (e *ManagedExec) MarkConnected() (bool, AttachState) {
 	e.attachMu.Lock()
 	defer e.attachMu.Unlock()
@@ -1035,6 +1129,9 @@ func (e *ManagedExec) MarkConnected() (bool, AttachState) {
 	e.LastDisconnectAt = time.Time{}
 	e.SignaledHUP = false
 	e.SignaledTERM = false
+	if e.termination == terminationReaper {
+		e.termination = ""
+	}
 	return true, AttachState{}
 }
 

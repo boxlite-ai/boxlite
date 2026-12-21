@@ -118,6 +118,11 @@ class BootBuildContract(unittest.TestCase):
         builtins = set((self.output / "kernel.config").read_text().splitlines())
         self.assertEqual({f"CONFIG_{key}=y" for key in required} - builtins, set())
 
+    def test_native_kernel_enables_tickless_idle(self):
+        self.run_build()
+        builtins = set((self.output / "kernel.config").read_text().splitlines())
+        self.assertIn("CONFIG_NO_HZ_IDLE=y", builtins)
+
     def test_fresh_builds_publish_verified_artifacts_from_the_cached_source(self):
         self.run_build()
         first = self.outputs()

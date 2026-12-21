@@ -186,6 +186,12 @@ async fn vm_contract_pause_deadline_does_not_cancel_control() {
             self.1.send(()).unwrap();
             Ok(())
         }
+
+        fn resize_disk(&self, _: &str, bytes: u64, timeout: Duration) -> VmmResult<u64> {
+            assert_eq!(timeout, Duration::from_secs(10));
+            self.pause(timeout)?;
+            Ok(bytes)
+        }
     }
     let (_dir, id, layout) = test_layout();
     let vm = reconnect_process(id, &layout, VmmKind::Native, PidRecord::current()).await;
@@ -201,6 +207,15 @@ async fn vm_contract_pause_deadline_does_not_cancel_control() {
     );
     release.send(()).unwrap();
     finished.recv_timeout(WAIT).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        assert!(matches!(
+            vm.resize_disk(4096, Duration::from_millis(200)).await,
+            Err(VmmError::Io(e)) if e.kind() == io::ErrorKind::TimedOut
+        ));
+        release.send(()).unwrap();
+        finished.recv_timeout(WAIT).unwrap();
+    }
     unsupported(vm.resume().await);
     layout.cleanup().unwrap();
 }
@@ -344,15 +359,15 @@ fn stop_request_waits_for_control_acknowledgment() {
 async fn sdk_shutdown_requires_a_live_control_acknowledgment() {
     let (_dir, id, layout) = test_layout();
     let handle = reconnect_process(id, &layout, VmmKind::Native, PidRecord::current()).await;
-    assert!(!handle.request_shutdown().await);
+    assert!(!handle.request_shutdown(WAIT).await);
     let devices = Arc::new(Devices::default());
     let control = devices.clone();
     let path = layout.sockets().vmm_sock();
     let listener = serve_control(&path, VmmKind::Native, move || Some(control.clone())).unwrap();
-    assert!(handle.request_shutdown().await);
+    assert!(handle.request_shutdown(WAIT).await);
     assert!(devices.stopped.swap(false, Ordering::SeqCst));
     std::fs::remove_file(layout.pid_file_path()).unwrap();
-    assert!(!handle.request_shutdown().await);
+    assert!(!handle.request_shutdown(WAIT).await);
     assert!(!devices.stopped.load(Ordering::SeqCst));
     drop(listener);
     layout.cleanup().unwrap();
@@ -392,7 +407,7 @@ async fn check_stale_stop(sync: bool) {
     let stop = if sync {
         tokio::task::spawn_blocking(move || vm.stop_with_timeout(WAIT).is_err())
     } else {
-        tokio::spawn(async move { vm.stop().await.is_err() })
+        tokio::spawn(async move { vm.stop_after_guest(None).await.is_err() })
     };
 
     // The first verification has opened the old record. Publish the new
@@ -422,6 +437,15 @@ async fn check_stale_stop(sync: bool) {
     writer.write_all(&record).unwrap();
     drop(writer);
 
+    if sync {
+        assert!(stop.await.unwrap());
+        assert!(child.try_wait().unwrap().is_none());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        drop(replacement);
+        layout.cleanup().unwrap();
+        return;
+    }
     let (mut peer, _) = tokio::time::timeout(WAIT, replacement.accept())
         .await
         .unwrap()

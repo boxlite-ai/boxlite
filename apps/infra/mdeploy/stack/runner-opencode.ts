@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { guestFile, guestToolPolicy } from './guest-tools.ts'
 import openCode from '../runner-opencode/opencode.json' with { type: 'json' }
 import { artifactFetchCommand } from './runner-binary.ts'
 
@@ -6,7 +6,7 @@ const installRoot = '/opt/boxlite/agents/opencode'
 const release = `${installRoot}/${openCode.version}/${openCode.platform}`
 const RUNNER_OPENCODE = `${release}/opencode`
 const current = `${installRoot}/current`
-const scripts = ['common.sh', 'setup.sh', 'start.sh']
+const scripts = ['common.sh', 'setup.sh', 'start.sh', 'launch.sh']
 export const OPEN_CODE_ARTIFACT = {
   prefix: `runner/opencode/${openCode.version}`,
   name: `${openCode.archiveSha256}.tar.gz`,
@@ -21,7 +21,8 @@ const unavailable = `Managed OpenCode ${openCode.version} is unavailable on this
 export function renderStagedOpenCodePolicy(bucket: string) {
   const url = `gs://${bucket}/${OPEN_CODE_ARTIFACT.prefix}/${OPEN_CODE_ARTIFACT.name}`
   const download = artifactFetchCommand({ artifact: { transport: 'gcs' }, url, destination: '$work/archive.tar.gz' })
-  const asset = (name: string) => readFileSync(new URL(`../runner-opencode/${name}`, import.meta.url), 'base64')
+  const asset = (name: string) => guestFile('opencode', name).toString('base64')
+  const tools = guestToolPolicy(bucket, 'opencode', release)
   const receipt = `${installRoot}/${openCode.version}/${openCode.platform}.sha256`
   const license = `${release}/LICENSE`
   const checkScripts = scripts.map(name => `
@@ -36,7 +37,7 @@ export function renderStagedOpenCodePolicy(bucket: string) {
   [ -f '${license}' ] && [ ! -L '${license}' ] &&
   printf '%s' '${asset('opencode.LICENSE')}' | base64 -d | cmp -s - '${license}' &&
   printf '%s  %s/opencode\\n' '${openCode.executableSha256}' '${openCode.platform}' | cmp -s - '${receipt}'`
-  const ready = `${installed} && ${checkScripts} &&
+  const ready = `${installed} && ${tools.verify} && ${checkScripts} &&
   [ "$(readlink '${current}')" = '${release}' ]`
   return {
     validate: `#!/bin/bash
@@ -57,6 +58,9 @@ if (
     OPENCODE_VERSION='${openCode.version}' OPENCODE_PLATFORM='${openCode.platform}' \
     OPENCODE_ARCHIVE_SHA256='${openCode.archiveSha256}' OPENCODE_EXECUTABLE_SHA256='${openCode.executableSha256}' \
       bash "$work/install.sh" '${installRoot}' || exit 1
+  fi
+  if ! ( ${tools.verify} ); then
+    ${tools.install}
   fi
   pending=$(mktemp -d '${installRoot}/.publish.XXXXXX') || exit 1
   ${publishScripts}

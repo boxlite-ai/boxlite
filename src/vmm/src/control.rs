@@ -12,8 +12,23 @@ use crate::{
     virtio::blk::control::{self, Controls, DiskSender},
 };
 
+#[cfg(target_arch = "x86_64")]
+use crate::Error;
+#[cfg(target_arch = "x86_64")]
+use std::sync::mpsc;
+
 mod memory;
 pub(crate) use memory::{MemoryRequest, MemoryRequests};
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug)]
+pub(crate) struct CpuRequest {
+    pub(crate) target: u8,
+    pub(crate) reply: mpsc::SyncSender<Result<u8>>,
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) const CPU_RESIZE: &str = "set_online_vcpus";
 
 /// Controls a VM from any thread without exposing its devices.
 /// Dropping a control handle has no effect on execution.
@@ -22,6 +37,8 @@ pub struct VmControl {
     disks: Arc<HashMap<String, DiskSender>>,
     memory: Option<memory::MemorySender>,
     lifecycle: Arc<Lifecycle>,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) max_vcpus: u8,
 }
 
 impl VmControl {
@@ -43,7 +60,8 @@ impl VmControl {
 
     /// Reserves an initial pause in `Created`, or posts a pause request for a
     /// running snapshot-capable VM and wakes the run driver without waiting.
-    /// Callers can observe completion with [`Self::wait_paused`].
+    /// A pending vCPU resize occupies the command slot and returns `InvalidState`
+    /// to a pause request. Observe an accepted pause with [`Self::wait_paused`].
     pub fn request_pause(&self) -> Result<()> {
         self.lifecycle.request_pause()
     }
@@ -57,6 +75,9 @@ impl VmControl {
     /// raw RAM files. Pausing stops vCPUs and quiesces devices, but not KVM's
     /// in-kernel timers, so platform capture is non-atomic; PIT restore loses
     /// sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
+    ///
+    /// The pause must include every possible vCPU. If a worker is absent,
+    /// export returns `InvalidState` before capture or file creation.
     ///
     /// While export is pending or active, `request_pause`, `resume`, and another
     /// `export` are rejected. File writeout is synchronous and is not interrupted
@@ -108,6 +129,34 @@ impl VmControl {
     /// [`Self::resume`] calls on cloned handles.
     pub fn wait_paused(&self, timeout: Duration) -> Result<()> {
         self.lifecycle.wait_paused(timeout)
+    }
+
+    /// Grants exactly the lowest `count` vCPUs of a running VM.
+    ///
+    /// Grant before the guest onlines CPUs, and revoke after it offlines them.
+    /// A granted vCPU can process startup events queued while it had no worker.
+    /// Startup, a concurrent resize and a reserved pause return a retryable busy error.
+    /// Binding and retirement wait without a deadline. A terminal event
+    /// interrupts the wait. A non-retryable retirement kick error stops the VM.
+    /// A failed retirement join, detach or state check closes further resizing.
+    #[cfg(target_arch = "x86_64")]
+    pub fn set_online_vcpus(&self, count: u8) -> Result<u8> {
+        self.enqueue_vcpu_resize(count)?
+            .recv()
+            .map_err(|_| Error::VmNotRunning)?
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn enqueue_vcpu_resize(&self, count: u8) -> Result<mpsc::Receiver<Result<u8>>> {
+        if !(1..=self.max_vcpus).contains(&count) {
+            return Err(Error::InvalidVcpuCount(count));
+        }
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.lifecycle.submit_cpu(CpuRequest {
+            target: count,
+            reply,
+        })?;
+        Ok(answer)
     }
 
     /// Grows the named writable disk to `bytes`, returning its capacity.
@@ -187,6 +236,8 @@ impl ControlRegistry {
             disks: Arc::new(self.disks),
             memory: self.memory,
             lifecycle,
+            #[cfg(target_arch = "x86_64")]
+            max_vcpus: 0,
         }
     }
 

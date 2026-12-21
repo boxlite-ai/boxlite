@@ -409,6 +409,7 @@ export function recordHttpServerRequestTelemetry(input: {
   error?: unknown
   requestId?: string
   spanContext?: TelemetryContext
+  attachFailure?: { stage: string; reason: string }
 }): Attributes {
   const disconnected = input.disconnected === true
   const execMode = input.operation === 'box.exec' ? (input.execMode ?? 'unknown') : undefined
@@ -448,6 +449,7 @@ export function recordHttpServerRequestTelemetry(input: {
       execReplayed: input.execReplayed,
       requestId: input.requestId,
       spanContext: input.spanContext,
+      attachFailure: input.attachFailure,
     })
   }
   return metricAttributes

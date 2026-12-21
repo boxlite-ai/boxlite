@@ -27,6 +27,11 @@ export default defineConfig((mode) => ({
         changeOrigin: true,
         rewriteWsOrigin: true,
       },
+      // posthog-js sends to the Console's own origin; the API serves this outside `/api`.
+      '/ingest': {
+        target: process.env.DASHBOARD_API_PROXY_TARGET || 'http://localhost:3001',
+        changeOrigin: true,
+      },
     },
     watch: {
       ignored: ['**/node_modules/**'],

@@ -72,27 +72,6 @@ pub(super) fn prepare_stream(stream: &UnixStream) -> io::Result<()> {
     stream.set_nonblocking(true)
 }
 
-// Configure the listener before accept. Darwin inherits the flag and can
-// reject setsockopt on an accepted stream whose peer has already disconnected.
-#[cfg(target_os = "macos")]
-pub(super) fn suppress_sigpipe(socket: &impl AsRawFd) -> io::Result<()> {
-    let one: libc::c_int = 1;
-    // SAFETY: the caller owns a live socket and `one` stays live across the call.
-    if unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            (&one as *const libc::c_int).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 #[cfg(not(target_os = "linux"))]
 fn set_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fcntl(F_GETFD)` / `F_SETFD` operate on the open descriptor `fd`.

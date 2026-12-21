@@ -31,7 +31,7 @@ pub use x86::{
     X86Vm,
 };
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub use x86::{X86IrqchipState, X86VcpuState, X86VmState};
+pub use x86::{X86IrqchipState, X86RestoreOptions, X86VcpuState, X86VmState};
 
 pub use error::{Error, Result};
 pub use exit::{IoCompletion, VcpuExit};

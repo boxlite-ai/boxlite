@@ -109,6 +109,10 @@ let runtime = BoxliteRuntime::default_runtime();
 | `images` | `fn images(&self) -> BoxliteResult<ImageHandle>` | The images this runtime can boot from; never fails |
 | `checkpoints` | `fn checkpoints(&self) -> CheckpointHandle` | Get the handle for managed checkpoints |
 
+Box names match exactly. If a box ID starts with `c4`, you can still create or
+clone a box named `c4`. `get_or_create` reuses only the box named `c4`.
+Local `get` accepts an unambiguous ID prefix when no exact ID or name matches.
+
 Local `remove()` returns `InvalidState` while a disk operation is busy or the disk
 lock file is missing. Retry busy removal after the operation finishes. For a
 missing lock, restore it or restart the runtime for recovery before retrying.

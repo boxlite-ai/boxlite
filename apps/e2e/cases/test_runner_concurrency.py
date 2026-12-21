@@ -17,7 +17,7 @@ import urllib.request
 import boxlite
 import pytest
 
-from conftest import drain
+from conftest import drain, wait_until_unlisted
 from e2e_auth import auth_context
 
 
@@ -90,6 +90,11 @@ async def test_exec_after_box_removed_is_typed_error(rt, image):
     box = await rt.create(boxlite.BoxOptions(image=image, auto_remove=True))
     box_id = box.id
     await rt.remove(box_id, force=True)
+    # A remove only queues the destroy; the runner still runs execs until it has
+    # destroyed the Box, so probe once the Box is no longer listed.
+    assert not await wait_until_unlisted(rt, [box_id]), (
+        f"Box {box_id} survived its removal"
+    )
 
     ctx = auth_context()
     req = urllib.request.Request(
