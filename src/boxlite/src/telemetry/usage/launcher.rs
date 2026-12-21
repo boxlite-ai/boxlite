@@ -19,13 +19,24 @@ fn trusted(dir: &Path) -> bool {
         && meta.mode() & 0o022 == 0
 }
 
+fn client_image() -> Option<PathBuf> {
+    let image = crate::util::LibraryLoadPath::get(None)?;
+    if image.is_absolute() {
+        return Some(image);
+    }
+    // dladdr can return a relative argv[0] for a statically linked client.
+    // Only the OS-reported executable can supply a directory in that case.
+    let exe = std::env::current_exe().ok()?;
+    (image.canonicalize().ok()? == exe).then_some(exe)
+}
+
 fn executable() -> Option<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(feature = "embedded-runtime")]
     if let Some(runtime) = crate::runtime::embedded::EmbeddedRuntime::get() {
         dirs.push(runtime.dir().to_owned());
     }
-    if let Some(lib) = crate::util::LibraryLoadPath::get(None)
+    if let Some(lib) = client_image()
         && let Some(dir) = lib.parent()
         && trusted(dir)
     {

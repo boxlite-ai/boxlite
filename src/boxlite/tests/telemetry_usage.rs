@@ -7,7 +7,7 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -97,6 +97,20 @@ fn advance_deadline(state: &Path) {
     let mut schedule: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     schedule["next"] = serde_json::json!(Utc::now() - chrono::Duration::seconds(1));
     fs::write(path, serde_json::to_vec(&schedule).unwrap()).unwrap();
+}
+
+#[test]
+fn relative_client_finds_its_packaged_uploader() {
+    let (_tmp, root, listener, _state) = package_client();
+    let status = child(&root, &listener, "detached_upload")
+        .current_dir(&root)
+        .arg0("./client")
+        .env("BOXLITE_TEST_USAGE_CHILD", "python")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let body = receive(&listener, "204 No Content");
+    assert_eq!(body["active_today"]["sdk"], "python");
 }
 
 #[test]
