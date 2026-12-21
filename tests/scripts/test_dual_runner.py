@@ -25,6 +25,28 @@ class DualRunnerTest(unittest.TestCase):
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertIn('BOXLITE_RUNNER_TOKEN="test-key"', settings.read_text())
 
+    def test_missing_bundle_case_restores_original_directory_on_failure(self):
+        def move_or_check(command, *args):
+            if command == "mv":
+                args[-2].rename(args[-1])
+            else:
+                self.assertEqual((command, *args[:-1]), ("test", "!", "-e"))
+                self.assertFalse(args[-1].exists())
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dual, "sudo") as sudo:
+            runner = dual.Runner(dual.A, 38080, "test")
+            runner.home = Path(tmp)
+            runner.install = runner.home / "boxlite"
+            bundles = runner.install / "agents/.bundles"
+            bundles.mkdir(parents=True)
+            original = bundles.stat().st_ino
+            sudo.side_effect = move_or_check
+            with self.assertRaisesRegex(RuntimeError, "boot failed"):
+                with runner.without_bundles():
+                    self.assertFalse(bundles.exists())
+                    raise RuntimeError("boot failed")
+            self.assertEqual(bundles.stat().st_ino, original)
+
     def setUp(self):
         self.pair = dual.Placement(SimpleNamespace(id="id-a"), SimpleNamespace(id="id-b"), {})
 

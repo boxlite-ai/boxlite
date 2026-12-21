@@ -5,7 +5,7 @@ import os
 import secrets
 import subprocess
 import time
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -68,6 +68,17 @@ class Runner:
         if active.returncode == 0:
             self.stop()
 
+    @contextmanager
+    def without_bundles(self):
+        bundles = self.install / "agents/.bundles"
+        saved = self.home / "saved-bundles"
+        sudo("mv", "-T", bundles, saved)
+        try:
+            sudo("test", "!", "-e", bundles)
+            yield
+        finally:
+            sudo("mv", "-T", saved, bundles)
+
     def provision(self, release):
         sudo("cp", "-r", release, self.install / "agents")
 
@@ -96,6 +107,9 @@ EXPECTED = {
     "test_legacy_agent_checkpoint_restore_and_restart[legacy_agent]",
     "test_legacy_agent_checkpoint_restore_and_restart[no_agent]",
     "test_legacy_agent_box_restart_and_two_transfers",
+    "test_legacy_archive_boot[reuse]",
+    "test_legacy_archive_boot[missing_bundle]",
+    "test_legacy_archive_boot[codex_sdk]",
     "test_agent_box_migration[legacy]",
     "test_agent_box_migration[direct]",
     "test_agent_box_migration[volume]",

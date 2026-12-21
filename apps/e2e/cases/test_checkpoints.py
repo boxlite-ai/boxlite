@@ -11,11 +11,13 @@ import asyncio
 import os
 import time
 import uuid
+from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from conftest import E2E_AUTO_DELETE_SECONDS, E2E_AUTO_STOP_SECONDS, drain
-from e2e_auth import request_json
+from e2e_auth import auth_context, request_json
 
 import boxlite
 
@@ -291,6 +293,46 @@ async def test_legacy_agent_checkpoint_restore_and_restart(rt, kind, runner_pair
     finally:
         await remove_box(rt, name)
     assert (await rt.checkpoints.get(checkpoint.id)).state == "ready"
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("scenario", ["reuse", "missing_bundle", "codex_sdk"])
+async def test_legacy_archive_boot(rt, runner_pair, scenario):
+    if not runner_pair:
+        pytest.skip("requires isolated Runner installations")
+    key = os.environ["BOXLITE_E2E_LEGACY_AGENT_CHECKPOINT"]
+    same_host = scenario == "missing_bundle"
+    target = runner_pair.a if same_host else runner_pair.b
+    runner_pair.select(runner_pair.b.id if same_host else runner_pair.a.id)
+    ids = set()
+    with target.without_bundles() if same_host else nullcontext():
+        for _ in range(3 if scenario == "reuse" else 1):
+            name = f"e2e-restore-{uuid.uuid4().hex[:12]}"
+            try:
+                box = await rt.create(boxlite.BoxOptions(checkpoint=key), name=name)
+                assert box.id not in ids
+                ids.add(box.id)
+                for boot in range(2 if same_host else 1):
+                    if boot:
+                        box = await restart(rt, box)
+                    assert await managed_runner(box) == target.id
+                    output = await shell(box, 'echo "$BOXLITE_BOX_ID"; cat /workspace/probe')
+                    assert output.splitlines() == [box.id, "legacy-agent-checkpoint"]
+                if scenario == "codex_sdk":
+                    proc = await asyncio.create_subprocess_exec(
+                        "go", "test", "-v", "-count=1", "-tags=boxlite_dev,boxlite_runner",
+                        "../../apps/e2e/sdks/go/restore_codex_test.go",
+                        cwd=Path(__file__).resolve().parents[3] / "sdks/go",
+                        env={**os.environ, **auth_context().api_key_sdk_env(), "RESTORED_BOX_ID": box.id},
+                        stdout=asyncio.subprocess.PIPE,
+                    )
+                    output, _ = await proc.communicate()
+                    assert proc.returncode == 0 and b"--- PASS: TestRestoredCodex " in output, output
+            finally:
+                await remove_box(rt, name)
+    assert (await rt.checkpoints.get(key)).state == "ready"
 
 
 @pytest.mark.e2e

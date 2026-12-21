@@ -922,7 +922,12 @@ local API, database, S3 storage and checkpoint emulator.
 3. The migration cases stop each source Box and drain A. The API's normal
    migration worker moves it to B. The volume case checks data and writes.
 
-Download `agent-lifecycle-junit` to inspect the baseline and seven transfer
-cases. A missing or skipped required case fails the job. Only the disposable
+The same v0.17.2 archive boots three distinct Boxes on B. A separate case
+moves A's old bundles aside during a restore and restart, then puts them
+back even on failure. Another creates and retrieves a Codex conversation
+through the SDK and checks the installed CLI version through Box exec.
+These checks use no model credentials.
+
+Download `agent-lifecycle-junit` to inspect all eleven cases. A missing or skipped required case fails the job. Only the disposable
 job controls scheduling. Running the ordinary cloud suite retains its existing
 opt-in fixtures and bounded retries.
