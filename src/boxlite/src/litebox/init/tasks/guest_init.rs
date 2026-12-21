@@ -83,6 +83,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         };
 
         if self.auto_start && self.shutdown_token.is_cancelled() {
+            guest_session.reset().await;
             let err = BoxliteError::Stopped(format!(
                 "Container bootstrap cancelled for container {container_id}"
             ));
@@ -93,9 +94,15 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         // The ready socket has already fired, but the guest may still be
         // preparing to serve. Start the lazy channel handshake while assembling
         // the request; do not issue a guest RPC until both are complete.
-        let (guest_interface, bootstrap) =
-            tokio::try_join!(biased; guest_session.guest(), prepare_bootstrap(&ctx))
-                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        let (guest_interface, bootstrap) = match tokio::try_join!(biased; guest_session.guest(), prepare_bootstrap(&ctx))
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                guest_session.reset().await;
+                log_task_error(&box_id, task_name, &e);
+                return Err(e);
+            }
+        };
 
         let outcome = run_guest_init_with_interface(
             guest_session,
@@ -965,6 +972,34 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guest_init_aborts_preconnect_on_cancel_or_prepare_failure() {
+        use super::super::guest_connect::tests::test_connect_ctx;
+        for cancel in [true, false] {
+            let (_dir, ctx, _guard, [_, sock]) = test_connect_ctx(false);
+            let session = GuestSession::new(boxlite_shared::BoxTransport::unix(sock.clone()));
+            session.preconnect();
+            tokio::task::yield_now().await;
+            ctx.lock().await.guest_session = Some(session);
+            let shutdown_token = CancellationToken::new();
+            if cancel {
+                shutdown_token.cancel();
+            }
+            let started = Arc::new(AtomicBool::new(false));
+            let task = Box::new(GuestInitTask {
+                auto_start: true,
+                started,
+                shutdown_token,
+            });
+            assert!(task.run(ctx.clone()).await.is_err());
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let acc =
+                tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept()).await;
+            assert!(acc.is_err(), "preconnect must stop (cancel={cancel})");
+            drop(ctx);
+        }
     }
 }
 

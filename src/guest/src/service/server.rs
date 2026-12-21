@@ -116,7 +116,7 @@ impl GuestServer {
     /// all guest gRPC services on a single port.
     ///
     /// If `notify_uri` is provided, connects to that URI after the server
-    /// binds, signaling the host while boot preparation finishes.
+    /// binds so the host can begin RPC traffic immediately.
     pub async fn run(
         mut self,
         listen_uri: String,
@@ -137,16 +137,13 @@ impl GuestServer {
         // Only the vsock listener verifies the host CID before serving RPCs.
         self.allow_clock_sync = matches!(&transport, BoxTransport::Vsock { .. });
 
-        // TCP on 127.0.0.1 needs loopback before binding or notifying.
-        let loopback_ready = matches!(&transport, BoxTransport::Tcp { .. })
-            || notify_uri
-                .as_deref()
-                .is_some_and(|uri| uri.starts_with("tcp://"));
-        if loopback_ready {
-            prepare_loopback().await?;
-        }
-
-        let boot_layout = self.layout.clone();
+        // Complete boot preparation before binding and notifying the host so
+        // the current_thread runtime enters serve.await immediately after bind.
+        crate::sysctl::apply_boot_hardening()?;
+        crate::boot_timing_log("kernel hardening applied");
+        prepare_loopback().await?;
+        debug!("Preparing guest layout at {}", self.layout.base().display());
+        self.layout.prepare_base()?;
 
         // Wrap self in Arc for sharing across services
         let server = Arc::new(self);
@@ -196,13 +193,7 @@ impl GuestServer {
                         Err(error) => Some(Err(error)),
                     });
 
-                serve_after_bind(
-                    server_builder.serve_with_incoming(incoming),
-                    notify_uri,
-                    boot_layout,
-                    loopback_ready,
-                )
-                .await?;
+                serve_after_bind(server_builder.serve_with_incoming(incoming), notify_uri).await?;
             }
 
             BoxTransport::Unix { socket_path } => {
@@ -226,8 +217,6 @@ impl GuestServer {
                 serve_after_bind(
                     server_builder.serve_with_incoming(UnixListenerStream::new(listener)),
                     notify_uri,
-                    boot_layout,
-                    loopback_ready,
                 )
                 .await?;
             }
@@ -244,8 +233,6 @@ impl GuestServer {
                 serve_after_bind(
                     server_builder.serve_with_incoming(TcpListenerStream::new(listener)),
                     notify_uri,
-                    boot_layout,
-                    loopback_ready,
                 )
                 .await?;
             }
@@ -263,8 +250,8 @@ async fn prepare_loopback() -> BoxliteResult<()> {
 
 async fn poll_or_spawn(fut: impl Future<Output = ()> + Send + 'static) {
     let mut fut = Box::pin(fut);
-    // Initiate the connect before synchronous boot preparation, without
-    // yielding the boot task or waiting for the notification to complete.
+    // Initiate the connect immediately before entering serve.await, without
+    // blocking the server task on the notification handshake.
     if futures::poll!(&mut fut).is_pending() {
         tokio::spawn(fut);
     }
@@ -273,8 +260,6 @@ async fn poll_or_spawn(fut: impl Future<Output = ()> + Send + 'static) {
 async fn serve_after_bind(
     serve: impl Future<Output = Result<(), tonic::transport::Error>>,
     notify_uri: Option<String>,
-    layout: GuestLayout,
-    loopback_ready: bool,
 ) -> BoxliteResult<()> {
     if let Some(uri) = notify_uri {
         poll_or_spawn(async move {
@@ -285,15 +270,6 @@ async fn serve_after_bind(
         .await;
     }
 
-    crate::sysctl::apply_boot_hardening()?;
-    crate::boot_timing_log("kernel hardening applied");
-    if !loopback_ready {
-        prepare_loopback().await?;
-    }
-    debug!("Preparing guest layout at {}", layout.base().display());
-    layout.prepare_base()?;
-
-    // RPCs are only served after boot preparation completes.
     serve
         .await
         .map_err(|e| BoxliteError::Internal(format!("Server error: {e}")))

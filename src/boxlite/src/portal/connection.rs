@@ -20,37 +20,129 @@ const MAX_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Lazy connection to guest.
 ///
-/// Connects on first use to ensure connection happens in the correct async runtime.
+/// Connects on first use (or when warmed via `preconnect`) to ensure connection
+/// happens in the correct async runtime.
 #[derive(Clone)]
 pub struct Connection {
+    inner: Arc<ConnectionInner>,
+}
+
+struct ConnectionInner {
     transport: BoxTransport,
-    channel: Arc<Mutex<Option<Channel>>>,
+    state: Mutex<ConnectionState>,
+    control: std::sync::Mutex<PreconnectControl>,
+}
+
+#[derive(Default)]
+struct PreconnectControl {
+    abort: Option<tokio::task::AbortHandle>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct ConnectionState {
+    channel: Option<Channel>,
+    preconnect: Option<(u64, tokio::task::JoinHandle<BoxliteResult<Channel>>)>,
+}
+
+impl ConnectionInner {
+    fn control(&self) -> std::sync::MutexGuard<'_, PreconnectControl> {
+        self.control.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for ConnectionInner {
+    fn drop(&mut self) {
+        if let Some(handle) = self.control().abort.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl Connection {
     /// Create a lazy connection (does not connect immediately).
     pub fn new(transport: BoxTransport) -> Self {
         Self {
-            transport,
-            channel: Arc::new(Mutex::new(None)),
+            inner: Arc::new(ConnectionInner {
+                transport,
+                state: Mutex::default(),
+                control: std::sync::Mutex::default(),
+            }),
         }
+    }
+
+    /// Start establishing the channel in the background so the transport and
+    /// HTTP/2 handshake overlaps with subsequent initialization work.
+    pub fn preconnect(&self) {
+        let Ok(mut state) = self.inner.state.try_lock() else {
+            return;
+        };
+        if state.channel.is_some() {
+            return;
+        }
+        let mut control = self.inner.control();
+        if let Some((preconnect_gen, _)) = &state.preconnect {
+            if *preconnect_gen == control.generation {
+                return;
+            }
+            state.preconnect = None;
+        }
+        let transport = self.inner.transport.clone();
+        let handle = tokio::spawn(async move { connect_transport(&transport).await });
+        control.generation = control.generation.wrapping_add(1);
+        control.abort = Some(handle.abort_handle());
+        state.preconnect = Some((control.generation, handle));
     }
 
     /// Get or establish the channel.
     pub async fn channel(&self) -> BoxliteResult<Channel> {
-        let mut guard = self.channel.lock().await;
-        if let Some(ref channel) = *guard {
+        let mut state = self.inner.state.lock().await;
+        if let Some(ref channel) = state.channel {
             return Ok(channel.clone());
         }
-        let channel = connect_transport(&self.transport).await?;
-        *guard = Some(channel.clone());
+        let channel = if let Some((preconnect_gen, handle)) = state.preconnect.as_mut() {
+            let preconnect_gen = *preconnect_gen;
+            if preconnect_gen != self.inner.control().generation {
+                state.preconnect = None;
+                connect_transport(&self.inner.transport).await?
+            } else {
+                let result = handle.await;
+                state.preconnect = None;
+                let mut control = self.inner.control();
+                if control.generation == preconnect_gen {
+                    control.abort = None;
+                }
+                match result {
+                    Ok(res) => res?,
+                    Err(e) => {
+                        return Err(BoxliteError::Internal(format!(
+                            "Guest preconnect task failed: {e}"
+                        )));
+                    }
+                }
+            }
+        } else {
+            connect_transport(&self.inner.transport).await?
+        };
+        state.channel = Some(channel.clone());
         Ok(channel)
     }
 
     /// Drop any cached channel so the next request establishes a fresh connection.
     pub async fn reset(&self) {
-        let mut guard = self.channel.lock().await;
-        *guard = None;
+        {
+            let mut control = self.inner.control();
+            control.generation = control.generation.wrapping_add(1);
+            if let Some(handle) = control.abort.take() {
+                handle.abort();
+            }
+        }
+        let mut state = self.inner.state.lock().await;
+        if let Some((_, handle)) = state.preconnect.take() {
+            handle.abort();
+            self.inner.control().abort = None;
+        }
+        state.channel = None;
     }
 }
 

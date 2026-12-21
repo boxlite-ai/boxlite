@@ -109,10 +109,10 @@ Use `tokio::task::spawn_blocking` for blocking work in async guest paths,
 including synchronous storage I/O, process waits, and PTY handshakes. Do not
 use `block_in_place`, which requires the multithreaded runtime.
 
-The guest binds its listener and schedules the host notification before finishing
-boot preparation. The notification means the listener is bound, not that RPCs
-are already being served. The server processes RPCs only after preparation
-succeeds.
+The guest completes boot preparation (sysctl hardening, loopback configuration,
+and guest layout preparation) before binding its RPC listener. After bind,
+`serve_after_bind` initiates the host notification and immediately enters
+`serve.await` so RPCs can be accepted without delay.
 
 ### Reader/writer locks
 
@@ -471,12 +471,19 @@ appears within a few milliseconds of guest-ready.
 
 Other connection errors return immediately. A socket that never becomes
 connectable reaches the timeout; the retry covers connection establishment and
-does not replay RPCs. `GuestSession::reset` clears the shared `Connection`
-channel cache so the next service interface lookup lazily establishes a fresh
-transport connection (for example, after a VM restore invalidates the previous
-channel). Existing interface handles keep their channel and in-flight RPCs are
-not replayed; when no channel is cached and no connect is in flight, `reset` is
-an immediate no-op.
+does not replay RPCs. `Connection::preconnect` (exposed via
+`GuestSession::preconnect`) warms the gRPC channel in a background task so
+transport setup overlaps with subsequent initialization work; concurrent calls
+while a preconnect is in flight or after a channel is cached are no-ops. The
+first `channel()` call reuses the in-flight preconnect result (including failure,
+so connection timeouts do not stack), and subsequent calls retry normally.
+`GuestSession::reset` or dropping the last `Connection` handle aborts any
+in-flight `preconnect` task, and `reset` clears the shared `Connection` channel
+cache so the next service interface lookup lazily establishes a fresh transport
+connection (for example, after a VM restore invalidates the previous channel).
+Existing interface handles keep their channel and in-flight RPCs are not
+replayed; when no channel is cached and no connect or preconnect is in flight,
+`reset` is an immediate no-op.
 
 The guest connection, the gvproxy control client, and the VMM resize socket client
 (`request_resize` in `src/boxlite/src/vmm/vmm_socket.rs`) write through
@@ -493,7 +500,8 @@ the writing task.
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=closed_peer` for the
 closed-peer regressions of the guest connection and the Box tunnel, and
 `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection` for
-delayed-listener, timeout, channel-reset, and permanent-error regressions.
+delayed-listener, timeout, preconnect, channel-reset, and permanent-error
+regressions.
 
 ### Guest agent
 
@@ -788,11 +796,16 @@ Host                              Guest (Box)
 ```
 
 `Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. On the
-guest, `serve_after_bind` initiates the host ready notification synchronously
-via `futures::poll!` and spawns it only if `Pending`, before boot hardening and
-layout preparation. On the host, `GuestInitTask` uses `tokio::try_join!` to
-start the lazy gRPC channel handshake concurrently with assembling the bootstrap
-configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
+guest, boot hardening, loopback configuration, and layout preparation finish
+before binding the RPC listener; `serve_after_bind` then initiates the host
+ready notification synchronously via `futures::poll!`, spawns it only if
+`Pending`, and immediately enters `serve.await`. On the host, for non-reattach
+boots, `GuestConnectTask` calls `GuestSession::preconnect()` upon receiving the
+ready notification to warm the gRPC channel early (reattach skips preconnect).
+`GuestInitTask` then uses `tokio::try_join!` to consume that preconnected
+channel concurrently with `prepare_bootstrap` before issuing `Guest.Bootstrap`,
+calling `GuestSession::reset()` to abort any in-flight preconnect immediately
+if startup is cancelled early or bootstrap preparation fails. `Guest.Bootstrap` can also start
 init for a fresh boot with no user main command or published ports
 (`auto_start=true`). Under `runtime.shutdown()`, non-detached auto-started boots
 are cancelled and rolled back by `CleanupGuard` (persisting `Failed` and syncing
