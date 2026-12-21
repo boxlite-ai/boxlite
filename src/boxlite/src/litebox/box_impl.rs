@@ -974,18 +974,66 @@ impl BoxImpl {
     async fn stop_inner(&self, deadline: Option<tokio::time::Instant>) -> BoxliteResult<()> {
         let t0 = Instant::now();
 
+        let (status, state_pid, run) = {
+            let state = self.state.read();
+            (state.status, state.pid, BoxRun::from_state(&state))
+        };
+        let has_checkpoint = status != BoxStatus::Running
+            && self.layout.checkpoint_dir().try_exists().unwrap_or(true);
+        // Pre-verify non-Running boxes that may still own a live shim or
+        // checkpoint before early exit or cancelling handle tokens so an
+        // identity refusal leaves the handle, shim.pid, checkpoint/, and DB
+        // state intact.
+        let non_running_shim = if status != BoxStatus::Running
+            && (status == BoxStatus::Paused || state_pid.is_some() || has_checkpoint)
+        {
+            match crate::util::PidFileReader::at(self.layout.pid_file_path())
+                .inspect_for_pid(state_pid)
+            {
+                crate::util::PausedShimState::Live(shim) => Some(shim.identity()),
+                crate::util::PausedShimState::Exited => None,
+                crate::util::PausedShimState::UnverifiedLive => {
+                    return Err(BoxliteError::InvalidState(format!(
+                        "Box {} cannot stop {} shim without verified shim.pid identity",
+                        self.id(),
+                        status
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let remove_pid_file = || {
+            let pid_path = self.layout.pid_file_path();
+            match std::fs::remove_file(&pid_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    box_id = %self.config.id,
+                    path = %pid_path.display(),
+                    error = %e,
+                    "Failed to remove PID file"
+                ),
+            }
+        };
+
         // Early exit if already stopped (idempotent, prevents double-counting)
         // Note: We check status, not shutdown_token, because the token may be cancelled
         // by runtime.shutdown() before stop() is called on each box.
-        if self.state.read().status == BoxStatus::Stopped {
+        if status == BoxStatus::Stopped && non_running_shim.is_none() && state_pid.is_none() {
+            if has_checkpoint {
+                crate::runtime::rt_impl::clear_aborted_checkpoint(
+                    self.id(),
+                    &self.layout.checkpoint_dir(),
+                );
+                remove_pid_file();
+            }
             if self.config.options.removes_on_stop() && !self.auto_removed.load(Ordering::Acquire) {
                 self.runtime.remove_box_locked(self.id(), false)?;
                 self.auto_removed.store(true, Ordering::Release);
             }
             return Ok(());
         }
-
-        let run = BoxRun::from_state(&self.state.read());
         self.shutdown_token.cancel();
         self.exec_shutdown_token.cancel();
 
@@ -993,9 +1041,10 @@ impl BoxImpl {
         // shim. Calling live_state() on Configured/Failed would route
         // through the restart pipeline and spawn a new VM — exactly what
         // stop() must NOT do.
-        let should_attach = self.state.read().status == BoxStatus::Running;
-        let exit_observed =
-            run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
+        let should_attach = status == BoxStatus::Running;
+        let exit_observed = status != BoxStatus::Paused
+            && non_running_shim.is_none()
+            && run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
         let mut stopped_by_handler = false;
         if exit_observed {
             crate::jailer::reap_box(self.id());
@@ -1054,24 +1103,46 @@ impl BoxImpl {
                 }
                 stopped_by_handler = true;
             }
+        } else if let Some(process) = non_running_shim {
+            let remaining = deadline
+                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let vm = VmHandle::from_pid(crate::vmm::VmIdentity {
+                box_id: self.id().clone(),
+                layout: self.layout.clone(),
+                engine: self.config.engine_kind,
+                process,
+            });
+            vm.stop_by_signal(remaining).await?;
+            match crate::util::PidFileReader::at(self.layout.pid_file_path())
+                .inspect_for_pid(state_pid)
+            {
+                crate::util::PausedShimState::Exited => {}
+                crate::util::PausedShimState::Live(_)
+                | crate::util::PausedShimState::UnverifiedLive => {
+                    return Err(BoxliteError::InvalidState(format!(
+                        "Box {} shim remained alive after stop",
+                        self.id()
+                    )));
+                }
+            }
+            stopped_by_handler = true;
         }
-        // If the shim is gone (attach found nothing to attach to), or the
-        // status was not Running, fall through to cleanup without a VM stop.
-
-        // Clean up PID file (single source of truth)
-        let pid_path = self.layout.pid_file_path();
-        match std::fs::remove_file(&pid_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(
-                box_id = %self.config.id,
-                path = %pid_path.display(),
-                error = %e,
-                "Failed to remove PID file"
-            ),
-        }
+        // If the shim is gone (attach found nothing to attach to, or a
+        // non-Running shim is provably exited / PID-reused), fall through to
+        // cleanup without signalling an unrelated process.
 
         let commit = self.finish_stop(StopReason::Requested)?;
+
+        // Clean up PID file only after DB state commits so a failed save keeps
+        // the PID-reuse fingerprint intact for retry.
+        remove_pid_file();
+
+        if status == BoxStatus::Paused || (status == BoxStatus::Stopped && has_checkpoint) {
+            crate::runtime::rt_impl::clear_aborted_checkpoint(
+                self.id(),
+                &self.layout.checkpoint_dir(),
+            );
+        }
         let watcher_exit = run.and_then(|run| {
             if !stopped_by_handler {
                 // A shim that exited before attach can still be our waitable child.
@@ -1105,10 +1176,16 @@ impl BoxImpl {
                 StopReason::Requested => {
                     state.clear_health_status();
                     // Only transition to Stopped if we were Running (or another active
-                    // state). A Configured box (never started) stays Configured so the
-                    // next start() triggers full initialization (creating disks).
-                    if !state.status.is_configured() {
+                    // state). A Configured box stays Configured so the next start()
+                    // triggers full initialization (creating disks), while any stale
+                    // PID from a confirmed-exited shim is cleared.
+                    if state.status.is_configured() {
+                        if state.pid.is_some() {
+                            state.set_pid(None);
+                        }
+                    } else {
                         crate::runtime::rt_impl::record_main_command_exit(&mut state, &exit_file);
+                        state.pending_memory_restore = false;
                     }
                 }
                 StopReason::Exited { health_checked } => {

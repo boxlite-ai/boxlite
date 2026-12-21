@@ -153,12 +153,35 @@ two independent formats and version namespaces:
      all-zero blocks so sparse files with holes and solid zero-filled files of
      the same length produce identical digests. `container_disk_checksum`,
      `state_checksum`, and `guest_rootfs_checksum` use `sha256:<hex>`.
-   - The current local VMM backend does not enable full checkpoint export or
-     import. The disk-only importer rejects `"format": "full"` manifests—as
-     well as legacy draft bare `"version": 8` manifests or legacy
-     `version`-based manifests carrying a non-null `"memory_checkpoint"`—with
-     `Unsupported` during preflight (`"format": "disk"` manifests with any
-     `"memory_checkpoint"`, including `null`, are rejected as a format error).
+   - **Trusted import preflight and staging:** During import, `manifest.json` is
+     preflighted in memory before extracting payload members. Legacy draft bare
+     `"version": 8` manifests or legacy `version`-based manifests carrying a
+     non-null `"memory_checkpoint"` are rejected fail-closed with `Unsupported`
+     (and `"format": "disk"` manifests with any `"memory_checkpoint"`, including
+     `null`, are rejected as a format error). For `"format": "full"` archives,
+     import verifies non-empty `container_disk_checksum`, `state_size_bytes > 0`,
+     `memory_size_bytes > 0`, `ArchiveImportPolicy::Trusted` (untrusted uploads
+     are rejected with `Unsupported`), `"native"` engine/platform compatibility
+     (fail-closed while the local backend keeps memory checkpoints disabled),
+     the `sha256:` prefix on `state_checksum`, and the `sparse-sha256:` prefix
+     on `memory_checksum` before extracting, checking logical sizes of `state`
+     and `memory`, and verifying all four checksums (`disk.qcow2`, `state`,
+     `memory`, `guest-rootfs.ext4`) in parallel.
+   - **Isolated staging, DB restore latch, and offline fencing:** Extracted
+     `disk.qcow2`, `state`, `memory`, and `guest-rootfs.ext4` are staged inside
+     an isolated `import-staging-*` directory under the runtime `temp_dir` so
+     extra archive members cannot leak into `box_home`. No disk receipt file is
+     written; the box is provisioned in `Configured` status with
+     `pending_memory_restore = true` and `rootfs_initialized = Some(true)`.
+     Before a shim reads its launch configuration, `BoxStore::consume_memory_restore`
+     atomically clears `pending_memory_restore` and records `pid` inside an
+     `IMMEDIATE` SQLite transaction under `PRAGMA synchronous=FULL`. During
+     startup recovery, `recover_single_box` isolates per-box errors, classifies
+     live vs. dead/reused PIDs via `PidFileReader` fingerprints, fences live
+     uncommitted checkpoint shims as `Paused`, and deletes stale `checkpoint/`
+     directories only after persisting DB state. Offline disk mutations
+     (snapshots and clones) reject boxes with `pending_memory_restore`,
+     `Paused` status, or a live shim on a non-`Running` row.
 
 **Fail-closed rejection rules:**
 

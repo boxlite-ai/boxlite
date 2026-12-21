@@ -121,6 +121,20 @@ pub(crate) fn stash_exit_file(layout: &BoxFilesystemLayout) {
     }
 }
 
+/// Remove a staged/residual checkpoint directory only after DB state is committed.
+pub(crate) fn clear_aborted_checkpoint(box_id: &BoxID, checkpoint_dir: &std::path::Path) {
+    if checkpoint_dir.exists()
+        && let Err(e) = std::fs::remove_dir_all(checkpoint_dir)
+    {
+        tracing::warn!(
+            box_id = %box_id,
+            path = %checkpoint_dir.display(),
+            error = %e,
+            "Failed to remove staged checkpoint directory during recovery"
+        );
+    }
+}
+
 /// Move a directory tree, falling back to recursive copy + remove if rename
 /// fails with EXDEV. The import/clone staging dir and the canonical boxes dir
 /// can live on different filesystems (e.g. a tmpfs scratch area vs the on-disk
@@ -1573,23 +1587,61 @@ impl RuntimeImpl {
                 continue;
             }
 
-            eprintln!(
-                "[boxlite] Auto-stopping non-detached box: id={}, pid={pid}",
-                config.id
-            );
-
             let box_layout = self
                 .layout
                 .box_layout(config.id.as_str(), false)
                 .expect("box_layout is infallible");
+            let has_checkpoint = box_layout.checkpoint_dir().try_exists().unwrap_or(true);
+            let verified_checkpoint_shim = if has_checkpoint || state.pending_memory_restore {
+                match crate::util::PidFileReader::at(box_layout.pid_file_path())
+                    .inspect_for_pid(state.pid)
+                {
+                    crate::util::PausedShimState::Live(shim) => Some(shim.identity()),
+                    crate::util::PausedShimState::UnverifiedLive => {
+                        self.sync_cleanup_pending.store(true, Ordering::Release);
+                        tracing::warn!(
+                            box_id = %config.id,
+                            pid = pid,
+                            "Sync shutdown deferred: refusing to signal unverified checkpoint shim PID"
+                        );
+                        continue;
+                    }
+                    crate::util::PausedShimState::Exited => {
+                        tracing::warn!(
+                            box_id = %config.id,
+                            pid = pid,
+                            "Sync shutdown skipped: checkpoint shim exited or PID was reused"
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            eprintln!(
+                "[boxlite] Auto-stopping non-detached box: id={}, pid={pid}",
+                config.id
+            );
 
             let stop = self
                 .cleanup_handle(&config, &box_layout, run)
                 .and_then(|vm| match vm {
                     Some(vm) => vm.stop_with_timeout(std::time::Duration::from_secs(5)),
                     None => {
-                        stop_unverified(pid, &config.id);
-                        Ok(())
+                        if let Some(process) = verified_checkpoint_shim {
+                            let vm = crate::vmm::VmHandle::from_pid(crate::vmm::VmIdentity {
+                                box_id: config.id.clone(),
+                                layout: box_layout.clone(),
+                                engine: config.engine_kind,
+                                process,
+                            });
+                            vm.verify_for_cleanup(pid)?;
+                            vm.stop_with_timeout(std::time::Duration::from_secs(5))
+                        } else {
+                            stop_unverified(pid, &config.id);
+                            Ok(())
+                        }
                     }
                 });
             if let Err(error) = stop {
@@ -2140,7 +2192,9 @@ impl RuntimeImpl {
     ///
     /// Caller provides `staging_dir` (already created with disks in place) and
     /// `options` for the box configuration. The staging directory is renamed to
-    /// the canonical `boxes_dir/<box_id>` path. Clones and imports start stopped.
+    /// the canonical `boxes_dir/<box_id>` path. Clones and disk imports start
+    /// stopped; full memory checkpoint imports start configured with a pending
+    /// restore latch.
     ///
     /// `resolved_image` is what the staged disk was built from, when the caller
     /// knows. It has to be passed in: the new box's first start reuses that
@@ -2156,10 +2210,36 @@ impl RuntimeImpl {
         resolved_image: Option<crate::images::ResolvedImage>,
         clone_dependency: Option<CloneDependency>,
     ) -> BoxliteResult<LiteBox> {
+        self.provision_box_with_restore(
+            staging_dir,
+            name,
+            options,
+            restore_key,
+            resolved_image,
+            clone_dependency,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn provision_box_with_restore(
+        self: &Arc<Self>,
+        staging_dir: std::path::PathBuf,
+        name: Option<String>,
+        options: BoxOptions,
+        restore_key: Option<String>,
+        resolved_image: Option<crate::images::ResolvedImage>,
+        clone_dependency: Option<CloneDependency>,
+        restore_container_id: Option<ContainerID>,
+        restore_outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+    ) -> BoxliteResult<LiteBox> {
         use crate::litebox::config::ContainerRuntimeConfig;
 
         let box_id = BoxIDMint::mint();
-        let container_id = ContainerID::new();
+        let has_memory_restore = restore_container_id.is_some();
+        let container_id = restore_container_id.unwrap_or_default();
         let now = Utc::now();
 
         // Move staging dir to canonical path (cross-fs safe: staging may be on
@@ -2186,8 +2266,18 @@ impl RuntimeImpl {
         };
 
         let mut state = BoxState::new();
-        state.set_status(BoxStatus::Stopped);
+        let initial_status = if has_memory_restore {
+            BoxStatus::Configured
+        } else {
+            BoxStatus::Stopped
+        };
+        state.set_status(initial_status);
         state.resolved_image = resolved_image;
+        state.pending_memory_restore = has_memory_restore;
+        if has_memory_restore {
+            state.rootfs_initialized = Some(true);
+        }
+        state.outbound_policy = restore_outbound_policy;
 
         if let Err(e) = self
             .persist_box_with_locks(
@@ -2317,6 +2407,17 @@ impl RuntimeImpl {
         // - Only Running boxes must have a directory
         let mut boxes_to_remove = Vec::new();
         for (config, state) in &persisted {
+            let shim_state =
+                PidFileReader::at(config.box_home.join("shim.pid")).inspect_for_pid(state.pid);
+            if !matches!(shim_state, crate::util::PausedShimState::Exited) {
+                tracing::warn!(
+                    box_id = %config.id,
+                    pid = ?state.pid,
+                    ?shim_state,
+                    "Skipping recovery removal because shim is live or unverified"
+                );
+                continue;
+            }
             let should_remove = if config.options.removes_on_stop() {
                 tracing::info!(
                     box_id = %config.id,
@@ -2378,14 +2479,63 @@ impl RuntimeImpl {
         }
 
         // Phase 1.5: Recover any pending snapshots that were interrupted by a crash.
+        // Skip boxes that have a live shim, a pending/paused restore state, or a
+        // checkpoint directory (including unreadable ones) to avoid corrupting live disks.
         {
+            let persisted_by_id: HashMap<&str, &BoxState> = persisted
+                .iter()
+                .map(|(config, state)| (config.id.as_str(), state))
+                .collect();
             let boxes_dir = self.layout.boxes_dir();
             if boxes_dir.exists()
                 && let Ok(entries) = std::fs::read_dir(&boxes_dir)
             {
                 for entry in entries.flatten() {
-                    if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                        crate::litebox::local_snapshot::recover_pending_snapshot(&entry.path());
+                    if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    let box_state = persisted_by_id.get(name_str.as_ref()).copied();
+                    if box_state.is_some_and(|state| {
+                        state.pending_memory_restore || state.status == BoxStatus::Paused
+                    }) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "Skipping pending snapshot recovery for box with pending/paused checkpoint state"
+                        );
+                        continue;
+                    }
+                    let expected_pid = box_state.and_then(|state| state.pid);
+                    let shim_state =
+                        PidFileReader::at(path.join("shim.pid")).inspect_for_pid(expected_pid);
+                    if !matches!(shim_state, crate::util::PausedShimState::Exited) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            pid = ?expected_pid,
+                            ?shim_state,
+                            "Skipping pending snapshot recovery for box with live or unverified shim"
+                        );
+                        continue;
+                    }
+                    match BoxFilesystemLayout::checkpoint_dir_for(&path).try_exists() {
+                        Ok(false) => {
+                            crate::litebox::local_snapshot::recover_pending_snapshot(&path);
+                        }
+                        Ok(true) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                "Skipping pending snapshot recovery while checkpoint directory exists"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                path = %path.display(),
+                                error = %e,
+                                "Skipping pending snapshot recovery due to unreadable checkpoint directory"
+                            );
+                        }
                     }
                 }
             }
@@ -2408,96 +2558,9 @@ impl RuntimeImpl {
         }
 
         let mut watchers = Vec::new();
-        for (config, mut state) in persisted {
-            let box_id = &config.id;
-            let original_status = state.status;
-            let original_pid = state.pid;
-            let original_lock_id = state.lock_id;
-            if state.lock_id.is_none() {
-                let lock_id = self.lock_manager.allocate()?;
-                self.disk_lock_manager.allocate_and_retrieve(lock_id)?;
-                state.set_lock_id(lock_id);
-            }
-
-            let box_layout = self.layout.box_layout(box_id.as_str(), false)?;
-            let pid_path = box_layout.pid_file_path();
-            let exit_path = box_layout.exit_file_path();
-            let had_stale_exit = exit_path.exists();
-
-            let shim = PidFileReader::at(&pid_path)
-                .live_shim()
-                .map(|record| record.identity());
-            match shim {
-                Some(record) => {
-                    state.adopt_recovered_shim(record.pid);
-                    if had_stale_exit {
-                        stash_exit_file(&box_layout);
-                        tracing::warn!(box_id = %box_id, pid = record.pid, "Stashed exit file from an earlier lifecycle");
-                    }
-                    if record.start_time.is_none() {
-                        tracing::warn!(box_id = %box_id, pid = record.pid, "Recovered legacy shim without a start-time fingerprint");
-                    } else {
-                        tracing::info!(box_id = %box_id, pid = record.pid, "Recovered running box from PID file");
-                    }
-                }
-                None => {
-                    // PID is dead or missing — clean the stale PID file.
-                    let _ = std::fs::remove_file(&pid_path);
-
-                    if had_stale_exit && crate::vmm::ExitInfo::from_file(&exit_path).is_some() {
-                        // Shim crashed in a prior lifecycle. Surface as
-                        // Failed with the crash report; the exit file
-                        // stays as the failure artifact (active slot).
-                        let report = crate::litebox::CrashReport::from_exit_file(
-                            &exit_path,
-                            &box_layout.console_output_path(),
-                            &box_layout.stderr_file_path(),
-                            box_id.as_str(),
-                            None,
-                        );
-                        state.mark_failed(&report.client_message);
-                        tracing::error!(
-                            box_id = %box_id,
-                            "Box crashed in a prior lifecycle:\n{}",
-                            report.operator_report
-                        );
-                        tracing::warn!(
-                            box_id = %box_id,
-                            "Box crashed; marked Failed with crash report"
-                        );
-                    } else if state.status == BoxStatus::Running {
-                        // A Running box whose shim is gone: the guest powered
-                        // off because its main command exited (docker
-                        // semantics), and no live watcher was around to see it
-                        // — this process was not running at the time. Take the
-                        // exit code from the record the guest left behind.
-                        //
-                        // The container id lives in the box *config*
-                        // (BoxState.container_id is never persisted).
-                        record_main_command_exit(
-                            &mut state,
-                            &box_layout.container_exit_file(config.container.id.as_str()),
-                        );
-                        tracing::warn!(
-                            box_id = %box_id,
-                            exit_code = ?state.exit_code,
-                            "Shim not verifiable (file missing, process dead, or PID reuse); \
-                             marked Stopped"
-                        );
-                    }
-                }
-            }
-
-            // Save updated state to database if changed
-            if state.status != original_status
-                || state.pid != original_pid
-                || state.lock_id != original_lock_id
-            {
-                self.box_manager.save_box(box_id, &state)?;
-            }
-            if let Some(shim) = shim {
-                let (bx, _) = self.get_or_create_box_impl(config, state);
-                watchers.push((bx, shim));
+        for (config, state) in persisted {
+            if let Some(watcher) = self.recover_single_box(config, state)? {
+                watchers.push(watcher);
             }
         }
 
@@ -2515,6 +2578,212 @@ impl RuntimeImpl {
 
         tracing::info!("Box recovery complete");
         Ok(watchers)
+    }
+
+    /// Recover a single persisted box using DB state and `PidFileReader` liveness.
+    ///
+    /// Returns `Ok(Some((box_impl, shim_record)))` when a live `Running` shim
+    /// should be watched, `Ok(None)` otherwise. Per-box checkpoint/PID
+    /// filesystem probe errors are logged and skipped so one bad box cannot
+    /// block healthy boxes; lock-table and DB persistence errors propagate to
+    /// `recover_boxes()` and reject runtime initialization.
+    fn recover_single_box(
+        self: &Arc<Self>,
+        config: BoxConfig,
+        mut state: BoxState,
+    ) -> BoxliteResult<Option<(SharedBoxImpl, crate::util::PidRecord)>> {
+        use crate::util::{PausedShimState, PidFileReader};
+
+        let box_id = config.id.clone();
+        let original_status = state.status;
+        let original_pid = state.pid;
+        let original_lock_id = state.lock_id;
+        let original_pending_memory_restore = state.pending_memory_restore;
+        if state.lock_id.is_none() {
+            let lock_id = self.lock_manager.allocate()?;
+            if let Err(e) = self.disk_lock_manager.allocate_and_retrieve(lock_id) {
+                let _ = self.lock_manager.free(lock_id);
+                return Err(e);
+            }
+            state.set_lock_id(lock_id);
+        }
+
+        let box_layout = self.layout.box_layout(box_id.as_str(), false)?;
+        let pid_path = box_layout.pid_file_path();
+        let exit_path = box_layout.exit_file_path();
+        let checkpoint_dir = box_layout.checkpoint_dir();
+        let (had_pid_file, had_stale_exit, has_checkpoint) = match (|| -> std::io::Result<_> {
+            Ok((
+                pid_path.try_exists()?,
+                exit_path.try_exists()?,
+                checkpoint_dir.try_exists()?,
+            ))
+        })() {
+            Ok(flags) => flags,
+            Err(error) => {
+                // Persist a newly allocated legacy lock_id before skipping the
+                // unreadable box; DB persistence failures remain hard errors.
+                if state.lock_id != original_lock_id {
+                    self.box_manager.save_box(&box_id, &state)?;
+                }
+                tracing::error!(
+                    box_id = %box_id,
+                    error = %error,
+                    "Failed to inspect box checkpoint/PID files during recovery; skipping box"
+                );
+                return Ok(None);
+            }
+        };
+        let pid_reader = PidFileReader::at(&pid_path);
+        let strict_unverified =
+            has_checkpoint || state.pending_memory_restore || state.status != BoxStatus::Running;
+        let shim = if strict_unverified {
+            match pid_reader.inspect_for_pid(state.pid) {
+                PausedShimState::Live(record) => Some(record.identity()),
+                PausedShimState::Exited => None,
+                PausedShimState::UnverifiedLive => {
+                    // Persist a newly allocated legacy lock_id before skipping the
+                    // unverified box; DB persistence failures remain hard errors.
+                    if state.lock_id != original_lock_id {
+                        self.box_manager.save_box(&box_id, &state)?;
+                    }
+                    tracing::error!(
+                        box_id = %box_id,
+                        pid = ?state.pid,
+                        "Unverified live PID during recovery; refusing to mutate state \
+                         or delete checkpoint"
+                    );
+                    return Ok(None);
+                }
+            }
+        } else {
+            // Preserve the existing recovery contract for ordinary Running boxes
+            // without checkpoint state: missing or corrupt shim.pid settles to
+            // Stopped, while a live legacy single-line shim.pid stays adoptable.
+            pid_reader.live_shim().map(|record| record.identity())
+        };
+
+        let mut retire_checkpoint = false;
+        match shim {
+            Some(record) => {
+                if has_checkpoint && state.status != BoxStatus::Running {
+                    // Delivery crossed the DB latch boundary, but Running was
+                    // never committed. Fence as Paused without adopting it or
+                    // registering a Running watcher, and preserve checkpoint/.
+                    state.set_status(BoxStatus::Paused);
+                    state.set_pid(Some(record.pid));
+                    state.started_at = None;
+                    state.pending_memory_restore = false;
+                    if state.status != original_status
+                        || state.pid != original_pid
+                        || state.lock_id != original_lock_id
+                        || state.pending_memory_restore != original_pending_memory_restore
+                    {
+                        self.box_manager.save_box(&box_id, &state)?;
+                    }
+                    tracing::warn!(
+                        box_id = %box_id,
+                        pid = record.pid,
+                        "Fenced live uncommitted checkpoint shim as Paused"
+                    );
+                    return Ok(None);
+                }
+
+                state.adopt_recovered_shim(record.pid);
+                if had_stale_exit {
+                    stash_exit_file(&box_layout);
+                    tracing::warn!(box_id = %box_id, pid = record.pid, "Stashed exit file from an earlier lifecycle");
+                }
+                tracing::info!(box_id = %box_id, pid = record.pid, "Recovered running box from PID file");
+            }
+            None => {
+                let restore_not_spawned = state.pending_memory_restore
+                    && matches!(state.status, BoxStatus::Configured | BoxStatus::Failed);
+
+                if had_stale_exit && crate::vmm::ExitInfo::from_file(&exit_path).is_some() {
+                    // Shim crashed in a prior lifecycle. Surface as
+                    // Failed with the crash report; the exit file
+                    // stays as the failure artifact (active slot).
+                    let report = crate::litebox::CrashReport::from_exit_file(
+                        &exit_path,
+                        &box_layout.console_output_path(),
+                        &box_layout.stderr_file_path(),
+                        box_id.as_str(),
+                        None,
+                    );
+                    state.mark_failed(&report.client_message);
+                    if !restore_not_spawned {
+                        retire_checkpoint = true;
+                    }
+                    tracing::error!(
+                        box_id = %box_id,
+                        "Box crashed in a prior lifecycle:\n{}",
+                        report.operator_report
+                    );
+                    tracing::warn!(
+                        box_id = %box_id,
+                        "Box crashed; marked Failed with crash report"
+                    );
+                } else if state.status == BoxStatus::Running {
+                    // A Running box whose shim is gone: the guest powered
+                    // off because its main command exited (docker
+                    // semantics), and no live watcher was around to see it
+                    // — this process was not running at the time. Take the
+                    // exit code from the record the guest left behind.
+                    //
+                    // The container id lives in the box *config*
+                    // (BoxState.container_id is never persisted).
+                    record_main_command_exit(
+                        &mut state,
+                        &box_layout.container_exit_file(config.container.id.as_str()),
+                    );
+                    retire_checkpoint = true;
+                    tracing::warn!(
+                        box_id = %box_id,
+                        exit_code = ?state.exit_code,
+                        "Shim not verifiable (file missing, process dead, or PID reuse); \
+                         marked Stopped"
+                    );
+                } else if !restore_not_spawned
+                    && (has_checkpoint || had_pid_file || state.status != BoxStatus::Configured)
+                {
+                    retire_checkpoint = true;
+                    match state.status {
+                        BoxStatus::Configured | BoxStatus::Paused | BoxStatus::Stopping => {
+                            state.mark_stop();
+                        }
+                        _ if state.pid.is_some() => {
+                            state.set_pid(None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if retire_checkpoint {
+            state.pending_memory_restore = false;
+        }
+        // Save updated state to database before removing checkpoint evidence.
+        if state.status != original_status
+            || state.pid != original_pid
+            || state.lock_id != original_lock_id
+            || state.pending_memory_restore != original_pending_memory_restore
+        {
+            self.box_manager.save_box(&box_id, &state)?;
+        }
+        if retire_checkpoint && has_checkpoint {
+            clear_aborted_checkpoint(&box_id, &checkpoint_dir);
+        }
+        if shim.is_none() && had_pid_file {
+            let _ = std::fs::remove_file(&pid_path);
+        }
+        if let Some(shim) = shim {
+            let (bx, _) = self.get_or_create_box_impl(config, state);
+            Ok(Some((bx, shim)))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Scan filesystem for orphaned box directories and remove them.
@@ -2575,6 +2844,17 @@ impl RuntimeImpl {
 
         for orphan_id in orphaned {
             let orphan_dir = boxes_dir.join(orphan_id);
+            if crate::util::PidFileReader::at(orphan_dir.join("shim.pid"))
+                .live_shim()
+                .is_some()
+            {
+                tracing::error!(
+                    box_id = %orphan_id,
+                    path = %orphan_dir.display(),
+                    "Skipping orphaned directory removal because a live shim is recorded"
+                );
+                continue;
+            }
             tracing::warn!(
                 box_id = %orphan_id,
                 path = %orphan_dir.display(),
@@ -3499,7 +3779,7 @@ mod tests {
     }
 
     /// Create a RuntimeImpl with isolated temp directory.
-    fn create_test_runtime() -> (SharedRuntimeImpl, TempDir) {
+    pub(super) fn create_test_runtime() -> (SharedRuntimeImpl, TempDir) {
         let temp_dir = TempDir::new_in("/tmp").expect("Failed to create temp dir");
         let options = BoxliteOptions {
             home_dir: temp_dir.path().to_path_buf(),
@@ -3753,7 +4033,7 @@ mod tests {
     }
 
     /// Create a BoxState with Running status and a given PID.
-    fn running_state(pid: u32) -> BoxState {
+    pub(super) fn running_state(pid: u32) -> BoxState {
         let mut state = BoxState::new();
         state.status = BoxStatus::Running;
         state.pid = Some(pid);
@@ -3761,7 +4041,7 @@ mod tests {
     }
 
     /// Spawn a dummy sleep process and return its PID.
-    fn spawn_dummy_process() -> (u32, std::process::Child) {
+    pub(super) fn spawn_dummy_process() -> (u32, std::process::Child) {
         let child = std::process::Command::new("sleep")
             .arg("300")
             .spawn()
@@ -3770,7 +4050,7 @@ mod tests {
         (pid, child)
     }
 
-    struct ChildGuard(std::process::Child);
+    pub(super) struct ChildGuard(pub(super) std::process::Child);
 
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -3794,7 +4074,7 @@ mod tests {
 
     /// Create a BoxConfig whose box_home aligns with the runtime's layout.
     /// This is needed for tests that verify PID file operations.
-    fn test_box_config_in_layout(detach: bool, runtime: &RuntimeImpl) -> BoxConfig {
+    pub(super) fn test_box_config_in_layout(detach: bool, runtime: &RuntimeImpl) -> BoxConfig {
         let id = BoxIDMint::mint();
         let box_home = runtime.layout.boxes_dir().join(id.as_str());
         BoxConfig {
@@ -4421,7 +4701,7 @@ mod tests {
 
     /// Write a two-line `shim.pid` whose start-time matches the live PID
     /// so the recovery and stop fingerprint checks adopt it.
-    fn write_pid_file_with_fingerprint(pid_file: &std::path::Path, pid: u32) {
+    pub(super) fn write_pid_file_with_fingerprint(pid_file: &std::path::Path, pid: u32) {
         if let Some(parent) = pid_file.parent() {
             std::fs::create_dir_all(parent).expect("create box directory");
         }
@@ -5516,3 +5796,7 @@ mod disk_lock_tests;
 #[cfg(test)]
 #[path = "tests/force_remove_exec_wait.rs"]
 mod force_remove_exec_wait_tests;
+
+#[cfg(test)]
+#[path = "tests/recovery_checkpoint.rs"]
+mod recovery_checkpoint_tests;

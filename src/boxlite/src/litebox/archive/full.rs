@@ -19,7 +19,6 @@ pub(crate) const STATE_FILENAME: &str = "state";
 pub(crate) const MEMORY_FILENAME: &str = "memory";
 
 /// Guest rootfs disk filename inside full checkpoint archives and `box_home/checkpoint/`.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) const GUEST_ROOTFS_FILENAME: &str = "guest-rootfs.ext4";
 
 /// Full VM memory and device checkpoint metadata stored in `format: "full"` manifests.
