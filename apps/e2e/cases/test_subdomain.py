@@ -1,4 +1,4 @@
-"""One retained, environment-configured hostname across every public client."""
+"""Retained client bindings and a separate disposable platform-domain claim."""
 
 import asyncio
 import fcntl
@@ -11,13 +11,13 @@ import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import pytest
 from domain_client import CLIENTS, DomainClient
 from e2e_auth import auth_context
 from network_fixtures import PORT, prepare, service_box
-from preview import PreviewURL, Reply, api, require
+from preview import PreviewURL, Reply, api, http, require
 
 import boxlite
 
@@ -181,6 +181,54 @@ async def test_subdomain_clients(subdomain_hostname, rt, image, tmp_path, sdk):
         await expect_http(first.uri(), 200, marker)
 
 
+async def _domain_inventory(ctx):
+    reply = await api(ctx, "GET", "domains")
+    assert reply.status == 200
+    return json.loads(reply.body)
+
+
+async def test_domain_first_claim(e2e_auth):
+    label = "test-65535"
+    before = await _domain_inventory(e2e_auth)
+    suffix = before["domain_suffix"]
+    if not suffix:
+        pytest.skip("platform domains are not configured")
+    hostname = f"{label}.{suffix}"
+    if any(d["hostname"] == hostname for d in before["domains"]):
+        pytest.skip(f"{hostname} is already held; refusing to delete a pre-existing domain")
+    assert before["remaining"] > 0, "first claim requires a free platform domain slot"
+    assert e2e_auth.path_prefix, "managed-domain deletion requires an organization ID"
+    org = quote(e2e_auth.path_prefix, safe="")
+    delete_url = e2e_auth.url_for(f"organizations/{org}/managed-domains/{quote(hostname, safe='')}")
+
+    claim = await api(e2e_auth, "POST", "domains", {"name": label})
+    assert claim.status == 201
+    try:
+        created = json.loads(claim.body)
+        assert created["hostname"] == hostname
+        assert created["url"] == f"https://{hostname}"
+        assert created["target"] is None
+        held = await _domain_inventory(e2e_auth)
+        (listed,) = [d for d in held["domains"] if d["hostname"] == hostname]
+        assert listed["kind"] == "platform"
+        assert listed["url"] == created["url"]
+        assert listed["target"] is None
+        assert held["used"] == before["used"] + 1
+        assert held["remaining"] == before["remaining"] - 1
+    finally:
+        current = await _domain_inventory(e2e_auth)
+        matches = [d for d in current["domains"] if d["hostname"] == hostname]
+        assert len(matches) == 1 and matches[0]["kind"] == "platform" and matches[0]["target"] is None, (
+            "refusing to delete a missing or newly bound test domain"
+        )
+        deleted = await http(delete_url, "DELETE", e2e_auth.auth_headers())
+        assert deleted.status == 204
+        after = await _domain_inventory(e2e_auth)
+        assert all(d["hostname"] != hostname for d in after["domains"])
+        assert after["used"] == before["used"]
+        assert after["remaining"] == before["remaining"]
+
+
 async def test_claim_domain_rejects_oversized_label(e2e_auth):
     response = await api(e2e_auth, "POST", "domains", {"name": "a" * 64})
     assert response.status == 400
@@ -195,7 +243,7 @@ async def test_reclaim_preserves_bound_domain(subdomain_hostname, rt, image, e2e
         listing = await api(e2e_auth, "GET", "domains")
         assert listing.status == 200
         before = json.loads(listing.body)
-        # Claim has no release endpoint. Only reuse the known, held platform name.
+        # Reclaim must preserve the dedicated hostname and its active binding.
         label, suffix = hostname.split(".", 1)
         assert suffix == before["domain_suffix"]
         held = next(item for item in before["domains"] if item["hostname"] == hostname)

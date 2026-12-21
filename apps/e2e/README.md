@@ -699,7 +699,22 @@ account home. The test checks that the alias works and a handwritten Host
 entry survives. Without the wrapper, the separate rejection case checks
 that a mismatched HOME fails before writing SSH configuration.
 
-The domain claim test reuses the dedicated, already held
+The Exec wake tests write a marker, stop the Box and wait for the stopped
+state. They send one or three simultaneous synchronous HTTP Exec requests
+without an explicit start. Each response must carry the persisted marker,
+its own request tag and a zero guest exit code. Both cases check the final
+running state and remove the Box.
+
+Run `test_domain_first_claim` serially in an isolated organization with a
+free platform slot. Reserve `test-65535.<domain_suffix>` for this case.
+It skips an already held name. After a successful claim it checks that the
+domain is unbound and consumes one slot. Teardown checks ownership and
+binding again before calling
+`DELETE /organizations/{organizationId}/managed-domains/{hostname}`
+relative to the API base. It verifies removal and quota restoration.
+If interrupted, inspect the reserved name before rerunning.
+
+The separate reclaim test reuses the dedicated, already held
 `BOXLITE_E2E_DOMAIN`. It checks ownership and the platform suffix before
 repeating the claim. Never supply a customer hostname.
 
