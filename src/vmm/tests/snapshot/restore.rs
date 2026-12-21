@@ -922,66 +922,13 @@ fn counter(path: &Path) -> u32 {
     u32::from_le_bytes(bytes)
 }
 
-struct SmapsEntry {
-    perms: String,
-    path: String,
-    rss_kb: usize,
-    private_dirty_kb: usize,
-}
-
-fn read_smaps_entry(host_start: usize, size: usize) -> SmapsEntry {
-    let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
-    let target_end = host_start + size;
-    let mut current: Option<SmapsEntry> = None;
-
-    for line in smaps.lines() {
-        if let Some((range, rest)) = line.split_once(' ')
-            && let Some((start_hex, end_hex)) = range.split_once('-')
-            && let (Ok(start), Ok(end)) = (
-                usize::from_str_radix(start_hex, 16),
-                usize::from_str_radix(end_hex, 16),
-            )
-        {
-            if let Some(entry) = current.take() {
-                return entry;
-            }
-            if start <= host_start && end >= target_end {
-                let mut fields = rest.split_whitespace();
-                let perms = fields.next().unwrap_or_default().to_owned();
-                // Skip offset, dev, inode; join any remaining path tokens.
-                let path = fields.skip(3).collect::<Vec<_>>().join(" ");
-                current = Some(SmapsEntry {
-                    perms,
-                    path,
-                    rss_kb: 0,
-                    private_dirty_kb: 0,
-                });
-            }
-            continue;
-        }
-        if let Some(entry) = current.as_mut() {
-            if let Some(val) = line.strip_prefix("Rss:") {
-                entry.rss_kb = val
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-            } else if let Some(val) = line.strip_prefix("Private_Dirty:") {
-                entry.private_dirty_kb = val
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-            }
-        }
-    }
-
-    current.unwrap_or_else(|| {
-        panic!("VMA covering {host_start:#x}-{target_end:#x} not found in /proc/self/smaps")
-    })
-}
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Share smaps parser without exposing private production test modules."
+)]
+#[allow(dead_code)]
+#[path = "../memory/smaps.rs"]
+mod smaps;
 
 #[test]
 #[ignore = "requires /dev/kvm"]
@@ -1076,7 +1023,7 @@ fn kvm_restored_vms_share_read_only_memory_file_with_cow() {
     // Before run(), both mappings must be demand-paged rw-p file mappings with
     // no eagerly faulted or dirtied pages.
     for (host, size) in [(host1, region1.size), (host2, region2.size)] {
-        let entry = read_smaps_entry(host, size);
+        let entry = smaps::read_smaps_entry(host, size);
         assert_eq!(entry.perms, "rw-p");
         assert_eq!(entry.path, expected_path.as_ref());
         assert_eq!(entry.rss_kb, 0);
@@ -1134,7 +1081,7 @@ fn kvm_restored_vms_share_read_only_memory_file_with_cow() {
         // into Private_Dirty.
         let half_ram_kb = (MEMORY_MIB as usize * 1024) / 2;
         for (host, size) in [(host1, region1.size), (host2, region2.size)] {
-            let entry = read_smaps_entry(host, size);
+            let entry = smaps::read_smaps_entry(host, size);
             assert!(
                 entry.private_dirty_kb > 0 && entry.private_dirty_kb < half_ram_kb,
                 "expected 0 < Private_Dirty < {half_ram_kb}, got {}",
