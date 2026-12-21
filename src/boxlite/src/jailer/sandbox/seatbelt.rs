@@ -716,7 +716,7 @@ mod tests {
             false,
         );
         for rule in [
-            format!("    (subpath {literal})  ; shim binary + libkrunfw\n"),
+            format!("    (subpath {literal})  ; shim binary directory\n"),
             format!("    (literal {literal})  ; (rw) dir root\n"),
             format!("    (subpath {literal})  ; (rw) dir tree\n"),
             format!("    (literal {literal})  ; writable dir root\n"),
@@ -1880,6 +1880,7 @@ mod tests {
     fn run_shim_write_probe(
         shim: &Path,
         cache: Option<&Path>,
+        companion_lib_prefix: Option<&str>,
         script: &str,
         path: &Path,
     ) -> std::process::Output {
@@ -1898,7 +1899,7 @@ mod tests {
             &UnixSocketAccess::default(),
             shim,
             cache,
-            None,
+            companion_lib_prefix,
             false,
             None,
         );
@@ -1935,6 +1936,7 @@ mod tests {
         assert_shim_write_denied(run_shim_write_probe(
             &shim,
             Some(&cache),
+            None,
             "printf changed > \"$1\"",
             &new_file,
         ));
@@ -1942,6 +1944,7 @@ mod tests {
         assert_shim_write_denied(run_shim_write_probe(
             &shim,
             Some(&cache),
+            None,
             "/bin/chmod 700 \"$1\"",
             target.path(),
         ));
@@ -1950,6 +1953,7 @@ mod tests {
         assert_shim_write_denied(run_shim_write_probe(
             &shim,
             Some(&cache),
+            None,
             "/bin/rm \"$1\"",
             &cache,
         ));
@@ -1972,12 +1976,13 @@ mod tests {
         }
         let sibling = home.path().join("writable");
         let script = "printf changed > \"$1\"";
+        let prefix = Some("libkrunfw.");
 
-        let output = run_shim_write_probe(&shim, None, script, &sibling);
+        let output = run_shim_write_probe(&shim, None, prefix, script, &sibling);
         assert!(output.status.success(), "sibling write failed: {output:?}");
         assert_eq!(std::fs::read(sibling).unwrap(), b"changed");
         for path in [&shim, &firmware] {
-            assert_shim_write_denied(run_shim_write_probe(&shim, None, script, path));
+            assert_shim_write_denied(run_shim_write_probe(&shim, None, prefix, script, path));
             assert_eq!(std::fs::read(path).unwrap(), b"original");
         }
     }
@@ -1996,6 +2001,7 @@ mod tests {
         assert_shim_write_denied(run_shim_write_probe(
             &shim,
             None,
+            Some("libkrunfw."),
             "printf changed > \"$1\"",
             &firmware,
         ));
@@ -2332,6 +2338,10 @@ mod tests {
                 path: PathBuf::from("/bin"),
                 writable: false,
             }])
+            .with_runtime_policy(crate::jailer::ShimRuntimePolicy {
+                companion_lib_prefix: Some("libkrunfw."),
+                ..Default::default()
+            })
             .with_jailer_enabled(true)
             .build_with(SeatbeltSandbox::new())
             .unwrap();

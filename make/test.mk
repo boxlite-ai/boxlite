@@ -441,8 +441,7 @@ test\:integration\:vmm\:hvf: _ensure-hvf
 PHONY_TARGETS += test\:unit\:rust\:native-only
 test\:unit\:rust\:native-only:
 	@cargo check -p boxlite-shim --no-default-features --features native
-	@cargo test -p boxlite --no-default-features --features native --lib
-
+	@cargo test -p boxlite --no-default-features --features native --lib $(CARGOTEST_FILTER)
 # Verify the guest crate unit tests. Linux-only (the crate does not build elsewhere) and
 # excluded from test:unit:rust because the zygote suite forks real processes.
 # nextest's process-per-test isolation is what makes the whole crate runnable:
