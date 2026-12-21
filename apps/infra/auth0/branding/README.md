@@ -15,10 +15,10 @@ Keep previously published files so existing links work. Exclude unpublished draf
 
 | Public file                            | Source                                                                  | SHA-256                                                            |
 | -------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `boxlite-light-c485e4f9.png`           | [Login widget](../../../../assets/logo/sources/login.svg), 608×192 px | `c485e4f986928cfc9a7189735676fdbebbb5fc7756e4769612ab0e22459eb52a` |
-| `boxlite-link-624b304d.png`            | [Account link Form](../../../../assets/logo/sources/account-link.svg), 230×72 px | `624b304dff1a2038820ab209a23171b71bb58bd1703bff20099272b8f923b156` |
+| `boxlite-light-160fe74b.png`           | [Login widget](../../../../assets/logo/sources/login.svg), 608×192 px | `160fe74b24a912007962daaa31079a2f32af1d4425a50ef1b26c28373bc3576a` |
+| `boxlite-link-9100f302.png`            | [Account link Form](../../../../assets/logo/sources/account-link.svg), 230×72 px | `9100f3022e150b75abd0f5803cf373fd5c728d705a341c9903d918aba35ce83d` |
 | `boxlite-light-e912d3c8.png`           | Retained for previously published URLs                                  | `e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100` |
-| `boxlite-black-520837fe.png`           | [Invitation and tenant](../../../../assets/logo/sources/invitation.svg), 206×64 px | `520837fea1d56cc2f157336d2f9ad445bc28eb9b24cc09ddbccef10dc8d75030` |
+| `boxlite-black-c4762aa9.png`           | [Invitation and tenant](../../../../assets/logo/sources/invitation.svg), 206×64 px | `c4762aa9541b9d32c69be3de58be5108ee6ba2fe0bd0827f48326040be37f609` |
 | `boxlite-black-3f7875da.png`           | Retained for previously published URLs                                  | `3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656` |
 | `ibm-plex-mono-400-ba204497.woff2`     | `@ibm/plex-mono@2.5.0` `fonts/complete/woff2/IBMPlexMono-Regular.woff2` | `ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350` |
 | `IBM-Plex-OFL-d741e57d.txt`            | `@ibm/plex-mono@2.5.0` `LICENSE.txt` (normalized text)                  | `d741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f` |

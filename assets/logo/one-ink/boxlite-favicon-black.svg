@@ -1,1 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-label="BoxLite"><g fill="#000000"><path d="M7.4 .4 Q8 .09 8.6 .4 L14.54 3.41 Q15.02 3.68 14.53 3.95 L8.59 6.91 Q8 7.23 7.41 6.91 L1.47 3.95 Q.98 3.68 1.46 3.41Z"/><rect x="4" y="9.16" width="2" height="2.84" rx="1"/><rect x="10" y="9.16" width="2" height="2.84" rx="1"/></g><path d="M1.5 5.52 L8 8.82 L14.5 5.52V11.35 Q14.5 11.73 14.17 11.92 L8.38 15.25 Q8 15.47 7.62 15.25 L1.83 11.92 Q1.5 11.73 1.5 11.35Z" fill="none" stroke="#000000" stroke-width="1" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="-23 -23 46 46" role="img" aria-label="BoxLite">
+<g id="scout">
+    <path class="left" d="M-18.585 -10.73L0 0V21.461L-18.585 10.73Z" fill="none"/>
+    <path class="right" d="M18.585 -10.73L0 0V21.461L18.585 10.73Z" fill="none"/>
+    <path class="top" d="M0 -21.461L18.585 -10.73 0 0 -18.585 -10.73Z" fill="#000000"/>
+    <path class="rim" d="M0 -21.461L18.585 -10.73V10.73L0 21.461 -18.585 10.73V-10.73ZM-18.585 -10.73L0 0L18.585 -10.73" fill="none" stroke="#000000" stroke-width="1" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+    <g class="eyes" id="scout-eyes" fill="#000000">
+      <rect x="-10.6" y="2" width="6.7" height="9" rx="3.35"/>
+      <rect x="3.9" y="2" width="6.7" height="9" rx="3.35"/>
+    </g>
+  </g>
+</svg>

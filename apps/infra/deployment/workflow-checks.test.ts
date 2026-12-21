@@ -216,7 +216,10 @@ for (const [path, suites] of [
   ['assets/logo/boxlite-lockup.png', ['dashboard']],
   ['src/cli/web/favicon.ico', ['rust', 'dashboard']],
   ['src/cli/web/favicon.svg', ['rust', 'dashboard']],
-  ['apps/dashboard/public/auth0/boxlite-light-c485e4f9.png', ['dashboard', 'infra']],
+  ['src/cli/web/logo.svg', ['rust', 'dashboard']],
+  ['apps/infra/auth0/branding/tenant.json', ['api', 'infra']],
+  ['apps/dashboard/public/auth0/boxlite-black-c4762aa9.png', ['api', 'dashboard', 'infra']],
+  ['apps/dashboard/public/auth0/boxlite-light-160fe74b.png', ['dashboard', 'infra']],
   ['.github/assets/boxlite-banner-dark.png', ['infra']],
 ] as const) {
   test(`Scout changes run the suites that read ${path}`, () => {

@@ -347,7 +347,7 @@ test('the checked-in source binds dev to the reviewed stack, issuer, tenant, and
   })
   assert.equal(
     source.theme.widget && (source.theme.widget as JsonObject).logo_url,
-    'https://dev.boxlite.ai/auth0/boxlite-light-c485e4f9.png',
+    'https://dev.boxlite.ai/auth0/boxlite-light-160fe74b.png',
   )
   const copy = new Map(source.prompts.map((prompt) => [prompt.prompt, prompt.text]))
   assert.deepEqual([...copy.keys()].sort(), ['login', 'login-id', 'signup', 'signup-id'])
@@ -361,7 +361,7 @@ test('the checked-in source binds dev to the reviewed stack, issuer, tenant, and
   ] as const) {
     assert.deepEqual(copy.get(prompt), { [prompt]: text })
   }
-  assert.equal(source.tenant.picture_url, 'https://dev.boxlite.ai/auth0/boxlite-black-520837fe.png')
+  assert.equal(source.tenant.picture_url, 'https://dev.boxlite.ai/auth0/boxlite-black-c4762aa9.png')
   assert.equal('_comment' in source.theme, false)
   assert.equal('_comment' in source.tenant, false)
 })
@@ -403,11 +403,11 @@ test('the dashboard ships only the documented content-addressed Auth0 assets', (
   const root = join(import.meta.dirname, '..', '..', 'dashboard', 'public', 'auth0')
   const expectedHashes = {
     'IBM-Plex-OFL-d741e57d.txt': 'd741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f',
-    'boxlite-black-520837fe.png': '520837fea1d56cc2f157336d2f9ad445bc28eb9b24cc09ddbccef10dc8d75030',
+    'boxlite-black-c4762aa9.png': 'c4762aa9541b9d32c69be3de58be5108ee6ba2fe0bd0827f48326040be37f609',
     'boxlite-black-3f7875da.png': '3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656',
-    'boxlite-light-c485e4f9.png': 'c485e4f986928cfc9a7189735676fdbebbb5fc7756e4769612ab0e22459eb52a',
+    'boxlite-light-160fe74b.png': '160fe74b24a912007962daaa31079a2f32af1d4425a50ef1b26c28373bc3576a',
     'boxlite-light-e912d3c8.png': 'e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100',
-    'boxlite-link-624b304d.png': '624b304dff1a2038820ab209a23171b71bb58bd1703bff20099272b8f923b156',
+    'boxlite-link-9100f302.png': '9100f3022e150b75abd0f5803cf373fd5c728d705a341c9903d918aba35ce83d',
     'github-invertocat-white-ccd84c89.svg': 'ccd84c89b1056345608fc3489357f8acc7397e49a3cdc2d418b6c8016911d47b',
     'ibm-plex-mono-400-ba204497.woff2': 'ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350',
   }

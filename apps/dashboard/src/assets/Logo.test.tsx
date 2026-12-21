@@ -43,6 +43,8 @@ describe('BoxLite artwork', () => {
       ['icon', 84, 96],
       ['lockup', 304, 96],
       ['lockup-stacked', 161, 144],
+      ['flat-lockup', 304, 96],
+      ['flat-lockup-stacked', 161, 144],
       ['symbol', 48, 48],
     ] as const) {
       for (const theme of ['', '-dark']) {

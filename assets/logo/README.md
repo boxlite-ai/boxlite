@@ -9,7 +9,8 @@ Scout is the cyan cube with two upright eyes. The outer cube represents the host
 | Placement | Light background | Dark background |
 | --- | --- | --- |
 | Primary symbol | [Flat](boxlite-symbol.svg) | [Flat](boxlite-symbol-dark.svg) |
-| Navigation with name | [Flat lockup](../../apps/dashboard/src/assets/boxlite-on-light.svg) | [Flat lockup](../../apps/dashboard/src/assets/boxlite-on-dark.svg) |
+| Flat horizontal | [SVG](boxlite-flat-lockup.svg) · [PNG](boxlite-flat-lockup.png) | [SVG](boxlite-flat-lockup-dark.svg) · [PNG](boxlite-flat-lockup-dark.png) |
+| Flat stacked | [SVG](boxlite-flat-lockup-stacked.svg) · [PNG](boxlite-flat-lockup-stacked.png) | [SVG](boxlite-flat-lockup-stacked-dark.svg) · [PNG](boxlite-flat-lockup-stacked-dark.png) |
 | Display symbol | [Glass](boxlite-icon.svg) | [Glass](boxlite-icon-dark.svg) |
 | Display with name | [Horizontal](boxlite-lockup.svg) · [Stacked](boxlite-lockup-stacked.svg) | [Horizontal](boxlite-lockup-dark.svg) · [Stacked](boxlite-lockup-stacked-dark.svg) |
 | Name only | [Wordmark](boxlite-word.svg) | [Wordmark](boxlite-word-dark.svg) |
@@ -35,9 +36,16 @@ A 32 px symbol needs 8 px around the artwork. Tabs, app tiles and navigation use
 Use deep cyan `#003A53` for eyes and lettering on light surfaces and cyan `#00B0F2` on dark surfaces. Use gray `#657F90` for the light theme’s frame.
 
 On framed drawings, keep the host frame at 1 CSS pixel and Scout’s outline at 1.5 CSS pixels.
-The thinner frame keeps the focus on Scout’s eyes as the logo grows.
+The lighter frame keeps the focus on Scout as the logo grows. A 24 px symbol leaves each eye 1.53 px wide.
+
+The [sidebar version](../../apps/dashboard/src/assets/boxlite-on-light.svg) includes padding for the compact crop.
+Use the flat horizontal lockup for other placements with the name.
 
 ## Updating exports
+
+Edit the joined top, outline and eyes in [Scout’s master drawing](masters/scout.svg).
+The [light](masters/glass-light.svg) and [dark](masters/glass-dark.svg) glass layers add reflections and rear edges behind that drawing.
+The horizontal and stacked lockups use the paths from the [light](boxlite-word.svg) and [dark](boxlite-word-dark.svg) wordmarks.
 
 Use the SVGs for flexible sizes. The PNGs preserve the intended frame at the layout sizes below. White-background variants end in `-onwhite.png`.
 
@@ -58,12 +66,13 @@ out="$(mktemp -d)"
 node assets/logo/export.mjs "$out"
 ```
 
-The output mirrors repository paths. Inspect the PNGs at their layout sizes and copy the intended files, including the dashboard symbol SVGs.
+The output mirrors repository paths. Inspect the PNGs at their layout sizes and copy the generated files together.
+The [placement SVGs](sources/), dashboard and CLI artwork, and single-ink drawings all come from the exporter.
 
 The renderer converts CSS stroke widths to SVG units before applying export density. A 4× lockup carries four image pixels per 1 px frame.
 
 Follow the [login branding guide](../../apps/infra/auth0/branding/README.md#runtime-contract) for new content hashes. Preserve published image URLs.
 
-- Copy the adaptive favicon to the [dashboard](../../apps/dashboard/public/icon.svg) and [CLI](../../src/cli/web/favicon.svg). The [artwork tests](../../apps/dashboard/src/assets/Logo.test.tsx) compare all three files.
-- Export the light favicon to a transparent ICO at 16, 32 and 48 px. Keep the [dashboard](../../apps/dashboard/public/favicon.ico) and [CLI](../../src/cli/web/favicon.ico) copies identical.
-- Both consoles declare `/favicon.ico` with `sizes="32x32"` before the adaptive SVG for older browsers.
+Both consoles declare `/favicon.ico` before the adaptive SVG for older browsers.
+The exporter packages transparent light-theme PNGs at 16, 32 and 48 px into both ICOs.
+Run `make test:apps:dashboard FILTER='BoxLite artwork'` to check [geometry and sizes](../../apps/dashboard/src/assets/tests/Scout.test.ts) and [consumer copies](../../apps/dashboard/src/assets/Logo.test.tsx).

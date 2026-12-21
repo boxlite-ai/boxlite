@@ -1,26 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-53.29354 -53.29354 106.58708 106.58708" role="img" aria-label="BoxLite">
-  <style>
-    @media (prefers-color-scheme: dark) {
-      .host { fill: #88D7FF }
-      .roof { fill-opacity: 0.142 }
-      .left { fill-opacity: 0.0945 }
-      .right { fill-opacity: 0.034 }
-      .guest-right { fill-opacity: 0.19 }
-      .frame { stroke: #D1D1D1 }
-      .cube, #scout-eyes { fill: #00B0F2 }
-      .rim { stroke: #00B0F2 }
-    }
-  </style>
-  <path class="host roof" d="M0 -50L43.301 -25 0 0 -43.301 -25Z" fill="#2084BB" fill-opacity="0.04988"/>
-  <path class="host left" d="M-43.301 -25L0 0 0 50 -43.301 25Z" fill="#2084BB" fill-opacity="0.0946"/>
-  <path class="host right" d="M0 0L43.301 -25 43.301 25 0 50Z" fill="#2084BB" fill-opacity="0.14534"/>
-  <path class="cube" d="M-18.585 -10.73L0 0V21.461L-18.585 10.73Z" fill="#0098DA" fill-opacity="0.12"/>
-  <path class="cube guest-right" d="M18.585 -10.73L0 0V21.461L18.585 10.73Z" fill="#0098DA" fill-opacity="0.25"/>
-  <path class="cube" d="M0 -21.461L18.585 -10.73 0 0 -18.585 -10.73Z" fill="#0098DA" fill-opacity="0.62"/>
-  <path class="frame" d="M0.000 -50.000L43.301 -25.000L43.301 25.000L0.000 50.000L-43.301 25.000L-43.301 -25.000ZM-43.301 -25L-22.74192 -13.1305M43.301 -25L22.74192 -13.1305M0 50V26.261" fill="none" stroke="#657F90" stroke-linejoin="miter" vector-effect="non-scaling-stroke" stroke-width="1"/>
-  <path class="rim" d="M0.000 -21.461L18.585 -10.730L18.585 10.730L0.000 21.461L-18.585 10.730L-18.585 -10.730ZM-18.585 -10.730L0 0L18.585 -10.730" fill="none" stroke="#0098DA" stroke-linejoin="miter" vector-effect="non-scaling-stroke" stroke-width="1.5"/>
-  <g id="scout-eyes" fill="#003A53">
-    <rect x="-11.5" y="2" width="6" height="9" rx="3"/>
-    <rect x="5.5" y="2" width="6" height="9" rx="3"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="-52.71426 -52.71426 105.42852 105.42852" role="img" aria-label="BoxLite">
+<style>@media (prefers-color-scheme: dark) {#host{fill:#88D7FF}.roof{fill-opacity:0.142}.west{fill-opacity:0.0945}.east{fill-opacity:0.034}.frame{stroke:#D1D1D1}.left,.right,.top,.eyes{fill:#00B0F2}.right{fill-opacity:0.19}.rim{stroke:#00B0F2}}</style><g id="host" fill="#2084BB">
+    <path class="roof" d="M0 -50L43.301 -25 0 0 -43.301 -25Z" fill-opacity="0.04988"/>
+    <path class="west" d="M-43.301 -25L0 0 0 50 -43.301 25Z" fill-opacity="0.0946"/>
+    <path class="east" d="M0 0L43.301 -25 43.301 25 0 50Z" fill-opacity="0.14534"/>
+  </g>
+  <path class="frame" d="M0 -50L43.301 -25V25L0 50 -43.301 25V-25ZM-43.301 -25L-24.64718 -14.2305M43.301 -25L24.64718 -14.2305M0 50V28.461" fill="none" stroke="#657F90" stroke-width="1" vector-effect="non-scaling-stroke"/>
+  <g id="scout">
+    <path class="left" d="M-18.585 -10.73L0 0V21.461L-18.585 10.73Z" fill="#0098DA" fill-opacity="0.12"/>
+    <path class="right" d="M18.585 -10.73L0 0V21.461L18.585 10.73Z" fill="#0098DA" fill-opacity="0.25"/>
+    <path class="top" d="M0 -21.461L18.585 -10.73 0 0 -18.585 -10.73Z" fill="#0098DA" fill-opacity="0.62"/>
+    <path class="rim" d="M0 -21.461L18.585 -10.73V10.73L0 21.461 -18.585 10.73V-10.73ZM-18.585 -10.73L0 0L18.585 -10.73" fill="none" stroke="#0098DA" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+    <g class="eyes" id="scout-eyes" fill="#003A53">
+      <rect x="-10.6" y="2" width="6.7" height="9" rx="3.35"/>
+      <rect x="3.9" y="2" width="6.7" height="9" rx="3.35"/>
+    </g>
   </g>
 </svg>

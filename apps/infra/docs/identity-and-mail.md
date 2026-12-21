@@ -26,7 +26,7 @@ Adding a target changes the catalog-wide source digest; create a fresh preview
 before applying, including when targeting an unchanged dev/prod entry.
 
 Invitation emails use the deep cyan BoxLite wordmark from the dashboard at
-`<DASHBOARD_URL>/auth0/boxlite-black-520837fe.png`.
+`<DASHBOARD_URL>/auth0/boxlite-black-c4762aa9.png`.
 The 206×64 px image displays at 103×32 CSS pixels, matching the height in the Auth0 reset email.
 
 Keep the filename aligned with [Auth0 branding](../auth0/branding/README.md).

@@ -55,7 +55,7 @@ export class EmailService {
         html: await renderFile(path.join(__dirname, 'assets/templates/organization-invitation.template.ejs'), {
           organizationName: payload.organizationName,
           invitedBy: payload.invitedBy,
-          logoUrl: new URL('/auth0/boxlite-black-520837fe.png', this.options.dashboardUrl).href,
+          logoUrl: new URL('/auth0/boxlite-black-c4762aa9.png', this.options.dashboardUrl).href,
           invitationLink: invitationUrl.href,
           expiresAt: new Date(payload.expiresAt).toLocaleString('en-US', {
             year: 'numeric',

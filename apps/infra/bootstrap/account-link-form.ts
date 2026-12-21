@@ -27,7 +27,7 @@ function loginPageAssets(tenant: string) {
   const fontUrl = (theme.fonts as JsonObject).font_url
   return {
     fontUrl: typeof fontUrl === 'string' ? fontUrl : null,
-    logoUrl: new URL('/auth0/boxlite-link-624b304d.png', target.stackOrigin).href,
+    logoUrl: new URL('/auth0/boxlite-link-9100f302.png', target.stackOrigin).href,
   }
 }
 
