@@ -191,7 +191,19 @@ class _TrackingRuntime:
 
 
 @pytest_asyncio.fixture(scope="session")
-async def rt():
+async def runner_pair():
+    """Start the local services before the REST client resolves credentials."""
+    if os.getenv("BOXLITE_E2E_DUAL_RUNNER") != "1":
+        yield None
+        return
+    from dual_runner import stack
+
+    async with stack() as pair:
+        yield pair
+
+
+@pytest_asyncio.fixture(scope="session")
+async def rt(runner_pair):
     """REST-mode Boxlite runtime against the local API, wrapped in a
     tracking shim so the autouse fixture can verify each box reached
     the runner."""
@@ -278,7 +290,7 @@ def e2e_credentials_path() -> Path:
 
 @pytest.fixture(scope="session")
 def image() -> str:
-    return DEFAULT_IMAGE
+    return default_image()
 
 
 @pytest_asyncio.fixture

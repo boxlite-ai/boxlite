@@ -1,13 +1,11 @@
 """Disposable Linux CI only. No deployed API, credentials or shared Runner pool."""
 
-import asyncio
 import json
 import os
 import secrets
 import subprocess
-import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -65,6 +63,11 @@ class Runner:
     def stop(self):
         sudo("systemctl", "stop", self.unit)
 
+    def stop_if_active(self):
+        active = subprocess.run(["systemctl", "is-active", "--quiet", self.unit], check=False)
+        if active.returncode == 0:
+            self.stop()
+
     def provision(self, release):
         sudo("cp", "-r", release, self.install / "agents")
 
@@ -72,9 +75,6 @@ class Runner:
 class Placement:
     def __init__(self, a, b, env):
         self.a, self.b, self.env = a, b, env
-
-    def pytest_configure(self, config):
-        config.dual_runner = self
 
     def select(self, source, *, drain=False):
         if source not in (self.a.id, self.b.id) or (drain and source != self.a.id):
@@ -171,17 +171,15 @@ async def exercise(env, a, b):
     b.start(env, binary)
 
 
-def main():
-    import pytest
-
+@asynccontextmanager
+async def stack():
     if os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or os.getenv("GITHUB_ACTIONS") != "true":
         raise local.Failure("Requires a disposable GitHub-hosted VM")
     with local.stack_lock():
         local.write_files()
         env = local.base_env()
         os.environ.pop("BOXLITE_E2E_SKIP_PATH_VERIFY", None)
-        os.environ.update(env, BOXLITE_E2E_CROSS_RUNNER="1")
-        sys.path[:0] = [str(local.E2E / path) for path in ("cases", "lib")]
+        os.environ.update(env)
         a = Runner(A, local.PORTS["RUNNER"], env["BOXLITE_RUNNER_TOKEN"])
         b = Runner(B, a.port + 1, secrets.token_hex(32))
         try:
@@ -192,23 +190,13 @@ def main():
             local.create_bucket(env)
             local.start(env, start_runner=lambda: a.start(env, local.STATE / "bin/boxlite-runner"))
             local.fixture(env)
-            asyncio.run(exercise(env, a, b))
+            await exercise(env, a, b)
             pair = Placement(a, b, env)
             pair.select(a.id)
-            result = pytest.main([str(local.E2E / "cases/test_checkpoints.py"), "-vs",
-                                  "--tb=short", "--timeout=300", f"--junitxml={REPORT}"], plugins=[pair])
-            if result:
-                raise SystemExit(result)
-            verify_report(REPORT)
+            yield pair
         finally:
             with ExitStack() as cleanup:
                 cleanup.callback(local.compose, ["down", "-v"], env)
                 cleanup.callback(local.stop_host)
                 for runner in (a, b):
-                    active = subprocess.run(["systemctl", "is-active", "--quiet", runner.unit], check=False)
-                    if active.returncode == 0:
-                        cleanup.callback(runner.stop)
-
-
-if __name__ == "__main__":
-    main()
+                    cleanup.callback(runner.stop_if_active)

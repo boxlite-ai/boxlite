@@ -900,6 +900,12 @@ matching Agent installation files from a sparse checkout. Both versions
 use the restored debug runtime. Only the current Runner links against
 the job's Go archive.
 
+The KVM step calls `apps/e2e/run_dual_runner.sh` to build the clients and
+services, stage both Agent layouts and launch pytest. The session fixture
+`runner_pair` starts the stack before the REST client reads credentials,
+shares it across the checkpoint cases and tears it down even on failure.
+Only the CI launcher enables this fixture with `BOXLITE_E2E_DUAL_RUNNER=1`.
+
 The suite uses a fresh GitHub-hosted machine
 with KVM, FUSE, Docker Compose and systemd. The two services have separate
 VM homes and private mounts at `/opt/boxlite`. They share the checkout's

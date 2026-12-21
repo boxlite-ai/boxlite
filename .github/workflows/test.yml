@@ -1014,17 +1014,6 @@ jobs:
           GO_COVERAGE_DEFER_KVM: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
         run: make coverage:go
 
-      - uses: actions/checkout@v5
-        with:
-          # Only the installation files from v0.17.2 are needed.
-          ref: 97af9a7f9b226d7d9e52bcce3f1e3a1487377fbc
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /apps/infra/mdeploy/runner-codex/
-            /apps/infra/mdeploy/runner-opencode/
-            /src/boxlite/src/agents/home.sh
-          path: target/legacy
-          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -1053,10 +1042,7 @@ jobs:
           echo '090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  /tmp/mount-s3.deb' | sha256sum -c -
           sudo apt-get install -y /tmp/mount-s3.deb busybox-static redis-tools postgresql-client libfuse2t64
           echo user_allow_other | sudo tee -a /etc/fuse.conf
-          make test:e2e:deps test:e2e:deps:apps
-          make test:e2e:build:python test:e2e:build:runner test:e2e:build:proxies
-          bash apps/e2e/prepare_agents.sh target/e2e
-          .venv-e2e/bin/python apps/e2e/dual_runner.py
+          bash apps/e2e/run_dual_runner.sh
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('target/e2e/agent-lifecycle.xml') != ''
         with:

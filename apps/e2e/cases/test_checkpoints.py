@@ -190,10 +190,10 @@ async def managed_runner(box):
 @pytest.mark.asyncio
 @pytest.mark.timeout(600)
 @pytest.mark.skipif(
-    os.getenv("BOXLITE_E2E_CROSS_RUNNER") != "1",
+    os.getenv("BOXLITE_E2E_CROSS_RUNNER") != "1" and os.getenv("BOXLITE_E2E_DUAL_RUNNER") != "1",
     reason="requires two eligible Runners with managed agents",
 )
-async def test_cross_runner_checkpoint_with_managed_agents(rt, image, checkpoint_resources, pytestconfig):
+async def test_cross_runner_checkpoint_with_managed_agents(rt, image, checkpoint_resources, runner_pair):
     names, owned = checkpoint_resources
     owned.update(names.values())
     source = await rt.create(
@@ -204,7 +204,7 @@ async def test_cross_runner_checkpoint_with_managed_agents(rt, image, checkpoint
     await shell(source, f"mkdir -p /workspace && echo {marker} > /workspace/probe && sync")
     checkpoint = await capture(rt, source, names["archive"])
     await remove_box(rt, source.id)
-    await restore_elsewhere(rt, checkpoint.id, names["copy"], source_runner, marker, pytestconfig)
+    await restore_elsewhere(rt, checkpoint.id, names["copy"], source_runner, marker, runner_pair)
 
 
 async def exercise_codex(box, *, legacy):
@@ -226,8 +226,7 @@ async def exercise_codex(box, *, legacy):
     """)
 
 
-async def restore_elsewhere(rt, checkpoint_id, name, source_runner, marker, pytestconfig):
-    pair = getattr(pytestconfig, "dual_runner", None)
+async def restore_elsewhere(rt, checkpoint_id, name, source_runner, marker, pair):
     if pair:
         pair.select(source_runner)
     # Only a successful same-Runner restore may retry.
@@ -264,20 +263,19 @@ async def restart(rt, box):
 @pytest.mark.asyncio
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("kind", ["legacy_agent", "no_agent"])
-async def test_legacy_agent_checkpoint_restore_and_restart(rt, kind, pytestconfig):
+async def test_legacy_agent_checkpoint_restore_and_restart(rt, kind, runner_pair):
     key = os.getenv(f"BOXLITE_E2E_{kind.upper()}_CHECKPOINT")
     if not key:
         pytest.skip(f"requires a {kind} disk checkpoint")
-    pair = getattr(pytestconfig, "dual_runner", None)
-    if pair:
-        pair.select(pair.a.id)
+    if runner_pair:
+        runner_pair.select(runner_pair.a.id)
     checkpoint = await rt.checkpoints.get(key)
     assert checkpoint.state == "ready"
     name = f"e2e-checkpoint-upgrade-{uuid.uuid4().hex[:12]}"
     try:
         copy = await rt.create(boxlite.BoxOptions(checkpoint=checkpoint.id), name=name)
-        if pair:
-            assert (await placement(copy))[0] == pair.b.id
+        if runner_pair:
+            assert (await placement(copy))[0] == runner_pair.b.id
         for boot in range(2):
             if boot:
                 copy = await restart(rt, copy)
@@ -298,7 +296,7 @@ async def test_legacy_agent_checkpoint_restore_and_restart(rt, kind, pytestconfi
 @pytest.mark.e2e
 @pytest.mark.asyncio
 @pytest.mark.timeout(1200)
-async def test_legacy_agent_box_restart_and_two_transfers(rt, checkpoint_resources, pytestconfig):
+async def test_legacy_agent_box_restart_and_two_transfers(rt, checkpoint_resources, runner_pair):
     key = os.getenv("BOXLITE_E2E_LEGACY_AGENT_BOX")
     if not key:
         pytest.skip("requires a running pre-upgrade test Box")
@@ -319,7 +317,7 @@ async def test_legacy_agent_box_restart_and_two_transfers(rt, checkpoint_resourc
                 await (await rt.get(box.id)).start()
         if index:
             await remove_box(rt, box.id)
-        box, runner = await restore_elsewhere(rt, checkpoint.id, names[target], runner, marker, pytestconfig)
+        box, runner = await restore_elsewhere(rt, checkpoint.id, names[target], runner, marker, runner_pair)
         await exercise_codex(box, legacy=False)
         if index == 0:
             await rt.checkpoints.remove(checkpoint.id)
@@ -332,7 +330,7 @@ async def test_legacy_agent_box_restart_and_two_transfers(rt, checkpoint_resourc
 @pytest.mark.asyncio
 @pytest.mark.timeout(720)
 @pytest.mark.parametrize("kind", ["legacy", "direct", "volume"])
-async def test_agent_box_migration(rt, kind, pytestconfig):
+async def test_agent_box_migration(rt, kind, runner_pair):
     key = os.getenv(f"BOXLITE_E2E_MIGRATE_{kind.upper()}_BOX")
     if not key:
         pytest.skip(f"requires a dedicated {kind} Box and a scheduled source Runner drain")
@@ -349,9 +347,8 @@ async def test_agent_box_migration(rt, kind, pytestconfig):
         await shell(box, f"echo {marker} > {probe} && sync")
     await box.stop()
     await wait_stopped(rt, box.id)
-    pair = getattr(pytestconfig, "dual_runner", None)
-    if pair:
-        pair.select(source, drain=True)
+    if runner_pair:
+        runner_pair.select(source, drain=True)
     print(f"Waiting for drain of Runner {source} to move Box {box.id}", flush=True)
     async with asyncio.timeout(600):
         while (await placement(box))[0] == source:

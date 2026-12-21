@@ -67,3 +67,37 @@ class DualRunnerTest(unittest.TestCase):
                     dual.verify_report(path)
                 if tag != "missing":
                     case.remove(case[0])
+
+
+class StackTest(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_shared_hosts_before_setup(self):
+        with patch.dict(dual.os.environ, {"RUNNER_ENVIRONMENT": "self-hosted"}), patch.object(dual.local, "stack_lock") as lock:
+            with self.assertRaises(dual.local.Failure):
+                async with dual.stack():
+                    self.fail("unexpected stack")
+            lock.assert_not_called()
+
+    async def test_teardown_after_fixture_or_case_failure(self):
+        for setup_failure in (True, False):
+            with (
+                self.subTest(setup_failure=setup_failure),
+                patch.dict(dual.os.environ, {"RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_ACTIONS": "true"}),
+                patch.object(dual, "local") as local,
+                patch.object(dual, "Runner") as runner,
+                patch.object(dual, "sudo"),
+                patch.object(dual, "exercise") as exercise,
+                patch.object(dual.Placement, "select"),
+            ):
+                local.base_env.return_value = {"BOXLITE_RUNNER_TOKEN": "test", "BOXLITE_RUNTIME_DIR": "/runtime"}
+                a, b = (SimpleNamespace(port=38080, id=name, home=Path("/tmp"), stop_if_active=unittest.mock.Mock())
+                        for name in ("a", "b"))
+                runner.side_effect = [a, b]
+                if setup_failure:
+                    exercise.side_effect = RuntimeError("setup")
+                with self.assertRaisesRegex(RuntimeError, "setup" if setup_failure else "case"):
+                    async with dual.stack():
+                        raise RuntimeError("case")
+                a.stop_if_active.assert_called_once()
+                b.stop_if_active.assert_called_once()
+                local.stop_host.assert_called_once()
+                local.compose.assert_called_with(["down", "-v"], local.base_env.return_value)
