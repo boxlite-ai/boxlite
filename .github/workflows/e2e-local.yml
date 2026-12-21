@@ -53,6 +53,17 @@ on:
       - 'Cargo.lock'
       - '.gitmodules'
       - '.github/workflows/e2e-local.yml'
+      - 'apps/infra-local/nfs/**'
+      - 'apps/api/src/**/*filestore*.ts'
+      - 'apps/api/src/**/*volume*.ts'
+      - 'apps/api/src/box/utils/sanitize-error.util.ts'
+      - 'apps/shared/filestore-instances.ts'
+      - 'apps/runner/**/*volume*.go'
+      - 'apps/runner/pkg/boxlite/client.go'
+      - 'apps/e2e/cases/test_volumes.py'
+      - 'apps/e2e/cases/test_filestore.py'
+      - 'apps/e2e/lib/filestore.py'
+      - 'apps/e2e/local.py'
       - '!**/*.md'
   pull_request_target:
     types: [labeled, synchronize]
@@ -71,9 +82,26 @@ on:
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - '.gitmodules'
+      - '.github/workflows/e2e-local.yml'
+      - 'apps/infra-local/nfs/**'
+      - 'apps/api/src/**/*filestore*.ts'
+      - 'apps/api/src/**/*volume*.ts'
+      - 'apps/api/src/box/utils/sanitize-error.util.ts'
+      - 'apps/shared/filestore-instances.ts'
+      - 'apps/runner/**/*volume*.go'
+      - 'apps/runner/pkg/boxlite/client.go'
+      - 'apps/e2e/cases/test_volumes.py'
+      - 'apps/e2e/cases/test_filestore.py'
+      - 'apps/e2e/lib/filestore.py'
+      - 'apps/e2e/local.py'
       - '!**/*.md'
   workflow_dispatch:
     inputs:
+      suite:
+        description: Test suite to run
+        type: choice
+        options: [integration, filestore]
+        default: integration
       debug:
         description: 'Open SSH session on failure (via tmate)'
         type: boolean
@@ -92,7 +120,13 @@ on:
 # its VM work and the earlier commit still gets a result. GitHub keeps only
 # the newest pending run, so intermediate queued pushes are superseded.
 concurrency:
-  group: e2e-runner
+  # Rejected events must not replace the approved run waiting for a VM.
+  group: >-
+    ${{ (github.event_name != 'pull_request_target' ||
+         (contains(github.event.pull_request.labels.*.name, 'e2e-local') &&
+          (github.event.pull_request.head.repo.full_name == github.repository ||
+           (github.event.action == 'labeled' && github.event.label.name == 'e2e-local'))))
+        && 'e2e-runner' || 'e2e-unapproved' }}
   cancel-in-progress: false
 
 # pull_request_target's default token is write-capable and e2e-tests runs
@@ -119,18 +153,27 @@ jobs:
   # =========================================================================
   should-run:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run: ${{ steps.check.outputs.run }}
+      revision: ${{ steps.recheck.outputs.revision }}
+      filestore: ${{ inputs.suite == 'filestore' || steps.paths.outputs.filestore == 'true' }}
+      integration: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite != 'filestore') || steps.paths.outputs.integration == 'true' }}
     steps:
       - name: Check trigger conditions
         id: check
-        env:
+        env: &approval_env
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           ADDED_LABEL: ${{ github.event.label.name }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
-        run: |
+        run: &check_approval |
           if [ "$EVENT_NAME" != "pull_request_target" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"   # push / workflow_dispatch
             exit 0
@@ -139,14 +182,71 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"  # label is the cost gate
             exit 0
           fi
-          if [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          elif [ "$EVENT_ACTION" = "labeled" ] && [ "$ADDED_LABEL" = "e2e-local" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
+          if [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" && ( "$EVENT_ACTION" != labeled || "$ADDED_LABEL" != e2e-local ) ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Fork PR changed since its e2e-local approval. Remove and re-add the label to re-run e2e."
+            exit 0
           fi
+
+          # A run can wait in the VM queue while the PR changes. Never substitute a newer head.
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$EVENT_SHA" =~ ^[0-9a-f]{40}$ ]]
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+          revision=$(jq -er '
+            if .number == (env.PR_NUMBER | tonumber) and .state == "open"
+              and .base.repo.full_name == env.GITHUB_REPOSITORY and .base.ref == "main"
+              and .head.repo.full_name == env.HEAD_REPO and .head.sha == env.EVENT_SHA
+              and any(.labels[]; .name == "e2e-local")
+            then .head.sha else "" end' <<< "$pr")
+          if [[ -z "$revision" ]]; then
+            echo "::notice::PR revision or approval changed while queued. Skipping E2E."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      # Push comparisons use git. PRs use the read-only API, never PR code here.
+      - uses: actions/checkout@v5
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 2
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: paths
+        if: steps.check.outputs.run == 'true' && github.event_name != 'workflow_dispatch'
+        with:
+          filters: |
+            integration:
+              - 'src/**'
+              - 'sdks/**'
+              - 'scripts/build/build-vmm-boot.sh'
+              - '**/Cargo.toml'
+              - 'Cargo.lock'
+              - '.gitmodules'
+              - '.github/workflows/e2e-local.yml'
+            filestore:
+              - 'apps/infra-local/nfs/**'
+              - 'apps/api/src/**/*filestore*.ts'
+              - 'apps/api/src/**/*volume*.ts'
+              - 'apps/api/src/box/utils/sanitize-error.util.ts'
+              - 'apps/shared/filestore-instances.ts'
+              - 'apps/runner/**/*volume*.go'
+              - 'apps/runner/pkg/boxlite/client.go'
+              - 'apps/e2e/cases/test_volumes.py'
+              - 'apps/e2e/cases/test_filestore.py'
+              - 'apps/e2e/lib/filestore.py'
+              - 'apps/e2e/local.py'
+              - 'src/guest/src/storage/**'
+              - 'src/guest/src/**/*mount*.rs'
+              - 'src/boxlite/src/**/*volume*.rs'
+              - 'src/boxlite/src/**/*mount*.rs'
+              - '.github/workflows/e2e-local.yml'
+
+      # paths-filter lists files by PR number, not by the approved SHA.
+      - name: Verify the same PR revision after selecting suites
+        id: recheck
+        if: github.event_name == 'pull_request_target' && steps.paths.outcome == 'success'
+        env: *approval_env
+        run: *check_approval
 
   # =========================================================================
   # Job 1: Start the persistent VM and wait for runner
@@ -154,7 +254,10 @@ jobs:
   start-runner:
     name: Start E2E Runner
     needs: should-run
-    if: needs.should-run.outputs.run == 'true'
+    if: >-
+      needs.should-run.outputs.run == 'true' &&
+      (needs.should-run.outputs.integration == 'true' || needs.should-run.outputs.filestore == 'true') &&
+      (github.event_name != 'pull_request_target' || needs.should-run.outputs.revision != '')
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -244,12 +347,13 @@ jobs:
   # =========================================================================
   e2e-tests:
     name: E2E Integration Tests
-    needs: start-runner
+    needs: [should-run, start-runner]
+    cache-mode: read
     runs-on:
       - self-hosted
       - gcp-e2e
       - ${{ needs.start-runner.outputs.instance }}
-    timeout-minutes: 50
+    timeout-minutes: ${{ needs.should-run.outputs.filestore == 'true' && 95 || 50 }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
@@ -257,7 +361,13 @@ jobs:
     steps:
       - name: Clean workspace (persistent runner)
         run: |
-          rm -rf /tmp/boxlite-* 2>/dev/null || true
+          # A terminated run can leave a hard NFS mount under /tmp.
+          mounts=$(findmnt -rn -o TARGET)
+          if [[ -z "$mounts" || "$mounts" == *'/tmp/boxlite-filestore-'* || "$mounts" == *'/tmp/boxlite-volume-'* ]]; then
+            echo '::error::Release the previous Filestore mount before cleaning the runner.'
+            exit 1
+          fi
+          rm -rf --one-file-system /tmp/boxlite-* 2>/dev/null || true
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
             cd "$GITHUB_WORKSPACE"
             git clean -ffd 2>/dev/null || true
@@ -314,15 +424,25 @@ jobs:
           find /opt/actions-runner/_diag -maxdepth 1 -type f -name 'Worker_*.log' -mtime +1 -delete 2>/dev/null || true
           find /opt/actions-runner/_diag -maxdepth 1 -type f -name 'Runner_*.log' -mtime +1 -delete 2>/dev/null || true
 
-      - name: Checkout code
+      - name: Checkout code (trusted events)
         id: checkout
+        if: github.event_name != 'pull_request_target'
         uses: actions/checkout@v5
         with:
-          # pull_request_target resolves to the BASE branch by default, which
-          # would silently test main instead of the PR. Pin the head SHA the
-          # maintainer approved when labeling; push/dispatch keep github.sha.
-          # No credentials persist on the runner: fork code runs after this.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Trusted contexts (push/workflow_dispatch) must only run the
+          # triggering commit from this repository.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: recursive
+          clean: false
+
+      - name: Checkout code (pull_request_target approved head)
+        id: checkout_pr
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@v5
+        with:
+          # Pin the revision verified before VM startup, even if the PR changes again.
+          ref: ${{ needs.should-run.outputs.revision }}
           persist-credentials: false
           submodules: recursive
           clean: false
@@ -388,7 +508,9 @@ jobs:
           read_df
           under_pressure || exit 0
           for path in "$WORKSPACE/target/boxlite-test" "$TEMP_ROOT"/boxlite-* "$CACHE_HOME/.boxlite"; do
-            [[ "$path" == "$TEMP_ROOT/boxlite-rescue" ]] && continue
+            case "$path" in
+              "$TEMP_ROOT"/boxlite-rescue|"$TEMP_ROOT"/boxlite-filestore-*|"$TEMP_ROOT"/boxlite-volume-*) continue ;;
+            esac
             clear_cache "$path"
           done
           read_df
@@ -435,6 +557,9 @@ jobs:
           echo "::warning::Runner does not report nested KVM; nested_virtualization_can_create_kvm_vm will not run."
 
       - name: Run integration tests
+        id: integration
+        if: needs.should-run.outputs.integration == 'true'
+        continue-on-error: ${{ needs.should-run.outputs.filestore == 'true' }}
         env:
           GH_RUN_ID: ${{ github.run_id }}
           GH_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -450,6 +575,89 @@ jobs:
           set -o pipefail
           make test:integration 2>&1 | tee "${LOG_DIR}/integration.log"
 
+      - uses: actions/setup-node@v5
+        if: needs.should-run.outputs.filestore == 'true'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Prepare local Filestore dependencies
+        if: needs.should-run.outputs.filestore == 'true'
+        run: |
+          set -euo pipefail
+          packages=(nfs-common postgresql-client redis-tools)
+          command -v docker >/dev/null || packages+=(docker.io)
+          docker compose version >/dev/null 2>&1 || packages+=(docker-compose-v2)
+          # The mixed volume case mounts local RustFS through FUSE.
+          command -v fusermount3 >/dev/null || packages+=(fuse3)
+          if ! command -v mount-s3 >/dev/null; then
+            deb="$RUNNER_TEMP/mount-s3.deb"
+            curl -fsSL --retry 2 --max-time 60 -o "$deb" \
+              https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb
+            echo "090a767c34889a1fe9f8a10f009745ead4129707890725625a50d3254136cc36  $deb" | sha256sum --check
+            packages+=("$deb")
+          fi
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+          mount-s3 --version
+          [[ -r /dev/fuse && -w /dev/fuse ]] || { echo '::error::Runner needs read/write access to /dev/fuse'; exit 1; }
+          systemctl start docker
+          docker compose version
+          corepack enable
+
+      - name: Mount NFSv4.1 and test Filestore through the local API and runner
+        id: filestore
+        if: needs.should-run.outputs.filestore == 'true'
+        timeout-minutes: 40
+        env:
+          FILESTORE_LOCAL_MOCK: 'true'
+          FILESTORE_SUPPORTED: 'true'
+          FILESTORE_INSTANCES: '[]'
+          FILESTORE_E2E_INSTANCE: local-ganesha
+          VOLUME_CLEANUP_DRY_RUN: 'false'
+          VOLUME_CLEANUP_INTERVAL: 10s
+        run: |
+          set -euo pipefail
+          source "$HOME/.cargo/env" 2>/dev/null || true
+          export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
+          docker compose -p boxlite-ci-nfs -f apps/infra-local/nfs/compose.yaml up --build --wait --wait-timeout 60
+          unshare --mount --propagation private sh apps/infra-local/nfs/smoke.sh
+          export PYTEST_ADDOPTS="--junitxml=$RUNNER_TEMP/filestore.xml"
+          make test:e2e E2E_ARGS='cases/test_filestore.py cases/test_volumes.py -k filestore'
+          python3 - "$RUNNER_TEMP/filestore.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall('.//testcase')
+          for module, minimum in [('test_filestore', 5), ('test_volumes', 20)]:
+              selected = [c for c in cases if c.get('classname', '').split('.')[-1] == module]
+              names = {c.get('name', '') for c in selected}
+              if module == 'test_volumes':
+                  names = {n for n in names if 'filestore' in n.partition('[')[2].rstrip(']').split('-')}
+              if len(names) < minimum or any(c.find('skipped') is not None for c in selected):
+                  sys.exit(f'{module}: expected at least {minimum} tests and no skips')
+          PY
+
+      - name: Stop Boxes and release mounts before removing the CI export
+        if: always() && steps.filestore.outcome != 'skipped' && steps.filestore.outcome != ''
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          make test:e2e:down
+          root=/tmp/boxlite-filestore-local-ganesha
+          mounts=$(findmnt -rn -o TARGET,FSTYPE,SOURCE)
+          if [[ $'\n'"$mounts"$'\n' == *$'\n'"$root nfs4 127.0.0.1:/boxlite"$'\n'* ]]; then
+            umount "$root"
+            mounts=$(findmnt -rn -o TARGET,FSTYPE,SOURCE)
+          fi
+          if [[ -z "$mounts" || "$mounts" == *"$root"* || "$mounts" == *'127.0.0.1:/boxlite'* ]]; then
+            echo '::error::Cannot confirm NFS release; retaining the CI export.'
+            exit 1
+          fi
+          docker compose -p boxlite-ci-nfs -f apps/infra-local/nfs/compose.yaml down -v
+
+      - name: Preserve integration failure after running both suites
+        if: always() && steps.integration.outcome == 'failure'
+        run: exit 1
+
       - name: Upload test logs on failure or cancellation
         # `failure()` alone misses cancelled jobs (concurrency cancellation,
         # host reboot, timeout — all surface as `cancelled()`, not failure).
@@ -460,8 +668,6 @@ jobs:
           name: e2e-local-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             target/nextest/
-            /tmp/boxlite-*/
-            !/tmp/boxlite-rescue/
             /var/log/boxlite-ci/${{ github.run_id }}-${{ github.run_attempt }}/
           retention-days: 7
           if-no-files-found: ignore
@@ -474,7 +680,7 @@ jobs:
           timeout-minutes: 30
 
       - name: Post-run disk-pressure cache eviction
-        if: always() && steps.checkout.outcome == 'success' && !(failure() && inputs.debug)
+        if: always() && (steps.checkout.outcome == 'success' || steps.checkout_pr.outcome == 'success') && !(failure() && inputs.debug)
         timeout-minutes: 5
         run: *e2e_disk_cleanup
 

@@ -376,7 +376,7 @@ func TestConcurrentGetVolumeMountsRunsFilestoreMountOnce(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := c.getVolumeMounts(ctx, "box1", volumes)
+			_, err := c.getVolumeMounts(ctx, "box1", append([]dto.VolumeDTO(nil), volumes...))
 			errs[i] = err
 		}(i)
 	}

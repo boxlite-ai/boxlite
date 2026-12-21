@@ -1,6 +1,20 @@
 import { parseFilestoreInstances } from './filestore-instances'
 
 describe('filestore instances configuration', () => {
+  it.each(['production', 'staging', undefined])('refuses the local mock with NODE_ENV=%s', (NODE_ENV) => {
+    expect(() => parseFilestoreInstances({ NODE_ENV, FILESTORE_LOCAL_MOCK: 'true' })).toThrow('NODE_ENV')
+  })
+
+  it('refuses an ambiguous switch or mixed placement', () => {
+    const env = {
+      NODE_ENV: 'development',
+      FILESTORE_INSTANCES: '[{"instance":"local-ganesha","project_id":"example-project","zone":"us-east4-a"}]',
+    }
+    expect(() => parseFilestoreInstances({ ...env, FILESTORE_LOCAL_MOCK: 'yes' })).toThrow('true or false')
+    expect(() => parseFilestoreInstances({ ...env, FILESTORE_LOCAL_MOCK: 'true' })).toThrow('FILESTORE_INSTANCES')
+    expect(parseFilestoreInstances({ ...env, FILESTORE_LOCAL_MOCK: 'false' })).toEqual(parseFilestoreInstances(env))
+  })
+
   it('returns no instances when the variable is unset', () => {
     expect(parseFilestoreInstances({})).toEqual({ instances: [] })
   })
