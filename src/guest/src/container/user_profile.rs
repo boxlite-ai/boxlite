@@ -2,14 +2,16 @@
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use nix::unistd::{Uid, User};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// OpenSSH substitutes `_PATH_BSHELL` when a passwd entry carries no shell
 /// (`session.c`, `do_child`); this is that path on Linux.
 const DEFAULT_SHELL: &str = "/bin/sh";
 const DEFAULT_HOME: &str = "/";
+const MAX_PASSWD_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionProfile {
@@ -31,10 +33,26 @@ pub(crate) fn session_profile() -> BoxliteResult<SessionProfile> {
 
 /// Resolve the home directory for `uid` from a passwd file, falling back to `/`.
 pub(crate) fn home_dir_from_passwd(passwd_path: &Path, uid: u32) -> String {
-    let Ok(file) = File::open(passwd_path) else {
+    home_dir_from_passwd_with_limit(passwd_path, uid, MAX_PASSWD_BYTES)
+}
+
+fn home_dir_from_passwd_with_limit(passwd_path: &Path, uid: u32, max_bytes: u64) -> String {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+        .open(passwd_path)
+    else {
         return DEFAULT_HOME.to_string();
     };
-    let mut reader = BufReader::new(file);
+    let Ok(meta) = file.metadata() else {
+        return DEFAULT_HOME.to_string();
+    };
+    if !meta.file_type().is_file() {
+        return DEFAULT_HOME.to_string();
+    }
+    // Read one byte past `max_bytes` so a real EOF at the exact limit stays distinguishable
+    // from a line truncated by the cap.
+    let mut reader = BufReader::new(file.take(max_bytes.saturating_add(1)));
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -42,6 +60,9 @@ pub(crate) fn home_dir_from_passwd(passwd_path: &Path, uid: u32) -> String {
             Ok(0) => return DEFAULT_HOME.to_string(),
             Ok(_) => {}
             Err(_) => return DEFAULT_HOME.to_string(),
+        }
+        if !line.ends_with(b"\n") && reader.get_ref().limit() == 0 {
+            return DEFAULT_HOME.to_string();
         }
         let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
         let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
@@ -216,5 +237,68 @@ mod tests {
         );
         assert_eq!(home_dir_from_passwd(&passwd, 1000), "/");
         assert_eq!(home_dir_from_passwd(&passwd, 1001), "/");
+    }
+
+    #[test]
+    fn home_dir_falls_back_on_fifo_and_symlink_to_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("passwd.fifo");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        assert_eq!(home_dir_from_passwd(&fifo, 0), "/");
+
+        let link = dir.path().join("passwd.link");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        assert_eq!(home_dir_from_passwd(&link, 0), "/");
+    }
+
+    #[test]
+    fn home_dir_follows_symlink_to_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let passwd = write_passwd(&dir, b"app:x:1000:1000::/home/app:/bin/sh\n");
+        let link = dir.path().join("passwd.link");
+        std::os::unix::fs::symlink(&passwd, &link).unwrap();
+        assert_eq!(home_dir_from_passwd(&link, 1000), "/home/app");
+    }
+
+    #[test]
+    fn home_dir_falls_back_on_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(home_dir_from_passwd(dir.path(), 0), "/");
+    }
+
+    #[test]
+    fn home_dir_handles_read_limit_and_truncation_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let exact = b"app:x:1000:1000::/home/app";
+        let passwd = write_passwd(&dir, exact);
+        assert_eq!(
+            home_dir_from_passwd_with_limit(&passwd, 1000, exact.len() as u64),
+            "/home/app"
+        );
+
+        let truncated = b"app:x:1000:1000::/home/app-secret";
+        let passwd = write_passwd(&dir, truncated);
+        assert_eq!(
+            home_dir_from_passwd_with_limit(&passwd, 1000, (exact.len() - 1) as u64),
+            "/"
+        );
+
+        let multi = b"other:x:1:1::/other:/bin/sh\napp:x:1000:1000::/home/app-secret";
+        let passwd = write_passwd(&dir, multi);
+        let first_len = b"other:x:1:1::/other:/bin/sh\n".len();
+        assert_eq!(
+            home_dir_from_passwd_with_limit(&passwd, 1000, (first_len + exact.len() - 1) as u64),
+            "/"
+        );
+
+        let mut oversized = vec![b'#'; MAX_PASSWD_BYTES as usize + 1];
+        oversized.extend_from_slice(b"\napp:x:1000:1000::/home/app:/bin/sh\n");
+        let passwd = write_passwd(&dir, &oversized);
+        assert_eq!(home_dir_from_passwd(&passwd, 1000), "/");
     }
 }
