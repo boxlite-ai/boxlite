@@ -5,7 +5,6 @@
 
 import { RunnerHealthcheckDto, RunnerHealthcheckResponseDto } from '../dto/runner-health.dto'
 import { RunnerController } from './runner.controller'
-import { RunnerService } from '../services/runner.service'
 
 // The handback reads the operator env on every answer, so the suite must be
 // isolated from the host: variables a developer legitimately sets would flip
