@@ -50,10 +50,12 @@ function kit(name, drawing, width, height, onWhite = false) {
   if (onWhite) write(`assets/logo/${name}-onwhite.png`, render(drawing, width, height, 4, 'white'))
 }
 
-// Swap the host shading for glass, or omit both the host and frame in a tab.
+// Dashed rear edges stop short of Scout. Glass uses longer edges that fade toward the center.
 const master = source('masters/scout')
-const [host, frame, face] = layer(master).split(/(?=<path class="frame"|<g id="scout")/)
-if (!face || !frame.includes('class="frame"')) throw new Error('Expected host, frame and Scout in the master')
+const [host, rear, frame, face] = layer(master).split(/(?=<path class="(?:rear|frame)"|<g id="scout")/)
+if (!face || !rear.includes('class="rear"') || !frame.includes('class="frame"')) {
+  throw new Error('Expected host, rear edges, frame and Scout in the master')
+}
 const symbolBox = master.match(/viewBox="([^"]+)"/)[1]
 const lockupBox = '-47.301 -54 340.959 108'
 const faceBox = '-23 -23 46 46'
@@ -104,7 +106,7 @@ for (const mode of ['light', 'dark']) {
     const layout = mark => svg(width, height, box, mark + text)
     if (text) kit('boxlite-flat-' + kind + suffix, layout(flat), width, height)
     kit('boxlite-' + kind + suffix, layout(glass), width, height, light && kind !== 'lockup-stacked')
-    print(kind, outline(layout(frame + solid)))
+    print(kind, outline(layout(rear + frame + solid)))
   }
   const banner = svg(560, 142, '-136.92 -66 520.2 132', glass + horizontal)
   write(`assets/logo/sources/banner-${mode}.svg`, banner)

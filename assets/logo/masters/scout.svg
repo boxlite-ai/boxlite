@@ -4,6 +4,7 @@
     <path class="west" d="M-43.301 -25L0 0 0 50 -43.301 25Z" fill-opacity="0.0946"/>
     <path class="east" d="M0 0L43.301 -25 43.301 25 0 50Z" fill-opacity="0.14534"/>
   </g>
+  <path class="rear" d="M0 -50V-31M-43.301 25L-26.84662 15.5M43.301 25L26.84662 15.5" fill="none" stroke="#657F90" stroke-width="0.65" stroke-dasharray="4 2" stroke-dashoffset="2.75" vector-effect="non-scaling-stroke"/>
   <path class="frame" d="M0 -50L43.301 -25V25L0 50 -43.301 25V-25ZM-43.301 -25L-24.64718 -14.2305M43.301 -25L24.64718 -14.2305M0 50V28.461" fill="none" stroke="#657F90" stroke-width="1" vector-effect="non-scaling-stroke"/>
   <g id="scout">
     <path class="left" d="M-18.585 -10.73L0 0V21.461L-18.585 10.73Z" fill="#0098DA" fill-opacity="0.12"/>

@@ -50,6 +50,29 @@ describe('BoxLite artwork across placements', () => {
     }
   })
 
+  it.each(['black', 'white'])('dashes only the three rear edges in framed %s artwork', (ink) => {
+    const color = ink === 'black' ? '#000000' : '#FFFFFF'
+    const print = (kind: string) => read(join(kit, 'one-ink', `boxlite-${kind}-${ink}.svg`))
+    expect(print('favicon').querySelectorAll('path[stroke]')).toHaveLength(1)
+    expect(print('favicon').querySelector('[stroke-dasharray]')).toBeNull()
+    const edges = read(join(kit, 'masters/scout.svg')).querySelector('path.rear')?.getAttribute('d')
+    for (const kind of ['icon', 'lockup', 'lockup-stacked']) {
+      const svg = print(kind)
+      const rear = svg.querySelector('path.rear')
+      expect(rear, `missing rear edges in ${kind}`).not.toBeNull()
+      expect(rear?.getAttribute('stroke-dasharray')).toBe('4 2')
+      expect(rear?.getAttribute('stroke-dashoffset')).toBe('2.75')
+      expect(svg.querySelectorAll('[stroke-dasharray]')).toHaveLength(1)
+      expect(rear?.getAttribute('d')).toBe(edges)
+      expect(edges?.match(/M/g)).toHaveLength(3)
+      expect(rear?.getAttribute('stroke')).toBe(color)
+      expect(rear?.getAttribute('vector-effect')).toBe('non-scaling-stroke')
+      expect(Number(rear?.getAttribute('stroke-width'))).toBeGreaterThan(0)
+      expect(Number(rear?.getAttribute('stroke-width'))).toBeLessThan(1)
+      expect(svg.documentElement.outerHTML).not.toMatch(/opacity|gradient|url\(/i)
+    }
+  })
+
   it.each(['', '-dark'])('includes both flat lockups in the kit for theme "%s"', (suffix) => {
     for (const arrangement of ['', '-stacked']) {
       const svg = read(join(kit, `boxlite-flat-lockup${arrangement}${suffix}.svg`))

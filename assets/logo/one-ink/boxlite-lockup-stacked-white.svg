@@ -1,5 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="161" height="144" viewBox="-88.988 -54 177.975 159.471" role="img" aria-label="BoxLite">
-<path class="frame" d="M0 -50L43.301 -25V25L0 50 -43.301 25V-25ZM-43.301 -25L-24.64718 -14.2305M43.301 -25L24.64718 -14.2305M0 50V28.461" fill="none" stroke="#FFFFFF" stroke-width="1" vector-effect="non-scaling-stroke"/>
+<path class="rear" d="M0 -50V-31M-43.301 25L-26.84662 15.5M43.301 25L26.84662 15.5" fill="none" stroke="#FFFFFF" stroke-width="0.65" stroke-dasharray="4 2" stroke-dashoffset="2.75" vector-effect="non-scaling-stroke"/>
+  <path class="frame" d="M0 -50L43.301 -25V25L0 50 -43.301 25V-25ZM-43.301 -25L-24.64718 -14.2305M43.301 -25L24.64718 -14.2305M0 50V28.461" fill="none" stroke="#FFFFFF" stroke-width="1" vector-effect="non-scaling-stroke"/>
   <g id="scout">
     <path class="left" d="M-18.585 -10.73L0 0V21.461L-18.585 10.73Z" fill="none"/>
     <path class="right" d="M18.585 -10.73L0 0V21.461L18.585 10.73Z" fill="none"/>

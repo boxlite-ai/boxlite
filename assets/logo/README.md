@@ -14,10 +14,12 @@ Scout is the cyan cube with two upright eyes. The outer cube represents the host
 | Display symbol | [Glass](boxlite-icon.svg) | [Glass](boxlite-icon-dark.svg) |
 | Display with name | [Horizontal](boxlite-lockup.svg) · [Stacked](boxlite-lockup-stacked.svg) | [Horizontal](boxlite-lockup-dark.svg) · [Stacked](boxlite-lockup-stacked-dark.svg) |
 | Name only | [Wordmark](boxlite-word.svg) | [Wordmark](boxlite-word-dark.svg) |
-| Single-ink reference | [Black symbol](one-ink/boxlite-icon-black.svg) · [Lockup](one-ink/boxlite-lockup-black.svg) | [White symbol](one-ink/boxlite-icon-white.svg) · [Lockup](one-ink/boxlite-lockup-white.svg) |
+| Single-ink reference | [Black symbol](one-ink/boxlite-icon-black.svg) · [Horizontal](one-ink/boxlite-lockup-black.svg) · [Stacked](one-ink/boxlite-lockup-stacked-black.svg) | [White symbol](one-ink/boxlite-icon-white.svg) · [Horizontal](one-ink/boxlite-lockup-white.svg) · [Stacked](one-ink/boxlite-lockup-stacked-white.svg) |
 | Single-ink face | [Black](one-ink/boxlite-favicon-black.svg) | [White](one-ink/boxlite-favicon-white.svg) |
 
-Use the single-ink reference to check the silhouette or prepare solid printing and engraving. Check stroke widths at the final physical size.
+The single-ink symbol and lockups use 0.65 px dashed rear edges and a solid 1 px front frame.
+The first dash starts partway through the pattern so each rear edge has a gap even at 24 px.
+Check the fine lines at the final size before printing or engraving.
 
 ## Choosing a size
 
@@ -43,7 +45,7 @@ Use the flat horizontal lockup for other placements with the name.
 
 ## Updating exports
 
-Edit the joined top, outline and eyes in [Scout’s master drawing](masters/scout.svg).
+Edit the joined top, outline, eyes and single-ink rear edges in [Scout’s master drawing](masters/scout.svg).
 The [light](masters/glass-light.svg) and [dark](masters/glass-dark.svg) glass layers add reflections and rear edges behind that drawing.
 The horizontal and stacked lockups use the paths from the [light](boxlite-word.svg) and [dark](boxlite-word-dark.svg) wordmarks.
 
