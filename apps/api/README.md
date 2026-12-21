@@ -445,13 +445,13 @@ for the just-inserted Box, and per-command socket writes). Four coordinated
 changes bring that to ~21 without changing any invalidation target or read
 semantics:
 
-- `BoxLookupCacheInvalidationService.remove` issues one multi-key DEL naming
-  every variant key (same key set as before, one server-side command instead
-  of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
-  the first such rejection latches the instance back onto the per-key pipeline
-  for the process lifetime. Other failures also fall back to per-key DELs while
-  time remains. If the multi-key DEL uses the entire 1s budget, the API
-  logs the failure without sending another batch.
+- `BoxLookupCacheInvalidationService.remove` sends a single DEL for all lookup
+  keys. A Redis error permits per-key deletes within the same one-second budget.
+  After a CROSSSLOT rejection, the instance uses per-key deletes for the rest
+  of its lifetime.
+  - A local timeout ends the attempt even if the wall clock shows time left.
+    The API logs the timeout and sends no second batch.
+  - Redis can still finish the original delete after the API stops waiting.
 - For a newly inserted Box marked `freshFromInsert`, the waiter skips the
   immediate cached read if Redis has already acknowledged the subscription.
   A pending subscription still needs this read after acknowledgement to
