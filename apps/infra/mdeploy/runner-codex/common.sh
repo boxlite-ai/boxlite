@@ -8,8 +8,10 @@ case "$CODEX_HOME" in
   /*) ;;
   *) exit 1 ;;
 esac
-token=$CODEX_HOME/boxlite.token
-pidfile=$CODEX_HOME/boxlite.pid
+# /dev/shm is a fresh tmpfs on each boot, outside the captured disk.
+runtime=/dev/shm/boxlite-codex
+token=$runtime/boxlite.token
+pidfile=$runtime/boxlite.pid
 
 ready() {
   if command -v curl >/dev/null; then

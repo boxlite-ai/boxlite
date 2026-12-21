@@ -3,14 +3,11 @@
 package boxlite
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
-	"log/slog"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -33,8 +30,8 @@ func TestAgentLifecycleOpenCodeEnvironment(t *testing.T) {
 		_, _ = io.WriteString(w, checkpointWireBox("native", "public", "configured", image))
 	})
 	c := checkpointRESTClient(t, mux.ServeHTTP)
-	// REST rejects host binds. Exercise the environment independently of the bundle.
-	mounts := agentMounts{openCode: installOpenCodeFixture(t, t.TempDir())}
+	// REST rejects host binds. Exercise the environment independently of the native mount.
+	mounts := agentMounts{openCode: true}
 	env := map[string]string{"PATH": "/custom/bin"}
 	enabled, skip := true, true
 	id, _, err := c.createWithMounts(t.Context(), dto.CreateBoxDTO{
@@ -46,34 +43,6 @@ func TestAgentLifecycleOpenCodeEnvironment(t *testing.T) {
 	}
 	if len(env) != 1 || env["PATH"] != "/custom/bin" {
 		t.Fatalf("create modified caller's environment: %v", env)
-	}
-}
-
-func TestAgentLifecycleCodexCleanupIsBestEffort(t *testing.T) {
-	useVolumeMountBasePath(t, t.TempDir())
-	var removed atomic.Bool
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/boxes/public", func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "lookup unavailable", http.StatusForbidden)
-	})
-	mux.HandleFunc("DELETE /v1/boxes/public", func(w http.ResponseWriter, r *http.Request) {
-		removed.Store(true)
-		w.WriteHeader(http.StatusNoContent)
-	})
-	c := checkpointRESTClient(t, mux.ServeHTTP)
-	c.testAgentRoot = t.TempDir()
-	var logs bytes.Buffer
-	c.logger = slog.New(slog.NewTextHandler(&logs, nil))
-	// An unresolved native ID falls back to the public name. The receipt
-	// path is a nonempty directory, so cleanup cannot remove it.
-	writeAgentFixture(t, codexReceipt(c.testAgentRoot, "public"), "keep")
-	if err := c.Destroy(t.Context(), "public"); err != nil || !removed.Load() {
-		t.Fatalf("destroy: removed=%t, err=%v", removed.Load(), err)
-	}
-	for _, want := range []string{"cannot resolve native ID for Codex receipt cleanup", "cannot remove Codex bind receipt"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("missing warning %q in %s", want, logs.String())
-		}
 	}
 }
 

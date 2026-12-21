@@ -143,6 +143,32 @@ source of truth — `python -m compose --help`):
 | `make reset [ARGS=--hard]` | wipe L2 runtime state (`--hard` also drops + rebuilds the schema) |
 | `make nuke` | tear down **everything** — destroy L1 boxes + wipe data + logs (cold start) |
 
+## Standalone NFS
+
+[NFS-Ganesha](nfs/) serves `127.0.0.1:/boxlite` over NFSv4.1 independently
+of `make up`, the API, and E2E. Use a trusted Linux host with Docker Compose,
+TCP port 2049 free, and an NFSv4.1 client (`nfs-common` on Debian/Ubuntu).
+On macOS, run both the service and client in the same Linux VM.
+
+From the repository root:
+
+```bash
+docker compose -f apps/infra-local/nfs/compose.yaml up --build --wait
+sudo sh apps/infra-local/nfs/smoke.sh
+```
+
+The smoke test creates a directory, writes, appends, renames, remounts,
+compares the bytes and deletes its test data. For BoxLite volume testing,
+see [local Filestore configuration](../runner/README.md#instance-configuration-api-side).
+
+Keep the export on loopback: it trusts client UIDs including root. Stop all
+clients and unmount the share before shutting down Ganesha, or hard mounts
+can block. The named Docker volume retains data across restarts.
+
+```bash
+docker compose -f apps/infra-local/nfs/compose.yaml down
+```
+
 ## Endpoints
 
 | Service | Host endpoint | Credentials |

@@ -25,7 +25,7 @@ async def execute(box, script, *args):
 
 async def codex_pid(box):
     return await execute(box, """
-        pid=$(cat "$CODEX_HOME/boxlite.pid")
+        pid=$(cat "/dev/shm/boxlite-codex/boxlite.pid")
         test "$(readlink /proc/$pid/exe)" = /opt/boxlite/agents/codex/bin/codex
         curl --noproxy '*' -fsS http://127.0.0.1:47098/readyz >/dev/null
         echo "$pid"
@@ -72,7 +72,7 @@ async def test_managed_agent_tools(rt, adapter):
                 test -x "$1/codex/$tool"
             done
             test -s "$1/codex/codex-package.json"
-            test ! -e "$CODEX_HOME/boxlite.pid"
+            test ! -e "/dev/shm/boxlite-codex/boxlite.pid"
         """, ROOT)
         if codex:
             await execute(box, """

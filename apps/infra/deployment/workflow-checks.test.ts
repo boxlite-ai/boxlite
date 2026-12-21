@@ -310,6 +310,167 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
+function e2eExpression(value: string, context: Record<string, unknown>) {
+  const expression = value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const ast = new Parser(new Lexer(expression).lex().tokens, Object.keys(context), []).parse()
+  return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
+}
+
+test('E2E local reserves the VM queue for eligible events', () => {
+  const group = workflow('e2e-local.yml').concurrency.group
+  const repository = 'owner/boxlite'
+  const queue = (event_name: string, event = {}) => e2eExpression(group, { github: { event_name, repository, event } })
+  const pr = (repo: string, labeled: boolean, added?: string) => queue('pull_request_target', {
+    action: added ? 'labeled' : 'synchronize', label: { name: added },
+    pull_request: { head: { repo: { full_name: repo } }, labels: labeled ? [{ name: 'e2e-local' }] : [] },
+  })
+  assert.notEqual(pr(repository, false), 'e2e-runner')
+  assert.notEqual(pr('fork/boxlite', true), 'e2e-runner')
+  assert.notEqual(pr('fork/boxlite', true, 'other'), 'e2e-runner')
+  assert.equal(pr('fork/boxlite', true, 'e2e-local'), 'e2e-runner')
+  assert.equal(pr(repository, true), 'e2e-runner')
+  assert.equal(queue('push'), 'e2e-runner')
+  assert.equal(queue('workflow_dispatch'), 'e2e-runner')
+})
+
+test('E2E local requires a selected suite and a current PR revision before VM startup', () => {
+  const jobs = workflow('e2e-local.yml').jobs
+  const start = (event_name: string, outputs: object) => e2eExpression(jobs['start-runner'].if, {
+    github: { event_name }, needs: { 'should-run': { outputs: { run: 'true', ...outputs } } },
+  })
+  const revision = 'a'.repeat(40)
+  assert.equal(start('pull_request_target', { revision, integration: 'false', filestore: 'false' }), 'false')
+  assert.equal(start('pull_request_target', { filestore: 'true', revision: '' }), 'false')
+  assert.equal(start('pull_request_target', { filestore: 'true', revision }), 'true')
+  assert.equal(start('pull_request_target', { integration: 'true', revision }), 'true')
+  assert.equal(start('push', { integration: 'true' }), 'true')
+  assert.equal(start('workflow_dispatch', { filestore: 'true' }), 'true')
+})
+
+test('E2E local only starts for the still-approved PR revision', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'e2e-approval-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const output = join(dir, 'output')
+  const jobs = workflow('e2e-local.yml').jobs
+  const gate = jobs['should-run']
+  const initial = gate.steps.find((step: any) => step.id === 'check')
+  const repo = 'owner/boxlite'
+  const sha = 'a'.repeat(40)
+  const pr = {
+    number: 42, state: 'open', labels: [{ name: 'e2e-local' }],
+    base: { ref: 'main', repo: { full_name: repo } },
+    head: { sha, repo: { full_name: repo } },
+  }
+  const check = (env = {}, response = {}, script = initial.run) => {
+    writeFileSync(output, '')
+    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', `
+      gh() {
+        [[ "$*" == "api repos/owner/boxlite/pulls/42" ]] || return 2
+        [[ "$API_ERROR" != 1 ]] || return 1
+        printf '%s\\n' "$RESPONSE"
+      }
+      ${script}`], {
+      encoding: 'utf8', env: {
+        PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: repo,
+        EVENT_NAME: 'pull_request_target', EVENT_ACTION: 'synchronize', HEAD_REPO: repo,
+        LABELS: '["e2e-local"]', PR_NUMBER: '42', EVENT_SHA: sha,
+        RESPONSE: JSON.stringify({ ...pr, ...response }), ...env,
+      },
+    })
+    return { status: result.status, outputs: readFileSync(output, 'utf8').trim().split('\n') }
+  }
+  const skipped = { status: 0, outputs: ['run=false'] }
+  const approved = { status: 0, outputs: [`revision=${sha}`, 'run=true'] }
+  assert.deepEqual(check({}, { head: { ...pr.head, sha: 'b'.repeat(40) } }), skipped)
+  assert.deepEqual(check(), approved)
+  for (const change of [{ labels: [] }, { state: 'closed' }, { number: 43 },
+    { base: { ...pr.base, ref: 'other' } }, { base: { ...pr.base, repo: { full_name: 'other/repo' } } }]) {
+    assert.deepEqual(check({}, change), skipped)
+  }
+  const fork = { HEAD_REPO: 'fork/boxlite' }
+  const label = { ...fork, EVENT_ACTION: 'labeled', ADDED_LABEL: 'e2e-local' }
+  assert.deepEqual(check(label, { head: { sha, repo: { full_name: fork.HEAD_REPO } } }), approved)
+  assert.deepEqual(check(label), skipped)
+  assert.deepEqual(check({ ...fork, API_ERROR: '1' }), skipped)
+  assert.deepEqual(check({ LABELS: '[]', API_ERROR: '1' }), skipped)
+  assert.notEqual(check({ API_ERROR: '1' }).status, 0)
+  for (const EVENT_NAME of ['push', 'workflow_dispatch']) {
+    assert.deepEqual(check({ EVENT_NAME, API_ERROR: '1' }), { status: 0, outputs: ['run=true'] })
+  }
+  const tests = jobs['e2e-tests']
+  assert.equal(tests['cache-mode'], 'read')
+  const recheck = gate.steps.find((step: any) => step.id === 'recheck')
+  assert.ok(gate.steps.indexOf(recheck) > gate.steps.findIndex((step: any) => step.id === 'paths'))
+  const shouldRecheck = (event_name: string, outcome: string) => e2eExpression(recheck.if, {
+    github: { event_name }, steps: { paths: { outcome } },
+  })
+  assert.equal(shouldRecheck('pull_request_target', 'success'), 'true')
+  assert.equal(shouldRecheck('pull_request_target', 'skipped'), 'false')
+  assert.equal(shouldRecheck('push', 'success'), 'false')
+  assert.equal(shouldRecheck('workflow_dispatch', 'skipped'), 'false')
+  assert.deepEqual(recheck.env, initial.env)
+  assert.deepEqual(check({}, { head: { ...pr.head, sha: 'b'.repeat(40) } }, recheck.run), skipped)
+  assert.deepEqual(check({}, { labels: [] }, recheck.run), skipped)
+  assert.deepEqual(check({}, {}, recheck.run), approved)
+  assert.equal(gate.outputs.revision, '${{ steps.recheck.outputs.revision }}')
+  assert.equal(tests.steps.find((s: any) => s.id === 'checkout_pr').with.ref, '${{ needs.should-run.outputs.revision }}')
+  assert.equal(tests.steps.find((s: any) => s.id === 'checkout').with.ref, '${{ github.sha }}')
+})
+
+test('E2E local retains the export unless shutdown and mount release succeed', () => {
+  const steps = workflow('e2e-local.yml').jobs['e2e-tests'].steps
+  const teardown = steps.find((step: any) => step.run?.includes('make test:e2e:down')).run
+  const script = `
+    make() { return "$STOP"; }
+    findmnt() { echo '/ ext4 /dev/root'; echo "$MOUNT"; return "$QUERY"; }
+    umount() { echo unmount; MOUNT="$AFTER"; return "$UNMOUNT"; }
+    docker() { echo remove; }
+    ${teardown}`
+  const mount = '/tmp/boxlite-filestore-local-ganesha nfs4 127.0.0.1:/boxlite'
+  const defaults = { STOP: '0', QUERY: '0', UNMOUNT: '0', MOUNT: mount, AFTER: '' }
+  for (const overrides of [{ STOP: '1' }, { QUERY: '1' }, { UNMOUNT: '1' }, { AFTER: mount },
+    { MOUNT: mount.replace('127.0.0.1', 'other') }, { MOUNT: mount.replace('/tmp/', '/other/') }]) {
+    const run = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { ...defaults, ...overrides } })
+    assert.notEqual(run.status, 0)
+    assert.doesNotMatch(run.stdout, /remove/)
+    if (overrides.STOP) assert.doesNotMatch(run.stdout, /unmount/)
+  }
+  for (const MOUNT of ['', mount]) {
+    const run = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { ...defaults, MOUNT } })
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.stdout, MOUNT ? 'unmount\nremove\n' : 'remove\n')
+  }
+})
+
+for (const event of ['push', 'pull_request_target']) {
+  test(`E2E local includes Filestore dependencies on ${event}`, () => {
+    const gate = workflow('e2e-local.yml').jobs['should-run']
+    const paths = gate.steps.find((step: any) => step.id === 'paths')
+    const filters = loadYaml(paths.with.filters) as Record<string, string[]>
+    const selectsNfs = (path: string) => filters.filestore.some(pattern => matches(pattern, path))
+    for (const file of [
+      'apps/infra-local/nfs/ganesha.conf',
+      'apps/api/src/config/filestore-instances.ts',
+      'apps/api/src/box/utils/sanitize-error.util.ts',
+      'apps/runner/pkg/boxlite/client.go',
+      'apps/runner/pkg/boxlite/volumes.go',
+      'apps/e2e/cases/test_volumes.py',
+      'apps/e2e/cases/test_filestore.py',
+      'src/guest/src/storage/volume.rs',
+    ]) {
+      assert.equal(acceptsFiles('e2e-local.yml', event, [file]), true, file)
+      assert.equal(selectsNfs(file), true, file)
+    }
+    assert.equal(acceptsFiles('e2e-local.yml', event, ['apps/e2e/cases/test_images.py']), false)
+    assert.equal(selectsNfs('sdks/go/options.go'), false)
+    const workflowPath = '.github/workflows/e2e-local.yml'
+    assert.ok(acceptsFiles('e2e-local.yml', event, [workflowPath]))
+    assert.ok(selectsNfs(workflowPath))
+    assert.ok(filters.integration.some(pattern => matches(pattern, workflowPath)))
+    assert.equal(filters.integration.some(pattern => matches(pattern, 'sdks/go/options.go')), true)
+  })
+}
+
 for (const [name, events] of [
   ['codeql.yml', ['pull_request', 'push']],
   ['e2e-local.yml', ['pull_request_target', 'push']],

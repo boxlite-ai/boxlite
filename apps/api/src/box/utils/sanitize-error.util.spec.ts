@@ -82,6 +82,24 @@ describe('sanitizeBoxError', () => {
     expect(sanitizeBoxError(error)).toEqual({ recoverable: false, runnerReported: false, errorReason: String(error) })
   })
 
+  it.each(['VOLUME_SUBPATH_NOT_FOUND', 'VOLUME_SUBPATH_INVALID'])(
+    'retains only the Filestore diagnostic %s',
+    (code) => {
+      const prefix = 'FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume v on instance i for box b'
+      expect(sanitizeBoxError(new Error(`${prefix}: ${code}: /mnt/private on 10.0.0.1:/vol`)).errorReason).toBe(
+        `${prefix}: ${code}`,
+      )
+    },
+  )
+
+  it.each(['VOLUME_SUBPATH_UNSUPPORTED: /mnt/private', 'mount failed: VOLUME_SUBPATH_INVALID: /mnt/private'])(
+    'does not promote an unrecognized or nested diagnostic: %s',
+    (detail) => {
+      const prefix = 'FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume v on instance i for box b'
+      expect(sanitizeBoxError(new Error(`${prefix}: ${detail}`)).errorReason).toBe(prefix)
+    },
+  )
+
   it('keeps Filestore mount targets out of public error reasons', () => {
     const failure =
       'FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume volume-1 on instance ml-scratch for box box-1: ' +

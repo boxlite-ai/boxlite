@@ -1,6 +1,7 @@
 import { boxApiFailure } from '../../../test/http-failure'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Logger, ServiceUnavailableException } from '@nestjs/common'
+import { parseFilestoreInstances } from '../../config/filestore-instances'
 import { FilestoreInstanceResolver, type FilestoreInstanceLookup } from './filestore-instance.resolver'
 
 describe('FilestoreInstanceResolver', () => {
@@ -22,6 +23,17 @@ describe('FilestoreInstanceResolver', () => {
     networks: [{ ipAddresses: ['10.0.0.7'] }],
     fileShares: [{ name: 'vol1' }],
   }
+
+  it('resolves only the local instance without initializing the GCP client', async () => {
+    const local = parseFilestoreInstances({ NODE_ENV: 'development', FILESTORE_LOCAL_MOCK: 'true' })
+    const { resolver, clientFactory } = createResolver(jest.fn(), local)
+    const target = { server: '127.0.0.1', export: '/boxlite' }
+    expect(resolver.select('volume-id').instance).toBe('local-ganesha')
+    await expect(resolver.resolve('local-ganesha', 'configured')).resolves.toEqual(target)
+    await expect(resolver.resolve('local-ganesha', 'request')).resolves.toEqual(target)
+    await expect(resolver.resolve('other', 'request')).rejects.toBeInstanceOf(BadRequestError)
+    expect(clientFactory).not.toHaveBeenCalled()
+  })
 
   it('sorts instances by name and keeps a stable selection for one volume id', () => {
     const instances = [
