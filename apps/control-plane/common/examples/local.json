@@ -1,0 +1,5 @@
+{
+  "request_timeout_ms": 3000,
+  "shutdown_timeout_ms": 5000,
+  "max_in_flight": 16
+}

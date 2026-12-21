@@ -1,0 +1,48 @@
+# Local control-plane checks
+
+Use a local Docker Engine with Compose v2, Python 3.10+, Make and the workspace Rust toolchain.
+Select the Docker context before starting. Keep it selected through cleanup.
+
+## Run and retain evidence
+
+From the repository root, run the complete local suite once.
+
+```sh
+make cp-local-config
+make cp-local-check
+```
+
+The first command validates Compose syntax without starting a service. The second runs the
+Rust suite, infrastructure integration tests, proxy restarts and all four examples. A failed
+step returns nonzero. Each invocation creates a private run under `target/cp-local/`.
+Inspect `tests.log`, `containers.log`, the cluster creation logs and, on failure, `failure.log`.
+The check tears down its project on success and on ordinary failures.
+
+For iterative debugging, keep the services running and rerun a subset.
+
+```sh
+make cp-local-up
+make cp-integration CP_GROUP=api
+make cp-integration CP_GROUP=runner
+make cp-integration CP_GROUP=autoscaler
+make cp-integration CP_GROUP=telemetry
+make cp-local-down
+```
+
+Set `CP_GROUP` on both startup and integration to provision only one group. Other choices
+are `database`, `valkey`, `pubsub`, and the default `all`. Set a distinct `CP_RUN_DIR` for
+another session. The runner refuses to replace an active project. After an interruption,
+run `make cp-local-down` using the same directory. The command scopes cleanup to the
+generated project name and its volumes, then removes the temporary password and endpoints.
+
+| Component | Local boundary | Evidence |
+| --- | --- | --- |
+| PostgreSQL 16 | Empty database migrated on startup | Lost commit acknowledgment, targeted uniqueness conflict, pool exhaustion and backend termination |
+| Valkey and Redis | Separate three-primary clusters behind independent Envoy instances | Partial pipeline error, same-slot Lua, proxy restart, readback and rotation |
+| Pub/Sub | Official emulator | Delivery, redelivery and acknowledgment |
+| OTLP | Collector forwarding to the sample receiver | Correlated spans, logs and metrics |
+
+Host mappings use loopback and fixed per-run ports so Envoy restarts preserve the client
+endpoint. The collector forwards to a dedicated temporary listener on the host. The local
+suite uses neither production credentials nor live cloud services. Managed failover, IAM,
+ClickStack queries and VM performance need separate validation.

@@ -1,0 +1,17 @@
+[package]
+name = "cp-valkey"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+cp-contracts.workspace = true
+redis.workspace = true
+
+[dev-dependencies]
+url.workspace = true

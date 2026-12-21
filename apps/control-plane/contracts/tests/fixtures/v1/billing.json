@@ -1,0 +1,1 @@
+{"version":1,"event_id":"event-3","org_id":"org","operation_id":"op","occurred_at_ms":5020,"fact":{"kind":"billing","instance_id":"inst","run_epoch":1,"usage_event_id":"event-2"}}

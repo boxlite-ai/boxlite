@@ -1,0 +1,19 @@
+[package]
+name = "cp-autoscaler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cp-contracts.workspace = true
+cp-common.workspace = true
+cp-database.workspace = true
+cp-valkey.workspace = true
+cp-http.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+redis.workspace = true
+url.workspace = true
+uuid.workspace = true

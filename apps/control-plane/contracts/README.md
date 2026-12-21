@@ -1,0 +1,43 @@
+# Shared control-plane contracts
+
+This crate contains data, validation, samples and wire adapters. It opens no
+connections. Start with [samples](src/samples.rs) for a synthetic region,
+healthy and unavailable hosts, a queue and its quota grant.
+
+| Object | Writer and storage |
+| --- | --- |
+| RunnerInfo | API registration hash |
+| RunnerSnapshot | Runner heartbeat and sample hash |
+| RunnerLedger | API capacity hash with contiguous event progress |
+| CreateOperation | API operation hash in the quota slice |
+| OrganizationQuota | API combines Commerce entitlement, slice and queue counters |
+| ResourceReservation | API hold hash in the selected host slot |
+| BoxLifecycle | API PostgreSQL row keyed by Box with unique (org_id, operation_id) |
+| RunnerResult | Runner SQLite receipt with original encoded business bytes |
+
+Use `Key::name` with a separate environment identifier, `HashRecord` for
+typed fields, and `Key::kind` and `ttl_ms` for storage policy. Keep a
+pending operation until reconciled. The prototype retains resolved operations
+for 24 hours. Route and Commerce cache lifetimes are provisional.
+Times ending in `_ms` are milliseconds. Resource vectors use millicores,
+MiB and bytes. Reject integers beyond exact Lua precision in hashes.
+Missing samples cannot authorize a create or scale-in.
+
+Host identity, ledger generation and capacity stream generation advance
+independently. An ACK proves admission. Only verified contiguous capacity
+events advance CapacityAck. Only a verified primary commit permits a 201.
+A Pub/Sub acknowledgement concerns its own delivery. Replay preserves the
+original result bytes even when a new RPC request ID is assigned.
+
+## Compatibility
+
+Run `make cp-compat`. The [v1 fixtures](tests/fixtures/v1) pin field
+numbers, reserved positions, enums, binary requests and replies, operation
+identity, and audit, usage and billing envelopes. Keep old samples and add a
+new directory for an incompatible experiment. Preserve unknown optional
+fields on replay and reject unsupported required capabilities.
+
+The outer Call, Reply, Item, Event and Method assignments, event payloads
+and length-prefixed operation hash are local interoperability proposals.
+Confirm these candidates before independent releases. Do not interpret
+these fixtures as proof of compatibility with a deployed peer.
