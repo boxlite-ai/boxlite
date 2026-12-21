@@ -1,5 +1,7 @@
 use super::{
-    Origin, Usage, counts, launcher,
+    Origin, Usage,
+    collector::Record,
+    counts, launcher,
     schedule::Due,
     state::{self, State},
     upload,
@@ -26,33 +28,62 @@ pub(super) struct Series {
 }
 
 impl Origin {
-    fn root(&self) -> io::Result<PathBuf> {
+    pub(super) fn root(&self) -> io::Result<PathBuf> {
         #[cfg(test)]
         return Ok(self.root.clone());
         #[cfg(not(test))]
         state::directory()
     }
 
-    fn update<T>(
-        &self,
-        write: impl FnOnce(&State, &str) -> io::Result<T>,
-    ) -> io::Result<Option<T>> {
+    pub(super) fn writer(home: PathBuf, context: counts::Context) -> Self {
+        Self {
+            #[cfg(test)]
+            root: home.join("test-state"),
+            home,
+            context,
+            namespace: String::new(),
+            timer: Default::default(),
+            series: Default::default(),
+        }
+    }
+
+    fn submit(&self, record: Record) -> io::Result<Option<u8>> {
         let Some(settings) = upload::allowed(&self.home)? else {
             return Ok(None);
         };
-        let state = State::producer(&self.root()?)?;
-        if super::user_enabled()? == Some(false) {
-            return Ok(None);
+        if cfg!(test) || self.enqueue(&settings, &record).is_err() {
+            self.persist(&settings, &record)?;
         }
-        state.identity()?;
-        write(&state, settings.endpoint.as_str()).map(Some)
+        Ok(Some(settings.interval_hours))
     }
 
     fn count(&self, keys: &[&str]) -> io::Result<Option<u8>> {
-        let Some(settings) = upload::allowed(&self.home)? else {
-            return Ok(None);
+        self.submit(Record::Count(
+            Utc::now(),
+            keys.iter().map(|key| key.to_string()).collect(),
+        ))
+    }
+
+    pub(super) fn persist(
+        &self,
+        settings: &crate::telemetry::Settings,
+        record: &Record,
+    ) -> io::Result<()> {
+        let (now, keys) = match record {
+            Record::Count(now, keys) => (*now, keys.iter().map(String::as_str).collect::<Vec<_>>()),
+            Record::Trace(event) => {
+                let state = State::producer(&self.root()?)?;
+                if super::user_enabled()? == Some(false) {
+                    return Ok(());
+                }
+                state.identity()?;
+                let mut event = event.clone();
+                if let Some(id) = event.box_ref {
+                    event.box_ref = Some(state.reference("client", &id.to_string())?);
+                }
+                return state.append(settings.endpoint.as_str(), &self.context, event);
+            }
         };
-        let now = Utc::now();
         let endpoint = settings.endpoint.as_str();
         let root = self.root()?;
         if !keys.is_empty()
@@ -62,18 +93,18 @@ impl Origin {
             && series.endpoint == endpoint
             && series.day == now.date_naive()
             && now < series.until
-            && series.page.cached_increment(keys)?
+            && series.page.cached_increment(&keys)?
         {
-            return Ok(Some(settings.interval_hours));
+            return Ok(());
         }
         let state = State::producer(&root)?;
         if super::user_enabled()? == Some(false) {
-            return Ok(None);
+            return Ok(());
         }
         let page = if keys.is_empty() {
             None
         } else {
-            Some(state.increment(endpoint, now.date_naive(), &self.context, keys)?)
+            Some(state.increment(endpoint, now.date_naive(), &self.context, &keys)?)
         };
         let mut schedule = state.schedule(now, settings.interval_hours)?;
         let active = keys.iter().any(|key| counts::active(key));
@@ -86,7 +117,7 @@ impl Origin {
                     .join(format!("{}.lock", self.context.first_lease())),
             )?;
             if election.try_lock().is_err() {
-                return Ok(Some(settings.interval_hours));
+                return Ok(());
             }
             let _guard = state.lock_schedule()?;
             schedule = state.schedule(now, settings.interval_hours)?;
@@ -125,10 +156,10 @@ impl Origin {
                 state::replace(&lease, &now.timestamp())?;
                 drop(state);
                 drop(guard);
-                launcher::launch(&self.home)?;
+                launcher::start(&self.home, None)?;
             }
         }
-        Ok(Some(settings.interval_hours))
+        Ok(())
     }
 }
 
@@ -201,18 +232,17 @@ impl Usage {
         trigger: Option<Trigger>,
     ) -> Option<(Uuid, Uuid)> {
         let origin = self.0.as_ref()?;
-        origin
-            .update(|state, endpoint| {
-                let reference = state.reference(&origin.namespace, id.as_str())?;
-                let event = Event::new(kind, success, trigger, Some(reference));
-                let event_id = event.event_id;
-                state.append(endpoint, &origin.context, event)?;
-                Ok((event_id, reference))
-            })
-            .unwrap_or_else(|_| {
-                tracing::debug!("trace not recorded");
-                None
-            })
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(origin.namespace.as_bytes())
+            .chain_update([0])
+            .chain_update(id.as_str().as_bytes())
+            .finalize();
+        let reference = Uuid::from_slice(&digest[..16]).ok()?;
+        let event = Event::new(kind, success, trigger, Some(reference));
+        let event_id = event.event_id;
+        origin.submit(Record::Trace(event)).ok()??;
+        Some((event_id, reference))
     }
 
     pub(crate) fn accepted(&self, id: &BoxID) -> Option<Execution> {
@@ -228,13 +258,9 @@ impl Usage {
     pub(crate) fn complete(&self, parent: Uuid, reference: Uuid, elapsed: u64, code: i32) {
         if let Some(origin) = &self.0
             && origin
-                .update(|state, endpoint| {
-                    state.append(
-                        endpoint,
-                        &origin.context,
-                        Event::completed(parent, reference, elapsed, code),
-                    )
-                })
+                .submit(Record::Trace(Event::completed(
+                    parent, reference, elapsed, code,
+                )))
                 .is_err()
         {
             tracing::debug!("completion trace not recorded");
@@ -275,5 +301,24 @@ mod tests {
         let state = State::acquire(&tmp.path().join("test-state")).unwrap();
         let batch = state.pending(ENDPOINT, Utc::now().date_naive()).unwrap();
         assert_eq!(batch.series[0].counts["file.download"], 1);
+    }
+
+    #[test]
+    fn cached_counter_reopens_after_user_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usage = Usage::test(tmp.path(), Sdk::Rust);
+        let root = tmp.path().join("test-state");
+        usage.count(&["execution.start"]);
+        let state = State::acquire(&root).unwrap();
+        let before = state.identity().unwrap();
+        {
+            let _pause = state.pause_writers().unwrap();
+            std::fs::remove_dir_all(root.join("pending")).unwrap();
+        }
+        usage.count(&["execution.start"]);
+        usage.count(&["execution.start"]);
+        let batch = state.pending(ENDPOINT, Utc::now().date_naive()).unwrap();
+        assert_eq!(batch.series[0].counts["execution.start"], 2);
+        assert_eq!(state.identity().unwrap(), before);
     }
 }

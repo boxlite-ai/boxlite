@@ -77,7 +77,7 @@ pub(super) fn save(path: &Path, record: &impl Serialize) -> io::Result<()> {
 }
 
 impl State {
-    fn prepare(root: &Path) -> io::Result<File> {
+    pub(super) fn prepare(root: &Path) -> io::Result<File> {
         let open = || {
             OpenOptions::new()
                 .read(true)

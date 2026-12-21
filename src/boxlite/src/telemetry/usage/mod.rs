@@ -1,5 +1,7 @@
 //! User-scoped daily usage, independent of the runtime's BoxLite home.
 mod budget;
+mod collector;
+pub use collector::collect;
 mod counts;
 mod events;
 mod launcher;
@@ -49,10 +51,12 @@ pub fn claim_notice(home: &Path) -> std::io::Result<bool> {
     }
     let state = state::State::producer(&directory()?)?;
     let path = state.root.join("notice.json");
-    if state::read::<u8>(&path)? == Some(4) {
+    let notice = state::open_private(&state.root.join("notice.lock"))?;
+    if notice.try_lock().is_err() || state::read::<u8>(&path)? == Some(4) {
         return Ok(false);
     }
-    state::publish(&path, b"4")
+    state::replace(&path, &4)?;
+    Ok(true)
 }
 
 use super::Sdk;
