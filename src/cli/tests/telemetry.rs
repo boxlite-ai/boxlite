@@ -164,6 +164,7 @@ fn telemetry_preview_is_offline_and_contains_only_examples() {
         serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
     };
     let body = preview();
+    assert_eq!(body["v"], 1);
     assert_eq!(body["events"][0]["event"], "box.start");
     assert_eq!(body, preview());
     assert!(!home.exists());

@@ -49,7 +49,9 @@ fn receive(listener: &TcpListener, status: &str) -> Value {
         "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["v"], 1);
+    body
 }
 
 fn package(source: &Path, destination: &Path) {
