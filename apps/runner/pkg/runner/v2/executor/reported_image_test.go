@@ -5,7 +5,6 @@ package executor
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -73,21 +72,12 @@ func reportedImageJob() *apiclient.Job {
 
 func reportedDigestOf(t *testing.T, body apiclient.UpdateJobStatus) (string, bool) {
 	t.Helper()
-	raw, ok := body.AdditionalProperties["reportedImage"]
+	reported, ok := body.GetReportedImageOk()
 	if !ok {
 		return "", false
 	}
-	encoded, err := json.Marshal(raw)
-	if err != nil {
-		t.Fatalf("reportedImage is not JSON: %v", err)
-	}
-	var decoded struct {
-		Digest string `json:"digest"`
-	}
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
-		t.Fatalf("reportedImage does not decode: %v", err)
-	}
-	return decoded.Digest, true
+	digest, ok := reported["digest"].(string)
+	return digest, ok
 }
 
 func TestCreateBoxCompletionReportsResolvedDigest(t *testing.T) {
