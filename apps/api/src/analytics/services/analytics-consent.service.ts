@@ -5,27 +5,34 @@ import { metrics } from '@opentelemetry/api'
 import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { TypedConfigService } from '../../config/typed-config.service'
-import { analyticsNoticeVersion } from '../../../../shared/console-analytics'
+import { analyticsNoticeVersion, type AnalyticsSetting } from '../../../../shared/console-analytics'
 
 export interface AnalyticsSubjects {
   users: string[]
   organizations: string[]
 }
 
-type Decision = { allowed: boolean | null; notice_version: number | null; decided_at: Date | null }
+type Decision = {
+  allowed: boolean | null
+  notice_version: number | null
+  decided_at: Date | null
+  recording: boolean | null
+  reports: boolean | null
+}
+type ScopedDecision = Decision & { since: Date | null; usage: boolean; recordable: boolean; reportable: boolean }
 type Subject = 'creator' | 'grant'
-/** `granted` needs a grant from every subject; `product` sends unless someone declined. */
-export type AnalyticsPurpose = 'granted' | 'product'
+export type AnalyticsPurpose = 'reports' | 'product'
 const ttlMs = 30_000
-// A cached grant is the grant time in milliseconds, `off`, or empty when no current choice exists.
-const declined = 'off'
+// Cache a grant time in milliseconds, default, usage only, off, or empty for a missing subject.
 export const analyticsConsentCacheKey = (kind: Subject, id: string) =>
-  `analytics:consent:v${analyticsNoticeVersion}:s2:${kind}:${id}`
+  `analytics:consent:v${analyticsNoticeVersion}:s3:${kind}:${id}`
 
 function preference(row?: Decision) {
   const current = row?.allowed === false || (row?.allowed === true && row.notice_version === analyticsNoticeVersion)
   return {
     allowed: current ? row.allowed : null,
+    recording: row?.recording ?? true,
+    reports: row?.reports ?? true,
     version: analyticsNoticeVersion,
     decidedAt: current ? row.decided_at!.toISOString() : null,
   }
@@ -65,29 +72,39 @@ export class AnalyticsConsentService {
 
   async preference(userId: string) {
     const [row]: Decision[] = await this.db.query(
-      'SELECT allowed, notice_version, decided_at FROM product_analytics_consent WHERE user_id = $1',
+      'SELECT allowed, recording, reports, notice_version, decided_at FROM product_analytics_consent WHERE user_id = $1',
       [userId],
     )
     return preference(row)
   }
 
-  /** Saves a choice; `null` deletes it so the default applies again. */
-  async decide(userId: string, allowed: boolean | null) {
-    if (allowed === null) {
-      await this.db.query('DELETE FROM product_analytics_consent WHERE user_id = $1', [userId])
-      if (this.redis.status === 'ready') {
-        void this.redis.del(analyticsConsentCacheKey('grant', userId)).catch(() => {})
-      }
-      return preference()
-    }
+  /** Older Consoles combine recording and reports. Null means usage alone. */
+  decide(userId: string, allowed: boolean | null) {
+    return this.setPreference(userId, allowed === false ? 'usage' : 'legacy', allowed === true)
+  }
+
+  async setPreference(userId: string, setting: AnalyticsSetting | 'legacy', enabled: boolean) {
+    const recording = setting === 'recording' || setting === 'legacy' ? enabled : null
+    const reports = setting === 'reports' || setting === 'legacy' ? enabled : null
+    const allowed = setting === 'usage' && !enabled ? false : reports || null
+    // Evaluate against the locked row so a concurrent refusal wins. Recording never changes a grant.
+    const keepDecision = `($6 = 'recording' OR ($6 = 'reports' AND c.allowed IS FALSE)
+      OR (c.allowed, c.notice_version) IS NOT DISTINCT FROM (excluded.allowed, excluded.notice_version))`
     const [row]: Decision[] = await this.db.query(
-      `INSERT INTO product_analytics_consent AS existing (user_id, allowed, notice_version)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (user_id) DO UPDATE SET allowed = excluded.allowed, notice_version = excluded.notice_version,
-         decided_at = clock_timestamp()
-       WHERE (existing.allowed, existing.notice_version) IS DISTINCT FROM (excluded.allowed, excluded.notice_version)
-       RETURNING allowed, notice_version, decided_at`,
-      [userId, allowed, analyticsNoticeVersion],
+      `INSERT INTO product_analytics_consent AS c (user_id, allowed, notice_version, recording, reports)
+       VALUES ($1, $2, $3, coalesce($4, true), coalesce($5, true))
+       ON CONFLICT (user_id) DO UPDATE SET
+         recording = coalesce($4, c.recording), reports = coalesce($5, c.reports),
+         allowed = CASE WHEN ${keepDecision} THEN c.allowed ELSE excluded.allowed END,
+         notice_version = CASE WHEN ${keepDecision} THEN c.notice_version ELSE excluded.notice_version END,
+         decided_at = CASE WHEN ${keepDecision} THEN c.decided_at ELSE clock_timestamp() END
+       WHERE CASE $6
+         WHEN 'usage' THEN (c.allowed IS FALSE) <> (excluded.allowed IS FALSE)
+         WHEN 'legacy' THEN true
+         ELSE c.allowed IS NOT FALSE OR NOT coalesce($4, $5)
+       END
+       RETURNING allowed, recording, reports, notice_version, decided_at`,
+      [userId, allowed, allowed === null ? 0 : analyticsNoticeVersion, recording, reports, setting],
     )
     // A saved preference stands even when best-effort cache invalidation fails.
     if (this.redis.status === 'ready') {
@@ -98,17 +115,20 @@ export class AnalyticsConsentService {
 
   async claimSignupOrganization(userId: string, enteredAt: Date): Promise<string | undefined> {
     const [row]: { id: string }[] = await this.db.query(
-      `WITH claimed AS (
-         UPDATE product_analytics_consent c SET signup_claimed = true
+      `WITH eligible AS (
+         SELECT o.id
          FROM "user" u
          JOIN organization_user m ON m."userId" = u.id AND m."isDefaultForUser"
          JOIN organization o ON o.id = m."organizationId" AND o."createdBy" = u.id
-         WHERE u.id = $1 AND c.user_id = u.id AND c.allowed AND c.notice_version = $3 AND NOT c.signup_claimed
-           AND u."createdAt" BETWEEN $2 AND CURRENT_TIMESTAMP
+         WHERE u.id = $1 AND u."createdAt" BETWEEN $2 AND CURRENT_TIMESTAMP
            AND $2::timestamptz > CURRENT_TIMESTAMP - INTERVAL '24 hours'
-         RETURNING o.id
-       ) SELECT id FROM claimed`,
-      [userId, enteredAt, analyticsNoticeVersion],
+       )
+       INSERT INTO product_analytics_consent AS c (user_id, notice_version, signup_claimed)
+       SELECT $1, 0, true FROM eligible
+       ON CONFLICT (user_id) DO UPDATE SET signup_claimed = true
+       WHERE c.allowed IS NOT FALSE AND c.reports AND NOT c.signup_claimed
+       RETURNING (SELECT id FROM eligible) AS id`,
+      [userId, enteredAt],
     )
     return row?.id
   }
@@ -122,19 +142,31 @@ export class AnalyticsConsentService {
   }
 
   async consolePreference(userId: string, organizationId: string) {
-    const [row]: (Decision & { since: Date | null; usage: boolean })[] = await this.db.query(
-      `SELECT person.allowed, person.notice_version, person.decided_at,
+    const [row]: ScopedDecision[] = await this.db.query(
+      `SELECT person.allowed, person.notice_version, person.decided_at, person.recording, person.reports,
          CASE WHEN person.allowed AND creator.allowed AND person.notice_version = $3 AND creator.notice_version = $3
               THEN greatest(person.decided_at, creator.decided_at) END AS since,
-         person.allowed IS DISTINCT FROM false AND creator.allowed IS DISTINCT FROM false AS usage
+         person.allowed IS NOT FALSE AND creator.allowed IS NOT FALSE AS usage,
+         owner.id IS NOT NULL AND person.recording IS NOT FALSE AND creator.recording IS NOT FALSE AS recordable,
+         owner.id IS NOT NULL AND person.reports IS NOT FALSE AND creator.reports IS NOT FALSE AS reportable
        FROM organization_user member JOIN organization o ON o.id = member."organizationId"
+       JOIN "user" actor ON actor.id = member."userId"
+       LEFT JOIN "user" owner ON owner.id = o."createdBy"
        LEFT JOIN product_analytics_consent person ON person.user_id = member."userId"
        LEFT JOIN product_analytics_consent creator ON creator.user_id = o."createdBy"
        WHERE member."userId" = $1 AND member."organizationId" = $2`,
       [userId, organizationId, analyticsNoticeVersion],
     )
     if (!row) throw new ForbiddenException('Organization membership required')
-    return { ...preference(row), usage: row.usage, enabledFrom: row.since?.toISOString() ?? null }
+    const recordingEnabled = row.usage && row.recordable
+    const reportsEnabled = row.usage && row.reportable
+    return {
+      ...preference(row),
+      usage: row.usage,
+      recordingEnabled,
+      reportsEnabled,
+      enabledFrom: recordingEnabled && reportsEnabled && row.since ? row.since.toISOString() : null,
+    }
   }
 
   /** The cached or stored value, or `null` when it cannot be read now. */
@@ -155,9 +187,11 @@ export class AnalyticsConsentService {
       const sql =
         kind === 'creator'
           ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
-          : `SELECT CASE WHEN NOT allowed THEN '${declined}'
-                WHEN notice_version = $2 THEN ceil(extract(epoch FROM decided_at) * 1000)::bigint::text END AS value
-           FROM product_analytics_consent WHERE user_id = $1`
+          : `SELECT CASE WHEN NOT allowed THEN 'off'
+                WHEN NOT reports THEN 'usage'
+                WHEN allowed IS TRUE AND notice_version = $2
+                  THEN ceil(extract(epoch FROM decided_at) * 1000)::bigint::text ELSE 'default' END AS value
+             FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
       const [row]: { value: string | null }[] = await this.db.query(
         sql,
         kind === 'creator' ? [id] : [id, analyticsNoticeVersion],
@@ -211,10 +245,10 @@ export class AnalyticsConsentService {
       if (!users.size) return skip('no_subjects')
       for (const user of users) {
         const grant = await this.subject('grant', user, admitCold)
-        if (grant === null) return skip('consent_unavailable')
-        if (grant === declined) return skip('consent_declined')
-        if (purpose === 'granted' && !(/^\d+$/.test(grant) && Number(grant) <= at)) {
-          return skip(grant ? 'consent_after_event' : 'consent_grant_unavailable')
+        if (!grant) return skip('consent_unavailable')
+        if (grant === 'off' || (purpose === 'reports' && grant === 'usage')) return skip('consent_declined')
+        if (purpose === 'reports' && grant !== 'default' && !(/^\d+$/.test(grant) && Number(grant) <= at)) {
+          return skip('consent_after_event')
         }
       }
     } finally {

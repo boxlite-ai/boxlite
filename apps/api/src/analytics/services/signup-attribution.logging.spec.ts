@@ -29,14 +29,16 @@ describe('Signup attribution logging', () => {
     ['redis_unavailable', eventTime, 'end', users, ''],
     ['organization_creator_unavailable', eventTime, 'ready', { ...users, organizations: ['org'] }, ''],
     ['no_subjects', eventTime, 'ready', nobody, ''],
-    ['consent_grant_unavailable', eventTime, 'ready', users, ''],
+    ['consent_unavailable', eventTime, 'ready', users, ''],
+    ['consent_declined', eventTime, 'ready', users, 'usage'],
+    ['consent_declined', eventTime, 'ready', users, 'off'],
     ['consent_after_event', eventTime, 'ready', users, String(eventTime.getTime() + 1)],
   ])('reports %s from consent dispatch without sending', async (reason, time, status, subjects, cached) => {
     const consent = consentWithCache(status, async () => cached)
     const send = jest.fn(async () => {})
     const onSkip = jest.fn()
 
-    await expect(consent.dispatch(subjects, time, send, onSkip, 'granted')).resolves.toBe(false)
+    await expect(consent.dispatch(subjects, time, send, onSkip, 'reports')).resolves.toBe(false)
     expect(send).not.toHaveBeenCalled()
     expect(onSkip.mock.calls).toEqual([[reason]])
   })
@@ -84,7 +86,7 @@ describe('Signup attribution logging', () => {
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
       const consent = consentWithCache('ready', async (key) => {
         if (key.endsWith(':lookup-failed')) throw new Error('Redis lookup failed')
-        return key.endsWith(':denied') ? '' : '0'
+        return key.endsWith(':denied') ? 'usage' : 'default'
       })
       const config = {
         'posthog.apiKey': 'phc_test',
@@ -151,7 +153,7 @@ describe('Signup attribution logging', () => {
         ['disabled', 'analytics_disabled'],
         ['empty', 'no_subjects'],
         ['closing', 'shutdown_in_progress'],
-        ['denied', 'consent_grant_unavailable'],
+        ['denied', 'consent_declined'],
       ]) {
         expect(outcomes(scope)).toEqual([{ ...fields, outcome: 'skipped', reason }])
       }

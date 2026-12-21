@@ -1,32 +1,26 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { createServer, type IncomingHttpHeaders } from 'node:http'
 import { AddressInfo } from 'node:net'
-import { ForbiddenException, INestApplication } from '@nestjs/common'
+import { ForbiddenException, INestApplication, ServiceUnavailableException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { generateKeyPair, exportJWK, SignJWT } from 'jose'
 import { JwtStrategy } from '../auth/jwt.strategy'
 import { useApiBodyParsers } from '../mcp/mcp-body'
 import { TypedConfigService } from '../config/typed-config.service'
-import { AnalyticsConsentService, type AnalyticsSubjects } from './services/analytics-consent.service'
+import { AnalyticsConsentService } from './services/analytics-consent.service'
 import { PostHogRelayController, posthogUpstream, relayBodyLimitBytes } from './posthog-relay.controller'
 
 describe('PostHog relay', () => {
   const org = 'a98b01ab-0a84-4b06-955a-2cfacf733f09'
   const received: { url: string; headers: IncomingHttpHeaders; body: Buffer }[] = []
-  const dispatched: { subjects: AnalyticsSubjects; at: Date; purpose?: string }[] = []
-  let granted = true
   const consent = {
+    consolePreference: jest.fn(async (id: string, organization: string) => {
+      if (id !== 'member' || organization !== org) throw new ForbiddenException()
+      return { recordingEnabled: true, reportsEnabled: true }
+    }),
     requireMember: jest.fn(async (id: string, organization: string) => {
       if (id !== 'member' || organization !== org) throw new ForbiddenException()
     }),
-    dispatch: jest.fn(
-      async (subjects: AnalyticsSubjects, at: Date, send: () => Promise<void>, _onSkip?: unknown, purpose?: string) => {
-        dispatched.push({ subjects, at, purpose })
-        if (!granted) return false
-        await send()
-        return true
-      },
-    ),
   }
   let rateLimited = false
   const upstream = createServer((req, res) => {
@@ -94,10 +88,9 @@ describe('PostHog relay', () => {
     base = (await app.getUrl()) + '/api'
   })
   beforeEach(() => {
-    granted = true
     rateLimited = false
     received.length = 0
-    dispatched.length = 0
+    consent.consolePreference.mockClear()
   })
   afterAll(async () => {
     await app?.close()
@@ -105,16 +98,15 @@ describe('PostHog relay', () => {
     await new Promise<void>((r) => jwks.close(() => r()))
   })
 
-  it('forwards a granted batch byte for byte without credentials, cookies or the client address', async () => {
+  it('forwards snapshots with reports off, without credentials, cookies or the client address', async () => {
+    consent.consolePreference.mockResolvedValueOnce({ recordingEnabled: true, reportsEnabled: false })
     const body = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0x00, 0x7f])
     const res = await post(`${org}/posthog/s/?compression=gzip-js&ver=1.373.5`, body, {
       Cookie: 'session=secret; ph_x=1',
       'X-Forwarded-For': '203.0.113.9',
     })
     expect(res.status).toBe(200)
-    expect(dispatched).toEqual([
-      { subjects: { users: ['member'], organizations: [org] }, at: expect.any(Date), purpose: 'granted' },
-    ])
+    expect(consent.consolePreference).toHaveBeenLastCalledWith('member', org)
     expect(received).toHaveLength(1)
     expect(received[0].url).toBe('/s/?ip=0&compression=gzip-js')
     expect(received[0].body).toEqual(body)
@@ -122,6 +114,19 @@ describe('PostHog relay', () => {
     expect(received[0].headers).not.toHaveProperty('cookie')
     expect(received[0].headers).not.toHaveProperty('authorization')
     expect(received[0].headers).not.toHaveProperty('x-forwarded-for')
+  })
+
+  it.each(['s', 'e'])('rechecks membership and preferences before every %s batch', async (endpoint) => {
+    const path = `${org}/posthog/${endpoint}/`
+    expect((await post(path, 'first')).status).toBe(200)
+    consent.consolePreference.mockResolvedValueOnce({ recordingEnabled: false, reportsEnabled: false })
+    expect((await post(path, 'second')).status).toBe(204)
+    consent.consolePreference.mockRejectedValueOnce(new ForbiddenException())
+    expect((await post(path, 'third')).status).toBe(403)
+    consent.consolePreference.mockRejectedValueOnce(new ServiceUnavailableException())
+    expect((await post(path, 'fourth')).status).toBe(503)
+    expect(consent.consolePreference).toHaveBeenCalledTimes(4)
+    expect(received.map((r) => r.body.toString())).toEqual(['first'])
   })
 
   it('forwards only known query parameters with known values', async () => {
@@ -143,18 +148,25 @@ describe('PostHog relay', () => {
     ])
   })
 
-  it('acknowledges but drops a batch when consent is missing', async () => {
-    granted = false
+  it('drops errors when only recording is enabled', async () => {
+    consent.consolePreference.mockResolvedValueOnce({ recordingEnabled: true, reportsEnabled: false })
     const res = await post(`${org}/posthog/e/`, '{"event":"$exception"}')
     expect(res.status).toBe(204)
-    expect(dispatched).toHaveLength(1)
+    expect(consent.consolePreference).toHaveBeenCalledWith('member', org)
     expect(received).toHaveLength(0)
   })
 
-  it('rejects another organization before checking consent', async () => {
+  it('forwards only errors when recording is disabled', async () => {
+    const decision = { recordingEnabled: false, reportsEnabled: true }
+    consent.consolePreference.mockResolvedValueOnce(decision).mockResolvedValueOnce(decision)
+    expect((await post(`${org}/posthog/e/`, '{"event":"$exception"}')).status).toBe(200)
+    expect((await post(`${org}/posthog/s/`, '{}')).status).toBe(204)
+    expect(received.map((r) => r.url)).toEqual(['/e/?ip=0'])
+  })
+
+  it('rejects another organization before forwarding', async () => {
     const res = await post('b1c2d3e4-0a84-4b06-955a-2cfacf733f09/posthog/e/', '{}')
     expect(res.status).toBe(403)
-    expect(dispatched).toHaveLength(0)
     expect(received).toHaveLength(0)
   })
 
@@ -167,7 +179,6 @@ describe('PostHog relay', () => {
   it('refuses a declared body over the limit without forwarding', async () => {
     const res = await post(`${org}/posthog/s/`, Buffer.alloc(relayBodyLimitBytes + 1))
     expect(res.status).toBe(413)
-    expect(dispatched).toHaveLength(0)
     expect(received).toHaveLength(0)
   })
 
@@ -194,13 +205,12 @@ describe('PostHog relay', () => {
   })
 
   it('relays flags for members without consent or credentials', async () => {
-    granted = false
     const res = await post(`${org}/posthog/flags/?v=2`, '{"distinct_id":"member"}', {
       'Content-Type': 'application/json',
     })
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ ok: 1 })
-    expect(dispatched).toHaveLength(0)
+    expect(consent.consolePreference).not.toHaveBeenCalled()
     expect(received.map((r) => [r.url, r.body.toString()])).toEqual([['/flags/?ip=0&v=2', '{"distinct_id":"member"}']])
     expect(received[0].headers).not.toHaveProperty('authorization')
   })

@@ -253,7 +253,9 @@ Turning usage analytics off pushes an all-denied consent update. Turning it back
 
 Masked session recordings and unhandled browser errors need the **Session recordings and error reports** grant from both the member and the organization creator. The notice is version 2, so a grant saved under version 1 counts as no choice; a saved refusal still applies.
 
-Recording starts only after the API confirms the scoped grant, not on the pending switch. The Console then loads the bundled posthog-js recorder and error capture and routes every posthog-js request, flags included, through the API relay at `/api/analytics/organizations/<id>/posthog/`. The relay checks membership and both grants before forwarding (see the [API relay](../api/README.md#console-recordings-relay)).
+This Console waits for the organization response to return a grant time in `enabledFrom` before starting combined capture.
+It loads the bundled posthog-js recorder and error capture and sends requests through the [API relay](../api/README.md#console-recordings-relay).
+The relay checks membership and each feature separately, allowing eligible batches by default unless the member or creator has opted out.
 
 A recording keeps page layout and element attributes:
 
