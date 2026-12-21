@@ -247,3 +247,7 @@ to avoid copying one user's UUID to other machines.
 A counter file stores one UTC day's totals for one series. Each update
 checks the registered key, takes the user lock, and maps a fixed-size
 file. Independent destinations use separate queues.
+
+The trace journal uses a private random seed to derive a stable Box
+reference within a resource namespace. Incomplete JSONL lines are skipped
+during recovery. The client caps each active segment at 16 MiB.
