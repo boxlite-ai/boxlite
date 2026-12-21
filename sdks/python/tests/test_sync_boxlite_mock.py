@@ -83,7 +83,7 @@ def _native_stand_in(monkeypatch):
 
 
 class TestFactories:
-    @pytest.mark.parametrize("features", ["", "native-vmm,custom-kernel"])
+    @pytest.mark.parametrize("features", ["", "custom-kernel,nested-virtualization"])
     def test_the_constructor_wraps_a_runtime_built_from_its_options(self, features):
         options = object()
 

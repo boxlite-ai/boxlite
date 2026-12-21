@@ -24,11 +24,40 @@ import (
 	"unsafe"
 )
 
+// Engine selects the VMM engine used to run a box.
+type Engine string
+
+const (
+	// EngineLibkrun selects the default libkrun VMM engine.
+	EngineLibkrun Engine = "libkrun"
+	// EngineNative selects the native BoxLite VMM engine.
+	EngineNative Engine = "native"
+)
+
 // ContainerCapabilities is the requested Linux capability policy.
 // Capability names may be written with or without the CAP_ prefix.
 type ContainerCapabilities struct {
 	Add  []string
 	Drop []string
+}
+
+// SetEngine selects the VMM engine for subsequently created boxes.
+// An empty engine ("") resets the selection to the runtime default (EngineLibkrun).
+// Invalid engine names fail without modifying the previous selection.
+func (a *AdvancedBoxOptions) SetEngine(engine Engine) error {
+	if a == nil || a.handle == nil {
+		return fmt.Errorf("boxlite: advanced options handle is closed")
+	}
+	if strings.IndexByte(string(engine), 0) >= 0 {
+		return &Error{Code: ErrInvalidArgument, Message: "engine cannot contain NUL"}
+	}
+	cEngine := toCString(string(engine))
+	defer C.free(unsafe.Pointer(cEngine))
+	var cerr C.CBoxliteError
+	if C.boxlite_advanced_options_set_engine(a.handle, cEngine, &cerr) != C.Ok {
+		return freeError(&cerr)
+	}
+	return nil
 }
 
 // SetNestedVirtualization selects nesting when creating a box. The runtime

@@ -898,6 +898,9 @@ impl<S> CreateBoxOptions<S> {
         if let Some(capabilities) = self.advanced.capabilities() {
             capabilities.validate()?;
         }
+        if let Some(engine) = self.advanced.engine {
+            engine.validate_selectable()?;
+        }
 
         if matches!(self.network, NetworkSpec::Disabled) && !self.ports.is_empty() {
             return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
@@ -2756,13 +2759,35 @@ mod tests {
 
     #[test]
     fn engine_option_roundtrips_and_is_omitted_when_unset() {
-        let stored: BoxOptions =
-            serde_json::from_str(r#"{"advanced":{"engine":"Native"}}"#).unwrap();
-        assert_eq!(stored.advanced.engine, Some(crate::vmm::VmmKind::Native));
-        assert_eq!(
-            serde_json::to_value(stored).unwrap()["advanced"]["engine"],
-            serde_json::json!("Native")
-        );
+        for (raw, expected, canonical) in [
+            (
+                r#"{"advanced":{"engine":"native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"engine":"libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+            (
+                r#"{"advanced":{"engine":"Native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"engine":"Libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+        ] {
+            let stored: BoxOptions = serde_json::from_str(raw).unwrap();
+            assert_eq!(stored.advanced.engine, Some(expected));
+            assert_eq!(
+                serde_json::to_value(stored).unwrap()["advanced"]["engine"],
+                serde_json::json!(canonical)
+            );
+        }
 
         let legacy: BoxOptions = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.advanced.engine, None);
@@ -2771,6 +2796,22 @@ mod tests {
                 .get("engine")
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "rest")]
+    #[test]
+    fn checkpoint_source_rejects_explicit_engine() {
+        for engine in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
+            let mut options = BoxOptions {
+                rootfs: RootfsSpec::Checkpoint("base".into()),
+                ..Default::default()
+            };
+            options.advanced.engine = Some(engine);
+            let err = options
+                .checkpoint_source()
+                .expect_err("checkpoint source must reject explicit engine");
+            assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+        }
     }
 
     #[test]

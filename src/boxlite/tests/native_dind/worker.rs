@@ -1,9 +1,9 @@
 //! One isolated runtime per local Docker acceptance scene.
 use anyhow::{Context, Result, bail, ensure};
 use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
-use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder, native_vmm};
+use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
 use boxlite::runtime::options::{BoxliteOptions, NetworkSpec, RootfsSpec};
-use boxlite::{BoxCommand, BoxOptions, BoxStatus, LiteBox};
+use boxlite::{BoxCommand, BoxOptions, BoxStatus, LiteBox, VmmKind};
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 use std::io::BufRead;
@@ -36,7 +36,7 @@ fn options(request: &Value) -> Result<BoxOptions> {
         }
     }
     options.advanced.set_privileged(true);
-    native_vmm::configure(&mut options);
+    options.advanced.engine = Some(VmmKind::Native);
     custom_kernel::configure(
         &mut options,
         KernelOptions::new(std::env::var_os("VMM_KERNEL").context("VMM_KERNEL")?)
@@ -147,7 +147,6 @@ async fn main() -> Result<()> {
         ..Default::default()
     })
     .enable(ExperimentalFeature::CustomKernel)
-    .enable(ExperimentalFeature::NativeVmm)
     .build()?;
     let mut worker = Worker {
         runtime,

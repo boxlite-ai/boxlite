@@ -14,6 +14,9 @@
 
 _Static_assert(offsetof(CBoxInfo, network) < offsetof(CBoxInfo, started_at),
                "CBoxInfo.started_at must follow network");
+_Static_assert(offsetof(CBoxInfo, resolved_image_size) <
+                   offsetof(CBoxInfo, engine),
+               "CBoxInfo.engine must follow resolved_image_size");
 
 /* The loopback REST server keeps this unit test VM-free. Its two distinct
  * responses prove boxlite_box_info fetches current metadata instead of
@@ -101,7 +104,8 @@ static pid_t start_info_server(uint16_t *port) {
         "{\"box_id\":\"box1\",\"name\":\"demo\",\"status\":\"stopped\","
         "\"created_at\":\"2026-07-14T00:00:00Z\","
         "\"updated_at\":\"2026-07-15T00:00:00Z\",\"pid\":null,"
-        "\"image\":\"alpine:latest\",\"cpus\":2,\"memory_mib\":512}";
+        "\"image\":\"alpine:latest\",\"cpus\":2,\"memory_mib\":512,"
+        "\"engine\":\"native\"}";
     serve_box_response(listener, attached);
     serve_box_response(listener, current);
     close(listener);
@@ -126,7 +130,8 @@ static void on_info(CBoxInfo *info, CBoxliteError *error, void *user_data) {
     request->saw_expected_info =
         strcmp(info->id, "box1") == 0 && strcmp(info->status, "stopped") == 0 &&
         info->running == 0 && info->pid == 0 && info->cpus == 2 &&
-        info->memory_mib == 512 && info->started_at == 0;
+        info->memory_mib == 512 && info->started_at == 0 &&
+        info->engine != NULL && strcmp(info->engine, "native") == 0;
     boxlite_free_box_info(info);
   }
   request->done = 1;

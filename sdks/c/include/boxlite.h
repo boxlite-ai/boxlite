@@ -204,9 +204,9 @@ typedef struct FFIError {
   char *message;
 } FFIError;
 
-typedef struct BoxHandle CBoxHandle;
-
 typedef struct FFIError CBoxliteError;
+
+typedef struct BoxHandle CBoxHandle;
 
 // Initial agent settings. Null strings mean omitted; config_json uses the
 // AgentConfig keys documented in docs/reference/agents.md.
@@ -700,6 +700,10 @@ typedef struct CBoxInfo {
   // Declared on-registry size, in bytes, of that image; `0` when
   // [`Self::resolved_image_digest`] is null.
   int64_t resolved_image_size;
+  // Persisted VMM engine name for this box (`"libkrun"` or `"native"`).
+  // Null when unknown (for example from an older REST server that does not
+  // report it). Owned and freed with the rest of this struct.
+  char *engine;
 } CBoxInfo;
 
 // Box info completion. On success the callback owns the non-null metadata and
@@ -914,6 +918,15 @@ typedef void (*CBoxVolumeRemoveCb)(CBoxliteError*, void*);
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+// Select the VMM engine for a new box (`"libkrun"` or `"native"`).
+//
+// Passing `NULL` or an empty string resets the engine to the runtime default
+// (`None`). Invalid or non-UTF-8 values return `InvalidArgument`, write an
+// error to `out_error`, and leave the previous engine selection unchanged.
+enum BoxliteErrorCode boxlite_advanced_options_set_engine(CAdvancedBoxOptions *opts,
+                                                          const char *engine,
+                                                          CBoxliteError *out_error);
 
 // Set nested virtualization for a new box. Runtime experimental authorization
 // is checked by create; the value is saved with the existing BoxConfig.

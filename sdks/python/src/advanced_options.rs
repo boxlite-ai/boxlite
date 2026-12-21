@@ -1,7 +1,10 @@
+use boxlite::VmmKind;
 use boxlite::runtime::advanced_options::{
     ContainerCapabilities, HealthCheckOptions, ResourceLimits, SecurityOptions,
 };
 use pyo3::prelude::*;
+
+use crate::util::map_err;
 
 // ============================================================================
 // Health Check Options
@@ -320,23 +323,109 @@ pub struct PyAdvancedBoxOptions {
     /// capability override.
     #[pyo3(get, set)]
     pub capabilities: Option<PyContainerCapabilities>,
+
+    /// VMM engine backend (`"libkrun"` or `"native"`). `None` uses the runtime default.
+    pub engine: Option<String>,
+}
+
+fn validate_engine(engine: Option<String>) -> boxlite::BoxliteResult<Option<String>> {
+    match engine {
+        Some(value) => {
+            let kind = VmmKind::parse_selectable(&value)?;
+            Ok(Some(kind.as_str().to_string()))
+        }
+        None => Ok(None),
+    }
 }
 
 #[pymethods]
 impl PyAdvancedBoxOptions {
     #[new]
-    #[pyo3(signature = (security=None, health_check=None, capabilities=None, privileged=false))]
+    #[pyo3(signature = (security=None, health_check=None, capabilities=None, privileged=false, engine=None))]
     fn new(
         security: Option<PySecurityOptions>,
         health_check: Option<PyHealthCheckOptions>,
         capabilities: Option<PyContainerCapabilities>,
         privileged: bool,
-    ) -> Self {
-        Self {
+        engine: Option<String>,
+    ) -> PyResult<Self> {
+        let engine = validate_engine(engine).map_err(map_err)?;
+        Ok(Self {
             security,
             health_check,
             capabilities,
             privileged,
+            engine,
+        })
+    }
+
+    #[getter]
+    fn engine(&self) -> Option<String> {
+        self.engine.clone()
+    }
+
+    #[setter]
+    fn set_engine(&mut self, engine: Option<String>) -> PyResult<()> {
+        self.engine = validate_engine(engine).map_err(map_err)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_package_on_import_path(py: Python<'_>) {
+        let path = py.import("sys").unwrap().getattr("path").unwrap();
+        let package_root = env!("CARGO_MANIFEST_DIR");
+        if !path.contains(package_root).unwrap() {
+            path.call_method1("insert", (0, package_root)).unwrap();
         }
+    }
+
+    #[test]
+    fn engine_defaults_to_none_and_accepts_selectable_values() {
+        let default_opts = PyAdvancedBoxOptions::new(None, None, None, false, None).unwrap();
+        assert_eq!(default_opts.engine(), None);
+
+        for engine in ["libkrun", "native"] {
+            let opts =
+                PyAdvancedBoxOptions::new(None, None, None, false, Some(engine.into())).unwrap();
+            assert_eq!(opts.engine().as_deref(), Some(engine));
+        }
+    }
+
+    #[test]
+    fn engine_setter_updates_and_resets_to_none() {
+        let mut opts =
+            PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into())).unwrap();
+        assert_eq!(opts.engine().as_deref(), Some("libkrun"));
+
+        opts.set_engine(Some("native".into())).unwrap();
+        assert_eq!(opts.engine().as_deref(), Some("native"));
+
+        opts.set_engine(None).unwrap();
+        assert_eq!(opts.engine(), None);
+    }
+
+    #[test]
+    fn engine_rejects_invalid_values_with_invalid_argument_error() {
+        Python::attach(|py| {
+            put_package_on_import_path(py);
+            for invalid in ["", "firecracker", "NATIVE", "Libkrun", "bogus"] {
+                let err = PyAdvancedBoxOptions::new(None, None, None, false, Some(invalid.into()))
+                    .expect_err("invalid engine must fail constructor");
+                assert_eq!(err.get_type(py).name().unwrap(), "InvalidArgumentError");
+
+                let mut opts =
+                    PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into()))
+                        .unwrap();
+                let err = opts
+                    .set_engine(Some(invalid.into()))
+                    .expect_err("invalid engine must fail setter");
+                assert_eq!(err.get_type(py).name().unwrap(), "InvalidArgumentError");
+                assert_eq!(opts.engine().as_deref(), Some("libkrun"));
+            }
+        });
     }
 }

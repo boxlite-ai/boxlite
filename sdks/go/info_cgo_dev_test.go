@@ -118,3 +118,16 @@ func TestCBoxInfoToGoCarriesTheResolvedImage(t *testing.T) {
 		t.Errorf("a null native digest must read as nil, got %+v", unknown.ResolvedImage)
 	}
 }
+
+func TestCBoxInfoToGoCarriesTheEngine(t *testing.T) {
+	libkrun, native, unknown := cBoxInfoEngineTestFixtures()
+	if libkrun.Engine != EngineLibkrun {
+		t.Errorf("libkrun Engine = %q, want %q", libkrun.Engine, EngineLibkrun)
+	}
+	if native.Engine != EngineNative {
+		t.Errorf("native Engine = %q, want %q", native.Engine, EngineNative)
+	}
+	if unknown.Engine != "" {
+		t.Errorf("null native engine must read as empty, got %q", unknown.Engine)
+	}
+}

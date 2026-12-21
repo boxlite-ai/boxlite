@@ -108,6 +108,10 @@ type BoxInfo struct {
 	// archive, for one whose disk predates the record, and from a backend that
 	// does not know it.
 	ResolvedImage *ResolvedImage
+	// Engine is the persisted VMM engine for this box (EngineLibkrun or
+	// EngineNative), or empty when unknown (for example from an older REST
+	// server that does not report it).
+	Engine Engine
 }
 
 // ResolvedImage names an image build the way its registry does.
@@ -249,6 +253,7 @@ func cBoxInfoToGo(info *C.CBoxInfo) BoxInfo {
 		LastActivityAt: boxLastActivityAt,
 		ExitCode:       boxExitCode,
 		ResolvedImage:  cResolvedImageToGo(info),
+		Engine:         Engine(cString(info.engine)),
 	}
 }
 

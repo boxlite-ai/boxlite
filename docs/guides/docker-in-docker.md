@@ -11,9 +11,9 @@ local SDK deployments. For hosted deployment, see
 
 ## Native VMM on Linux x86_64
 
-The experimental Native VMM uses one [guest ELF](../../src/vmm/boot/README.md)
-for ordinary Boxes, Docker and nested KVM. Select it with the Rust custom
-kernel and Native VMM options.
+The [Native VMM engine](native-vmm.md) uses one [guest ELF](../../src/vmm/boot/README.md)
+for ordinary Boxes, Docker and nested KVM. Select it with the custom
+kernel and `--engine native` / `advanced.engine` options.
 
 Docker needs guest privilege. Nested
 virtualization stays off unless the Box separately opts in.

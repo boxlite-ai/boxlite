@@ -826,13 +826,10 @@ pub struct AdvancedBoxOptions {
     #[serde(default)]
     pub nested_virtualization: bool,
 
-    /// Release-candidate engine choice; `None` keeps the default engine.
+    /// VMM engine override for this box; `None` uses the default engine (`VmmKind::Libkrun`).
     ///
-    /// The runtime must explicitly enable
-    /// [`ExperimentalFeature::NativeVmm`](crate::experimental::ExperimentalFeature::NativeVmm).
-    /// Omitted from the manifest when unset, so an ordinary box's export is
-    /// byte-identical to before (the same premise `capabilities` documents).
-    #[doc(hidden)]
+    /// Omitted from serialized manifests when unset so default box exports keep
+    /// their existing wire shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<crate::vmm::VmmKind>,
 

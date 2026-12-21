@@ -1,10 +1,8 @@
-use axum::Extension;
-use boxlite::experimental::ExperimentalFeatures;
 use serde_json::Value;
 
 use super::*;
 
-async fn start_app(enabled: bool, authenticated: bool) -> (String, tokio::task::JoinHandle<()>) {
+async fn start_app(authenticated: bool) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -13,15 +11,10 @@ async fn start_app(enabled: bool, authenticated: bool) -> (String, tokio::task::
     if authenticated {
         state.api_key = Some("mount-test-key".into());
     }
-    let mut router = serve_app(
+    let router = serve_app(
         Arc::new(state),
         browser_guard::BrowserGuard::new("127.0.0.1", &[]),
     );
-    if enabled {
-        router = router.layer(Extension(
-            ExperimentalFeatures::parse("native-vmm").unwrap(),
-        ));
-    }
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (url, task)
 }
@@ -36,9 +29,10 @@ async fn assert_error(response: reqwest::Response, status: StatusCode, code: &st
     );
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 #[tokio::test]
 async fn runtime_mount_routes_gate_all_operations_before_parsing() {
-    let (url, server) = start_app(false, false).await;
+    let (url, server) = start_app(false).await;
     let client = reqwest::Client::new();
     let config = client
         .get(format!("{url}/v1/config"))
@@ -68,7 +62,7 @@ async fn runtime_mount_routes_gate_all_operations_before_parsing() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 async fn runtime_mount_routes_preserve_authentication_and_strict_targets() {
-    let (url, server) = start_app(true, true).await;
+    let (url, server) = start_app(true).await;
     let client = reqwest::Client::new();
     let config = client
         .get(format!("{url}/v1/config"))
@@ -121,7 +115,7 @@ async fn runtime_mount_routes_preserve_authentication_and_strict_targets() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 async fn runtime_mount_add_parses_volume_requests() {
-    let (url, server) = start_app(true, false).await;
+    let (url, server) = start_app(false).await;
     let client = reqwest::Client::new();
     let directory = client
         .post(format!("{url}{COLLECTION}"))

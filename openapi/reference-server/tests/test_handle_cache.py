@@ -181,6 +181,42 @@ class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIs(response["privileged"], privileged)
 
+    def test_box_metadata_reports_known_engine_and_omits_unknown(self) -> None:
+        """The response preserves the native metadata's engine knowledge."""
+        for engine in ("libkrun", "native", None):
+            with self.subTest(engine=engine):
+                info = _make_box_info("box-engine")
+                info.engine = engine
+
+                response = SERVER.box_info_to_dict(info)
+
+                if engine is None:
+                    self.assertNotIn("engine", response)
+                else:
+                    self.assertEqual(response["engine"], engine)
+
+    def test_create_request_accepts_known_engine_and_rejects_unknown(self) -> None:
+        for engine in ("libkrun", "native"):
+            req = SERVER.CreateBoxRequest.model_validate({"advanced": {"engine": engine}})
+            advanced = object()
+            with patch.object(
+                SERVER.boxlite,
+                "AdvancedBoxOptions",
+                return_value=advanced,
+                create=True,
+            ) as advanced_constructor:
+                options = SERVER.build_box_options(req)
+            advanced_constructor.assert_called_once_with(
+                privileged=False,
+                capabilities=None,
+                engine=engine,
+            )
+            self.assertIs(options.kwargs["advanced"], advanced)
+
+        for bad in ("Native", "firecracker", "qemu", ""):
+            with self.assertRaises(ValidationError):
+                SERVER.CreateBoxRequest.model_validate({"advanced": {"engine": bad}})
+
     async def asyncSetUp(self) -> None:
         SERVER.state.runtime = None
         SERVER.state.server_config = None

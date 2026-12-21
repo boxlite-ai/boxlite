@@ -1,7 +1,7 @@
 //! Explicit engine selection for the M2/M3 matrices; product defaults stay unchanged.
-use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder, custom_kernel, native_vmm};
+use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder, custom_kernel};
 use boxlite::runtime::options::{BoxOptions, BoxliteOptions};
-use boxlite::{BoxliteRuntime, LiteBox};
+use boxlite::{BoxliteRuntime, LiteBox, VmmKind};
 use boxlite_shared::{BoxliteError, BoxliteResult};
 
 #[derive(Clone, Debug)]
@@ -22,7 +22,6 @@ impl TestRuntime {
         let runtime = if native()? {
             RuntimeBuilder::new(options)
                 .enable(ExperimentalFeature::CustomKernel)
-                .enable(ExperimentalFeature::NativeVmm)
                 .build()?
         } else {
             BoxliteRuntime::new(options)?
@@ -39,7 +38,7 @@ impl TestRuntime {
             let kernel = std::env::var_os("VMM_KERNEL").ok_or_else(|| {
                 BoxliteError::InvalidArgument("native tests require VMM_KERNEL".into())
             })?;
-            native_vmm::configure(&mut options);
+            options.advanced.engine = Some(VmmKind::Native);
             custom_kernel::configure(
                 &mut options,
                 custom_kernel::KernelOptions::new(kernel)

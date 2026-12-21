@@ -588,3 +588,15 @@ describe('CreateBoxDto secrets', () => {
     expect(errors[0]?.children?.[0]?.children?.[0]?.constraints).toHaveProperty('isNotEmpty')
   })
 })
+
+describe('CreateBoxDto engine policy', () => {
+  it('accepts requests that omit advanced.engine', async () => {
+    const errors = await validate(plainToInstance(CreateBoxDto, { image: 'alpine:latest', advanced: {} }))
+    expect(errors).toHaveLength(0)
+  })
+
+  it.each(['libkrun', 'native'])('rejects advanced.engine=%s for cloud boxes', async (engine) => {
+    const errors = await validate(plainToInstance(CreateBoxDto, { image: 'alpine:latest', advanced: { engine } }))
+    expect(JSON.stringify(errors)).toContain('engine selection is not supported for cloud boxes')
+  })
+})

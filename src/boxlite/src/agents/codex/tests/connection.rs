@@ -83,6 +83,7 @@ impl BoxBackend for Guest {
             cpus: 1.,
             memory_mib: 1024,
             privileged: None,
+            engine: None,
             network: None,
             labels: Default::default(),
             auto_stop: 0,

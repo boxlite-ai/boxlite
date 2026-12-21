@@ -13,7 +13,6 @@ use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use boxlite::experimental::{ExperimentalFeature, ExperimentalFeatures};
 use boxlite::{BoxliteError, MountHandle, MountOptions};
 use percent_encoding::percent_decode_str;
 
@@ -115,21 +114,15 @@ pub(in crate::commands::serve) async fn remove(
     .await
 }
 
-pub(super) fn enabled(features: &ExperimentalFeatures) -> bool {
+pub(super) fn enabled() -> bool {
     cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && features.is_enabled(ExperimentalFeature::NativeVmm)
 }
 
 pub(in crate::commands::serve) async fn require_enabled(request: Request, next: Next) -> Response {
-    if request
-        .extensions()
-        .get::<ExperimentalFeatures>()
-        .is_some_and(enabled)
-    {
+    if enabled() {
         return next.run(request).await;
     }
     error_from_boxlite(&BoxliteError::Unsupported(
-        "runtime directory mounts require BOXLITE_EXPERIMENTAL=native-vmm on a Linux x86_64 server"
-            .into(),
+        "runtime directory mounts require a Linux x86_64 server".into(),
     ))
 }

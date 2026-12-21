@@ -387,12 +387,13 @@ password field, and `NewRegistryCredential` prints `Password:[redacted]` with
 - `WithPort(boxlite.PortSpec{Guest: 3000})` publishes TCP locally on an OS-selected host port; after checking `BoxInfo.Network != nil`, read the concrete binding from `Network.PublishedPorts`.
 - A nil `PublishedPorts` slice means the current handle does not know the bindings; a non-nil empty slice means there are no active publications. `Box.Info`, `Runtime.GetInfo`, and `Runtime.ListInfo` use callback-backed runtime operations and honor context cancellation.
 - `WithSecret(boxlite.Secret{...})` injects a secret into outbound HTTPS requests to required `Hosts`; `Placeholder` defaults to `<BOXLITE_SECRET:{Name}>`. Set `Headers: map[string]string{"x-goog-api-key": "{value}"}` for a custom template. `Headers` is required; nil and empty maps are rejected.
-- Container capabilities live under advanced options:
+- VMM engine selection and container capabilities live under advanced options (`EngineLibkrun` is the default when unset; `BoxInfo.Engine` reports the persisted engine, or `""` when unknown):
 
   ```go
   advanced, err := boxlite.NewAdvancedBoxOptions()
   if err != nil { log.Fatal(err) }
   defer advanced.Close()
+  if err := advanced.SetEngine(boxlite.EngineLibkrun); err != nil { log.Fatal(err) }
   if err := advanced.SetCapabilities(boxlite.ContainerCapabilities{
       Add: []string{"NET_ADMIN"},
       Drop: []string{"NET_RAW"},
@@ -415,11 +416,11 @@ A macOS REST client can request fractional CPUs from a supporting Linux server.
 Rebuild against the matching C header/library because CPU fields and parameters now use `double`.
 See [CPU configuration](../../docs/guides/resource-limits.md#cpu-configuration) for validation, cgroup delegation, and REST support.
 
-## Runtime directory mounts (release candidate)
+## Runtime directory mounts
 
 `box.Mount()` exposes `Add`, `Remove`, `List`, and `Get` for a Linux x86_64
 native Box. For a local Box with a custom kernel, use
-`WithExperimentalFeatures("native-vmm", "custom-kernel")`. Set exactly one of
+`WithExperimentalFeatures("custom-kernel")`. Set exactly one of
 `MountOptions.Source` (a host directory) and `MountOptions.ManagedVolume` (a local
 volume id or name). For REST, both sources refer to resources on the server host.
 

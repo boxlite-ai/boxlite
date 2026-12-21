@@ -593,9 +593,8 @@ conflict rather than silently returning no output.
 #### MountHandle
 
 `LiteBox::mount()` returns an owned, cloneable `MountHandle`. Mounts of host
-directories and of the local runtime's managed volumes require the
-`native-vmm` experimental feature and the local Linux x86_64 native engine.
-Changes require a container configured without `CAP_SYS_ADMIN`.
+directories and of the local runtime's managed volumes require the local Linux
+x86_64 native engine and a container configured without `CAP_SYS_ADMIN`.
 
 REST runtimes expose the same four methods against a local `boxlite serve`
 with `runtime_mounts_enabled`: `source` names a directory on the server host,
@@ -812,6 +811,9 @@ pub struct BoxInfo {
 
     /// Allocated memory in MiB
     pub memory_mib: u32,
+
+    /// VMM engine running this box (`None` when a remote server does not report it)
+    pub engine: Option<VmmKind>,
 
     /// Current network configuration and resolved local publications
     pub network: Option<NetworkInfo>,
@@ -1254,6 +1256,8 @@ pub struct AdvancedBoxOptions {
     pub isolate_mounts: bool,
     pub health_check: Option<HealthCheckOptions>,
     pub network_rate_limit: NetworkRateLimit,
+    pub engine: Option<VmmKind>,
+    pub privileged: bool,
 }
 ```
 
@@ -1264,6 +1268,26 @@ pub struct AdvancedBoxOptions {
 | `isolate_mounts` | `bool` | `false` | Enable bind mount isolation (requires CAP_SYS_ADMIN on Linux) |
 | `health_check` | `Option<HealthCheckOptions>` | `None` | Optional guest-agent health monitoring |
 | `network_rate_limit` | `NetworkRateLimit` | Unlimited | Per-direction rate limit for the box's interface, in kilobits/sec. Local runtime only; see [NetworkRateLimit](#networkratelimit) |
+| `engine` | `Option<VmmKind>` | `None` (`VmmKind::Libkrun`) | Select the VMM engine (`VmmKind::Libkrun` or `VmmKind::Native`). Persisted with the box; `get_or_create` refuses cross-engine reuse. Serializes lowercase (`"libkrun"`, `"native"`) and is omitted when `None` |
+| `privileged` | `bool` | `false` | Full guest capabilities and writable guest kernel mounts; host sandbox policy is unchanged |
+
+#### VmmKind
+
+Re-exported at crate root as `boxlite::VmmKind`.
+
+```rust
+use boxlite::{AdvancedBoxOptions, BoxOptions, VmmKind};
+
+let options = BoxOptions {
+    advanced: AdvancedBoxOptions {
+        engine: Some(VmmKind::Libkrun),
+        ..Default::default()
+    },
+    ..Default::default()
+};
+```
+
+`VmmKind::as_str()` and `Display` emit lowercase `"libkrun"`, `"native"`, or `"firecracker"`. Deserialization accepts lowercase values and legacy PascalCase spellings (`"Libkrun"`, `"Native"`, `"Firecracker"`). `VmmKind::Firecracker` is unimplemented and rejected at box creation with `BoxliteError::Unsupported`. Passing a custom kernel in `advanced.kernel` requires `ExperimentalFeature::CustomKernel`.
 
 ### RootfsSpec
 

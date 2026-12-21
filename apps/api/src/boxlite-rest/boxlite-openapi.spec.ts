@@ -368,3 +368,37 @@ describe('Hosted replay error contract', () => {
     }
   })
 })
+
+describe('Box API engine selection schemas', () => {
+  it('accepts omission or known engine kinds on CreateBoxRequest.advanced.engine and rejects unknown values', () => {
+    const validate = validator('CreateBoxRequest')
+    expect(validate({ image: 'alpine:latest' })).toBe(true)
+    expect(validate({ image: 'alpine:latest', advanced: {} })).toBe(true)
+    for (const engine of ['libkrun', 'native']) {
+      expect(validate({ image: 'alpine:latest', advanced: { engine } })).toBe(true)
+    }
+    for (const engine of [null, '', 'Native', 'firecracker', 'qemu', 123]) {
+      expect(validate({ image: 'alpine:latest', advanced: { engine } })).toBe(false)
+    }
+  })
+
+  it('accepts omitted or known engine kinds on Box response and rejects null or unknown values', () => {
+    const validate = validator('Box')
+    const base = {
+      box_id: 'aB3cD4eF5gH6',
+      status: 'configured',
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+      image: 'alpine:latest',
+      cpus: 1,
+      memory_mib: 512,
+    }
+    expect(validate(base)).toBe(true)
+    for (const engine of ['libkrun', 'native']) {
+      expect(validate({ ...base, engine })).toBe(true)
+    }
+    for (const engine of [null, 'Native', 'firecracker']) {
+      expect(validate({ ...base, engine })).toBe(false)
+    }
+  })
+})

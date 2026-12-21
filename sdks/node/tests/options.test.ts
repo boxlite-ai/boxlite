@@ -5,7 +5,8 @@
  */
 
 import { describe, test, expect, vi } from "vitest";
-import type { Secret, SimpleBoxOptions } from "../lib/simplebox.js";
+import type { BoxEngine, Secret, SimpleBoxOptions } from "../lib/simplebox.js";
+import type { JsBoxInfo } from "../lib/native-contracts.js";
 
 vi.mock("../lib/native.js", () => ({
   getJsBoxlite: () => ({
@@ -68,6 +69,25 @@ describe("SimpleBoxOptions", () => {
     const nativeOptions = (box as any)._boxOpts;
     expect(nativeOptions.advanced.privileged).toBe(true);
     expect(nativeOptions.advanced.capabilities).toBeUndefined();
+    expect(nativeOptions.advanced.engine).toBeUndefined();
+  });
+
+  test("forwards advanced engine selection", async () => {
+    const { SimpleBox } = await import("../lib/simplebox.js");
+    for (const engine of ["libkrun", "native"] as BoxEngine[]) {
+      const box = new SimpleBox({ advanced: { engine } });
+      const nativeOptions = (box as any)._boxOpts;
+      expect(nativeOptions.advanced.engine).toBe(engine);
+      expect(nativeOptions.advanced.privileged).toBeUndefined();
+      expect(nativeOptions.advanced.capabilities).toBeUndefined();
+    }
+  });
+
+  test("JsBoxInfo exposes optional engine string", () => {
+    const info: Pick<JsBoxInfo, "engine"> = { engine: "native" };
+    expect(info.engine).toBe("native");
+    const absent: Pick<JsBoxInfo, "engine"> = {};
+    expect(absent.engine).toBeUndefined();
   });
 
   test("accepts cmd array", () => {

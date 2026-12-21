@@ -432,11 +432,8 @@ impl<S> crate::CreateBoxOptions<S> {
             ));
         }
 
-        if self.advanced.engine.is_some() {
-            return Err(BoxliteError::Unsupported(
-                "engine selection (advanced.engine) is only supported by the local runtime"
-                    .to_string(),
-            ));
+        if let Some(engine) = self.advanced.engine {
+            engine.validate_selectable()?;
         }
 
         if !self.volumes.is_empty() && !self.mounts.is_empty() {
@@ -598,6 +595,30 @@ impl RuntimeBackend for RestRuntime {
                     "cannot reuse box {box_name:?}: requested privileged={}, but the \
                      existing box has privileged={actual}; use a different name or recreate it",
                     options.advanced.privileged
+                )));
+            }
+            if let Some(requested_engine) = options.advanced.engine {
+                let actual_engine = info.engine.ok_or_else(|| {
+                    BoxliteError::Unsupported(format!(
+                        "cannot reuse box {box_name:?}: the server did not report its \
+                         engine; upgrade the server to expose engine metadata"
+                    ))
+                })?;
+                if actual_engine != requested_engine {
+                    return Err(BoxliteError::Unsupported(format!(
+                        "cannot reuse box {box_name:?}: requested engine={requested_engine}, \
+                         but the existing box runs on {actual_engine}; use a different name \
+                         or recreate it"
+                    )));
+                }
+            } else if let Some(actual_engine) = info.engine
+                && actual_engine != crate::vmm::VmmKind::default()
+            {
+                return Err(BoxliteError::Unsupported(format!(
+                    "cannot reuse box {box_name:?}: requested default engine {}, \
+                     but the existing box runs on {actual_engine}; use a different name \
+                     or recreate it",
+                    crate::vmm::VmmKind::default()
                 )));
             }
             let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
@@ -1741,11 +1762,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_rejects_engine_selection_in_rest_mode() {
+    async fn create_rejects_unsupported_engine_before_network_io() {
         let options = BoxliteRestOptions::new("http://localhost:1");
         let runtime = RestRuntime::new(&options).expect("failed to create REST runtime");
         let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
-        advanced.engine = Some(crate::vmm::VmmKind::Native);
+        advanced.engine = Some(crate::vmm::VmmKind::Firecracker);
         let box_options = BoxOptions {
             advanced,
             ..Default::default()
@@ -1754,10 +1775,29 @@ mod tests {
         let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
-            .expect("REST engine selection must be rejected before network I/O");
+            .expect("unsupported engine must be rejected before network I/O");
 
         assert!(matches!(error, BoxliteError::Unsupported(_)));
-        assert!(error.to_string().contains("local runtime"));
+        assert!(error.to_string().contains("firecracker"));
+    }
+
+    #[test]
+    fn create_box_request_omits_unset_engine_and_serializes_lowercase_engine() {
+        let default_req =
+            CreateBoxRequest::from_options(&BoxOptions::default().into_entries(), None);
+        let default_json = serde_json::to_value(&default_req).unwrap();
+        assert!(default_json.get("advanced").is_none());
+
+        for (kind, expected) in [
+            (crate::vmm::VmmKind::Libkrun, "libkrun"),
+            (crate::vmm::VmmKind::Native, "native"),
+        ] {
+            let mut opts = BoxOptions::default();
+            opts.advanced.engine = Some(kind);
+            let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
+            let json = serde_json::to_value(&req).unwrap();
+            assert_eq!(json["advanced"], serde_json::json!({ "engine": expected }));
+        }
     }
 
     /// A host path has no meaning against a REST runtime — the server's
@@ -2625,6 +2665,89 @@ mod tests {
                 .unwrap();
             let metadata = serde_json::to_value(info).unwrap();
             assert_eq!(metadata["privileged"].as_bool(), reported);
+            assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_reuse_enforces_engine_compatibility_matrix() {
+        use crate::vmm::VmmKind;
+
+        let mut failures = Vec::new();
+        for reported in [None, Some(VmmKind::Libkrun), Some(VmmKind::Native)] {
+            for requested in [None, Some(VmmKind::Libkrun), Some(VmmKind::Native)] {
+                let mut body: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
+                body["privileged"] = false.into();
+                if let Some(engine) = reported {
+                    body["engine"] = engine.as_str().into();
+                }
+                let response = Box::leak(body.to_string().into_boxed_str());
+                let (port, server) = json_server(vec![response]).await;
+                let runtime =
+                    RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
+                        .unwrap();
+                let mut options = BoxOptions::default();
+                options.advanced.engine = requested;
+                let result = RuntimeBackend::get_or_create(
+                    &runtime,
+                    options.into_entries(),
+                    Some("named".into()),
+                )
+                .await;
+
+                let should_reuse = match (reported, requested) {
+                    (None, None) => true,
+                    (Some(VmmKind::Libkrun), None) => true,
+                    (Some(actual), Some(req)) => actual == req,
+                    _ => false,
+                };
+                let correct = match result {
+                    Ok((litebox, created)) => {
+                        should_reuse
+                            && !created
+                            && litebox.id().as_str() == "01HJK4TNRPQSXYZ8WM6NCVT9R5"
+                    }
+                    Err(BoxliteError::Unsupported(message)) => {
+                        !should_reuse && message.contains("engine")
+                    }
+                    Err(_) => false,
+                };
+                if !correct {
+                    failures.push((reported, requested));
+                }
+                assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "incorrect engine reuse for (reported, requested): {failures:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_metadata_is_preserved_in_get_info() {
+        use crate::vmm::VmmKind;
+
+        for reported in [None, Some(VmmKind::Libkrun), Some(VmmKind::Native)] {
+            let mut body: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
+            if let Some(engine) = reported {
+                body["engine"] = engine.as_str().into();
+            }
+            let response = Box::leak(body.to_string().into_boxed_str());
+            let (port, server) = json_server(vec![response]).await;
+            let runtime =
+                RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
+                    .unwrap();
+            let info = RuntimeBackend::get_info(&runtime, "named")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(info.engine, reported);
+            let metadata = serde_json::to_value(info).unwrap();
+            assert_eq!(
+                metadata.get("engine").and_then(|v| v.as_str()),
+                reported.map(VmmKind::as_str)
+            );
             assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
         }
     }

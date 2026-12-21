@@ -13,9 +13,47 @@ use boxlite::runtime::advanced_options::{
     AdvancedBoxOptions, ContainerCapabilities, SecurityOptions,
 };
 
-use crate::CAdvancedBoxOptions;
 use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
 use crate::util::c_str_to_string;
+use crate::{CAdvancedBoxOptions, CBoxliteError};
+
+/// Select the VMM engine for a new box (`"libkrun"` or `"native"`).
+///
+/// Passing `NULL` or an empty string resets the engine to the runtime default
+/// (`None`). Invalid or non-UTF-8 values return `InvalidArgument`, write an
+/// error to `out_error`, and leave the previous engine selection unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_advanced_options_set_engine(
+    opts: *mut CAdvancedBoxOptions,
+    engine: *const c_char,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let result = (|| {
+        let handle = unsafe { opts.as_mut() }.ok_or_else(|| null_pointer_error("opts"))?;
+        if engine.is_null() {
+            handle.options.engine = None;
+            return Ok(());
+        }
+        let engine = unsafe { c_str_to_string(engine) }.map_err(|_| {
+            boxlite::BoxliteError::InvalidArgument("engine is not valid UTF-8".into())
+        })?;
+        if engine.is_empty() {
+            handle.options.engine = None;
+            return Ok(());
+        }
+        let parsed = boxlite::VmmKind::parse_selectable(&engine)?;
+        handle.options.engine = Some(parsed);
+        Ok(())
+    })();
+    match result {
+        Ok(()) => BoxliteErrorCode::Ok,
+        Err(error) => {
+            let code = crate::error::error_to_code(&error);
+            unsafe { write_error(out_error, error) };
+            code
+        }
+    }
+}
 
 /// Set nested virtualization for a new box. Runtime experimental authorization
 /// is checked by create; the value is saved with the existing BoxConfig.

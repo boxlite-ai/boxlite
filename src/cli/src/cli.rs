@@ -485,9 +485,7 @@ const COMMAND_SCOPES: &[CommandScope] = &[
 /// are folded explicitly because propagation selects one level's `MatchedArg`
 /// rather than appending values from independently defined levels.
 pub fn command() -> Command {
-    let mounts_enabled = experimental_features_from_env()
-        .is_ok_and(|features| features.is_enabled(ExperimentalFeature::NativeVmm));
-    let command = Cli::command().mut_subcommand("mount", |command| command.hide(!mounts_enabled));
+    let command = Cli::command();
     let global_args = command
         .get_arguments()
         .filter(|argument| argument.is_global_set())
@@ -879,7 +877,6 @@ pub enum Commands {
     Network(crate::commands::network::NetworkArgs),
 
     /// Manage runtime directory mounts
-    #[command(hide = true)]
     Mount(crate::commands::mount::MountArgs),
 
     /// Connect to guest SSH using system OpenSSH
@@ -1424,6 +1421,26 @@ impl ResourceFlags {
         }
         if let Some(gb) = self.disk_size_gb {
             opts.disk_size_gb = Some(gb);
+        }
+    }
+}
+
+// ============================================================================
+// ENGINE FLAGS
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum EngineArg {
+    Libkrun,
+    Native,
+}
+
+impl From<EngineArg> for boxlite::VmmKind {
+    fn from(engine: EngineArg) -> Self {
+        match engine {
+            EngineArg::Libkrun => Self::Libkrun,
+            EngineArg::Native => Self::Native,
         }
     }
 }

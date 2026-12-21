@@ -136,15 +136,15 @@ main();
 
 ## API Reference
 
-### Runtime directory mounts (release candidate)
+### Runtime directory mounts
 
-Directory mounts require a Linux x86_64 native Box and the `native-vmm` experimental feature.
+Directory mounts require a Linux x86_64 native Box.
 Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
 
 ```typescript
 import { JsBoxlite, type MountOptions } from "@boxlite-ai/boxlite";
 
-const runtime = new JsBoxlite({}, "native-vmm,custom-kernel");
+const runtime = new JsBoxlite({}, "custom-kernel");
 const box = await runtime.get("dev");
 if (!box) throw new Error("Native Box 'dev' was not found");
 
@@ -281,6 +281,7 @@ const box = new SimpleBox({
   // configures the outbound direction. Passing it together with `outbound`
   // is rejected.
   advanced: {
+    engine: 'libkrun', // BoxEngine: 'libkrun' (default) | 'native'
     capabilities: {
       add: ['NET_ADMIN'],
       drop: ['NET_RAW'],
@@ -351,9 +352,10 @@ console.log(refreshed?.network?.publishedPorts);
 await box.stop();
 ```
 
-`info()`, `getInfo()`, and `listInfo()` expose `privileged`, the guest mode saved
-at creation. Local metadata reports `true` or `false`; a REST server that omits
-the field produces `undefined`.
+`info()`, `getInfo()`, and `listInfo()` expose `privileged` and `engine`, the
+guest mode and VMM engine (`"libkrun"` or `"native"`) saved at creation. Local
+metadata reports both values; a REST server that omits either field produces
+`undefined`.
 
 ### Guest SSH Control
 

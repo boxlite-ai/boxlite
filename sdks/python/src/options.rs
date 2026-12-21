@@ -862,6 +862,9 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
             if let Some(capabilities) = advanced.capabilities {
                 opts.advanced.set_capabilities(Some(capabilities.into()))?;
             }
+            if let Some(engine) = advanced.engine {
+                opts.advanced.engine = Some(boxlite::VmmKind::parse_selectable(&engine)?);
+            }
         }
 
         let mut options = Self::from(opts);
@@ -1490,6 +1493,7 @@ mod tests {
             privileged: false,
             health_check: None,
             capabilities: None,
+            engine: None,
         };
 
         let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
@@ -1514,6 +1518,7 @@ mod tests {
                 add: vec!["SYS_ADMIN".to_string()],
                 drop: vec![],
             }),
+            engine: None,
         };
 
         let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
@@ -1533,11 +1538,80 @@ mod tests {
             privileged: true,
             health_check: None,
             capabilities: None,
+            engine: None,
         };
         let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
         assert!(opts.advanced.privileged);
         assert!(opts.advanced.capabilities().is_none());
         assert_eq!(opts.advanced.security, SecurityOptions::default());
+    }
+
+    #[test]
+    fn engine_selection_converts_valid_and_default_values() {
+        let unset =
+            CreateBoxOptions::try_from(py_box_options_with_advanced(PyAdvancedBoxOptions {
+                security: None,
+                privileged: false,
+                health_check: None,
+                capabilities: None,
+                engine: None,
+            }))
+            .unwrap();
+        assert_eq!(unset.advanced.engine, None);
+
+        for (raw, expected) in [
+            ("libkrun", boxlite::VmmKind::Libkrun),
+            ("native", boxlite::VmmKind::Native),
+        ] {
+            let advanced = PyAdvancedBoxOptions {
+                security: None,
+                privileged: false,
+                health_check: None,
+                capabilities: None,
+                engine: Some(raw.to_string()),
+            };
+            let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
+            assert_eq!(opts.advanced.engine, Some(expected));
+        }
+    }
+
+    #[test]
+    fn engine_selection_rejects_invalid_values() {
+        for invalid in ["", "firecracker", "NATIVE", "Libkrun", "bogus"] {
+            let advanced = PyAdvancedBoxOptions {
+                security: None,
+                privileged: false,
+                health_check: None,
+                capabilities: None,
+                engine: Some(invalid.to_string()),
+            };
+            let err = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
+                .expect_err("invalid engine must fail conversion");
+            assert!(
+                matches!(err, boxlite::BoxliteError::InvalidArgument(_)),
+                "expected InvalidArgument for {invalid:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_rejects_explicit_engine() {
+        for engine in [Some("libkrun"), Some("native"), None] {
+            let mut options = py_box_options_with_advanced(PyAdvancedBoxOptions {
+                security: None,
+                privileged: false,
+                health_check: None,
+                capabilities: None,
+                engine: engine.map(str::to_string),
+            });
+            options.checkpoint = Some("base".into());
+            let err = CreateBoxOptions::try_from(options)
+                .expect_err("checkpoint with advanced options must fail");
+            assert!(
+                matches!(err, boxlite::BoxliteError::InvalidArgument(_)),
+                "expected InvalidArgument for checkpoint + engine={engine:?}, got {err:?}"
+            );
+        }
     }
 
     /// A managed volume is taken verbatim — by id or by name alike. The server

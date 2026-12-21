@@ -232,7 +232,7 @@ Configuration options for creating a box.
 | `network` | `NetworkSpec \| None` | `None` | Structured network configuration. Omit for default enabled networking. |
 | `ports` | `List[Tuple \| Dict]` | `[]` | Local TCP forwarding; omit `host_port` in a dict for automatic allocation |
 | `secrets` | `list` | `[]` | Inline `Secret` objects and hosted organization references such as `{"secret": "openai"}` for outbound HTTPS headers |
-| `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `capabilities.add` and `capabilities.drop` |
+| `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `engine` (`"libkrun"` or `"native"`, raising `InvalidArgumentError` on invalid values), `privileged`, and `capabilities` |
 | `auto_delete` | `int \| None` | `None` | `0` keeps the box after stop; above `0`, a REST runtime deletes it that many seconds after stop and a local runtime at stop. `None` keeps the runtime's default (`auto_remove` locally) |
 | `auto_remove` | `bool` | `True` | Deprecated: use `auto_delete`. Auto cleanup when stopped |
 | `detach` | `bool` | `False` | Survive parent process exit |
@@ -245,10 +245,11 @@ from boxlite import AdvancedBoxOptions, BoxOptions, ContainerCapabilities
 options = BoxOptions(
     image="alpine:latest",
     advanced=AdvancedBoxOptions(
+        engine="libkrun",  # "libkrun" (default) or "native"
         capabilities=ContainerCapabilities(
             add=["NET_BIND_SERVICE"],
             drop=["NET_RAW"],
-        )
+        ),
     ),
 )
 ```
@@ -430,6 +431,7 @@ Metadata about a box.
 | `image` | `str` | OCI image used |
 | `cpus` | `float` | Configured CPU allocation; guest vCPUs are rounded up for fractions |
 | `memory_mib` | `int` | Allocated memory in MiB |
+| `engine` | `str \| None` | VMM engine running this box (`"libkrun"` or `"native"`), or `None` when unavailable |
 | `network` | `NetworkInfo \| None` | Current network configuration and resolved local publications |
 
 `NetworkInfo` has `outbound: OutboundNetworkInfo`, `inbound:

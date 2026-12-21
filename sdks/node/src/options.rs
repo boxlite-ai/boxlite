@@ -654,6 +654,12 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
             .as_ref()
             .and_then(|a| a.privileged)
             .unwrap_or(false);
+        let engine = js_opts
+            .advanced
+            .as_ref()
+            .and_then(|a| a.engine.as_deref())
+            .map(boxlite::VmmKind::parse_selectable)
+            .transpose()?;
         let capabilities: Option<ContainerCapabilities> = js_opts
             .advanced
             .and_then(|advanced| advanced.capabilities)
@@ -697,6 +703,7 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
         let mut advanced = AdvancedBoxOptions::default();
         advanced.set_privileged(privileged);
         advanced.set_capabilities(capabilities)?;
+        advanced.engine = engine;
         advanced.security = security;
         advanced.health_check = health_check;
 
@@ -1202,6 +1209,7 @@ mod tests {
                 add: Some(vec!["NET_ADMIN".into(), "SYS_PTRACE".into()]),
                 drop: Some(vec!["MKNOD".into(), "NET_RAW".into()]),
             }),
+            engine: None,
         });
         let with_capabilities = CreateBoxOptions::try_from(with_capabilities).unwrap();
         let capabilities = with_capabilities
@@ -1215,11 +1223,42 @@ mod tests {
         privileged.advanced = Some(JsAdvancedBoxOptions {
             privileged: Some(true),
             capabilities: None,
+            engine: None,
         });
         let privileged = CreateBoxOptions::try_from(privileged).unwrap();
         assert!(privileged.advanced.privileged);
         assert_eq!(privileged.advanced.security, SecurityOptions::default());
         assert!(privileged.advanced.capabilities().is_none());
+        assert_eq!(privileged.advanced.engine, None);
+
+        for (raw, expected) in [
+            ("libkrun", boxlite::VmmKind::Libkrun),
+            ("native", boxlite::VmmKind::Native),
+        ] {
+            let mut with_engine = js.clone();
+            with_engine.advanced = Some(JsAdvancedBoxOptions {
+                privileged: None,
+                capabilities: None,
+                engine: Some(raw.into()),
+            });
+            let converted = CreateBoxOptions::try_from(with_engine).unwrap();
+            assert_eq!(converted.advanced.engine, Some(expected));
+        }
+
+        for invalid in ["", "firecracker", "NATIVE", "Libkrun", "bogus"] {
+            let mut with_invalid_engine = js.clone();
+            with_invalid_engine.advanced = Some(JsAdvancedBoxOptions {
+                privileged: None,
+                capabilities: None,
+                engine: Some(invalid.into()),
+            });
+            let err = CreateBoxOptions::try_from(with_invalid_engine)
+                .expect_err("invalid engine must fail conversion");
+            assert!(
+                matches!(err, boxlite::BoxliteError::InvalidArgument(_)),
+                "expected InvalidArgument for {invalid:?}, got {err:?}"
+            );
+        }
 
         let opts = CreateBoxOptions::try_from(js).unwrap();
         assert!(!opts.auto_remove);

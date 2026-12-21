@@ -47,6 +47,10 @@ export class AdvancedBoxOptionsDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsIn([undefined], { message: 'capability policies are not supported for cloud boxes' })
   capabilities?: never
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn([undefined], { message: 'engine selection is not supported for cloud boxes' })
+  engine?: never
 }
 
 @ValidatorConstraint({ name: 'oneMountRequestShape', async: false })

@@ -187,10 +187,10 @@ Without a key the console opens directly, like the API itself.
 
 ### Runtime directory mounts
 
-On Linux x86_64, enable `BOXLITE_EXPERIMENTAL=native-vmm`:
+Available on Linux x86_64 for boxes running on the native engine:
 
 ```sh
-BOXLITE_EXPERIMENTAL=native-vmm boxlite serve
+boxlite serve
 ```
 
 | Method | Path under `/v1/boxes/{box_id}` | Result |

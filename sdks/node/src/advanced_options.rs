@@ -117,6 +117,9 @@ pub struct JsAdvancedBoxOptions {
     /// Guest-only privilege; leaves host sandbox policy unchanged.
     pub privileged: Option<bool>,
     pub capabilities: Option<JsContainerCapabilities>,
+    /// VMM engine backend (`"libkrun"` or `"native"`). Omit for runtime default.
+    #[napi(ts_type = "\"libkrun\" | \"native\"")]
+    pub engine: Option<String>,
 }
 
 #[cfg(test)]
