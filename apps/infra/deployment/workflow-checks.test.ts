@@ -210,6 +210,24 @@ function acceptsFiles(name: string, event: string, files: string[]) {
   }, false))
 }
 
+for (const [path, suites] of [
+  ['assets/logo/boxlite-favicon.svg', ['dashboard']],
+  ['assets/logo/one-ink/boxlite-icon-black.svg', ['dashboard']],
+  ['assets/logo/boxlite-lockup.png', ['dashboard']],
+  ['src/cli/web/favicon.ico', ['rust', 'dashboard']],
+  ['src/cli/web/favicon.svg', ['rust', 'dashboard']],
+  ['src/cli/web/logo.svg', ['rust', 'dashboard']],
+  ['apps/infra/auth0/branding/tenant.json', ['api', 'infra']],
+  ['apps/dashboard/public/auth0/boxlite-black-c4762aa9.png', ['api', 'dashboard', 'infra']],
+  ['apps/dashboard/public/auth0/boxlite-light-160fe74b.png', ['dashboard', 'infra']],
+  ['.github/assets/boxlite-banner-dark.png', ['infra']],
+] as const) {
+  test(`Scout changes run the suites that read ${path}`, () => {
+    assert.deepEqual(testSuites([path]), suites)
+    assert.ok(acceptsFiles('test.yml', 'push', [path]))
+  })
+}
+
 for (const path of ['sdks/go/README.md', 'sdks/python/README.md', 'sdks/node/README.md', 'src/cli/README.md', 'apps/api/README.md', 'make/help.mk', 'make/clean.mk']) {
   test(`unrelated prose or Make utilities do not rebuild SDKs: ${path}`, () => {
     assert.deepEqual(testSuites([path]), [])

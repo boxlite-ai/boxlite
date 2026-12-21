@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="142" viewBox="-136.92 -66 520.2 132" role="img" aria-label="BoxLite">
+<style>#host{fill:#88D7FF}.roof{fill-opacity:0.142}.west{fill-opacity:0.0945}.east{fill-opacity:0.034}.frame{stroke:#D1D1D1}.left,.right,.top,.eyes{fill:#00B0F2}.right{fill-opacity:0.19}.rim{stroke:#00B0F2}</style><defs>
+<radialGradient id="glassGlow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="37.258">
+<stop offset="0.0000" stop-color="#00B0F2" stop-opacity="0.11"/>
+<stop offset="0.0800" stop-color="#00B0F2" stop-opacity="0.1075"/>
+<stop offset="0.2400" stop-color="#00B0F2" stop-opacity="0.0855"/>
+<stop offset="0.4000" stop-color="#00B0F2" stop-opacity="0.0685"/>
+<stop offset="0.5760" stop-color="#00B0F2" stop-opacity="0.05"/>
+<stop offset="0.6400" stop-color="#00B0F2" stop-opacity="0.037"/>
+<stop offset="0.7200" stop-color="#00B0F2" stop-opacity="0.0255"/>
+<stop offset="0.8000" stop-color="#00B0F2" stop-opacity="0.017"/>
+<stop offset="0.8800" stop-color="#00B0F2" stop-opacity="0.0115"/>
+<stop offset="1.0000" stop-color="#00B0F2" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="glassGlassRoof" gradientUnits="userSpaceOnUse" x1="-8" y1="-44.5" x2="0" y2="-22.8">
+<stop offset="0" stop-color="#88D7FF" stop-opacity="0.0946"/>
+<stop offset="0.17" stop-color="#88D7FF" stop-opacity="0.04266"/>
+<stop offset="0.48" stop-color="#88D7FF" stop-opacity="0"/>
+<stop offset="1" stop-color="#88D7FF" stop-opacity="0"/>
+</linearGradient>
+<linearGradient id="glassGlassLeft" gradientUnits="userSpaceOnUse" x1="-43" y1="4" x2="-20.4" y2="4">
+<stop offset="0" stop-color="#88D7FF" stop-opacity="0.05965"/>
+<stop offset="0.09" stop-color="#88D7FF" stop-opacity="0.02121"/>
+<stop offset="0.65" stop-color="#88D7FF" stop-opacity="0"/>
+<stop offset="1" stop-color="#88D7FF" stop-opacity="0"/>
+</linearGradient>
+<linearGradient id="glassGlassHigh" gradientUnits="userSpaceOnUse" x1="-30.034097430121918" y1="-21.542254162017937" x2="-27" y2="-15.588450000000002">
+<stop offset="0" stop-color="#FFFFFF" stop-opacity="0.01696"/>
+<stop offset="0.64" stop-color="#FFFFFF" stop-opacity="0.06502"/>
+<stop offset="0.99" stop-color="#FFFFFF" stop-opacity="0.14136"/>
+<stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+</linearGradient>
+<linearGradient id="glassGlassLow" gradientUnits="userSpaceOnUse" x1="-33.9" y1="-19.326658515227606" x2="-27" y2="-15.588450000000002">
+<stop offset="0" stop-color="#FFFFFF" stop-opacity="0.01116"/>
+<stop offset="0.64" stop-color="#FFFFFF" stop-opacity="0.04278"/>
+<stop offset="0.99" stop-color="#FFFFFF" stop-opacity="0.093"/>
+<stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+</linearGradient>
+<linearGradient id="glassGlassBase" gradientUnits="userSpaceOnUse" x1="0" y1="25" x2="0" y2="50">
+<stop offset="0" stop-color="#00B0F2" stop-opacity="0"/>
+<stop offset="1" stop-color="#00B0F2" stop-opacity="0.15"/>
+</linearGradient>
+<radialGradient id="glassWall" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="50">
+<stop offset="0.46" stop-color="#88D7FF" stop-opacity="0"/>
+<stop offset="0.7" stop-color="#88D7FF" stop-opacity="0.0485"/>
+<stop offset="1" stop-color="#88D7FF" stop-opacity="0.077"/>
+</radialGradient>
+<radialGradient id="glassFloor" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="50">
+<stop offset="0.46" stop-color="#00B0F2" stop-opacity="0"/>
+<stop offset="0.7" stop-color="#00B0F2" stop-opacity="0.0246"/>
+<stop offset="1" stop-color="#00B0F2" stop-opacity="0.039"/>
+</radialGradient>
+<radialGradient id="glassRear" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="50">
+<stop offset="0.5" stop-color="#D1D1D1" stop-opacity="0"/>
+<stop offset="0.7" stop-color="#D1D1D1" stop-opacity="0.4"/>
+<stop offset="1" stop-color="#D1D1D1" stop-opacity="0.58"/>
+</radialGradient>
+<radialGradient id="glassBounce">
+<stop offset="0" stop-color="#00B0F2" stop-opacity="0.1904"/>
+<stop offset="0.26" stop-color="#00B0F2" stop-opacity="0.1637"/>
+<stop offset="0.53" stop-color="#00B0F2" stop-opacity="0.0857"/>
+<stop offset="0.78" stop-color="#00B0F2" stop-opacity="0.0221"/>
+<stop offset="1" stop-color="#00B0F2" stop-opacity="0"/>
+</radialGradient>
+</defs>
+<path d="M0 -50L43.301 -25 0 0 -43.301 -25Z" fill="#88D7FF" fill-opacity="0.09025"/>
+<path d="M-43.301 -25L0 0 0 50 -43.301 25Z" fill="#88D7FF" fill-opacity="0.04845"/>
+<path d="M0 0L43.301 -25 43.301 25 0 50Z" fill="#88D7FF" fill-opacity="0.0266"/>
+<path d="M0 -50L43.301 -25 0 0 -43.301 -25Z" fill="url(#glassGlassRoof)"/>
+<path d="M-43.301 -25L0 0 0 50 -43.301 25Z" fill="url(#glassGlassLeft)"/>
+<path d="M-33.9 -19.572165000000002L9.892 -44.2888538 L19 -39.03035 L-27 -15.588450000000002Z" fill="url(#glassGlassHigh)"/>
+<path d="M-33.9 -19.572165000000002L-43.301 -2.5V14.5L-27 -15.588450000000002Z" fill="url(#glassGlassLow)"/>
+<path d="M-43.301 25L0 50 43.301 25Z" fill="url(#glassGlassBase)"/>
+<path d="M0 -50L-43.301 -25V25L0 0Z" fill="url(#glassWall)"/>
+<path d="M-43.301 25L0 0 43.301 25 0 50Z" fill="url(#glassFloor)"/>
+<path d="M0 -50V-25M-43.301 25L-21.651 12.5M43.301 25L21.651 12.5" fill="none" stroke="url(#glassRear)" stroke-width="0.8" vector-effect="non-scaling-stroke"/>
+<ellipse cx="0" cy="32.5" rx="23" ry="9.5" fill="url(#glassBounce)"/>
+<circle cx="0" cy="0" r="37.258" fill="url(#glassGlow)"/><path class="frame" d="M0 -50L43.301 -25V25L0 50 -43.301 25V-25ZM-43.301 -25L-24.64718 -14.2305M43.301 -25L24.64718 -14.2305M0 50V28.461" fill="none" stroke="#657F90" stroke-width="1" vector-effect="non-scaling-stroke"/>
+  <g id="scout">
+    <path class="left" d="M-18.585 -10.73L0 0V21.461L-18.585 10.73Z" fill="#0098DA" fill-opacity="0.12"/>
+    <path class="right" d="M18.585 -10.73L0 0V21.461L18.585 10.73Z" fill="#0098DA" fill-opacity="0.25"/>
+    <path class="top" d="M0 -21.461L18.585 -10.73 0 0 -18.585 -10.73Z" fill="#0098DA" fill-opacity="0.62"/>
+    <path class="rim" d="M0 -21.461L18.585 -10.73V10.73L0 21.461 -18.585 10.73V-10.73ZM-18.585 -10.73L0 0L18.585 -10.73" fill="none" stroke="#0098DA" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+    <g class="eyes" id="scout-eyes" fill="#003A53">
+      <rect x="-10.6" y="2" width="6.7" height="9" rx="3.35"/>
+      <rect x="3.9" y="2" width="6.7" height="9" rx="3.35"/>
+    </g>
+  </g><path fill="#00B0F2" transform="translate(66.801 19.011) scale(0.052809)" d="M59 0V-720H628Q661 -720 688.5 -704.0Q716 -688 732.0 -660.5Q748 -633 748 -600V-447Q748 -433 744.5 -419.5Q741 -406 735 -394Q757 -361 768.0 -337.0Q779 -313 779 -288V-120Q779 -87 763.0 -59.5Q747 -32 719.5 -16.0Q692 0 659 0H59ZM179 -81H659Q675 -81 686.5 -92.5Q698 -104 698 -120V-288Q698 -304 686.5 -315.5Q675 -327 659 -327H179Q163 -327 151.5 -315.5Q140 -304 140 -288V-120Q140 -104 151.5 -92.5Q163 -81 179 -81ZM179 -408H628Q644 -408 655.0 -419.5Q666 -431 666 -447V-600Q666 -616 655.0 -627.5Q644 -639 628 -639H179Q163 -639 151.5 -627.5Q140 -616 140 -600V-447Q140 -431 151.5 -419.5Q163 -408 179 -408ZM1004 0Q971 0 943.5 -16.5Q916 -33 899.5 -60.5Q883 -88 883 -121V-459Q883 -492 899.5 -519.5Q916 -547 943.5 -563.5Q971 -580 1004 -580H1352Q1386 -580 1413.5 -563.5Q1441 -547 1457.5 -519.5Q1474 -492 1474 -459V-121Q1474 -88 1457.5 -60.5Q1441 -33 1413.5 -16.5Q1386 0 1352 0H1004ZM1004 -82H1352Q1368 -82 1379.5 -93.5Q1391 -105 1391 -121V-459Q1391 -475 1379.5 -486.5Q1368 -498 1352 -498H1004Q988 -498 976.5 -486.5Q965 -475 965 -459V-121Q965 -105 976.5 -93.5Q988 -82 1004 -82ZM1535 0V-1L1777 -295L1535 -579V-580H1643L1831 -360L2020 -580H2127V-579L1885 -295L2128 -1V0H2020L1831 -232L1643 0ZM2238 0V-721H2319V-81H2958V0ZM3012 0V-580H3094V0ZM3012 -688V-770H3094V-688ZM3342 0Q3308 0 3280.5 -16.5Q3253 -33 3237.0 -60.5Q3221 -88 3221 -121V-770H3303V-580H3554V-498H3303V-121Q3303 -105 3314.5 -93.5Q3326 -82 3342 -82H3554V0H3342ZM3750 0Q3717 0 3689.5 -16.5Q3662 -33 3645.5 -60.5Q3629 -88 3629 -121V-459Q3629 -492 3645.5 -519.5Q3662 -547 3689.5 -563.5Q3717 -580 3750 -580H4098Q4132 -580 4159.5 -563.5Q4187 -547 4203.5 -519.5Q4220 -492 4220 -459V-249H3711V-121Q3711 -105 3722.5 -93.5Q3734 -82 3750 -82H4220V0H3750ZM3711 -331H4137V-459Q4137 -475 4125.5 -486.5Q4114 -498 4098 -498H3750Q3734 -498 3722.5 -486.5Q3711 -475 3711 -459Z"/>
+</svg>

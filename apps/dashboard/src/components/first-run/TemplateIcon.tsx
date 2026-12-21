@@ -5,7 +5,7 @@ import python from '@/assets/python.svg'
 import go from '@/assets/go.svg'
 import { RustIcon } from '@/assets/RustIcon'
 import typescript from '@/assets/typescript.svg'
-import computer from '@/assets/boxlite-icon-light.png'
+import { Logo } from '@/assets/Logo'
 import node from '@/assets/templates/nodejs.svg'
 import nextjs from '@/assets/templates/nextjs.svg'
 import astro from '@/assets/templates/astro.svg'
@@ -58,7 +58,6 @@ const icons: Record<string, { src: string; className?: string }> = {
   'playwright-firefox': { src: firefox },
   lightpanda: { src: lightpanda },
   desktop: { src: xfce, className: 'dark:invert' },
-  'computer-use': { src: computer },
   expo: { src: expo, className: 'dark:invert' },
   docker: { src: docker },
   fastapi: { src: python },
@@ -82,6 +81,8 @@ const taskIcons: Record<string, { icon: ComponentType<{ className?: string }>; c
 }
 
 export function TemplateIcon({ id }: { id: string }) {
+  if (id === 'computer-use') return <Logo decorative />
+
   const task = taskIcons[id]
   if (task) {
     const Icon = task.icon

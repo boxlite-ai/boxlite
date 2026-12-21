@@ -5,7 +5,6 @@
  */
 
 import { BoxliteError } from '@/api/errors'
-import { Logo } from '@/assets/Logo'
 import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { TabIcon } from '@/components/ui/TabIcon'
 import { AsciiButton } from '@/components/ascii'
@@ -134,7 +133,11 @@ function ReferralChannelSelector({
       >
         {REFERRAL_CHANNELS.map(({ value, label, Icon }) => (
           <ToggleGroupItem key={value} value={value} aria-label={label} className="size-9 p-0">
-            {Icon ? <Icon className="size-4" weight="fill" aria-hidden /> : <Logo className="size-4" decorative />}
+            {Icon ? (
+              <Icon className="size-4" weight="fill" aria-hidden />
+            ) : (
+              <img src="/icon.svg" alt="" className="size-4 [color-scheme:light] dark:[color-scheme:dark]" />
+            )}
           </ToggleGroupItem>
         ))}
       </ToggleGroup>

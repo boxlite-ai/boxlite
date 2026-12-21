@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-34.5 -34.5 69 69" role="img" aria-label="BoxLite">
+<rect x="-34.5" y="-34.5" width="69" height="69" rx="14.375" fill="#282B42"/><style>.left{fill:#083647}.right{fill:#083D50}.top,.eyes{fill:#00B0F2}.rim{stroke:#00B0F2}</style><g id="scout">
+    <path class="left" d="M-18.585 -10.73L0 0V21.461L-18.585 10.73Z" fill="#BDE4F5"/>
+    <path class="right" d="M18.585 -10.73L0 0V21.461L18.585 10.73Z" fill="#91D3EF"/>
+    <path class="top" d="M0 -21.461L18.585 -10.73 0 0 -18.585 -10.73Z" fill="#0098DA"/>
+    <path class="rim" d="M0 -21.461L18.585 -10.73V10.73L0 21.461 -18.585 10.73V-10.73ZM-18.585 -10.73L0 0L18.585 -10.73" fill="none" stroke="#0098DA" stroke-width="1" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+    <g class="eyes" id="scout-eyes" fill="#003A53">
+      <rect x="-10.6" y="2" width="6.7" height="9" rx="3.35"/>
+      <rect x="3.9" y="2" width="6.7" height="9" rx="3.35"/>
+    </g>
+  </g>
+</svg>

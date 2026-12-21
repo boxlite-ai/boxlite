@@ -10,10 +10,16 @@ The browser loads Universal Login branding from the selected stage's dashboard
 origin. Source files live in `apps/dashboard/public/auth0/`; Vite copies them
 into the dashboard build and Nest serves them through the stack domain.
 
+Use Scout with the BoxLite name for invitations and authentication.
+Keep previously published files so existing links work. Exclude unpublished drafts from the public directory.
+
 | Public file                            | Source                                                                  | SHA-256                                                            |
 | -------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `boxlite-light-e912d3c8.png`           | `apps/dashboard/src/assets/boxlite-light.png`                           | `e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100` |
-| `boxlite-black-3f7875da.png`           | `apps/dashboard/src/assets/boxlite-black.png`                           | `3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656` |
+| `boxlite-light-160fe74b.png`           | [Login widget](../../../../assets/logo/sources/login.svg), 608×192 px | `160fe74b24a912007962daaa31079a2f32af1d4425a50ef1b26c28373bc3576a` |
+| `boxlite-link-9100f302.png`            | [Account link Form](../../../../assets/logo/sources/account-link.svg), 230×72 px | `9100f3022e150b75abd0f5803cf373fd5c728d705a341c9903d918aba35ce83d` |
+| `boxlite-light-e912d3c8.png`           | Retained for previously published URLs                                  | `e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100` |
+| `boxlite-black-c4762aa9.png`           | [Invitation and tenant](../../../../assets/logo/sources/invitation.svg), 206×64 px | `c4762aa9541b9d32c69be3de58be5108ee6ba2fe0bd0827f48326040be37f609` |
+| `boxlite-black-3f7875da.png`           | Retained for previously published URLs                                  | `3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656` |
 | `ibm-plex-mono-400-ba204497.woff2`     | `@ibm/plex-mono@2.5.0` `fonts/complete/woff2/IBMPlexMono-Regular.woff2` | `ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350` |
 | `IBM-Plex-OFL-d741e57d.txt`            | `@ibm/plex-mono@2.5.0` `LICENSE.txt` (normalized text)                  | `d741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f` |
 | `github-invertocat-white-ccd84c89.svg` | `brand.github.com` `GitHub_Logos.zip` `SVG/GitHub_Invertocat_White.svg` | `ccd84c89b1056345608fc3489357f8acc7397e49a3cdc2d418b6c8016911d47b` |
@@ -30,11 +36,13 @@ inlines carries a literal fill, not `currentColor`. This one file is wired
 through the connection's `options.icon_url` instead of `branding/theme.json`, so
 the Universal Login command neither reads nor writes it.
 
-Two wordmarks because the surfaces have opposite backgrounds. The login widget
-is dark and takes the light wordmark through `branding/theme.json`
-(`widget.logo_url`). Auth0's own tenant-branded surfaces — consent, MFA, and
-the email templates — are light and take the black wordmark through
-`branding/tenant.json` (`picture_url`, `PATCH tenants/settings`).
+The [logo exporter](../../../../assets/logo/README.md#updating-exports) renders each lockup at 2×.
+The 96 px dark widget uses glass artwork from `branding/theme.json` (`widget.logo_url`).
+The 36 px account link Form uses a dedicated flat lockup with cyan lettering.
+
+Consent screens, MFA and emails use the deep cyan lockup from `branding/tenant.json`
+(`picture_url`, `PATCH tenants/settings`). The `black` filename prefix identifies
+the light-background asset. Invitations display it at 32 px.
 
 ## Runtime contract
 
@@ -58,13 +66,24 @@ Access-Control-Allow-Origin: *
 X-Content-Type-Options: nosniff
 ```
 
-When an asset changes, compute its full SHA-256, put the first eight characters
-in the filename, update this table and whichever of `branding/theme.json` or
-`branding/tenant.json` points at it, deploy the dashboard, then run
+When an asset changes, record its SHA-256 here and in the asset test. Keep the
+first eight characters in the filename. Update each consumer and deploy the dashboard.
+
+For theme and tenant references, run
 `npm run auth0:universal-login -- preview --stage <name>`.
 
-The account link Form copies the theme's font and logo URLs when it is
-applied, so after changing either, also run `npm run auth0:configure-login`
-with `--replace-link-form` for each tenant, as the
-[operator doc](../../docs/identity-and-mail.md) shows; otherwise the link page
-keeps loading the old file.
+The [account link Form](../../bootstrap/account-link-form.ts) embeds the theme font and its own logo URL.
+Verify that the stage serves the Form PNG and that its hash matches this table.
+Universal Login checks the widget, tenant and font assets only.
+
+For a changed Form, follow the [account linking procedure](../../docs/identity-and-mail.md#account-linking-at-login)
+with `--replace-link-form` during preview and apply.
+
+## Dashboard rollback
+
+Keep all published logo URLs available during rollback.
+Auth0 retains its applied URLs, and sent invitations keep the URL embedded at send time.
+
+- If the rollback drops the widget or tenant logo, first restore the previous `widget.logo_url` and `picture_url`. Check that the earlier images load, then [preview, apply and verify the branding](../../docs/identity-and-mail.md#universal-login-branding) for that stage.
+- Before dropping the Form image, [restore the previous Form definition](../../docs/identity-and-mail.md#account-linking-at-login) and verify both the sign-in and account linking screens.
+- Keep serving the original PNG bytes at every URL used in sent invitations, even after restoring Auth0. Check an earlier invitation against the rolled-back dashboard.
