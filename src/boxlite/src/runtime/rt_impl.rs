@@ -161,6 +161,230 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
 /// **Shared via Arc**: This is the actual shared state that can be cloned cheaply.
 pub type SharedRuntimeImpl = Arc<RuntimeImpl>;
 
+/// Tracks in-flight async/background `CleanupGuard` rollbacks so `shutdown()`
+/// and `shutdown_sync()` can wait for them before returning.
+pub(crate) struct RollbackTracker {
+    count: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+    watch_tx: tokio::sync::watch::Sender<usize>,
+    _watch_rx: tokio::sync::watch::Receiver<usize>,
+}
+
+impl RollbackTracker {
+    fn new() -> Self {
+        let (watch_tx, _watch_rx) = tokio::sync::watch::channel(0);
+        Self {
+            count: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+            watch_tx,
+            _watch_rx,
+        }
+    }
+
+    fn increment(&self) {
+        let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += 1;
+        let _ = self.watch_tx.send(*guard);
+    }
+
+    fn decrement(&self) {
+        let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        let _ = self.watch_tx.send(*guard);
+        if *guard == 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    async fn wait_async(&self, deadline: Option<tokio::time::Instant>) -> Result<(), ()> {
+        let mut rx = self.watch_tx.subscribe();
+        if *rx.borrow_and_update() == 0 {
+            return Ok(());
+        }
+        let wait = rx.wait_for(|&n| n == 0);
+        match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, wait).await {
+                Ok(Ok(_)) | Ok(Err(_)) => Ok(()),
+                Err(_) => Err(()),
+            },
+            None => {
+                let _ = wait.await;
+                Ok(())
+            }
+        }
+    }
+
+    fn wait_sync(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == 0 {
+            return true;
+        }
+        let (guard, result) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        !result.timed_out() || *guard == 0
+    }
+}
+
+/// Process-wide counter for in-flight `CleanupGuard` rollbacks so non-default
+/// runtimes dropped without an explicit `shutdown()` still get a bounded
+/// wait during normal process exit.
+struct GlobalPendingRollbacks {
+    count: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl GlobalPendingRollbacks {
+    const fn new() -> Self {
+        Self {
+            count: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn increment(&self) {
+        let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += 1;
+    }
+
+    fn decrement(&self) {
+        let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_sync(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == 0 {
+            return true;
+        }
+        let (guard, result) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        !result.timed_out() || *guard == 0
+    }
+}
+
+static GLOBAL_PENDING_ROLLBACKS: GlobalPendingRollbacks = GlobalPendingRollbacks::new();
+static ROLLBACK_ATEXIT_ONCE: std::sync::Once = std::sync::Once::new();
+
+extern "C" fn wait_pending_rollbacks_on_exit() {
+    let _ = std::panic::catch_unwind(|| {
+        if !GLOBAL_PENDING_ROLLBACKS.wait_sync(std::time::Duration::from_secs(10)) {
+            tracing::warn!("Pending rollbacks timed out during process exit");
+        }
+    });
+}
+
+/// Process-wide registry of weak references to each local runtime's
+/// `RollbackTracker`.
+///
+/// Storing `Weak` avoids extending any `RuntimeImpl` or `RollbackTracker`
+/// lifetime while letting process-exit barriers await in-flight async
+/// rollbacks across all default and non-default runtimes (including runtimes
+/// whose `BoxliteRuntime` handle was already dropped, since
+/// `PendingRollbackGuard` keeps its `Arc<RollbackTracker>` alive until the
+/// rollback finishes).
+struct RollbackRegistry {
+    trackers: std::sync::Mutex<Vec<Weak<RollbackTracker>>>,
+}
+
+impl RollbackRegistry {
+    const fn new() -> Self {
+        Self {
+            trackers: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register(&self, tracker: &Arc<RollbackTracker>) {
+        let mut guard = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(tracker));
+    }
+
+    fn snapshot_and_prune(&self) -> Vec<Arc<RollbackTracker>> {
+        let mut guard = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = Vec::new();
+        guard.retain(|w| match w.upgrade() {
+            Some(tracker) => {
+                active.push(tracker);
+                true
+            }
+            None => false,
+        });
+        active
+    }
+
+    fn prune(&self) {
+        let mut guard = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+    }
+
+    async fn wait_all(&self, deadline: Option<tokio::time::Instant>) -> BoxliteResult<()> {
+        let active = self.snapshot_and_prune();
+        let results =
+            futures::future::join_all(active.iter().map(|t| t.wait_async(deadline))).await;
+        drop(active);
+        self.prune();
+        if results.into_iter().any(|r| r.is_err()) {
+            return Err(BoxliteError::Internal(
+                "Pending rollbacks timed out".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    fn contains_tracker(&self, target: &Weak<RollbackTracker>) -> bool {
+        self.trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|w| Weak::ptr_eq(w, target))
+    }
+}
+
+static ROLLBACK_REGISTRY: RollbackRegistry = RollbackRegistry::new();
+
+pub(crate) async fn wait_all_pending_rollbacks(timeout: Option<i32>) -> BoxliteResult<()> {
+    let deadline = timeout_to_duration(timeout).map(|d| tokio::time::Instant::now() + d);
+    wait_all_pending_rollbacks_with_deadline(deadline).await
+}
+
+pub(crate) async fn wait_all_pending_rollbacks_with_deadline(
+    deadline: Option<tokio::time::Instant>,
+) -> BoxliteResult<()> {
+    ROLLBACK_REGISTRY.wait_all(deadline).await
+}
+
+#[cfg(test)]
+pub(crate) fn rollback_registry_contains(target: &Weak<RollbackTracker>) -> bool {
+    ROLLBACK_REGISTRY.contains_tracker(target)
+}
+
+/// RAII token keeping `RollbackTracker` incremented until an in-flight
+/// `CleanupPayload` finishes releasing its resources and `op_lock`.
+pub(crate) struct PendingRollbackGuard(Arc<RollbackTracker>);
+
+impl Drop for PendingRollbackGuard {
+    fn drop(&mut self) {
+        self.0.decrement();
+        GLOBAL_PENDING_ROLLBACKS.decrement();
+    }
+}
+
 /// Runtime inner implementation.
 ///
 /// **Locking Strategy**:
@@ -235,6 +459,10 @@ pub struct RuntimeImpl {
     /// Use `.is_cancelled()` for sync checks, `.cancelled()` for async select!.
     /// Child tokens are passed to each box via `.child_token()`.
     pub(crate) shutdown_token: CancellationToken,
+
+    /// Tracks in-flight async/background `CleanupGuard` rollbacks so
+    /// `shutdown()` / `shutdown_sync()` wait for them before returning.
+    pending_rollbacks: Arc<RollbackTracker>,
 }
 
 /// Synchronized state protected by RwLock.
@@ -517,6 +745,7 @@ impl RuntimeImpl {
             network_factory: crate::net::default_factory(),
             _runtime_lock: runtime_lock,
             shutdown_token: CancellationToken::new(),
+            pending_rollbacks: Arc::new(RollbackTracker::new()),
         });
 
         tracing::debug!("initialized runtime");
@@ -527,6 +756,8 @@ impl RuntimeImpl {
                 .watchers
                 .arm(&bx, &bx.state.read(), None, Some(shim))?;
         }
+
+        ROLLBACK_REGISTRY.register(&inner.pending_rollbacks);
 
         Ok(inner)
     }
@@ -1095,6 +1326,37 @@ impl RuntimeImpl {
         RuntimeMetrics::new(self.runtime_metrics.clone())
     }
 
+    pub(crate) fn begin_rollback(&self) -> PendingRollbackGuard {
+        ROLLBACK_ATEXIT_ONCE.call_once(|| {
+            let rc = unsafe { libc::atexit(wait_pending_rollbacks_on_exit) };
+            if rc != 0 {
+                tracing::warn!(
+                    rc,
+                    "Failed to register process-exit pending-rollback waiter"
+                );
+            }
+        });
+        GLOBAL_PENDING_ROLLBACKS.increment();
+        self.pending_rollbacks.increment();
+        PendingRollbackGuard(Arc::clone(&self.pending_rollbacks))
+    }
+
+    async fn wait_pending_rollbacks_async(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), ()> {
+        self.pending_rollbacks.wait_async(deadline).await
+    }
+
+    fn wait_pending_rollbacks_sync(&self, timeout: std::time::Duration) -> bool {
+        self.pending_rollbacks.wait_sync(timeout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_rollbacks_weak(&self) -> Weak<RollbackTracker> {
+        Arc::downgrade(&self.pending_rollbacks)
+    }
+
     // ========================================================================
     // PUBLIC API - SHUTDOWN
     // ========================================================================
@@ -1115,9 +1377,19 @@ impl RuntimeImpl {
     /// # Returns
     /// Ok(()) if all boxes stopped successfully, Err if any box failed to stop.
     pub async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()> {
-        // Check if already shut down (idempotent)
+        let timeout_duration = timeout_to_duration(timeout);
+        let deadline = timeout_duration.map(|d| tokio::time::Instant::now() + d);
+
+        // Even if already cancelled, wait for any in-flight rollbacks within the deadline.
         if self.shutdown_token.is_cancelled() {
-            return Ok(());
+            return if self.wait_pending_rollbacks_async(deadline).await.is_err() {
+                self.sync_cleanup_pending.store(true, Ordering::Release);
+                Err(BoxliteError::Internal(
+                    "Shutdown completed with errors: pending rollbacks: timeout".to_string(),
+                ))
+            } else {
+                Ok(())
+            };
         }
 
         tracing::info!("Initiating runtime shutdown");
@@ -1136,56 +1408,63 @@ impl RuntimeImpl {
                 .collect()
         };
 
+        let mut errors = Vec::new();
         if active_boxes.is_empty() {
+            // Live LiteBox handles may already have dropped (for example when a
+            // CLI subcommand returns before the exit barrier runs), leaving
+            // non-detached Running records only in the DB. Keep sync_cleanup_pending
+            // set so Drop -> shutdown_sync_inner() still sweeps DB records.
+            self.sync_cleanup_pending.store(true, Ordering::Release);
             tracing::info!("No active boxes to shutdown");
-            return Ok(());
+        } else {
+            tracing::info!(count = active_boxes.len(), "Stopping active boxes");
+
+            // Stop all boxes concurrently under the shared deadline
+            let stop_futures = active_boxes.iter().map(|box_impl| {
+                let box_id = box_impl.id().to_string();
+                async move {
+                    let result = if let Some(dl) = deadline {
+                        tokio::time::timeout_at(dl, box_impl.stop_with_deadline(Some(dl))).await
+                    } else {
+                        // Infinite timeout
+                        Ok(box_impl.stop().await)
+                    };
+                    (box_id, result)
+                }
+            });
+
+            // Drop must retry if this await is cancelled or any stop is incomplete.
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            let results = futures::future::join_all(stop_futures).await;
+
+            // Check for errors
+            for (box_id, result) in results {
+                match result {
+                    Ok(Ok(())) => {
+                        tracing::debug!(box_id = %box_id, "Box stopped gracefully");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(box_id = %box_id, error = %e, "Box stop failed");
+                        errors.push(format!("{}: {}", box_id, e));
+                    }
+                    Err(_) => {
+                        tracing::warn!(box_id = %box_id, "Box stop timed out");
+                        errors.push(format!("{}: timeout", box_id));
+                    }
+                }
+            }
         }
 
-        tracing::info!(count = active_boxes.len(), "Stopping active boxes");
-
-        // Convert timeout to duration
-        let timeout_duration = timeout_to_duration(timeout);
-
-        // Stop all boxes concurrently
-        let stop_futures = active_boxes.iter().map(|box_impl| {
-            let box_id = box_impl.id().to_string();
-            async move {
-                let result = if let Some(duration) = timeout_duration {
-                    let deadline = tokio::time::Instant::now() + duration;
-                    tokio::time::timeout_at(deadline, box_impl.stop_with_deadline(Some(deadline)))
-                        .await
-                } else {
-                    // Infinite timeout
-                    Ok(box_impl.stop().await)
-                };
-                (box_id, result)
-            }
-        });
-
-        // Drop must retry if this await is cancelled or any stop is incomplete.
-        self.sync_cleanup_pending.store(true, Ordering::Release);
-        let results = futures::future::join_all(stop_futures).await;
-
-        // Check for errors
-        let mut errors = Vec::new();
-        for (box_id, result) in results {
-            match result {
-                Ok(Ok(())) => {
-                    tracing::debug!(box_id = %box_id, "Box stopped gracefully");
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(box_id = %box_id, error = %e, "Box stop failed");
-                    errors.push(format!("{}: {}", box_id, e));
-                }
-                Err(_) => {
-                    tracing::warn!(box_id = %box_id, "Box stop timed out");
-                    errors.push(format!("{}: timeout", box_id));
-                }
-            }
+        if self.wait_pending_rollbacks_async(deadline).await.is_err() {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            tracing::warn!("Pending rollbacks timed out during shutdown");
+            errors.push("pending rollbacks: timeout".to_string());
         }
 
         if errors.is_empty() {
-            self.sync_cleanup_pending.store(false, Ordering::Release);
+            if !active_boxes.is_empty() {
+                self.sync_cleanup_pending.store(false, Ordering::Release);
+            }
             tracing::info!("Runtime shutdown complete");
             Ok(())
         } else {
@@ -1205,8 +1484,17 @@ impl RuntimeImpl {
     ///
     /// Detached boxes are skipped (same contract as async `shutdown()`).
     pub(crate) fn shutdown_sync(&self) {
+        self.shutdown_sync_inner(true);
+    }
+
+    pub(crate) fn shutdown_sync_inner(&self, wait_rollbacks: bool) {
         if self.shutdown_token.is_cancelled() && !self.sync_cleanup_pending.load(Ordering::Acquire)
         {
+            if wait_rollbacks
+                && !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5))
+            {
+                tracing::warn!("Pending rollbacks timed out during sync shutdown");
+            }
             return;
         }
         self.shutdown_token.cancel();
@@ -1323,6 +1611,11 @@ impl RuntimeImpl {
             let _ = self.box_manager.save_box(&config.id, &state);
 
             let _ = std::fs::remove_file(box_layout.pid_file_path());
+        }
+
+        if wait_rollbacks && !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5)) {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            tracing::warn!("Pending rollbacks timed out during sync shutdown");
         }
     }
 
@@ -2741,8 +3034,11 @@ impl super::volumes::VolumeBackend for LocalRuntime {
 impl Drop for RuntimeImpl {
     fn drop(&mut self) {
         // The synchronous path also retries cleanup deferred by a busy box.
-        // shutdown_sync() logs per-box when it actually stops something.
-        self.shutdown_sync();
+        // shutdown_sync_inner(false) skips waiting on pending rollbacks because
+        // Arc<RuntimeImpl> has already reached zero; waiting here could
+        // self-deadlock if CleanupPayload drops RuntimeImpl before
+        // PendingRollbackGuard.
+        self.shutdown_sync_inner(false);
         self.watchers.runtime_dropped.cancel();
     }
 }
@@ -3884,6 +4180,43 @@ mod tests {
         // Cleanup
         child.kill().ok();
         child.wait().ok();
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_then_drop_stops_non_detached_running_box_without_live_handle() {
+        let (runtime, _dir) = create_test_runtime();
+
+        // Spawn a live dummy process for a non-detached Running box whose
+        // in-memory LiteBox handle has already dropped (as in CLI exit barrier).
+        let (pid, mut child) = spawn_dummy_process();
+
+        let config = test_box_config_in_layout(false, &runtime);
+        let state = running_state(pid);
+        runtime.box_manager.add_box(&config, &state).unwrap();
+        let box_manager = runtime.box_manager.clone();
+
+        // Async shutdown finds no live LiteBox handles in active_boxes_by_id,
+        // so Drop must still sweep DB records for non-detached Running boxes.
+        runtime.shutdown(Some(5)).await.unwrap();
+        drop(runtime);
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let alive = crate::util::is_process_alive(pid);
+        let persisted_status = box_manager.update_box(&config.id).unwrap().status;
+
+        // Always clean up child process before asserting.
+        child.kill().ok();
+        child.wait().ok();
+
+        assert!(
+            !alive,
+            "non-detached process without live handle must be stopped on shutdown() + drop()"
+        );
+        assert_eq!(
+            persisted_status,
+            BoxStatus::Stopped,
+            "non-detached box DB status must transition to Stopped after shutdown() + drop()"
+        );
     }
 
     // ====================================================================
@@ -5076,6 +5409,82 @@ mod tests {
             .unwrap()
             .expect("name falls through to the live box B");
         assert_eq!(now_b.id(), &box_b_id);
+    }
+
+    #[tokio::test]
+    async fn rollback_registry_prunes_dead_weak_refs_without_leaking() {
+        let registry = RollbackRegistry::new();
+
+        let t1 = Arc::new(RollbackTracker::new());
+        let t2 = Arc::new(RollbackTracker::new());
+        registry.register(&t1);
+        registry.register(&t2);
+        assert_eq!(registry.len(), 2);
+
+        // Dropping t1 without pruning leaves a dead Weak until the next
+        // snapshot/prune/register call.
+        drop(t1);
+        let active = registry.snapshot_and_prune();
+        assert_eq!(active.len(), 1);
+        assert_eq!(registry.len(), 1);
+        drop(active);
+
+        // Dropping t2 and running wait_all prunes all dead entries to 0.
+        drop(t2);
+        registry.wait_all(None).await.unwrap();
+        assert_eq!(registry.len(), 0);
+
+        // Registering a new tracker also prunes any dead entries first.
+        let t3 = Arc::new(RollbackTracker::new());
+        registry.register(&t3);
+        drop(t3);
+        let t4 = Arc::new(RollbackTracker::new());
+        registry.register(&t4);
+        assert_eq!(registry.len(), 1);
+        drop(t4);
+        registry.prune();
+        assert_eq!(registry.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn rollback_registry_waits_for_guard_after_runtime_tracker_ref_dropped() {
+        let registry = RollbackRegistry::new();
+
+        let tracker = Arc::new(RollbackTracker::new());
+        let tracker_weak = Arc::downgrade(&tracker);
+        registry.register(&tracker);
+
+        // Simulate an in-flight rollback: PendingRollbackGuard holds the only
+        // remaining Arc<RollbackTracker> once the runtime's own Arc is dropped.
+        tracker.increment();
+        GLOBAL_PENDING_ROLLBACKS.increment();
+        let guard = PendingRollbackGuard(Arc::clone(&tracker));
+        drop(tracker);
+
+        assert!(
+            tracker_weak.upgrade().is_some(),
+            "PendingRollbackGuard must keep RollbackTracker alive after runtime ref drops"
+        );
+
+        let short_deadline =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(40));
+        let err = registry
+            .wait_all(short_deadline)
+            .await
+            .expect_err("wait_all must time out while PendingRollbackGuard is held");
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(registry.len(), 1);
+
+        // Releasing the guard lets wait_all complete and prunes the dead Weak to 0.
+        drop(guard);
+        assert!(tracker_weak.upgrade().is_none());
+        registry
+            .wait_all(Some(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(registry.len(), 0);
     }
 }
 

@@ -186,19 +186,53 @@ Fresh boot registers its health probe when it publishes Running. The probe opens
 and reuses its own gRPC channel on the watcher thread. Dropping the boot caller's
 Tokio runtime leaves both the shim observer and the health connection running.
 
-The startup guard (`CleanupGuard`) keeps the VM controller until registration
-succeeds, so a registration error or failed/cancelled initialization stops the VM,
-persists `Failed` (preserving any `resolved_image` recorded when a fresh rootfs
-disk was created), and syncs the in-memory `BoxImpl.state`. Retrying a `Failed`
+The startup guard (`CleanupGuard`) owns the VM controller, mount handles
+(`BindMountHandle` on Linux), and the caller's `OwnedLockGuard` until
+registration succeeds (`disarm()`), so a registration error or
+failed/cancelled initialization rolls back cleanly without blocking Tokio worker
+threads. Async rollback (`cleanup()` / `cleanup_with_resources()`) uses a
+two-phase non-blocking stop:
+`request_graceful_stop()` sends `SIGTERM`, an async loop polls `poll_stopped()`
+without blocking a worker, and a single `spawn_blocking` call runs
+`finish_stop()` (or `stop()` when two-phase stop is unsupported), and persists
+`Failed` (preserving any `resolved_image` recorded when a fresh rootfs disk was
+created) while syncing the in-memory `BoxImpl.state`. Explicit rollback via
+`cleanup_with_resources()` on an armed
+guard attaches remaining pipeline or `BuiltBox` resources to `CleanupPayload`
+and drops them (alongside guard-owned mount handles) inside the blocking tail
+after VM stop and `Failed` persistence before releasing `OwnedLockGuard`,
+preventing cancellation after `spawn_blocking` finishes from releasing
+`OwnedLockGuard` early. When `cleanup_with_resources()` is called on an
+already-disarmed Running-adoption guard (which still holds `OwnedLockGuard`),
+it leaves the adopted VM running and synchronously drops any remaining
+resources before releasing `OwnedLockGuard`. When
+`CleanupGuard` is dropped armed (such as on task cancellation), `Drop` spawns
+async rollback on a multi-thread Tokio runtime, offloads directly to
+`spawn_blocking` on a `CurrentThread` runtime, or runs synchronously outside
+Tokio; if runtime shutdown drops an uncompleted cleanup future,
+`CleanupPayload::drop` hands remaining resources (including any attached
+`post_stop_drop` resources) off to a dedicated `"boxlite-cleanup"` OS thread so
+stop, `Failed` persistence, resource teardown, and
+`OwnedLockGuard` release still complete in order. Retrying a `Failed`
 box reuses its existing rootfs disk and pinned image provenance when the disk
 already exists (still resizing on the first successful boot if `started_at` is
 unset), and clears `error_reason` when transitioning back to `Running`. Under
 `runtime.shutdown()`, non-detached `Guest.Bootstrap(auto_start=true)` boots are
-cancelled and rolled back by `CleanupGuard`, whereas detached boots finish
+cancelled and rolled back by `CleanupGuard` — and `runtime.shutdown()` waits for any
+in-flight async/background `CleanupGuard` rollbacks to finish within `timeout`
+(returning an error if they time out) — whereas detached boots finish
 publishing `Running` so, after dropping the old runtime and its handles (to
 release the home directory lock), a new `BoxliteRuntime` on the same home
 directory can recover them via `runtime.get()` while follow-up handle operations
-(such as `ssh.configure()` or `exec()`) return `Stopped`.
+(such as `ssh.configure()` or `exec()`) return `Stopped`. Each `RuntimeImpl`
+registers a weak reference to its `RollbackTracker` in a process-wide registry
+(pruning dead weak references on registration and drain). Before exiting, the
+CLI calls `BoxliteRuntime::drain_pending_rollbacks(None)` to wait within a
+bounded timeout for all in-flight async rollbacks across default and non-default
+runtimes (even after a `BoxliteRuntime` handle is dropped, `PendingRollbackGuard`
+keeps its `RollbackTracker` alive until rollback completes), while the first
+`CleanupGuard` rollback still registers a process-wide bounded `atexit` waiter
+(`10s`, best-effort) as a fallback.
 
 An explicit stop cancels handle operations immediately and, after persisting the
 stop, synchronously notifies the watcher via `begin_cancel()`, performs any
@@ -762,7 +796,8 @@ configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
 init for a fresh boot with no user main command or published ports
 (`auto_start=true`). Under `runtime.shutdown()`, non-detached auto-started boots
 are cancelled and rolled back by `CleanupGuard` (persisting `Failed` and syncing
-`BoxImpl.state`), whereas detached boots finish publishing `Running` so, after
+`BoxImpl.state`), and `runtime.shutdown()` waits for any in-flight async/background
+`CleanupGuard` rollbacks to finish within `timeout` before returning; detached boots finish publishing `Running` so, after
 dropping the old runtime and its handles (to release the home directory lock), a
 new `BoxliteRuntime` on the same home directory can recover them via
 `runtime.get()` while follow-up handle operations (such as `ssh.configure()` or
