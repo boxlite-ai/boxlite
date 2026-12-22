@@ -14,6 +14,27 @@ const problemCodes = new Set([
   'environment_set_unverified', 'environment_release_preparation_unverified', 'environment_control_unavailable',
 ])
 
+function adminBase(url) {
+  const base = URL.parse(url)
+  if (base?.protocol === 'https:' && base.pathname !== '/' && base.href === base.origin + base.pathname)
+    return base.href.replace(/\/$/, '')
+}
+
+export async function productionRunnerTag(adminApiUrl, getIDToken, request = fetch) {
+  const base = adminBase(adminApiUrl)
+  if (!base) throw new Error('PROD_BACKOFFICE_ADMIN_API_URL must be an HTTPS admin API base')
+  const token = await getIDToken('urn:boxlite:backoffice:prod:runner-version')
+  if (!token) throw new Error('Missing Runner lookup OIDC token')
+  const response = await request(base + '/v1/release/runner-version', {
+    method: 'GET', headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(30_000),
+  })
+  if (response.status !== 200) throw new Error('Production Runner lookup failed: HTTP ' + response.status)
+  const result = await response.json()
+  if (result?.stage !== 'prod' || typeof result.runnerVersion !== 'string' || !releaseTag.test('v' + result.runnerVersion))
+    throw new Error('Expected a single stable production Runner version')
+  return 'v' + result.runnerVersion
+}
+
 // A timeout can follow a committed write. The same bearer identifies every replay.
 export async function applyReleaseEnvironment(stage, ref, getIDToken, {
   adminApiUrl, request = fetch, wait = sleep, timeoutMs = 30_000,
@@ -22,10 +43,10 @@ export async function applyReleaseEnvironment(stage, ref, getIDToken, {
     || !(releaseTag.test(ref) || (stage !== 'prod' && developmentRef.test(ref))))
     return { attempts: 0, reason: 'Invalid deployment stage or ref' }
 
-  const base = URL.parse(adminApiUrl)
-  if (!base || base.protocol !== 'https:' || base.pathname === '/' || base.href !== base.origin + base.pathname)
+  const base = adminBase(adminApiUrl)
+  if (!base)
     return { attempts: 0, reason: 'BACKOFFICE_ADMIN_API_URL must be an HTTPS admin API base in the selected GitHub Environment' }
-  const endpoint = base.href.replace(/\/$/, '') + '/v1/environment/release'
+  const endpoint = base + '/v1/environment/release'
 
   let token
   try {

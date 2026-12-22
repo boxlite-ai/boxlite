@@ -30,6 +30,7 @@ import { randomUUID } from 'node:crypto'
 import { grantUrn, manualRunnerBoot, usesStagedAgent, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import { stageManagedAgents } from './runner-build.ts'
 import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
+import { releaseRunner } from '../stack/runner-registry.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -396,20 +397,27 @@ export const pulumiDeploy = async ({
 
   let afterBoot: Step[] = []
   const beforeStartup = new Map<string, string>()
-  const confirmStartup = async () => {
+  const pins = environment.BOXLITE_RELEASE_DIGESTS
+  const independentRunner = intent === 'deploy' && Boolean(pins && JSON.parse(pins).runner?.tag)
+  const confirmRunner = async (phase: 'startup' | 'acceptance') => {
     const runner = readRunnerState({ app, stage, environment, resources: await readResources() })
     const installed = installedRunnerSelector(runner)
+    if (phase === 'acceptance' && installed.kind !== 'release')
+      throw new PulumiDeployError('API promotion requires a released Runner')
+    const release = phase === 'acceptance' ? releaseRunner(installed.version, pins) : undefined
     for (const batch of runner.batches) {
       const { urn, revision } = assignment(runner.policies, batch)
-      if (!beforeStartup.has(urn) || beforeStartup.get(urn) === revision) {
+      if (phase === 'startup' && (!beforeStartup.has(urn) || beforeStartup.get(urn) === revision)) {
         throw new PulumiDeployError(`Expected a new OS Config revision for ${batch.name} after boot publication`)
       }
       waitForCompliance({
         targets: batch.hosts.map(host => host.name), project, zone: batch.zone,
         assignment: batch.name, osPolicies: 'binary', identity: installed.version, revision,
+        ...(release && { release }),
         run: gcloud, sleep: sleepSeconds, log,
       })
     }
+    if (release) verifyRunnerPolicyRevisions(runner, livePolicyRevision)
   }
 
   let step: Step = { phase: 'full' }
@@ -499,6 +507,7 @@ export const pulumiDeploy = async ({
 
   // Scoped requests must establish their target workload before writing stack configuration.
   const plan = publishing ? planDeployment((await stack.exportStack()).deployment?.resources ?? []).steps : [step]
+  if (independentRunner && components === 'api') await confirmRunner('acceptance')
 
   // Release planning skips runner:build. Verify the deploying checkout's pins before any policy changes.
   if (intent === 'deploy' && components !== 'api' && !manual) {
@@ -532,7 +541,7 @@ export const pulumiDeploy = async ({
         ...(step.targets ? { target: step.targets, targetDependents: false } : {}) })
       precedingUpdate = phaseMessage
       if (step.phase === 'boot') plan.push(...afterBoot)
-      if (step.phase === 'confirm-startup') await confirmStartup()
+      if (step.phase === 'confirm-startup') await confirmRunner('startup')
       if (step.batch) {
         const published = assignment(await readResources(), step.batch)
         if (step.batch.rolloutPolicies) {
@@ -549,6 +558,7 @@ export const pulumiDeploy = async ({
 
   try {
     await executeDeploymentPlan(plan)
+    if (independentRunner && components === 'api+runner') await confirmRunner('acceptance')
     return 0
   } catch (error) {
     // The engine already printed what failed; this says which stage it was, so

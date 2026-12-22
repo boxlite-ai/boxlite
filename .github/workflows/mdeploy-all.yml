@@ -21,6 +21,7 @@ on:
       candidate_digest: { required: false, type: string }
       registry_digests: { required: false, type: string }
       release_sha: { required: true, type: string }
+      runner_version: { required: false, type: string }
       allow_e2e_override: { required: false, type: boolean, default: false }
       e2e_waived: { required: false, type: boolean, default: false }
       accepted_attempt: { required: false, type: string }
@@ -416,17 +417,25 @@ jobs:
           printf 'Selector `%s` · infrastructure `%s`\n' "$SELECTOR" "$sha" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Validate release caller and published commit
-        if: github.workflow_ref != format('{0}/.github/workflows/mdeploy-all.yml@{1}', github.repository, github.ref)
+        if: inputs.runner_version || github.workflow_ref != format('{0}/.github/workflows/mdeploy-all.yml@{1}', github.repository, github.ref)
         env:
           RELEASE_SHA: ${{ inputs.release_sha }}
           RESOLVED: ${{ steps.tag.outputs.sha }}
           VERSION: ${{ steps.classify.outputs.version }}
           STAGE: ${{ inputs.stage }}
+          RUNNER_VERSION: ${{ inputs.runner_version }}
+          COMPONENTS: ${{ inputs.components }}
+          OVERRIDE: ${{ inputs.allow_e2e_override || inputs.e2e_waived }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/mbuild-release.yml@refs/heads/main" &&
              "$GITHUB_REF" == refs/heads/main && -n "$VERSION" && "$RELEASE_SHA" == "$RESOLVED" ]] ||
             { echo '::error::Release caller or published commit mismatch'; exit 1; }
+          if [[ -n "${RUNNER_VERSION:-}" ]]; then
+            [[ "$RUNNER_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$OVERRIDE" == false &&
+               ( "$STAGE/$COMPONENTS" == dev/api+runner || "$STAGE/$COMPONENTS" == prod/api ) ]] ||
+              { echo '::error::Expected a stable Runner release, dev acceptance and scoped production API deployment'; exit 1; }
+          fi
           case "$STAGE" in
             dev) ;;
             prod)
@@ -448,6 +457,7 @@ jobs:
           SHA: ${{ steps.tag.outputs.sha }}
           TAG: ${{ steps.classify.outputs.version }}
           IMAGES: ${{ inputs.release_images }}
+          RUNNER_VERSION: ${{ inputs.runner_version }}
         run: |
           set -euo pipefail
           digest=$(node apps/infra/scripts/release-candidate.mjs deployment)
@@ -468,6 +478,7 @@ jobs:
         if: inputs.release_sha && inputs.stage == 'prod'
         env:
           E2E_WAIVED: ${{ inputs.e2e_waived }}
+          RUNNER_VERSION: ${{ inputs.runner_version }}
           PINS: ${{ inputs.registry_digests }}
           ACCEPTED_ATTEMPT: ${{ inputs.accepted_attempt }}
           CANDIDATE: ${{ inputs.candidate_id }}
@@ -483,8 +494,11 @@ jobs:
           decision=passed
           if [[ "$E2E_WAIVED" == true ]]; then decision=waived; fi
           jq -e --arg decision "$decision" --argjson pins "$PINS" --argjson run "$GITHUB_RUN_ID" --argjson id "$CANDIDATE" --argjson attempt "$ACCEPTED_ATTEMPT" \
-            --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" \
-            '.status == $decision and (.status == "passed" or (
+            --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" --arg runner "${RUNNER_VERSION:-}" \
+            '($runner == ($pins.runner.tag // "")) and
+            ($runner == "" or (.status == "passed" and .images == $pins.images and .runner == $pins.runner and
+              .clients == $pins.runner.clients and $pins.tag == $tag and $pins.sha == $sha)) and
+            .status == $decision and (.status == "passed" or (
               all(.approval.review_id, .approval.reviewer, .approval.reason; type == "string" and length > 0) and
               (.approval.evidence_id | test("^[1-9][0-9]*$")) and .images == $pins.images and .runner == $pins.runner
             )) and .run == $run and .candidate == $id and .attempt == $attempt and .digest == $digest and .tag == $tag and .sha == $sha' \
@@ -500,6 +514,7 @@ jobs:
           CANDIDATE_ID: ${{ inputs.candidate_id }}
           CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
           RELEASE_CALLER: ${{ inputs.release_sha }}
+          RUNNER_VERSION: ${{ inputs.runner_version }}
         run: |
           set -euo pipefail
           if [[ -n "$RELEASE_CALLER" ]]; then
@@ -510,8 +525,10 @@ jobs:
             gh release download "$TAG" --pattern release-candidate.json --dir "$RUNNER_TEMP"
             cp "$RUNNER_TEMP/release-candidate.json" release-pins.json
           fi
-          pins=$(jq -ce --arg tag "$TAG" --arg sha "$SHA" '
+          pins=$(jq -ce --arg tag "$TAG" --arg sha "$SHA" --arg runner "${RUNNER_VERSION:-}" '
             select(.tag == $tag and .sha == $sha and (.images | length > 0))
+            | select(if $runner == "" then (.runner | (has("tag") or has("sha")) | not)
+                     else .runner.tag == $runner and (.runner.sha | test("^[a-f0-9]{40}$")) end)
             | {tag, sha, images, runner}
             | select(all(.images[], .runner.manifest, .runner.archive; type == "string" and test("^sha256:[a-f0-9]{64}$")))
           ' release-pins.json)
@@ -613,7 +630,7 @@ jobs:
           echo "$output" >> "$GITHUB_OUTPUT"
 
       - name: Check component deployment support
-        if: inputs.components != 'api+runner' || steps.config.outputs.kind == 'artifact-registry'
+        if: inputs.runner_version || inputs.components != 'api+runner' || steps.config.outputs.kind == 'artifact-registry'
         working-directory: candidate-source/apps/infra
         env:
           COMPONENTS: ${{ inputs.components }}
@@ -648,6 +665,49 @@ jobs:
           args=(--tag "$SHA" --version "$VERSION" --ghcr "$GHCR_REPOSITORY" --stage "$STAGE")
           if [[ "$COMPONENTS" == api ]]; then args+=(--artifact "$COMPONENTS"); fi
           npm run --silent mbuild import-release -- "${args[@]}" --check-manifest
+
+      - name: Recheck the selected Runner after approval
+        if: inputs.runner_version
+        uses: actions/github-script@v8
+        env:
+          ADMIN_URL: ${{ vars.PROD_BACKOFFICE_ADMIN_API_URL }}
+          STAGE: ${{ inputs.stage }}
+          RUNNER_VERSION: ${{ inputs.runner_version }}
+          PINS: ${{ needs.resolve.outputs.registry_digests }}
+        with:
+          script: |
+            const scripts = require('node:url').pathToFileURL(process.env.GITHUB_WORKSPACE + '/apps/infra/scripts/')
+            const { productionRunnerTag } = await import(new URL('release-environment.mjs', scripts))
+            const { publishedRunner } = await import(new URL('release-candidate.mjs', scripts))
+            const { ADMIN_URL, STAGE, RUNNER_VERSION, PINS } = process.env
+            if (STAGE === 'prod' && await productionRunnerTag(ADMIN_URL, core.getIDToken) !== RUNNER_VERSION)
+              throw new Error('Production Runner changed since dev acceptance')
+            require('node:assert/strict').deepEqual(await publishedRunner(RUNNER_VERSION), JSON.parse(PINS).runner)
+
+      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+        if: inputs.runner_version
+        with:
+          version: 1.3.6
+      - name: Verify both release tags in GHCR before preparing the stage
+        if: inputs.runner_version
+        env:
+          PINS: ${{ needs.resolve.outputs.registry_digests }}
+          IMAGE_TAG: ${{ needs.resolve.outputs.image_tag }}
+          RUNNER_VERSION: ${{ inputs.runner_version }}
+        run: |
+          set -euo pipefail
+          jq -e '.runner' <<<"$PINS" > runner.json
+          bash .github/actions/release-build-cache/verify-runner.sh "$RUNNER_VERSION" "$(jq -er '.sha' runner.json)"
+          config="$RUNNER_TEMP/check-images.json"
+          trap 'rm -f "$config"' EXIT
+          printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin --registry-config "$config"
+          jq -er '.images | to_entries[] | [.key, .value] | @tsv' <<<"$PINS" |
+          while IFS=$'\t' read -r image digest; do
+            [[ "$image" =~ ^[a-z][a-z0-9-]*$ && "$image" != runner ]]
+            ref="ghcr.io/$GITHUB_REPOSITORY/$image:$IMAGE_TAG"
+            actual=$(oras resolve --registry-config "$config" "$ref")
+            [[ "$actual" == "$digest" ]] || { echo "::error::GHCR digest changed for $ref"; exit 1; }
+          done
 
       # Stable tags run workflow-owned infrastructure. Commit build legs leave the
       # callback to the separately approved deploy job after this matrix succeeds.
@@ -723,6 +783,7 @@ jobs:
           STAGE: ${{ inputs.stage }}
           COMPONENTS: ${{ matrix.component == 'release' && inputs.components || matrix.component }}
           API_ONLY: ${{ inputs.components == 'api' }}
+          RUNNER_VERSION: ${{ inputs.runner_version }}
           GHCR_REPOSITORY: ${{ github.repository }}
         run: |
           set -Eeuo pipefail
@@ -753,10 +814,7 @@ jobs:
           case "$COMPONENTS" in
             *runner*)
               if [ -n "$VERSION" ]; then
-                # Nothing to do here. `stack/runner-binary.ts` addresses the
-                # GitHub Release asset directly, and `resolve` already proved it
-                # is attached.
-                echo "$VERSION installs the Runner pinned by its release candidate from GHCR"
+                echo "Install Runner ${RUNNER_VERSION:-$VERSION} by digest from GHCR"
               else
                 # `--check` reads the same answer the build itself would, without
                 # the checkout and the compile behind it. `--tag "$SHA"` because
@@ -827,6 +885,7 @@ jobs:
           stage: ${{ inputs.stage }}
           sha: ${{ needs.resolve.outputs.sha }}
           version: ${{ needs.resolve.outputs.version }}
+          runner-version: ${{ inputs.runner_version }}
           image-tag: ${{ needs.resolve.outputs.image_tag }}
           registry-digests: ${{ needs.resolve.outputs.registry_digests }}
           line: ${{ needs.resolve.outputs.line }}

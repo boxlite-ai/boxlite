@@ -1,6 +1,6 @@
 ## TL;DR
 
-Merge the version PR to build a draft release, test its files on dev and publish the verified version.
+Use the version PR for a full product release or choose [publish-api](#publish-api) to test and promote API changes with the production Runner.
 
 ## Release runbook
 
@@ -35,7 +35,7 @@ After checking the tag, its commit on main and the Cargo workspace version, `mbu
 
 Configure the package trusted publisher for PyPI and each npm package with `mbuild-release.yml` as the workflow filename. The prod GitHub Environment needs required reviewers.
 
-### What runs
+### What runs in a full release
 
 | Stage | Outputs and checks |
 | --- | --- |
@@ -91,6 +91,42 @@ gh workflow run mdeploy-all.yml --ref main -f stage=prod -f ref=v0.17.4 \
 
 An apply requires a separate run with `apply=true` and a separate approval for `deploy prod · v0.17.4 · api`.
 Recheck the release digest, workflow commit and prepared configuration against the preview.
+
+### Publish API
+
+In **mbuild-release**, select `main`, choose `command=publish-api`, and enter an existing stable tag whose commit is on main and matches its Cargo workspace version.
+Leave `source-ref` blank and `build-only` unchecked.
+The automatic version PR workflow still selects `publish` and requests both production components.
+
+For example, if the API tag is `v0.17.4` and production reports Runner `0.17.3`, the run follows this path.
+
+```text
+Check Runner v0.17.3 and Linux clients → build missing v0.17.4 service images in GHCR
+  → dev approval → API v0.17.4 + Runner v0.17.3 → cloud E2E using v0.17.3 clients
+  → prod approval → recheck the pair → update API v0.17.4 and retain the installed Runner
+```
+
+The command skips tag creation, GitHub drafts and releases, package publication, and Runner, CLI and SDK builds.
+Cloud E2E compiles its test drivers against the selected SDK sources.
+On GCP, the production API deployment includes the bundled Console, App Worker and pending API migrations.
+
+#### Prerequisites and failure handling
+
+1. Set the repository variable `PROD_BACKOFFICE_ADMIN_API_URL` to the production HTTPS admin base including `/api/admin`.
+   The preflight job runs before Environment approval. It sends a GitHub OIDC bearer with audience `urn:boxlite:backoffice:prod:runner-version` to `GET /v1/release/runner-version` below that base.
+2. The service must verify the main `mbuild-release.yml` caller, including its local `mdeploy-all.yml` job, and return a single recent production version.
+   A valid response looks like `{"stage":"prod","runnerVersion":"0.17.3"}`. Missing, mixed or stale production evidence must fail the lookup.
+3. Preflight verifies the public Runner release manifest, tag commit, GHCR archive and uploaded Linux x64 clients.
+   These comprise the CLI, C SDK, CPython 3.12 wheel and both Node tarballs. E2E verifies downloaded bytes against their recorded SHA-256 digests.
+4. The reusable deployment workflow accepts `runner_version` only on the release call from main.
+   Both sides require stable tags and matching GHCR digests. Deployment never builds missing artifacts.
+5. Dev must pass cloud E2E for this exact pair. A waiver cannot authorize promotion.
+   After production approval, the workflow checks the production version and release digests again.
+6. Before E2E and before the scoped production apply, GCP must report the pinned Runner policy revision compliant on every host.
+   Reports over 90 minutes old or policies with different archive or manifest digests block promotion, including same-version replacements.
+
+If the Runner changes, start a fresh run for the new pair. If a host is ahead, reconcile the fleet separately.
+This path never requests a forced downgrade.
 
 ### Prepare the environment for preview or apply
 

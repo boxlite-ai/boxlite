@@ -22,6 +22,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
+import { registrySetup, runnerDigestFile, type ReleaseRunner } from '../stack/runner-registry.ts'
 import { ON_HOST } from '../stack/runner-upgrade.ts'
 
 /** ~5 min at 10s apart, which covers an agent registering on a fresh instance. */
@@ -238,9 +239,28 @@ const upgradeOverSsm = ({
   return 0
 }
 
+// Version labels can survive a same-version republish. Check the pins the live policy actually verifies.
+function pinnedBinaryPolicy(run: RunCommand, project: string, zone: string, name: string, revision: string, release: ReleaseRunner) {
+  const result = run('gcloud', ['compute', 'os-config', 'os-policy-assignments', 'describe', name,
+    `--project=${project}`, `--location=${zone}`, '--format=json'])
+  if (!result.ok) throw new Error(`Cannot read the live Runner policy for ${name}`)
+  const policy = JSON.parse(result.stdout)
+  const binaries = policy.osPolicies?.filter(({ id }: { id: string }) =>
+    id === ENROLLED_RUNNER_POLICY || id === 'runner-binary')
+  const binary = binaries?.length === 1 && binaries[0]
+  const swaps = binary?.resourceGroups?.flatMap((group: { resources: unknown[] }) => group.resources)
+    .filter(({ id }: { id: string }) => id === 'swap-binary')
+  const script = swaps?.length === 1 && swaps[0].exec?.validate?.script
+  if (!release.pins || policy.revisionId !== revision || typeof script !== 'string' ||
+      !script.includes(registrySetup(release)) || !script.includes(runnerDigestFile)) {
+    throw new Error(`Live Runner policy ${name} does not verify the selected ${release.tag} digests`)
+  }
+  return binary.id as string
+}
+
 /** Wait for every member of one Pulumi-published assignment before advancing the fleet. */
 export const waitForPolicyCompliance = ({
-  targets, identity, project, zone, assignment, osPolicies, revision,
+  targets, identity, project, zone, assignment, osPolicies, revision, release,
   deadlineSeconds = 900, run, sleep, log,
 }: {
   targets: string[]
@@ -250,6 +270,7 @@ export const waitForPolicyCompliance = ({
   assignment: string
   osPolicies: { id: string }[] | 'binary'
   revision: string
+  release?: ReleaseRunner
   deadlineSeconds?: number
   run: RunCommand
   sleep: (seconds: number) => void
@@ -262,6 +283,7 @@ export const waitForPolicyCompliance = ({
    * revision yet. Missing, stale or non-compliant reports must not allow the
    * next batch to start; give reports time to catch up before failing.
    */
+  const pinnedPolicy = release && pinnedBinaryPolicy(run, project, zone, assignment, revision, release)
   const remaining = new Set(targets)
   for (let waited = 0; waited < deadlineSeconds; waited += 30) {
     for (const host of remaining) {
@@ -278,11 +300,14 @@ export const waitForPolicyCompliance = ({
       ])
       if (reported.ok) {
         const report = JSON.parse(reported.stdout)
+        const age = Date.now() - Date.parse(report.updateTime)
         if (
           report.osPolicyAssignment?.endsWith(`/${assignment}@${revision}`) &&
+          (!pinnedPolicy || (age >= 0 && age <= 90 * 60_000)) &&
           (osPolicies === 'binary'
             ? report.osPolicyCompliances?.some((item: any) =>
-                [ENROLLED_RUNNER_POLICY, 'runner-binary'].includes(item.osPolicyId) && item.complianceState === 'COMPLIANT')
+                (pinnedPolicy ? item.osPolicyId === pinnedPolicy : [ENROLLED_RUNNER_POLICY, 'runner-binary'].includes(item.osPolicyId)) &&
+                item.complianceState === 'COMPLIANT')
             : osPolicies.every(expected => report.osPolicyCompliances?.some(
                 (item: any) => item.osPolicyId === expected.id && item.complianceState === 'COMPLIANT',
               )))

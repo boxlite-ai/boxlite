@@ -162,7 +162,7 @@ test('review history paginates both connections and refuses partial or denied re
 })
 
 test('only release test steps tolerate failure and the protected review gates production', () => {
-  assert.equal(release.jobs.dev.with.allow_e2e_override, true)
+  assert.equal(release.jobs.dev.with.allow_e2e_override, "${{ needs.resolve.outputs.mode == 'release' }}")
   for (const definition of [rollout, e2e]) {
     assert.equal(definition.on.workflow_call.inputs.allow_e2e_override.default, false)
     assert.equal(definition.on.workflow_dispatch.inputs.allow_e2e_override, undefined)

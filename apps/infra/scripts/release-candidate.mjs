@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const digestPattern = /^sha256:[a-f0-9]{64}$/
+const stableTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const assetName = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,200}$/
 const metadata = 'release-candidate.json'
 const raw = 'staged'
@@ -34,7 +35,7 @@ function api(path) {
   return JSON.parse(gh('api', 'repos/' + process.env.GITHUB_REPOSITORY + '/' + path))
 }
 async function tagIdentity(tag, sha) {
-  assert.match(tag, /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)
+  assert.match(tag, stableTag)
   assert.match(sha, /^[a-f0-9]{40}$/)
   assert.equal(api('commits/refs%2Ftags%2F' + tag).sha, sha, 'Release tag moved')
 }
@@ -99,6 +100,39 @@ export function linuxClients(tag) {
   }
 }
 
+// A published Runner supplies both the host binary and the Linux clients for dev acceptance.
+export async function publishedRunner(tag) {
+  assert.match(tag, stableTag)
+  const release = api('releases/tags/' + tag)
+  assert.ok(release.tag_name === tag && release.draft === false && release.prerelease === false,
+    'Expected a published stable Runner release')
+  const assets = new Map(releaseAssets(release.id).map(asset => [asset.name, asset]))
+  function uploaded(name) {
+    const asset = assets.get(name)
+    assert.ok(asset?.state === 'uploaded' && Number.isSafeInteger(asset.size) && asset.size > 0 &&
+      typeof asset.digest === 'string' && digestPattern.test(asset.digest),
+      'Missing or incomplete release asset: ' + name)
+    return asset
+  }
+  const record = uploaded(metadata)
+  const data = gh('api', '-H', 'Accept: application/octet-stream',
+    'repos/' + process.env.GITHUB_REPOSITORY + '/releases/assets/' + numberId(record.id))
+  assert.equal('sha256:' + createHash('sha256').update(data).digest('hex'), record.digest, 'Release manifest changed')
+  const candidate = JSON.parse(data)
+  assert.equal(candidate.tag, tag)
+  await tagIdentity(tag, candidate.sha)
+  const { manifest, archive } = candidate.runner
+  assert.match(manifest, digestPattern)
+  const checkedDigest = name => {
+    const { digest } = uploaded(name)
+    assert.equal(digest, candidate.assets[name]?.digest, 'Release digest mismatch: ' + name)
+    return digest
+  }
+  assert.equal(archive, checkedDigest('boxlite-runner-' + tag + '-linux-amd64.tar.gz'))
+  const clients = Object.fromEntries(Object.values(linuxClients(tag)).flat().map(name => [name, checkedDigest(name)]))
+  return { tag, sha: candidate.sha, manifest, archive, clients }
+}
+
 // A run can be retried with a mix of reused and rebuilt jobs. Compare the actual
 // accepted client bytes and deployment pins before certifying the complete distribution.
 export function verifyAcceptedDistribution(candidate, acceptance, pins) {
@@ -119,21 +153,23 @@ function clientArtifactIds(tag) {
 }
 
 async function prepareClients(candidate, directory) {
-  const files = linuxClients(candidate.tag)
+  const published = candidate.runner.tag
+  const files = linuxClients(published || candidate.tag)
   const clients = {}
-  for (const [group, names] of Object.entries(files)) {
-    const source = join(directory, group)
-    verifyOrigin(
-      await readJson(join(source, 'producer.json')),
-      candidate.sha,
-      candidate.run,
-      numberId(process.env.GITHUB_RUN_ATTEMPT),
-    )
-    for (const name of names) {
-      await copyFile(join(source, name), join(bundle, name))
-      clients[name] = await fileDigest(join(bundle, name))
+  if (published) {
+    await tagIdentity(candidate.tag, candidate.sha)
+    await tagIdentity(published, candidate.runner.sha)
+    const patterns = Object.values(files).flat().flatMap(name => ['--pattern', name])
+    gh('release', 'download', published, '--repo', process.env.GITHUB_REPOSITORY, ...patterns, '--dir', bundle)
+  } else {
+    for (const [group, names] of Object.entries(files)) {
+      const source = join(directory, group)
+      verifyOrigin(await readJson(join(source, 'producer.json')), candidate.sha, candidate.run, numberId(process.env.GITHUB_RUN_ATTEMPT))
+      for (const name of names) await copyFile(join(source, name), join(bundle, name))
     }
   }
+  for (const name of Object.values(files).flat()) clients[name] = await fileDigest(join(bundle, name))
+  if (published) assert.deepEqual(clients, candidate.runner.clients, 'Published clients differ from preflight')
   const [cli] = files['cli-linux-x64-gnu']
   await writeFile(join(bundle, cli + '.sha256'), clients[cli].slice(7) + '  ' + cli + '\n')
   await writeFile(join(bundle, 'tested-clients.json'), JSON.stringify(clients))
@@ -194,6 +230,12 @@ async function stage(mode, component) {
       images[image] = entry.digest
     }
     const runner = await readJson(join(await origin('ghcr-runner'), 'runner.json'))
+    if (deploymentOnly && process.env.RUNNER_VERSION) {
+      assert.ok(images.api && !images.runner, 'Expected API service images without a Runner image')
+      assert.deepEqual(runner, await publishedRunner(process.env.RUNNER_VERSION), 'Runner release changed after preflight')
+    } else {
+      assert.equal(runner.tag, undefined, 'Unexpected independent Runner release')
+    }
     assert.match(runner.manifest, digestPattern)
     assert.match(runner.archive, digestPattern)
     if (!deploymentOnly) assert.equal(runner.archive, assets['boxlite-runner-' + tag + '-linux-amd64.tar.gz'].digest)

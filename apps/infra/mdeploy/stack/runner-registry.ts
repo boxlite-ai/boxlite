@@ -17,7 +17,9 @@ export function releaseRunner(version: string, metadata?: string): ReleaseRunner
   const tag = 'v' + version
   if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('Invalid Runner release version')
   if (metadata === undefined) return { tag }
-  const { tag: recorded, sha, runner } = JSON.parse(metadata)
+  const candidate = JSON.parse(metadata)
+  const { runner } = candidate
+  const { tag: recorded, sha } = runner?.tag !== undefined || runner?.sha !== undefined ? runner : candidate
   if (
     recorded !== tag ||
     typeof sha !== 'string' ||

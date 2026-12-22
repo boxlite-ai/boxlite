@@ -592,6 +592,39 @@ test('API updates require a consistent installed Runner across all fleet zones',
   }
 })
 
+test('scoped API promotion verifies the released fleet before Pulumi writes', async () => {
+  const runner = { ...runnerPins, tag: 'v1.2.3', sha: 'a'.repeat(40) }
+  const pins = { tag: 'v1.2.4', sha: 'b'.repeat(40), images: allImages, runner }
+  const events: string[] = []
+  const apply = (version: string, revision: string) => pulumiDeploy({
+    components: 'api', intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' }, log() {},
+    stageEnvironment: { RUNNERS: '1', PULUMI_CONFIG_PASSPHRASE: 'test',
+      BOXLITE_RELEASE_DIGESTS: JSON.stringify({ ...pins, runner: { ...runner, tag: version } }) },
+    waitForCompliance: request => {
+      assert.deepEqual(request.release, { tag: runner.tag, pins: { ...runnerPins, sha: runner.sha } })
+      assert.equal(request.targets.length, 1)
+      events.push('verified')
+      return 0
+    },
+    lookupPolicyRevision: () => revision,
+    programWith: ({ installedRunner }) => async () => {
+      assert.deepEqual(installedRunner, { kind: 'release', version: '1.2.3' })
+      events.push('apply')
+      return {}
+    },
+    createStackWith: async ({ program }) => ({
+      exportStack: async () => ({ deployment: { resources: [...apiState(), ...runnerState(1)] } }),
+      info: async () => undefined, setAllConfig: async () => { events.push('config') },
+      up: program, preview: program, destroy: program, refresh: program,
+    }),
+  })
+  await assert.rejects(apply('v1.2.4', 'fixture-revision'), /Invalid release candidate pins/)
+  await assert.rejects(apply(runner.tag, 'changed'), /live OS Config revision/)
+  assert.deepEqual(events, ['verified'])
+  assert.equal(await apply(runner.tag, 'fixture-revision'), 0)
+  assert.deepEqual(events, ['verified', 'verified', 'config', 'apply'])
+})
+
 test('AWS adapter refuses a scoped request before identity resolution or SST spawn', async () => {
   const target = awsTarget({
     config,

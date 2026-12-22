@@ -9,6 +9,7 @@ import test from 'node:test'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 import { selectRelease } from './release-selection.mjs'
+import './tests/publish-api.mjs'
 
 const readWorkflow = (name) =>
   load(readFileSync(new URL('../../../.github/workflows/' + name + '.yml', import.meta.url), 'utf8'))
@@ -590,7 +591,7 @@ test('component repairs snapshot the public Release and package publishers stay 
 
 test('completed builds unlock dev and dev acceptance independently unlocks prod and publication', () => {
   const jobs = release.jobs
-  assert.deepEqual(jobs.dev.needs, ['resolve', 'publish', 'publish-runner', 'build-runtime', 'build-c', 'build-wheels', 'build-node'], 'dev requires all client and registry producers')
+  assert.deepEqual(jobs.dev.needs, ['resolve', 'api-preflight', 'publish', 'publish-runner', 'build-runtime', 'build-c', 'build-wheels', 'build-node'], 'dev requires all client and registry producers')
   assert.equal(jobs.check, undefined)
   const prepare = rollout.jobs.resolve
   const validate = prepare.steps.findIndex((step) => step.run?.includes('release-candidate.mjs deployment'))
@@ -613,7 +614,7 @@ test('completed builds unlock dev and dev acceptance independently unlocks prod 
   }
   assert.equal(jobs.dev.with.release_images, '$' + '{{ needs.resolve.outputs.artifacts }}')
   assert.equal(prepare.steps[validate].env.IMAGES, '$' + '{{ inputs.release_images }}')
-  assert.deepEqual(jobs.prod.needs, ['resolve', 'dev', 'e2e-override', 'verify'])
+  assert.deepEqual(jobs.prod.needs, ['resolve', 'api-preflight', 'dev', 'e2e-override', 'verify'])
   assert.ok(jobs.attach.needs.includes('verify'))
   assert.ok(jobs.report.needs.includes('verify'))
   assert.ok(jobs.attach.needs.includes('dev'))
@@ -926,7 +927,7 @@ test('Linux, other platforms and image lookup start from independent release lan
     assert.ok(ancestors('build-' + component + '-other').has('reuse-other'))
     assert.ok(!ancestors('build-' + component + '-other').has('reuse'))
   }
-  assert.deepEqual([...ancestors('publish')], ['resolve'])
+  assert.deepEqual([...ancestors('publish')], ['resolve', 'api-preflight'])
   assert.ok(!ancestors('dev').has('reuse-other'))
   const testJob = readWorkflow('build-node').jobs.test
   assert.equal(evaluate(testJob.if.replace('!cancelled()', 'true'), { needs: { config: { result: 'success', outputs: { 'build-platforms': '[]' } },

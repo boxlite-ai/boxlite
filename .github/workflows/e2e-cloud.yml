@@ -320,7 +320,7 @@ jobs:
           tag: ${{ inputs.tag }}
           sha: ${{ inputs.release_sha }}
 
-      - name: Locate this run's Linux client artifacts
+      - name: Select published Runner clients or this run's Linux artifacts
         if: inputs.candidate_id
         id: clients
         env:
@@ -329,11 +329,17 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          manifest="$RELEASE_ASSET_DIR/release-candidate.json"
+          if jq -e '.runner.tag' "$manifest" >/dev/null; then
+            jq -er '.runner | select((.tag | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) and (.sha | test("^[a-f0-9]{40}$"))) |
+              "tag=\(.tag)", "sha=\(.sha)"' "$manifest" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           ids=$(node apps/infra/scripts/release-candidate.mjs client-ids)
           echo "ids=$ids" >> "$GITHUB_OUTPUT"
 
       - name: Download only the Linux client artifacts
-        if: inputs.candidate_id
+        if: steps.clients.outputs.ids
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ steps.clients.outputs.ids }}
@@ -342,6 +348,7 @@ jobs:
       - name: Verify and stage Linux acceptance clients
         if: inputs.candidate_id
         env:
+          GH_TOKEN: ${{ github.token }}
           CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ inputs.release_sha }}
@@ -359,7 +366,8 @@ jobs:
         if: inputs.deployment_attempt || (inputs.tag && (inputs.stage || 'dev') == 'dev')
         env:
           DEPLOYMENT_ATTEMPT: ${{ inputs.deployment_attempt }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TAG: ${{ steps.clients.outputs.tag || inputs.tag }}
+          RELEASE_SHA: ${{ steps.clients.outputs.sha || inputs.release_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
