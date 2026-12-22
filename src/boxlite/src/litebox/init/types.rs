@@ -881,6 +881,10 @@ impl CleanupGuard {
         self.checkpoint_restore_spawned = true;
     }
 
+    pub(crate) fn is_checkpoint_restore_spawned(&self) -> bool {
+        self.checkpoint_restore_spawned
+    }
+
     /// Register the owning box's cached state so cleanup can sync `Failed` after DB save.
     pub fn set_box_state(
         &mut self,

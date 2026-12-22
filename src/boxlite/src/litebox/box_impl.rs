@@ -1846,6 +1846,9 @@ impl BoxImpl {
                 )));
             }
             let mut next_state = state.clone();
+            if !adopting_running && built.is_restoring_checkpoint() {
+                next_state.pending_memory_restore = false;
+            }
             next_state.set_pid(Some(pid));
             next_state.set_status(BoxStatus::Running);
             next_state.error_reason = None;
@@ -2901,6 +2904,21 @@ mod tests {
         ChildGuard,
         TempDir,
     ) {
+        commit_test_box_with_restore(status, detach, health_check, guest_session, false)
+    }
+
+    fn commit_test_box_with_restore(
+        status: BoxStatus,
+        detach: bool,
+        health_check: bool,
+        guest_session: GuestSession,
+        restoring_checkpoint: bool,
+    ) -> (
+        Arc<BoxImpl>,
+        crate::litebox::init::BuiltBox,
+        ChildGuard,
+        TempDir,
+    ) {
         let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
         let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
             home_dir: temp_dir.path().to_path_buf(),
@@ -2934,6 +2952,7 @@ mod tests {
 
         let mut state = BoxState::new();
         state.status = status;
+        state.pending_memory_restore = restoring_checkpoint;
         if status == BoxStatus::Running {
             state.mark_started();
         }
@@ -2966,6 +2985,9 @@ mod tests {
         );
         if status == BoxStatus::Running {
             ctx.guard.disarm();
+        }
+        if restoring_checkpoint {
+            ctx.guard.mark_checkpoint_restore_spawned();
         }
         ctx.guard.set_box_state(Arc::clone(&box_impl.state));
         ctx.guard.set_vm(vm);
@@ -3126,6 +3148,48 @@ mod tests {
             .expect("query box")
             .expect("box record exists");
         assert_eq!(persisted.status, BoxStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn commit_built_box_clears_pending_memory_restore_for_checkpoint_restore() {
+        let (box_impl, built, mut shim, _temp_dir) = commit_test_box_with_restore(
+            BoxStatus::Configured,
+            true,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
+            true,
+        );
+        let pid = shim.0.id();
+        box_impl
+            .runtime
+            .box_manager
+            .consume_memory_restore(box_impl.id(), pid)
+            .expect("consume restore latch");
+        let durable = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .expect("query box");
+        assert!(!durable.pending_memory_restore);
+        assert_eq!(durable.pid, Some(pid));
+        assert!(built.is_restoring_checkpoint());
+        assert!(box_impl.state.read().pending_memory_restore);
+
+        let (_live_state, started, _op_lock) = box_impl
+            .commit_built_box(built, false, true)
+            .await
+            .expect("commit succeeds");
+        assert!(started);
+        assert_shim_untouched(&mut shim);
+        assert!(!box_impl.state.read().pending_memory_restore);
+        let (_, persisted) = box_impl
+            .runtime
+            .box_manager
+            .box_by_id(box_impl.id())
+            .expect("query box")
+            .expect("box record exists");
+        assert_eq!(persisted.status, BoxStatus::Running);
+        assert!(!persisted.pending_memory_restore);
     }
 
     // Regression test for the silent-orphan bug in stop().

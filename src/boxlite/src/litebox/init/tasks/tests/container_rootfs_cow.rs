@@ -665,3 +665,57 @@ fn dropping_staged_cow_disk_leaves_existing_disk_untouched_and_cleans_temp() {
         ]
     );
 }
+
+#[test]
+fn staged_cow_disk_publish_replaces_target_and_cleans_temp() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_raw = dir.path().join("base.ext4");
+    std::fs::write(&base_raw, vec![0u8; 64 * 1024]).unwrap();
+    let base = base_raw.canonicalize().unwrap();
+
+    let layout = BoxFilesystemLayout::new(
+        dir.path().join("box"),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    );
+    let disks_dir = layout.disk_path().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&disks_dir).unwrap();
+    std::fs::write(layout.disk_path(), b"stale-disk").unwrap();
+
+    let prep = ContainerRootfsPrepResult::DiskImage {
+        base_disk_path: base.clone(),
+        disk_size: 64 * 1024,
+    };
+    let staged = super::stage_cow_disk(&prep, &layout, None).unwrap();
+    let temp_path = staged.temp_disk.path().to_path_buf();
+    assert!(temp_path.exists());
+
+    let published = staged.publish().unwrap();
+    assert_eq!(published.path(), layout.disk_path());
+    assert_eq!(published.format(), DiskFormat::Qcow2);
+    assert!(layout.disk_path().exists());
+    assert!(!temp_path.exists());
+    assert_eq!(
+        read_backing_file_path(&layout.disk_path())
+            .unwrap()
+            .as_deref(),
+        Some(base.to_str().unwrap())
+    );
+    let _ = published.leak();
+
+    let entries: Vec<_> = std::fs::read_dir(&disks_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            layout
+                .disk_path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ]
+    );
+}

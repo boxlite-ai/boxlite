@@ -546,3 +546,53 @@ fn failed_box_prepare_context_rejects_unverified_live_pid_without_shim_pid_file(
     let after = runtime.box_manager.update_box(&id).unwrap();
     assert_eq!((after.status, after.pid), (state.status, state.pid));
 }
+
+#[tokio::test]
+async fn checkpoint_vmm_spawn_rejects_secrets_before_ca_or_latch() {
+    use crate::pipeline::PipelineTask;
+    use crate::runtime::options::Secret;
+    use std::collections::BTreeMap;
+
+    let home = tempfile::tempdir().unwrap();
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().join("runtime"),
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut config, layout) = setup_restore_box(&runtime, crate::vmm::VmmKind::Native);
+    config.options.secrets.push(Secret {
+        name: "api_key".into(),
+        hosts: vec!["api.example.com".into()],
+        placeholder: "<BOXLITE_SECRET:api_key>".into(),
+        value: "sk-test".into(),
+        headers: Some(BTreeMap::from([(
+            "Authorization".into(),
+            "Bearer {value}".into(),
+        )])),
+    });
+    let id = config.id.clone();
+
+    let mut ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+    ctx.layout = Some(layout.clone());
+    ctx.checkpoint_restore = true;
+    ctx.guard.disarm();
+    let ctx = Arc::new(tokio::sync::Mutex::new(ctx));
+
+    let err = Box::new(VmmSpawnTask)
+        .run(ctx)
+        .await
+        .expect_err("checkpoint restore with secrets must be rejected");
+    assert!(
+        matches!(&err, BoxliteError::Unsupported(msg) if msg == "full memory checkpoint restore is not supported for boxes with secrets"),
+        "unexpected error: {err:?}"
+    );
+    assert!(!layout.ca_dir().join("cert.pem").exists());
+    assert!(!layout.ca_dir().join("key.pem").exists());
+
+    let after = runtime.box_manager.update_box(&id).unwrap();
+    assert!(
+        after.pending_memory_restore,
+        "rejecting secrets before launch must not consume pending_memory_restore"
+    );
+    assert_eq!(after.pid, None);
+}

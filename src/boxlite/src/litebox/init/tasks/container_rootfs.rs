@@ -287,6 +287,15 @@ struct StagedCowDisk {
 impl StagedCowDisk {
     fn publish(self) -> BoxliteResult<Disk> {
         let temp_path = self.temp_disk.path().to_path_buf();
+        std::fs::File::open(&temp_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| {
+                BoxliteError::Storage(format!(
+                    "Failed to sync staged COW disk {}: {}",
+                    temp_path.display(),
+                    e
+                ))
+            })?;
         std::fs::rename(&temp_path, &self.cow_disk_path).map_err(|e| {
             BoxliteError::Storage(format!(
                 "Failed to replace COW disk {} from {}: {}",
@@ -298,6 +307,17 @@ impl StagedCowDisk {
 
         // Keep the COW disk across box restarts; delete it only when the box is removed.
         let _ = self.temp_disk.leak(); // Already moved to cow_disk_path
+        if let Some(parent) = self.cow_disk_path.parent() {
+            std::fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| {
+                    BoxliteError::Storage(format!(
+                        "Failed to sync COW disk directory {}: {}",
+                        parent.display(),
+                        e
+                    ))
+                })?;
+        }
         let disk = Disk::new(self.cow_disk_path.clone(), DiskFormat::Qcow2, true); // persistent=true
 
         tracing::info!(
