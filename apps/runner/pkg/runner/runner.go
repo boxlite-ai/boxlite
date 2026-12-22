@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/boxlite-ai/runner/internal/diskload"
 	"github.com/boxlite-ai/runner/internal/metrics"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/models"
@@ -21,6 +22,8 @@ type RunnerInstanceConfig struct {
 	Boxlite          *blclient.Client
 	MetricsCollector *metrics.Collector
 	BoxService       *services.BoxService
+	// DiskLoad receives a trigger on every HTTP box create for benchmark runs.
+	DiskLoad *diskload.Load
 }
 
 type Runner struct {
@@ -28,6 +31,7 @@ type Runner struct {
 	Boxlite          *blclient.Client
 	MetricsCollector *metrics.Collector
 	BoxService       *services.BoxService
+	DiskLoad         *diskload.Load
 }
 
 var runner *Runner
@@ -52,6 +56,7 @@ func GetInstance(config *RunnerInstanceConfig) (*Runner, error) {
 			Boxlite:          config.Boxlite,
 			BoxService:       config.BoxService,
 			MetricsCollector: config.MetricsCollector,
+			DiskLoad:         config.DiskLoad,
 		}
 	}
 

@@ -1290,6 +1290,50 @@ the device, so statfs comparison would fire resize2fs every round.
 `RUNNER_DATA_DISK_DEVICE` overrides the device path for tests and local
 runs; infra never injects that key.
 
+### Data disk load burst on box create
+
+The runner starts a benchmark data disk burst whenever it receives a box
+create, through either the v2 `CREATE_BOX` job or `POST /boxes`.
+[`internal/diskload`](internal/diskload/diskload.go) keeps at most one burst
+in the process: a create that arrives while a burst runs starts nothing, and
+the create itself never waits for the burst.
+
+A burst creates `<BOXLITE_HOME_DIR>/tmp/diskload-<random>/burst`, which is on
+the data disk (`/var/lib/boxlite` on GCP), and preallocates it to 512 MiB
+with `fallocate`. For one second, thirty-two writers keep 256 KiB writes of
+`'x'` in flight, cycling through that region. 4 KiB is the floor, and GCP
+documents 256 KiB as the smallest I/O size that reaches a Hyperdisk's
+throughput ceiling (4 KiB only reaches its IOPS ceiling); thirty-two in
+flight hold 8 MiB against the device. On Linux the file is opened
+with `O_DIRECT`, so every write reaches the device before it returns: a
+buffered one-second burst would sit in the page cache and leave the disk idle.
+The writers overwrite blocks inside the file size because ext4 serializes
+extending direct writes on the exclusive inode lock, which would collapse the
+writers into a queue one deep. A filesystem without direct IO falls
+back to `O_SYNC`, and a disk too full for the region skips the preallocation
+and gets that slower burst. The goroutine then closes and removes the file
+and its directory. The runtime also empties `tmp` at startup, so a burst cut
+off by a crash leaves nothing behind. Hyperdisk limits are half-duplex, so
+the burst also takes the headroom the same data disk gives box reads.
+
+`RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC` (default `290`) caps the burst at that
+write throughput; below it the disk's own ceiling applies, so a 200 GiB
+Hyperdisk Balanced still saturates at its default limit. The writers share
+one budget and each charges its write after the fact, so a burst may exceed
+the target by up to one block per writer (8 MiB over the second). Zero or a
+negative value removes the cap and writes as fast as the disk accepts.
+
+Each burst ends with one log line carrying the measured throughput next to
+the target, so a run can check that the disk was saturated:
+
+```text
+event=runner.disk.load bytes=... durationMs=1000 mibPerSec=... targetMiBPerSec=290 blockSize=262144 writers=32
+```
+
+`mibPerSec` is `bytes / duration` in MiB/s; a value close to the smaller of
+the target and the disk's write ceiling means the burst saturated it for the
+whole second.
+
 ### v2 job poller + executor
 
 Only spawned when `BOXLITE_API_VERSION=2`. The poller

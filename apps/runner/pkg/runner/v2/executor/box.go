@@ -20,6 +20,7 @@ import (
 )
 
 func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, error) {
+	e.triggerDiskLoad()
 	prepareCtx, prepareSpan := otel.Tracer("runner").Start(ctx, "job.prepare",
 		trace.WithAttributes(attribute.String("box_id", job.GetResourceId())))
 	// Terminal status callbacks need only the job ID. Drop the wire payload on
@@ -64,6 +65,15 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 	return dto.StartBoxResponse{
 		DaemonVersion: daemonVersion,
 	}, nil
+}
+
+// triggerDiskLoad starts the benchmark data disk burst when one is configured.
+// The create never waits for it, and a burst already in progress absorbs the
+// trigger.
+func (e *Executor) triggerDiskLoad() {
+	if e.diskLoad != nil {
+		e.diskLoad.Trigger()
+	}
 }
 
 func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error) {

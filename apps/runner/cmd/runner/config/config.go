@@ -84,6 +84,9 @@ type Config struct {
 	// (default /dev/disk/by-id/google-boxlite-data). Test/local-only: prod
 	// never sets it.
 	DataDiskDevice string `envconfig:"RUNNER_DATA_DISK_DEVICE"`
+	// DiskLoadTargetMiBPerSec caps the benchmark data disk burst that every
+	// box create starts; zero or negative writes as fast as the disk accepts.
+	DiskLoadTargetMiBPerSec float64 `envconfig:"RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC" default:"290"`
 }
 
 var DEFAULT_API_PORT int = 8080
