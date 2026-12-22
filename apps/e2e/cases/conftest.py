@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sys
 import time
 import uuid
@@ -25,10 +26,11 @@ import pytest_asyncio
 import boxlite
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
+from box_cleanup import remove_box
 from e2e_auth import auth_context, credentials_path, load_profile
-from images import default_image
 from http_frames import UnexpectedTunnelEOF
-from path_verification import runner_journal_seek, runner_hits_for_box
+from images import default_image
+from path_verification import runner_hits_for_box, runner_journal_seek
 
 DEFAULT_IMAGE = default_image()
 
@@ -285,11 +287,10 @@ def image() -> str:
 async def box(rt, image):
     """Create a box per test, auto-removed on teardown."""
     b = await rt.create(boxlite.BoxOptions(image=image, auto_remove=True))
-    yield b
     try:
-        await rt.remove(b.id, force=True)
-    except Exception:
-        pass
+        yield b
+    finally:
+        await remove_box(rt, b.id)
 
 
 # ─── helpers shared across cases ────────────────────────────────────────────
@@ -361,3 +362,11 @@ async def wait_until_unlisted(
 
 def stdout_line_count(s: str) -> int:
     return len([ln for ln in s.splitlines() if ln])
+
+
+@pytest.fixture(scope="module")
+def cli():
+    binary = os.environ.get("BOXLITE_E2E_CLI", shutil.which("boxlite"))
+    if not binary or not Path(binary).is_file():
+        pytest.skip(f"boxlite CLI not found at {binary!r}")
+    return binary

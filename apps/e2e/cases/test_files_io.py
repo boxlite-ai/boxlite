@@ -196,3 +196,22 @@ async def test_copy_in_overwrite_false_rejects_conflict(rt, image):
             await rt.remove(b.id, force=True)
         except Exception:
             pass
+
+
+async def test_copy_in_follows_symlinks_only_when_requested(box, tmp_path):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "value").write_bytes(b"linked content")
+    (tree / "alias").symlink_to("value")
+    for follow, dest in ((False, "/workspace/keep"), (True, "/workspace/follow")):
+        await box.copy_in(
+            str(tree), dest, copy_options=boxlite.CopyOptions(follow_symlinks=follow),
+        )
+    probe = await box.exec("sh", ["-c", (
+        "test -L /workspace/keep/alias && "
+        "test ! -L /workspace/follow/alias && "
+        "cat /workspace/keep/alias /workspace/follow/alias"
+    )])
+    stdout, stderr = await drain(probe)
+    assert (await asyncio.wait_for(probe.wait(), 15)).exit_code == 0, stderr
+    assert stdout == "linked contentlinked content"

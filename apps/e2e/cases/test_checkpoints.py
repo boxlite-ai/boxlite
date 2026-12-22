@@ -14,6 +14,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
+from box_cleanup import remove_box
 from conftest import E2E_AUTO_DELETE_SECONDS, E2E_AUTO_STOP_SECONDS, drain
 from e2e_auth import request_json
 
@@ -37,32 +38,6 @@ async def wait_stopped(rt, key):
         await asyncio.wait_for(wait(), timeout=LIFECYCLE_TIMEOUT_SECONDS)
     except asyncio.TimeoutError as error:
         raise AssertionError(f"Box {key} did not stop within {LIFECYCLE_TIMEOUT_SECONDS}s") from error
-
-
-async def remove_box(rt, key):
-    async def remove():
-        info = await rt.get_info(key)
-        if info is None:
-            return
-        # Admission renames the Box; only its stable ID proves deletion finished.
-        box_id = info.id
-        while True:
-            try:
-                await rt.remove(box_id, force=True)
-                break
-            except boxlite.NotFoundError:
-                return
-            except boxlite.InvalidArgumentError as error:
-                if "state change in progress" not in str(error).lower():
-                    raise
-                await asyncio.sleep(0.2)
-        while await rt.get_info(box_id) is not None:
-            await asyncio.sleep(0.2)
-
-    try:
-        await asyncio.wait_for(remove(), timeout=LIFECYCLE_TIMEOUT_SECONDS)
-    except asyncio.TimeoutError as error:
-        raise AssertionError(f"Box {key} was not removed within {LIFECYCLE_TIMEOUT_SECONDS}s") from error
 
 
 async def ready_checkpoint(checkpoints, key):
@@ -100,9 +75,7 @@ async def checkpoint_resources(rt):
     # Removing the copy first also releases failed import-use records.
     for key in ["copy", "source"]:
         try:
-            await remove_box(rt, names[key])
-        except boxlite.NotFoundError:
-            pass
+            await remove_box(rt, names[key], timeout=LIFECYCLE_TIMEOUT_SECONDS)
         except Exception as error:
             failures.append(f"{names[key]}: {error}")
     try:
@@ -138,7 +111,10 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
         "mkdir -p /workspace; "
         "printf '%s' \"$CHECKPOINT_E2E\" > /workspace/checkpoint-e2e.txt; sync",
     )
-    checkpoint = await capture(rt, source, names["archive"])
+    checkpoint = await capture(
+        rt, source, names["archive"], options=boxlite.CheckpointOptions(kind="disk")
+    )
+    assert checkpoint.kind == "disk"
     # The immutable archive must retain the captured disk, not this later write.
     source = await rt.get(source.id)
     await source.start()
@@ -240,10 +216,10 @@ async def restore_elsewhere(rt, checkpoint_id, name, source_runner, marker):
     pytest.skip(f"Cross-Runner restore unverified: all five restores landed on source Runner {source_runner}")
 
 
-async def capture(rt, box, name):
+async def capture(rt, box, name, *, options=None):
     await box.stop()
     await wait_stopped(rt, box.id)
-    checkpoint = await rt.checkpoints.create(box.id, name)
+    checkpoint = await rt.checkpoints.create(box.id, name, options=options)
     return await ready_checkpoint(rt.checkpoints, checkpoint.id)
 
 
@@ -354,3 +330,26 @@ async def test_agent_box_migration(rt, kind):
         assert after["volumes"] == before["volumes"]
         assert (await shell(moved, f"cat {probe}")).strip() == marker
         await shell(moved, f"rm {probe} && sync")
+
+
+@pytest.mark.e2e
+async def test_checkpoint_inventory_tracks_archive(rt, image, checkpoint_resources):
+    names, owned = checkpoint_resources
+    owned.update(names.values())
+    source = await rt.create(boxlite.BoxOptions(image=image, auto_remove=False), name=names["source"])
+    await shell(source, "sync")
+    checkpoint = await capture(rt, source, names["archive"])
+    listed = [item for item in await rt.checkpoints.list() if item.id == checkpoint.id]
+    assert len(listed) == 1
+    assert listed[0].name == names["archive"]
+    assert listed[0].source_box_id == source.id
+    assert listed[0].state == "ready"
+    assert listed[0].size_bytes == checkpoint.size_bytes
+
+    await remove_box(rt, source.id)
+    retained = [item for item in await rt.checkpoints.list() if item.id == checkpoint.id]
+    assert len(retained) == 1
+    assert retained[0].name == names["archive"]
+    assert retained[0].state == "ready"
+    await rt.checkpoints.remove(checkpoint.id)
+    assert all(item.id != checkpoint.id for item in await rt.checkpoints.list())
