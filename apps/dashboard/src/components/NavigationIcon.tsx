@@ -60,7 +60,7 @@ function SelectedFace({ name }: { name: NavigationIconName }) {
   }
 }
 
-/** Sidebar-only selected variants; resource glyphs and their state colors are independent. */
+/** Navigation menu variants; resource glyphs and their state colors are independent. */
 export function NavigationIcon({
   name,
   selected,

@@ -7,6 +7,45 @@ From `apps/`, `npm run start:dev` starts the local console at
 `http://localhost:3000` and proxies `/api` to the dev control plane. An unset or
 empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
 
+## Finding and opening Boxes
+
+Cards show each Box’s name, state, image name and tag, age and available actions.
+Hover over the image or open List view to see the registry and namespace.
+
+From 768px, **List view** adds IDs, CPU and memory for comparison. Changing layouts keeps your search and page.
+
+Search by name prefix or paste an exact UUID. Typing `web` finds `web-api` and `web-worker` across pages.
+Search returns to page one and shows the matching total or a dash while the count is unavailable.
+
+| Goal | Action |
+| --- | --- |
+| Inspect a Box | Select its name to open the overview |
+| Work in a running Box | Choose **Terminal** to open a new tab |
+| Resume work | Choose **Start** or **Recover** when available |
+| Stop, checkpoint or delete a Box | Open its actions menu |
+| Recover from zero matches | Choose **Clear filter** |
+| Get setup help | Open **Quickstart** in the profile menu |
+
+A fresh organization count of zero opens Quickstart. A failed list request offers Retry and keeps search available.
+Paging appears for multiple pages and stays available when you choose a custom page size.
+
+Compare the [original inventory](review-assets/box-filters/before.png) with [cards](review-assets/box-filters/after.png), [list](review-assets/box-filters/list.png), [dark](review-assets/box-filters/dark.png) and [mobile](review-assets/box-filters/mobile.png) using synthetic data.
+
+## Dashboard quality checks
+
+Install Chromium once with `cd apps && yarn playwright-core install --no-shell chromium`.
+Run `make test:apps:dashboard:quality` from the repository root. Keep loopback port 4173 free.
+
+Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
+The production build uses a separate directory and excludes the mock worker.
+
+Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching on desktop and automated accessibility.
+[Dashboard Tests](../../.github/workflows/README.md#dashboard-browser-checks) also enforces Lighthouse budgets.
+
+Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
+
+These lab checks use a returning mock user. They cannot establish live authentication, API latency or complete accessibility.
+
 ## Create Box sizing
 
 New Box presents six named presets from 0.125 to 4 vCPU, retaining the existing
@@ -83,23 +122,17 @@ directly. Use `?appHosting=restricted` to try the early access request. With
 `VITE_MOCK_MULTIPLE_ORGANIZATIONS=true`, select **Research Collective** to try
 the request flow for an uninvited organization.
 
-App hosting uses the Console's shared resource headings, buttons and type scale.
-UI text uses Inter; code, URLs, paths and technical values use Commit Mono.
-Applications appear in a responsive card grid. Each card opens its detail page;
-the open-app and menu actions are independent. Screenshots use a neutral app
-BoxLite illustration until loaded, including when the preview request fails.
-App names identify applications; their platform address is assigned automatically
-using an environment identifier, not the app name. Mock addresses also use generated IDs.
-Detail actions use shared Console buttons, and secondary screens use keyboard-accessible
-segmented tabs. App detail spacing uses a single 16px rhythm between identity,
-primary navigation and content; tab wrappers add no extra vertical margins. The early-access illustration follows the idea → code → hosted app flow in a
-4.8-second entrance sequence, then settles. Undeployed cards show an unassembled outline Box and draft window, distinct from the
-filled cloud-app illustration used when a deployed app has no screenshot.
-Card illustrations occupy the central 64% of the preview area, leaving a quiet
-margin around the artwork; actual screenshots fill the preview area.
-Card placeholders stay static;
-reduced-motion preferences disable the sequence. The early access page reuses the
-agent handoff logos to show compatible coding agents below the product description.
+App hosting uses shared resource headings, buttons and type sizes. Manrope falls back to Inter, with Commit Mono for technical values.
+
+Cards open the app detail page. Open-app and menu actions work independently. Platform addresses use generated environment identifiers, including in mock data.
+
+App detail pages use a 16px spacing rhythm and keyboard-accessible segmented tabs. Tab wrappers add no extra vertical margins.
+
+Undeployed apps show an outline Box and draft window. Deployed apps show a cloud illustration until screenshots load or if the request fails.
+Illustrations fill the central 64% of the preview, while screenshots fill the available area.
+
+The early access page illustrates idea → code → hosted app over 4.8 seconds and lists compatible coding agents.
+Reduced motion disables this entrance sequence. Card placeholders stay static.
 
 **Applet** appears immediately after CI in Applications. It uses the same OIDC session,
 organization switcher and resource permissions. Its management requests go to
@@ -291,7 +324,7 @@ Browser error reports keep standard error types, route templates and the identif
 The Console sends the [error format header](../api/README.md#relay-traffic) with the relay token, including after token refresh.
 Older tabs lack this header, so the upgraded relay discards their error batches.
 
-The sidebar uses fixed width classes because masking removes inline styles. Hover preview keeps the rail at 64px while the panel expands to 224px.
+Console navigation uses CSS classes for layout because replay masking removes inline styles. Only known destination labels opt into replay text.
 
 An organization switch, token loss, sign-out or disabling both features clears relay credentials and restores the first-party `/ingest` proxy.
 
@@ -400,9 +433,8 @@ requires server tunnel support and inbound access. Exiting SSH closes local
 forwarding but leaves the public tunnel declaration open; revoke it with
 `boxlite network tunnel BOX PORT --revoke` using the same context and organization.
 
-The MSW preview exercises the actual guide and sidebar state, not a local CLI,
-SSH server or live cloud handshake. Focused checks:
-`make test:apps:dashboard FILTER=SSH`.
+The MSW preview exercises guide and navigation state. Run `make test:apps:dashboard FILTER=SSH` for focused checks.
+A real CLI, SSH server or cloud handshake requires separate verification.
 
 ## Box overview and terminal
 
@@ -487,17 +519,17 @@ styles; raw buttons remain appropriate for tabs and custom choices. Use native
 links for route navigation.
 
 | Purpose                        | Variant / size            | Appearance                                |
-| ------------------------------ | ------------------------- | ----------------------------------------- |
-| Main create or submit action   | `primary` / default       | 36px high, monochrome fill                |
+| --- | --- | --- |
+| Main create or submit action | `primary` / default | Theme action fill, 36px by default |
 | Row action                     | `quiet` / `sm`            | 28px high, neutral hover                 |
 | Icon action or overflow menu   | `quiet` / `icon`          | 28px square; `icon-lg` is 40px for mobile |
 | Destructive row action         | `quiet-danger` / `sm` or `icon` | Red text/icon, subtle hover        |
 | Final destructive confirmation | `dangerSolid`             | Solid red                                 |
 
-Keep square corners and the shared sans-serif interface font. Secondary actions use neutral
-borders and surfaces; persistent open and selected states remain stronger than hover.
-Hover styles apply only to enabled controls. Keyboard focus uses a contrasting
-outline in both themes. Preserve larger mobile primary targets with `h-11 sm:h-9`.
+Use the shared sans-serif face and theme colors. Navigation controls and Box cards use rounded edges to group related actions.
+Hover styles apply only to enabled controls.
+
+Keyboard focus uses a contrasting outline in both themes. Keep mobile primary actions easy to reach.
 
 Import operation icons from `components/ui/icon`, whose aliases all use the
 bundled Lucide outline collection with a default 1.3px stroke. Give icon-only actions an `aria-label`, retain helpful
@@ -659,11 +691,9 @@ handoff; older APIs do not include the structured identity.
 
 ## Finding your way around
 
-Navigation is the sidebar plus the tables. There is one route per resource, and
-each resource's table is the place you act on it — filter, sort, select, and run
-per-row or bulk actions from there.
+Choose a resource from the sidebar or navigation menu, then search and act on the collection. Boxes offers a card grid and a comparison table.
 
-Search and actions belong to their resource tables. The console has no command
+Search and actions belong to their resource collections. The console has no command
 palette duplicating those controls.
 
 ## Wallet history
@@ -758,14 +788,12 @@ Search misses offer Clear filter. Loading and failed requests use distinct share
 Refresh failures preserve cached data and expose Retry.
 See [Resource request feedback](#resource-request-feedback) and [Contextual documentation links](#contextual-documentation-links).
 
-## Private registries belong to Images
+## Images and private registries
 
-Someone who needs a private image is already on the Images page, so the
-credentials that let a Box pull one are its second child destination.
-That is also how the API nests them (`/api/images/registries`). Each destination has its
-own route, `/dashboard/images` and `/dashboard/images/registries`, so a box's
-pull error can link straight to the second; the old `/dashboard/registries`
-redirects there. The static `registries` segment is routed before `:idOrRef`,
+Resources lists Images and Private registries separately. The catalog opens at `/dashboard/images`.
+Pull errors can link directly to the credentials page at `/dashboard/images/registries`.
+
+The alias `/dashboard/registries` redirects there. The static `registries` segment is routed before `:idOrRef`,
 as the API orders its routes, or it would read as an image named "registries".
 
 ## A list with no create says how its rows arrive
@@ -1149,23 +1177,22 @@ See the [customer-domain guide](../../docs/concepts/networking.md#bring-your-own
 Run `make test:apps:dashboard` for page/client tests and
 `make build:apps:dashboard` for the production build and type check.
 
-## Sidebar billing summary
+## Header billing summary
 
-The desktop sidebar shows one funding summary at the foot of the rail.
+On desktop, the billing shortcut opens Billing and shows funding details on focus or hover.
+From 1380px it also displays the remaining amount beside the icon.
 
-- Amount: remaining plan allowance while funded, otherwise the wallet balance. Subscription-only accounts do not see an empty wallet row.
-- Fallbacks: when allowance is exhausted and the wallet has funds, a short note explains the switch. Exhausted or canceled plans fall back to Wallet even when its balance is zero. Overdrawn wallets take priority.
-- Unsubscribed accounts: they show the actual wallet balance, including a new account with no funds. The summary does not infer separate promotional credit totals, remaining grant amounts, or a registration reward.
-- Progress: finite allowance usage uses the shared ASCII segmented bar without decorative brackets. Wallet-only accounts have no progress bar, because the balance has no fixed allowance denominator.
-- Navigation: the summary shares the existing owner-only billing queries and opens the existing Billing page. Compact navigation uses a billing icon with a balance tooltip.
-- Hidden states: missing billing configuration and non-owner membership hide the summary. Loading and failed requests do not display a fabricated zero balance. Wallet warnings reuse the Billing page's existing allowance and auto-reload rules.
+- Owners see plan allowance while funded. A null allowance displays Unlimited.
+- An exhausted or canceled plan falls back to the wallet. Overdrawn wallets take priority.
+- The tooltip includes the percentage used for a finite active allowance. Warnings distinguish depleted and overdrawn balances.
+- Missing billing configuration and non-owner membership hide the shortcut. Pending or failed requests never display a fabricated zero.
 
 The summary reads `GET /organization/:id/wallet` (`ongoingBalanceCents`,
 `automaticTopUp`) and `GET /organization/:id/plan` (`planName`, `status`,
-`includedQuotaCents`, `quotaRemainingCents`). An empty plan response means no
-subscription; a null allowance means unlimited. Both queries are scoped to the
-selected organization and owner membership. Previous-organization placeholder
-responses stay hidden until both current-organization reads finish.
+`includedQuotaCents`, `quotaRemainingCents`). An empty plan response indicates no subscription.
+
+Both queries require owner membership and use the selected organization.
+The shortcut hides placeholder balances until both current reads finish.
 
 Use `/dashboard/boxes?preview=new-user` for an unsubscribed new account with no wallet
 balance, card or Boxes, and an eligible plan trial. `?preview=new-user-unfunded` is the
@@ -1192,20 +1219,28 @@ In the local mock preview, use `?preview=balance-subscription` for subscription-
 `?preview=balance-wallet` for wallet-only, or `?preview=balance-wallet-fallback`
 for an exhausted plan with wallet funding. Use `?preview=balance-empty` for exhausted wallet and
 plan allowance, or `?preview=balance-error` for a failed wallet read. These fixtures
-and the sidebar require no backend changes or new endpoints.
+and the header use the existing endpoints.
 
 Run `make test:apps:dashboard FILTER=UsageCostCard` from the repository root to
 check pricing, missing rates, the date limit and owner access. Keep the component
 import with the other imports. Vitest runs `vi.hoisted` before loading the component
 so the mock factories can share the same query spies and role.
 
-## Neutral dark surfaces
+## Console surfaces
 
-Dark structural surfaces use zero-saturation gray: page background 4% lightness,
-card 7%, popover 9%, hover/accent 12% and borders 16%. Sidebar, input, code and
-scrollbar tokens follow the same neutral scale; brand and semantic status colors
-keep their hues. Use these tokens instead of blue-gray literal backgrounds.
-Light theme values are independent and unchanged by the dark palette.
+The [BoxLite homepage](https://boxlite.ai/) supplies the palette and the [day](https://boxlite.ai/home/range-light-1440.webp) and [night](https://boxlite.ai/home/range-dark-1440.webp) landscape assets.
+The console serves both images locally. Keep the light and dark HSL channels in `src/index.css` aligned with these colors.
+
+| Role | Light | Dark |
+| --- | --- | --- |
+| Page | `#ffffff` | `#081725` |
+| Panel | `#ffffff` | `#112739` |
+| Raised | `#eff7fa` | `#183145` |
+| Ink | `#0d3042` | `#f0f6fa` |
+| Action | `#005a77` | `#98e2fc` |
+| Divider | `#cddde5` | `#2c4457` |
+
+Status colors accompany text labels. Keep the search field and menu surfaces readable against the page.
 
 For opt-in empty mock fixtures, see the desktop review section below.
 
@@ -1239,13 +1274,22 @@ Reset the two `desktop-review-empty*` values to `'0'` and reload for normal fixt
 
 The shared resource module provides consumed empty-state, status, and filter primitives. Regression checks cover optional guidance, accessible status labels, empty/loading credit history, both money-history retry paths, volume filter recovery, clipboard failures and the exact-name deletion guard.
 
-Boxes use a cube and Images use stacked layers to distinguish instance from image. Resource lists use 24px thin-line icons from `components/ui/icon`; status stays in its own indicator. Quickstart environment logos and payment brands keep their brand assets. The compact image summary alongside the filter shows `Custom images used / limit · Total image size bytes`. Both metrics cover organization-owned images, excluding curated images. Total image size is the sum of declared ready-version sizes, not deduplicated physical storage or a billing measurement. Only the count changes color near its quota; per-image Size cells and limit guidance remain.
+Box rows pair a shaded cube with status text. Images use stacked layers. Quickstart and payment logos keep their brand assets.
+
+The image summary shows `Custom images used / limit · Total image size bytes` for organization-owned images, excluding curated images.
+Total size sums declared ready-version sizes and can differ from physical storage and billed usage.
+Only the count changes color near quota, and individual rows retain size and limit guidance.
 
 Box inbound state means the proxy tunnel gate, not organization scope: disabled rejects tunnel traffic; enabled applies the public/private tunnel policy. Private tunnels accept a valid access token or organization authentication. Do not describe disabled as organization-only. Detail switches reserve space for their expanded hit targets, and outbound values may wrap.
 
 Desktop visual comparisons and reproduction steps: [screenshot gallery](../../docs/contributing/investigations/assets/desktop-dashboard-review/README.md).
 
-Resource headers leave 24px before the next section. Desktop filters share a 380×36px field, 13px input text, solid border and explicit accessible name. Toolbars precede list headers by 14px; Images and Domains usage wraps only when needed. Private registries supports local host, prefix and username filtering with clear-filter recovery. Boxes shows total, running and stopped counts for fleets of at least ten Boxes, independently of list filters or pagination. Its overview has 24px gaps above and below.
+Most resource headers leave 24px before the next section. Standard desktop filters use a solid border, an accessible name and 13px text in a 36px field.
+
+Boxes uses a 42px search field with 20px of vertical padding on each side of the toolbar contents.
+From 768px, the field shares the row with layout buttons and grows to 360px wide.
+
+Other resource toolbars generally leave 14px. Usage on Images and Domains wraps as needed. Private registries supports local filtering by host, prefix and username, with a clear action.
 
 Billing pagers retain Previous on a failed later page with unknown totals. Cached Images refresh failures identify the retained rows as previously loaded data. Unknown invoice statuses preserve the upstream text. Create Box pricing and validation scroll inside the body while header and action footer remain visible.
 
@@ -1257,90 +1301,43 @@ An explicit logout remains manual across reloads and Back until authentication s
 Ordinary unauthenticated visits and expired-session recovery start hosted sign-in once;
 cancellation or failure leaves the same retryable entry screen.
 
-## Expandable left navigation
+## Console navigation
 
-Desktop navigation uses a 64px icon rail by default. Expand navigation reveals
-labels in a 224px sidebar; the choice is saved as `boxlite-navigation-expanded`
-in localStorage, with an in-memory fallback when storage is unavailable.
-Hover the compact logo for 350ms to preview the full sidebar as an overlay;
-content keeps its position. Moving into the menu keeps it open; leaving closes it
-after 150ms, unless a child has keyboard focus. Escape dismisses the preview and
-returns focus to the logo. The top Pin button keeps the preview expanded;
-clicking the logo also pins the expanded sidebar.
-Hover never changes the saved preference; touch uses the explicit click control.
-Boxes discloses All Boxes and Checkpoints. Images discloses Image library and Private
-registries. Child links use 14px thin-line icons, a shared inset and
-full-width selection; primary icons remain 18px. Navigation data accepts
-second-level children without adding speculative destinations. Entering a child route reveals its group; the active
-route remains highlighted when the whole sidebar collapses.
+The header stays mounted during route changes. At 1160px and above, a labeled sidebar groups the primary destinations.
+Smaller windows group them under **Open navigation menu**.
 
-Quickstart has no entry in the sidebar or the mobile menu. The Boxes page forwards an
-organization with no Boxes, running or stopped, to Quickstart, and the sidebar keeps
-Boxes current there.
+Choose **Hide sidebar** to make room for a table or editor. **Show sidebar** restores the same links.
 
-The desktop sidebar spans the viewport height (minus any announcement). Its logo
-shows the full wordmark when expanded and the icon when compact.
+| Destination | Contents |
+| --- | --- |
+| Boxes | Inventory and Quickstart for an empty organization |
+| Resources | Checkpoints, Images, Private registries, Volumes, Domains and Secrets |
+| Applications | CI and Applet |
+| Management | Billing, Organization when selected, and Audit with read permission |
 
-The right column contains a 64px header and route content; API Keys is separated from the
-account by 32px on desktop. Below 768px the header prioritizes organization context and the
-mobile menu.
+Choose a menu and use arrow keys to move between links. Escape closes the menu and returns focus to its trigger.
+The current destination keeps its route highlight, including on nested pages.
 
-Management is a primary disclosure after Applications, with Billing and Organization
-children. Clicking it in compact mode expands the sidebar and reveals the group;
-entering a management route opens the group, while manual collapse remains possible.
-Organization switching is in the header; theme and logout are in the account menu.
-The account avatar keeps a fixed 23px box and displays name/email initials while
-its image loads or after loading fails. Missing names and emails use the shared
-account icon. Images appear only after `load`; `error` removes the image without
-automatic retries. The avatar is keyed by OIDC issuer, subject and image URL, so
-identity or URL changes start fresh and late image events cannot affect another
-account. Avatar content is decorative; the profile-menu trigger retains its
-accessible name and keyboard behavior.
+API Keys has a header shortcut from 768px. Smaller screens include it in the compact menu.
+Open the profile menu for theme options, Quickstart, Docs, Discord, account switching and sign out.
 
-Links retain accessible names in compact mode and show right-side tooltips on
-hover/focus. The middle navigation scrolls on short screens; the footer pins the
-funding summary. Collapse sits beside the logo in pinned expansion; Pin occupies that position in
-hover preview. Both are hidden in the compact rail without a preview.
-Clicking the compact logo expands navigation without changing the route.
-Keyboard focus moves to the replacement toggle. Selected navigation uses a quiet neutral surface with icon feedback,
-distinct from transient hover.
+The decorative 28px avatar displays initials while loading and after failure. Missing name and email use a fallback icon.
+Issuer, subject and URL identify each image to keep late events isolated.
 
-Dashboard owns `--app-header-height`, `--app-banner-height` and
-`--app-content-height`. List/detail/fullscreen layouts consume these variables
-to reserve the actual header (48px desktop, 60px mobile) and announcement
-height consistently. Preserve `min-w-0` on the content region when adding routes.
-
-Infrastructure groups Boxes, Images, Volumes and Domains, with an expanded-only
-section label. Applications contains one CI destination, active on both the runner inventory and GitHub connections routes. The CI page exposes persistent Runners and GitHub connections tabs on desktop and mobile, backed by the existing routes. Both routes retain multi-resource inventories within the selected organization. Management remains a separate primary entry. Compact navigation
-keeps the group accessible name without squeezing in a visual label.
-
-Expanded navigation highlights only the current child, using the same full row
-width as primary items. Active parents retain foreground emphasis without a
-second selection rectangle. Primary and secondary labels align; text scale and spacing distinguish hierarchy without a tree line.
-
-Sidebar branding always renders the same 43.2px-high wordmark asset
-(20% above the original 36px). Compact mode clips the text area instead of substituting a differently padded icon image, so
-the visible symbol keeps the same size and position across expansion.
-
-Neutral outlines use border, border-hover and border-selected tokens. In dark mode
-these are 16%, 23% and 30% neutral lightness, avoiding foreground-alpha outlines
-whose brightness jumps against dark cards. Selection also retains its text, fill
-or current badge; keyboard-focus indicators are unchanged.
+Dashboard sets `--app-header-height`, `--app-banner-height` and `--app-content-height`.
+The 64px header sits beneath any announcement. Preserve `min-w-0` on route content so tables scroll within their own space.
 
 ## Resource screen visual rules
 
 The compact Box list exposes a named “Box cards” region; its filter-recovery
 checks locate that accessible region independently of responsive CSS classes.
 
-True empty lists hide column headers and paging; filtered-empty lists retain context.
-Boxes and TanStack-backed tables share ResourcePagination. Totals and fetching stay
-with the caller; a later empty page always retains a Previous action, while a single
-page hides navigation arrows. Pagination follows the data rather than the viewport.
-Desktop image navigation lives in the expandable rail, with mobile-only page tabs.
-Clicking Images in a compact rail reveals its children. Quota metadata uses readable
-12px type. Template columns use a 240px minimum in the available content width;
-short Quickstart code blocks expand naturally. Billing and box details retain all
-data and actions while removing excess whitespace and dotted leaders.
+Empty lists hide headers and paging unless a filter or later page explains the absence.
+Boxes and TanStack tables share ResourcePagination, with totals and fetching controlled by the caller.
+A later empty page retains Previous, while a single page hides the arrows.
+
+Open Images and Private registries from **Resources**. Quota metadata uses 12px type.
+Template columns use a 240px minimum, and short Quickstart code blocks expand naturally.
 
 ## Measured visual rules
 
@@ -1349,7 +1346,7 @@ These rules came out of a full crawl of the console. Each has a check that keeps
 ```
  rule                         kept true by
  ───────────────────────────  ───────────────────────────────────────────────
- six font sizes, no others    src/design-language.test.ts   (ceiling 0, plus 8 display numerals)
+ six interface sizes          src/design-language.test.ts   (stock sizes and arbitrary values)
  text contrast 4.5:1          scripts/ui-audit  ──► axe-core color-contrast
  24px hit targets             scripts/ui-audit  ──► axe-core target-size
  no sideways page scroll      scripts/ui-audit  ──► page-hscroll at 390px and 320px
@@ -1359,8 +1356,7 @@ These rules came out of a full crawl of the console. Each has a check that keeps
 
 **Type scale.** Text uses `text-label`, `text-meta`, `text-body`, `text-em`, `text-section` or
 `text-page`. Tailwind's stock sizes (`text-sm`, `text-xs`, …) and arbitrary `text-[Npx]` sizes are
-not allowed; the ratchet test counts both. The only exception is display numerals of 32px and over
-on the stat tile. Line heights in the scale are whole pixels (page 32px,
+not allowed; the ratchet test counts both. Display numerals and the Boxes masthead have dedicated styles. Line heights in the scale are whole pixels (page 32px,
 body 20px, meta 18px): a ratio such as 1.15 made the title 32.2px tall and blurred every 1px rule
 below it.
 
@@ -1368,8 +1364,8 @@ below it.
 
 | Token or surface | Rule |
 | --- | --- |
-| `--muted-foreground` (light) | 42% lightness: 5.00:1 on `--card`, 4.66:1 on `--accent` |
-| `--brand-foreground` | Dark text. White on the brand cyan is 2.5:1; the dark value is 7.3:1 |
+| `--muted-foreground` (light) | Check text against both `--card` and `--accent` in the website palette |
+| `--brand-foreground` | White on deep teal in light mode and dark ink on cyan in dark mode |
 | `--destructive-solid` | Fill for buttons with white text, 4.67:1 in both themes. `--destructive` stays for text and tints |
 | Code blocks | `readableCodeTheme` in `src/lib/readable-code-theme.ts` moves each Prism token colour to the closest value that passes |
 | Terminal | Its surface stays black in both themes; the separate header uses dashboard theme tokens for status and controls |
@@ -1406,23 +1402,17 @@ local Chrome and the mock preview, so it is a manual check and not part of `make
 
 ## GitHub CI dashboard and browser connect
 
-Primary navigation places **CI** in **Applications**, after Infrastructure, in both
-the sidebar and mobile menu. CI uses rail destinations on desktop and tabs on mobile.
-**Runners** (`/dashboard/ci`)
-lists actual JIT Boxes, with state, image, resources and links to Box details.
-Resources shows vCPU, RAM in GiB and configured disk capacity in GiB.
-It uses Box socket events and three-second polling during transitions, with a
-five-second fallback during socket loss or errors and ten-second refresh for
-journal-only capacity changes. It uses the same organization
-access as Box reads. Each JIT Box row uses the same thin-line state-accented Box icon as the Boxes table.
-Explicit status text remains separate from the icon.
-The CI cube is also used in the empty runner view; the page title has no icon.
-Name filtering shares a toolbar with the compact capacity summary, using the same
-380×36px shared ResourceFilter as Boxes and Images, with a solid border, muted icon
-and sans-serif input.
-The 128-character limit and existing pagination remain. It searches case-insensitive literal substrings across
-all pages, resets pagination on edits and preserves organization-wide capacity.
-Clearing the input restores the inventory; matching count is independent of page size.
+Choose **CI** under **Applications** in the sidebar or compact menu. CI keeps its route tabs on desktop and mobile.
+
+**Runners** (`/dashboard/ci`) lists JIT Boxes using the same organization access as Box reads.
+Each row shows status, vCPU, memory, disk capacity, image and a link to the Box.
+A state-accented cube accompanies status text and appears in the empty view.
+
+Socket events drive updates. Transitions poll every three seconds, with a five-second fallback for socket loss or errors.
+Journal-only capacity changes refresh every ten seconds.
+
+The 380×36px search field accepts up to 128 characters and matches literal substrings across pages without case sensitivity.
+Edits reset pagination and keep the organization capacity summary visible. Clear the field to restore all runners.
 
 Capacity appears beside the Runners filter as `CI slots used / limit`, using Images'
 compact monospace usage-summary styling with decorative quota ticks and no surrounding panel.
@@ -1601,54 +1591,13 @@ later page retains Previous. CI URLs and OAuth callback routes remain unchanged.
 
 ## Interface typography
 
-The console self-hosts Inter for interface text and Commit Mono for exact technical values and code. Navigation, labels, search fields and table headings use the sans role; identifiers and commands retain the monospace role. Font provenance and licenses are in `public/fonts/README.md`. Use the shared Tailwind font roles rather than hard-coded family names. Quickstart code surfaces use the structural border token in both themes. Terminal-specific font loading is handled in the Box terminal migration.
+Use the shared sans role for interface text and Commit Mono for identifiers and commands.
+Manrope is the primary interface face, with Inter as fallback. The Boxes title uses Newsreader.
+
+See [font provenance and licenses](./public/fonts/README.md) for the self-hosted assets.
+The terminal loads its own typeface.
 
 Desktop mock comparisons: [list before](../../docs/contributing/investigations/assets/console-typography/main-boxes-light.png), [list after](../../docs/contributing/investigations/assets/console-typography/topic01-boxes-light.png), [Quickstart before](../../docs/contributing/investigations/assets/console-typography/main-quickstart-light.png), [Quickstart after](../../docs/contributing/investigations/assets/console-typography/topic01-quickstart-light.png), and [dark Quickstart](../../docs/contributing/investigations/assets/console-typography/topic01-quickstart-dark.png). These 1440 × 900 screenshots isolate typography and code surfaces against main `ed367805d`; navigation and resource workflows are separate changes.
-
-
-## Sidebar navigation hierarchy
-
-Checkpoints belongs to the Boxes group. Primary and secondary labels align; text scale and spacing communicate hierarchy. A quiet neutral fill and an accented icon identify the selected destination. The same Checkpoint outline is shared with existing list rows, which retain their status text and actions.
-
-Hovering the compact logo temporarily expands the sidebar. Keyboard users activate Expand navigation to open it; focusing a rail link shows its tooltip. Pin keeps it open; leaving a preview restores the compact rail without changing routes. Only one compact tooltip can be visible, and tooltips clear when labels expand. Selected icon effects respect reduced motion.
-
-Compact Boxes, Images, and Management icons are disclosure buttons. Clicking
-one opens a small nonmodal popover beside that icon without navigating or
-expanding the rail. Boxes offers All Boxes and Checkpoints; Images offers Image
-library and Private registries; Management offers Billing and Organization.
-Only one group popover is open at a time. A quiet background marks the open
-trigger, while current-section emphasis remains tied to the actual route.
-
-Escape, another trigger click, outside interaction, or selecting a destination
-closes the popover. Escape restores trigger focus. Tab from the last child closes
-the popover and focuses the next rail control; Shift+Tab from the first child
-focuses the previous rail control. The sidebar handles these boundaries because
-the shared popover primitive loops Tab even in nonmodal mode.
-Destinations are ordinary links supporting modified clicks and new tabs.
-When sidebar labels are visible, Boxes/Images retain direct parent links with
-separate disclosure arrows, and Management retains inline disclosure.
-These actions preserve the saved layout preference and 64px compact reservation.
-Only explicit Expand, Pin, and Collapse controls change the saved preference;
-existing preferences are restored as-is on reload.
-
-Preview activation cancels pending dismissal. Pointer exit closes the preview
-after 150ms unless a keyboard-focused child still needs it; focus exit permits
-closing once the pointer is outside. Escape dismisses the preview and restores
-focus to its activating entry. Parent navigation does not dismiss the overlay,
-so child links remain reachable with pointer and keyboard. Group disclosure
-remains independent from the saved layout and current route.
-
-Compact navigation on the CI mock page: [automatic pinning before the fix](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-before.png), then the independent [Boxes](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-boxes.png), [Images](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-images.png), and [Management](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-management.png) popovers. Each popup preserves the CI route, compact reservation, and saved collapsed preference.
-The sidebar regression suite covers compact group disclosure, child navigation,
-modified child clicks, persistence, hover preview, and Escape focus restoration.
-The Management trigger remains mounted across compact and hover-preview layouts
-so Escape restores focus to the same gear after an inline disclosure.
-
-Desktop mock examples: [expanded navigation](../../docs/contributing/investigations/assets/console-navigation/topic02-navigation-dark.png) and [temporary hover preview](../../docs/contributing/investigations/assets/console-navigation/topic02-hover-dark.png). Captured at 1440 × 900 from the navigation topic preview; the accompanying Tab changes are delivered separately.
-
-In the compact rail, an active group button describes its current child with
-`aria-description`, such as “Current section: Checkpoints”. Group buttons are
-disclosures; only the matching destination link is marked as the current page.
 
 ## Tabs and selection feedback
 
@@ -1660,7 +1609,8 @@ Desktop mock evidence: [previous tabs](../../docs/contributing/investigations/as
 
 API keys use the shared list filter and match names case-insensitively after trimming whitespace. The result count reflects visible keys; a filter miss offers Clear filter while the first-use state retains creation guidance. Revocation still targets the selected key by user, name and organization.
 
-The Domains toolbar reserves a separate column for Request domain; quota and limit explanations occupy the following row so they cannot displace the action on desktop. Decorative quota ticks accompany exact counts and are omitted for unknown or unlimited limits. Boxes fleet counts remain independent of the list filter and appear only at ten or more Boxes, in a compact summary strip.
+Domains reserves a column for **Request domain** and places quota details below it. Decorative ticks appear only for known, finite limits.
+See [Finding and opening Boxes](#finding-and-opening-boxes) for search and layout controls.
 
 Desktop mock comparisons: [API keys before](../../docs/contributing/investigations/assets/console-resource-toolbar/toolbar-keys-before.png), [after](../../docs/contributing/investigations/assets/console-resource-toolbar/toolbar-keys-after.png), [filtered](../../docs/contributing/investigations/assets/console-resource-toolbar/toolbar-keys-filtered.png); [Domains before](../../docs/contributing/investigations/assets/console-resource-toolbar/toolbar-domains-before.png) and [after](../../docs/contributing/investigations/assets/console-resource-toolbar/toolbar-domains-after.png); [Boxes before](../../docs/contributing/investigations/assets/console-resource-toolbar/toolbar-boxes-before.png) and [after](../../docs/contributing/investigations/assets/console-resource-toolbar/toolbar-boxes-after.png). Both revisions use the same temporary synthetic fixtures (three keys, fourteen Boxes, one domain at its limit). These screenshots isolate toolbar changes against the navigation parent; fixture injection is not shipped.
 
@@ -1672,7 +1622,11 @@ Desktop mock comparisons use the same built-in fixtures on the toolbar parent an
 
 ## Resource row layout
 
-Resource names and icons share a single horizontal identity region. Boxes expose Image, CPU and Memory as separate desktop columns; full technical values remain available through their titles. Status and actions retain fixed space. Members show invitation sender and expiry in separate owner-only columns instead of stacking them below the email. API keys, Volumes and Domains use the same identity geometry and quiet row actions. Shared list rows are 48px high.
+Box rows stack the ID below the name and the registry above the image. Desktop columns separate Image, CPU and Memory, with full values in their titles.
+Status and actions retain dedicated space.
+
+Other resource rows start at 48px. API keys, Volumes and Domains group names with icons and use quiet row actions.
+The Members table gives owners separate columns for invitation sender and expiry.
 
 Name copying reuses the clipboard hook: success appears after the write completes, failure leaves the name uncopied, and the action does not navigate the row.
 
@@ -1830,9 +1784,10 @@ Interface labels use the sans-serif role. Currency, quota and plan-comparison va
 
 With mock mode enabled, add `?preview=resource-empty`, `?preview=resource-error`, or `?preview=resource-loading` to a resource page. These opt-in handlers produce empty collections, failed reads, or pending reads across the resource families. Remove the parameter and reload to return to normal fixtures. Empty CI responses retain zero-used capacity and valid account/CI limits, so the summary and Edit limit remain available.
 
-`/dashboard/boxes?preview=fleet` adds seven Boxes on initial load, allowing review of the fleet statistics threshold. The web-api fixture includes outbound allow rules for Network inspection. Preview handlers run only through the mock worker; they do not change backend behavior.
+`/dashboard/boxes?preview=fleet` adds seven Boxes on initial load. Search for `work` to see four matches in the mock fleet.
+The `web-api` fixture includes outbound allow rules for Network inspection.
 
-A filtered Box list with no matches uses the same clear-filter state as other resources. Clear filter preserves unrelated filters and returns to the list; a truly empty account retains its creation guidance.
+A filtered Box list with no matches uses the same clear-filter state as other resources. Clear filter resets the search. An empty organization opens Quickstart.
 
 ### Recovery regression coverage
 
@@ -1990,8 +1945,9 @@ Overview and Terminal share the available workspace width and page gutters, so
 the return link, title, actions and tabs stay anchored when switching views.
 Overview uses a responsive two-column grid with adjacent field labels and values.
 Only a running Box reserves a viewport-height terminal shell.
+
 The existing terminal ResizeObserver refits rows and columns without replacing
-the session, including when navigation is expanded or the viewport changes.
+the session when the viewport changes.
 
 A stopped Box shows a compact bordered panel with guidance and Start Box, replacing
 the header Start in this view. The action uses the existing permission check and
@@ -2002,8 +1958,9 @@ Read-only members receive permission guidance. Overview keeps its header Start.
 
 For mock layout review, open `/dashboard/boxes/mock-box-stopped` and its
 `/terminal` route. Compare desktop, ultrawide, narrow and zoom-equivalent CSS
-viewports with expanded and collapsed navigation. Mock fixtures verify layout
-and action wiring, not guest connectivity.
+viewports with full and compact menus.
+
+Mock fixtures verify layout and action wiring. Guest connectivity requires a running backend.
 
 ## Subscription cancellation
 

@@ -3,6 +3,19 @@
 @tailwind utilities;
 
 @font-face {
+  font-family: 'Newsreader';
+  src: url('/fonts/Newsreader.woff2') format('woff2');
+  font-weight: 300 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Manrope';
+  src: url('/fonts/Manrope.woff2') format('woff2');
+  font-weight: 300 800;
+  font-display: swap;
+}
+
+@font-face {
   font-family: 'Inter';
   src: url('/fonts/InterVariable-4.001.woff2') format('woff2');
   font-style: normal;
@@ -44,40 +57,36 @@ body {
 }
 
 @layer base {
-  /* Token mapping: design palette (#13161B / #00B0F0 / #5ad67d …) expressed as the
-     HSL triples the shadcn primitives already consume, so re-skinning is a token swap.
-     Verified exact: hsl(196 100% 47%) === #00B0F0 (the accent/brand blue). */
+  /* Website colors expressed as HSL channels for the shared control primitives. */
   :root {
-    --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-sans:
+      'Manrope', 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --font-mono: 'Commit Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Consolas, monospace;
 
-    /* light theme — bg #FFFFFF, card #F3F4F6, fg #13161B, dim #6B7079, border #E2E5EA */
     --background: 0 0% 100%;
-    --foreground: 218 17% 9%;
-    --card: 220 14% 96%;
-    --card-foreground: 218 17% 9%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 218 17% 9%;
-    --primary: 218 17% 9%;
+    --foreground: 200.377 67.089% 15.49%;
+    --card: 0 0% 100%;
+    --card-foreground: var(--foreground);
+    --popover: var(--card);
+    --popover-foreground: var(--foreground);
+    --primary: 194.622 100% 23.333%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 220 14% 96%;
-    --secondary-foreground: 218 17% 9%;
-    --muted: 220 14% 96%;
-    --muted-foreground: 219 6% 42%;
-    --accent: 220 14% 93%;
-    --accent-foreground: 218 17% 9%;
+    --secondary: 196.364 52.381% 95.882%;
+    --secondary-foreground: var(--foreground);
+    --muted: var(--secondary);
+    --muted-foreground: 200.488 21.244% 37.843%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--foreground);
 
-    /* brand accent (the design's --accent blue) — kept distinct from shadcn's neutral
-       hover "accent" so hovers stay neutral and the blue stays intentional. */
-    --brand: 196 100% 47%;
-    --link: #0077a3;
-    --brand-foreground: 218 17% 9%;
+    --brand: var(--primary);
+    --link: #005f83;
+    --brand-foreground: var(--primary-foreground);
 
-    --border: 218 16% 90%;
-    --border-hover: 218 10% 75%;
-    --border-selected: 218 8% 55%;
-    --input: 218 16% 90%;
-    --ring: 196 100% 47%;
+    --border: 200 31.579% 85.098%;
+    --border-hover: 198.14 18.143% 46.471%;
+    --border-selected: var(--primary);
+    --input: var(--border);
+    --ring: var(--primary);
 
     --chart-1: 196 100% 47%;
     --chart-2: 137 60% 45%;
@@ -115,53 +124,52 @@ body {
     --destructive-foreground: 5 66% 46%;
     --destructive-separator: 5 48% 85%;
 
-    --sidebar-background: var(--background);
-    --sidebar-foreground: 0 0% 35%;
-    --sidebar-primary: 218 17% 9%;
-    --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 0 0% 94%;
-    --sidebar-accent-foreground: var(--selection-foreground);
-    --sidebar-border: 218 16% 90%;
-    --sidebar-ring: 196 100% 47%;
+    --sidebar-background: var(--card);
+    --sidebar-foreground: 199.245 33.333% 31.176%;
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-accent: var(--selection);
+    --sidebar-accent-foreground: var(--primary);
+    --sidebar-border: var(--border);
+    --sidebar-ring: var(--ring);
 
-    --code-background: 216 33% 97%;
+    --code-background: var(--secondary);
 
-    --scrollbar-track: 220 14% 96%;
-    --scrollbar-thumb: 218 16% 74%;
-    --scrollbar-thumb-hover: 196 100% 47%;
-    --control-hover: 0 0% 96%;
-    --selection: 0 0% 84%;
+    --scrollbar-track: var(--background);
+    --scrollbar-thumb: var(--border-hover);
+    --scrollbar-thumb-hover: var(--primary);
+    --control-hover: var(--secondary);
+    --selection: 196.364 68.75% 93.725%;
     --selection-foreground: var(--foreground);
-    --sidebar-muted-foreground: 0 0% 42%;
-    --sidebar-hover: var(--control-hover);
+    --sidebar-muted-foreground: var(--muted-foreground);
+    --sidebar-hover: var(--secondary);
   }
 
   .dark {
-    /* Neutral near-black surfaces; semantic state and brand colors retain their hues. */
-    --background: 0 0% 4%;
-    --foreground: 0 0% 100%;
-    --card: 0 0% 7%;
-    --card-foreground: 0 0% 100%;
-    --popover: 0 0% 9%;
-    --popover-foreground: 0 0% 100%;
-    --primary: 0 0% 100%;
-    --primary-foreground: 0 0% 4%;
-    --secondary: 0 0% 7%;
-    --secondary-foreground: 0 0% 100%;
-    --muted: 0 0% 7%;
-    --muted-foreground: 0 0% 62%;
-    --accent: 0 0% 12%;
-    --accent-foreground: 0 0% 100%;
+    --background: 208.966 64.444% 8.824%;
+    --foreground: 204 50% 96.078%;
+    --card: 207 54.054% 14.51%;
+    --card-foreground: var(--foreground);
+    --popover: var(--card);
+    --popover-foreground: var(--foreground);
+    --primary: 195.6 94.34% 79.216%;
+    --primary-foreground: 205.333 78.947% 11.176%;
+    --secondary: 206.667 48.387% 18.235%;
+    --secondary-foreground: var(--foreground);
+    --muted: var(--secondary);
+    --muted-foreground: 205.116 27.044% 68.824%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--foreground);
 
-    --brand: 196 100% 47%;
-    --link: #49bde8;
-    --brand-foreground: 218 17% 9%;
+    --brand: var(--primary);
+    --link: #89dafa;
+    --brand-foreground: var(--primary-foreground);
 
-    --border: 0 0% 16%;
-    --border-hover: 0 0% 23%;
-    --border-selected: 0 0% 30%;
-    --input: 0 0% 16%;
-    --ring: 196 100% 47%;
+    --border: 206.512 32.824% 25.686%;
+    --border-hover: 204.49 26.203% 63.333%;
+    --border-selected: var(--primary);
+    --input: var(--border);
+    --ring: var(--primary);
 
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 28px -8px rgba(0, 0, 0, 0.55);
     --shadow-card-hover: 0 2px 4px rgba(0, 0, 0, 0.5), 0 16px 36px -10px rgba(0, 0, 0, 0.65);
@@ -195,25 +203,25 @@ body {
     --destructive-foreground: 5 85% 72%;
     --destructive-separator: 5 29% 18%;
 
-    --sidebar-background: var(--background);
-    --sidebar-foreground: 0 0% 68%;
-    --sidebar-primary: 0 0% 100%;
-    --sidebar-primary-foreground: 0 0% 4%;
-    --sidebar-accent: 0 0% 13%;
-    --sidebar-accent-foreground: var(--selection-foreground);
-    --sidebar-border: 0 0% 16%;
-    --sidebar-ring: 196 100% 47%;
+    --sidebar-background: var(--card);
+    --sidebar-foreground: 202.5 29.63% 78.824%;
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-accent: var(--selection);
+    --sidebar-accent-foreground: var(--primary);
+    --sidebar-border: var(--border);
+    --sidebar-ring: var(--ring);
 
-    --code-background: 0 0% 3%;
+    --code-background: var(--secondary);
 
-    --scrollbar-track: 0 0% 3%;
-    --scrollbar-thumb: 0 0% 24%;
-    --scrollbar-thumb-hover: 196 100% 47%;
-    --control-hover: 0 0% 10%;
-    --selection: 0 0% 24%;
+    --scrollbar-track: var(--background);
+    --scrollbar-thumb: var(--border-hover);
+    --scrollbar-thumb-hover: var(--primary);
+    --control-hover: var(--secondary);
+    --selection: 204.444 50.943% 20.784%;
     --selection-foreground: var(--foreground);
-    --sidebar-muted-foreground: 0 0% 68%;
-    --sidebar-hover: var(--control-hover);
+    --sidebar-muted-foreground: var(--muted-foreground);
+    --sidebar-hover: var(--secondary);
   }
 
   html {
@@ -569,6 +577,93 @@ body {
   .resource-filter {
     @apply flex h-9 w-full min-w-0 items-center gap-3 border border-border bg-card px-3 transition-colors focus-within:border-foreground sm:w-[380px] sm:flex-none;
   }
+
+  .console-nav {
+    @apply inline-flex h-10 shrink-0 items-center gap-1.5 rounded-[9px] px-3 text-body font-semibold text-sidebar-foreground hover:bg-muted hover:text-primary;
+  }
+  .console-nav:is([data-current='true'], [aria-current='page'], [data-state='open']) {
+    @apply bg-muted text-primary;
+  }
+
+  .box-workspace {
+    @apply mx-auto max-w-[1440px] px-4 sm:px-6 lg:px-10;
+  }
+  .box-masthead {
+    @apply mt-6 flex min-h-[104px] shrink-0 flex-wrap items-center gap-3 overflow-hidden rounded-[18px] border px-9;
+    background:
+      linear-gradient(90deg, hsl(var(--secondary)) 4%, hsl(var(--secondary) / 0.97) 34%, transparent 69%),
+      url('/light-range.webp') right 58% / 67% 260% no-repeat,
+      hsl(var(--secondary));
+  }
+  .dark .box-masthead {
+    background-image:
+      linear-gradient(90deg, hsl(var(--card)) 5%, hsl(var(--card) / 0.97) 34%, transparent 69%), url('/dark-range.webp');
+  }
+  .box-masthead h1 {
+    font:
+      550 2.75rem/1 'Newsreader',
+      Georgia,
+      serif;
+    letter-spacing: -0.04em;
+    @apply mr-4 pt-2;
+  }
+  .box-masthead .box-create {
+    @apply h-10 gap-2 rounded-[9px] px-4 text-body font-bold;
+    @apply order-1 bg-primary text-primary-foreground shadow-sm hover:brightness-110;
+  }
+  .box-toolbar {
+    @apply flex shrink-0 flex-wrap items-center gap-3 py-5;
+  }
+  .box-toolbar .resource-filter {
+    @apply h-[42px] min-w-0 rounded-[10px] md:mr-auto md:max-w-[360px] md:flex-1;
+  }
+  .box-grid {
+    @apply grid auto-rows-max grid-cols-1 gap-4 pb-4 md:grid-cols-2 min-[1280px]:grid-cols-3;
+  }
+  .box-grid > .resource-empty {
+    @apply col-span-full;
+  }
+  .box-card {
+    @apply min-w-0 rounded-[16px] border bg-card px-5 pb-3 pt-5 transition-colors hover:border-border-hover focus-within:border-border-hover;
+  }
+  .box-actions > :is(a, button[title='Start'], button[title='Recover']) {
+    @apply gap-1.5 bg-muted px-3 text-body font-bold text-primary hover:bg-selection;
+  }
+
+  @media (max-width: 767px) {
+    .box-masthead {
+      @apply mt-3 min-h-[86px] content-center gap-2 rounded-[14px] px-4;
+      background-size:
+        auto,
+        auto 175%;
+      background-position:
+        center,
+        right 56%;
+    }
+    .box-masthead h1 {
+      @apply text-[32px];
+    }
+    .box-masthead .box-create {
+      @apply h-9 px-3;
+    }
+    .box-toolbar {
+      @apply gap-2 py-3;
+    }
+    .box-card {
+      @apply px-3;
+    }
+  }
+  @media (max-height: 580px) {
+    .box-workspace {
+      @apply h-auto min-h-[var(--app-content-height)];
+    }
+    .box-masthead {
+      @apply min-h-0 py-2;
+    }
+    .box-workspace :is(.box-grid, .resource-content) {
+      @apply overflow-visible;
+    }
+  }
   .resource-empty {
     @apply flex min-h-[280px] flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center;
   }
@@ -579,7 +674,7 @@ body {
     @apply mb-2 flex size-12 items-center justify-center text-muted-foreground [&>svg]:size-9 [&>svg]:stroke-1;
   }
   .resource-list-head {
-    @apply min-h-11 border-b border-border px-4 py-3 font-sans text-meta font-medium normal-case tracking-normal text-muted-foreground;
+    @apply min-h-10 border-y border-border bg-muted px-4 py-2 font-sans text-meta font-medium normal-case tracking-normal text-muted-foreground;
   }
   .resource-list-row {
     @apply min-h-12 border-b border-border/60 px-4 py-2 text-body transition-colors hover:bg-accent/40 focus-within:bg-accent/40;
@@ -588,7 +683,7 @@ body {
     @apply flex size-5 shrink-0 items-center justify-center text-muted-foreground [&>svg]:size-5;
   }
   .resource-table th {
-    @apply h-11 whitespace-nowrap px-4 text-meta font-medium text-muted-foreground;
+    @apply h-10 whitespace-nowrap bg-muted px-4 text-meta font-medium text-muted-foreground;
   }
   .resource-table tbody tr {
     @apply h-12 border-border/60;
@@ -612,7 +707,10 @@ body {
     @apply resource-name outline-none underline-offset-4 hover:underline focus-visible:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-foreground;
   }
   .resource-status {
-    @apply inline-flex items-center gap-2 whitespace-nowrap font-sans text-meta font-normal normal-case tracking-normal text-foreground;
+    @apply inline-flex w-fit items-center gap-2 whitespace-nowrap font-sans text-meta font-medium normal-case tracking-normal text-foreground;
+  }
+  .resource-status > [aria-hidden] {
+    @apply size-2 rounded-full;
   }
   .resource-footer {
     @apply flex flex-wrap items-center justify-between gap-3 px-4 py-4 font-sans text-meta normal-case tracking-normal text-muted-foreground;
@@ -661,14 +759,14 @@ body {
 
 /* Surface roles stay neutral; input shadows compose with Tailwind's focus rings. */
 :root {
-  --field-surface: 0 0% 99%;
+  --field-surface: var(--card);
   --field-inset: inset 0 1px 2px rgb(16 24 40 / 0.035);
   --shadow-floating: 0 2px 4px rgb(16 24 40 / 0.04), 0 8px 24px -8px rgb(16 24 40 / 0.14);
   --shadow-dialog: 0 4px 8px rgb(16 24 40 / 0.05), 0 24px 64px -20px rgb(16 24 40 / 0.25);
   --scroll-edge-color: 0 0% 0% / 0.09;
 }
 .dark {
-  --field-surface: 0 0% 5%;
+  --field-surface: var(--card);
   --field-inset: inset 0 1px 2px rgb(0 0 0 / 0.24);
   --shadow-floating: 0 2px 4px rgb(0 0 0 / 0.2), 0 8px 24px -8px rgb(0 0 0 / 0.5);
   --shadow-dialog: 0 4px 8px rgb(0 0 0 / 0.24), 0 24px 64px -20px rgb(0 0 0 / 0.65);
@@ -745,13 +843,9 @@ body {
 .resource-state-trace {
   stroke: var(--resource-state-color);
 }
-.resource-state-face,
 .resource-state-light {
   fill: var(--resource-state-color);
   stroke: none;
-}
-.resource-state-face {
-  opacity: 0.07;
 }
 .resource-state-trace {
   stroke-dasharray: 8 44;

@@ -14,9 +14,11 @@ import { toast } from 'sonner'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn() } }))
 
+const access = vi.hoisted(() => ({ canMutate: true }))
+
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
-    authenticatedUserHasPermission: () => true,
+    authenticatedUserHasPermission: () => access.canMutate,
   }),
 }))
 
@@ -105,6 +107,7 @@ describe('BoxTable pagination controls', () => {
   })
 
   afterEach(() => {
+    access.canMutate = true
     act(() => {
       root?.unmount()
     })
@@ -131,7 +134,6 @@ describe('BoxTable pagination controls', () => {
 
   it.each([
     ['Start', BoxState.STOPPED, 'handleStart'],
-    ['Stop', BoxState.STARTED, 'handleStop'],
     ['Recover', BoxState.ERROR, 'handleRecover'],
   ] as const)('dispatches %s for the selected box without opening its row', (label, state, handler) => {
     const box = { ...makeBox('action-target'), state, recoverable: true }
@@ -157,7 +159,7 @@ describe('BoxTable pagination controls', () => {
 
   it.each(['metaKey', 'ctrlKey', 'shiftKey', 'altKey'])('preserves native detail navigation for %s', (modifier) => {
     const props = renderBoxTable({ data: [makeBox('native')] })
-    const link = document.querySelector<HTMLAnchorElement>('a[href="/dashboard/boxes/native"]')!
+    const link = getRequiredElement<HTMLAnchorElement>('a[href="/dashboard/boxes/native"]')
     const event = new MouseEvent('click', { bubbles: true, cancelable: true, [modifier]: true })
     act(() => link.dispatchEvent(event))
     expect(event.defaultPrevented).toBe(false)
@@ -166,17 +168,41 @@ describe('BoxTable pagination controls', () => {
 
   it('keeps detail links native when no row callback is provided', () => {
     renderBoxTable({ data: [makeBox('native')], onRowClick: undefined })
-    const link = document.querySelector<HTMLAnchorElement>('a[href="/dashboard/boxes/native"]')!
+    const link = getRequiredElement<HTMLAnchorElement>('a[href="/dashboard/boxes/native"]')
     const event = new MouseEvent('click', { bubbles: true, cancelable: true })
     act(() => link.dispatchEvent(event))
     expect(event.defaultPrevented).toBe(false)
   })
 
-  it.each(['Enter', ' '])('keeps %s on a nested copy button out of card navigation', (key) => {
+  it('links only idle running Boxes to their own Terminal on both layouts', () => {
+    const running = { ...makeBox('running'), state: BoxState.STARTED }
+    renderBoxTable({
+      data: [running, makeBox('stopped'), { ...running, id: 'busy' }],
+      boxIsLoading: { busy: true },
+    })
+    const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[title="Open terminal in a new tab"]'))
+    expect(links.map((link) => link.getAttribute('href'))).toEqual(Array(2).fill('/dashboard/boxes/running/terminal'))
+  })
+
+  it('omits mutation controls for read-only members and preserves the Terminal link', () => {
+    access.canMutate = false
+    renderBoxTable({ data: [makeBox('stopped'), { ...makeBox('running'), state: BoxState.STARTED }] })
+    expect(document.querySelector('button[title="Start"],button[title="More"]')).toBeNull()
+    expect(document.querySelectorAll('a[title="Open terminal in a new tab"]')).toHaveLength(2)
+  })
+
+  it('keeps compact Box actions outside the navigation control', () => {
+    renderBoxTable({ data: [makeBox('sample')] })
+    const cards = getRequiredElement('[aria-label="Box cards"]')
+    const copy = cards.querySelector('button[title="Copy name"]')!
+    expect(copy.parentElement?.closest('button, a, [role="button"]')).toBeNull()
+  })
+
+  it.each(['Enter', ' '])('keeps %s on the copy button out of card navigation', (key) => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
     const props = renderBoxTable({ data: [makeBox('keyboard')] })
-    const card = document.querySelector<HTMLElement>('div[role="button"]')!
+    const card = getRequiredElement('[aria-label="Box cards"]')
     const copy = card.querySelector<HTMLButtonElement>('button[title="Copy name"]')!
     const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
     act(() => {
@@ -189,7 +215,8 @@ describe('BoxTable pagination controls', () => {
     act(() => copy.click())
     expect(writeText).toHaveBeenCalledWith('box-keyboard')
     expect(props.onRowClick).not.toHaveBeenCalled()
-    act(() => card.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })))
+    const open = getRequiredElement<HTMLButtonElement>('[aria-label="Box cards"] button[title="box-keyboard"]')
+    act(() => open.click())
     expect(props.onRowClick).toHaveBeenCalledTimes(1)
   })
 
@@ -208,14 +235,32 @@ describe('BoxTable pagination controls', () => {
     expect(props.handleRecover).not.toHaveBeenCalled()
   })
 
+  it.each(['tr', '.box-card'])('stops from the selected %s menu without opening details', async (selector) => {
+    const box = { ...makeBox('target'), state: BoxState.STARTED }
+    const props = renderBoxTable({ data: [box] })
+    expect(document.querySelector('button[title="Stop"]')).toBeNull()
+    await act(async () => {
+      getRequiredElement(selector + ' [aria-label="Actions for box-target"]').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0 }),
+      )
+    })
+    const stop = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent?.trim() === 'Stop',
+    )
+    if (!stop) throw new Error('Stop is missing from the Box menu')
+    await act(async () => stop.click())
+    expect(props.handleStop).toHaveBeenCalledWith(box.id)
+    expect(props.onRowClick).not.toHaveBeenCalled()
+  })
+
   it('opens checkpoint capture for the selected Box from More without opening its row', async () => {
     const box = { ...makeBox('capture-source'), desiredState: BoxDesiredState.STOPPED }
     const onCreateCheckpoint = vi.fn()
     const props = renderBoxTable({ data: [box], onCreateCheckpoint })
     await act(async () => {
-      document
-        .querySelector('[aria-label="More"]')!
-        .dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+      getRequiredElement('[aria-label^="Actions for "]').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0 }),
+      )
     })
     const action = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
       (item) => item.textContent?.trim() === 'Checkpoint',
@@ -230,9 +275,9 @@ describe('BoxTable pagination controls', () => {
     const box = { ...makeBox('busy-source'), desiredState: BoxDesiredState.STARTED }
     renderBoxTable({ data: [box], onCreateCheckpoint: vi.fn() })
     await act(async () => {
-      document
-        .querySelector('[aria-label="More"]')!
-        .dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+      getRequiredElement('[aria-label^="Actions for "]').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0 }),
+      )
     })
     expect(
       Array.from(document.querySelectorAll('[role="menuitem"]')).some(
@@ -246,10 +291,10 @@ describe('BoxTable pagination controls', () => {
     renderBoxTable({ onRowClick, data: [makeBox('1')] })
 
     // Desktop row and mobile card both carry the row-navigation click handler.
-    const clickTargets = Array.from(document.querySelectorAll<HTMLElement>('div.cursor-pointer'))
-    expect(clickTargets.length).toBeGreaterThan(0)
+    const clickTargets = Array.from(document.querySelectorAll<HTMLElement>('div.cursor-pointer, tr.cursor-pointer'))
+    expect(clickTargets).toHaveLength(2)
 
-    const nameEl = Array.from(document.querySelectorAll('span')).find((el) => el.textContent === 'box-1')
+    const nameEl = document.querySelector('[aria-label="Box cards"] button[title="box-1"]')
     if (!nameEl) throw new Error('Missing box name element')
 
     // Simulate the tail end of a drag-to-copy: text is selected when the
@@ -328,6 +373,11 @@ describe('BoxTable pagination controls', () => {
 
     await act(async () => completeCopy())
     expect(button.querySelector('.lucide-check')).not.toBeNull()
+  })
+
+  it.each([25, 50])('keeps single-page size controls only to reset a custom size of %i', (pageSize) => {
+    renderBoxTable({ pageCount: 1, pagination: { pageIndex: 0, pageSize } })
+    expect(!!document.querySelector('select[aria-label="Rows per page"]')).toBe(pageSize !== 25)
   })
 
   it('lets the user choose how many boxes are shown per page', () => {

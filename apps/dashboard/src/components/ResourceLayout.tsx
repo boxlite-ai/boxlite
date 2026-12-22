@@ -134,6 +134,7 @@ export function StatusIndicator({
 /** Shared filter presentation; each resource retains its own filtering and pagination behavior. */
 export function ResourceFilter({
   label,
+  placeholder,
   value,
   onChange,
   count,
@@ -141,6 +142,7 @@ export function ResourceFilter({
   maxLength,
 }: {
   label: string
+  placeholder?: string
   value: string
   onChange: (value: string) => void
   count: ReactNode
@@ -152,7 +154,7 @@ export function ResourceFilter({
       <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
       <input
         aria-label={label}
-        placeholder={`${label}…`}
+        placeholder={placeholder ?? `${label}…`}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         disabled={disabled}

@@ -19,10 +19,10 @@ vi.mock('@/hooks/useSuspensionBanner', () => ({ useSuspensionBanner: () => {} })
 vi.mock('@/components/VerifyEmailDialog', () => ({ VerifyEmailDialog: () => null }))
 vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }))
 vi.mock('@/components/first-run/WelcomeDialog', () => ({ WelcomeDialog: () => null }))
-vi.mock('@/components/Sidebar', async () => {
+vi.mock('@/components/ConsoleNavigation', async () => {
   const { useState } = await import('react')
   return {
-    Sidebar: ({ children }: { children: ReactNode }) => {
+    ConsoleNavigation: ({ children }: { children: ReactNode }) => {
       const [mount] = useState(() => ++state.shellMounts)
       return (
         <div>

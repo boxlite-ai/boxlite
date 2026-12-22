@@ -223,12 +223,9 @@ describe('Boxes page, empty account', () => {
     state.pending = true
     state.requestError = new Error('unavailable')
     render()
-    const input = document.querySelector<HTMLInputElement>('[aria-label="Filter boxes"]')!
+    const input = document.querySelector<HTMLInputElement>('[aria-label="Search by name or ID"]')!
     expect(input.disabled).toBe(false)
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'web')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-    })
+    search('web')
     expect(mocks.useBoxes.mock.lastCall?.[1].filters.idOrName).toBe('web')
   })
 
@@ -252,12 +249,54 @@ describe('Boxes page, empty account', () => {
     })
   }
 
-  it.each([9, 10])('shows the overview only at ten organization Boxes (count=%i)', (count) => {
-    state.fleetTotal = count
-    // A filtered or empty page does not determine whether the overview is shown.
-    state.total = 0
+  function search(value: string) {
+    const input = required(document.querySelector<HTMLInputElement>('[aria-label="Search by name or ID"]'), 'search')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+
+  it('only refetches the default list on box creation before the first search', () => {
+    state.socketEnabled = true
     render()
-    expect(document.querySelector('[aria-label="Boxes overview"]') !== null).toBe(count >= 10)
+    const expectCreation = (refetchType: 'active' | 'none') => {
+      mocks.invalidateQueries.mockClear()
+      act(() => mocks.handlers.get('box.created')?.({}))
+      expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ['boxes', 'org-1'], refetchType })
+    }
+    expectCreation('active')
+    search('web')
+    expectCreation('none')
+    search('')
+    expectCreation('none')
+  })
+
+  it.each([1, 9, 10, 100])('loads only the onboarding count for %i Boxes and keeps idle search clear', (count) => {
+    state.fleetTotal = count
+    state.total = count
+    render()
+    expect(document.querySelector('input[type="radio"]')).toBeNull()
+    expect(
+      new Set(
+        mocks.queryOptions.filter(({ queryKey }) => queryKey[0] === 'boxesCount').map((option) => option.queryKey[2]),
+      ),
+    ).toEqual(new Set(['all']))
+    expect(document.querySelector('.resource-filter')?.textContent).toBe('')
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('switches between cards and list without losing the active filter', () => {
+    render()
+    const layout = (name: string) =>
+      required(document.querySelector<HTMLButtonElement>('[aria-label="' + name + ' view"]'), name)
+    expect(layout('Card').getAttribute('aria-pressed')).toBe('true')
+    search('web')
+    act(() => layout('List').click())
+    expect(layout('List').getAttribute('aria-pressed')).toBe('true')
+    expect(mocks.useBoxes.mock.lastCall?.[1].filters).toEqual({ idOrName: 'web' })
+    act(() => layout('Card').click())
+    expect(layout('List').getAttribute('aria-pressed')).toBe('false')
   })
 
   it('shows the filtered total rather than the current page size', () => {
@@ -265,16 +304,14 @@ describe('Boxes page, empty account', () => {
     state.total = 100
     state.filteredTotal = 42
     render()
-    const input = document.querySelector<HTMLInputElement>('[aria-label="Filter boxes"]')!
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'web')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-    })
+    search('web')
     expect(mocks.useBoxes).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({ page: 1, filters: { idOrName: 'web' } }),
     )
     expect(document.querySelector('.resource-filter')?.textContent).toBe('42')
+    search('')
+    expect(document.querySelector('.resource-filter')?.textContent).toBe('')
   })
 
   it.each(['box.state.updated', 'box.desired-state.updated'])(
@@ -312,6 +349,7 @@ describe('Boxes page, empty account', () => {
     state.total = 42
     state.placeholder = true
     render()
+    search('web')
     expect(document.querySelector('.resource-filter')?.textContent).toBe('—')
     state.placeholder = false
     state.total = 3

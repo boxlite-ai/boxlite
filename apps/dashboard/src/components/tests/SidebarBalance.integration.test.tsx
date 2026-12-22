@@ -70,12 +70,12 @@ afterEach(() => {
   axios.defaults.adapter = adapter
   vi.unstubAllGlobals()
 })
-async function render(expanded = true) {
+async function render() {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
         <MemoryRouter>
-          <SidebarBalance expanded={expanded} />
+          <SidebarBalance />
         </MemoryRouter>
       </QueryClientProvider>,
     ),
@@ -88,9 +88,9 @@ async function settle() {
 }
 describe('SidebarBalance API integration', () => {
   it('exposes the compact balance tooltip on keyboard focus', async () => {
-    await render(false)
+    await render()
     await settle()
-    const link = document.querySelector<HTMLAnchorElement>('a[aria-label="View billing and balance"]')!
+    const link = document.querySelector<HTMLAnchorElement>('a[aria-label^="View billing and balance"]')!
     await act(async () => link.focus())
     await settle()
     expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('$12.34')
@@ -102,18 +102,21 @@ describe('SidebarBalance API integration', () => {
     await settle()
     expect(document.body.textContent).toContain('$12.34')
     const summary = document.querySelector('a[href="/dashboard/billing"]')!
-    expect(summary.getAttribute('aria-label')).toBeNull()
+    expect(summary.getAttribute('aria-label')).toBe('View billing and balance, $12.34 left')
     expect(summary.textContent).toContain('$12.34')
     expect(requests.sort()).toEqual(['/organization/org-a/plan', '/organization/org-a/wallet'])
     scope.id = 'org-b'
     await render()
     expect(document.body.textContent).not.toContain('$12.34')
+    expect(summary.getAttribute('aria-label')).toBe('View billing and balance')
     pending.get('/organization/org-b/wallet')!()
     await settle()
     expect(document.body.textContent).not.toContain('$56.78')
+    expect(summary.getAttribute('aria-label')).toBe('View billing and balance')
     pending.get('/organization/org-b/plan')!()
     await settle()
     expect(document.body.textContent).toContain('$56.78')
+    expect(summary.getAttribute('aria-label')).toBe('View billing and balance, $56.78 left')
     expect(requests).toContain('/organization/org-b/wallet')
     expect(requests).toContain('/organization/org-b/plan')
     scope.role = 'member'

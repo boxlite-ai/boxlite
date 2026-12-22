@@ -229,10 +229,9 @@ export const handlers = [
   // Latest-main Members also loads outgoing invitations; keep desktop preview offline.
   http.get(`${API_URL}/organizations/:organizationId/invitations`, () => HttpResponse.json([])),
   http.get(`${API_URL}/box/paginated`, ({ request }) => {
-    // Respect the ?states=… filter so the fleet count cards (running / stopped)
-    // show real per-state counts in mock, not just the unfiltered total.
     const searchParams = new URL(request.url).searchParams
     const states = searchParams.getAll('states').flatMap((s) => s.split(','))
+    const prefix = searchParams.get('name')?.toLowerCase()
     // A brand-new account has no boxes, which static fixtures cannot show;
     // `localStorage['qs-empty-demo'] = '1'` empties the list for that screen.
     if (
@@ -241,14 +240,14 @@ export const handlers = [
     ) {
       return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items: [], total: 0 })
     }
-    if (states.length === 0) {
-      const agentBox = quickstartHandoffDemoBox()
-      if (!agentBox) return HttpResponse.json(MOCK_PAGINATED_BOXES)
-      const items = [agentBox, ...MOCK_PAGINATED_BOXES.items]
-      return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items, total: items.length })
-    }
-    const items = MOCK_BOXES.filter((b) => b.state != null && states.includes(b.state))
-    return HttpResponse.json({ items, total: items.length, page: 1, totalPages: 1 })
+    const agentBox = quickstartHandoffDemoBox()
+    const boxes = agentBox ? [agentBox, ...MOCK_BOXES] : MOCK_BOXES
+    const items = boxes.filter(
+      (box) =>
+        (!prefix || box.name?.toLowerCase().startsWith(prefix)) &&
+        (!states.length || (box.state != null && states.includes(box.state))),
+    )
+    return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items, total: items.length })
   }),
   // The Box API's create, which the New Box dialog calls on the page's own
   // origin. The box pulls for a moment, then starts; reaching STARTED is what

@@ -44,8 +44,8 @@ export function ResourcePagination({
   }
   if (totalItems === 0 && pageIndex === 0 && !isPagingLocked) return null
   return (
-    <div className="flex flex-none flex-col gap-3 px-0 py-4 font-sans text-meta text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-4">
+    <div className="flex flex-none flex-wrap items-center justify-between gap-2 py-3 font-sans text-meta text-muted-foreground">
+      <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:gap-4">
         <span>{itemRangeLabel}</span>
         {showPageSizeSelector && (
           <div className="flex items-center gap-2">
@@ -71,8 +71,12 @@ export function ResourcePagination({
           </div>
         )}
       </div>
-      <div className="flex items-center gap-[7px]">
-        <span className="inline-flex min-w-[92px] items-center justify-end gap-1 normal-case tracking-normal">
+      <div
+        className={
+          pageCount <= 1 && pageIndex === 0 ? 'hidden sm:flex' : 'flex flex-wrap items-center gap-1 sm:gap-[7px]'
+        }
+      >
+        <span className="inline-flex items-center gap-1 normal-case tracking-normal sm:min-w-[92px] sm:justify-end">
           {isPageFetching ? (
             <>
               <BoxCube state="building" size={18} />

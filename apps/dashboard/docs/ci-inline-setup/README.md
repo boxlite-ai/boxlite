@@ -1,7 +1,7 @@
 # Inline workflow setup
 
 ## Contract
-CI uses one sidebar entry, two page tabs and inline workflow setup in the Runners
+CI uses one entry under Applications, two page tabs and inline workflow setup in the Runners
 empty inventory. Keep the existing Console shell, capacity/filter toolbar,
 Runners/Connects routes, connection authorization and runner inventory intact.
 An empty runner inventory is not evidence of first use or completion.
@@ -34,9 +34,12 @@ Preview: `/dashboard/ci?preview=ci-disconnected`, `ci-connected`, `ci-unknown`,
 
 ## Navigation and cardinality
 
-The sidebar exposes one CI destination, active for both CI routes. A stable CI
-page header contains two always-visible content tabs: Runners and GitHub connections.
+Choose **CI** under **Applications** in the sidebar. Below 1160px, open the navigation menu and select **CI** under **Applications**.
+Both routes highlight the same destination.
+
+The CI page header contains two always-visible tabs, Runners and GitHub connections.
 Tabs update the existing URLs, so direct links, refresh and browser history work.
+
 Both desktop and mobile use the same tabs and keyboard interaction. There is no
 separate Back to CI or page-header connection button.
 

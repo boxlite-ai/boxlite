@@ -15,6 +15,7 @@ import {
 import { ColumnFiltersState, SortingState } from '@tanstack/react-table'
 
 export interface BoxTableProps {
+  view?: 'cards' | 'list'
   data: Box[]
   boxIsLoading: Record<string, boolean>
   boxStateIsTransitioning: Record<string, boolean>
