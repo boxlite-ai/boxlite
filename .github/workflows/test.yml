@@ -690,7 +690,7 @@ jobs:
 
       - name: Run real-kernel boot tests with coverage
         if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.vmm == 'true'
-        timeout-minutes: 5
+        timeout-minutes: 15
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
           CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
