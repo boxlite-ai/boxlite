@@ -286,9 +286,10 @@ pub struct BoxState {
     /// Last completed online resize target in GiB.
     #[serde(default)]
     pub disk_size_gb: Option<u64>,
-    /// Last completed online CPU target and any unconfirmed operation.
+    /// Last completed online CPU target.
     #[serde(default)]
     pub cpu_allocation: Option<CpuCount>,
+    /// Canonical core count. An opaque marker from an older writer requires restart.
     #[serde(default)]
     pub cpu_pending: Option<String>,
     /// PID and process start fingerprint of the last CPU-checked boot.

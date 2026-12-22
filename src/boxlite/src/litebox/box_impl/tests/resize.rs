@@ -197,7 +197,13 @@ impl Guest for ResizeGuest {
             std::future::pending::<()>().await;
         }
         let mut cpu = self.0.cpu.lock();
-        if let Some(quota) = req.into_inner().quota_us {
+        let req = req.into_inner();
+        if let Some(count) = req.online_count {
+            assert!(count <= cpu.granted);
+            cpu.writes.push(("online", count.into()));
+            cpu.online = count;
+        }
+        if let Some(quota) = req.quota_us {
             cpu.writes.push(("quota", quota));
             if let Some(code) = cpu.fail_quota.take() {
                 return Err(Status::new(code, "injected quota failure"));
@@ -209,21 +215,15 @@ impl Guest for ResizeGuest {
             online: (0..cpu.online).collect(),
             cpu_max: format!("{} 100000", cpu.quota),
             running: cpu.running,
+            revision: 1,
         }))
     }
 
     async fn set_online_cpus(
         &self,
-        req: Request<SetOnlineCpusRequest>,
+        _: Request<SetOnlineCpusRequest>,
     ) -> Result<Response<SetOnlineCpusResponse>, Status> {
-        let count = req.into_inner().count;
-        let mut cpu = self.0.cpu.lock();
-        assert!(count <= cpu.granted);
-        cpu.writes.push(("online", count.into()));
-        cpu.online = count;
-        Ok(Response::new(SetOnlineCpusResponse {
-            online: (0..count).collect(),
-        }))
+        Err(Status::unimplemented("unused"))
     }
     async fn memory_observation(
         &self,
@@ -670,7 +670,57 @@ async fn cpu_reconnect_requires_verified_staged_init_or_observed_running_init() 
 }
 
 #[tokio::test]
-async fn resize_cpus_orders_grants_rolls_back_and_fences_unknown_writes() {
+async fn resize_cpus_releases_admission_when_the_database_is_busy() {
+    for attached in [true, false] {
+        check_cpu_admission_under_contention(attached).await;
+    }
+}
+
+async fn check_cpu_admission_under_contention(attached: bool) {
+    let gate = GuestGate::new();
+    let (f, live) = staged_resources(
+        gate.clone(),
+        VmmKind::Native,
+        cpu_options(),
+        BoxStatus::Running,
+    )
+    .await;
+    let mut live = Some(live);
+    if attached {
+        assert!(f.inner.live.set(live.take().unwrap()).is_ok());
+    }
+    let db = f.inner.runtime.box_manager.db();
+    let (locked, ready) = oneshot::channel();
+    let (unlock, release) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.conn();
+        locked.send(()).unwrap();
+        release.recv_timeout(Duration::from_secs(5))
+    });
+    ready.await.unwrap();
+    let request = crate::ResizeOptions {
+        cpus: Some(4.0),
+        ..Default::default()
+    };
+    let result = f.bx.resize(request).await;
+    let _ = unlock.send(());
+    assert!(
+        holder.join().unwrap().is_ok(),
+        "CPU resize waited for the shared database lock, attached={attached}"
+    );
+    assert!(matches!(result, Err(BoxliteError::Database(_))));
+    assert!(gate.cpu.lock().writes.is_empty());
+    if let Some(live) = live {
+        assert!(f.inner.live.set(live).is_ok());
+    }
+    assert_eq!(
+        f.bx.resize(request).await.unwrap().cpus.unwrap().cores(),
+        4.0
+    );
+}
+
+#[tokio::test]
+async fn resize_cpus_resumes_partial_changes_and_retries_persistence() {
     let gate = GuestGate::new();
     let f = cpu_fixture(gate.clone()).await;
     let resize = |cpus| {
@@ -697,13 +747,16 @@ async fn resize_cpus_orders_grants_rolls_back_and_fences_unknown_writes() {
             ("quota", 400000),
             ("online", 1),
             ("grant", 1),
-            ("quota", 100000),
-            ("grant", 4),
-            ("online", 4),
-            ("quota", 400000)
+            ("quota", 100000)
         ]
     );
-    // A rejected final commit must undo the live change before permitting a retry.
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap().cpus, None);
+    assert!(resize(3.0).await.is_err());
+    let shrunk = resize(1.0).await.unwrap();
+    assert_eq!(shrunk.cpus.unwrap().cores(), 1.0);
+    assert_eq!(&gate.cpu.lock().writes[6..], &[("quota", 100000)]);
+
+    // A failed final commit leaves the live allocation in place for retry.
     let db = f.inner.runtime.box_manager.db();
     db.conn()
         .execute_batch(
@@ -712,22 +765,22 @@ async fn resize_cpus_orders_grants_rolls_back_and_fences_unknown_writes() {
          BEGIN SELECT RAISE(ABORT, 'injected persistence failure'); END;",
         )
         .unwrap();
-    assert!(
-        resize(3.0)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("not saved")
-    );
-    assert_eq!(gate.cpu.lock().online, 4);
-    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), result);
-    let shrunk = resize(1.0).await.unwrap();
+    assert!(resize(3.0).await.is_err());
+    assert_eq!(gate.cpu.lock().online, 3);
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap().cpus, None);
+    db.conn()
+        .execute_batch("DROP TRIGGER fail_cpu_commit")
+        .unwrap();
+    gate.cpu.lock().writes.clear();
+    let committed = resize(3.0).await.unwrap();
+    assert_eq!(committed.cpus.unwrap().cores(), 3.0);
+    assert!(gate.cpu.lock().writes.is_empty());
     f.inner
         .runtime
         .box_manager
         .save_box(f.inner.id(), &stale)
         .unwrap();
-    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), shrunk);
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), committed);
     gate.cpu.lock().fail_quota = Some(tonic::Code::DeadlineExceeded);
     assert!(resize(2.0).await.is_err());
     f.inner
@@ -751,6 +804,14 @@ async fn resize_cpus_orders_grants_rolls_back_and_fences_unknown_writes() {
         .unwrap();
     assert_eq!(disk.disk_size_gb, 20);
     assert_eq!(f.bx.resize(Default::default()).await.unwrap().cpus, None);
+    assert_eq!(resize(2.0).await.unwrap().cpus.unwrap().cores(), 2.0);
+    assert_eq!(
+        resize(4.0).await.unwrap(),
+        crate::BoxResources {
+            disk_size_gb: 20,
+            ..result
+        }
+    );
 }
 
 const SAVED_DISK_GIB: u64 = 20;

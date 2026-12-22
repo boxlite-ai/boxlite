@@ -54,6 +54,7 @@ pub(crate) struct GuestServer {
 
     /// Serializes guest CPU writes even when their RPC has timed out.
     pub(super) cpu_resize: Arc<tokio::sync::Semaphore>,
+    pub(super) cpu_revision: std::sync::atomic::AtomicU64,
 
     /// The listener restricts the guest service to the host vsock peer.
     pub(super) host_vsock: bool,
@@ -90,6 +91,7 @@ impl GuestServer {
             ssh_manager: Arc::new(crate::service::ssh::SshManager::default()),
             frozen_mounts: Mutex::new(Vec::new()),
             cpu_resize: Arc::new(tokio::sync::Semaphore::new(1)),
+            cpu_revision: Default::default(),
             host_vsock: false,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_exits: Arc::new(Mutex::new(HashMap::new())),

@@ -1,13 +1,13 @@
-//! Apply one allocation under lifecycle admission. The persisted marker fences
-//! retries if a remote writer might still complete after its caller timed out.
+//! Reconcile one absolute CPU target under the disk and lifecycle locks.
 
 use super::*;
 use crate::BoxResources;
 use crate::jailer::cgroup;
 use crate::portal::interfaces::GuestInterface;
 use crate::runtime::cpu_count::{CPU_PERIOD_US, CpuCount};
-use rusqlite::{OpenFlags, params};
-use tokio::time::{Instant as Deadline, timeout_at};
+use crate::vmm::VcpuStatus;
+use boxlite_shared::CpuResourcesResponse;
+use tokio::time::timeout;
 
 const CPU_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -15,51 +15,71 @@ fn failure(reason: impl std::fmt::Display) -> BoxliteError {
     BoxliteError::Engine(format!("CPU resize: {reason}"))
 }
 
-struct Controls<'a> {
-    bx: &'a BoxImpl,
-    vm: &'a VmHandle,
-    guest: GuestInterface,
-    // Cancellation while awaiting a write leaves its completion unknown.
-    writing: bool,
-    boot_targets: u64,
+struct CpuSample {
+    grants: VcpuStatus,
+    guest: CpuResourcesResponse,
+    host_limit: Option<String>,
 }
 
-impl Controls<'_> {
-    fn quota(&self, cpus: CpuCount) -> u64 {
-        let limits = &self.bx.config.options.advanced.security.resource_limits;
-        cpus.cfs_quota_us(limits.max_cpu_time)
+impl CpuSample {
+    fn host_needs_update(&self, limit: &str) -> bool {
+        self.host_limit.as_ref().is_some_and(|s| s.trim() != limit)
     }
 
-    async fn inspect(&mut self) -> BoxliteResult<(u32, boxlite_shared::CpuResourcesResponse)> {
-        let status = self.vm.vcpu_status().await?;
-        self.boot_targets = status.boot_targets;
-        let count = status.target;
-        let state = self
-            .guest
-            .cpu_resources(self.bx.container_id(), None)
-            .await
-            .map_err(failure)?;
-        let capacity = u32::from(self.bx.config.options.cpu_ceiling()?);
-        if !state.present.iter().copied().eq(0..capacity)
-            || state.online.iter().any(|&cpu| cpu >= count)
-        {
-            return Err(failure("guest topology does not match the reserved CPUs"));
+    fn verify(&self, cpus: CpuCount, limit: &str) -> BoxliteResult<()> {
+        if self.host_needs_update(limit) {
+            return Err(failure(format!("host cpu.max does not match {limit}")));
         }
-        Ok((count, state))
-    }
-
-    async fn verify(&mut self, cpus: CpuCount) -> BoxliteResult<bool> {
-        let (count, state) = self.inspect().await?;
-        let quota = format!("{} {CPU_PERIOD_US}", self.quota(cpus));
-        if count != u32::from(cpus.vcpus())
-            || !state.online.iter().copied().eq(0..count)
-            || state.cpu_max.trim() != quota
+        let count = u32::from(cpus.vcpus());
+        if self.grants.target != count
+            || !self.guest.online.iter().copied().eq(0..count)
+            || self.guest.cpu_max.trim() != limit
         {
             return Err(failure("unexpected grants, online CPUs or guest cpu.max"));
         }
-        if self.bx.config.options.advanced.security.jailer_enabled {
-            let path = cgroup::cgroup_path(self.bx.id().as_str());
-            let pid = self.vm.checked_record()?.pid.to_string();
+        Ok(())
+    }
+}
+
+impl BoxImpl {
+    fn cpu_quota(&self, cpus: CpuCount) -> u64 {
+        cpus.cfs_quota_us(
+            self.config
+                .options
+                .advanced
+                .security
+                .resource_limits
+                .max_cpu_time,
+        )
+    }
+
+    fn cpu_limit(&self, cpus: CpuCount) -> String {
+        format!("{} {CPU_PERIOD_US}", self.cpu_quota(cpus))
+    }
+
+    async fn sample_cpus(
+        &self,
+        vm: &VmHandle,
+        guest: &mut GuestInterface,
+    ) -> BoxliteResult<CpuSample> {
+        let grants = vm.vcpu_status().await?;
+        let guest = guest
+            .cpu_resources(self.container_id(), 0, None, None)
+            .await
+            .map_err(failure)?;
+        let options = &self.config.options;
+        if !guest
+            .present
+            .iter()
+            .copied()
+            .eq(0..u32::from(options.cpu_ceiling()?))
+            || guest.online.iter().any(|&cpu| cpu >= grants.target)
+        {
+            return Err(failure("guest topology does not match the reserved CPUs"));
+        }
+        let host_limit = if options.advanced.security.jailer_enabled {
+            let path = cgroup::cgroup_path(self.id().as_str());
+            let pid = vm.checked_record()?.pid.to_string();
             if !std::fs::read_to_string(path.join("cgroup.procs"))?
                 .lines()
                 .any(|p| p == pid)
@@ -68,135 +88,61 @@ impl Controls<'_> {
                     "shim is outside the box cgroup, check CPU controller delegation",
                 ));
             }
-            if std::fs::read_to_string(path.join("cpu.max"))?.trim() != quota {
-                return Err(failure(format!("host cpu.max does not match {quota}")));
-            }
-        }
-        Ok(state.running)
+            Some(std::fs::read_to_string(path.join("cpu.max"))?)
+        } else {
+            None
+        };
+        Ok(CpuSample {
+            grants,
+            guest,
+            host_limit,
+        })
     }
 
-    async fn grant(&mut self, count: u32, deadline: Deadline) -> BoxliteResult<()> {
-        self.writing = true;
-        let result = self
-            .vm
-            .set_vcpu_count(count, deadline.saturating_duration_since(Deadline::now()))
-            .await;
-        self.writing = matches!(result, Err(VmmError::Io(_) | VmmError::Worker(_)));
-        result.map_err(Into::into)
-    }
-
-    fn received<T>(&mut self, reply: Result<T, Box<tonic::Status>>) -> BoxliteResult<T> {
-        self.writing = reply.as_ref().is_err_and(|s| {
-            !matches!(
-                s.code(),
-                tonic::Code::FailedPrecondition | tonic::Code::InvalidArgument
-            )
-        });
-        reply.map_err(failure)
-    }
-
-    // Use fresh observations for both forward work and rollback. In particular,
-    // a failed guest operation can have changed a subset of the CPUs.
-    async fn apply(&mut self, cpus: CpuCount, deadline: Deadline) -> BoxliteResult<()> {
-        let (count, state) = self.inspect().await?;
-        if !state.running {
-            return Err(failure("container init is not running"));
-        }
+    async fn apply_cpus(
+        &self,
+        vm: &VmHandle,
+        guest: &mut GuestInterface,
+        sample: &CpuSample,
+        cpus: CpuCount,
+    ) -> BoxliteResult<()> {
         let target = u32::from(cpus.vcpus());
-        if target > count {
-            self.grant(target, deadline).await?;
+        let granted = sample.grants.target;
+        let id = self.container_id();
+        let revision = sample.guest.revision;
+        if target > granted {
+            vm.set_vcpu_count(target, CPU_TIMEOUT).await?;
         }
-        if !state.online.iter().copied().eq(0..target) {
-            self.writing = true;
-            let reply = self.guest.set_online_cpus(cpus.vcpus()).await;
-            if !self.received(reply)?.into_iter().eq(0..target) {
+        if !sample.guest.online.iter().copied().eq(0..target) {
+            let actual = guest
+                .cpu_resources(id, revision, Some(target), None)
+                .await
+                .map_err(failure)?;
+            if !actual.online.into_iter().eq(0..target) {
                 return Err(failure("guest did not confirm the requested CPUs"));
             }
         }
-        if target < count {
-            self.grant(target, deadline).await?;
+        if target < granted {
+            vm.set_vcpu_count(target, CPU_TIMEOUT).await?;
         }
-        self.writing = true;
-        let reply = self
-            .guest
-            .cpu_resources(self.bx.container_id(), Some(self.quota(cpus)))
-            .await;
-        self.received(reply)?;
-        let security = &self.bx.config.options.advanced.security;
-        if security.jailer_enabled {
-            cgroup::set_cpu_max(self.bx.id().as_str(), cpus, &security.resource_limits)
+        let limit = self.cpu_limit(cpus);
+        if sample.guest.cpu_max.trim() != limit {
+            guest
+                .cpu_resources(id, revision, None, Some(self.cpu_quota(cpus)))
+                .await
                 .map_err(failure)?;
         }
-        if !self.verify(cpus).await? {
+        if sample.host_needs_update(&limit) {
+            let security = &self.config.options.advanced.security;
+            cgroup::set_cpu_max(self.id().as_str(), cpus, &security.resource_limits)
+                .map_err(failure)?;
+        }
+        let actual = self.sample_cpus(vm, guest).await?;
+        actual.verify(cpus, &limit)?;
+        if !actual.guest.running {
             return Err(failure("container stopped during resize"));
         }
         Ok(())
-    }
-}
-
-// A separate connection with no busy wait keeps the lifecycle lock independent
-// of unrelated database users. Compare the complete row to protect stale runs.
-struct Saved {
-    json: String,
-    state: BoxState,
-}
-
-impl BoxImpl {
-    fn cpu_connection(&self) -> BoxliteResult<rusqlite::Connection> {
-        self.runtime
-            .box_manager
-            .db()
-            .open_separate(OpenFlags::SQLITE_OPEN_READ_WRITE, Duration::ZERO)
-            .map_err(|e| BoxliteError::Database(e.to_string()))
-    }
-
-    fn saved_cpus(&self) -> BoxliteResult<Saved> {
-        let json: String = self
-            .cpu_connection()?
-            .query_row(
-                "SELECT json FROM box_state WHERE id=?1",
-                [self.id().as_str()],
-                |row| row.get(0),
-            )
-            .map_err(|e| BoxliteError::Database(e.to_string()))?;
-        let state = serde_json::from_str(&json)
-            .map_err(|e| BoxliteError::Database(format!("invalid CPU state: {e}")))?;
-        self.refresh_cached_state(&state)?;
-        Ok(Saved { json, state })
-    }
-
-    fn save_cpus(
-        &self,
-        before: &Saved,
-        pending: Option<&str>,
-        allocation: Option<CpuCount>,
-        deadline: Deadline,
-    ) -> BoxliteResult<Saved> {
-        if Deadline::now() >= deadline {
-            return Err(failure("persistence deadline exceeded"));
-        }
-        let result = self.cpu_connection()?.execute(
-            "UPDATE box_state SET json=json_set(json,'$.cpu_pending',?1,'$.cpu_allocation',?2)
-             WHERE id=?3 AND json=?4",
-            params![
-                pending,
-                allocation.map(CpuCount::cores),
-                self.id().as_str(),
-                before.json
-            ],
-        );
-        // Read independently even after a failed acknowledgement.
-        if let Err(error) = result {
-            tracing::warn!(%error, "checking CPU write outcome");
-        }
-        let saved = self.saved_cpus()?;
-        if saved.state.status != BoxStatus::Running
-            || saved.state.pid != before.state.pid
-            || saved.state.started_at != before.state.started_at
-        {
-            return Err(failure("run changed during persistence"));
-        }
-        Ok(saved)
     }
 
     pub(super) async fn check_cpu_boot(
@@ -205,17 +151,10 @@ impl BoxImpl {
         session: &GuestSession,
         cpus: CpuCount,
     ) -> BoxliteResult<bool> {
-        // Stop needs the lifecycle lock held by both startup and reconnect.
-        tokio::time::timeout(CPU_TIMEOUT, async {
-            Controls {
-                bx: self,
-                vm,
-                guest: session.guest().await?,
-                writing: false,
-                boot_targets: 0,
-            }
-            .verify(cpus)
-            .await
+        timeout(CPU_TIMEOUT, async {
+            let sample = self.sample_cpus(vm, &mut session.guest().await?).await?;
+            sample.verify(cpus, &self.cpu_limit(cpus))?;
+            Ok(sample.guest.running)
         })
         .await
         .map_err(|_| failure("boot verification timed out"))?
@@ -239,47 +178,66 @@ impl BoxImpl {
             ));
         }
         if !self.live.initialized() {
-            self.existing_live_state().await?;
+            let _guard = self.acquire_operation_lock().await?;
+            timeout(
+                CPU_TIMEOUT,
+                self.live.get_or_try_init(|| async {
+                    let state = self
+                        .runtime
+                        .box_manager
+                        .store()
+                        .try_load_state(self.id().as_str())?;
+                    self.refresh_cached_state(&state)?;
+                    if self.shutdown_token.is_cancelled() {
+                        return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
+                    }
+                    let (live, _, _) = self
+                        .init_live_state(InitMode::CpuResize, false, None)
+                        .await?;
+                    Ok(live)
+                }),
+            )
+            .await
+            .map_err(|_| failure("reattach timed out"))??;
         }
         let _disk = OwnedLockGuard::new_async(self.disk_locker()?).await;
-        let lock = self
-            .state
-            .read()
-            .lock_id
-            .ok_or_else(|| failure("missing lifecycle lock"))?;
-        let _guard = OwnedLockGuard::new_async(self.runtime.lock_manager.retrieve(lock)?).await;
-        let forward = Deadline::now() + CPU_TIMEOUT;
-        let end = forward + Duration::from_secs(15);
-        let saved = self.saved_cpus()?;
+        let _guard = self.acquire_operation_lock().await?;
+        timeout(CPU_TIMEOUT, self.resize_cpus_locked(target))
+            .await
+            .map_err(|_| failure("timed out, retry the same CPU target"))?
+    }
+
+    async fn resize_cpus_locked(&self, target: CpuCount) -> BoxliteResult<BoxResources> {
+        // Stop needs the lifecycle lock, so refresh without waiting on the shared connection.
+        let manager = &self.runtime.box_manager;
+        let state = manager.store().try_load_state(self.id().as_str())?;
+        self.refresh_cached_state(&state)?;
         let live = self.existing_live_state_locked().await?;
-        let record = live.vm.checked_record()?;
-        if record.start_time.is_none()
-            || saved.state.pid != Some(record.pid)
-            || saved.state.lock_id != Some(lock)
-        {
+        let vm = &live.vm;
+        let record = vm.checked_record()?;
+        if record.start_time.is_none() || state.pid != Some(record.pid) {
             return Err(failure("stale VM identity"));
         }
-        let resources = BoxResources::from_disk(&self.layout.disk_path(), options, &saved.state)?;
-        let old = resources
-            .cpus
-            .ok_or_else(|| failure("unsettled CPU change, stop and restart the box"))?;
-        let mut controls = timeout_at(forward, async {
-            let mut controls = Controls {
-                bx: self,
-                vm: &live.vm,
-                guest: live.guest_session.guest().await?,
-                writing: false,
-                boot_targets: 0,
-            };
-            if !controls.verify(old).await? {
-                return Err(failure("container init has not started"));
+        let options = &self.config.options;
+        let mut resources = BoxResources::from_disk(&self.layout.disk_path(), options, &state)?;
+        let requested = target.cores().to_string();
+        if let Some(value) = &state.cpu_pending
+            && value != &requested
+        {
+            return Err(failure(format!(
+                "retry pending CPU target {value} or restart the box"
+            )));
+        }
+        let mut guest = live.guest_session.guest().await?;
+        let sample = self.sample_cpus(vm, &mut guest).await?;
+        if !sample.guest.running {
+            return Err(failure("container init has not started"));
+        }
+        if let Some(current) = resources.cpus {
+            sample.verify(current, &self.cpu_limit(current))?;
+            if current == target {
+                return Ok(resources);
             }
-            Ok(controls)
-        })
-        .await
-        .map_err(|_| failure("preflight timed out"))??;
-        if old == target {
-            return Ok(resources);
         }
         let conflict = options
             .advanced
@@ -294,64 +252,31 @@ impl BoxImpl {
                     )
                 })
             });
-        if controls.boot_targets & (1u64 << (target.vcpus() - 1)) == 0 || conflict {
+        if sample.grants.boot_targets & (1u64 << (target.vcpus() - 1)) == 0 || conflict {
             return Err(BoxliteError::InvalidArgument(
                 "cannot boot the requested CPUs with this kernel command line".into(),
             ));
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        let previous = saved.state.cpu_allocation;
-        let marked = self.save_cpus(&saved, Some(&id), previous, forward)?;
-        let owns = |row: &Saved| {
-            row.state.cpu_pending.as_deref() == Some(id.as_str())
-                && row.state.cpu_allocation == previous
-        };
-        if !owns(&marked) {
-            return Err(failure("could not record pending change"));
+        if sample.guest.revision == 0 {
+            return Err(BoxliteError::Unsupported(
+                "guest lacks retryable CPU resize".into(),
+            ));
         }
-        let error = match timeout_at(forward, controls.apply(target, forward)).await {
-            Ok(Ok(())) if Deadline::now() < forward => {
-                let row = self
-                    .save_cpus(&marked, None, Some(target), forward)
-                    .map_err(|e| {
-                        failure(format!("commit uncertain, inspect box before retry: {e}"))
-                    })?;
-                if row.state.cpu_pending.is_none() && row.state.cpu_allocation == Some(target) {
-                    return Ok(BoxResources {
-                        cpus: Some(target),
-                        ..resources
-                    });
-                }
-                if !owns(&row) {
-                    return Err(failure("unexpected CPU commit outcome"));
-                }
-                failure("CPU allocation was not saved")
-            }
-            Ok(Err(error)) => error,
-            _ => failure("timed out"),
-        };
-        let uncertain = || {
-            failure(format!(
-                "{error}, CPU state uncertain, stop and restart the box"
-            ))
-        };
-        if controls.writing {
-            return Err(uncertain());
+        if state.cpu_pending.is_none() {
+            manager.save_cpu_resize(
+                self.id(),
+                record.pid,
+                state.cpu_allocation,
+                Some(&requested),
+            )?;
+            self.state.write().cpu_pending = Some(requested);
         }
-        let row = self.saved_cpus().map_err(|_| uncertain())?;
-        if row.state.status != BoxStatus::Running
-            || row.state.pid != saved.state.pid
-            || !owns(&row)
-            || !matches!(timeout_at(end, controls.apply(old, end)).await, Ok(Ok(())))
-        {
-            return Err(uncertain());
-        }
-        let restored = self
-            .save_cpus(&row, None, previous, end)
-            .map_err(|_| uncertain())?;
-        if restored.state.cpu_pending.is_some() || restored.state.cpu_allocation != previous {
-            return Err(uncertain());
-        }
-        Err(error)
+        self.apply_cpus(vm, &mut guest, &sample, target).await?;
+        manager.save_cpu_resize(self.id(), record.pid, Some(target), None)?;
+        let mut state = self.state.write();
+        state.cpu_allocation = Some(target);
+        state.cpu_pending = None;
+        resources.cpus = Some(target);
+        Ok(resources)
     }
 }

@@ -537,8 +537,17 @@ Restart and disk copies use the last committed allocation and preserve
 the original ceiling. Cancellation of the caller leaves the operation running.
 
 Use `bx.resize(ResizeOptions::default())` to query the disk and committed
-CPU resources. If a write cannot be confirmed or safely rolled back,
-`cpus` is `None` and further CPU changes require a stop and restart.
+CPU resources. BoxLite saves the target before the first change. If the
+operation stops partway through, `cpus` is `None` and completed steps stay
+in effect.
+
+Retry the same target to finish the remaining steps. For example, if
+shrinking from 4 to 1 leaves just the quota update pending, retrying 1
+keeps the single online CPU. Wait for any in-flight guest operation to
+finish before retrying.
+
+To choose a different CPU target, finish the pending change first or stop
+and restart the box to restore the last committed allocation.
 
 Disk operations remain available. Send CPU, disk and memory changes separately.
 

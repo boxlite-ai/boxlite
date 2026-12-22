@@ -152,6 +152,7 @@ async fn online_cpu_resize_survives_restart() {
     let mut options = common::alpine_opts();
     options.cpus = Some(1.0);
     options.max_cpus = Some(4);
+    options.detach = true;
     options.advanced.security.jailer_enabled = false;
     custom_kernel::configure(
         &mut options,
@@ -162,6 +163,12 @@ async fn online_cpu_resize_survives_restart() {
     bx.start().await.unwrap();
     let online = "cat /sys/devices/system/cpu/online";
     assert_eq!(shell_output(&bx, online).await.trim(), "0");
+    // Make resize the first operation on a fresh handle to the running VM.
+    let id = bx.id().to_string();
+    drop(bx);
+    drop(runtime);
+    let runtime = native_runtime(&home);
+    let bx = runtime.get(&id).await.unwrap().unwrap();
     for (cores, ids) in [(4.0, "0-3"), (2.0, "0-1")] {
         let result = bx
             .resize(ResizeOptions {
@@ -173,7 +180,6 @@ async fn online_cpu_resize_survives_restart() {
         assert_eq!(result.cpus.unwrap().cores(), cores);
         assert_eq!(shell_output(&bx, online).await.trim(), ids);
     }
-    let id = bx.id().to_string();
     bx.stop().await.unwrap();
     drop(bx);
     let restarted = runtime.get(&id).await.unwrap().unwrap();

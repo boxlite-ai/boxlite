@@ -274,29 +274,19 @@ impl GuestInterface {
     pub(crate) async fn cpu_resources(
         &mut self,
         id: &str,
+        revision: u64,
+        online_count: Option<u32>,
         quota_us: Option<u64>,
     ) -> Result<boxlite_shared::CpuResourcesResponse, Box<tonic::Status>> {
         self.client
             .cpu_resources(boxlite_shared::CpuResourcesRequest {
                 container_id: id.into(),
+                revision,
+                online_count,
                 quota_us,
             })
             .await
             .map(tonic::Response::into_inner)
-            .map_err(Box::new)
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) async fn set_online_cpus(
-        &mut self,
-        count: u8,
-    ) -> Result<Vec<u32>, Box<tonic::Status>> {
-        self.client
-            .set_online_cpus(boxlite_shared::SetOnlineCpusRequest {
-                count: count.into(),
-            })
-            .await
-            .map(|r| r.into_inner().online)
             .map_err(Box::new)
     }
 

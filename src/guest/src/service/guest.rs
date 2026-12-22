@@ -377,6 +377,16 @@ impl GuestService for GuestServer {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::unavailable("CPU operation in progress"))?;
+        // The permit covers both revision validation and the blocking work.
+        // A delayed RPC must not change CPUs after a retry observed them.
+        use std::sync::atomic::Ordering::Relaxed;
+        let revision = if request.quota_us.is_none() && request.online_count.is_none() {
+            self.cpu_revision.fetch_add(1, Relaxed) + 1
+        } else if request.revision == 0 || request.revision != self.cpu_revision.load(Relaxed) {
+            return Err(Status::aborted("stale CPU observation"));
+        } else {
+            request.revision
+        };
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let runner = crate::container::zygote::ZYGOTE
@@ -385,14 +395,21 @@ impl GuestService for GuestServer {
             let (running, cpu_max) = runner
                 .cpu_resources(request.container_id, request.quota_us)
                 .map_err(|e| e.to_string())?;
-            let (present, online) = crate::cpus::Cpus::new(crate::cpus::SYSFS_CPUS)
-                .topology()
-                .map_err(|e| e.to_string())?;
+            let cpus = crate::cpus::Cpus::new(crate::cpus::SYSFS_CPUS);
+            if let Some(count) = request.online_count {
+                if !running {
+                    return Err("container is not running".to_string());
+                }
+                cpus.set_online_count(count as usize)
+                    .map_err(|e| e.to_string())?;
+            }
+            let (present, online) = cpus.topology().map_err(|e| e.to_string())?;
             Ok::<_, String>(Response::new(boxlite_shared::CpuResourcesResponse {
                 present,
                 online,
                 cpu_max,
                 running,
+                revision,
             }))
         });
         tokio::time::timeout(SET_ONLINE_CPUS_TIMEOUT, task)

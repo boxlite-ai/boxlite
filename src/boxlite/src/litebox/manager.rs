@@ -175,6 +175,18 @@ impl BoxManager {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn save_cpu_resize(
+        &self,
+        id: &BoxID,
+        pid: u32,
+        allocation: Option<crate::runtime::cpu_count::CpuCount>,
+        pending: Option<&str>,
+    ) -> BoxliteResult<()> {
+        self.store
+            .update_cpu_resize(id.as_str(), pid, allocation, pending)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn save_memory_resize(
         &self,
         id: &BoxID,

@@ -87,7 +87,7 @@ service Guest {
 
   // Host-only update of a running container's cgroup memory.max after online memory resize.
   rpc SetContainerMemoryLimit(SetContainerMemoryLimitRequest) returns (SetContainerMemoryLimitResponse);
-  // Read topology and container placement, optionally updating its bandwidth.
+  // Observe CPU placement or apply a change against the last observation.
   rpc CpuResources(CpuResourcesRequest) returns (CpuResourcesResponse);
 }
 
@@ -333,6 +333,9 @@ message ResizeFilesystemResponse {}
 message CpuResourcesRequest {
   string container_id = 1;
   optional uint64 quota_us = 2;
+  optional uint32 online_count = 3;
+  // A read invalidates writes still in transit from earlier attempts.
+  uint64 revision = 4;
 }
 
 message CpuResourcesResponse {
@@ -340,6 +343,7 @@ message CpuResourcesResponse {
   repeated uint32 online = 2;
   string cpu_max = 3;
   bool running = 4;
+  uint64 revision = 5;
 }
 
 message SetOnlineCpusRequest {

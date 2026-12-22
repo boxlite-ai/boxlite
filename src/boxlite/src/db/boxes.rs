@@ -146,19 +146,30 @@ impl BoxStore {
 
     /// Load box state by ID.
     pub fn load_state(&self, box_id: &str) -> BoxliteResult<Option<BoxState>> {
+        let json = db_err!(self.state_json(&self.db.conn(), box_id))?;
+        Self::parse_state(json)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn try_load_state(&self, box_id: &str) -> BoxliteResult<BoxState> {
+        let json = self
+            .db
+            .try_operation(|conn| self.state_json(conn, box_id))?;
+        Self::parse_state(json)?.ok_or_else(|| BoxliteError::NotFound(box_id.to_owned()))
+    }
+
+    fn state_json(&self, conn: &Connection, box_id: &str) -> rusqlite::Result<Option<String>> {
         #[cfg(any(test, feature = "test-support"))]
         self.state_reads.fetch_add(1, Ordering::Relaxed);
-        let conn = self.db.conn();
+        conn.query_row(
+            "SELECT json FROM box_state WHERE id = ?1",
+            [box_id],
+            |row| row.get(0),
+        )
+        .optional()
+    }
 
-        let json: Option<String> = db_err!(
-            conn.query_row(
-                "SELECT json FROM box_state WHERE id = ?1",
-                params![box_id],
-                |row| row.get(0),
-            )
-            .optional()
-        )?;
-
+    fn parse_state(json: Option<String>) -> BoxliteResult<Option<BoxState>> {
         match json {
             Some(j) => {
                 let state: BoxState = serde_json::from_str(&j).map_err(|e| {
@@ -176,6 +187,12 @@ impl BoxStore {
     /// Returns error if box doesn't exist (Podman pattern: verify RowsAffected).
     pub fn update_state(&self, box_id: &str, state: &BoxState) -> BoxliteResult<()> {
         Self::write_state(&self.db.conn(), box_id, state, None)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn try_update_state(&self, box_id: &str, state: &BoxState) -> BoxliteResult<()> {
+        self.db
+            .try_operation(|conn| Ok(Self::write_state(conn, box_id, state, None)))?
     }
 
     /// The exit watcher retries after releasing lifecycle admission. A busy
@@ -330,6 +347,27 @@ impl BoxStore {
             |row| row.get(0),
         ))?;
         Self::parse_memory_resize(body)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_cpu_resize(
+        &self,
+        box_id: &str,
+        pid: u32,
+        allocation: Option<crate::runtime::cpu_count::CpuCount>,
+        pending: Option<&str>,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json,'$.cpu_allocation',?1,'$.cpu_pending',?2)
+                 WHERE id=?3 AND pid=?4 AND status='running'",
+                params![allocation.map(|count| count.cores()), pending, box_id, pid],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState("CPU resize run changed".into()));
+        }
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
