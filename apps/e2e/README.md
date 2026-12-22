@@ -134,9 +134,12 @@ BOXLITE_E2E_PROFILE=p2 BOXLITE_E2E_FOREIGN_PROFILE=p1 \
 | The shared secret is gone | The same child can still run a command and keeps its environment free of Secret placeholders and original values. |
 
 The verifier, child, and referring Boxes have unique names and bounded
-lifetimes. Teardown runs on failure and waits for destruction before retiring
-the named secret. GET requests retry one transport failure. Guest output and
-response bodies stay out of assertion messages.
+lifetimes. The service fixture alone deletes the verifier. If creation fails
+before returning an ID, it looks up the unique name unless creation reported
+a name conflict. Teardown waits for the referring Boxes to disappear before
+retiring the named secret. Direct REST cleanup allows 45 seconds per Box.
+GET requests retry one transport failure. Guest output and response bodies
+stay out of assertion messages.
 
 For direct private-row checks, run `test_named_secret_lifecycle` on a disposable
 deployment. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with read access
@@ -795,9 +798,11 @@ failures, every one `Organization quota exceeded: disk limit exceeded (max
 512GB)`.
 
 Use `box_cleanup.remove_box(rt, key)` for teardown. It resolves an owned name
-to an ID, requests forced deletion and checks that the ID disappears. A pending
-state change can delay deletion. Cleanup fails after three transient errors
-or 30 seconds, and reports other errors immediately. SimpleBox and CodeBox
+to an ID, requests forced deletion and checks that the ID disappears. Cleanup
+retries DELETE for a pending state change (409, or 400 on older deployments).
+When the API accepts deletion or explicitly reports that this Box is already
+being deleted, cleanup only polls for absence. Other conflicts fail immediately.
+The default limits are three transient errors and 30 seconds. SimpleBox and CodeBox
 cases choose a random name before startup so a partial start can be cleaned
 up even when the SDK cannot expose the ID. A name conflict leaves the existing
 Box alone.

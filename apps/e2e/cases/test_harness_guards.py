@@ -23,12 +23,14 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 import test_checkpoints as checkpoint_case
+import test_named_secret_lifecycle as secret_case
 import test_subdomain as domains
 from e2e_auth import E2EAuthContext
+from network_fixtures import service_box
 from conftest import (
     E2E_AUTO_DELETE_SECONDS,
     E2E_AUTO_STOP_SECONDS,
@@ -86,7 +88,116 @@ def test_checkpoint_lifetime_options_remain_inherited():
 
 
 @pytest.mark.asyncio
-async def test_checkpoint_cleanup_waits_for_pending_stop_and_stable_id_deletion():
+@pytest.mark.parametrize("probe_failed", [True, False])
+async def test_secret_verifier_cleanup_deletes_once_on_failure(monkeypatch, probe_failed):
+    owner = SimpleNamespace(url="https://example.test", token="test", v1=lambda _: "/boxes")
+    runtime = SimpleNamespace(
+        create=AsyncMock(return_value=SimpleNamespace(id="verifier")),
+        get_info=AsyncMock(side_effect=[SimpleNamespace(id="verifier"), None]),
+        remove=AsyncMock(),
+    )
+    monkeypatch.setattr(secret_case, "cloud_foreign_identity", lambda _: object())
+    tunnel = SimpleNamespace(uri=lambda: "https://example.test")
+    monkeypatch.setattr(secret_case, "prepare", AsyncMock(return_value=tunnel))
+    control = SimpleNamespace(status=500 if probe_failed else 403, body=b"")
+    monkeypatch.setattr(secret_case, "access", AsyncMock(return_value=control))
+    replies = [(400, None)]  # Page size precondition.
+    if not probe_failed:
+        replies.extend([(500, None), (200, {"secrets": []})])
+    expected_requests = len(replies)
+    replies.append((404, None))  # A redundant teardown lookup would see absence.
+    request = Mock(side_effect=replies)
+    monkeypatch.setattr(secret_case, "cloud_request", request)
+    failure = "verdict upstream" if probe_failed else "save organization secret"
+    with pytest.raises(AssertionError, match=failure):
+        await secret_case.test_named_secret_cloud(runtime, "image", owner)
+    runtime.remove.assert_awaited_once_with("verifier", force=True)
+    assert runtime.get_info.await_args_list == [call("verifier"), call("verifier")]
+    assert request.call_count == expected_requests, "redundant REST teardown after SDK cleanup"
+
+
+@pytest.mark.asyncio
+async def test_secret_cleanup_retries_pending_delete_and_waits_for_absence():
+    path = "/boxes/stable-id"
+    request = Mock(side_effect=[
+        (200, {"box_id": "stable-id"}),
+        (409, {"code": "invalid_state", "message": "Box state change in progress"}),
+        (204, None),
+        (200, {"box_id": "stable-id"}),
+        (404, None),
+    ])
+    await secret_case.destroy_cloud_box(request, "/boxes", "name")
+    assert request.call_args_list == [
+        call("GET", "/boxes/name"), call("DELETE", path), call("DELETE", path),
+        call("GET", path), call("GET", path),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_secret_cleanup_polls_if_deletion_is_already_in_progress():
+    request = Mock(side_effect=[
+        (200, {"box_id": "stable-id"}),
+        (409, {"code": "invalid_state", "message": "Box stable-id is being deleted"}),
+        (200, {"box_id": "stable-id"}),
+        (404, None),
+    ])
+    await secret_case.destroy_cloud_box(request, "/boxes", "name")
+    assert request.call_args_list[1:] == [
+        call("DELETE", "/boxes/stable-id"),
+        call("GET", "/boxes/stable-id"),
+        call("GET", "/boxes/stable-id"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_secret_cleanup_preserves_unrelated_conflicts():
+    request = Mock(side_effect=[
+        (200, {"box_id": "stable-id"}),
+        (409, {"code": "invalid_state", "message": "Box state change in progress"}),
+        (409, {"code": "invalid_state", "message": "Box has an active session"}),
+    ])
+    with pytest.raises(AssertionError, match="destroy Box: expected HTTP 204, got 409"):
+        await secret_case.destroy_cloud_box(request, "/boxes", "name")
+    assert request.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_named_service_cleanup_handles_partial_creation_and_name_conflict():
+    runtime = SimpleNamespace(
+        create=AsyncMock(side_effect=[
+            RuntimeError("lost reply"),
+            boxlite.errors.AlreadyExistsError("taken"),
+        ]),
+        get_info=AsyncMock(side_effect=[SimpleNamespace(id="stable-id"), None]),
+        remove=AsyncMock(),
+    )
+    with pytest.raises(RuntimeError, match="lost reply"):
+        async with service_box(runtime, "image", name="owned"):
+            pytest.fail("creation should fail")
+    runtime.remove.assert_awaited_once_with("stable-id", force=True)
+    with pytest.raises(boxlite.errors.AlreadyExistsError):
+        async with service_box(runtime, "image", name="taken"):
+            pytest.fail("creation should fail")
+    assert runtime.get_info.await_args_list == [call("owned"), call("stable-id")]
+
+
+@pytest.mark.asyncio
+async def test_sdk_cleanup_only_polls_when_deletion_is_underway():
+    from box_cleanup import remove_box
+
+    box = SimpleNamespace(id="stable-id")
+    runtime = SimpleNamespace(
+        get_info=AsyncMock(side_effect=[box, box, None]),
+        remove=AsyncMock(side_effect=boxlite.InvalidStateError("Box stable-id is being deleted")),
+    )
+    await remove_box(runtime, box.id)
+    runtime.remove.assert_awaited_once_with(box.id, force=True)
+    assert runtime.get_info.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_error", [boxlite.InvalidArgumentError, boxlite.InvalidStateError])
+async def test_checkpoint_cleanup_waits_for_pending_stop_and_stable_id_deletion(busy_error):
     names = {}
     attempts = 0
     deleting = False
@@ -113,7 +224,7 @@ async def test_checkpoint_cleanup_waits_for_pending_stop_and_stable_id_deletion(
         assert key == "source-id" and force
         attempts += 1
         if attempts == 1:
-            raise boxlite.InvalidArgumentError("Box state change in progress")
+            raise busy_error("Box state change in progress")
         deleting = True
 
     async def remove_checkpoint(key, force):
