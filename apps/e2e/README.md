@@ -52,6 +52,47 @@ CLI matrix and both authentication modes, is in
 
 ## What the suite verifies
 
+### Provider case index
+
+[The index](cases/provider_cases.csv) tracks 196 test definitions and 39 nested
+Go scenarios from E2B, Daytona, OpenSandbox and Modal. Each row links to one
+revision and line. The tests run against BoxLite with the usual REST fixtures.
+They need no provider credentials.
+
+| Coverage | How to read a row |
+| --- | --- |
+| `matched` | The pytest selector exercises the named outcome through BoxLite. |
+| `partial` | The selector exercises only the behavior described in `scope`. |
+| `gap` | No equivalent test runs. The scope explains the missing behavior. |
+
+Run the new cases from the repository root with `make test:e2e FILTER=provider_`.
+To include existing cases that exercise the same outcomes, run the unique
+selectors from the index.
+
+```bash
+targets=$(python3 - <<'PY'
+import csv
+with open("apps/e2e/cases/provider_cases.csv", encoding="utf-8") as source:
+    print(" ".join(sorted({"cases/" + row["pytest"] for row in csv.DictReader(source)
+                           if row["pytest"]})))
+PY
+)
+make test:e2e E2E_ARGS="$targets"
+```
+
+Count pytest results once per collected item. Several rows can share a test,
+and one selector can expand into several parameter values. A passing partial
+case leaves the untested behavior open. For example, closing an HTTP archive
+early exercises transport cleanup but leaves raw SDK file streaming untested.
+Keep parent and child rows separate when reporting coverage.
+
+Run `make test:e2e FILTER=provider_stream_completion` to check command output.
+The 48-row case requires both streams to arrive intact. The 512-row bursts
+can overrun the guest's shared 1 MiB buffer. Each stream must match the
+expected bytes in order, allowing only gaps of the exact size reported by
+that stream's `[boxlite]` notices. Both UTF-8 tails and the exit code must
+survive. This gives partial coverage of OpenSandbox's lossless stream test.
+
 ### Managed volume subpath failures
 
 `cases/test_volumes.py` checks that Box creation returns HTTP 400 for
