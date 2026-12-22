@@ -202,6 +202,13 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
         }))
     }
 
+    async fn cpu_resources(
+        &self,
+        _: tonic::Request<boxlite_shared::CpuResourcesRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::CpuResourcesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("CPU resources"))
+    }
+
     async fn set_online_cpus(
         &self,
         _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,

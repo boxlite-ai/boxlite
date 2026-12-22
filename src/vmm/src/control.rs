@@ -39,6 +39,8 @@ pub struct VmControl {
     lifecycle: Arc<Lifecycle>,
     #[cfg(target_arch = "x86_64")]
     pub(crate) max_vcpus: u8,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) boot_targets: u64,
 }
 
 impl VmControl {
@@ -129,6 +131,18 @@ impl VmControl {
     /// [`Self::resume`] calls on cloned handles.
     pub fn wait_paused(&self, timeout: Duration) -> Result<()> {
         self.lifecycle.wait_paused(timeout)
+    }
+
+    /// Bit n-1 is set if n boot CPUs fit the current kernel command line.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn vcpu_boot_targets(&self) -> u64 {
+        self.boot_targets
+    }
+
+    /// Number of settled host grants. Guest online state is tracked separately.
+    #[cfg(target_arch = "x86_64")]
+    pub fn granted_vcpus(&self) -> Result<u8> {
+        self.lifecycle.granted_vcpus()
     }
 
     /// Grants exactly the lowest `count` vCPUs of a running VM.
@@ -248,6 +262,8 @@ impl ControlRegistry {
             lifecycle,
             #[cfg(target_arch = "x86_64")]
             max_vcpus: 0,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            boot_targets: 0,
         }
     }
 

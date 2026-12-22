@@ -323,6 +323,7 @@ async fn build_config(
         nested_virtualization: options.advanced.nested_virtualization,
         // VM resources
         cpus: options.cpu_count()?.map(|cpu| cpu.vcpus()),
+        max_cpus: None,
         memory_mib: options.memory_mib,
         hotplug_mib: options.native_hotplug_mib(*engine_kind),
         kernel: prepared_kernel.clone(),

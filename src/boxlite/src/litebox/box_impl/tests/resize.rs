@@ -168,6 +168,12 @@ impl Guest for ResizeGuest {
     ) -> Result<Response<SyncClockResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn cpu_resources(
+        &self,
+        _: Request<CpuResourcesRequest>,
+    ) -> Result<Response<CpuResourcesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn set_online_cpus(
         &self,
         _: Request<SetOnlineCpusRequest>,
@@ -328,6 +334,7 @@ async fn fixture_with_memory_mib(
     vmm_socket::serve(&inner.layout.sockets().vmm_sock(), move |op, directory| {
         assert!(directory.is_none());
         let (block_id, bytes) = match op {
+            ControlOp::Vcpus { .. } => panic!("unexpected CPU request"),
             ControlOp::ResizeDisk { block_id, bytes } => (block_id, bytes),
             // No engine answers a stop here; the signal path ends the stand-in.
             ControlOp::Vm { .. } => return Err(ControlError::Unsupported("no engine".into())),

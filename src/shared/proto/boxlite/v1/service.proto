@@ -87,6 +87,8 @@ service Guest {
 
   // Host-only update of a running container's cgroup memory.max after online memory resize.
   rpc SetContainerMemoryLimit(SetContainerMemoryLimitRequest) returns (SetContainerMemoryLimitResponse);
+  // Read topology and container placement, optionally updating its bandwidth.
+  rpc CpuResources(CpuResourcesRequest) returns (CpuResourcesResponse);
 }
 
 // Persistent SSH desired state and live listener control.
@@ -327,6 +329,18 @@ message ResizeFilesystemRequest {
 }
 
 message ResizeFilesystemResponse {}
+
+message CpuResourcesRequest {
+  string container_id = 1;
+  optional uint64 quota_us = 2;
+}
+
+message CpuResourcesResponse {
+  repeated uint32 present = 1;
+  repeated uint32 online = 2;
+  string cpu_max = 3;
+  bool running = 4;
+}
 
 message SetOnlineCpusRequest {
   // CPUs to keep online, from 1 to the number present

@@ -27,6 +27,7 @@ fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> 
         nested_virtualization: false,
         cpus: Some(2),
         memory_mib: Some(512),
+        max_cpus: None,
         hotplug_mib: 0,
         kernel: None,
         fs_shares: Default::default(),
@@ -223,8 +224,10 @@ fn vm_contract_capabilities_describe_wired_operations() {
     assert_eq!(native.hot_mounts, supported && cfg!(feature = "native"));
     assert_eq!(native.dynamic_memory, supported);
     assert!(!krun.dynamic_memory);
+    assert_eq!(native.dynamic_vcpus, supported);
+    assert!(!krun.dynamic_vcpus);
     for caps in [native, krun] {
-        assert!(!caps.dynamic_vcpus && !caps.checkpoint_export && !caps.checkpoint_restore);
+        assert!(!caps.checkpoint_export && !caps.checkpoint_restore);
     }
     assert_eq!(
         VmHandle::engine_capabilities(VmmKind::Firecracker),

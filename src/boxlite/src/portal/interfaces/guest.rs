@@ -458,6 +458,12 @@ mod tests {
             ) -> Result<Response<boxlite_shared::SyncClockResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn cpu_resources(
+                &self,
+                _: Request<boxlite_shared::CpuResourcesRequest>,
+            ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn set_online_cpus(
                 &self,
                 _: Request<boxlite_shared::SetOnlineCpusRequest>,
@@ -608,6 +614,12 @@ mod tests {
                 &self,
                 _: Request<boxlite_shared::SyncClockRequest>,
             ) -> Result<Response<boxlite_shared::SyncClockResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn cpu_resources(
+                &self,
+                _: Request<boxlite_shared::CpuResourcesRequest>,
+            ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn set_online_cpus(

@@ -91,6 +91,12 @@ actual CPU features in the engine. Native reads persisted mount declarations
 at boot and groups shares under one export. Libkrun prepares individual
 exports. Check `hot_mounts` separately for changes to a running VM.
 
+Native on Linux x86-64 exposes the granted vCPU count and the set of
+bootable counts through the shim socket. The guest agent reports which
+CPUs Linux has brought online and the container's CPU time budget.
+Grant workers before bringing CPUs online and take CPUs offline before
+retiring workers. Changing the time budget alone leaves both counts intact.
+
 `VmRun` owns the listener for one run and releases it on exit, even when idle.
 
 The shim takes `stop_callback()` before calling `enter()` on the owning thread.
@@ -124,7 +130,7 @@ It configures the context once, then calls `krun_start_enter` on the same
 thread. A startup failure retains the hypervisor diagnostic. Libkrun takes
 over the process without registering a `VmControl`. Native registers its
 control object once before entering the VM. `VmRun` owns the listener and
-routes disk and mount requests through the same control object as Stop.
+routes CPU, disk and mount requests through the same control object as Stop.
 
 ### How the engines stop
 

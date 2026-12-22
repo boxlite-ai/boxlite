@@ -63,6 +63,7 @@ mod transport;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MEMORY_PATH: &str = "/v1/memory";
+const CPU_PATH: &str = "/v1/vcpus";
 const RESIZE_PATH: &str = "/v1/resize-disk";
 const CHECKPOINT_PATH: &str = "/v1/vm-control";
 const MAX_CHECKPOINT_BODY: usize = 64 * 1024;
@@ -104,6 +105,12 @@ const ACCEPT_RETRY_INITIAL: Duration = Duration::from_millis(5);
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
 const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(50);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CpuRequest {
+    target: Option<u32>,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -225,6 +232,10 @@ impl From<VmReply> for VmReplyWire {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum ControlOp {
+    /// None queries the settled grants without running a resize.
+    Vcpus {
+        target: Option<u32>,
+    },
     /// Grows the disk with the configured `block_id` to `bytes`.
     ResizeDisk {
         block_id: String,
@@ -260,6 +271,7 @@ impl ControlOp {
     pub(super) fn supported_by(&self, caps: &super::EngineCapabilities) -> bool {
         match self {
             Self::Vm { .. } => true,
+            Self::Vcpus { .. } => caps.dynamic_vcpus,
             Self::ResizeDisk { .. } => caps.disk_resize,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Self::Memory { .. } => caps.dynamic_memory,
@@ -283,6 +295,7 @@ pub(crate) enum ControlReply {
     DiskSize(u64),
     MemoryTargetPublished,
     Memory(MemoryObservation),
+    Vcpus(super::VcpuStatus),
     Vm(VmReply),
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     MountRegistered(ControlMount),
@@ -535,10 +548,10 @@ fn check_request(
             let _ = same_user;
             Ok(())
         }
-        ControlOp::Vm { .. } => {
+        ControlOp::Vm { .. } | ControlOp::Vcpus { .. } => {
             if has_fd {
                 return Err(ControlError::InvalidInput(
-                    "unexpected file descriptor in checkpoint request".into(),
+                    "unexpected file descriptor in VM control request".into(),
                 ));
             }
             let same_user = same_user.map_err(|error| {
@@ -580,6 +593,16 @@ async fn handle_http(
 ) -> Response<Full<Bytes>> {
     type ParseControlOp = fn(&[u8]) -> Result<ControlOp, ControlError>;
     let (parse, max_body): (ParseControlOp, _) = match request.uri().path() {
+        CPU_PATH => (
+            |body| {
+                serde_json::from_slice::<CpuRequest>(body)
+                    .map(|request| ControlOp::Vcpus {
+                        target: request.target,
+                    })
+                    .map_err(|err| ControlError::InvalidInput(err.to_string()))
+            },
+            MAX_BODY,
+        ),
         RESIZE_PATH => (parse_resize, MAX_BODY),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         MEMORY_PATH => (parse_memory, MAX_BODY),
@@ -655,7 +678,10 @@ fn parse_mount(body: &[u8]) -> Result<ControlOp, ControlError> {
         .map_err(|error| ControlError::InvalidInput(error.to_string()))?;
     if matches!(
         op,
-        ControlOp::ResizeDisk { .. } | ControlOp::Memory { .. } | ControlOp::Vm { .. }
+        ControlOp::ResizeDisk { .. }
+            | ControlOp::Memory { .. }
+            | ControlOp::Vm { .. }
+            | ControlOp::Vcpus { .. }
     ) {
         return Err(ControlError::InvalidInput(
             "expected a mount operation".into(),
@@ -836,6 +862,11 @@ fn exchange_checked(
 ) -> io::Result<ControlResponse> {
     let deadline = std::time::Instant::now() + timeout;
     let (route, body, max_body) = match op {
+        ControlOp::Vcpus { target } => (
+            CPU_PATH,
+            serde_json::to_vec(&CpuRequest { target })?,
+            MAX_BODY,
+        ),
         ControlOp::ResizeDisk { block_id, bytes } => (
             RESIZE_PATH,
             serde_json::to_vec(&ResizeDiskRequest { block_id, bytes })?,

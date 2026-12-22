@@ -15,6 +15,7 @@ fn make_spec(
         nested_virtualization: false,
         cpus: None,
         memory_mib: None,
+        max_cpus: None,
         hotplug_mib: 0,
         kernel: None,
         fs_shares: Default::default(),

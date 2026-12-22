@@ -336,6 +336,8 @@ pub struct InstanceSpec {
     #[serde(default)]
     pub nested_virtualization: bool,
     pub cpus: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u8>,
     pub memory_mib: Option<u32>,
     /// Additional memory capacity reserved at boot, in MiB.
     #[serde(default)]
@@ -407,6 +409,7 @@ pub(crate) mod tests {
             nested_virtualization: false,
             cpus: None,
             memory_mib: None,
+            max_cpus: None,
             hotplug_mib: 0,
             kernel: None,
             fs_shares: Default::default(),
