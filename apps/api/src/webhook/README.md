@@ -326,7 +326,7 @@ can produce `checkpoint_cancelled` before destruction begins.
 ### Testing
 
 Use a development organization and a receiver you control. Save the receiver
-in Settings and select **Send test**. Verify the signature on the raw request
+in Settings and select **Test**. Verify the signature on the raw request
 body with the signing secret. Confirm that the reported HTTP status matches
 the receiver's response.
 

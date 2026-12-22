@@ -187,7 +187,10 @@ describe('Organization settings', () => {
   }
   async function sendTest() {
     vi.useFakeTimers()
-    await clickCallback('Send test')
+    await clickCallback('Test')
+  }
+  function testSpinner() {
+    return document.querySelector('[aria-labelledby="webhook"] svg[aria-label="Testing callback"]')
   }
   async function editAddress(url: string) {
     const input = document.querySelector<HTMLInputElement>('#webhook-url')
@@ -203,6 +206,41 @@ describe('Organization settings', () => {
     await vi.waitFor(() => expect(document.querySelector('#webhook-url')).not.toBeNull())
   }
 
+  it('labels the saved callback actions Test and Save', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    await openCallbacks()
+    const actions = document.querySelectorAll('[aria-labelledby="webhook"] form button')
+    expect([...actions].map((button) => button.textContent)).toEqual(['Test', '', 'Save'])
+  })
+
+  it('keeps the spinner beside Test from submission through pending checks and prevents duplicate sends', async () => {
+    const sending = Promise.withResolvers<unknown>()
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback.mockReturnValue(sending.promise)
+    webhook.getWebhookCallbackTest
+      .mockResolvedValueOnce({ data: { status: 'pending' } })
+      .mockResolvedValue({ data: { status: 'success', httpStatus: 204 } })
+    await openCallbacks()
+    await sendTest()
+    const spinner = testSpinner()
+    expect(spinner).not.toBeNull()
+    const button = callbackButton('Test')
+    expect(button.nextElementSibling).toBe(spinner)
+    expect(button.disabled).toBe(true)
+    await act(async () => sending.resolve({ data: { testId: 'delivery', status: 'pending' } }))
+    await advanceDelivery(1000)
+    expect(testSpinner()).toBe(spinner)
+    await advanceDelivery(600)
+    expect(testSpinner()).toBe(spinner)
+    expect(document.body.textContent).not.toContain('Delivery confirmation pending.')
+    await clickCallback('Test')
+    expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
+    await advanceDelivery(1500)
+    expect(testSpinner()).toBeNull()
+    expect(button.disabled).toBe(false)
+    expect(document.body.textContent).toContain('Test delivered · HTTP 204')
+  })
+
   it('saves and replaces a single callback and tests only the saved address', async () => {
     const open = vi.spyOn(window, 'open')
     const next = 'https://hooks.example.com/replacement'
@@ -216,11 +254,11 @@ describe('Organization settings', () => {
     await editAddress(initial.url)
     await clickCallback('Save')
     expect(webhook.saveWebhookCallback).toHaveBeenCalledWith('org-1', { url: initial.url })
-    await vi.waitFor(() => expect(callbackButton('Send test').disabled).toBe(false))
+    await vi.waitFor(() => expect(callbackButton('Test').disabled).toBe(false))
     await editAddress(next)
-    expect(callbackButton('Send test').disabled).toBe(true)
-    await clickCallback('Save changes')
-    await vi.waitFor(() => expect(callbackButton('Send test').disabled).toBe(false))
+    expect(callbackButton('Test').disabled).toBe(true)
+    await clickCallback('Save')
+    await vi.waitFor(() => expect(callbackButton('Test').disabled).toBe(false))
     expect(webhook.saveWebhookCallback).toHaveBeenLastCalledWith('org-1', { url: next })
     expect(document.querySelectorAll('#webhook-url')).toHaveLength(1)
     await sendTest()
@@ -228,7 +266,7 @@ describe('Organization settings', () => {
     expect(webhook.getWebhookCallbackTest).not.toHaveBeenCalled()
     await advanceDelivery(10)
     expect(document.body.textContent).toContain('Test delivered · HTTP 204 · 21 ms')
-    expect(webhook.testWebhookCallback).toHaveBeenCalledWith('org-1')
+    expect(webhook.testWebhookCallback).toHaveBeenCalledWith('org-1', undefined, { timeout: 30_000 })
     expect(webhook.getWebhookCallbackTest).toHaveBeenCalledWith('org-1', 'delivery', undefined, expect.anything())
     expect(open).not.toHaveBeenCalled()
   })
@@ -241,6 +279,7 @@ describe('Organization settings', () => {
     await sendTest()
     await advanceDelivery(1510)
     expect(document.body.textContent).toContain('Test delivery failed · HTTP 502')
+    expect(testSpinner()).toBeNull()
   })
 
   it('recovers from repeated 503s within the polling window without sending another callback', async () => {
@@ -250,12 +289,13 @@ describe('Organization settings', () => {
     await openCallbacks()
     await sendTest()
     await advanceDelivery(20_000)
-    expect(document.body.textContent).toContain('Delivery confirmation pending.')
+    expect(testSpinner()).not.toBeNull()
     webhook.getWebhookCallbackTest
       .mockResolvedValueOnce({ data: { status: 'pending' } })
       .mockResolvedValue({ data: { status: 'success', httpStatus: 204, durationMs: 1250 } })
     await advanceDelivery(4000)
     expect(document.body.textContent).toContain('Test delivered · HTTP 204 · 1250 ms')
+    expect(testSpinner()).toBeNull()
     expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
     expect(webhook.getWebhookCallbackTest.mock.calls.every((args) => args[1] === 'delivery')).toBe(true)
   })
@@ -269,16 +309,49 @@ describe('Organization settings', () => {
     await advanceDelivery(28_600)
     expect(document.body.textContent).not.toContain('Check again')
     await advanceDelivery(1500)
+    expect(document.body.textContent).toContain('Delivery confirmation timed out.')
+    expect(testSpinner()).toBeNull()
     const reads = webhook.getWebhookCallbackTest.mock.calls.length
     expect(reads).toBeGreaterThan(4)
     await advanceDelivery(5000)
     expect(webhook.getWebhookCallbackTest).toHaveBeenCalledTimes(reads)
-    webhook.getWebhookCallbackTest.mockResolvedValue({ data: { status: 'success', httpStatus: 204 } })
+    const recheck = Promise.withResolvers<unknown>()
+    webhook.getWebhookCallbackTest.mockReturnValue(recheck.promise)
     await clickCallback('Check again')
     await advanceDelivery(10)
+    expect(testSpinner()).not.toBeNull()
+    expect(document.body.textContent).not.toContain('timed out')
+    recheck.resolve({ data: { status: 'success', httpStatus: 204 } })
+    await advanceDelivery(10)
+    expect(testSpinner()).toBeNull()
     expect(document.body.textContent).toContain('Test delivered · HTTP 204')
     expect(webhook.getWebhookCallbackTest).toHaveBeenLastCalledWith('org-1', 'delivery', undefined, expect.anything())
     expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['pending', 'stalled'])('times out a %s lookup without declaring the callback failed', async (state) => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'test', status: 'pending' } })
+    if (state === 'pending') webhook.getWebhookCallbackTest.mockResolvedValue({ data: { status: 'pending' } })
+    else webhook.getWebhookCallbackTest.mockReturnValue(new Promise(() => {}))
+    await openCallbacks()
+    await sendTest()
+    await advanceDelivery(30_100)
+    expect(document.body.textContent).toContain('Delivery confirmation timed out.')
+    expect(document.body.textContent).not.toContain('Test delivery failed')
+    expect(testSpinner()).toBeNull()
+    expect(callbackButton('Check again').disabled).toBe(false)
+    expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops the spinner and reports a failed test submission', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback.mockRejectedValue(new BoxliteError('Unavailable', { statusCode: 503 }))
+    await openCallbacks()
+    await sendTest()
+    expect(document.body.textContent).toContain('Failed to send test.')
+    expect(testSpinner()).toBeNull()
+    expect(webhook.getWebhookCallbackTest).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -304,24 +377,24 @@ describe('Organization settings', () => {
     await openCallbacks()
     expect(document.body.textContent).toContain('Syncing callback')
     expect(document.body.textContent).toContain('https://hooks.example.com/confirmed')
-    expect(document.body.textContent).not.toContain('Send test')
-    expect(callbackButton('Save changes').disabled).toBe(true)
+    expect(document.querySelector('[aria-labelledby="webhook"] form')?.textContent).not.toContain('Test')
+    expect(callbackButton('Save').disabled).toBe(true)
   })
 
   it('allows retrying a failed save without editing the URL', async () => {
     webhook.getWebhookCallback.mockResolvedValue({ data: { ...initial, status: 'failed' } })
     webhook.saveWebhookCallback.mockResolvedValue({ data: initial })
     await openCallbacks()
-    await clickCallback('Save changes')
-    await vi.waitFor(() => expect(callbackButton('Send test').disabled).toBe(false))
+    await clickCallback('Save')
+    await vi.waitFor(() => expect(callbackButton('Test').disabled).toBe(false))
     expect(webhook.saveWebhookCallback).toHaveBeenCalledWith('org-1', { url: initial.url })
   })
 
-  it('places the remove icon beside Save changes and lets the owner cancel without saving', async () => {
+  it('places the remove icon beside Save and lets the owner cancel without saving', async () => {
     webhook.getWebhookCallback.mockResolvedValue({ data: initial })
     await openCallbacks()
     const remove = callbackButton('Remove callback')
-    expect(remove.nextElementSibling).toBe(callbackButton('Save changes'))
+    expect(remove.nextElementSibling).toBe(callbackButton('Save'))
     expect(remove.querySelector('svg')).not.toBeNull()
     expect(remove.textContent).toBe('')
     expect(remove.type).toBe('button')
