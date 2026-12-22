@@ -191,6 +191,51 @@ fn checkpoint_manifest_is_checked_before_archive_members_are_extracted() {
     assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
 }
 
+#[test]
+fn full_checkpoint_manifest_with_secrets_is_rejected_before_extraction() {
+    let dir = TempDir::new_in("/tmp").unwrap();
+    let layout = FilesystemLayout::new(dir.path().join("home"), Default::default());
+    std::fs::create_dir_all(layout.temp_dir()).unwrap();
+    let archive_path = dir.path().join("checkpoint-secrets.boxlite");
+
+    let mut manifest = sample_full_manifest(
+        "sha256:state".into(),
+        64,
+        "sparse-sha256:memory".into(),
+        128 * 1024,
+        "sha256:guest".into(),
+        "sha256:disk".into(),
+    );
+    manifest
+        .box_options
+        .secrets
+        .push(crate::runtime::options::Secret {
+            name: "api_key".into(),
+            hosts: vec!["api.example.com".into()],
+            placeholder: "<BOXLITE_SECRET:api_key>".into(),
+            value: "secret-value".into(),
+            headers: Some(std::collections::BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer {value}".into(),
+            )])),
+        });
+
+    write_corrupt_tail_archive(&archive_path, &manifest.to_json_bytes().unwrap());
+    let err = extract_and_validate_with_platform(
+        &archive_path,
+        &layout,
+        ArchiveImportPolicy::Trusted,
+        TEST_PLATFORM,
+    )
+    .unwrap_err();
+    assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("secrets"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn full_checkpoint_import_stages_dual_files_without_receipts_or_extra_members() {
     let (runtime, dir) = new_test_runtime();

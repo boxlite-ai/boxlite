@@ -491,7 +491,8 @@ async fn outbound_repeat_lookup_cannot_rebind_a_retained_handle() {
 
 #[tokio::test]
 async fn outbound_cold_start_rejection_preserves_evidence_and_marks_failed() {
-    let (fixture, _) = recording_box().await;
+    let (mut fixture, _) = recording_box().await;
+    clear_stand_in_shim(&mut fixture);
     let bx = &fixture.box_impl;
     let state = BoxState::new();
     bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
@@ -528,8 +529,8 @@ async fn outbound_cold_start_rejection_preserves_evidence_and_marks_failed() {
 
 #[tokio::test]
 async fn outbound_cold_failure_does_not_publish_unsaved_state() {
-    let (fixture, _) = recording_box().await;
-    let bx = cold_handle(&fixture.box_impl);
+    let (mut fixture, _) = recording_box().await;
+    let bx = cold_handle(&mut fixture);
     put_control(&bx, &serde_json::json!({"revision":"not valid"}));
     let evidence = read_control(&bx);
     reject_save(&bx);
@@ -542,7 +543,18 @@ async fn outbound_cold_failure_does_not_publish_unsaved_state() {
     assert_eq!(read_control(&bx), evidence);
 }
 
-fn cold_handle(original: &BoxImpl) -> BoxImpl {
+fn clear_stand_in_shim(fixture: &mut StartFixture) {
+    let _ = fixture._shim.0.kill();
+    let _ = fixture._shim.0.wait();
+    let pid_file = fixture.box_impl.layout.pid_file_path();
+    if pid_file.exists() {
+        std::fs::remove_file(pid_file).unwrap();
+    }
+}
+
+fn cold_handle(fixture: &mut StartFixture) -> BoxImpl {
+    clear_stand_in_shim(fixture);
+    let original = &fixture.box_impl;
     let mut state = BoxState::new();
     state.set_lock_id(original.state.read().lock_id.unwrap());
     original
@@ -555,8 +567,8 @@ fn cold_handle(original: &BoxImpl) -> BoxImpl {
 
 #[tokio::test]
 async fn outbound_canceled_cold_start_holds_admission_through_cleanup() {
-    let (fixture, _) = recording_box().await;
-    let bx = Arc::new(cold_handle(&fixture.box_impl));
+    let (mut fixture, _) = recording_box().await;
+    let bx = Arc::new(cold_handle(&mut fixture));
     put_control(&bx, &serde_json::json!({"revision":"not valid"}));
     let (entered, waiting) = oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
@@ -604,8 +616,8 @@ async fn outbound_cold_failure_cleanup_yields_until_saved() {
     // signals contention; preflight uses a separate connection with its own timeout.
     static CLEANUP_BUSY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-    let (fixture, _) = recording_box().await;
-    let bx = cold_handle(&fixture.box_impl);
+    let (mut fixture, _) = recording_box().await;
+    let bx = cold_handle(&mut fixture);
     let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
     let pid = child.id();
     assert!(child.wait().unwrap().success());
@@ -650,7 +662,8 @@ async fn outbound_cold_failure_cleanup_yields_until_saved() {
 
 #[tokio::test]
 async fn outbound_cold_start_yields_while_retiring_exited_writer() {
-    let (fixture, _) = recording_box().await;
+    let (mut fixture, _) = recording_box().await;
+    clear_stand_in_shim(&mut fixture);
     let bx = &fixture.box_impl;
     let state = BoxState::new();
     bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();

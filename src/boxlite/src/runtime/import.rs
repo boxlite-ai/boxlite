@@ -209,6 +209,11 @@ fn validate_full_checkpoint_manifest(
             "full memory checkpoint archives cannot be imported from untrusted uploads".into(),
         ));
     }
+    if !manifest.box_options.secrets.is_empty() {
+        return Err(BoxliteError::Unsupported(
+            "full memory checkpoint import is not supported for boxes with secrets".into(),
+        ));
+    }
 
     let engine_kind = manifest.box_options.advanced.vmm.unwrap_or_default();
     let nested_virtualization = manifest.box_options.advanced.nested_virtualization;

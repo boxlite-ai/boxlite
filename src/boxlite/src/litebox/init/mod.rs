@@ -445,13 +445,35 @@ impl BoxBuilder {
         } = self;
 
         let status = state.status;
+        // Pure DB + PID-file precheck: never launch a fresh VM over an
+        // unresolved checkpoint restore or an unverified live shim.
+        let box_layout = if status != BoxStatus::Running {
+            let layout = runtime
+                .layout
+                .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?;
+            if !matches!(
+                crate::util::PidFileReader::at(layout.pid_file_path()).inspect_for_pid(state.pid),
+                crate::util::PausedShimState::Exited
+            ) {
+                let message = if state.pending_memory_restore
+                    || state.pid.is_some()
+                    || layout.checkpoint_dir().exists()
+                {
+                    "unresolved checkpoint restore: live or unverified shim exists"
+                } else {
+                    "cannot start box: live or unverified shim exists"
+                };
+                return Err(BoxliteError::InvalidState(message.into()));
+            }
+            Some(layout)
+        } else {
+            None
+        };
         let reuse_rootfs = status == BoxStatus::Stopped
             || (status == BoxStatus::Failed
-                && runtime
-                    .layout
-                    .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
-                    .disk_path()
-                    .exists());
+                && box_layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.disk_path().exists()));
         let skip_guest_wait = status == BoxStatus::Running;
         // A new VM boots under the effective directory declarations. They are
         // read here, under the lifecycle admission of this start, and every
