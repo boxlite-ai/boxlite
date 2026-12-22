@@ -266,8 +266,19 @@ fn failed_component_retries_without_resending_the_acknowledged_component() {
             .unwrap()
             .path();
         let dir = dest.join(Utc::now().date_naive().to_string());
-        let preview: Value = serde_json::from_str(&boxlite::telemetry::preview().unwrap()).unwrap();
-        let trace = &preview[2]["events"][0];
+        let trace = serde_json::json!({
+            "event_id": uuid::Uuid::new_v4(),
+            "box_ref": uuid::Uuid::new_v4(),
+            "event": "box.start",
+            "timestamp": Utc::now(),
+            "success": true,
+            "source": "sdk",
+            "sdk": "python",
+            "sdk_version": marker["active_today"]["sdk_version"],
+            "runtime_version": marker["active_today"]["runtime_version"],
+            "backend": "local",
+            "ci": "no"
+        });
         fs::write(dir.join("active.jsonl"), format!("{trace}\n")).unwrap();
         let upload = || {
             advance_deadline(&state);

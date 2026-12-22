@@ -891,8 +891,7 @@ A disabled home also suppresses reporting. Choose the home with the usual `--hom
 
 | Command | Effect |
 | --- | --- |
-| `boxlite telemetry status` | Display the home, reporting switch, effective endpoint and their sources. SDK process switches are private to each process. |
-| `boxlite telemetry preview` | Print a JSON array of example activity, count and trace requests with fixed values. |
+| `boxlite telemetry status` | Show the interval and reporting status, including any environment override that disables reporting. SDK process switches are private to each process. |
 | `boxlite telemetry disable` | Disable reporting for this user and home and remove pending batches. |
 | `boxlite telemetry enable` | Enable reporting for this user and home if the process permits it. |
 

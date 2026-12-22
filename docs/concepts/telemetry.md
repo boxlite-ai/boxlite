@@ -26,14 +26,17 @@ even when another process holds the runtime lock.
 
 ```sh
 boxlite telemetry status
-boxlite telemetry preview
 boxlite telemetry disable
 boxlite telemetry enable
 ```
 
-`status` shows the home, switch, effective URL and their sources. `preview` prints a fixed
-array of three example requests. Both commands work without creating a runtime. If `telemetry.json` is missing, the home
-allows reporting. An unreadable or invalid file pauses reporting. The sender checks configuration again before transfer.
+`status` shows the reporting interval and whether reporting is enabled. If an
+environment variable disables reporting, it names that variable. Otherwise it
+also shows the home and effective receiver URL. See [Usage protocol v1](#usage-protocol-v1)
+for example requests.
+
+If `telemetry.json` is missing, the home allows reporting. An unreadable or
+invalid file pauses reporting. The sender checks configuration again before transfer.
 
 Each SDK also has a synchronous switch for the current process. It applies to existing and future
 local runtimes, including the default runtime used by `SimpleBox`.
