@@ -13,7 +13,9 @@ test('GCP bootstrap uses 30 days while the policy uses configured hours', () => 
     adminRef: 'admin', writerRef: 'writer', readerRef: 'reader',
   })
   const encoded = /printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)![1]
-  assert.equal((Buffer.from(encoded, 'base64').toString().match(/INTERVAL 720 HOUR/g) ?? []).length, 8)
+  const bootstrapSql = Buffer.from(encoded, 'base64').toString()
+  assert.equal((bootstrapSql.match(/INTERVAL 720 HOUR/g) ?? []).length, 8)
+  assert.doesNotMatch(bootstrapSql, /box_metric/, 'additive tables belong to OS Config so existing GCP VMs are not replaced')
   assert.notEqual(clickHouseRetentionPolicy(168, 'admin').validate, clickHouseRetentionPolicy(720, 'admin').validate)
 })
 

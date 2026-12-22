@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
@@ -54,7 +55,17 @@ func Start(parent context.Context, src Source, endpoint, token string) func() {
 			}
 		}
 	}()
-	return func() { cancel(); <-done }
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				slog.Warn("Box metrics sampler did not finish draining before shutdown deadline")
+			}
+		})
+	}
 }
 
 func sampleRounds(ctx context.Context, src Source, ticks <-chan time.Time, queue chan<- []byte) {
@@ -171,7 +182,7 @@ func encode(id string, m sdk.BoxMetricsResponse, at time.Time) *metrics.Resource
 	}
 }
 
-var client = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var client = &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func deliver(ctx context.Context, endpoint, token string, body []byte) error {
 	var last error

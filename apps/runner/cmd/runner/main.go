@@ -352,6 +352,7 @@ func run() int {
 		return 1
 	case <-interruptChannel:
 		stopIntake()
+		stopMetrics()
 		// The default poll takes up to 30s. Overlap its drain with VM and HTTP
 		// shutdown and leave headroom inside the unit's 60s stop deadline.
 		pollDeadline, cancelDrain := context.WithTimeout(ctx, 45*time.Second)

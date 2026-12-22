@@ -31,6 +31,7 @@ test('seven-day retention belongs to the Box table, partitioned by UTC day', () 
   assert.equal(table.partition_key, 'toDate(timestamp)')
   assert.equal(table.sorting_key, 'organization_id, box_id, timestamp')
   assert.match(table.create_table_query, /TTL .*toIntervalDay\(7\)/)
+  assert.match(table.create_table_query, /ttl_only_drop_parts = 1/)
 })
 
 test('stores nullable resource readings and 64-bit byte counters without losing precision', () => {

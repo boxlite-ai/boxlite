@@ -31,13 +31,18 @@ export class BoxMetricController {
     const publicIds = ids.filter(isBoxId)
     if (!publicIds.length) return {}
     const assigned = await this.boxes.find({
-      select: { id: true, organizationId: true },
+      select: { id: true, organizationId: true, createdAt: true },
       where: {
         runnerId: runner.runnerId,
         id: In(publicIds),
         organizationId: Not(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION),
       },
     })
-    return Object.fromEntries(assigned.map((box) => [box.id, box.organizationId]))
+    return Object.fromEntries(
+      assigned.map((box) => [
+        box.id,
+        { organizationId: box.organizationId, assignedAtMs: box.createdAt.getTime() },
+      ]),
+    )
   }
 }

@@ -46,8 +46,12 @@ ALTER USER "${username}" IDENTIFIED WITH sha256_hash BY '__PASSWORD_SHA256__';
 ${readFileSync(source, 'utf8').replaceAll('__LOG_READER__', `"${username}"`).replaceAll('__LOG_READER_PROFILE__', `"${username}_limits"`)}`
 }
 
+export function renderBaseClickHouseSchema(retentionHours = DEFAULT_CLICKHOUSE_RETENTION_HOURS) {
+  return schemaTemplate.replaceAll('__RETENTION_HOURS__', String(retentionHours))
+}
+
 export function renderClickHouseSchema(retentionHours = DEFAULT_CLICKHOUSE_RETENTION_HOURS) {
-  return schemaTemplate.replaceAll('__RETENTION_HOURS__', String(retentionHours)) + '\n' + boxMetricSchema
+  return renderBaseClickHouseSchema(retentionHours) + '\n' + boxMetricSchema
 }
 
 function shellLiteral(value: string) {
