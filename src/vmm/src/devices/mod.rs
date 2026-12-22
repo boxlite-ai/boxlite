@@ -135,10 +135,7 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
         })?;
     }
     if let Some(window) = hotplug_window {
-        let hotplug = HotplugMemory::new(Arc::clone(host_vm), ctx.memory.clone(), window);
-        add_slot_device(&mut slots, &mut used, |slot| {
-            mem::add(chipset, &mut ctx, slot, hotplug)
-        })?;
+        add_hotplug_device(chipset, &mut ctx, &mut slots, &mut used, host_vm, window)?;
         // Keep the defaults before the caller's kernel and init arguments.
         config.cmdline = match config.cmdline.as_str() {
             "" => HOTPLUG_CMDLINE.to_owned(),
@@ -148,6 +145,26 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
     // The next device is one more `add_slot_device` line here. A device that
     // must keep slot 0 goes before the disk loop.
     mmio::announce(&mut config.cmdline, &used)
+}
+
+/// Adds `virtio-mem` on the next slot after the restorable devices and
+/// optional console so existing snapshot slot assignments stay unchanged.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn add_hotplug_device<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
+    chipset: &mut ChipsetBuilder,
+    ctx: &mut DeviceContext<'_>,
+    slots: &mut Slots,
+    used: &mut Vec<Slot>,
+    host_vm: &Arc<H>,
+    window: HotplugWindow,
+) -> Result<mem::VirtioMemHandle<H>> {
+    let hotplug = HotplugMemory::new(Arc::clone(host_vm), ctx.memory.clone(), window);
+    let mut handle = None;
+    add_slot_device(slots, used, |slot| {
+        handle = Some(mem::add(chipset, ctx, slot, hotplug)?);
+        Ok(())
+    })?;
+    Ok(handle.expect("virtio-mem attached"))
 }
 
 /// Takes the next slot, runs `attach` with it, and records it for

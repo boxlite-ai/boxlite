@@ -15,6 +15,7 @@ use std::{path::Path, sync::mpsc};
 use crate::{
     bus::NamedDeviceSnapshot,
     chipset::Chipset,
+    hotplug::HotplugSnapshot,
     snapshot::{
         export::Request,
         state::{MachineState, VcpuRecord},
@@ -63,6 +64,7 @@ enum Command {
         request: Request,
         platform: Box<X86VmState>,
         devices: Vec<NamedDeviceSnapshot>,
+        hotplug: Option<HotplugSnapshot>,
         replies: Vec<Result<VcpuRecord>>,
     },
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -375,6 +377,10 @@ impl Lifecycle {
                     Ok(devices) => devices,
                     Err(error) => return Some((request, Err(error))),
                 };
+                let hotplug = match chipset.hotplug_state() {
+                    Ok(hotplug) => hotplug,
+                    Err(error) => return Some((request, Err(error))),
+                };
                 let platform = match host.save_state() {
                     Ok(platform) => platform,
                     Err(error) => return Some((request, Err(error.into()))),
@@ -388,6 +394,7 @@ impl Lifecycle {
                     request,
                     platform: Box::new(platform),
                     devices,
+                    hotplug,
                     replies: Vec::with_capacity(count),
                 });
                 self.changed.notify_all();
@@ -396,6 +403,7 @@ impl Lifecycle {
                 request,
                 platform,
                 devices,
+                hotplug,
                 replies,
                 ..
             }) if replies.len() == count => {
@@ -410,6 +418,7 @@ impl Lifecycle {
                             vcpus,
                             platform,
                             devices,
+                            hotplug,
                         });
                 return Some((request, machine));
             }
