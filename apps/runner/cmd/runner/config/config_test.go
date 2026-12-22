@@ -54,8 +54,8 @@ func TestGetConfigLegacyCredentialsAndDefaults(t *testing.T) {
 	if cfg.PollTimeout != 30*time.Second || cfg.PollLimit != 10 || !cfg.VolumeCleanupDryRun {
 		t.Errorf("poll timeout=%v limit=%d cleanup dry run=%t", cfg.PollTimeout, cfg.PollLimit, cfg.VolumeCleanupDryRun)
 	}
-	if cfg.DiskLoadTargetMiBPerSec != 290 {
-		t.Errorf("disk load target = %v MiB/s, want the 290 default", cfg.DiskLoadTargetMiBPerSec)
+	if cfg.DiskLoadTargetMiBPerSec != 400 {
+		t.Errorf("disk load target = %v MiB/s, want the 400 default", cfg.DiskLoadTargetMiBPerSec)
 	}
 }
 

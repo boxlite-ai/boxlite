@@ -86,7 +86,9 @@ type Config struct {
 	DataDiskDevice string `envconfig:"RUNNER_DATA_DISK_DEVICE"`
 	// DiskLoadTargetMiBPerSec caps the benchmark data disk burst that every
 	// box create starts; zero or negative writes as fast as the disk accepts.
-	DiskLoadTargetMiBPerSec float64 `envconfig:"RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC" default:"290"`
+	// The default sits above a 200 GiB Hyperdisk Balanced data disk's write
+	// ceiling, so the burst saturates it.
+	DiskLoadTargetMiBPerSec float64 `envconfig:"RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC" default:"400"`
 }
 
 var DEFAULT_API_PORT int = 8080

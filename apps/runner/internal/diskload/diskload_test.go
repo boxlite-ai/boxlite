@@ -35,25 +35,25 @@ func TestRegionSizeIsWholeStrides(t *testing.T) {
 	}
 }
 
-func TestPacerWaitsUntilTheBudgetCatchesUp(t *testing.T) {
+func TestPacerReservesSlotsWithinTheBudget(t *testing.T) {
 	start := time.Unix(0, 0)
-	unlimited := newPacer(0, start)
-	if wait := unlimited.charge(1<<40, start); wait != 0 {
+	if wait := newPacer(0, 0, start).reserve(1<<40, start); wait != 0 {
 		t.Fatalf("unlimited pacer waited %v", wait)
 	}
 
-	p := newPacer(100, start)
+	// 100 bytes per second with a 50-byte starting credit.
+	p := newPacer(100, 50, start)
 	for _, tc := range []struct {
 		n    int64
 		at   time.Duration
 		want time.Duration
 	}{
-		{50, 100 * time.Millisecond, 400 * time.Millisecond}, // 50 sent, 10 allowed
-		{10, 500 * time.Millisecond, 100 * time.Millisecond}, // 60 sent, 50 allowed
-		{10, time.Second, 0}, // 70 sent, 100 allowed
+		{50, 0, 0},                      // the starting credit covers the first round
+		{10, 100 * time.Millisecond, 0}, // 60 reserved, 60 allowed
+		{60, 500 * time.Millisecond, 200 * time.Millisecond}, // 120 reserved, 100 allowed
 	} {
-		if wait := p.charge(tc.n, start.Add(tc.at)); wait != tc.want {
-			t.Fatalf("charge(%d at %v) = %v, want %v", tc.n, tc.at, wait, tc.want)
+		if wait := p.reserve(tc.n, start.Add(tc.at)); wait != tc.want {
+			t.Fatalf("reserve(%d at %v) = %v, want %v", tc.n, tc.at, wait, tc.want)
 		}
 	}
 }
@@ -82,7 +82,8 @@ func TestPacedBurstStaysNearTheTarget(t *testing.T) {
 	}
 	bytesPerSec := int64(target * (1 << 20))
 	budget := int64(float64(bytesPerSec) * 0.3)
-	// Every writer charges after its write, so each may overrun by a block.
+	// The writers start with one block of credit each, so the burst may
+	// exceed the budget by that much.
 	if max := budget + 4*int64(block); result.Bytes > max {
 		t.Fatalf("bytes = %d, want at most %d (%v MiB/s target plus one block per writer)", result.Bytes, max, target)
 	}
@@ -203,7 +204,7 @@ func TestWriteBurstKeepsWholeBlocksInFlight(t *testing.T) {
 	defer release()
 
 	const writers = 3
-	written, err := writeBurst(fd, block, writers, 64<<20, newPacer(0, time.Now()), time.Now().Add(100*time.Millisecond))
+	written, err := writeBurst(fd, block, writers, 64<<20, newPacer(0, 0, time.Now()), time.Now().Add(100*time.Millisecond))
 	if err != nil {
 		t.Fatalf("writeBurst: %v (written=%d)", err, written)
 	}
@@ -237,7 +238,7 @@ func TestWriteBurstWrapsInsideTheRegion(t *testing.T) {
 	// Two writers of 4 KiB blocks cycle through two strides: a burst longer
 	// than one pass must wrap instead of extending the file.
 	const writers, region = 2, 2 * 2 * 4096
-	written, err := writeBurst(fd, block, writers, region, newPacer(0, time.Now()), time.Now().Add(150*time.Millisecond))
+	written, err := writeBurst(fd, block, writers, region, newPacer(0, 0, time.Now()), time.Now().Add(150*time.Millisecond))
 	if err != nil {
 		t.Fatalf("writeBurst: %v (written=%d)", err, written)
 	}

@@ -215,7 +215,8 @@ func (l *Load) burst() Result {
 	defer release()
 
 	start := time.Now()
-	written, err := writeBurst(fd, block, l.writers, l.region, newPacer(l.target, start), start.Add(l.duration))
+	written, err := writeBurst(fd, block, l.writers, l.region,
+		newPacer(l.target, int64(l.writers)*int64(l.blockSize), start), start.Add(l.duration))
 	result := Result{Bytes: written, Duration: time.Since(start)}
 	if err != nil {
 		result.Err = fmt.Errorf("write %s: %w", path, err)
@@ -241,23 +242,28 @@ func newBlock(size int) ([]byte, func(), error) {
 // A zero target paces nothing: the writers run as fast as the disk accepts.
 type pacer struct {
 	target int64
-	start  time.Time
-	sent   atomic.Int64
+	// burst is the credit the writers start with: one block each, so the
+	// first round goes out at once and fills the device queue immediately.
+	burst int64
+	start time.Time
+	sent  atomic.Int64
 }
 
-func newPacer(target int64, start time.Time) *pacer {
-	return &pacer{target: target, start: start}
+func newPacer(target, burst int64, start time.Time) *pacer {
+	return &pacer{target: target, burst: burst, start: start}
 }
 
-// charge records n written bytes and returns how long to wait before writing
-// more, so that sent stays within target × elapsed. A writer charges after
-// its write, so the burst may overrun the budget by one block per writer.
-func (p *pacer) charge(n int64, now time.Time) time.Duration {
+// reserve accounts for a block about to be written and returns how long to
+// wait before writing it, so that sent stays within burst + target × elapsed.
+// Accounting before the write staggers the writers' slots; charging after it
+// would let every writer overrun the budget and sleep in lockstep, leaving
+// the device idle between rounds.
+func (p *pacer) reserve(n int64, now time.Time) time.Duration {
 	if p.target <= 0 {
 		return 0
 	}
 	sent := p.sent.Add(n)
-	allowed := int64(float64(p.target) * now.Sub(p.start).Seconds())
+	allowed := p.burst + int64(float64(p.target)*now.Sub(p.start).Seconds())
 	if sent <= allowed {
 		return 0
 	}
@@ -268,8 +274,8 @@ func (p *pacer) charge(n int64, now time.Time) time.Duration {
 // through the first region bytes of the file. Writer i owns the offsets
 // congruent to i modulo the writer count, so writers never touch the same
 // block, and region is a whole number of strides, so wrapping preserves that.
-// Every write is charged to pace. It returns the bytes written and the first
-// write error.
+// Every block is reserved from the pacer before it is written. It returns the
+// bytes written and the first write error.
 func writeBurst(fd int, block []byte, writers, region int, pace *pacer, deadline time.Time) (int64, error) {
 	var (
 		wg       sync.WaitGroup
@@ -287,7 +293,23 @@ func writeBurst(fd int, block []byte, writers, region int, pace *pacer, deadline
 				written int64
 				err     error
 			)
-			for time.Now().Before(deadline) {
+			for {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					break
+				}
+				if wait := pace.reserve(int64(len(block)), time.Now()); wait > 0 {
+					// A slot past the deadline ends this writer's burst after
+					// the deadline, so the measured duration stays exact.
+					last := wait >= remaining
+					if last {
+						wait = remaining
+					}
+					time.Sleep(wait)
+					if last {
+						break
+					}
+				}
 				n, writeErr := syscall.Pwrite(fd, block, offset)
 				if writeErr != nil {
 					err = writeErr
@@ -298,12 +320,6 @@ func writeBurst(fd int, block []byte, writers, region int, pace *pacer, deadline
 					break
 				}
 				written += int64(n)
-				if wait := pace.charge(int64(n), time.Now()); wait > 0 {
-					if remaining := time.Until(deadline); wait > remaining {
-						wait = remaining
-					}
-					time.Sleep(wait)
-				}
 				if offset += stride; offset >= int64(region) {
 					offset -= int64(region)
 				}

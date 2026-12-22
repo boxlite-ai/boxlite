@@ -1316,23 +1316,25 @@ and its directory. The runtime also empties `tmp` at startup, so a burst cut
 off by a crash leaves nothing behind. Hyperdisk limits are half-duplex, so
 the burst also takes the headroom the same data disk gives box reads.
 
-`RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC` (default `290`) caps the burst at that
-write throughput; below it the disk's own ceiling applies, so a 200 GiB
-Hyperdisk Balanced still saturates at its default limit. The writers share
-one budget and each charges its write after the fact, so a burst may exceed
-the target by up to one block per writer (8 MiB over the second). Zero or a
-negative value removes the cap and writes as fast as the disk accepts.
+`RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC` (default `400`) caps the burst at that
+write throughput; below it the disk's own ceiling applies. The default sits
+above a 200 GiB Hyperdisk Balanced data disk's write ceiling, so the burst
+saturates it. The writers share one budget, start with one block of credit
+each, and reserve every block before writing it, which staggers their slots;
+a burst may exceed the target by at most that credit (8 MiB over the
+second). Zero or a negative value removes the cap entirely.
 
 Each burst ends with one log line carrying the measured throughput next to
 the target, so a run can check that the disk was saturated:
 
 ```text
-event=runner.disk.load bytes=... durationMs=1000 mibPerSec=... targetMiBPerSec=290 blockSize=262144 writers=32
+event=runner.disk.load bytes=... durationMs=1000 mibPerSec=... targetMiBPerSec=400 blockSize=262144 writers=32
 ```
 
 `mibPerSec` is `bytes / duration` in MiB/s; a value close to the smaller of
 the target and the disk's write ceiling means the burst saturated it for the
-whole second.
+whole second. One-second `iostat` samples split a burst across two rows, so
+read the peak there with care; `%util` near 100% is the saturation signal.
 
 ### v2 job poller + executor
 
