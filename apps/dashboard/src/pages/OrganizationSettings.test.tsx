@@ -229,6 +229,77 @@ describe('Organization settings', () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain('Test delivery failed · HTTP 502'))
   })
 
+  it('recovers a transient test result error without sending another callback', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'delivery', status: 'pending' } })
+    webhook.getWebhookCallbackTest
+      .mockRejectedValueOnce(new BoxliteError('Unavailable', { statusCode: 503 }))
+      .mockResolvedValueOnce({ data: { status: 'pending' } })
+      .mockResolvedValue({ data: { status: 'success', httpStatus: 200, durationMs: 18 } })
+    await openCallbacks()
+    vi.useFakeTimers()
+    try {
+      await clickCallback('Send test')
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+      })
+      expect(document.body.textContent).toContain('Test delivered · HTTP 200 · 18 ms')
+      expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
+      expect(webhook.getWebhookCallbackTest.mock.calls.map((args) => args[1])).toEqual([
+        'delivery',
+        'delivery',
+        'delivery',
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('allows checking the same test again after repeated result errors', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'delivery', status: 'pending' } })
+    webhook.getWebhookCallbackTest.mockRejectedValue(new BoxliteError('Network error'))
+    await openCallbacks()
+    vi.useFakeTimers()
+    try {
+      await clickCallback('Send test')
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000)
+      })
+      expect(document.body.textContent).not.toContain('Send another test')
+      const reads = webhook.getWebhookCallbackTest.mock.calls.length
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000)
+      })
+      expect(webhook.getWebhookCallbackTest).toHaveBeenCalledTimes(reads)
+      webhook.getWebhookCallbackTest.mockResolvedValue({ data: { status: 'success', httpStatus: 204 } })
+      await clickCallback('Check again')
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10)
+      })
+      expect(document.body.textContent).toContain('Test delivered · HTTP 204')
+      expect(webhook.getWebhookCallbackTest).toHaveBeenLastCalledWith('org-1', 'delivery', undefined, expect.anything())
+      expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    [403, 'You no longer have access to manage webhooks.'],
+    [404, 'This test is no longer available.'],
+  ] as const)('stops polling and explains a %s result without resending', async (statusCode, message) => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'delivery', status: 'pending' } })
+    webhook.getWebhookCallbackTest.mockRejectedValue(new BoxliteError('Unavailable', { statusCode }))
+    await openCallbacks()
+    await clickCallback('Send test')
+    await vi.waitFor(() => expect(document.body.textContent).toContain(message))
+    expect(webhook.getWebhookCallbackTest).toHaveBeenCalledTimes(1)
+    expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).not.toContain('Check again')
+  })
+
   it('distinguishes a pending edit from the last confirmed address', async () => {
     webhook.getWebhookCallback.mockResolvedValue({
       data: { ...initial, status: 'pending', appliedUrl: 'https://hooks.example.com/confirmed' },

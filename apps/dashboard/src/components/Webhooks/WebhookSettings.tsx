@@ -18,6 +18,8 @@ function accessError(error: unknown) {
   }
 }
 
+const pollInterval = 1500
+
 function DeliveryResult({ organizationId, testId }: { organizationId: string; testId: string }) {
   const { webhooksApi } = useApi()
   const [deadline] = useState(() => Date.now() + 30_000)
@@ -25,21 +27,29 @@ function DeliveryResult({ organizationId, testId }: { organizationId: string; te
     queryKey: queryKeys.webhooks.test(organizationId, testId),
     queryFn: async ({ signal }) =>
       (await webhooksApi.getWebhookCallbackTest(organizationId, testId, undefined, { signal })).data,
-    retry: false,
+    retry: (failures, error) => {
+      if (failures >= 3 || Date.now() + pollInterval >= deadline || accessError(error)) return false
+      const status = error instanceof BoxliteError ? error.statusCode : undefined
+      return !status || status === 408 || status >= 500
+    },
+    retryDelay: pollInterval,
     placeholderData: undefined,
     refetchInterval: (query) =>
       !query.state.error && query.state.data?.status === 'pending' && query.state.dataUpdatedAt < deadline
-        ? 1500
+        ? pollInterval
         : false,
     refetchOnWindowFocus: false,
     gcTime: 0,
   })
-  if (result.isError) return <p role="alert">Could not confirm delivery. Send another test to try again.</p>
+  const access = accessError(result.error)
+  if (access) return <p role="alert">{access}</p>
+  if (result.error instanceof BoxliteError && result.error.statusCode === 404)
+    return <p role="alert">This test is no longer available.</p>
   const data = result.data
-  if (data?.status === 'pending' && result.dataUpdatedAt >= deadline)
+  if (result.isError || (data?.status === 'pending' && result.dataUpdatedAt >= deadline))
     return (
-      <p role="status">
-        Still waiting for confirmation.{' '}
+      <p role={result.isError ? 'alert' : 'status'}>
+        {result.isError ? 'Could not check the delivery status.' : 'Still waiting for confirmation.'}{' '}
         <Button variant="outline" size="sm" disabled={result.isFetching} onClick={() => void result.refetch()}>
           Check again
         </Button>
