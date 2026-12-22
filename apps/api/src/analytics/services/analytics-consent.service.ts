@@ -61,6 +61,7 @@ export class AnalyticsConsentService {
   private readonly databaseReads = new Map<string, Promise<string>>()
   private readonly sqlWaiters: (() => void)[] = []
   private readonly maxColdEvents: number
+  private readonly consoleCaptureEnabled: boolean
   private readonly maxSqlReads: number
   private activeSqlReads = 0
   private coldEvents = 0
@@ -74,6 +75,7 @@ export class AnalyticsConsentService {
     config: TypedConfigService,
   ) {
     this.maxColdEvents = config.getOrThrow('posthog.consentBacklogLimit')
+    this.consoleCaptureEnabled = config.get('posthog.consoleCaptureEnabled') === true
     const poolMax = db.options.extra?.max ?? db.options.poolSize ?? 10
     this.maxSqlReads = Math.max(0, Math.min(2, poolMax - 1))
   }
@@ -146,6 +148,7 @@ export class AnalyticsConsentService {
   }
 
   async claimSignupOrganization(userId: string, enteredAt: Date): Promise<string | undefined> {
+    if (!this.consoleCaptureEnabled) return
     const [row]: { id: string }[] = await this.db.query(
       `WITH eligible AS (
          SELECT o.id
@@ -191,14 +194,15 @@ export class AnalyticsConsentService {
       [userId, organizationId, analyticsNoticeVersion],
     )
     if (!row) throw new ForbiddenException('Organization membership required')
-    const recordingEnabled = row.usage && row.recordable
-    const reportsEnabled = row.usage && row.reportable
+    const capture = this.consoleCaptureEnabled && row.usage
+    const recordingEnabled = capture && row.recordable
+    const reportsEnabled = capture && row.reportable
     return {
       ...preference(row),
       usage: row.usage,
       recordingEnabled,
       reportsEnabled,
-      signupEnabled: row.usage && row.attributable,
+      signupEnabled: capture && row.attributable,
       enabledFrom: recordingEnabled && reportsEnabled && row.since ? row.since.toISOString() : null,
     }
   }
@@ -256,6 +260,7 @@ export class AnalyticsConsentService {
       onSkip?.(reason)
       return false
     }
+    if (purpose === 'signup' && !this.consoleCaptureEnabled) return skip('console_capture_paused')
     const at = occurredAt.getTime()
     if (!Number.isFinite(at) || at > Date.now()) return skip('invalid_event_time')
     if (this.redis.status !== 'ready') return skip('redis_unavailable')

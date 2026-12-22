@@ -12,6 +12,7 @@ const linkedFrom = (referrer: string) =>
 describe('website visitor hand-off', () => {
   beforeEach(() => linkedFrom('https://boxlite.ai/pricing'))
   afterEach(() => {
+    delete document.documentElement.dataset.consoleCapture
     takeWebsiteVisitor()
     clearSignupSource()
     window.history.replaceState(null, '', '/')
@@ -26,6 +27,7 @@ describe('website visitor hand-off', () => {
   })
 
   it('leaves the referrer hand-off for signup attribution', () => {
+    document.documentElement.dataset.consoleCapture = 'true'
     window.history.replaceState(null, '', `/#bl_ph=${visitor}&bl_referrer=news.ycombinator.com`)
     captureWebsiteVisitor()
     expect(window.location.hash).toBe('#bl_referrer=news.ycombinator.com')

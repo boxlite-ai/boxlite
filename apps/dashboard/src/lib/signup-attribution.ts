@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { hasAuthParams } from 'react-oidc-context'
+import { consoleCaptureEnabled } from './console-capture'
 import {
   campaignLabel,
   signupSourceLifetimeMs,
@@ -56,6 +57,8 @@ function referrerHostname(forwarded?: string): string | undefined {
 
 // Called before auth or the router reads the URL. Keep OAuth parameters and unrelated anchors intact.
 export function captureSignupEntry() {
+  const enabled = consoleCaptureEnabled()
+  if (!enabled) clearSignupSource()
   const url = new URL(window.location.href)
   if (!['/', '/dashboard', '/dashboard/boxes'].includes(url.pathname)) return
   const label = (key: string) => {
@@ -89,7 +92,7 @@ export function captureSignupEntry() {
   if (url.hash.startsWith('#bl_referrer=')) url.hash = ''
   try {
     if (before !== url.href) window.history.replaceState(window.history.state, '', url)
-    if (readEntry() || !source) return
+    if (!enabled || readEntry() || !source) return
     const value: SignupSource = { source, kind, enteredAt: new Date().toISOString(), medium, campaign, content }
     window.sessionStorage.setItem(key, JSON.stringify({ value }))
     expiryTimer = setTimeout(clearSignupSource, signupSourceLifetimeMs)
@@ -100,6 +103,10 @@ export function captureSignupEntry() {
 
 // Bind a pending tab to its first authenticated account until the organization decision arrives.
 export function takeSignupSource(subject: string, allowed: boolean | null | undefined): SignupSource | undefined {
+  if (!consoleCaptureEnabled()) {
+    clearSignupSource()
+    return
+  }
   try {
     const entry = readEntry()
     if (!entry) return

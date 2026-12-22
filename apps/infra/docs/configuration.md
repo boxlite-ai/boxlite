@@ -200,6 +200,14 @@ deployment.
 npm run mstage env set -- DB_POOL_MIN=20 DB_POOL_AGGRESSIVE_WARMUP_ENABLED=false --stage prod
 ```
 
+## Console analytics rollout
+
+Leave the optional API setting `POSTHOG_CONSOLE_CAPTURE_ENABLED` unset on AWS and GCP to keep recording, error reports and signup attribution paused.
+Only the exact value `true` activates these features for eligible accounts. Ordinary usage analytics and saved choices stay independent of this setting.
+
+Follow the [drain and migration sequence](../../api/README.md#rollout-and-rollback) before starting upgraded instances.
+Use only synthetic accounts and a local collector for activation tests.
+
 ## PostHog consent backlog
 
 `POSTHOG_CONSENT_BACKLOG_LIMIT` is an optional API setting for AWS and GCP. It defaults to 1,000 messages per API instance and accepts positive whole numbers.

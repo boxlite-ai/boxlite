@@ -1415,11 +1415,6 @@
       "count": 4
     }
   },
-  "dashboard/src/lib/signup-attribution.test.ts": {
-    "no-restricted-globals": {
-      "count": 7
-    }
-  },
   "dashboard/src/lib/subscription-value.spec.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 4

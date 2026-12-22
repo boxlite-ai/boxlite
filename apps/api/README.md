@@ -1841,7 +1841,7 @@ An organization inherits its recorded creator's choice, so an event is dropped w
 
 Events keep their user distinct IDs, so they join the person the Console identifies with the same OIDC subject, including that person's earlier boxlite.ai visits.
 
-Masked [Console recordings](#console-recordings-relay) and redacted errors default to on unless the member or creator disables usage or the corresponding feature.
+Masked [Console recordings](#console-recordings-relay), redacted errors and signup attribution require the [rollout switch](#rollout-and-rollback) and both accounts' permission.
 Signup attribution defaults to on unless either person disables usage or attribution.
 An unknown subject or an unavailable decision produces no PostHog event.
 
@@ -1940,12 +1940,12 @@ The relay checks membership and drops ineligible batches with HTTP 204 so postho
 | `POST s/` | Masked snapshots | Neither the member nor creator has disabled recording |
 | `POST e/` | Redacted browser errors | Neither has disabled reports and the Console declares the redacted format |
 
-Each batch needs a fresh database check, a known creator and usage enabled for both people.
+Each batch needs an active rollout, a fresh database check, a known creator and usage enabled for both people.
 `GET /api/analytics/organizations/<id>/consent` returns the member's own `recording`, `reports` and `signup` choices.
 Use `usage`, `recordingEnabled`, `reportsEnabled` and `signupEnabled` for effective organization decisions.
 
-All four features default to on for new and existing accounts without saved refusals. Earlier recording-only withdrawals that deleted the row receive the same defaults.
-The table shows effective choices after combining both accounts.
+All four preferences default to on for new and existing accounts without saved refusals. Earlier recording-only withdrawals that deleted the row receive the same defaults.
+The table shows effective choices after activation, combining both accounts.
 
 | Usage | Recording allowed | Errors allowed | Signup allowed | Features eligible alongside usage |
 | --- | --- | --- | --- | --- |
@@ -1986,25 +1986,55 @@ For example, a delayed combined grant cannot undo a creator's independent record
 
 #### Rollout and rollback
 
-Use only synthetic accounts and a local collector. Keep these drafts out of real-user releases pending review of consent requirements, notices and eligibility controls.
+Leave `POSTHOG_CONSOLE_CAPTURE_ENABLED` unset to pause recording, error reports and signup attribution. Only the exact value `true` enables them at API startup.
+
+Use it only with synthetic accounts and a local collector. The switch does not establish consent or determine regional eligibility.
+
+While paused, the three effective permissions are false and `enabledFrom` is null, even for explicit grants.
+Preference reads, saves and ordinary usage analytics keep their existing rules. For example, a saved recording refusal still blocks replay after activation.
+
+| Boundary | What a pause does |
+| --- | --- |
+| Console | Clears pending signup data on load and keeps the recorder and error reporter off |
+| Authenticated relay | Returns 204 for eligible members' snapshots and errors without forwarding their batches |
+| Signup | Skips claims and delivery, leaving the one-time claim available |
+
+Restart every API and worker instance after changing the setting. Refresh open tabs to stop local capture. Transfers already in progress may finish.
+
+The [usage proxy](#first-party-posthog-proxy) continues to forward opaque batches. The switch controls the supported Console and authenticated relay.
+
 Keep the [preference schema](../../docs/contributing/architecture/platform/schema.md#console-analytics-preferences) during rollback.
 
 Before enabling collection for real users, review the [proposed notice](../dashboard/console-privacy-notice.md), retention and any required consent controls.
 Notify affected users by email or in the Console before the change takes effect, as [section 11](https://boxlite.ai/legal/privacy) requires.
-Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy before the first upgraded instance accepts traffic.
+Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy before enabling collection.
 
 [Registration consent](#registration-consent) covers new accounts. Updating the version does not prompt existing users again or collect separate permission for replay.
 
-1. **Migration** — Pause both preference write routes and error forwarding. Apply the [grant restriction](src/migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration.ts) after the recording migration, including on databases that already have the recording columns. Neither migration starts collection.
-2. **First activation** — The first API instance with the new defaults can accept eligible snapshots, errors and signup claims. Resume writes and error forwarding only on instances enforcing both the grant restriction and the error format.
-3. **Mixed versions** — Route scoped reads, both preference routes, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
-4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
+1. **Before startup** — Pause both preference write routes, `POST /api/analytics/signup-source`, signup dispatch and both relay paths. Drain in-flight requests before any instance runs migrations. Otherwise an older writer can mark a new signup claim as protected.
+2. **Migration** — Apply the [grant restriction](src/migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration.ts) after the recording migration, including on databases that already have the recording columns. Neither migration starts collection.
+3. **Cutover** — Keep the switch unset. Route scoped reads, both preference routes, signup requests and both relay paths only to upgraded instances. Resume traffic there and complete the API rollout before deploying the Console.
+4. **Isolated activation** — The first API instance with `true` can accept eligible snapshots, errors and signup claims. Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Unmarked errors from old tabs must return 204 without reaching the collector.
 5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
+
+#### Staging drill
+
+Use an isolated database, a local collector and one synthetic signup per attempt. Keep the old and upgraded revisions available behind a test router.
+
+The operator controls the migration start. The migration does not wait for the router to drain traffic.
+
+1. Hold a signup request on the old revision before its database write. Pause intake and verify the router rejects new requests while the first remains in flight.
+2. Confirm the migration has not started. Release the held request and wait for zero in-flight writes and forwards before starting the migration.
+3. Route the paused paths and scoped reads to upgraded instances only. Resume intake with capture off and check the serving revision for each request.
+4. Verify the old revision receives no requests and the collector receives no snapshots, errors or signup events. Enable capture only for the isolated activation checks above.
+5. Rehearse rollback with intake suspended. Confirm neither revision receives new requests on the paused paths and the collector stays quiet until compatible instances serve all traffic.
 
 #### Relay traffic
 
 The authenticated `e/` route requires `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing that route in older tabs.
 The marker identifies Consoles that redact errors before sending them.
+
+The authenticated relay does not handle a project override to `i/v0/e/`.
 
 The relay streams the body without inspecting its fields and strips the marker before forwarding. A client that falsely declares the format can still send arbitrary fields.
 
@@ -2020,7 +2050,9 @@ Forwarding rules:
 
 ### Signup attribution
 
-The Console keeps the first eligible source in the current tab for up to 24 hours. At a signup entry it checks `utm_source`, `ref`, the hostname forwarded by the website, then the browser’s external HTTP(S) referrer. An untagged link from X can produce `x.com` or `t.co`, depending on the hostname the browser supplies.
+During an active [rollout](#rollout-and-rollback), the Console keeps the first eligible source in the current tab for up to 24 hours.
+At a signup entry it checks `utm_source`, `ref`, the hostname forwarded by the website, then the browser’s external HTTP(S) referrer.
+An untagged link from X can produce `x.com` or `t.co`, depending on the hostname the browser supplies.
 
 Use public campaign labels for `utm_source`, `ref`, `utm_medium`, `utm_campaign` and `utm_content`. Each label may contain 1–64 ASCII letters, digits, underscores or hyphens and must start with a letter or digit. For example, `spring_26` is valid.
 

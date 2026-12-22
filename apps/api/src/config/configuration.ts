@@ -757,6 +757,7 @@ const configuration = {
   },
   posthog: {
     apiKey: process.env.POSTHOG_API_KEY,
+    consoleCaptureEnabled: process.env.POSTHOG_CONSOLE_CAPTURE_ENABLED === 'true',
     host: process.env.POSTHOG_HOST,
     environment: process.env.POSTHOG_ENVIRONMENT,
     consentBacklogLimit: requiredCount(

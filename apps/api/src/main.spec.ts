@@ -26,7 +26,12 @@ jest.mock('nestjs-pino', () => ({ Logger: class {}, LoggerErrorInterceptor: jest
 jest.mock('@nestjs/swagger', () => ({
   SwaggerModule: { createDocument: jest.fn(() => ({ paths: {} })), setup: jest.fn() },
 }))
-jest.mock('node:fs', () => ({ readFileSync: jest.fn(() => '{}') }))
+jest.mock('node:fs', () => ({
+  readFileSync: jest.fn(() => '{}'),
+  readdirSync: () => ['index.html'],
+  statSync: () => ({ isDirectory: () => false }),
+  writeFileSync: jest.fn(),
+}))
 jest.mock('./config/typed-config.service', () => ({ TypedConfigService: class {} }))
 jest.mock('./auth/failed-auth-tracker.service', () => ({ FailedAuthTrackerService: class {} }))
 jest.mock('./filters/all-exceptions.filter', () => ({ AllExceptionsFilter: jest.fn() }))
@@ -89,14 +94,17 @@ describe('API bootstrap listener', () => {
   // Runs the real bootstrap entry against the same fixture the listener test
   // uses. `service.get` answers TypedConfigService lookups; everything else is
   // the shared stub web server.
-  async function runBootstrap(service: Record<string, any>) {
+  async function runBootstrap(service: Record<string, any>, dashboard = '') {
     const listen = jest.fn().mockResolvedValue(undefined)
     const httpServer = Object.assign(new EventEmitter(), { requestTimeout: -1 })
     const router = express()
     const fs = jest.requireActual<typeof import('node:fs')>('node:fs')
     const expected = fs.readFileSync(join(__dirname, '../../../openapi/apps.openapi.yaml'), 'utf8')
     const { readFileSync } = require('node:fs')
-    readFileSync.mockImplementation((path: string) => (path.endsWith('/apps.openapi.yaml') ? expected : '{}'))
+    readFileSync.mockImplementation((path: string) => {
+      if (path.endsWith('/index.html')) return dashboard
+      return path.endsWith('/apps.openapi.yaml') ? expected : '{}'
+    })
     const full = {
       query: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
       warmAtBoot: jest.fn().mockResolvedValue(undefined),
@@ -135,6 +143,21 @@ describe('API bootstrap listener', () => {
     await new Promise<void>((resolve) => setImmediate(resolve))
     return { listen, httpServer, router, service: full, readFileSync, setGlobalPrefix: app.setGlobalPrefix }
   }
+
+  it('refreshes the Console capture marker when restarting with the same dashboard', async () => {
+    const fs = jest.requireActual<typeof import('node:fs')>('node:fs')
+    let dashboard = fs.readFileSync(join(__dirname, '../../dashboard/index.html'), 'utf8')
+    for (const enabled of [true, false]) {
+      jest.resetModules()
+      resetProcess()
+      const values: Record<string, unknown> = { production: true, 'posthog.consoleCaptureEnabled': enabled }
+      await runBootstrap({ get: (key: string) => values[key] }, dashboard)
+      const { writeFileSync } = require('node:fs')
+      expect(writeFileSync).toHaveBeenCalledWith(expect.stringMatching(/index\.html$/), expect.any(String))
+      dashboard = writeFileSync.mock.calls[0][1]
+      expect(dashboard).toContain(`data-console-capture="${enabled}"`)
+    }
+  }, 20_000)
 
   it('flushes a complete 404 for unknown upgrades before closing TCP', async () => {
     resetProcess({})

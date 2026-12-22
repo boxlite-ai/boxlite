@@ -387,6 +387,10 @@ export const apiEnvironmentFrom = ({
   // below asks whether a credential arrived, and asking the raw environment
   // would miss one delivered as an address.
   const delivered = serviceSecretsFrom({ group: API_GROUP, declaration, environment })
+  // Keep the raw switch value. Trimming a padded "true" would activate capture.
+  if (delivered.POSTHOG_CONSOLE_CAPTURE_ENABLED !== undefined) {
+    delivered.POSTHOG_CONSOLE_CAPTURE_ENABLED = environment.POSTHOG_CONSOLE_CAPTURE_ENABLED ?? 'false'
+  }
   if (delivered.TURNSTILE_SITEKEY) {
     for (const key of ['TURNSTILE_SECRET_KEY', 'TURNSTILE_EXPECTED_HOSTNAMES']) {
       if (!delivered[key]) throw new ApiEnvironmentError(`${key} is required when TURNSTILE_SITEKEY is set`)

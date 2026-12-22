@@ -221,7 +221,8 @@ Earlier recording-only withdrawals that deleted the preference row receive the s
 
 The upgrade protects existing choices and any switches you save here. Older tabs can still turn collection off. Use the updated Console to turn it back on.
 
-Use these defaults only with synthetic accounts and a local collector pending [release review](../api/README.md#rollout-and-rollback).
+The [API rollout switch](../api/README.md#rollout-and-rollback) pauses recordings, error reports and signup attribution by default without changing these choices.
+Use only synthetic accounts and a local collector for validation.
 The [proposed Privacy Policy changes](console-privacy-notice.md) cover the four settings, including earlier recording withdrawals that left no saved choice.
 
 #### Joining boxlite.ai visits
@@ -264,6 +265,13 @@ Turning usage analytics off pushes an all-denied consent update. Turning it back
 
 #### Session recordings and error reports
 
+The API sets `data-console-capture="true"` in the served HTML only when `POSTHOG_CONSOLE_CAPTURE_ENABLED=true` at startup.
+A missing or inactive marker blocks all three features even when a different API instance reports them enabled.
+The standalone development page starts paused.
+
+While paused, the Console clears pending signup data and strips campaign parameters on entry pages without storing a source.
+Sign-in parameters and unrelated routes stay intact. Reload the page after a rollout change.
+
 The Console loads the bundled recorder only when a fresh organization preference read returns `recordingEnabled: true`.
 After the API acknowledges a save, capture pauses until a fresh read confirms the current organization's preferences, even if the save began in another organization.
 PostHog project settings control replay availability, sampling and minimum duration.
@@ -273,6 +281,7 @@ It submits pending [signup attribution](../api/README.md#signup-attribution) sep
 
 ```text
 Signed-in member → organization preference
+                   ├─ rollout paused → no replay, errors or signup attribution
                    ├─ usage off or read failed → no capture or attribution
                    ├─ recording enabled → masked replay → authenticated relay
                    ├─ reports enabled → redacted errors → authenticated relay

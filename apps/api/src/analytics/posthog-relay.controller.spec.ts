@@ -3,6 +3,9 @@ import { createServer, type IncomingHttpHeaders } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { ForbiddenException, INestApplication, ServiceUnavailableException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
+import type Redis from 'ioredis'
+import type { DataSource } from 'typeorm'
+import { ConfigService } from '@nestjs/config'
 import { generateKeyPair, exportJWK, SignJWT } from 'jose'
 import { JwtStrategy } from '../auth/jwt.strategy'
 import { useApiBodyParsers } from '../mcp/mcp-body'
@@ -115,6 +118,18 @@ describe('PostHog relay', () => {
     expect(received[0].headers).not.toHaveProperty('cookie')
     expect(received[0].headers).not.toHaveProperty('authorization')
     expect(received[0].headers).not.toHaveProperty('x-forwarded-for')
+  })
+
+  it.each(['s', 'e'])('discards authenticated %s batches from stale tabs during a rollout pause', async (endpoint) => {
+    const eligible = { usage: true, recordable: true, reportable: true, attributable: true }
+    const db = { options: {}, query: async () => [eligible] } as unknown as DataSource
+    const settings = new TypedConfigService(new ConfigService({ posthog: { consentBacklogLimit: 10 } }))
+    const paused = new AnalyticsConsentService(db, {} as Redis, settings)
+    consent.consolePreference.mockImplementationOnce((user, organization) =>
+      paused.consolePreference(user, organization),
+    )
+    expect((await post(`${org}/posthog/${endpoint}/`, 'from an old tab', redacted)).status).toBe(204)
+    expect(received).toHaveLength(0)
   })
 
   it.each(['s', 'e'])('rechecks membership and preferences before every %s batch', async (endpoint) => {

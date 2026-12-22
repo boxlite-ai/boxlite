@@ -15,7 +15,10 @@ function consentWithLookup(status: string, lookup: (id: string) => Promise<strin
   return new AnalyticsConsentService(
     { options: {}, query } as unknown as DataSource,
     { status, get: async () => 'default' } as unknown as Redis,
-    { getOrThrow: () => 10 } as unknown as TypedConfigService,
+    {
+      get: (key: string) => key === 'posthog.consoleCaptureEnabled',
+      getOrThrow: () => 10,
+    } as unknown as TypedConfigService,
   )
 }
 

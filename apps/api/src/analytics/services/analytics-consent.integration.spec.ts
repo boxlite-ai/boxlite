@@ -36,7 +36,9 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     password: process.env.DB_PASSWORD,
     database: process.env.DB_DATABASE,
   }
-  const defaultConfig = new TypedConfigService(new ConfigService(configuration))
+  const settingsFor = (consoleCaptureEnabled: boolean) =>
+    new TypedConfigService(new ConfigService({ posthog: { ...configuration.posthog, consoleCaptureEnabled } }))
+  const defaultConfig = settingsFor(true)
   const both = { users: ['member'], organizations: [org] }
   beforeAll(async () => {
     observer = await new DataSource(options).initialize()
@@ -89,6 +91,52 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       await observer.destroy()
     }
   })
+  it('keeps choices and usage while Console capture is paused, even with explicit grants', async () => {
+    const paused = new AnalyticsConsentService(db, redis, settingsFor(false))
+    await paused.decide('creator', true)
+    await paused.decide('member', true)
+    const saved = await paused.preference('member')
+    const active = await consent.consolePreference('member', org)
+    expect(active.enabledFrom).not.toBeNull()
+    expect(await paused.consolePreference('member', org)).toEqual({
+      ...saved,
+      usage: true,
+      recordingEnabled: false,
+      reportsEnabled: false,
+      signupEnabled: false,
+      enabledFrom: null,
+    })
+    await expect(paused.consolePreference('member', randomUUID())).rejects.toThrow('membership')
+    await paused.setPreference('creator', 'recording', false)
+    expect(await consent.consolePreference('member', org)).toEqual({
+      ...active,
+      recordingEnabled: false,
+      enabledFrom: null,
+    })
+  })
+
+  it('leaves a signup claim available while Console capture is paused', async () => {
+    const paused = new AnalyticsConsentService(db, redis, settingsFor(false))
+    const enteredAt = new Date(Date.now() - 60_000)
+    await db.query('INSERT INTO organization_user VALUES ($1,$2,true)', [org, 'creator'])
+    try {
+      expect(await paused.claimSignupOrganization('creator', enteredAt)).toBeUndefined()
+      expect(await db.query('SELECT user_id FROM product_analytics_consent')).toEqual([])
+      expect(await consent.claimSignupOrganization('creator', enteredAt)).toBe(org)
+    } finally {
+      await db.query('DELETE FROM organization_user WHERE "userId" = $1', ['creator'])
+    }
+  })
+
+  it('stops queued signup delivery but sends ordinary usage while Console capture is paused', async () => {
+    const paused = new AnalyticsConsentService(db, redis, settingsFor(false))
+    const send = jest.fn(async () => {})
+    expect(await paused.dispatch(both, new Date(), send, undefined, 'signup')).toBe(false)
+    expect(send).not.toHaveBeenCalled()
+    expect(await paused.dispatch(both, new Date(), send)).toBe(true)
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
   it.each(['untouched', 'usage', 'reports', 'recording', 'browser-disabled'] as const)(
     'claims the default organization once for %s accounts',
     async (setting) => {

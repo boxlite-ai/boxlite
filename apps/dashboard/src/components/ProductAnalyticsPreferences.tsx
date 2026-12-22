@@ -9,6 +9,7 @@ import { useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
 import { useConsoleRecording } from '@/hooks/useConsoleRecording'
 import { useConsoleIdentity } from '@/hooks/useConsoleIdentity'
 import { useTagManager } from '@/hooks/useTagManager'
+import { consoleCaptureEnabled } from '@/lib/console-capture'
 import { clearSignupSource, takeSignupSource } from '@/lib/signup-attribution'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -96,7 +97,7 @@ function AccountPreference({
   const usageFrom = usage === undefined ? undefined : usage ? usageFromStart : null
   useConsoleAnalytics(organizationId, posthogEnabled ? usageFrom : null)
   // Only fresh organization decisions can authorize replay, error reports or signup attribution.
-  const ready = posthogEnabled && usage === true && query.isFetchedAfterMount
+  const ready = consoleCaptureEnabled() && posthogEnabled && usage === true && query.isFetchedAfterMount
   const reports = ready && query.data?.reportsEnabled === true
   useConsoleRecording(organizationId, ready && query.data?.recordingEnabled === true, reports)
   useTagManager(usage)

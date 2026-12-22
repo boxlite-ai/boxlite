@@ -84,6 +84,7 @@ async function click(name: string, role = 'button') {
   await act(pause)
 }
 beforeEach(() => {
+  document.documentElement.dataset.consoleCapture = 'true'
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.resetAllMocks()
   organizationId = 'organization'
@@ -128,12 +129,22 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
 })
 afterEach(async () => {
+  delete document.documentElement.dataset.consoleCapture
   await act(async () => root.unmount())
   client.clear()
   host.remove()
   localStorage.clear()
   clearSignupSource()
 })
+it('keeps recording and reports paused without a rollout marker even when the API allows them', async () => {
+  delete document.documentElement.dataset.consoleCapture
+  await mount()
+  expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(recordingSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, false)
+  expect(record.mock.calls.every(([, replay, errors]) => !replay && !errors)).toBe(true)
+})
+
 it('shows all four switches on by default, ignores the old browser choice, and sends sanitized activity', async () => {
   localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: false }))
   await mount()

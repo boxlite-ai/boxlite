@@ -192,9 +192,10 @@ async function bootstrap() {
     specDirectory,
   )
 
-  // Replace dashboard api url before serving
+  // Put the capture decision in revalidated HTML, outside immutable JS bundles.
   if (configService.get('production')) {
     const dashboardDir = join(__dirname, '..', 'dashboard')
+    const capture = configService.get('posthog.consoleCaptureEnabled') === true
     const dashboardTextExtensions = new Set(['.html', '.js', '.css'])
     const replaceInDirectory = (dir: string) => {
       for (const file of readdirSync(dir)) {
@@ -208,10 +209,13 @@ async function bootstrap() {
         }
         Logger.log(`Replacing %BOXLITE_BASE_API_URL% in ${filePath}`)
         const fileContent = readFileSync(filePath, 'utf8')
-        const newFileContent = fileContent.replaceAll(
-          '%BOXLITE_BASE_API_URL%',
-          configService.get('dashboardBaseApiUrl'),
-        )
+        let newFileContent = fileContent.replaceAll('%BOXLITE_BASE_API_URL%', configService.get('dashboardBaseApiUrl'))
+        if (file === 'index.html') {
+          newFileContent = newFileContent.replace(
+            /data-console-capture="(?:true|false)"/,
+            `data-console-capture="${capture}"`,
+          )
+        }
         writeFileSync(filePath, newFileContent)
       }
     }

@@ -5,20 +5,44 @@ import { captureSignupEntry, takeSignupSource } from './signup-attribution'
 import { signupSourceLifetimeMs } from '../../../shared/signup-attribution'
 
 beforeEach(() => {
+  document.documentElement.dataset.consoleCapture = 'true'
   sessionStorage.clear()
   vi.useFakeTimers()
   vi.setSystemTime(new Date('2026-01-02T01:00:00Z'))
 })
 afterEach(() => {
+  delete document.documentElement.dataset.consoleCapture
   vi.restoreAllMocks()
-  history.replaceState(null, '', '/')
+  window.history.replaceState(null, '', '/')
   vi.useRealTimers()
 })
 
 function visit(path: string) {
-  history.replaceState(null, '', path)
+  window.history.replaceState(null, '', path)
   captureSignupEntry()
 }
+
+it.each(['false', 'TRUE', undefined])('cleans signup URLs without storing a source with rollout %s', (marker) => {
+  if (marker === undefined) delete document.documentElement.dataset.consoleCapture
+  else document.documentElement.dataset.consoleCapture = marker
+  visit('/?utm_source=docs&code=OIDC&state=opaque#bl_referrer=x.com')
+  expect(window.location.search).toBe('?code=OIDC&state=opaque')
+  expect(window.location.hash).toBe('')
+  expect(sessionStorage.length).toBe(0)
+})
+
+it('clears pending signup attribution on a paused non-entry page and at sign-in', () => {
+  visit('/?ref=docs')
+  document.documentElement.dataset.consoleCapture = 'false'
+  visit('/dashboard/ci?ref=main')
+  expect(window.location.search).toBe('?ref=main')
+  expect(sessionStorage.length).toBe(0)
+  document.documentElement.dataset.consoleCapture = 'true'
+  visit('/?ref=docs')
+  delete document.documentElement.dataset.consoleCapture
+  expect(takeSignupSource('user', true)).toBeUndefined()
+  expect(sessionStorage.length).toBe(0)
+})
 
 it('ignores credential-shaped signup sources and campaign labels', () => {
   visit('/?utm_source=blk_live_secret&ref=docs&utm_campaign=blt_private')
@@ -29,11 +53,11 @@ it('ignores credential-shaped signup sources and campaign labels', () => {
 
 it('keeps a tagged signup across login and refresh until the preference loads', () => {
   visit('/?utm_source=X&utm_content=readme&gclid=secret&plan=starter#bl_referrer=t.co')
-  expect(location.search).toBe('?plan=starter')
-  expect(location.hash).toBe('')
+  expect(window.location.search).toBe('?plan=starter')
+  expect(window.location.hash).toBe('')
   expect(takeSignupSource('new-user', null)).toBeUndefined()
   visit('/?code=OIDC&state=opaque')
-  expect(location.search).toBe('?code=OIDC&state=opaque')
+  expect(window.location.search).toBe('?code=OIDC&state=opaque')
   vi.advanceTimersByTime(signupSourceLifetimeMs - 1)
   expect(takeSignupSource('new-user', true)).toEqual({
     source: 'x',
@@ -100,7 +124,7 @@ it.each([
 
 it('leaves unrelated app routes intact and excludes URL-shaped or internal sources', () => {
   visit('/dashboard/ci?ref=main#section')
-  expect(location.search + location.hash).toBe('?ref=main#section')
+  expect(window.location.search + window.location.hash).toBe('?ref=main#section')
   visit('/?utm_source=https%3A%2F%2Fx.com#bl_referrer=signin.boxlite.ai')
   expect(takeSignupSource('a', true)).toBeUndefined()
 })
