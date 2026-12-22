@@ -27,6 +27,7 @@ pub(crate) enum MemoryRequest {
 #[derive(Default)]
 struct Endpoint {
     closed: bool,
+    paused: bool,
     activation: Option<Activation>,
 }
 
@@ -79,6 +80,12 @@ impl MemorySender {
         let mut endpoint = lock(&self.0);
         if endpoint.closed {
             return Err(closed());
+        }
+        if endpoint.paused {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "virtio-mem is paused",
+            ));
         }
         let active = endpoint
             .activation
@@ -151,6 +158,23 @@ impl MemoryRequests {
 
     pub(crate) fn claim(&self) -> Option<MemoryRequest> {
         lock(&self.0).activation.as_mut()?.pending.pop_front()
+    }
+
+    pub(crate) fn pause(&self) {
+        lock(&self.0).paused = true;
+    }
+
+    pub(crate) fn resume(&self) {
+        let mut endpoint = lock(&self.0);
+        endpoint.paused = false;
+        if let Some(active) = endpoint.activation.as_mut()
+            && active.started
+            && !active.pending.is_empty()
+            && let Err(error) = (&active.write).write_all(&[1])
+            && error.kind() != io::ErrorKind::WouldBlock
+        {
+            endpoint.activation = None;
+        }
     }
 }
 

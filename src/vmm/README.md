@@ -42,7 +42,7 @@ boxlite-vmm
 | `error` | VMM errors that keep the hypervisor's cause chain, including a virtio device that cannot continue |
 | `memory` | `GuestRam`: owned guest RAM, the RAM layout, and the registration lifetime rules |
 | `hotplug` | `HotplugMemory` places a window after boot RAM, plugs 2 MiB blocks and maps 128 MiB slots |
-| `snapshot` | Linux x86_64 whole-VM snapshot export and cold restore, including machine state, named device snapshots, and packed boot RAM |
+| `snapshot` | Linux x86_64 whole-VM snapshot export and cold restore, including machine state, named device snapshots, packed boot RAM, and plugged `virtio-mem` blocks |
 | `cpu_features` | x86_64 guest-memory capability preflight, CPUID for each vCPU, and the boot MSRs |
 | `vcpu` | x86_64 vCPU workers create and configure each vCPU, wait for `Lifecycle` to release them, check for pause or stop before guest entry, and dispatch guest exits |
 | `chipset` | `ChipsetBuilder`, the one registry of ranges and interrupt lines, and `Chipset`, the read-only machine it builds |
@@ -334,7 +334,11 @@ Caller kernel parameters can override these defaults. Arguments after
 
 `vm.control().set_memory_target_mib(256, timeout)` publishes a target of 256 MiB
 above boot RAM and notifies the guest, which plugs or unplugs blocks afterward.
-Targets are multiples of 128 MiB up to the configured capacity.
+Targets are multiples of 128 MiB up to the configured capacity. While the VM is
+`Paused` (or while a cold-restored VM is in `Created` or reserved-pause before
+resume), `set_memory_target_mib`, `memory_status`, and
+`memory_status_with_retained_mappings` return `WouldBlock` immediately; admission
+reopens when the device resumes.
 
 Use `memory_status(timeout)` to read the capacity, target, plugged and mapped
 MiB. Shrinking is best effort, so the plugged size may stay above the target.
@@ -346,8 +350,9 @@ count toward mapped capacity regardless of how many blocks they contain.
 The native shim exposes target and status requests on `/v1/memory`.
 It accepts those requests from peers with the same effective user ID.
 
-`WouldBlock` means the device is inactive or the control queue is full. An
-accepted command can still run after the caller times out.
+`WouldBlock` means the device is inactive, control admission is closed while the
+VM is `Paused` (or in `Created` / reserved-pause before resume), or the control
+queue is full. An accepted command can still run after the caller times out.
 
 Reset discards queued commands. After VM exit, both operations return
 `BrokenPipe` for an enabled device.
@@ -754,8 +759,7 @@ device-less test helper returns
 
 `request_pause()` requires a snapshot-capable chipset (see
 [Exporting a paused VM](#exporting-a-paused-vm)). If the VM includes any
-unsupported device (`virtio-mem`), it
-returns `Error::Control` with
+unsupported device, it returns `Error::Control` with
 `ControlReason::UnsupportedDevice`.
 
 In `Created`, the first `request_pause()` reserves the initial pause and
@@ -853,13 +857,13 @@ A V2 restore grants all recorded vCPUs. The guest retains its own online
 CPU set, which can be smaller than the host grant.
 
 Snapshot support is determined by the composed chipset: `Serial8250`, `CmosRtc`,
-`I8042`, `VirtioBalloon`, `VirtioBlk`, `VirtioConsole`, `Net`, `Vsock`, and active `Fs`
-support stop-and-copy snapshots. Block devices support raw or qcow2 images and
+`I8042`, `VirtioBalloon`, `VirtioBlk`, `VirtioConsole`, `Net`, `Vsock`, active
+`Fs`, and `VirtioMem` (preserving the hotplug window, plugged 2 MiB blocks, and
+`requested` target, including across `Status = 0` reset snapshots) support
+stop-and-copy snapshots. Block devices support raw or qcow2 images and
 inactive `FEATURES_OK` states without `DRIVER_OK`.
 
-Unactivated fs export and inactive fs restore are refused. VMs configured with
-`virtio-mem` reject `request_pause` and `export` with
-`ControlReason::UnsupportedDevice`. Other hosts return
+Unactivated fs export and inactive fs restore are refused. Other hosts return
 `ControlReason::Unsupported`.
 
 Other handles can observe the pause during capture and I/O. A competing
@@ -906,18 +910,22 @@ for the vCPU thread to exit. If the VM is terminal at the final lifecycle check,
 `finish_export` returns `TerminalOutcome`.
 
 The state file starts with a 32-byte little-endian header with the magic
-`BXLVMST1` and `u32` version `2`, followed by Postcard machine state with vCPU
-records in ID order and named device snapshots (`<= 32` devices, unique
-non-empty names).
+`BXLVMST1` (`u32` version `2` without hotplug, `version = 3` with `virtio-mem`
+hotplug), followed by Postcard machine state with vCPU records in ID order,
+named device snapshots (`<= 32` devices, unique non-empty names), and (in v3)
+the `HotplugSnapshot` window base, `requested` target, and per-128 MiB-slot
+plugged-block bitmaps.
 
 The MMIO payload bound is 4096 bytes plus the device's bound, including 64 MiB
 for fs. The `MachineState` writer and reader cap the complete encoding at
 32 MiB. Oversized exports fail before either output file is created.
 
-The memory file contains exactly the header's declared RAM byte count.
-Raw RAM starts at offset zero and follows guest physical address order,
-skipping the `[3 GiB, 4 GiB)` PCI hole. Machine state targets the same host
-and KVM environment.
+The memory file contains the header's declared boot RAM byte count starting at
+offset zero in guest physical address order (skipping the `[3 GiB, 4 GiB)` PCI
+hole), followed in v3 by the plugged 2 MiB hotplug blocks in ascending
+`(slot, block)` order (empty slots and retained empty slots write zero bytes,
+and unplugged blocks in partially filled slots stay untouched zero pages).
+Machine state targets the same host and KVM environment.
 
 ### Restoring a snapshot
 
@@ -929,18 +937,24 @@ On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
 imports the files written by `control.export(state_path, memory_path)`. The
 constructor checks that `memory_path` is a regular file matching the header's
-`ram_len`, validates the exact file boundaries, machine state, `RestoreConfig`
-disk and filesystem layout, and KVM GPA limit.
-The constructor maps `memory_path` read-only with `MAP_PRIVATE`
-(`PROT_READ | PROT_WRITE`) on demand so multiple restored VMs share clean
-file pages while guest writes remain isolated via copy-on-write, then registers
-RAM and attaches devices in boot slot
-order: legacy devices, `config.disks`, reporting balloon, `config.filesystem`,
-`config.vsock`, and `config.network`, then `virtio-console` when the state file
-holds its snapshot.
-`memory_path` is demand-paged rather than pre-read, so underlying I/O errors on
-later page faults occur at access time instead of being returned by
-`Vm::from_state`. Its backing inode must not be modified in place or truncated
+`ram_len` (plus plugged hotplug bytes in v3), validates the exact file
+boundaries, machine state, `RestoreConfig` disk and filesystem layout, and KVM
+GPA and slot limits.
+The constructor opens `memory_path` read-only and maps its boot RAM prefix
+with `MAP_PRIVATE` (`PROT_READ | PROT_WRITE`) on demand so multiple restored VMs
+share clean file pages while guest writes remain isolated via copy-on-write,
+stream-reads any v3 plugged hotplug blocks into private anonymous slots,
+registers boot RAM, and attaches devices in boot slot order: legacy devices,
+`config.disks`, reporting balloon, `config.filesystem`, `config.vsock`, and
+`config.network`, then `virtio-console` when the state file holds its snapshot,
+and `virtio-mem` when the state file carries hotplug state. Hotplug slots are
+mapped and published into `GuestMemoryView` before `chipset.restore_state` runs
+(so virtqueues residing in hotplug memory pass validation).
+The boot RAM prefix of `memory_path` is demand-paged rather than pre-read, so
+underlying I/O errors on later page faults occur at access time instead of being
+returned by `Vm::from_state`, while any v3 hotplug tail is read eagerly during
+construction and read errors there are returned by `Vm::from_state`. Its backing
+inode must not be modified in place or truncated
 while any restored VM or any retained guest memory mapping remains live in the
 process address space—for example, when `unmap` fails or virtio worker shutdown
 times out and `Vm::drop` returns early—(remove with `unlink`, replace with

@@ -331,10 +331,37 @@ impl GuestRam {
     /// The backing file must remain unmodified and untruncated while the
     /// mapping is live. Nothing is registered with the hypervisor yet.
     #[cfg_attr(
-        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
-        expect(dead_code, reason = "Only Linux x86_64 restores snapshots yet.")
+        not(test),
+        expect(
+            dead_code,
+            reason = "Production snapshot restore uses from_file_with_len; kept for RAM mapping tests."
+        )
     )]
     pub(crate) fn from_file(ranges: &[(GuestAddress, usize)], file: File) -> Result<Self> {
+        Self::from_file_inner(ranges, file, None)
+    }
+
+    /// Maps the boot RAM prefix `[0..sum(ranges))` with `MAP_PRIVATE` after
+    /// verifying that `file` is a regular file of length `expected_file_len`.
+    /// Callers read any snapshot tail (for example, v3 hotplug blocks) at or
+    /// after `sum(ranges)`.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        expect(dead_code, reason = "Only Linux x86_64 restores snapshots yet.")
+    )]
+    pub(crate) fn from_file_with_len(
+        ranges: &[(GuestAddress, usize)],
+        file: File,
+        expected_file_len: u64,
+    ) -> Result<Self> {
+        Self::from_file_inner(ranges, file, Some(expected_file_len))
+    }
+
+    fn from_file_inner(
+        ranges: &[(GuestAddress, usize)],
+        file: File,
+        expected_file_len: Option<u64>,
+    ) -> Result<Self> {
         if ranges.is_empty() {
             return Err(Error::AllocateMemory {
                 bytes: 0,
@@ -421,13 +448,28 @@ impl GuestRam {
                 ),
             });
         }
-        if meta.len() != total_bytes {
+        let expected_len = match expected_file_len {
+            Some(expected) if expected < total_bytes => {
+                return Err(Error::AllocateMemory {
+                    bytes: total_bytes,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "snapshot memory expected length {expected} is smaller than RAM size {total_bytes}"
+                        ),
+                    ),
+                });
+            }
+            Some(expected) => expected,
+            None => total_bytes,
+        };
+        if meta.len() != expected_len {
             return Err(Error::AllocateMemory {
                 bytes: total_bytes,
                 source: io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "snapshot memory file length {} does not match RAM size {total_bytes}",
+                        "snapshot memory file length {} does not match expected size {expected_len}",
                         meta.len()
                     ),
                 ),
