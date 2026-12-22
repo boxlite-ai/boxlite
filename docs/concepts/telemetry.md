@@ -246,8 +246,12 @@ whether the mapped file still exists. The periodic deadline also expires
 the cache. Disabling collection unlinks the mapped files.
 
 The trace journal uses a private random seed to derive a stable Box
-reference within a resource namespace. Incomplete JSONL lines are skipped
-during recovery. The client caps each active segment at 16 MiB.
+reference within a resource namespace. The client caps each active segment
+at 16 MiB.
+
+If a write stops before its final newline, the next append inserts a newline
+before writing the next event. Recovery skips malformed lines so a partial
+record cannot hide the following event.
 
 At UTC midnight the next write selects a new series. Pending days remain
 eligible regardless of time offline. Acknowledging a snapshot of 100
