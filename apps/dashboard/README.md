@@ -339,6 +339,7 @@ The [masking rules](src/lib/replay-masking.ts) protect free text, credentials an
 
 - Mark a reviewed static label on its direct element with `data-replay-label`. Only matching text appears. A label on a parent cannot expose child content.
 - Only marked CPU, memory, disk and duration inputs expose bounded numeric values. The initial value and subsequent edits use the same check.
+- Mark custom charts with `data-chart`, as the shared `ChartContainer` does. Replay blocks the entire chart so SVG paths cannot reveal measurements in snapshots or updates.
 - Terminals, iframes, canvases, videos and file inputs are blocked. Titles, link targets, inline styles and custom data attributes are masked. Layout classes, stylesheet content and selected icon geometry support rendering.
 - Page URLs become route templates such as `https://<console>/dashboard/apps/:appId`. The Console excludes logs, network headers and bodies, the SDK configuration containing relay credentials, and first-visit person properties.
 
@@ -564,7 +565,8 @@ Choose variants and sizes instead of copying hover, padding, or border classes.
 
 Normal dashboard pages use the `page-container` class from `src/index.css`.
 Side padding grows from 16px on phones to 24px at 768px and 32px at 1160px.
-The Boxes grid and toolbar share a 1520px maximum width.
+
+The Boxes toolbar and results fill the available workspace width. Opening the inspector on a wide screen narrows the results beside it.
 
 The root reserves scrollbar space so short and long pages share both content edges.
 When stable gutters are supported, modal scroll locks do not add another body
@@ -1666,8 +1668,10 @@ Desktop mock comparisons use the same built-in fixtures on the toolbar parent an
 
 ## Resource row layout
 
-Box rows stack the ID below the name and the registry above the image. Desktop columns separate Image, CPU and Memory, with full values in their titles.
-Status and actions retain dedicated space.
+Wide Box rows have separate Image, CPU and Memory columns. At a list width of 799px or less, the image moves below the Box name.
+At 635px or less, CPU and Memory give way to status and actions.
+
+Open the inspector to see or copy the Box ID.
 
 Other resource rows start at 48px. API keys, Volumes and Domains group names with icons and use quiet row actions.
 The Members table gives owners separate columns for invitation sender and expiry.
