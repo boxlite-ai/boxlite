@@ -60,3 +60,8 @@ grants those paths but still omits the IP networking policy
 [exact grants](../../../src/boxlite/src/jailer/sandbox/seatbelt.rs#L340-L375)).
 
 The box can therefore start while the guest remains offline.
+
+## VMM control and checkpoint permissions
+
+- **macOS (Seatbelt):** The shim can bind the exact `vmm.sock` path (including both the binding symlink and resolved-inode path aliases, without granting `connect`, even when guest networking is disabled) to receive VMM control requests. Non-static ancestor directories of authorized paths receive exact-literal `file-read-metadata` access for path canonicalization without granting directory listing, content read, or write permissions on those ancestors.
+- **Linux x86-64 (seccomp):** The GNU and musl VMM filters cover dual-file (`state` and raw `memory`) Native VMM checkpoint save/restore and the `vmm.sock` control plane: `rmdir` cleans up transient `TempDir` directories, `fchmodat` sets `0600` permissions, `renameat2` atomically writes checkpoint state, `unlinkat` removes transient or superseded files, `mmap` and `madvise` back `MAP_PRIVATE` memory restoration, `bind`/`listen`/`accept4` serve the control socket, and `ftruncate`/`lseek`/`pread64`/`pwrite64`/`fsync` perform file I/O. Both filters retain the `AT_EACCESS`-bounded `faccessat2` contract and reject unconstrained `faccessat`.
