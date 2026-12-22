@@ -1,33 +1,60 @@
 //! Run only against a dedicated loopback Collector and a dedicated ClickHouse otel database.
-use cp_clickhouse::Client;
+use clickhouse::Client;
 use cp_common::telemetry::{Outcome, Service, Stage, Telemetry};
 use serde_json::json;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 type Test<T> = Result<T, Box<dyn std::error::Error>>;
 
-async fn counts(http: &reqwest::Client, pass: &str) -> Test<Vec<u64>> {
-    let sql = "SELECT (SELECT count() FROM otel.otel_logs), (SELECT count() FROM otel.otel_traces), (SELECT count() FROM otel.otel_metrics_gauge)";
-    let body = http
-        .post("http://127.0.0.1:8123/")
-        .basic_auth("cp_test", Some(pass))
-        .body(sql)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let rows = body
-        .split_whitespace()
-        .map(str::parse)
-        .collect::<Result<Vec<u64>, _>>()?;
-    if rows.len() != 3 {
-        return Err("expected 3 counters".into());
+fn local_url(key: &str, default_port: u16) -> Test<String> {
+    let url = match std::env::var(key) {
+        Ok(value) => url::Url::parse(&value)?,
+        Err(std::env::VarError::NotPresent) => {
+            url::Url::parse(&format!("http://127.0.0.1:{default_port}"))?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("expected an isolated loopback endpoint".into());
     }
-    Ok(rows)
+    Ok(url.to_string())
 }
+
+async fn counts(db: &Client) -> Test<Vec<u64>> {
+    // Scalar subqueries can be Nullable(UInt64). Each count() always returns
+    // one row, so remove the null flag before decoding three RowBinary u64s.
+    let sql = "SELECT assumeNotNull((SELECT count() FROM otel_logs)),
+                      assumeNotNull((SELECT count() FROM otel_traces)),
+                      assumeNotNull((SELECT count() FROM otel_metrics_gauge))";
+    let (logs, spans, gauges) = tokio::time::timeout(
+        Duration::from_secs(4),
+        db.query(sql).fetch_one::<(u64, u64, u64)>(),
+    )
+    .await??;
+    Ok(vec![logs, spans, gauges])
+}
+
+async fn linked_sample(db: &Client, trace: &str) -> Test<bool> {
+    let logs = db
+        .query("SELECT SpanId FROM otel_logs WHERE TraceId={trace:String} LIMIT 2")
+        .param("trace", trace)
+        .fetch_all::<String>()
+        .await?;
+    let spans = db
+        .query("SELECT SpanId FROM otel_traces WHERE TraceId={trace:String} LIMIT 2")
+        .param("trace", trace)
+        .fetch_all::<String>()
+        .await?;
+    Ok(logs.len() == 1 && logs == spans)
+}
+
 #[tokio::main]
 async fn main() -> Test<()> {
     let workers: usize = std::env::args()
@@ -38,16 +65,17 @@ async fn main() -> Test<()> {
         return Err("invalid worker count".into());
     }
     let pass = std::env::var("CP_CLICKHOUSE_PASSWORD")?;
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(4))
-        .build()?;
-    let baseline = counts(&http, &pass).await?;
+    let collector = local_url("CP_OTLP_CLICKHOUSE_URL", 4318)?;
+    let db = Client::default()
+        .with_url(local_url("CP_CLICKHOUSE_URL", 8123)?)
+        .with_database("otel")
+        .with_user("cp_test")
+        .with_password(pass);
+    let baseline = counts(&db).await?;
     let mut senders = Vec::new();
     let mut exporters = Vec::new();
     for _ in 0..workers {
-        let (t, e) = Telemetry::init(Service::Api, "http://127.0.0.1:4318", 1000, 8192)?;
+        let (t, e) = Telemetry::init(Service::Api, &collector, 1000, 8192)?;
         senders.push(t);
         exporters.push(e);
     }
@@ -93,7 +121,7 @@ async fn main() -> Test<()> {
             .map(|(v, b)| v.saturating_sub(*b))
             .collect::<Vec<_>>()
     };
-    let cutoff = delta(counts(&http, &pass).await?);
+    let cutoff = delta(counts(&db).await?);
     let closed = closing.await?;
     let lost: u64 = senders.iter().map(|s| s.stats().dropped).sum();
     let failed: u64 = senders.iter().map(|s| s.stats().failed_exports).sum();
@@ -102,20 +130,10 @@ async fn main() -> Test<()> {
         && start.elapsed() < Duration::from_secs(85)
     {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        final_rows = delta(counts(&http, &pass).await?);
+        final_rows = delta(counts(&db).await?);
     }
-    let reader = Client::new(
-        "http://127.0.0.1:8123",
-        "otel",
-        Default::default(),
-        4 * 1024 * 1024,
-        Arc::new(move || Some(("cp_test".into(), pass.clone()))),
-    )?;
     let trace = format!("{prefix}{:016x}", 0);
-    let logs = reader.logs(&trace, 8).await?;
-    let spans = reader.spans(&trace, 8).await?;
-    let linked = logs.len() == 1 && spans.len() == 1 && logs[0].span_id == spans[0].span_id;
-    reader.close().await?;
+    let linked = tokio::time::timeout(Duration::from_secs(4), linked_sample(&db, &trace)).await??;
     let met = issued == 1_000_000
         && closed
         && linked

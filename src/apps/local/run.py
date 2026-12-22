@@ -252,8 +252,8 @@ class Project:
         if check:
             run("cp-test", need_test=True)
         if GROUP == "clickhouse":
-            integration_test("clickhouse", "clickhouse")
-            integration_test("clickhouse", "collector")
+            integration_test("integration-tests", "clickhouse")
+            integration_test("integration-tests", "collector")
         if "db" in groups:
             integration_test("database", "postgres")
         for backend in sorted(groups & {"redis", "valkey"}):

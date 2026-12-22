@@ -66,7 +66,7 @@ processes here run separate backends and use separate SQLite databases.
 | `make cp-load CP_LOAD=runner_load` | One local SQLite WAL with full synchronization, zero simulated startup delay, capacity receipts and reopen checks |
 | `make cp-load CP_LOAD=commerce_load CP_LOAD_ARGS='usage 5000 1 32'` | Commerce usage or `snapshot` batches |
 | `make cp-load CP_LOAD=pubsub_load CP_LOAD_ARGS='5000 1 32'` | Publish batches and check per-message receipts |
-| `make cp-load CP_LOAD=clickhouse_load CP_LOAD_ARGS='5000 1 32'` | Read back rows for a trace |
+| `make cp-load CP_LOAD=clickhouse_load CP_LOAD_ARGS='5000 1 32'` | Read synthetic RowBinary rows for a trace with the official ClickHouse client |
 | `make cp-load CP_LOAD=telemetry_load CP_LOAD_ARGS='5000 1 32'` | Export logs, spans and gauges to an in-process recorder |
 | `make cp-load CP_LOAD=http_batch_load CP_LOAD_ARGS='5000 1 32'` | Send batches of synthetic JSON items |
 | `make cp-load CP_LOAD=storage_load CP_LOAD_ARGS='5000 1 64'` | Read single-object metadata |
@@ -113,8 +113,12 @@ and remove the disposable services after the test.
   `CACHE_MODE=pipeline` or `CACHE_MODE=lua`. The latter reserves and compensates
   within the same slot. Each run checks its counters, ledger and cleanup.
 - For `otel_load`, supply `CP_CLICKHOUSE_PASSWORD` for the disposable
-  `cp_test` user. The Collector must listen on loopback port 4318 and write
-  to the dedicated `otel` database on port 8123. Run
+  `cp_test` user. The default loopback ports are 4318 for the Collector and 8123
+  for the dedicated ClickHouse `otel` database. To use an isolated local project
+  with dynamic ports, start `make cp-local-up CP_GROUP=clickhouse` and run
+  `python3 -B src/apps/local/with_endpoints.py make cp-load CP_LOAD=otel_load CP_LOAD_ARGS=2`.
+  This sets `CP_OTLP_CLICKHOUSE_URL` and `CP_CLICKHOUSE_URL` on loopback.
+  Stop the project with `make cp-local-down` after the measurement. Run
   `make cp-load CP_LOAD=otel_load CP_LOAD_ARGS=2` for two exporter workers.
   Compare the changes in row counts for all three signals. No other process
   may write during the measurement. The probe reads back one correlated

@@ -21,7 +21,7 @@ cp-telemetry:
 cp-runner:
 	cargo run $(CP_MANIFEST) -p cp-runner --example runner
 cp-api:
-	$(if $(CP_DATABASE_URL),,python3 -B src/apps/local/with_endpoints.py )cargo test $(CP_MANIFEST) -p cp-api -p cp-integration-tests -p cp-clickhouse -- --ignored --nocapture
+	$(if $(CP_DATABASE_URL),,python3 -B src/apps/local/with_endpoints.py )cargo test $(CP_MANIFEST) -p cp-api -p cp-integration-tests -- --ignored --nocapture
 cp-autoscaler:
 	cargo run $(CP_MANIFEST) -p cp-autoscaler
 include make/cp-bench.mk

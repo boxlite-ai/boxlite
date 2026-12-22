@@ -6,11 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+clickhouse.workspace = true
+serde.workspace = true
+url.workspace = true
+
 [dev-dependencies]
 boxlite-rest.workspace = true
 cp-api.workspace = true
 cp-audit.workspace = true
-cp-clickhouse.workspace = true
 cp-common.workspace = true
 cp-contracts.workspace = true
 cp-database.workspace = true
@@ -30,5 +34,4 @@ serde_json.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
-url.workspace = true
 uuid.workspace = true

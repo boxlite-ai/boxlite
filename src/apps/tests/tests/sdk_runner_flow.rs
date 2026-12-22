@@ -600,33 +600,34 @@ async fn verify_registration_fences(
 }
 
 async fn assert_persisted(trace: &str) -> Test {
-    let user = std::env::var("CP_CLICKHOUSE_USER")?;
-    let pass = std::env::var("CP_CLICKHOUSE_PASSWORD")?;
-    let reader = cp_clickhouse::Client::new(
-        &endpoint("CP_CLICKHOUSE_URL", "http")?,
-        "otel",
-        Default::default(),
-        1024 * 1024,
-        Arc::new(move || Some((user.clone(), pass.clone()))),
-    )?;
+    use cp_integration_tests::telemetry;
+    let reader = telemetry::local_database();
+    let required = [
+        ("cp-api", Stage::Http),
+        ("cp-api", Stage::Reserve),
+        ("cp-api", Stage::PoolWait),
+        ("cp-api", Stage::Rpc),
+        ("cp-runner", Stage::Accept),
+        ("cp-runner", Stage::Start),
+        ("cp-api", Stage::Commit),
+    ];
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let spans=reader.spans(trace,64).await.unwrap();
-            let logs=reader.logs(trace,64).await.unwrap();
-            let required=[
-                ("cp-api",Stage::Http),("cp-api",Stage::Reserve),("cp-api",Stage::PoolWait),
-                ("cp-api",Stage::Rpc),("cp-runner",Stage::Accept),("cp-runner",Stage::Start),
-                ("cp-api",Stage::Commit),
-            ];
-            if required.iter().all(|(service,stage)|spans.iter().any(|s|
-                s.service==*service && s.name==stage.metric().0 &&
-                logs.iter().any(|l|l.span_id==s.span_id && l.trace_id==trace))) {
+            let spans = telemetry::spans(&reader, trace).await?;
+            let logs = telemetry::logs(&reader, trace).await?;
+            if required.iter().all(|(service, stage)| {
+                spans.iter().any(|span| {
+                    span.trace_id == trace
+                        && span.service == *service
+                        && span.name == stage.metric().0
+                        && logs.iter().any(|log| log.span_id == span.span_id && log.trace_id == trace)
+                })
+            }) {
                 println!("SDK creation linked through Commerce, admission, RPC, Runner and commit with seven correlated spans and logs in ClickHouse");
-                return;
+                return Ok::<_, clickhouse::error::Error>(());
             }
         }
-    }).await?;
-    reader.close().await?;
+    }).await??;
     Ok(())
 }

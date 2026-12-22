@@ -7,7 +7,7 @@ derives and has no code generation step.
 | Stage | Command | Evidence |
 | --- | --- | --- |
 | CI-1 | `make cp-fmt CP_FMT_ARGS=--check` then `make cp-build cp-lint cp-test` | Format, compile, Clippy and unit tests |
-| CI-2 | `make cp-deps` | Ten independent library builds and tests, transitive dependencies and public REST isolation |
+| CI-2 | `make cp-deps` | Nine independent library builds and tests, ClickHouse isolation, transitive dependencies and public REST isolation |
 | CI-3 | `CP_BASE_SHA=$(git rev-parse HEAD) make cp-compat cp-peers` | Retained samples, contract tests and [mixed peer versions](peers/README.md) |
 | CI-4 | `make cp-local-check` | Isolated local services and failure recovery |
 
