@@ -745,6 +745,7 @@ fi
           volumeBackend: VOLUME_BACKEND,
           registryProxyHost: (proxyHost as string) || null,
           runnerEnv: runnerEnv as string,
+          boxMetricsEnabled: !!request.environment.BOX_METRICS_ENDPOINT,
           secretServerUrl,
           secretFetchInstanceIds,
           // The disks the control plane grows online are named here and

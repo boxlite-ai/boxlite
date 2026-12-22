@@ -22,6 +22,7 @@ import (
 	"github.com/boxlite-ai/common-go/pkg/telemetry"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/internal"
+	"github.com/boxlite-ai/runner/internal/boxmetrics"
 	"github.com/boxlite-ai/runner/internal/cpumonitor"
 	"github.com/boxlite-ai/runner/internal/diskresize"
 	"github.com/boxlite-ai/runner/internal/memorymonitor"
@@ -112,6 +113,8 @@ func run() int {
 		return 2
 	}
 	defer boxliteClient.Close()
+	stopMetrics := boxmetrics.Start(ctx, boxliteClient, cfg.BoxMetricsEndpoint, cfg.ApiToken)
+	defer stopMetrics()
 
 	logger.Info("BoxLite runtime initialized")
 

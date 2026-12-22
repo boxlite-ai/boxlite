@@ -946,11 +946,16 @@ Run the focused handler tests with
 ### 5. Per-box metrics
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
-[`pkg/api/controllers/boxlite_metrics.go`](pkg/api/controllers/boxlite_metrics.go):
-CPU %, memory bytes, exec counts (`commands_executed_total`,
+[`BoxMetricsResponse`](../../sdks/go/runner_metrics.go):
+CPU %, memory and root disk usage and totals, exec counts (`commands_executed_total`,
 `exec_errors_total`), bytes shipped over `/attach`, VM create + boot
 durations, and network counters. All values come from
 `r.Boxlite.BoxMetrics(ctx, boxId)` and are not aggregated by the runner.
+
+With `BOX_METRICS_ENDPOINT` set, the Runner also samples running Boxes every
+30 seconds and sends resource readings to the trusted Collector. See the
+[history contract](../infra/docs/clickhouse.md#box-metric-history-contract)
+for credentials, retries, storage and verification.
 
 ### 6. Runner info + Prometheus
 

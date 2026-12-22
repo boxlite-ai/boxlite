@@ -2063,6 +2063,13 @@ Only the OTLP/HTTP receiver is enabled; OTLP gRPC is not configured.
 
 </details>
 
+### Box resource history
+
+The Collector sends a Runner bearer token and up to 128 Box IDs to
+`POST /api/runners/me/box-metric-owners`. The API returns the organization
+for each assigned Box and excludes unassigned warm pool inventory.
+See the [ingestion contract](../../../../apps/infra/docs/clickhouse.md#box-metric-history-contract).
+
 ## Local development stack
 
 **Service:** `apps/infra-local` · **Unified entry:** `http://localhost:28080` ·

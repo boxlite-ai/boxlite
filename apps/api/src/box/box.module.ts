@@ -10,6 +10,7 @@ import { OrgSecretRetirementService } from './services/org-secret-retirement.ser
 import { SecretCredentialService } from './services/secret-credential.service'
 import { SecretCredentialController } from './controllers/secret-credential.controller'
 import { DataSource } from 'typeorm'
+import { BoxMetricController } from './controllers/box-metric.controller'
 import { BoxController } from './controllers/box.controller'
 import { FeatureUsageController } from './controllers/feature-usage.controller'
 import { BoxService } from './services/box.service'
@@ -122,6 +123,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
   ],
   controllers: [
     SecretCredentialController,
+    BoxMetricController,
     BoxController,
     RunnerController,
     PreviewController,

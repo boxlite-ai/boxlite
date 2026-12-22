@@ -25,6 +25,12 @@ const schemaSource = [
 ].find((candidate) => existsSync(candidate))
 if (!schemaSource) throw new Error('clickhouse/otel-schema-v0.144.0.sql was not found')
 const schemaTemplate = readFileSync(schemaSource, 'utf8')
+export const boxMetricSchema = readFileSync(
+  typeof schemaSource === 'string'
+    ? resolve(dirname(schemaSource), 'box-metric.sql')
+    : new URL('box-metric.sql', schemaSource),
+  'utf8',
+)
 
 export const OPENAPI_READER_USERNAME = 'otel_openapi_reader'
 
@@ -41,7 +47,7 @@ ${readFileSync(source, 'utf8').replaceAll('__LOG_READER__', `"${username}"`).rep
 }
 
 export function renderClickHouseSchema(retentionHours = DEFAULT_CLICKHOUSE_RETENTION_HOURS) {
-  return schemaTemplate.replaceAll('__RETENTION_HOURS__', String(retentionHours))
+  return schemaTemplate.replaceAll('__RETENTION_HOURS__', String(retentionHours)) + '\n' + boxMetricSchema
 }
 
 function shellLiteral(value: string) {

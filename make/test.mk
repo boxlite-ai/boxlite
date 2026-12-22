@@ -825,6 +825,10 @@ _ensure-infra-deps:
 test\:apps\:infra-local:
 	@$(MAKE) -C apps/infra-local test
 
+PHONY_TARGETS += test\:apps\:box-metric
+test\:apps\:box-metric:
+	@node --test apps/infra/clickhouse/tests/box-metric.test.mjs
+
 test\:apps\:infra: _ensure-infra-deps
 	@echo "🧪 Type-checking infrastructure scripts..."
 	@cd apps/infra && npm run --silent typecheck:tooling
@@ -1151,3 +1155,11 @@ test\:e2e\:runner-logs: _ensure-infra-deps
 	@systemd-run --user --wait --collect --pipe --same-dir --property=RuntimeMaxSec=180 \
 		--setenv=PATH --setenv=RUNNER_LOG_IMAGE --setenv=INSECURE_REGISTRIES \
 		./apps/infra/node_modules/.bin/tsx --test apps/infra/mdeploy/tests/runner-logs.test.ts
+
+PHONY_TARGETS += test\:apps\:box-metric-collector build\:box-metric-collector
+test\:apps\:box-metric-collector:
+	@cd apps/otel-collector/exporter && go test ./boxmetric
+
+build\:box-metric-collector:
+	@mkdir -p apps/dist/apps/otel-collector
+	@cd apps && GOWORK=off go run -mod=mod go.opentelemetry.io/collector/cmd/builder@v0.144.0 --config otel-collector/builder-config.yaml

@@ -56,6 +56,8 @@ fi
     assert.match(sql, /otel_internal_logs MODIFY TTL toDateTime\(TimestampTime\)/)
     assert.match(sql, /otel_logs MODIFY TTL toDateTime\(TimestampTime\)/)
     assert.match(sql, /otel_traces MODIFY TTL toDateTime\(Timestamp\)/)
+    assert.match(sql, /CREATE TABLE IF NOT EXISTS otel\.box_metric/)
+    assert.match(sql, /TTL toDateTime\(timestamp\) [+] INTERVAL 7 DAY/)
     assert.match(sql, /otel_metrics_gauge MODIFY TTL toDateTime\(TimeUnix\)/)
     assert.equal(run(scripts.validate, { FAIL_SQL: '1' }).status, 42)
     assert.equal(run(scripts.enforce, { FAIL_SQL: '1' }).status, 42)

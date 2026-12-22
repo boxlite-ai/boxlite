@@ -165,6 +165,7 @@ export type UpgradeTarget = {
   registryProxyHost?: string | null
   /** JSON map of additional Runner process settings, owned by stage configuration. */
   runnerEnv?: string
+  boxMetricsEnabled?: boolean
   /** Force an older binary over a newer one. A real rollback, asked for. */
   allowDowngrade?: boolean
   /** Confirm previously fetched GCE startup scripts have finished before retiring their grant. */
@@ -682,9 +683,10 @@ export const unitEnvironmentBlock = ({
   volumeBackend,
   registryProxyHost,
   runnerEnv,
+  boxMetricsEnabled,
   dataDiskIdentity = null,
   secretFetchInstanceIds,
-}: Pick<UpgradeTarget, 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
+}: Pick<UpgradeTarget, 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv' | 'boxMetricsEnabled'> & {
   apiUrl: string
   /**
    * The fleet's data-disk identity, or null where the cloud's runners keep box
@@ -713,6 +715,7 @@ export const unitEnvironmentBlock = ({
   const expected = [
     `'BOXLITE_API_URL=${runnerApiUrl(apiUrl)}'`,
     ...(otlpUrl ? [`'OTEL_EXPORTER_OTLP_ENDPOINT=${otlpUrl}'`] : []),
+    ...(boxMetricsEnabled !== undefined ? [`'BOX_METRICS_ENDPOINT=${boxMetricsEnabled && otlpUrl ? otlpUrl : ''}'`] : []),
     ...(secretServerUrl && !enrollment ? [`'SECRET_SERVER_URL=${secretServerUrl}'`] : []),
     ...(volumeBackend ? [`'VOLUME_STORAGE_BACKEND=${volumeBackend}'`] : []),
     ...(registryProxyHost ? [`'REGISTRY_PROXY_HOST=${registryProxyHost}'`] : []),
@@ -942,6 +945,7 @@ ${guards(target, 'return 0')}${swapSequence(target, 'return 0')})
         volumeBackend: target.volumeBackend,
         registryProxyHost: target.registryProxyHost,
         runnerEnv: target.runnerEnv,
+        boxMetricsEnabled: target.boxMetricsEnabled,
       })}
 converge_unit_environment
 `

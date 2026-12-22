@@ -19,7 +19,7 @@
  */
 
 import { publishClickStack } from './clickstack.ts'
-import { OPENAPI_READER_USERNAME, renderClickHouseLogReaderSql, renderClickHouseSchema } from '../../clickhouse-host.ts'
+import { boxMetricSchema, OPENAPI_READER_USERNAME, renderClickHouseLogReaderSql, renderClickHouseSchema } from '../../clickhouse-host.ts'
 import type { ClickHouse, ClickHouseProvider, ClickHouseRequest } from '../../clickhouse.ts'
 import type { NetworkBinding } from '../../network.ts'
 import { identityFor, instanceFor } from 'naming'
@@ -103,7 +103,7 @@ set -euo pipefail
 CLICKHOUSE_PASSWORD=$(gcloud secrets versions access '${adminRef}' --format='get(payload.data)' | base64 -d)
 export CLICKHOUSE_PASSWORD
 check_ttl() {
-  clickhouse-client --receive_timeout=60 --query "SELECT count() FROM system.tables WHERE database = 'otel' AND name IN (${names}) AND position(create_table_query, 'toIntervalHour(${retentionHours})') > 0"
+  clickhouse-client --receive_timeout=60 --query "SELECT if((SELECT count() FROM system.tables WHERE database = 'otel' AND name = 'box_metric') = 1, count(), 0) FROM system.tables WHERE database = 'otel' AND name IN (${names}) AND position(create_table_query, 'toIntervalHour(${retentionHours})') > 0"
 }
 `
   return {
@@ -111,6 +111,7 @@ check_ttl() {
 if [ "$count" = ${tables.length} ]; then exit 100; else exit 101; fi
 `,
     enforce: `${auth}clickhouse-client --receive_timeout=60 --multiquery <<'SQL'
+${boxMetricSchema}
 ${tables.map(([, table, ttl]) => `ALTER TABLE otel.${table} MODIFY TTL ${ttl.trim()};`).join('\n')}
 SQL
 test "$(check_ttl)" = ${tables.length}
