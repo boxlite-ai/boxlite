@@ -80,6 +80,11 @@ not provide an API for bulk Box creation.
 
 ### Dedicated services
 
+For `alloy_load` and `cache_load`, `CP_LOAD_INFLIGHT` bounds outstanding
+requests across the driver. It defaults to 4096 and accepts 1 through 16384.
+Each lifecycle writer also uses this bound for its admission queue. Changing
+it can absorb temporary stalls at the cost of memory and tail latency.
+
 Never point a probe at shared infrastructure or an existing business database.
 The commands do not provision or remove cloud infrastructure. Supply secrets
 through the environment of the test process, keep them out of shell history
