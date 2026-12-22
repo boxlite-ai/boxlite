@@ -133,6 +133,10 @@ pub struct RestoreConfig {
     /// export names and read-only policy. Its share paths reopen the saved
     /// session's export roots.
     pub filesystem: Option<FsConfig>,
+    /// Whether cold restore rebinds virtio-fs export roots and live children to
+    /// the supplied directories' current host `(dev, ino)` identities instead
+    /// of verifying saved identities and file handles. Defaults to `false`.
+    pub rebind_fs_roots: bool,
     /// The vsock mappings to bind on cold restore, when the snapshot held a
     /// vsock device. Its CID and connect mappings must repeat the source's;
     /// listen paths must be free while the source still holds its own.
@@ -245,7 +249,9 @@ impl VmConfig {
 mod tests {
     use std::error::Error as _;
 
-    use super::{DiskConfig, DiskFormat, MAX_CMDLINE_BYTES, MAX_DISKS, MAX_VCPUS, VmConfig};
+    use super::{
+        DiskConfig, DiskFormat, MAX_CMDLINE_BYTES, MAX_DISKS, MAX_VCPUS, RestoreConfig, VmConfig,
+    };
     use crate::error::Error;
 
     fn config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
@@ -379,5 +385,10 @@ mod tests {
             vm.kernel_cmdline(),
             Err(Error::InvalidCommandLine(_))
         ));
+    }
+
+    #[test]
+    fn restore_config_defaults_rebind_fs_roots_to_false() {
+        assert!(!RestoreConfig::default().rebind_fs_roots);
     }
 }

@@ -2273,6 +2273,7 @@ fn snapshot_accepts_a_new_mount_identity_after_cold_restore() {
             directory: File::open(&dir.0).unwrap(),
             read_only: false,
         }],
+        false,
     )
     .unwrap();
     let reopened = restored.lookup(ctx(), root, c"child").unwrap();
@@ -2302,6 +2303,7 @@ fn second_snapshot_preserves_stale_and_live_nodes_for_a_renamed_file() {
             directory: File::open(&dir.0).unwrap(),
             read_only: false,
         }],
+        false,
     )
     .unwrap();
     error(read(&restored, old.inode, handle), libc::ESTALE);
@@ -2338,6 +2340,7 @@ fn second_snapshot_preserves_live_aliases_after_mount_ids_change() {
                 directory: File::open(&dir.0).unwrap(),
                 read_only: false,
             }],
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -2432,7 +2435,7 @@ fn snapshot_restore_replaces_a_saved_identity_key_with_the_reopened_one() {
         directory: File::open(&dir.0).unwrap(),
         read_only: false,
     }];
-    let restored = AggregateFs::restore(&saved, directories).unwrap();
+    let restored = AggregateFs::restore(&saved, directories, false).unwrap();
     restored.freeze();
     let session = restored.export_state("snapshot", handshake).unwrap();
     state::encode(&session).unwrap();
@@ -2596,4 +2599,480 @@ fn server_reset_keeps_aggregate_accepting_register_fd_before_reinit() {
     fs.release(ctx(), entry.inode, 0, handle, false, false, None)
         .unwrap();
     fs.remove("late").unwrap();
+}
+
+#[test]
+fn snapshot_rejects_rebound_root_when_rebind_root_is_false() {
+    let src = Directory::new();
+    fs::write(src.0.join("child"), b"hello").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: src.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let child = fs.lookup(ctx(), root, c"child").unwrap();
+    assert_eq!(child.attr.st_size, 5);
+    fs.freeze();
+    let encoded = state::encode(&fs.export_state("snapshot", (true, 0)).unwrap()).unwrap();
+    let saved = state::decode(&encoded, "snapshot").unwrap();
+
+    let dst = Directory::new();
+    fs::copy(src.0.join("child"), dst.0.join("child")).unwrap();
+    let err = AggregateFs::restore(
+        &saved,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: false,
+        }],
+        false,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn snapshot_rebind_root_reopens_copied_tree_and_refreshes_identities() {
+    use std::os::unix::fs::MetadataExt;
+
+    let src = Directory::new();
+    fs::create_dir(src.0.join("sub")).unwrap();
+    fs::write(src.0.join("child"), b"child-data").unwrap();
+    fs::write(src.0.join("sub/nested"), b"nested-data").unwrap();
+    fs::write(src.0.join("forgotten"), b"gone").unwrap();
+    let src_root_meta = fs::metadata(&src.0).unwrap();
+    let src_child_meta = fs::metadata(src.0.join("child")).unwrap();
+    let src_nested_meta = fs::metadata(src.0.join("sub/nested")).unwrap();
+    let src_forgotten_meta = fs::metadata(src.0.join("forgotten")).unwrap();
+
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: src.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let child = fs.lookup(ctx(), root, c"child").unwrap();
+    let sub = fs.lookup(ctx(), root, c"sub").unwrap();
+    let nested = fs.lookup(ctx(), sub.inode, c"nested").unwrap();
+    let forgotten = fs.lookup(ctx(), root, c"forgotten").unwrap();
+    fs.forget(ctx(), forgotten.inode, 1);
+    let child_fh = open(&fs, child.inode, libc::O_RDWR);
+    let nested_fh = open(&fs, nested.inode, libc::O_RDONLY);
+    let sub_dh = fs.opendir(ctx(), sub.inode, 0).unwrap().0.unwrap();
+    fs.freeze();
+    let encoded = state::encode(&fs.export_state("snapshot", (true, 0)).unwrap()).unwrap();
+    let saved = state::decode(&encoded, "snapshot").unwrap();
+
+    let dst = Directory::new();
+    fs::create_dir(dst.0.join("sub")).unwrap();
+    fs::copy(src.0.join("child"), dst.0.join("child")).unwrap();
+    fs::copy(src.0.join("sub/nested"), dst.0.join("sub/nested")).unwrap();
+    fs::copy(src.0.join("forgotten"), dst.0.join("forgotten")).unwrap();
+    let dst_root_meta = fs::metadata(&dst.0).unwrap();
+    let dst_child_meta = fs::metadata(dst.0.join("child")).unwrap();
+    let dst_nested_meta = fs::metadata(dst.0.join("sub/nested")).unwrap();
+    assert_ne!(
+        (src_root_meta.dev(), src_root_meta.ino()),
+        (dst_root_meta.dev(), dst_root_meta.ino())
+    );
+
+    let restored = AggregateFs::restore(
+        &saved,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: false,
+        }],
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(
+        restored.getattr(ctx(), child.inode, None).unwrap().0.st_ino,
+        child.attr.st_ino
+    );
+    assert_eq!(
+        restored
+            .getattr(ctx(), nested.inode, None)
+            .unwrap()
+            .0
+            .st_ino,
+        nested.attr.st_ino
+    );
+    assert_eq!(
+        read(&restored, child.inode, child_fh).unwrap(),
+        b"child-data"
+    );
+    assert_eq!(
+        write(&restored, child.inode, child_fh, b"CHILD-DATA").unwrap(),
+        10
+    );
+    assert_eq!(fs::read(dst.0.join("child")).unwrap(), b"CHILD-DATA");
+    assert_eq!(fs::read(src.0.join("child")).unwrap(), b"child-data");
+    assert_eq!(
+        read(&restored, nested.inode, nested_fh).unwrap(),
+        b"nested-data"
+    );
+    let mut entries = Vec::new();
+    restored
+        .readdir(ctx(), sub.inode, sub_dh, 4096, 0, |entry| {
+            entries.push(entry.name.to_vec());
+            Ok(1)
+        })
+        .unwrap();
+    assert!(entries.iter().any(|name| name == b"nested"));
+    restored
+        .mkdir(ctx(), root, c"created", 0o755, 0, Extensions::default())
+        .unwrap();
+    assert!(dst.0.join("created").is_dir());
+
+    restored.freeze();
+    let resaved = restored.export_state("snapshot", (true, 0)).unwrap();
+    state::encode(&resaved).unwrap();
+    let node_key = |id: u64| {
+        let n = resaved.nodes.iter().find(|n| n.node == id).unwrap();
+        (n.dev, n.ino)
+    };
+    assert_eq!(node_key(root), (dst_root_meta.dev(), dst_root_meta.ino()));
+    assert_eq!(
+        node_key(child.inode),
+        (dst_child_meta.dev(), dst_child_meta.ino())
+    );
+    assert_eq!(
+        node_key(nested.inode),
+        (dst_nested_meta.dev(), dst_nested_meta.ino())
+    );
+    let has_identity = |dev: u64, ino: u64| {
+        resaved
+            .identities
+            .iter()
+            .any(|id| id.dev == dev && id.ino == ino)
+    };
+    let dst_child_key = crate::virtio::fs::linux::passthrough::InodeAltKey::of(
+        &File::open(dst.0.join("child")).unwrap(),
+    )
+    .unwrap()
+    .parts();
+    let dst_nested_key = crate::virtio::fs::linux::passthrough::InodeAltKey::of(
+        &File::open(dst.0.join("sub/nested")).unwrap(),
+    )
+    .unwrap()
+    .parts();
+    assert!(resaved.identities.iter().any(|id| {
+        (id.export_root, id.dev, id.ino, id.mount_id, id.identity)
+            == (
+                root,
+                dst_child_key.0,
+                dst_child_key.1,
+                dst_child_key.2,
+                child.attr.st_ino,
+            )
+    }));
+    assert!(resaved.identities.iter().any(|id| {
+        (id.export_root, id.dev, id.ino, id.mount_id, id.identity)
+            == (
+                root,
+                dst_nested_key.0,
+                dst_nested_key.1,
+                dst_nested_key.2,
+                nested.attr.st_ino,
+            )
+    }));
+    assert!(!has_identity(src_child_meta.dev(), src_child_meta.ino()));
+    assert!(!has_identity(src_nested_meta.dev(), src_nested_meta.ino()));
+    assert!(!has_identity(
+        src_forgotten_meta.dev(),
+        src_forgotten_meta.ino()
+    ));
+}
+
+#[test]
+fn snapshot_rebind_root_marks_missing_and_invalid_nodes_stale() {
+    let src = Directory::new();
+    fs::write(src.0.join("keep"), b"keep").unwrap();
+    fs::write(src.0.join("missing"), b"missing").unwrap();
+    fs::write(src.0.join("invalid"), b"invalid").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: src.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let keep = fs.lookup(ctx(), root, c"keep").unwrap();
+    let missing = fs.lookup(ctx(), root, c"missing").unwrap();
+    let invalid = fs.lookup(ctx(), root, c"invalid").unwrap();
+    let keep_fh = open(&fs, keep.inode, libc::O_RDONLY);
+    let missing_fh = open(&fs, missing.inode, libc::O_RDONLY);
+    let invalid_fh = open(&fs, invalid.inode, libc::O_RDONLY);
+    fs.freeze();
+    let mut saved = fs.export_state("snapshot", (true, 0)).unwrap();
+    let invalid_node = saved
+        .nodes
+        .iter_mut()
+        .find(|node| node.node == invalid.inode)
+        .unwrap();
+    invalid_node.location = state::NodeLocation::Invalid;
+    invalid_node.handle = None;
+    let encoded = state::encode(&saved).unwrap();
+    let saved = state::decode(&encoded, "snapshot").unwrap();
+
+    let dst = Directory::new();
+    fs::copy(src.0.join("keep"), dst.0.join("keep")).unwrap();
+    fs::copy(src.0.join("invalid"), dst.0.join("invalid")).unwrap();
+    let restored = AggregateFs::restore(
+        &saved,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: false,
+        }],
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(read(&restored, keep.inode, keep_fh).unwrap(), b"keep");
+    error(restored.getattr(ctx(), missing.inode, None), libc::ESTALE);
+    error(read(&restored, missing.inode, missing_fh), libc::ESTALE);
+    error(restored.getattr(ctx(), invalid.inode, None), libc::ESTALE);
+    error(read(&restored, invalid.inode, invalid_fh), libc::ESTALE);
+}
+
+#[test]
+fn snapshot_rebind_root_enforces_symlink_traversal_and_export_boundaries() {
+    use std::os::unix::fs::symlink;
+
+    let outside = Directory::new();
+    fs::create_dir(outside.0.join("outside_sub")).unwrap();
+    fs::write(outside.0.join("secret"), b"TOP-SECRET").unwrap();
+    fs::write(outside.0.join("outside_sub/inside"), b"HIDDEN").unwrap();
+
+    let src = Directory::new();
+    fs::create_dir(src.0.join("sub")).unwrap();
+    fs::write(src.0.join("sub/inside"), b"inside").unwrap();
+    fs::write(src.0.join("file"), b"original").unwrap();
+    fs::write(src.0.join("dotdot"), b"ok").unwrap();
+    fs::write(src.0.join("dot"), b"ok").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: src.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let sub = fs.lookup(ctx(), root, c"sub").unwrap();
+    let inside = fs.lookup(ctx(), sub.inode, c"inside").unwrap();
+    let file = fs.lookup(ctx(), root, c"file").unwrap();
+    let dotdot = fs.lookup(ctx(), root, c"dotdot").unwrap();
+    let dot = fs.lookup(ctx(), root, c"dot").unwrap();
+    let inside_fh = open(&fs, inside.inode, libc::O_RDONLY);
+    let file_fh = open(&fs, file.inode, libc::O_RDONLY);
+    fs.freeze();
+    let mut saved = fs.export_state("snapshot", (true, 0)).unwrap();
+    // Bypass state::decode to verify open_beneath rejects "." and ".." itself.
+    saved
+        .nodes
+        .iter_mut()
+        .find(|node| node.node == dotdot.inode)
+        .unwrap()
+        .location = state::NodeLocation::Path(vec![b"..".to_vec(), b"secret".to_vec()]);
+    saved
+        .nodes
+        .iter_mut()
+        .find(|node| node.node == dot.inode)
+        .unwrap()
+        .location = state::NodeLocation::Path(vec![b".".to_vec(), b"dot".to_vec()]);
+
+    let dst = Directory::new();
+    symlink(outside.0.join("outside_sub"), dst.0.join("sub")).unwrap();
+    symlink(outside.0.join("secret"), dst.0.join("file")).unwrap();
+    fs::copy(src.0.join("dot"), dst.0.join("dot")).unwrap();
+    fs::write(dst.0.join("regular"), b"not-a-dir").unwrap();
+
+    let restored = AggregateFs::restore(
+        &saved,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: false,
+        }],
+        true,
+    )
+    .unwrap();
+    error(restored.getattr(ctx(), inside.inode, None), libc::ESTALE);
+    error(read(&restored, inside.inode, inside_fh), libc::ESTALE);
+    error(read(&restored, file.inode, file_fh), libc::ESTALE);
+    error(
+        restored.open(ctx(), file.inode, false, libc::O_RDONLY as u32),
+        libc::ELOOP,
+    );
+    error(restored.getattr(ctx(), dotdot.inode, None), libc::ESTALE);
+    error(restored.getattr(ctx(), dot.inode, None), libc::ESTALE);
+
+    // Export-level validation stays strict even when rebind_root is true.
+    let link_path = c(dst.0.join("file").as_os_str().as_encoded_bytes());
+    // SAFETY: valid NUL-terminated path; owned fd is wrapped immediately below.
+    let raw_link = unsafe {
+        libc::open(
+            link_path.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    assert!(raw_link >= 0);
+    // SAFETY: raw_link is a newly opened owned descriptor.
+    let link_fd = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(raw_link) };
+
+    for bad_exports in [
+        vec![],
+        vec![RestoreExport {
+            name: "wrong".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: false,
+        }],
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: true,
+        }],
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(dst.0.join("regular")).unwrap(),
+            read_only: false,
+        }],
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: link_fd,
+            read_only: false,
+        }],
+    ] {
+        let err = AggregateFs::restore(&saved, bad_exports, true)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // Reverse read-only mismatch (saved read-only, restored read-write) is also refused.
+    let mut saved_ro = saved.clone();
+    saved_ro.exports[0].read_only = true;
+    let err = AggregateFs::restore(
+        &saved_ro,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: false,
+        }],
+        true,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn snapshot_rebind_root_syncs_stale_node_sharing_rebound_identity() {
+    let src = Directory::new();
+    fs::write(src.0.join("old"), b"renamed-data").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: src.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let old = fs.lookup(ctx(), root, c"old").unwrap();
+    let old_fh = open(&fs, old.inode, libc::O_RDONLY);
+    fs.freeze();
+    let first = state::encode(&fs.export_state("snapshot", (true, 0)).unwrap()).unwrap();
+
+    fs::rename(src.0.join("old"), src.0.join("new")).unwrap();
+    let restored_src = AggregateFs::restore(
+        &state::decode(&first, "snapshot").unwrap(),
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&src.0).unwrap(),
+            read_only: false,
+        }],
+        false,
+    )
+    .unwrap();
+    let new = restored_src.lookup(ctx(), root, c"new").unwrap();
+    assert_ne!(new.inode, old.inode);
+    assert_eq!(new.attr.st_ino, old.attr.st_ino);
+    let new_fh = open(&restored_src, new.inode, libc::O_RDONLY);
+    restored_src.freeze();
+    let second = state::encode(&restored_src.export_state("snapshot", (true, 0)).unwrap()).unwrap();
+    let saved = state::decode(&second, "snapshot").unwrap();
+
+    let dst = Directory::new();
+    fs::write(dst.0.join("new"), b"copied-data").unwrap();
+    let rebound = AggregateFs::restore(
+        &saved,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: false,
+        }],
+        true,
+    )
+    .unwrap();
+    error(rebound.getattr(ctx(), old.inode, None), libc::ESTALE);
+    error(read(&rebound, old.inode, old_fh), libc::ESTALE);
+    assert_eq!(
+        rebound.getattr(ctx(), new.inode, None).unwrap().0.st_ino,
+        old.attr.st_ino
+    );
+    assert_eq!(read(&rebound, new.inode, new_fh).unwrap(), b"copied-data");
+
+    rebound.freeze();
+    let resaved = rebound.export_state("snapshot", (true, 0)).unwrap();
+    let encoded = state::encode(&resaved).unwrap();
+    state::decode(&encoded, "snapshot").unwrap();
+}
+
+#[test]
+fn snapshot_rebind_root_handles_hardlink_collision_and_resaves() {
+    let src = Directory::new();
+    fs::write(src.0.join("first"), b"one").unwrap();
+    fs::write(src.0.join("second"), b"two").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: src.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let first = fs.lookup(ctx(), root, c"first").unwrap();
+    let second = fs.lookup(ctx(), root, c"second").unwrap();
+    let first_fh = open(&fs, first.inode, libc::O_RDONLY);
+    let second_fh = open(&fs, second.inode, libc::O_RDONLY);
+    fs.freeze();
+    let encoded = state::encode(&fs.export_state("snapshot", (true, 0)).unwrap()).unwrap();
+    let saved = state::decode(&encoded, "snapshot").unwrap();
+
+    // Hardlink both paths to the same new inode so restoring the second hits EEXIST.
+    let dst = Directory::new();
+    fs::write(dst.0.join("first"), b"shared").unwrap();
+    fs::hard_link(dst.0.join("first"), dst.0.join("second")).unwrap();
+    let rebound = AggregateFs::restore(
+        &saved,
+        vec![RestoreExport {
+            name: "share".into(),
+            directory: File::open(&dst.0).unwrap(),
+            read_only: false,
+        }],
+        true,
+    )
+    .unwrap();
+    assert_eq!(read(&rebound, first.inode, first_fh).unwrap(), b"shared");
+    error(rebound.getattr(ctx(), second.inode, None), libc::ESTALE);
+    error(read(&rebound, second.inode, second_fh), libc::ESTALE);
+
+    rebound.freeze();
+    let resaved = rebound.export_state("snapshot", (true, 0)).unwrap();
+    let encoded = state::encode(&resaved).unwrap();
+    state::decode(&encoded, "snapshot").unwrap();
 }

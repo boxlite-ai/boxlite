@@ -46,7 +46,10 @@ const HOTPLUG_CMDLINE: &str =
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) enum Filesystem<'a> {
     Configured(&'a FsConfig),
-    Restored(&'a FsConfig),
+    Restored {
+        config: &'a FsConfig,
+        rebind_root: bool,
+    },
 }
 
 /// Adds the snapshot-capable devices in fixed slot order: the legacy platform
@@ -80,7 +83,10 @@ pub(crate) fn add_restorable_devices(
     if let Some(filesystem) = filesystem {
         add_slot_device(&mut slots, &mut used, |slot| match filesystem {
             Filesystem::Configured(config) => fs::add_filesystem(chipset, ctx, config, slot),
-            Filesystem::Restored(config) => fs::restore_filesystem(chipset, ctx, config, slot),
+            Filesystem::Restored {
+                config,
+                rebind_root,
+            } => fs::restore_filesystem(chipset, ctx, config, rebind_root, slot),
         })?;
     }
     if let Some(vsock) = vsock {

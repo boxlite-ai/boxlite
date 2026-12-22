@@ -196,7 +196,10 @@ where
                     chipset,
                     &mut ctx,
                     &config.disks,
-                    config.filesystem.as_ref().map(Filesystem::Restored),
+                    config.filesystem.as_ref().map(|fs| Filesystem::Restored {
+                        config: fs,
+                        rebind_root: config.rebind_fs_roots,
+                    }),
                     writer.clone(),
                     config.vsock.as_ref(),
                     config.network.as_ref(),
