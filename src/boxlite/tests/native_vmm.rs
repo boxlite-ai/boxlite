@@ -152,6 +152,16 @@ async fn first_box_boots_from_builtin_kernel_and_initramfs() {
     let output = shell_output(&bx, "printf builtin-ok").await;
     assert_eq!(output, "builtin-ok");
 
+    let cmdline = shell_output(&bx, "cat /proc/cmdline").await;
+    assert!(
+        cmdline.contains("rdinit=/boxlite/bin/boxlite-guest"),
+        "builtin boot must pass rdinit=/boxlite/bin/boxlite-guest; cmdline: {cmdline}"
+    );
+    assert!(
+        !cmdline.contains("root=/dev/vdb"),
+        "builtin boot must not pass root=/dev/vdb; cmdline: {cmdline}"
+    );
+
     let console_log = home
         .path
         .join("boxes")
@@ -162,13 +172,9 @@ async fn first_box_boots_from_builtin_kernel_and_initramfs() {
         .unwrap_or_else(|e| panic!("read {}: {e}", console_log.display()));
     println!("--- console.log ---\n{console}");
 
-    assert_in_order(
-        &console,
-        &[
-            "virtio_blk virtio0: [vda]",
-            "Run /boxlite/bin/boxlite-guest as init process",
-        ],
-    );
+    // DEFAULT_CMDLINE includes `quiet`, suppressing kernel pr_info boot lines on
+    // the serial console. Ordered console boot assertions live in
+    // `first_box_runs_boxlite_guest_as_pid_1_on_initramfs`, which omits `quiet`.
     assert!(
         !console.contains("virtio_blk virtio1: [vdb]"),
         "native builtin boot must not attach a vdb guest rootfs disk; console:\n{console}"

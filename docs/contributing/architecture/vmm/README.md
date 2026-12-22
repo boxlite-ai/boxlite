@@ -870,8 +870,8 @@ exercise the same restore paths under coverage.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
   a request it cannot serve fails `create` with `Unsupported` (on cold boot,
-  no kernel or a non-ELF kernel; a virtio-fs root; datagram network backends;
-  or nested virtualization on restore). It converts filesystem
+  a non-ELF kernel; a disk guest rootfs; a virtio-fs root; datagram network
+  backends; or nested virtualization on restore). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
   configuration. On Linux x86_64, `boxlite-shim` embeds both the pinned ELF64
   guest kernel (sourced from `VMM_KERNEL` or `target/vmm/boot/x86_64/vmlinux`)
@@ -883,13 +883,12 @@ exercise the same restore paths under coverage.
   unchanged (`builtin_initramfs: false`). On cold boot, when
   `InstanceSpec.kernel` (`advanced.kernel`) is unset, the adapter uses the
   embedded kernel, and an explicit `advanced.kernel` always overrides it. It
-  preserves disk attach order (`vda` container, plus `vdb` read-only guest root
-  only when `InstanceSpec.guest_rootfs` is disk-backed), and defaults to
-  `console=hvc0`. For diskless native boots (`InstanceSpec.guest_rootfs` is
-  `None`), the native engine uses the embedded initramfs (overridable by
-  `kernel.initramfs`) and boots via `rdinit=` (omitted when a custom
-  `kernel.initramfs` is supplied without an explicit `rdinit=`); the runtime
-  init pipeline skips guest rootfs preparation for native boxes.
+  attaches only the `vda` container disk, rejects disk-backed
+  `InstanceSpec.guest_rootfs`, and defaults to `console=hvc0`. It always boots
+  from the embedded initramfs (overridable by `kernel.initramfs`) via `rdinit=`
+  (omitted when a custom `kernel.initramfs` is supplied without an explicit
+  `rdinit=`), and the runtime init pipeline skips guest rootfs preparation for
+  native boxes.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
@@ -1112,13 +1111,10 @@ The kernel then boots itself (Linux v6.12):
    `:1580`). The virtio-mmio probe reads each device's magic value and ID
    (`drivers/virtio/virtio_mmio.c:640`, `:656`), and each read is an MMIO exit
    to the VMM's device.
-4. **Root and init.** For diskless initramfs roots, the kernel unpacks the
-   initramfs into rootfs and `kernel_init` executes the `rdinit=` program as
-   PID 1 (`init/main.c:594-605`, `:1509`), which promotes `/` and remounts both
-   the initial and promoted rootfs mounts read-only. For disk-backed roots,
-   `prepare_namespace` mounts `/dev/vdb` read-only as `/` (`init/main.c:1593`,
-   `init/do_mounts.c:60-69`), and `kernel_init` executes the `init=` program as
-   PID 1.
+4. **Root and init.** The native VMM boots from an initramfs root: the kernel
+   unpacks the initramfs into rootfs and `kernel_init` executes the `rdinit=`
+   program as PID 1 (`init/main.c:594-605`, `:1509`), which promotes `/` and
+   remounts both the initial and promoted rootfs mounts read-only.
 5. **Agent.** `boxlite-guest` applies its sysctl hardening and forks its zygote
    before any thread (`src/guest/src/main.rs:106-120`). It then serves gRPC on
    vsock port 2695, connects to port 2696 to report ready, and waits for

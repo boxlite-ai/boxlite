@@ -40,8 +40,11 @@ With the native engine, omitting `--initramfs` boots from the embedded
 initramfs with no ext4 guest root disk fallback, so the kernel must support an
 external initramfs (for example, `CONFIG_BLK_DEV_INITRD`). Providing `--initramfs` skips attaching a guest root disk
 and does not inject `rdinit=`; your custom archive must include `boxlite-guest`
-and launch it from `/init` (or point `rdinit=` in `--kernel-args` to the
-`boxlite-guest` binary inside that archive).
+and `exec` it from `/init` so it runs as PID 1 (or point `rdinit=` in
+`--kernel-args` to the `boxlite-guest` binary inside that archive).
+`boxlite-guest` performs initial rootfs promotion, read-only remount, and base
+filesystem setup only when running as PID 1; a custom `/init` wrapper that
+keeps PID 1 must perform root preparation, base mounts, and handoff itself.
 
 For the Rust SDK, opt in explicitly when constructing the runtime. The library
 does not read `BOXLITE_EXPERIMENTAL`:
