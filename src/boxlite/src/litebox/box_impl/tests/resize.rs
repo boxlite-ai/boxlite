@@ -669,6 +669,90 @@ async fn cpu_reconnect_requires_verified_staged_init_or_observed_running_init() 
     assert!(bx.is_started());
 }
 
+#[tokio::test]
+async fn resize_cpus_orders_grants_rolls_back_and_fences_unknown_writes() {
+    let gate = GuestGate::new();
+    let f = cpu_fixture(gate.clone()).await;
+    let resize = |cpus| {
+        f.bx.resize(crate::ResizeOptions {
+            cpus: Some(cpus),
+            ..Default::default()
+        })
+    };
+    for bad in [0.0, 1.5, 4.001] {
+        assert!(resize(bad).await.is_err());
+    }
+    assert!(gate.cpu.lock().writes.is_empty());
+    let stale = f.inner.state.read().clone();
+    let result = resize(4.0).await.unwrap();
+    assert_eq!(result.cpus.unwrap().cores(), 4.0);
+    assert_eq!(result.max_cpus, 4);
+    gate.cpu.lock().fail_quota = Some(tonic::Code::FailedPrecondition);
+    assert!(resize(1.0).await.is_err());
+    assert_eq!(
+        gate.cpu.lock().writes,
+        [
+            ("grant", 4),
+            ("online", 4),
+            ("quota", 400000),
+            ("online", 1),
+            ("grant", 1),
+            ("quota", 100000),
+            ("grant", 4),
+            ("online", 4),
+            ("quota", 400000)
+        ]
+    );
+    // A rejected final commit must undo the live change before permitting a retry.
+    let db = f.inner.runtime.box_manager.db();
+    db.conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_cpu_commit BEFORE UPDATE ON box_state
+         WHEN json_extract(NEW.json, '$.cpu_allocation') = 3
+         BEGIN SELECT RAISE(ABORT, 'injected persistence failure'); END;",
+        )
+        .unwrap();
+    assert!(
+        resize(3.0)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not saved")
+    );
+    assert_eq!(gate.cpu.lock().online, 4);
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), result);
+    let shrunk = resize(1.0).await.unwrap();
+    f.inner
+        .runtime
+        .box_manager
+        .save_box(f.inner.id(), &stale)
+        .unwrap();
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), shrunk);
+    gate.cpu.lock().fail_quota = Some(tonic::Code::DeadlineExceeded);
+    assert!(resize(2.0).await.is_err());
+    f.inner
+        .runtime
+        .box_manager
+        .save_box(f.inner.id(), &stale)
+        .unwrap();
+    let query = f.bx.resize(Default::default()).await.unwrap();
+    assert!(query.cpus.is_none());
+    assert_eq!(query.max_cpus, 4);
+    assert!(resize(3.0).await.is_err());
+    assert_eq!(gate.cpu.lock().granted, 2);
+    gate.fail.store(false, Ordering::SeqCst);
+    gate.release.add_permits(1);
+    let disk =
+        f.bx.resize(crate::ResizeOptions {
+            disk_size_gb: Some(20),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(disk.disk_size_gb, 20);
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap().cpus, None);
+}
+
 const SAVED_DISK_GIB: u64 = 20;
 const COPIED_DISK_BYTES: u64 = 22 << 30;
 const GROWN_DISK_BYTES: u64 = 24 << 30;
@@ -1023,6 +1107,8 @@ async fn resize_retries_after_mismatched_device_reply() {
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
+            cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
+            max_cpus: 1
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -1087,6 +1173,8 @@ async fn resize_reports_partial_completion_after_database_failure_and_retries() 
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
+            cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
+            max_cpus: 1
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -1105,7 +1193,7 @@ async fn resize_rejects_invalid_targets_and_old_shims_before_the_guest() {
             .bx
             .resize(crate::ResizeOptions {
                 disk_size_gb: Some(size),
-                memory_mib: None,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -1126,7 +1214,7 @@ async fn resize_rejects_invalid_targets_and_old_shims_before_the_guest() {
         .bx
         .resize(crate::ResizeOptions {
             disk_size_gb: Some(20),
-            memory_mib: None,
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -1163,7 +1251,7 @@ async fn resize_reports_an_unknown_capacity_after_a_device_failure_and_retries()
     let disk = fixture.inner.layout.disk_path();
     let target = crate::ResizeOptions {
         disk_size_gb: Some(20),
-        memory_mib: None,
+        ..Default::default()
     };
     let error = fixture.bx.resize(target).await.unwrap_err();
     let BoxliteError::Engine(message) = error else {
@@ -1198,6 +1286,8 @@ async fn resize_reports_an_unknown_capacity_after_a_device_failure_and_retries()
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
+            cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
+            max_cpus: 1
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -1387,6 +1477,8 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
         serde_json::to_value(state).unwrap(),
         serde_json::json!({
             "disk_size_gb": 10,
+            "max_cpus": 1,
+            "cpus": 1,
             "memory_mib": BOOT_MEMORY,
             "requested_memory_mib": BOOT_MEMORY,
             "plugged_hotplug_memory_mib": 0,
@@ -1613,6 +1705,7 @@ async fn memory_resize_validates_before_control_and_disk_only_skips_telemetry() 
             .resize(crate::ResizeOptions {
                 disk_size_gb: Some(20),
                 memory_mib: Some(1024),
+                ..Default::default()
             })
             .await,
         Err(BoxliteError::InvalidArgument(_))

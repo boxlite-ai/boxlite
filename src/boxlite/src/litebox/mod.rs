@@ -133,7 +133,11 @@ impl LiteBox {
     /// internal ceiling and complete when the VMM, guest, and container cgroup limit
     /// converge.
     ///
-    /// Retry the same target after a partial or uncertain result. The operation
+    /// CPU targets include fractions up to the original ceiling. Restart after an
+    /// unresolved CPU change to recover the last committed allocation. Supply
+    /// only one resource target per call.
+    ///
+    /// Retry the same disk target after a partial or uncertain result. The operation
     /// continues if the caller cancels its wait.
     pub async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
         options.validate()?;

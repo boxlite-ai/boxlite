@@ -459,7 +459,7 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 | `ssh` | `fn ssh(&self) -> SshHandle` | Control SSH (local or REST-backed); only configure may implicitly start or resume the box |
 | `network` | `fn network(&self) -> NetworkHandle` | Get box-scoped policy and tunnel operations |
 | `start` | `async fn start(&self) -> BoxliteResult<()>` | Start the box |
-| `resize` | `async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources>` | Query resources, grow the root disk, or adjust VM memory |
+| `resize` | `async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources>` | Query resources, grow the root disk, or adjust CPU or memory |
 | `run` | `async fn run(&self, command: BoxCommand) -> BoxliteResult<Execution>` | Run command |
 | `metrics` | `async fn metrics(&self) -> BoxliteResult<BoxMetrics>` | Get box metrics |
 | `stop` | `async fn stop(&self) -> BoxliteResult<()>` | Stop the box |
@@ -488,16 +488,59 @@ If the server unexpectedly returns `201 Created`, it started an asynchronous
 execution. The SDK reports its execution ID when available; do not blindly
 retry the command.
 
-#### CPU capacity
+#### Online CPU resize
 
-On local Linux x86_64 with Native and a hotplug-capable kernel, set
-`BoxOptions.max_cpus` to reserve capacity up to 64 vCPUs. With 1.5 cores
-and a ceiling of four, two vCPUs start online. Larger reservations increase
-startup and snapshot costs.
+On local Linux x86_64 with the Native VMM and a hotplug-capable
+kernel, set `BoxOptions.max_cpus` at creation to reserve capacity up to 64.
+The default is the initial CPU allocation rounded up. Larger reservations
+increase startup and snapshot costs.
 
-Before starting the workload, BoxLite verifies the guest CPU topology,
-the worker count and the CPU budgets. The jailer requires a delegated
-cgroup v2 CPU controller. Disk archives retain the CPU ceiling.
+For example, a box with `cpus: Some(1.5)` and `max_cpus: Some(4)` starts with
+two online vCPUs. Use one absolute target per call on a running container.
+
+`start()` can return while the container is still starting. Wait for a
+successful guest operation such as `exec()` before the first CPU resize.
+A request made before init starts is rejected without changing the allocation.
+
+```rust,no_run
+use boxlite::ResizeOptions;
+
+# async fn example(bx: &boxlite::LiteBox) -> boxlite::BoxliteResult<()> {
+let result = bx.resize(ResizeOptions {
+    cpus: Some(3.5),
+    ..Default::default()
+}).await?;
+assert_eq!(result.cpus.unwrap().cores(), 3.5);
+assert_eq!(result.max_cpus, 4);
+# Ok(())
+# }
+```
+
+BoxLite rounds up the online count and sets the guest and jailer CPU time
+budgets in increments of 0.001 cores, with a minimum of 0.125.
+A 3.5-core request gives four online vCPUs and 350000 µs per 100000 µs
+period, subject to the existing `max_cpu_time` cap.
+
+With the jailer enabled, the host must delegate the cgroup v2 CPU controller
+and allow the shim to join the box cgroup. Without the jailer only whole
+cores are supported. Privileged containers and workloads with `SYS_ADMIN`
+cannot resize CPUs.
+
+```text
+Reserved or resized box → stage init → verify CPUs and quotas → save run → allow init
+Grow   → grant workers → online guest CPUs → apply and verify quotas → save
+Shrink → offline guest CPUs → retire workers → apply and verify quotas → save
+```
+
+If the rounded count stays the same, only the quotas change.
+Restart and disk copies use the last committed allocation and preserve
+the original ceiling. Cancellation of the caller leaves the operation running.
+
+Use `bx.resize(ResizeOptions::default())` to query the disk and committed
+CPU resources. If a write cannot be confirmed or safely rolled back,
+`cpus` is `None` and further CPU changes require a stop and restart.
+
+Disk operations remain available. Send CPU, disk and memory changes separately.
 
 #### Online disk growth
 
