@@ -472,11 +472,6 @@ const COMMAND_SCOPES: &[CommandScope] = &[
                 globals: LOCAL_GLOBALS,
                 children: &[],
             },
-            CommandScope {
-                name: "preview",
-                globals: LOCAL_GLOBALS,
-                children: &[],
-            },
         ],
     },
     CommandScope {

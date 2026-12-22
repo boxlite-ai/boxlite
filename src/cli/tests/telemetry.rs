@@ -156,27 +156,20 @@ fn telemetry_invalid_destination_does_not_fall_back_or_print_credentials() {
 }
 
 #[test]
-fn telemetry_preview_is_offline_and_contains_only_examples() {
+fn telemetry_help_lists_only_reporting_controls() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("not-created");
-    let preview = || {
-        let result = cli(&home).arg("preview").assert().success();
-        serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
-    };
-    let body = preview();
-    assert_eq!(body.as_array().unwrap().len(), 3);
-    for request in body.as_array().unwrap() {
-        assert_eq!(request["v"], 1);
-        assert_eq!(request["installation_id"], body[0]["installation_id"]);
-        assert_eq!(request.as_object().unwrap().len(), 3);
+    let help = cli(&home).arg("--help").assert().success();
+    let output = String::from_utf8_lossy(&help.get_output().stdout);
+    for action in ["status", "enable", "disable"] {
+        assert!(
+            output
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(action))
+        );
     }
-    assert_eq!(body[0]["active_today"]["os"], "linux");
-    assert_eq!(body[0]["active_today"]["arch"], "x86_64");
-    assert_eq!(body[0]["active_today"]["timezone"], "Etc/UTC");
-    assert_eq!(body[0]["active_today"]["wsl2"], true);
-    assert_eq!(body[1]["pending_days"][0]["counts"]["box.start"], 1);
-    assert_eq!(body[2]["events"][0]["event"], "box.start");
-    assert_eq!(body, preview());
+    assert!(!output.contains("preview"));
+    cli(&home).arg("preview").assert().code(2).stdout("");
     assert!(!home.exists());
 }
 
