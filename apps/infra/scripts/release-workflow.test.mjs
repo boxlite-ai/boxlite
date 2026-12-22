@@ -262,7 +262,7 @@ test('release admission checks caller, tag, reviewers and deployment attempt bef
     assert.notEqual(run(guard.run, overrides), 0)
   assert.equal(run(guard.run, { STAGE: 'dev', ACCEPTED_ATTEMPT: '', GH_EXIT: '1' }), 0)
   const cloud = readWorkflow('e2e-cloud')
-  const e2eGuard = cloud.jobs.e2e.steps.find((step) => step.env?.DEPLOYMENT_ATTEMPT)
+  const e2eGuard = cloud.jobs.e2e.steps.find((step) => step.id === 'release_commit')
   for (const [attempt, sha, expected] of [
     ['2', base.RELEASE_SHA, 0],
     ['1', base.RELEASE_SHA, 0],

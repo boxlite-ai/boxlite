@@ -51,13 +51,9 @@ import { encodeUpgradePayload, renderPolicyScripts } from '../stack/runner-upgra
 import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import { RUNNER_PORT, runnerNamePrefix, runnerPolicyBatches } from '../stack/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { gcpHosts, matchesRunnerFilter, runnerLabelsKey, RunnerUpdateError, verifyAssignmentInventory } from './gcp-runner-inventory.ts'
 
-export class RunnerUpdateError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'RunnerUpdateError'
-  }
-}
+export { RunnerUpdateError }
 
 const USAGE = [
   'usage: npm run runner:update -- --stage <stage> [--version <X.Y.Z>] [--host <name>[,<name>…]]',
@@ -147,73 +143,6 @@ const awsHosts = (region: string, run: RunCommand, prefix: string): Host[] => {
     .filter(([id]) => id && id !== 'None')
     .map(([target, label]) => ({ target: target as string, label: label ?? (target as string) }))
     .sort(compareHostsIn(prefix))
-}
-
-const gcpHosts = ({
-  project,
-  region,
-  run,
-  prefix,
-  stage,
-}: {
-  project: string
-  region: string
-  run: RunCommand
-  prefix: string
-  stage: string
-}): Host[] => {
-  const listed = run('gcloud', [
-    'compute',
-    'instances',
-    'list',
-    `--project=${project}`,
-    `--filter=name~^${prefix} AND zone~/${region}-[a-z]$`,
-    '--format=json(name,labels,zone,status)',
-  ])
-  if (!listed.ok) throw new RunnerUpdateError(`could not list the fleet: ${listed.stderr || '(no stderr)'}`)
-  return (JSON.parse(listed.stdout) as { name: string; zone: string; status: string; labels?: Record<string, string> }[])
-    .map(({ name, labels, status, zone: location }) => {
-      if (labels?.['boxlite-stage'] !== stage) {
-        throw new RunnerUpdateError(`${name} has no matching stage label; reconcile the fleet through mdeploy`)
-      }
-      if (status !== 'RUNNING') throw new RunnerUpdateError(`${name} must be running before rolling the fleet`)
-      const zone = location?.split('/').at(-1)
-      if (!zone || zone.slice(0, -2) !== region || !/^[a-z]+-[a-z]+[0-9]+-[a-z]$/.test(zone)) {
-        throw new RunnerUpdateError(`Invalid runner location for ${name}`)
-      }
-      return { zone, target: name, label: name, policyLabel: labels['boxlite-runner'] }
-    })
-    .sort(compareHostsIn(prefix))
-}
-
-/** Zone inventory is independent of the VMs: a policy can survive its last host. */
-function verifyAssignmentInventory(
-  batches: readonly { name: string; zone: string }[],
-  project: string,
-  region: string,
-  run: RunCommand,
-): void {
-  const inventory = run('gcloud', ['compute', 'regions', 'describe', region, `--project=${project}`, '--format=json(zones)'])
-  if (!inventory.ok) throw new RunnerUpdateError(`Could not discover zones in ${region}`)
-  const { zones } = JSON.parse(inventory.stdout) as { zones: string[] }
-  const canary = batches[0]!.name
-  const expected = new Set(batches.map(batch => `${batch.zone}/${batch.name}`))
-  for (const location of zones) {
-    const zone = location.split('/').at(-1)!
-    const listed = run('gcloud', [
-      'compute', 'os-config', 'os-policy-assignments', 'list',
-      `--project=${project}`, `--location=${zone}`, '--format=json(name)',
-    ])
-    if (!listed.ok) throw new RunnerUpdateError(`Could not read runner assignments in ${zone}`)
-    for (const policy of JSON.parse(listed.stdout) as { name: string }[]) {
-      const name = policy.name.split('/').at(-1)
-      if (name !== canary && name !== canary + '-fleet') continue
-      if (!expected.delete(`${zone}/${name}`)) {
-        throw new RunnerUpdateError(`Assignment ${zone}/${name} has no matching runner; reconcile through mdeploy`)
-      }
-    }
-  }
-  if (expected.size) throw new RunnerUpdateError(`Missing runner assignments: ${[...expected].join(', ')}; run mdeploy`)
 }
 
 /** The subset an operator named, or all of them. Naming one that is not there is a mistake, not a filter. */
@@ -320,7 +249,7 @@ export const updateRunners = async ({
           run,
           prefix,
           stage: scope.stage as string,
-        }),
+        }).sort(compareHostsIn(prefix)),
     named,
   )
   if (hosts.length === 0) throw new RunnerUpdateError(`no running runner in ${config.app}/${scope.stage}`)
@@ -368,19 +297,9 @@ export const updateRunners = async ({
       ])
       if (!result.ok) throw new RunnerUpdateError(`could not read ${batch.name}; run mdeploy before runner:update`)
       const policy = JSON.parse(result.stdout)
-      const expected = batch.hosts.map((host) => host.policyLabel).sort()
-      const actual = policy.instanceFilter?.inclusionLabels
-        ?.map((entry: any) => entry.labels?.['boxlite-runner'])
-        .sort()
+      const expected = batch.hosts.map(host => runnerLabelsKey(scope.stage!, host.policyLabel!))
       if (
-        JSON.stringify(actual) !== JSON.stringify(expected) ||
-        policy.instanceFilter?.all ||
-        policy.instanceFilter?.inclusionLabels?.some(
-          (entry: any) =>
-            Object.keys(entry.labels ?? {}).length !== 2 || entry.labels?.['boxlite-stage'] !== scope.stage,
-        ) ||
-        policy.instanceFilter?.exclusionLabels?.length ||
-        policy.instanceFilter?.inventories?.length ||
+        !matchesRunnerFilter(policy.instanceFilter, expected) ||
         policy.rollout?.minWaitDuration !== batch.rollout.minWaitDuration ||
         policy.rollout?.disruptionBudget?.fixed !== batch.rollout.disruptionBudget.fixed ||
         policy.rollout?.disruptionBudget?.percent !== batch.rollout.disruptionBudget.percent

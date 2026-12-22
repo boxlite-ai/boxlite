@@ -1,6 +1,7 @@
 import type { Cloud } from 'mstage/config'
 import type { Intent } from './deploy.ts'
 import { runnerFleetFrom } from './stack-env.ts'
+import { labelsKey, matchesRunnerFilter, runnerLabelsKey, type RunnerFilter } from './gcp-runner-inventory.ts'
 import { runnerSelectorFromIdentity, type RunnerBinarySelector } from '../stack/runner-binary.ts'
 import { runnerDataDiskNameFor, runnerPolicyBatches } from '../stack/runners.ts'
 import { checkpointValue, grantUrn, runnerInstances } from '../stack/providers/gcp/runner-startup.ts'
@@ -34,7 +35,7 @@ export type DeployedResource = {
   type: string
   delete?: boolean
   dependencies?: string[]
-  outputs?: { name?: string; location?: string; revisionId?: string; attachedDisks?: unknown }
+  outputs?: { name?: string; location?: string; revisionId?: string; instanceId?: string; attachedDisks?: unknown }
   inputs?: {
     attachedDisks?: unknown
     metadata?: unknown
@@ -43,12 +44,7 @@ export type DeployedResource = {
     location?: string
     description?: string
     labels?: Record<string, string>
-    instanceFilter?: {
-      all?: boolean
-      inclusionLabels?: { labels: Record<string, string> }[]
-      exclusionLabels?: unknown[]
-      inventories?: unknown[]
-    }
+    instanceFilter?: RunnerFilter
   }
 }
 
@@ -62,7 +58,6 @@ type ScopedStage = {
 const API = 'gcp:cloudrunv2/service:Service'
 const POLICY = 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment'
 const INSTANCE = 'gcp:compute/instance:Instance'
-const labelsKey = (labels: Record<string, string> = {}) => JSON.stringify(Object.entries(labels).sort())
 
 const fullDeployment = (components: Components) =>
   new Error(`${components} resources or fleet do not match the existing stage; run a full --components api+runner deployment first`)
@@ -136,9 +131,10 @@ export function readRunnerState(input: ScopedStage) {
   const byUrn = new Map(instances.map(vm => [vm.urn, vm]))
   const hosts = Array.from(slots, ([urn, slot]) => {
     const vm = byUrn.get(urn)
-    const labels = labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage })
+    const labels = runnerLabelsKey(stage, runnerLabelValue(slot.controlPlaneRunnerName))
     if (!vm?.inputs?.zone || labelsKey(vm.inputs.labels) !== labels) throw fullDeployment('runner')
-    return { zone: vm.inputs.zone, labels, name: slot.nameTag }
+    const instanceId = vm.outputs?.name === slot.nameTag ? vm.outputs.instanceId : undefined
+    return { zone: vm.inputs.zone, labels, name: slot.nameTag, instanceId }
   })
 
   const base = `${prefix}${POLICY}::RunnerBinary`
@@ -149,11 +145,8 @@ export function readRunnerState(input: ScopedStage) {
   if (recorded.length !== batches.length) throw fullDeployment('runner')
   const policies = batches.map(batch => {
     const policy = recorded.find(r => r.urn === `${prefix}${POLICY}::${batch.resourceName}`)
-    const filter = policy?.inputs?.instanceFilter
-    const expected = batch.hosts.map(host => host.labels).sort()
-    const actual = filter?.inclusionLabels?.map(entry => labelsKey(entry.labels)).sort()
-    if (!policy || policy.inputs?.location !== batch.zone || filter?.all || filter?.exclusionLabels?.length ||
-        filter?.inventories?.length || JSON.stringify(actual) !== JSON.stringify(expected)) {
+    if (!policy || policy.inputs?.location !== batch.zone ||
+        !matchesRunnerFilter(policy.inputs.instanceFilter, batch.hosts.map(host => host.labels))) {
       throw fullDeployment('runner')
     }
     return policy

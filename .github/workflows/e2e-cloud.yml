@@ -324,6 +324,7 @@ jobs:
         if: inputs.candidate_id
         id: clients
         env:
+          DEPLOYMENT_ATTEMPT: ${{ inputs.deployment_attempt }}
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ inputs.release_sha }}
           TAG: ${{ inputs.tag }}
@@ -331,6 +332,8 @@ jobs:
           set -euo pipefail
           manifest="$RELEASE_ASSET_DIR/release-candidate.json"
           if jq -e '.runner.tag' "$manifest" >/dev/null; then
+            [[ "$DEPLOYMENT_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] ||
+              { echo '::error::Rerun the dev deployment with cloud E2E for publish-api'; exit 1; }
             jq -er '.runner | select((.tag | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) and (.sha | test("^[a-f0-9]{40}$"))) |
               "tag=\(.tag)", "sha=\(.sha)"' "$manifest" >> "$GITHUB_OUTPUT"
             exit 0

@@ -25,7 +25,9 @@ import {
   authorizationsThroughGcloud,
   type LookupAuthorizations,
 } from './dns-authorization.ts'
-import { sleepSeconds, spawnWith, waitForPolicyCompliance } from './upgrade-runners.ts'
+import { sleepSeconds, spawnWith, verifyReleaseReports, waitForPolicyCompliance, type RunCommand } from './upgrade-runners.ts'
+import { verifyLiveRunnerInventory } from './gcp-runner-inventory.ts'
+import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { grantUrn, manualRunnerBoot, usesStagedAgent, type ManualPolicy, type RunnerPhase } from '../stack/providers/gcp/runner-startup.ts'
 import { stageManagedAgents } from './runner-build.ts'
@@ -168,6 +170,7 @@ export type PulumiDeployInput = {
   stageAgents?: typeof stageManagedAgents
   manual?: { binary: ResolvedRunnerBinary; batches: ManualBatch[]; batchesWithGrant: ManualBatch[] }
   waitForCompliance?: typeof waitForPolicyCompliance
+  runGcloud?: RunCommand
   intent?: Intent
   components?: Components
   config: Pick<MstageConfig, 'root'>
@@ -215,6 +218,7 @@ export const pulumiDeploy = async ({
   programWith = gcpProgram,
   lookupAuthorizations,
   lookupPolicyRevision,
+  runGcloud,
   waitForCompliance = waitForPolicyCompliance,
 }: PulumiDeployInput): Promise<number> => {
   deploymentComponents({ value: components, home: 'gcp', intent })
@@ -282,7 +286,7 @@ export const pulumiDeploy = async ({
     })
   }
 
-  const gcloud = spawnWith({ ...process.env, ...credentials })
+  const gcloud = runGcloud ?? spawnWith({ ...process.env, ...credentials })
   const livePolicyRevision: LookupPolicyRevision = lookupPolicyRevision ?? ((name, location) => {
     const result = gcloud('gcloud', [
       'compute', 'os-config', 'os-policy-assignments', 'describe', name,
@@ -399,25 +403,57 @@ export const pulumiDeploy = async ({
   const beforeStartup = new Map<string, string>()
   const pins = environment.BOXLITE_RELEASE_DIGESTS
   const independentRunner = intent === 'deploy' && Boolean(pins && JSON.parse(pins).runner?.tag)
-  const confirmRunner = async (phase: 'startup' | 'acceptance') => {
-    const runner = readRunnerState({ app, stage, environment, resources: await readResources() })
+  type RunnerFleet = ReturnType<typeof readRunnerState>
+  const readFleet = async () => readRunnerState({ app, stage, environment, resources: await readResources() })
+  const compliance = { project, osPolicies: 'binary' as const, run: gcloud, sleep: sleepSeconds, log }
+
+  async function confirmStartup() {
+    const runner = await readFleet()
     const installed = installedRunnerSelector(runner)
-    if (phase === 'acceptance' && installed.kind !== 'release')
-      throw new PulumiDeployError('API promotion requires a released Runner')
-    const release = phase === 'acceptance' ? releaseRunner(installed.version, pins) : undefined
     for (const batch of runner.batches) {
       const { urn, revision } = assignment(runner.policies, batch)
-      if (phase === 'startup' && (!beforeStartup.has(urn) || beforeStartup.get(urn) === revision)) {
+      if (!beforeStartup.has(urn) || beforeStartup.get(urn) === revision) {
         throw new PulumiDeployError(`Expected a new OS Config revision for ${batch.name} after boot publication`)
       }
       waitForCompliance({
-        targets: batch.hosts.map(host => host.name), project, zone: batch.zone,
-        assignment: batch.name, osPolicies: 'binary', identity: installed.version, revision,
-        ...(release && { release }),
-        run: gcloud, sleep: sleepSeconds, log,
+        ...compliance, targets: batch.hosts.map(host => host.name), zone: batch.zone,
+        assignment: batch.name, identity: installed.version, revision,
       })
     }
-    if (release) verifyRunnerPolicyRevisions(runner, livePolicyRevision)
+  }
+
+  function releaseSnapshot(fleet: RunnerFleet) {
+    const installed = installedRunnerSelector(fleet)
+    if (installed.kind !== 'release') throw new PulumiDeployError('API promotion requires a released Runner')
+    const release = releaseRunner(installed.version, pins)
+    return fleet.batches.map(batch => ({
+      assignment: batch.name, zone: batch.zone, revision: assignment(fleet.policies, batch).revision,
+      identity: installed.version, release, hosts: batch.hosts,
+    }))
+  }
+
+  type Snapshot = ReturnType<typeof releaseSnapshot>
+  let accepted: Snapshot | undefined
+
+  const checkReleaseFleet = (fleet: RunnerFleet, expected?: Snapshot) => {
+    const snapshot = releaseSnapshot(fleet)
+    if (expected && !isDeepStrictEqual(snapshot, expected))
+      throw new PulumiDeployError('Runner fleet or policy revision changed since preflight')
+    verifyLiveRunnerInventory(fleet, project, scope.region, gcloud)
+    verifyRunnerPolicyRevisions(fleet, livePolicyRevision)
+    const requests = snapshot.map(({ hosts, ...batch }) => ({
+      ...compliance, ...batch, targets: hosts.map(host => host.name), labels: hosts.map(host => host.labels),
+    }))
+    return { snapshot, requests }
+  }
+
+  // A canary may drift while later batches converge. Re-read all reports at the
+  // end of the wait and again inside the scoped API program before it registers resources.
+  async function confirmRelease() {
+    const { snapshot, requests } = checkReleaseFleet(await readFleet())
+    for (const request of requests) waitForCompliance(request)
+    verifyReleaseReports(checkReleaseFleet(await readFleet(), snapshot).requests)
+    accepted = snapshot
   }
 
   let step: Step = { phase: 'full' }
@@ -464,6 +500,7 @@ export const pulumiDeploy = async ({
     if (boot || components === 'api') {
       const fleet = runner ?? readRunnerState({ app, stage, resources, environment })
       if (boot) verifyRunnerPolicyRevisions(fleet, livePolicyRevision)
+      if (components === 'api' && accepted) verifyReleaseReports(checkReleaseFleet(fleet, accepted).requests)
       if (!manual && phase === 'boot') afterBoot = retirementPlan(fleet, preserveStartup).steps
       if (phase === 'confirm-startup') {
         for (const batch of fleet.batches) {
@@ -507,7 +544,7 @@ export const pulumiDeploy = async ({
 
   // Scoped requests must establish their target workload before writing stack configuration.
   const plan = publishing ? planDeployment((await stack.exportStack()).deployment?.resources ?? []).steps : [step]
-  if (independentRunner && components === 'api') await confirmRunner('acceptance')
+  if (independentRunner && components === 'api') await confirmRelease()
 
   // Release planning skips runner:build. Verify the deploying checkout's pins before any policy changes.
   if (intent === 'deploy' && components !== 'api' && !manual) {
@@ -541,7 +578,7 @@ export const pulumiDeploy = async ({
         ...(step.targets ? { target: step.targets, targetDependents: false } : {}) })
       precedingUpdate = phaseMessage
       if (step.phase === 'boot') plan.push(...afterBoot)
-      if (step.phase === 'confirm-startup') await confirmRunner('startup')
+      if (step.phase === 'confirm-startup') await confirmStartup()
       if (step.batch) {
         const published = assignment(await readResources(), step.batch)
         if (step.batch.rolloutPolicies) {
@@ -558,7 +595,7 @@ export const pulumiDeploy = async ({
 
   try {
     await executeDeploymentPlan(plan)
-    if (independentRunner && components === 'api+runner') await confirmRunner('acceptance')
+    if (independentRunner && components === 'api+runner') await confirmRelease()
     return 0
   } catch (error) {
     // The engine already printed what failed; this says which stage it was, so

@@ -64,7 +64,8 @@ test('publish-api requires a tag and its only producers are service images', () 
       if (id === 'resolve') Object.assign(outputs, selection, { builds: JSON.stringify(selection.builds) })
       if (id === 'api-preflight' && active) outputs.tag = runnerTag
       if (id === 'dev') Object.assign(outputs, {
-        accepted_attempt: verdict === 'success' ? '1' : '', e2e_attempt: '1', e2e_result: verdict, failure_evidence_id: '42',
+        deployment_attempt: '1', accepted_attempt: verdict === 'success' ? '1' : '',
+        e2e_attempt: '1', e2e_result: verdict, failure_evidence_id: '42',
       })
       needs[id] = { result: active ? (failed === id ? 'failure' : 'success') : 'skipped', outputs }
     }
@@ -91,6 +92,26 @@ test('publish-api requires a tag and its only producers are service images', () 
     for (const stage of ['dev', 'prod'])
       assert.equal(evaluate(build.jobs[stage].with.runner_version, context).coerceString(), tag)
   }
+})
+
+test('publish-api binds deployment, cloud E2E and acceptance while allowing a later prod retry', t => {
+  const { shell } = fixture(t)
+  const verify = build.jobs.verify.steps.find(step => step.env?.E2E_ATTEMPT)
+  const decide = (deployment, tested, accepted, mode = 'api') => {
+    const context = { github: { ref: 'refs/heads/main', run_attempt: '3' }, needs: {
+      resolve: { outputs: { mode } }, verify: { result: 'success' },
+      'api-preflight': { result: 'success', outputs: { tag: 'v0.17.3' } },
+      dev: { result: 'success', outputs: { deployment_attempt: deployment, e2e_attempt: tested,
+        accepted_attempt: accepted, e2e_result: 'success' } },
+    } }
+    const env = Object.fromEntries(Object.entries(verify.env).map(([key, expr]) =>
+      [key, evaluate(expr, context).coerceString()]))
+    return { verified: shell(verify, env).status === 0, prod: evaluate(build.jobs.prod.if, context).coerceString() }
+  }
+  assert.deepEqual(decide('2', '2', '2'), { verified: true, prod: 'true' })
+  assert.deepEqual(decide('1', '2', '2', 'release'), { verified: true, prod: 'true' })
+  for (const artifacts of [['1', '2', '2'], ['', '2', '2'], ['2', '1', '2'], ['2', '2', '1']])
+    assert.deepEqual(decide(...artifacts), { verified: false, prod: 'false' }, JSON.stringify(artifacts))
 })
 
 test('production lookup accepts only an authenticated HTTPS response for one stable production version', async () => {
@@ -284,12 +305,14 @@ test('published Runner selection binds old clients to a new API without rebuildi
   ok(script(approval, { STAGE: 'prod', PINS }))
   assert.match(script(approval, { STAGE: 'prod', PINS, LIVE_VERSION: '0.17.4' }).stderr, /changed since dev/)
 
-  ok(shell(e2e.steps.find(step => step.id === 'clients')))
+  const clientsStep = e2e.steps.find(step => step.id === 'clients')
+  assert.notEqual(shell(clientsStep, { DEPLOYMENT_ATTEMPT: '1' }).status, 0, 'E2E-only retry against shared dev')
+  ok(shell(clientsStep, { DEPLOYMENT_ATTEMPT: '2' }))
   const outputs = Object.fromEntries(readFileSync(env.GITHUB_OUTPUT, 'utf8').trim().split('\n').map(row => row.split('=')))
   assert.deepEqual(outputs, { tag: record.tag, sha: record.sha })
   const sdk = e2e.steps.find(step => step.id === 'release_commit')
   const ctx = { steps: { clients: { outputs } }, inputs: { tag: env.TAG, release_sha: env.SHA } }
-  const sdkEnv = { DEPLOYMENT_ATTEMPT: '1', RELEASE_TAG: evaluate(sdk.env.RELEASE_TAG, ctx).coerceString(),
+  const sdkEnv = { DEPLOYMENT_ATTEMPT: '2', RELEASE_TAG: evaluate(sdk.env.RELEASE_TAG, ctx).coerceString(),
     RELEASE_SHA: evaluate(sdk.env.RELEASE_SHA, ctx).coerceString() }
   ok(shell(sdk, sdkEnv))
   assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'sha=' + record.sha + '\n')
@@ -348,8 +371,8 @@ test('the API image keeps its tag while the deployment script and OS Config chec
     assert.throws(() => resolve({ BOXLITE_RELEASE_DIGESTS: JSON.stringify({ ...manifest, runner: { ...runner, sha: '' } }) }), /Invalid/)
     const scripts = renderPolicyScripts({ binary, identity: binary.identity, port: 3003, requireServingVersion: true })
     const check = ({ revision = 'a', reported = 'a', validate = scripts.validate, age = 10, failedHost } = {}) => {
-      const policy = { revisionId: revision, osPolicies: [{ id: 'runner-enrolled-binary',
-        resourceGroups: [{ resources: [{ id: 'swap-binary', exec: { validate: { script: validate } } }] }] }] }
+      const policy = { revisionId: revision, osPolicies: [{ id: 'runner-enrolled-binary', mode: 'ENFORCEMENT',
+        resourceGroups: [{ resources: [{ id: 'swap-binary', exec: { validate: { interpreter: 'NONE', script: validate } } }] }] }] }
       return waitForPolicyCompliance({
         targets: ['first', 'second'], identity: binary.identity, project: 'project', zone: 'zone', revision: 'a',
         assignment: 'fleet', osPolicies: 'binary', release: binary.release, deadlineSeconds: 30, log() {}, sleep() {},
@@ -372,6 +395,63 @@ test('the API image keeps its tag while the deployment script and OS Config chec
     for (const change of [{ reported: 'old' }, { age: 91 * 60_000 }, { age: -60_000 }, { failedHost: 'second' }])
       assert.throws(() => check(change), /did not report compliant/)
   }
+})
+
+function checkReleaseBatch({ enrolled = true, startup = false, change = script => script, report, sleep = () => {} } = {}) {
+  const runner = { tag: 'v1.2.3', sha: 'b'.repeat(40), manifest: digest('manifest'), archive: digest('archive') }
+  const binary = resolveRunnerBinary({ configRoot: root,
+    environment: { VERSION: runner.tag, BOXLITE_RELEASE_DIGESTS: JSON.stringify({ runner }) } })
+  const scripts = renderPolicyScripts({ binary, identity: binary.identity, port: 3003,
+    requireServingVersion: enrolled, waitForStartup: startup })
+  const id = enrolled ? 'runner-enrolled-binary' : 'runner-binary'
+  const validate = { interpreter: 'NONE', script: change(scripts.validate) }
+  const resource = { id: 'swap-binary', exec: { validate, enforce: { interpreter: 'NONE', script: scripts.enforce } } }
+  const policy = { revisionId: 'r1', osPolicies: [{ id, mode: 'ENFORCEMENT', resourceGroups: [{ resources: [resource] }] }] }
+  return waitForPolicyCompliance({
+    targets: ['first', 'second'], project: 'project', zone: 'zone', revision: 'r1',
+    assignment: 'fleet', identity: binary.identity, release: binary.release, osPolicies: 'binary',
+    deadlineSeconds: 60, sleep, log() {},
+    run(command, args) {
+      if (args[2] === 'os-policy-assignments') return { ok: true, stdout: JSON.stringify(policy) }
+      const host = args.find(arg => arg.startsWith('--instance=')).split('=')[1]
+      const { time = Date.now(), state = 'COMPLIANT' } = report?.(host) ?? {}
+      return { ok: true, stdout: JSON.stringify({ osPolicyAssignment: '/fleet@r1', updateTime: new Date(time).toISOString(),
+        osPolicyCompliances: [{ osPolicyId: id, complianceState: state }] }) }
+    },
+  })
+}
+
+for (const enrolled of [true, false]) {
+  test('only known validators that compare the serving executable can certify a release, enrolled=' + enrolled, () => {
+    for (const startup of [false, true]) assert.equal(checkReleaseBatch({ enrolled, startup }), 0)
+    for (const change of [
+      script => script.replace('  read_serving_executable\n  if [[', '  binary_sha="$installed_binary_hash"\n  if [['),
+      script => script.replace('executable="/proc/$pid/exe"', 'executable="/usr/local/bin/boxlite-runner"'),
+      script => 'exit 100\n' + script,
+    ]) assert.throws(() => checkReleaseBatch({ enrolled, change }), /does not verify/)
+  })
+}
+
+test('a peer cannot finish a batch with an expired report from the first host', t => {
+  let now = Date.now()
+  const first = now - (90 * 60 - 15) * 1000
+  t.mock.method(Date, 'now', () => now)
+  let waiting = true
+  assert.throws(() => checkReleaseBatch({
+    report: host => host === 'first' ? { time: first } : { state: waiting ? 'UNKNOWN' : 'COMPLIANT' },
+    sleep(seconds) { now += seconds * 1000; waiting = false },
+  }), /first.*compliant|stale|expired/i)
+})
+
+test('release compliance measures every report at the same decision time', t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const first = now - 90 * 60_000
+  assert.equal(checkReleaseBatch({ report: () => ({ time: first }) }), 0)
+  assert.throws(() => checkReleaseBatch({ report(host) {
+    if (host === 'first') return { time: first }
+    now += 1
+  } }), /first.*compliant|stale|expired/i)
 })
 
 test('GHCR checks reject a missing image, a moved tag or the wrong Runner layer before the environment callback', t => {

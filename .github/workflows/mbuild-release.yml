@@ -911,6 +911,7 @@ jobs:
         shell: bash
         env:
           MODE: ${{ needs.resolve.outputs.mode }}
+          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
           E2E_RESULT: ${{ needs.dev.outputs.e2e_result }}
           E2E_ATTEMPT: ${{ needs.dev.outputs.e2e_attempt }}
           ACCEPTED_ATTEMPT: ${{ needs.dev.outputs.accepted_attempt }}
@@ -918,6 +919,10 @@ jobs:
           REVIEW_RESULT: ${{ needs.e2e-override.result }}
           WAIVER_ATTEMPT: ${{ needs.e2e-override.outputs.attempt }}
         run: |
+          if [[ "$MODE" == api && ( ! "$DEPLOYMENT_ATTEMPT" =~ ^[1-9][0-9]*$ || "$DEPLOYMENT_ATTEMPT" != "$E2E_ATTEMPT" ) ]]; then
+            echo '::error::publish-api requires dev deployment and cloud E2E in the same attempt'
+            exit 1
+          fi
           if [[ -n "$E2E_ATTEMPT" && "$E2E_RESULT" == success && "$ACCEPTED_ATTEMPT" == "$E2E_ATTEMPT" ]]; then
             exit 0
           fi
@@ -1344,7 +1349,9 @@ jobs:
       ((needs.resolve.outputs.mode == 'release' && (needs.dev.outputs.accepted_attempt != '' ||
       (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != ''))) ||
       (needs.resolve.outputs.mode == 'api' && needs.api-preflight.result == 'success' && needs.api-preflight.outputs.tag != '' &&
-      needs.dev.outputs.e2e_result == 'success' && needs.dev.outputs.accepted_attempt != '')) }}
+      needs.dev.outputs.e2e_result == 'success' && needs.dev.outputs.accepted_attempt != '' &&
+      needs.dev.outputs.deployment_attempt == needs.dev.outputs.e2e_attempt &&
+      needs.dev.outputs.e2e_attempt == needs.dev.outputs.accepted_attempt)) }}
     permissions: *rollout-permissions
     uses: ./.github/workflows/mdeploy-all.yml
     with:

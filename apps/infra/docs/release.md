@@ -120,13 +120,22 @@ On GCP, the production API deployment includes the bundled Console, App Worker a
    These comprise the CLI, C SDK, CPython 3.12 wheel and both Node tarballs. E2E verifies downloaded bytes against their recorded SHA-256 digests.
 4. The reusable deployment workflow accepts `runner_version` only on the release call from main.
    Both sides require stable tags and matching GHCR digests. Deployment never builds missing artifacts.
-5. Dev must pass cloud E2E for this exact pair. A waiver cannot authorize promotion.
-   After production approval, the workflow checks the production version and release digests again.
-6. Before E2E and before the scoped production apply, GCP must report the pinned Runner policy revision compliant on every host.
-   Reports over 90 minutes old or policies with different archive or manifest digests block promotion, including same-version replacements.
+5. The dev deployment, passing cloud E2E and acceptance receipt must share one run attempt. A waiver cannot authorize promotion.
+   To repeat E2E, rerun the dev deployment and its dependent jobs together.
+6. A production-only retry can reuse a matching receipt.
+   After each production approval, the workflow checks the production version and release digests again.
 
-If the Runner changes, start a fresh run for the new pair. If a host is ahead, reconcile the fleet separately.
-This path never requests a forced downgrade.
+#### Verify the GCP Runner fleet
+
+The deployer checks the fleet after dev apply, before writing production stack configuration and again when the production API program starts.
+It needs read access to GCE instances, regional zones, OS Config assignments and per-instance reports.
+Running instance names, IDs, zones, Runner labels, assignment filters and live revisions must match the Pulumi checkpoint.
+
+Each assignment must use a recognized validator that checks the running executable at `/proc/<pid>/exe` against the installed binary digest and the pinned release.
+After all batches converge, the deployer reads every report again. Each must show compliance with the selected revision and be at most 90 minutes old at the final check.
+
+If a host is ahead or its policy cannot verify the running binary, reconcile the fleet separately.
+If the Runner version changes, start a fresh run for the new pair. This path never requests a forced downgrade.
 
 ### Prepare the environment for preview or apply
 
@@ -162,7 +171,8 @@ Before the protected job becomes eligible, its prerequisite binds the run and at
 
 Verification blocks both **Attach verified release files** and production approval when acceptance is missing. See the verification error and job summary for recovery steps. **Re-run failed jobs** alone can reuse the failed test result without opening a fresh review.
 
-To retry dev cloud E2E, confirm that shared dev still serves the candidate from the successful apply and stays on it throughout the test. If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
+Before retrying E2E for a full release, confirm that shared dev still serves the candidate and will do so throughout the test.
+If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
 
 Re-run **E2E suite (dev)** in the same release run. The new test receipt carries its own attempt, and an eligible failure requires a fresh protected review for that evidence.
 

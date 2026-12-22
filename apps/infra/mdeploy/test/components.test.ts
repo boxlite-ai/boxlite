@@ -592,37 +592,142 @@ test('API updates require a consistent installed Runner across all fleet zones',
   }
 })
 
-test('scoped API promotion verifies the released fleet before Pulumi writes', async () => {
+function apiPromotion() {
   const runner = { ...runnerPins, tag: 'v1.2.3', sha: 'a'.repeat(40) }
   const pins = { tag: 'v1.2.4', sha: 'b'.repeat(40), images: allImages, runner }
+  const stageEnvironment = { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'test', BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins) }
+  const installed = resolveRunnerBinary({ environment: { ...stageEnvironment, VERSION: runner.tag }, configRoot: config.root })
+  const a = region + '-a', b = region + '-b'
+  const runnerZones = new Map([['Runner', a], ['Runner-runner-2', b]])
+  const resources = runnerState(2, false, { installed, runnerZones })
+  const hosts = resources.filter(r => r.type.endsWith('/instance:Instance')).map((vm, index) => {
+    const id = String(100 + index)
+    Object.assign(vm.outputs!, { instanceId: id })
+    return { id, name: vm.outputs!.name!, labels: { ...vm.inputs!.labels! }, zone: vm.inputs!.zone!, status: 'RUNNING' }
+  })
+  const assignments = resources.filter(r => r.type.endsWith('/osPolicyAssignment:OsPolicyAssignment')).map(policy => ({
+    ...structuredClone(policy.inputs), name: policy.outputs!.name!, revisionId: policy.outputs!.revisionId!,
+  }))
   const events: string[] = []
-  const apply = (version: string, revision: string) => pulumiDeploy({
-    components: 'api', intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' }, log() {},
-    stageEnvironment: { RUNNERS: '1', PULUMI_CONFIG_PASSPHRASE: 'test',
-      BOXLITE_RELEASE_DIGESTS: JSON.stringify({ ...pins, runner: { ...runner, tag: version } }) },
+  const logs: string[] = []
+  const state = { resources, hosts, assignments, events, logs, pins, afterConfig() {}, afterFleetReport() {},
+    canaryTime: Date.now(), canaryState: 'COMPLIANT' }
+  const runGcloud = (command: string, args: string[]) => {
+    assert.equal(command, 'gcloud')
+    const ok = (value: unknown) => ({ ok: true, status: 0, stderr: '', stdout: typeof value === 'string' ? value : JSON.stringify(value) })
+    if (args[1] === 'instances') return ok(hosts)
+    if (args[1] === 'regions') return ok({ zones: [a, b] })
+    const zone = args.find(arg => arg.startsWith('--location='))!.split('=')[1]
+    const local = assignments.filter(policy => policy.location === zone)
+    if (args[3] === 'list') return ok(local.map(({ name }) => ({ name })))
+    const policy = local.find(p => p.name === args[4])!
+    if (args[2] === 'os-policy-assignments') return ok(args.includes('--format=json') ? policy : policy.revisionId)
+    assert.equal(args[2], 'os-policy-assignment-reports')
+    const canary = zone === a
+    if (!canary) state.afterFleetReport()
+    return ok({ osPolicyAssignment: '/' + policy.name + '@' + policy.revisionId,
+      updateTime: new Date(canary ? state.canaryTime : Date.now()).toISOString(),
+      osPolicyCompliances: [{ osPolicyId: 'runner-enrolled-binary', complianceState: canary ? state.canaryState : 'COMPLIANT' }] })
+  }
+  const deploy = () => pulumiDeploy({
+    components: 'api', intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
+    stageEnvironment: { ...stageEnvironment, BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins) },
+    log: line => logs.push(line), runGcloud,
+    lookupPolicyRevision: (name, location) => assignments.find(p => p.name === name && p.location === location)?.revisionId ?? '',
     waitForCompliance: request => {
       assert.deepEqual(request.release, { tag: runner.tag, pins: { ...runnerPins, sha: runner.sha } })
       assert.equal(request.targets.length, 1)
+      const result = waitForPolicyCompliance({ ...request, run: runGcloud, sleep() {}, deadlineSeconds: 30 })
       events.push('verified')
-      return 0
+      return result
     },
-    lookupPolicyRevision: () => revision,
     programWith: ({ installedRunner }) => async () => {
-      assert.deepEqual(installedRunner, { kind: 'release', version: '1.2.3' })
       events.push('apply')
+      assert.deepEqual(installedRunner, { kind: 'release', version: '1.2.3' })
       return {}
     },
     createStackWith: async ({ program }) => ({
-      exportStack: async () => ({ deployment: { resources: [...apiState(), ...runnerState(1)] } }),
-      info: async () => undefined, setAllConfig: async () => { events.push('config') },
+      exportStack: async () => ({ deployment: { resources: [...apiState(), ...state.resources] } }),
+      info: async () => undefined,
+      setAllConfig: async () => { events.push('config'); state.afterConfig() },
       up: program, preview: program, destroy: program, refresh: program,
     }),
   })
-  await assert.rejects(apply('v1.2.4', 'fixture-revision'), /Invalid release candidate pins/)
-  await assert.rejects(apply(runner.tag, 'changed'), /live OS Config revision/)
-  assert.deepEqual(events, ['verified'])
-  assert.equal(await apply(runner.tag, 'fixture-revision'), 0)
-  assert.deepEqual(events, ['verified', 'verified', 'config', 'apply'])
+  return { state, deploy }
+}
+
+test('scoped API promotion verifies the released fleet before Pulumi writes', async () => {
+  const { state, deploy } = apiPromotion()
+  state.pins.runner.tag = 'v1.2.4'
+  await assert.rejects(deploy(), /Invalid release candidate pins/)
+  state.pins.runner.tag = 'v1.2.3'
+  assert.equal(await deploy(), 0, state.logs.join('\n'))
+  assert.deepEqual(state.events, ['verified', 'verified', 'config', 'apply'])
+})
+
+test('promotion reconciles live GCE hosts and assignments with the checkpoint before configuration', async t => {
+  for (const change of ['extra host', 'missing host', 'new instance', 'wrong label', 'wrong zone', 'missing policy', 'orphan policy', 'filter', 'live revision']) {
+    await t.test(change, async () => {
+      const { state: { hosts, assignments, events }, deploy } = apiPromotion()
+      switch (change) {
+        case 'extra host': hosts.push({ ...hosts[0]!, name: hosts[0]!.name + '-extra' }); break
+        case 'missing host': hosts.pop(); break
+        case 'new instance': hosts[0]!.id = '999'; break
+        case 'wrong label': hosts[0]!.labels['boxlite-runner'] = 'other'; break
+        case 'wrong zone': hosts[1]!.zone = hosts[0]!.zone; break
+        case 'missing policy': assignments.pop(); break
+        case 'orphan policy': assignments.push({ ...assignments[1]!, location: hosts[0]!.zone }); break
+        case 'filter': assignments[0]!.instanceFilter!.all = true; break
+        case 'live revision': assignments[0]!.revisionId = 'outside'; break
+      }
+      await assert.rejects(deploy(), /fleet|assignments?|revision|policy|digests/i)
+      assert.deepEqual(events, [])
+    })
+  }
+})
+
+test('the last batch cannot mask a changed canary report', async t => {
+  for (const change of ['stale', 'noncompliant']) await t.test(change, async () => {
+    const { state, deploy } = apiPromotion()
+    state.afterFleetReport = () => {
+      if (change === 'stale') state.canaryTime -= 91 * 60_000
+      else state.canaryState = 'NON_COMPLIANT'
+    }
+    await assert.rejects(deploy(), /compliant|stale|expired/i)
+    assert.ok(!state.events.includes('config'))
+  })
+})
+
+test('the API program checks the same release, hosts and policy revisions again', async t => {
+  for (const change of ['different release', 'changed checkpoint and live revision', 'live revision', 'extra host', 'replaced host', 'new zone']) {
+    await t.test(change, async () => {
+      const { state, deploy } = apiPromotion()
+      state.afterConfig = () => {
+        const { assignments, hosts, resources } = state
+        if (change === 'different release') {
+          for (const policy of resources.filter(r => r.name.startsWith('RunnerBinary')))
+            policy.inputs!.description = 'BoxLite runner binary 1.2.4'
+        } else if (change === 'extra host') hosts.push({ ...hosts[0]!, name: hosts[0]!.name + '-extra' })
+        else if (change === 'replaced host') {
+          hosts[0]!.id = '999'
+          Object.assign(resourceNamed(resources, 'Runner').outputs!, { instanceId: hosts[0]!.id })
+        } else if (change === 'new zone') {
+          const next = hosts[0]!.zone
+          hosts[1]!.zone = next
+          assignments[1]!.location = next
+          state.resources = runnerState(2, false, { runnerZones: new Map([['Runner', next], ['Runner-runner-2', next]]) })
+          Object.assign(resourceNamed(state.resources, 'Runner').outputs!, { instanceId: hosts[0]!.id })
+          Object.assign(resourceNamed(state.resources, 'Runner-runner-2').outputs!, { instanceId: hosts[1]!.id })
+        } else {
+          assignments[0]!.revisionId = 'changed'
+          if (change !== 'live revision') resourceNamed(resources, 'RunnerBinary').outputs!.revisionId = 'changed'
+        }
+      }
+      assert.equal(await deploy(), 1, state.logs.join('\n'))
+      assert.deepEqual(state.events, ['verified', 'verified', 'config'])
+      assert.match(state.logs.join('\n'), /revision|fleet|changed|Invalid release candidate pins/i)
+    })
+  }
 })
 
 test('AWS adapter refuses a scoped request before identity resolution or SST spawn', async () => {
