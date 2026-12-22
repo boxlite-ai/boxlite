@@ -1,13 +1,14 @@
 # Webhook Service
 
 Every existing and new organization can use webhooks when the deployment has
-[Svix](https://svix.com) configured. An organization owner can open the
-portal and subscribe an endpoint without administrator setup.
+[Svix](https://svix.com) configured. Owners manage one public HTTPS callback in
+[Organization Settings](../../../dashboard/README.md#webhook). BoxLite stores
+the requested address and configures the endpoint through the Svix API.
+Svix signs and delivers both event notifications and tests.
 
-The first portal request or event includes the organization ID as the Svix
-application UID and the organization name as its display name. Svix creates
-the application if needed and reuses the same UID for existing subscriptions.
-BoxLite stores no per-organization webhook flag and needs no backfill.
+The first save or business event creates the Svix application if needed.
+Its UID is the organization ID and its display name comes from the organization name.
+Organizations need no manual activation or permission backfill.
 
 ## Configuration
 
@@ -25,16 +26,16 @@ SVIX_SERVER_URL=https://your-svix-instance.com
 `GET /api/config` returns `webhooksEnabled: true` when the API has a nonblank
 `SVIX_AUTH_TOKEN`. This flag reports deployment configuration. It does not
 check Svix connectivity or disclose the token or server URL. Clients should
-hide the portal unless the flag is `true`.
+hide callback settings unless the flag is `true`.
 
 With webhooks disabled, the API skips event delivery. Authorized requests
-for portal access, application initialization and delivery attempts return HTTP 503
+for callbacks, portal access, initialization and delivery attempts return HTTP 503
 with `code: "webhooks_disabled"`. Retrying these calls requires the operator
 to configure Svix first.
 
 ## Webhook management access
 
-The portal and the older initialization status route use the same access check.
+Callback routes and the initialization status route use the same access check.
 Unauthenticated requests receive HTTP 401. Authenticated callers without
 access receive HTTP 403 before the API contacts Svix.
 
@@ -52,21 +53,69 @@ cannot include it and API keys cannot delegate it. Demoting an owner revokes
 their keys that carry this scope.
 
 **This scope exposes organization-wide event data.** It allows endpoint
-management, access to signing secrets and replay of delivery attempts.
+management, access to the signing secret and signed test deliveries.
 Subscriptions can include Box and Volume events even without `read:volumes`.
 The scope grants no additional access to the Volume API.
 
 ### Deployment and existing integrations
 
-Apply the [pre-deploy migration](../migrations/README.md#migration-scripts)
-`AddWebhookScope1797200000000` before deploying the API, then update the
-Dashboard. The migration extends the API key permission enum without
-backfilling grants. Replace any ordinary key used to open the portal with
-one explicitly granted `write:webhooks`. Existing subscriptions keep working
-without a portal visit. Clients that reject unknown permission values need
-to accept `write:webhooks` in key responses.
+Apply the [pre-deploy migrations](../migrations/README.md#organization-webhooks)
+before deploying the API. Deploy the Dashboard after all API replicas are updated.
+Keep the existing `ENCRYPTION_KEY` and `ENCRYPTION_SALT` values consistent
+across API replicas. No additional webhook environment variables are required.
+
+Owner sessions and organization keys calling `POST /app-portal-access` receive
+HTTP 403. Migrate those callers to the callback routes below. Previously issued
+portal credentials remain valid until Svix expires or revokes them. Check for
+outstanding credentials if you need to prevent out-of-band endpoint changes.
+
+On first read, BoxLite imports a single compatible endpoint without replacing
+its ID or signing key. Multiple endpoints, disabled endpoints, filters, channels,
+custom headers and incompatible URLs require operator review. BoxLite leaves
+those subscriptions in place. Verify the intended destination and resolve
+the conflict in Svix before retrying.
 
 ## API Endpoints
+
+### Organization callback
+
+All routes in this table are relative to `/api/webhooks/organizations/{organizationId}`.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /callback` | Read the configuration and synchronization status. |
+| `PUT /callback` | Send `{"url":"https://events.example.org/boxlite"}` to create or replace the address. |
+| `POST /callback/test` | Queue a signed test for the active callback. HTTP 202 includes a `testId`. |
+| `GET /callback/tests/{testId}` | Read the result for this organization and callback revision. |
+| `GET /callback/signing-secret` | Reveal the active endpoint's secret for signature verification. Treat the returned `key` as a credential. |
+| `DELETE /callback` | Remove the managed endpoint and local configuration. HTTP 204 confirms removal. |
+
+Use a public HTTPS URL up to 2,048 characters without credentials or a fragment.
+Protect callback URLs as they may contain private query parameters. Saving an edit
+patches only the URL of the existing endpoint. The organization ID is the
+primary key in `organization_webhook`. BoxLite encrypts both the requested
+and last confirmed addresses using the API encryption service.
+
+| Status | What to do |
+| --- | --- |
+| `unconfigured` | Save the first address. |
+| `active` | Svix confirmed the saved URL. Send a test to verify receipt. |
+| `pending` | The save returns HTTP 202. Poll the configuration while BoxLite retries. The previous `appliedUrl` may still receive events. |
+| `failed` | Check the URL and save again. |
+| `conflict` | Have an operator review the existing subscriptions. |
+
+BoxLite saves pending intent before contacting Svix. A renewable Redis lease
+serializes operations per organization. The worker scans due rows every 30 seconds,
+rechecks the revision under the lease and retries transient failures with backoff
+up to eight attempts. The stable endpoint UID and idempotency key protect retries
+when an acknowledgement is lost.
+
+Tests use the Svix endpoint example operation with `svix.ping`. The receiver
+should verify the signature and acknowledge the test payload `{"success":true}`
+with a 2xx response. BoxLite allows one test per organization every 10 seconds.
+Poll for `pending`, `success` or `failed` and inspect
+`httpStatus` and `durationMs` when available. BoxLite omits response bodies.
+Test IDs expire after five minutes and become invalid when the configuration changes.
 
 ### Get App Portal Access
 
@@ -74,8 +123,8 @@ to accept `write:webhooks` in key responses.
 POST /api/webhooks/organizations/{organizationId}/app-portal-access
 ```
 
-After checking [webhook management access](#webhook-management-access),
-the API returns two credentials. Keep both values private.
+This operation requires a system administrator API key.
+The API returns two credentials. Keep both values private.
 
 ```json
 {
@@ -83,10 +132,6 @@ the API returns two credentials. Keep both values private.
   "url": "https://app.svix.com/consumer/..."
 }
 ```
-
-Open `url` to manage endpoints and view delivery attempts in the Svix Consumer
-App Portal. The embedded Dashboard client uses `token` and the selected
-organization ID as the application UID.
 
 The API requests the [Svix capabilities](https://docs.svix.com/app-portal#app-portal-capabilities)
 `ViewBase`, `ManageEndpoint` and `CreateAttempts`. Svix sets the default
@@ -274,12 +319,10 @@ can produce `checkpoint_cancelled` before destruction begins.
 
 ### Testing
 
-Use the Svix Play webhook debugger during development:
-
-1. Set up a webhook endpoint pointing to your Svix Play URL
-2. Send test webhooks using the `/send` endpoint
-3. Check the Svix dashboard for delivery status
-4. Monitor delivery attempts through the API
+Use a development organization and a receiver you control. Save the receiver
+in Settings and select **Send test**. Verify the signature on the raw request
+body with the signing secret. Confirm that the reported HTTP status matches
+the receiver's response.
 
 ### Local Development
 

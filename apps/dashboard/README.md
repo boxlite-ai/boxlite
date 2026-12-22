@@ -384,10 +384,19 @@ For self-hosted deployments,
 [configure Svix on the API](../api/src/webhook/README.md#configuration)
 and reload the Dashboard.
 
-Under **Organization → Settings → Webhook**, select **Open Svix Portal** to
-manage endpoints and review delivery attempts for the selected organization.
-Each click requests a fresh single-use link and opens the portal in a new tab.
-If the session expires, open the portal again from Settings.
+Under **Organization → Settings → Webhook**, enter a public HTTPS callback URL
+and select **Save**. This single address receives Box and Volume events for the
+organization. To replace it, edit the URL and select **Save changes**. While
+sync is pending, the last confirmed address may still receive deliveries.
+
+Once the callback is active, choose **Show** to obtain the signing secret for
+your receiver. Store it securely. Select **Send test** to check a signed delivery.
+The result shows the HTTP response status and duration when available.
+To stop deliveries, choose **Remove callback** and confirm the removal.
+
+If existing subscriptions require review, contact support before editing them.
+See the [callback API](../api/src/webhook/README.md#organization-callback) for
+sync states and test limits.
 
 ## Managed checkpoints
 
@@ -974,8 +983,8 @@ permissions**. Other members start with **All available permissions**.
 Every preset excludes webhook management.
 
 Only owners can select **Adjust permissions → Webhooks → Manage webhooks**
-to grant `write:webhooks`. The key can manage endpoints and signing secrets,
-replay deliveries and subscribe to organization-wide Box and Volume events
+to grant `write:webhooks`. The key can manage the callback, reveal the signing secret,
+send tests and subscribe to organization-wide Box and Volume events
 even without `read:volumes`. To issue a dedicated webhook key, clear the other
 permissions. See [webhook management access](../api/src/webhook/README.md#webhook-management-access).
 

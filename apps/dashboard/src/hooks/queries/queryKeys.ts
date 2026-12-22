@@ -35,8 +35,9 @@ export const queryKeys = {
   },
   webhooks: {
     all: ['webhooks'] as const,
-    appPortalAccess: (organizationId: string) =>
-      [...queryKeys.webhooks.all, organizationId, 'app-portal-access'] as const,
+    callback: (organizationId: string) => [...queryKeys.webhooks.all, organizationId, 'callback'] as const,
+    test: (organizationId: string, testId: string) =>
+      [...queryKeys.webhooks.all, organizationId, 'test', testId] as const,
   },
   organization: {
     all: ['organization'] as const,

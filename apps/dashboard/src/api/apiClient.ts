@@ -883,23 +883,6 @@ export class ApiClient {
     return this._analyticsTelemetryApi
   }
 
-  public async webhookRequest(method: string, url: string, data?: any) {
-    // Use the existing axios instance that's already configured with interceptors
-    const axiosInstance = axios.create({
-      baseURL: this.config.basePath,
-      headers: {
-        ...activityHeaders,
-        Authorization: `Bearer ${this.config.accessToken}`,
-      },
-    })
-
-    return axiosInstance.request({
-      method,
-      url,
-      data,
-    })
-  }
-
   public get axiosInstance() {
     return this.http
   }

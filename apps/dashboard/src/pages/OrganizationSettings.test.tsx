@@ -26,7 +26,12 @@ const mocks = vi.hoisted(() => ({
     },
     organizationsApi: { listOrganizationInvitations: vi.fn(async () => ({ data: [] })) },
     webhooksApi: {
-      webhookControllerGetAppPortalAccess: vi.fn<(id: string) => Promise<{ data: { url: string } }>>(),
+      getWebhookCallback: vi.fn(),
+      saveWebhookCallback: vi.fn(),
+      testWebhookCallback: vi.fn(),
+      getWebhookCallbackTest: vi.fn(),
+      getWebhookSigningSecret: vi.fn(),
+      deleteWebhookCallback: vi.fn(),
     },
   },
   config: { billingApiUrl: '', webhooksEnabled: true as boolean | undefined },
@@ -96,7 +101,8 @@ describe('Organization settings', () => {
     mocks.api.getOrganizationReferralCount.mockReset().mockResolvedValue(0)
     mocks.api.billingApi.getOrganizationTag.mockReset().mockImplementation(async (id) => ambassador(id))
     mocks.api.billingApi.getOrganizationReferralCode.mockReset()
-    mocks.api.webhooksApi.webhookControllerGetAppPortalAccess.mockReset()
+    Object.values(mocks.api.webhooksApi).forEach((mock) => mock.mockReset())
+    mocks.api.webhooksApi.getWebhookCallback.mockResolvedValue({ data: { status: 'unconfigured', url: null } })
     queryClient = new QueryClient({ defaultOptions: { queries: { placeholderData: keepPreviousData } } })
   })
 
@@ -134,12 +140,18 @@ describe('Organization settings', () => {
     expect(document.querySelector('label[for="product-analytics"]')?.textContent).toBe('Usage analytics')
   })
 
-  it.each([false, undefined])('hides the portal when webhooksEnabled is %s', async (enabled) => {
+  it('offers an in-place callback editor without a portal link', async () => {
+    await renderPage('/dashboard/settings?tab=settings')
+    expect(document.body.textContent).not.toContain('Open Svix Portal')
+    await vi.waitFor(() => expect(document.querySelector('input[type="url"]')).not.toBeNull())
+  })
+
+  it.each([false, undefined])('hides callback settings when webhooksEnabled is %s', async (enabled) => {
     mocks.config.webhooksEnabled = enabled
     await renderPage('/dashboard/settings?tab=settings')
     expect(document.getElementById('privacy-preferences')).not.toBeNull()
     expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
-    expect(mocks.api.webhooksApi.webhookControllerGetAppPortalAccess).not.toHaveBeenCalled()
+    expect(mocks.api.webhooksApi.getWebhookCallback).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -152,106 +164,135 @@ describe('Organization settings', () => {
     await renderPage('/dashboard/settings?tab=settings')
     expect(document.getElementById('privacy-preferences')).not.toBeNull()
     expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
-    expect(mocks.api.webhooksApi.webhookControllerGetAppPortalAccess).not.toHaveBeenCalled()
+    expect(mocks.api.webhooksApi.getWebhookCallback).not.toHaveBeenCalled()
   })
 
-  it('lets an owner open a fresh Svix link below Privacy Preferences on each click', async () => {
-    const request = mocks.api.webhooksApi.webhookControllerGetAppPortalAccess
+  const webhook = mocks.api.webhooksApi
+  const initial = { status: 'active', url: 'https://hooks.example.com/first', revision: 1 }
+  function callbackButton(text: string) {
+    const button = Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-labelledby="webhook"] button')).find(
+      (b) => b.textContent === text,
+    )
+    if (!button) throw Error('Missing callback button ' + text)
+    return button
+  }
+  async function clickCallback(text: string) {
+    await act(async () => callbackButton(text).click())
+  }
+  async function editAddress(url: string) {
+    const input = document.querySelector<HTMLInputElement>('#webhook-url')
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    if (!input || !setValue) throw new Error('Missing callback URL input')
+    await act(async () => {
+      setValue.call(input, url)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  async function openCallbacks() {
+    await renderPage('/dashboard/settings?tab=settings')
+    await vi.waitFor(() => expect(document.querySelector('#webhook-url')).not.toBeNull())
+  }
+
+  it('saves and replaces a single callback and tests only the saved address', async () => {
     const open = vi.spyOn(window, 'open')
-    await renderPage('/dashboard/settings?tab=settings')
-    const section = document.getElementById('privacy-preferences')?.closest('section')?.nextElementSibling
-    expect(section?.querySelector('h2')?.textContent).toBe('Webhook')
-    const button = section?.querySelector('button')
-    expect(button?.textContent).toContain('Open Svix Portal')
-    expect(request).not.toHaveBeenCalled()
-
-    for (const key of ['first', 'second']) {
-      const url = 'https://app.svix.com/login#key=' + key
-      const tab = { location: { replace: vi.fn() }, close: vi.fn(), opener: window }
-      open.mockReturnValueOnce(tab as unknown as Window)
-      request.mockResolvedValueOnce({ data: { url } })
-      await act(async () => button?.click())
-      expect(request).toHaveBeenLastCalledWith('org-1')
-      expect(tab.opener).toBeNull()
-      expect(tab.location.replace).toHaveBeenCalledWith(url)
-      expect(tab.close).not.toHaveBeenCalled()
-    }
-    expect(request).toHaveBeenCalledTimes(2)
+    const next = 'https://hooks.example.com/replacement'
+    webhook.saveWebhookCallback
+      .mockResolvedValueOnce({ data: initial })
+      .mockResolvedValueOnce({ data: { ...initial, url: next, revision: 2 } })
+    webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'delivery', status: 'pending' } })
+    webhook.getWebhookCallbackTest.mockResolvedValue({ data: { status: 'success', httpStatus: 204, durationMs: 21 } })
+    await openCallbacks()
+    expect(callbackButton('Save').disabled).toBe(true)
+    await editAddress(initial.url)
+    await clickCallback('Save')
+    expect(webhook.saveWebhookCallback).toHaveBeenCalledWith('org-1', { url: initial.url })
+    await vi.waitFor(() => expect(callbackButton('Send test').disabled).toBe(false))
+    await editAddress(next)
+    expect(callbackButton('Send test').disabled).toBe(true)
+    await clickCallback('Save changes')
+    await vi.waitFor(() => expect(callbackButton('Send test').disabled).toBe(false))
+    expect(webhook.saveWebhookCallback).toHaveBeenLastCalledWith('org-1', { url: next })
+    expect(document.querySelectorAll('#webhook-url')).toHaveLength(1)
+    await clickCallback('Send test')
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Test delivered · HTTP 204 · 21 ms'))
+    expect(webhook.testWebhookCallback).toHaveBeenCalledWith('org-1')
+    expect(webhook.getWebhookCallbackTest).toHaveBeenCalledWith('org-1', 'delivery', undefined, expect.anything())
+    expect(open).not.toHaveBeenCalled()
   })
 
-  it('discards a pending portal link when the selected organization changes', async () => {
-    const tab = { location: { replace: vi.fn() }, close: vi.fn() }
-    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window)
-    const request = mocks.api.webhooksApi.webhookControllerGetAppPortalAccess
-    let finishRequest!: () => void
-    request.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finishRequest = () => resolve({ data: { url: 'https://app.svix.com/login#key=old' } })
-        }),
-    )
-    await renderPage('/dashboard/settings?tab=settings')
-    const button = document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')
-    await act(async () => button?.click())
-    expect(button?.disabled).toBe(true)
-    mocks.selection.selectedOrganization = { id: 'org-2', name: 'Research' }
-    await renderPage('/dashboard/settings?tab=settings')
-    expect(tab.close).toHaveBeenCalled()
-    await act(async () => finishRequest())
-    expect(tab.location.replace).not.toHaveBeenCalled()
-    request.mockResolvedValueOnce({ data: { url: 'https://app.svix.com/login#key=new' } })
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')?.click())
-    expect(request).toHaveBeenLastCalledWith('org-2')
-    expect(tab.location.replace).toHaveBeenCalledWith('https://app.svix.com/login#key=new')
+  it('reports an unsuccessful delivery even when the send request was accepted', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'test', status: 'pending' } })
+    webhook.getWebhookCallbackTest.mockResolvedValue({ data: { status: 'failed', httpStatus: 502 } })
+    await openCallbacks()
+    await clickCallback('Send test')
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Test delivery failed · HTTP 502'))
   })
 
-  it('closes the pending tab and removes the action if the owner loses access', async () => {
-    const tab = { close: vi.fn() }
-    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window)
-    mocks.api.webhooksApi.webhookControllerGetAppPortalAccess.mockRejectedValueOnce(
-      new BoxliteError('Forbidden', { statusCode: 403 }),
-    )
+  it('distinguishes a pending edit from the last confirmed address', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({
+      data: { ...initial, status: 'pending', appliedUrl: 'https://hooks.example.com/confirmed' },
+    })
+    await openCallbacks()
+    expect(document.body.textContent).toContain('Syncing callback')
+    expect(document.body.textContent).toContain('https://hooks.example.com/confirmed')
+    expect(document.body.textContent).not.toContain('Send test')
+    expect(callbackButton('Save changes').disabled).toBe(true)
+  })
+
+  it('allows retrying a failed save without editing the URL', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: { ...initial, status: 'failed' } })
+    webhook.saveWebhookCallback.mockResolvedValue({ data: initial })
+    await openCallbacks()
+    await clickCallback('Save changes')
+    await vi.waitFor(() => expect(callbackButton('Send test').disabled).toBe(false))
+    expect(webhook.saveWebhookCallback).toHaveBeenCalledWith('org-1', { url: initial.url })
+  })
+
+  it('reveals the signing secret only on demand and requires confirmation to remove', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.getWebhookSigningSecret.mockResolvedValue({ data: { key: 'whsec_test' } })
+    await openCallbacks()
+    expect(webhook.getWebhookSigningSecret).not.toHaveBeenCalled()
+    await clickCallback('Show')
+    expect(document.querySelector<HTMLInputElement>('[aria-label="Signing secret"]')?.value).toBe('whsec_test')
+    await clickCallback('Hide')
+    expect(document.querySelector('[aria-label="Signing secret"]')).toBeNull()
+    await clickCallback('Remove callback')
+    expect(webhook.deleteWebhookCallback).not.toHaveBeenCalled()
+    await clickCallback('Confirm removal')
+    expect(webhook.deleteWebhookCallback).toHaveBeenCalledWith('org-1')
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>('#webhook-url')?.value).toBe(''))
+  })
+
+  it('discards the previous secret and address when the selected organization changes', async () => {
+    webhook.getWebhookCallback.mockResolvedValueOnce({ data: initial })
+    webhook.getWebhookSigningSecret.mockResolvedValue({ data: { key: 'whsec_test' } })
+    await openCallbacks()
+    await clickCallback('Show')
+    mocks.selection.selectedOrganization = { id: 'org-2', name: 'Next' }
+    await openCallbacks()
+    expect(document.querySelector('[aria-label="Signing secret"]')).toBeNull()
+    expect(document.querySelector<HTMLInputElement>('#webhook-url')?.value).toBe('')
+  })
+
+  it('leaves conflicting subscriptions untouched', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: { status: 'conflict', url: null } })
     await renderPage('/dashboard/settings?tab=settings')
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')?.click())
-    expect(tab.close).toHaveBeenCalledOnce()
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain('no longer have access')
+    await vi.waitFor(() => expect(document.body.textContent).toContain('subscriptions need review'))
     expect(document.querySelector('[aria-labelledby="webhook"] button')).toBeNull()
   })
 
-  it('closes the blank tab and stops offering retries if webhooks were disabled after page load', async () => {
-    const tab = { close: vi.fn() }
-    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window)
-    mocks.api.webhooksApi.webhookControllerGetAppPortalAccess.mockRejectedValueOnce(
-      new BoxliteError('Unavailable', { statusCode: 503, code: 'webhooks_disabled' }),
-    )
-    await renderPage('/dashboard/settings?tab=settings')
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')?.click())
-    expect(tab.close).toHaveBeenCalledOnce()
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain('Webhooks are disabled')
+  it.each([
+    [403, 'forbidden', 'no longer have access'],
+    [503, 'webhooks_disabled', 'Webhooks are disabled'],
+  ] as const)('stops offering controls after access fails with %s', async (statusCode, code, message) => {
+    webhook.saveWebhookCallback.mockRejectedValue(new BoxliteError('Unavailable', { statusCode, code }))
+    await openCallbacks()
+    await editAddress(initial.url)
+    await clickCallback('Save')
+    await vi.waitFor(() => expect(document.body.textContent).toContain(message))
     expect(document.querySelector('[aria-labelledby="webhook"] button')).toBeNull()
-  })
-
-  it('keeps the portal action available after blocked pop-ups, request errors and invalid links', async () => {
-    const tab = { location: { replace: vi.fn() }, close: vi.fn() }
-    vi.spyOn(window, 'open')
-      .mockReturnValueOnce(null)
-      .mockReturnValue(tab as unknown as Window)
-    const request = mocks.api.webhooksApi.webhookControllerGetAppPortalAccess
-    request
-      .mockRejectedValueOnce(new BoxliteError('Unavailable', { statusCode: 503 }))
-      // eslint-disable-next-line no-script-url -- Verify the portal rejects a script URL before navigating the tab.
-      .mockResolvedValueOnce({ data: { url: 'javascript:void(0)' } })
-    await renderPage('/dashboard/settings?tab=settings')
-    const button = document.querySelector<HTMLButtonElement>('[aria-labelledby="webhook"] button')
-    await act(async () => button?.click())
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain('pop-ups')
-    expect(request).not.toHaveBeenCalled()
-    await act(async () => button?.click())
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain('Could not open')
-    await act(async () => button?.click())
-    expect(tab.close).toHaveBeenCalledTimes(2)
-    expect(tab.location.replace).not.toHaveBeenCalled()
-    expect(button?.disabled).toBe(false)
   })
 
   it('opens General with metadata and loads members only after choosing Members', async () => {
