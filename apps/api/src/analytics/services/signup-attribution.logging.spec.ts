@@ -9,6 +9,7 @@ import type { TypedConfigService } from '../../config/typed-config.service'
 import { signupAttributionEvent } from '../signup-attribution-log'
 import { AnalyticsConsentService } from './analytics-consent.service'
 import { AnalyticsService } from './analytics.service'
+import { readPostHogRequest } from '../../../test/posthog-request'
 
 function consentWithLookup(status: string, lookup: (id: string) => Promise<string>) {
   const query = async (_sql: string, [id]: string[]) => [{ value: await lookup(id) }]
@@ -43,7 +44,7 @@ describe('Signup attribution logging', () => {
     expect(onSkip.mock.calls).toEqual([[reason]])
   })
 
-  it('logs signup attempts before the response and acknowledges only the matching 2xx', async () => {
+  it('logs signup attempts before the response and acknowledges only accepted events', async () => {
     const context = new AsyncLocalStorage<string>()
     const logged: Array<{ scope?: string; fields: object }> = []
     const warnings: Array<{ scope?: string; message: unknown }> = []
@@ -63,21 +64,21 @@ describe('Signup attribution logging', () => {
       warnings.push({ scope, message })
       if (scope === 'rejected') observeRejection()
     })
-    const server = createServer((request, response) => {
-      const chunks: Buffer[] = []
-      request.on('data', (chunk: Buffer) => chunks.push(chunk))
-      request.on('end', () => {
-        const [event] = JSON.parse(Buffer.concat(chunks).toString()).batch
-        requests.push(event)
-        if (event.distinct_id === 'accepted') {
-          heldResponse = response
-          observeHeld()
-        } else if (event.distinct_id === 'disconnected') {
-          request.socket.destroy()
-        } else {
-          response.writeHead(event.distinct_id === 'rejected' ? 429 : 200).end('{"status":1}')
-        }
-      })
+    const server = createServer(async (request, response) => {
+      const [event] = (await readPostHogRequest(request)).batch
+      requests.push(event)
+      if (event.distinct_id === 'accepted') {
+        heldResponse = response
+        observeHeld()
+      } else if (event.distinct_id === 'disconnected') {
+        request.socket.destroy()
+      } else if (event.distinct_id === 'dropped') {
+        response.writeHead(200).end(JSON.stringify({ results: { [event.uuid]: { result: 'drop', details: 'quota' } } }))
+      } else if (event.distinct_id === 'malformed') {
+        response.writeHead(200).end('not JSON')
+      } else {
+        response.writeHead(event.distinct_id === 'rejected' ? 429 : 200).end('{"results":{}}')
+      }
     })
 
     let analytics: AnalyticsService | undefined
@@ -114,6 +115,8 @@ describe('Signup attribution logging', () => {
       await held
       capture('rejected')
       capture('disconnected')
+      capture('dropped')
+      capture('malformed')
       capture('other', 'user.login')
       capture('denied')
       capture('lookup-failed')
@@ -130,12 +133,14 @@ describe('Signup attribution logging', () => {
       const fields = { 'event.name': 'signup.attribution' }
       const sending = { ...fields, outcome: 'sending' }
       expect(outcomes('accepted')).toEqual([sending])
-      heldResponse!.writeHead(202).end('{"status":1}')
+      heldResponse!.writeHead(202).end('{"results":{}}')
       await shutdown
 
       expect(requests.map((request) => request.distinct_id).sort()).toEqual([
         'accepted',
         'disconnected',
+        'dropped',
+        'malformed',
         'other',
         'rejected',
       ])
@@ -147,6 +152,8 @@ describe('Signup attribution logging', () => {
       expect(outcomes('accepted')).toEqual([sending, { ...fields, outcome: 'delivered', http_status: 202 }])
       expect(outcomes('rejected')).toEqual([sending])
       expect(outcomes('disconnected')).toEqual([sending])
+      expect(outcomes('dropped')).toEqual([sending])
+      expect(outcomes('malformed')).toEqual([sending])
       expect(outcomes('other')).toEqual([])
       expect(outcomes('lookup-failed')).toEqual([])
       for (const [scope, reason] of [
@@ -157,11 +164,13 @@ describe('Signup attribution logging', () => {
       ]) {
         expect(outcomes(scope)).toEqual([{ ...fields, outcome: 'skipped', reason }])
       }
-      expect(warnings).toHaveLength(3)
+      expect(warnings).toHaveLength(5)
       expect(warnings).toEqual(
         expect.arrayContaining([
           { scope: 'rejected', message: 'PostHog analytics delivery failed' },
           { scope: 'disconnected', message: 'PostHog analytics delivery failed' },
+          { scope: 'dropped', message: 'PostHog analytics delivery failed' },
+          { scope: 'malformed', message: 'PostHog analytics delivery failed' },
           { scope: 'lookup-failed', message: 'PostHog analytics capture failed' },
         ]),
       )

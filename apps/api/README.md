@@ -7,7 +7,7 @@ for its interfaces.
 
 ## Development runtime
 
-API development and tests require Node.js 22.14+ within the 22.x line, or 24.10+,
+API development and tests require Node.js 22.22+ within the 22.x line, or 24.10+,
 as declared in [`../package.json`](../package.json). The database must be PostgreSQL
 16 or later; startup reads `server_version_num` and refuses to serve on an older server.
 Use Node.js 24 locally to match the production image:
@@ -18,7 +18,7 @@ nvm use 24
 corepack enable
 ```
 
-The disposable-email dependency requires this runtime range. The Jest adapter uses
+The PostHog SDK sets the Node.js 22 minimum. The Jest adapter for disposable email uses
 Node's native loader to exercise the published ESM package and its bundled domain list.
 The API test configuration repeats the shared CI Listener aliases alongside that
 dependency's type mapping because TypeScript replaces inherited `paths` as a whole.
@@ -1836,6 +1836,10 @@ The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_EN
 Cloud deployments set `POSTHOG_ENVIRONMENT` to the deployed stage name on both AWS and GCP.
 Without the key or host, analytics is disabled while business operations and operational logs continue.
 
+The API sends eligible events to `POST /i/v1/analytics/events` on the regional ingestion host.
+For a custom `POSTHOG_HOST`, the proxy must preserve the compressed body, project token in `Authorization`, `PostHog-*` headers and per-event results.
+Business events without a user ID set `options.process_person_profile` to `false` to avoid creating a person for a system actor.
+
 Product analytics is on by default; a saved "off" withdraws it.
 An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
 
@@ -1928,6 +1932,13 @@ The Console must call it on its own origin. The public API host prefixes every p
 
 The proxy needs no credentials. Browsers whose account saved "off" opt out before sending.
 
+Both this proxy and the recordings relay forward `v=4` for typed flag values and `v=2` for older clients.
+They discard unknown flag versions.
+
+Before deploying the Console, verify that every serving API forwards both versions on `/ingest/flags/` and `/api/analytics/organizations/<id>/posthog/flags/`.
+Rolling back the Console leaves the loaded SDK running in open tabs.
+Keep both flag routes on APIs that forward v4 until those tabs reload the reverted Console or close.
+
 It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation. It returns PostHog's status and `Retry-After`, so posthog-js backs off when rate-limited.
 
 ### Console recordings relay
@@ -2001,6 +2012,8 @@ Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy 
 4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
 5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
 
+During rollback, keep [both flag routes](#first-party-posthog-proxy) compatible with open Console tabs.
+
 #### Relay traffic
 
 The authenticated `e/` route requires `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing that route in older tabs.
@@ -2043,8 +2056,11 @@ Authorization first Dispatch reads permission → send starts → API saves refu
 Filter the API's info logs by `event.name = signup.attribution`. The `received` outcome lists the
 validated source and source type, plus medium and campaign when present. The API emits it after a successful claim and before delivery.
 
-The `skipped` outcome includes a `reason`, `sending` marks the HTTP request start, and `delivered`
-includes the observed PostHog 2xx `http_status`. Visibility in PostHog queries depends on subsequent ingestion.
+The `skipped` outcome includes a `reason` and `sending` marks the HTTP request start.
+The API logs `delivered` with the 2xx `http_status` only after the SDK processes the response successfully.
+A dropped event or unreadable result produces a warning even on HTTP 200.
+
+Query visibility depends on subsequent ingestion.
 
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
 

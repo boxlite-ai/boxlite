@@ -28,7 +28,7 @@ describe('PostHog business events', () => {
   let module: TestingModule
   const config: Record<string, string> = {
     'posthog.apiKey': 'phc_test',
-    'posthog.host': 'https://posthog.test',
+    'posthog.host': 'https://us.posthog.com',
     'posthog.environment': 'test',
   }
   beforeEach(async () => {
@@ -66,6 +66,7 @@ describe('PostHog business events', () => {
       expect.objectContaining({
         event: 'box.create',
         distinctId: 'user-1',
+        options: { process_person_profile: true },
         groups: { organization: 'org-1' },
         timestamp: expect.any(Date),
         properties: expect.objectContaining({
@@ -81,6 +82,10 @@ describe('PostHog business events', () => {
       }),
     )
     expect(ConsentBoundPostHog).toHaveBeenCalledTimes(1)
+    expect(ConsentBoundPostHog).toHaveBeenCalledWith(
+      'phc_test',
+      expect.objectContaining({ host: 'https://us.i.posthog.com', requestTimeout: 1200, fetchRetryCount: 0 }),
+    )
   })
   it('captures classified failures without leaking the business exception', async () => {
     const failure = new Error('secret database failure')
@@ -101,11 +106,11 @@ describe('PostHog business events', () => {
     expect(mockCapture).toHaveBeenCalledWith(
       expect.objectContaining({
         distinctId: 'platform:box-1',
+        options: { process_person_profile: false },
         properties: expect.objectContaining({
           'event.outcome': 'exception',
           'exception.type': 'runner_failed',
           'actor.kind': 'platform',
-          $process_person_profile: false,
         }),
       }),
     )
@@ -117,7 +122,7 @@ describe('PostHog business events', () => {
     expect(mockCapture).toHaveBeenCalledWith(
       expect.objectContaining({
         distinctId: 'anonymous:box-1',
-        properties: expect.objectContaining({ $process_person_profile: false }),
+        options: { process_person_profile: false },
       }),
     )
     expect(mockCapture.mock.calls[0][0].properties).not.toHaveProperty('user.id')
@@ -177,11 +182,11 @@ describe('PostHog business events', () => {
       expect.objectContaining({
         event: name,
         distinctId,
+        options: { process_person_profile: profile },
         timestamp: expect.any(Date),
         properties: expect.objectContaining({
           activity_schema: '1',
           environment: 'test',
-          $process_person_profile: profile,
         }),
       }),
     )

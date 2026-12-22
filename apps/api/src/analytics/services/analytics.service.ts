@@ -23,6 +23,7 @@ import { OrganizationEvents } from '../../organization/constants/organization-ev
 import { TypedConfigService } from '../../config/typed-config.service'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 import { logSignupAttributionSkip, signupAttributionEvent } from '../signup-attribution-log'
+import { posthogUpstream } from '../posthog-upstream'
 
 @Injectable()
 export class AnalyticsService implements OnApplicationShutdown {
@@ -41,11 +42,12 @@ export class AnalyticsService implements OnApplicationShutdown {
     private readonly configService: TypedConfigService,
     private readonly consent: AnalyticsConsentService,
   ) {
-    if (!this.configService.get('posthog.apiKey') || !this.configService.get('posthog.host')) return
+    const apiKey = this.configService.get('posthog.apiKey')
+    const host = this.configService.get('posthog.host')
+    if (!apiKey || !host) return
 
-    // Initialize PostHog client
-    this.posthog = new ConsentBoundPostHog(this.configService.get('posthog.apiKey'), {
-      host: this.configService.get('posthog.host'),
+    this.posthog = new ConsentBoundPostHog(apiKey, {
+      host: posthogUpstream(host, 'api'),
       requestTimeout: 1200,
       fetchRetryCount: 0,
     })
@@ -64,12 +66,12 @@ export class AnalyticsService implements OnApplicationShutdown {
           distinctId: userId || `${attributes['actor.kind'] || 'anonymous'}:${attributes['correlation.id']}`,
           timestamp: new Date(attributes['event.timestamp']),
           groups: organizationId ? { organization: organizationId } : undefined,
+          options: { process_person_profile: !!userId },
           properties: {
             ...attributes,
             ...(attributes['event.name'].startsWith('cloud.')
               ? { cloud_metrics_schema: '1' }
               : { activity_schema: '1' }),
-            $process_person_profile: !!userId,
           },
         },
         {

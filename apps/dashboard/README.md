@@ -95,6 +95,9 @@ At 320px, it checks both Audit views, Applet details, provider sign-in, billing 
 Check the public frame before access, then verify the selected tabs, keyboard scrolling and action names against the rendered page.
 [Dashboard Tests](../../.github/workflows/README.md#dashboard-browser-checks) also enforces Lighthouse budgets.
 
+The Linux runner provides 64 MiB of shared memory at `/dev/shm`.
+Lighthouse launches Chrome with `--disable-dev-shm-usage` to use temporary files for shared memory on Linux.
+
 Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
 
 These lab checks use a returning mock user. They cannot establish live authentication, API latency or complete accessibility.
@@ -326,6 +329,10 @@ Server events use the same OIDC subject as their distinct ID, so they join that 
 For identity, `before_send` passes only `$identify`, `$create_alias` and `$groupidentify`. They keep route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
 
 Requests go through the first-party `/ingest` on the Console's own origin (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
+
+When upgrading posthog-js, check that both proxies preserve the SDK's `/flags/?v=4` requests.
+The [delivery test](src/lib/tests/posthog-delivery.test.tsx) intercepts real SDK requests for identity, redacted errors and opt-out.
+It checks that only the organization relay receives the member's bearer token.
 
 The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
