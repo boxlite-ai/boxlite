@@ -937,13 +937,15 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 		ids = append(ids, candidate.ID)
 	}
 	for _, id := range ids {
-		// Only the public target may be resolved by name. A stale native ID can be reused as an alias.
-		info, lookupErr := c.runtime.GetInfo(ctx, id)
-		if lookupErr != nil && !boxlite.IsNotFound(lookupErr) {
-			return lookupErr
-		}
-		if id != boxId && (info == nil || info.ID != id) {
-			continue
+		if id != boxId {
+			// A stale native ID can resolve to another Box's name.
+			info, lookupErr := c.runtime.GetInfo(ctx, id)
+			if lookupErr != nil && !boxlite.IsNotFound(lookupErr) {
+				return lookupErr
+			}
+			if info == nil || info.ID != id {
+				continue
+			}
 		}
 		if err := c.runtime.ForceRemove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
 			return err

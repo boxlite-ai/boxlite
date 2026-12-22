@@ -206,6 +206,23 @@ func TestCheckpointClientRestorePropagatesInvalidAdmission(t *testing.T) {
 	}
 }
 
+func TestCheckpointDestroyWithoutHistorySkipsLookup(t *testing.T) {
+	useVolumeMountBasePath(t, t.TempDir())
+	var deletes atomic.Int32
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != "/v1/boxes/public" || r.URL.Query().Get("force") != "true" {
+			t.Errorf("unexpected runtime request: %s %s", r.Method, r.URL)
+			http.Error(w, "lookup unavailable", http.StatusConflict)
+			return
+		}
+		deletes.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	if err := client.Destroy(t.Context(), "public"); err != nil || deletes.Load() != 1 {
+		t.Fatalf("Destroy returned %v, got %d forced deletes, want one", err, deletes.Load())
+	}
+}
+
 func TestCheckpointClientLifecycleUsesNativeRESTUnderTargetLease(t *testing.T) {
 	for _, action := range []string{"start", "stop", "export"} {
 		for _, scenario := range []string{"success", "lookup-error", "native-error"} {

@@ -1548,8 +1548,10 @@ For a target with restore history, both create and import commit a
 replacement key derived from the superseded restore in the same SQLite
 write as the native ID. If Runner misses the reply, retry or deletion
 verifies that key before publishing or removing the exact ID. A competing
-same-name Box cannot satisfy a replacement create. Targets without restore
-history keep their ordinary create-by-name behavior.
+same-name Box cannot satisfy a replacement create. For a Box without restore
+history, Runner creates and deletes by public name. Deletion calls
+`ForceRemove` directly. For recorded native IDs, Runner first verifies the
+exact ID so a different Box using a stale ID as its name survives.
 
 Publication failure retains the old Box. Cleanup retries remove the
 predecessor without another download or import. Accepted work keeps
