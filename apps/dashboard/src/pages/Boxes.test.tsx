@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { act, type ReactNode } from 'react'
+import { act, useReducer, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import Boxes from './Boxes'
 import type { BoxQueryParams } from '@/hooks/useBoxes'
@@ -16,6 +17,9 @@ const navigate = vi.hoisted(() => vi.fn())
 const state = vi.hoisted(() => ({
   items: [] as Array<Record<string, unknown>> | undefined,
   total: 0,
+  pages: 1,
+  pendingPage: 0,
+  orgId: 'org-1',
   role: 'owner',
   canManage: true,
   // The first render, before the list query has answered.
@@ -35,6 +39,7 @@ const state = vi.hoisted(() => ({
 
 const mocks = vi.hoisted(() => ({
   useBoxes: vi.fn(),
+  url: vi.fn(),
   refetch: vi.fn(),
   setQueryData: vi.fn(),
   invalidateQueries: vi.fn(),
@@ -51,6 +56,9 @@ vi.mock('@/components/OnboardingGuideDialog', () => ({
 }))
 vi.mock('@/components/Box/CreateBoxDialog', () => ({
   CreateBoxDialog: () => <div data-testid="create-box-dialog" />,
+}))
+vi.mock('@/components/boxes/BoxTerminal', () => ({
+  BoxTerminal: ({ boxId }: { boxId: string }) => <div aria-label="Box terminal">{boxId}</div>,
 }))
 
 // Row actions live behind a Radix dropdown. Render its items inline so a test
@@ -84,7 +92,7 @@ vi.mock('@/components/ui/dropdown-menu', () => {
 vi.mock('@/hooks/useRegions', () => ({ useRegions: () => ({ getRegionName: () => 'US West' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
-    selectedOrganization: { id: 'org-1' },
+    selectedOrganization: { id: state.orgId },
     authenticatedUserOrganizationMember: { role: state.role },
     authenticatedUserHasPermission: () => state.canManage,
   }),
@@ -99,10 +107,10 @@ vi.mock('@/hooks/useBoxes', async (importOriginal) => ({
         : {
             items: state.items,
             total: params.filters?.idOrName && state.filteredTotal !== undefined ? state.filteredTotal : state.total,
-            totalPages: 1,
+            totalPages: state.pages,
           },
       isLoading: false,
-      isPlaceholderData: state.placeholder,
+      isPlaceholderData: state.placeholder || params.page === state.pendingPage,
       error: state.requestError,
       refetch: mocks.refetch,
       isFetching: false,
@@ -197,6 +205,9 @@ describe('Boxes page, empty account', () => {
   beforeEach(() => {
     state.items = []
     state.total = 0
+    state.pages = 1
+    state.pendingPage = 0
+    state.orgId = 'org-1'
     state.role = OrganizationUserRoleEnum.OWNER
     state.canManage = true
     state.requestError = undefined
@@ -243,12 +254,28 @@ describe('Boxes page, empty account', () => {
     expect(mocks.refetch).toHaveBeenCalledTimes(1)
   })
 
-  function render() {
+  let refreshQuery: () => void
+
+  function QueryResult() {
+    const [, refresh] = useReducer((revision: number) => revision + 1, 0)
+    refreshQuery = refresh
+    return <Boxes />
+  }
+
+  function rerender() {
+    act(() => refreshQuery())
+  }
+
+  function render(params = '') {
     const host = document.createElement('div')
     document.body.appendChild(host)
+    root = createRoot(host)
     act(() => {
-      root = createRoot(host)
-      root.render(<Boxes />)
+      root?.render(
+        <NuqsTestingAdapter searchParams={params} onUrlUpdate={mocks.url} hasMemory>
+          <QueryResult />
+        </NuqsTestingAdapter>,
+      )
     })
   }
 
@@ -303,6 +330,125 @@ describe('Boxes page, empty account', () => {
     if (method === 'typing') search('')
     else act(() => required(document.querySelector<HTMLButtonElement>('[aria-label="Clear search"]'), 'clear').click())
     expectCreation('active')
+  })
+
+  const running = { id: 'first', name: 'web-api', state: 'started', cpu: 2, memory: 4 }
+  const other = { ...running, id: 'second', name: 'web-worker', cpu: 1 }
+
+  it('keeps one terminal across a failed search and retry, then drops it on a confirmed removal', async () => {
+    state.items = [running]
+    state.total = 1
+    render()
+    await act(async () => required(buttonWith('Terminal'), 'terminal').click())
+    const terminal = () => document.querySelector('[aria-label="Box terminal"]')
+    const session = required(terminal(), 'session')
+    state.placeholder = true
+    search('web')
+    expect(terminal()).toBe(session)
+    state.placeholder = false
+    state.pending = true
+    state.requestError = new Error('unavailable')
+    rerender()
+    expect(terminal()).toBe(session)
+    expect(document.querySelector('tr.cursor-pointer')).toBeNull()
+    act(() => required(buttonWith('Retry'), 'retry').click())
+    expect(mocks.refetch).toHaveBeenCalledOnce()
+    state.requestError = undefined
+    rerender()
+    expect(terminal()).toBe(session)
+    state.pending = false
+    rerender()
+    expect(terminal()).toBe(session)
+    state.items = [other]
+    rerender()
+    expect(terminal()).toBeNull()
+  })
+
+  it('does not carry the inspector into another organization on error', () => {
+    state.items = [running]
+    state.total = 1
+    render()
+    expect(document.querySelector('aside h2')?.textContent).toBe('web-api')
+    state.orgId = 'org-2'
+    state.pending = true
+    state.requestError = new Error('unavailable')
+    rerender()
+    expect(document.querySelector('aside')).toBeNull()
+    expect(document.body.textContent).not.toContain('web-api')
+  })
+
+  it.each(['panel', 'filter'])('restores lost focus without stealing it when focus was in the %s', (target) => {
+    state.items = [running]
+    state.total = 1
+    render('?status=started')
+    const stop = required(
+      document.querySelector<HTMLButtonElement>('aside .box-panel-actions button:last-child'),
+      'Stop',
+    )
+    const filter = required(document.querySelector<HTMLButtonElement>('[aria-label="Filter by status"]'), 'filter')
+    const input = required(document.querySelector('header input'), 'search')
+    expect(stop.textContent).toContain('Stop')
+    const focused = target === 'panel' ? stop : filter
+    focused.focus()
+    expect(document.activeElement).toBe(focused)
+    state.items = []
+    state.total = 0
+    rerender()
+    expect(document.querySelector('aside')).toBeNull()
+    expect(document.activeElement).toBe(target === 'panel' ? input : filter)
+  })
+
+  it('waits for the previous page to load when the last page empties', () => {
+    state.items = [running]
+    state.total = 51
+    state.pages = 3
+    render()
+    act(() => required(document.querySelector<HTMLButtonElement>('[aria-label="Last"]'), 'last page').click())
+    expect(mocks.useBoxes.mock.lastCall?.[1].page).toBe(3)
+    state.items = []
+    state.total = 50
+    state.pages = 2
+    state.pendingPage = 2
+    rerender()
+    expect(mocks.useBoxes.mock.lastCall?.[1].page).toBe(2)
+    state.items = [other]
+    state.pendingPage = 0
+    rerender()
+    expect(mocks.useBoxes.mock.lastCall?.[1].page).toBe(2)
+  })
+
+  it('restores a shared URL and resets the page on search without dropping other parameters', async () => {
+    state.items = [running, other]
+    state.total = 32
+    state.pages = 4
+    render('?preview=fleet&q=web&status=started,creating&sort=name&order=asc&page=3&pageSize=10&box=second')
+    expect(mocks.useBoxes.mock.lastCall?.[1]).toEqual({
+      page: 3,
+      pageSize: 10,
+      filters: { idOrName: 'web', states: ['started', 'creating', 'starting', 'restoring'] },
+      sorting: { field: 'name', direction: 'asc' },
+    })
+    expect(document.querySelector('aside h2')?.textContent).toBe('web-worker')
+    search('web-')
+    expect(mocks.useBoxes.mock.lastCall?.[1].page).toBe(1)
+    await act(async () => vi.waitFor(() => expect(mocks.url).toHaveBeenCalled()))
+    const { searchParams, options } = mocks.url.mock.calls[mocks.url.mock.calls.length - 1][0]
+    expect(options.history).toBe('replace')
+    expect(Object.fromEntries(searchParams)).toMatchObject({ preview: 'fleet', q: 'web-', box: 'second' })
+    expect(searchParams.has('page')).toBe(false)
+  })
+
+  it('uses safe defaults for invalid URL fields and never substitutes another Box for a missing ID', () => {
+    state.items = [running]
+    state.total = 1
+    render('?page=-2&pageSize=5&status=bogus&sort=unknown&order=up&box=absent')
+    expect(mocks.useBoxes.mock.lastCall?.[1]).toEqual({
+      page: 1,
+      pageSize: 25,
+      filters: {},
+      sorting: { field: 'updatedAt', direction: 'desc' },
+    })
+    expect(document.querySelector('aside')).toBeNull()
   })
 
   it.each([1, 9, 10, 100])('loads only the onboarding count for %i Boxes and keeps idle search clear', (count) => {
@@ -388,7 +534,7 @@ describe('Boxes page, empty account', () => {
     expect(document.querySelector('.resource-filter')?.textContent).toBe('—')
     state.placeholder = false
     state.total = 3
-    act(() => root?.render(<Boxes />))
+    rerender()
     expect(document.querySelector('.resource-filter')?.textContent).toBe('3')
   })
 
@@ -469,13 +615,13 @@ describe('Boxes page, empty account', () => {
     expect(next.disabled).toBe(true)
     expect(document.querySelector('aside h2')?.textContent).toBe('two')
     state.items = [{ ...b, state: 'error', errorReason: 'Disk full' }, a]
-    act(() => root?.render(<Boxes />))
+    rerender()
     expect(document.querySelector('aside')?.textContent).toContain('Disk full')
     state.items = [a]
-    act(() => root?.render(<Boxes />))
+    rerender()
     expect(document.querySelector('aside')).toBeNull()
     state.items = [a, b]
-    act(() => root?.render(<Boxes />))
+    rerender()
     expect(document.querySelector('aside')).toBeNull()
   })
 
@@ -506,7 +652,7 @@ describe('Boxes page, empty account', () => {
     act(() => required(buttonWith('CPU'), 'reverse CPU').click())
     expect(document.querySelector('tbody a')?.textContent).toBe('large')
     state.total = 80
-    act(() => root?.render(<Boxes />))
+    rerender()
     expect(buttonWith('CPU')).toBeUndefined()
   })
 

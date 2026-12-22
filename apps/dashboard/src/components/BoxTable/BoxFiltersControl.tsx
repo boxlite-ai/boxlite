@@ -5,21 +5,11 @@
 
 import { useContext, useEffect, useRef } from 'react'
 import { BoxSearchShortcut } from '@/contexts/BoxSearchShortcut'
-import { ListBoxesPaginatedStatesEnum as State } from '@boxlite-ai/api-client'
+import { statuses } from './statuses'
 import { ListFilter, X, Check } from '@/components/ui/icon'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ResourceFilter, StatusIndicator } from '@/components/ResourceLayout'
 import type { BoxFilters } from '@/hooks/useBoxes'
-
-const statuses = [
-  { label: 'Running', states: [State.STARTED], color: 'success' },
-  { label: 'Stopped', states: [State.STOPPED], color: 'muted-foreground' },
-  { label: 'Error', states: [State.ERROR], color: 'destructive' },
-  { label: 'Starting', states: [State.CREATING, State.STARTING, State.RESTORING], color: 'warning' },
-  { label: 'Stopping', states: [State.STOPPING], color: 'warning' },
-  { label: 'Resizing', states: [State.RESIZING], color: 'warning' },
-  { label: 'Deleting', states: [State.DESTROYING], color: 'warning' },
-]
 
 export function BoxFiltersControl({
   filters,
@@ -35,7 +25,7 @@ export function BoxFiltersControl({
   const selected = statuses.filter((option) => filters.states?.includes(option.states[0]))
   function toggle(option: (typeof statuses)[number]) {
     const next = selected.includes(option) ? selected.filter((item) => item !== option) : [...selected, option]
-    onChange({ ...filters, states: next.length ? next.flatMap((item) => item.states) : undefined })
+    onChange({ ...filters, states: next.flatMap((item) => item.states) })
   }
   useEffect(() => {
     if (!shortcutEnabled) return

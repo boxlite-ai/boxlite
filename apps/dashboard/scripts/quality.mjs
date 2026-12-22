@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { auditDevice, fleetUrl } from './lighthouse.mjs'
+import { checkPanelRetry } from './tests/box-retry.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../../dist/dashboard-quality/', import.meta.url))
@@ -317,10 +318,27 @@ async function checkView(browser, width, theme) {
     assert.equal(await table.locator('tbody tr').count(), 4)
     assert.equal(await panel.count(), 0)
     assert.ok(await fits(), name + ' filtered results overflow')
+    await table.getByRole('link', { name: 'worker-1', exact: true }).click()
+    await page.waitForURL((url) => url.searchParams.get('box') === 'mock-fleet-1')
+    await page.reload()
+    await panel.getByRole('heading', { name: 'worker-1' }).waitFor()
+    assert.equal(await search.inputValue(), 'work')
+    assert.equal(await page.locator('.boxes-table tbody tr').count(), 4)
+    await panel.getByRole('button', { name: 'Next Box' }).click()
+    await panel.getByRole('heading', { name: 'worker-2' }).waitFor()
+    await page.waitForURL((url) => url.searchParams.get('box') === 'mock-fleet-2')
+    await panel.getByRole('button', { name: 'Terminal', exact: true }).click()
+    await terminal.waitFor()
+    await page.goBack()
+    await panel.getByRole('heading', { name: 'worker-1' }).waitFor()
+    assert.equal(await terminal.count(), 0)
+    await panel.getByRole('button', { name: 'Close details' }).click()
+    await table.waitFor()
     await search.fill('absent-box')
     await page.getByRole('heading', { name: 'No matching Boxes' }).waitFor()
     await page.getByRole('button', { name: 'Clear filter' }).click()
     await page.getByText('web-api', { exact: true }).filter({ visible: true }).first().waitFor()
+    if (theme === 'light') await checkPanelRetry(page, width)
   } catch (error) {
     await page.screenshot({ path: join(output, name + '-failure.png') })
     throw error
