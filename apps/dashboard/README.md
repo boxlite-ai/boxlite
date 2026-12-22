@@ -414,8 +414,9 @@ sync is pending, the last confirmed address may still receive deliveries.
 Once the callback is active, choose **Show** to obtain the signing secret for
 your receiver. Store it securely. Select **Send test** to check a signed delivery.
 The result shows the HTTP response status and duration when available.
-The Dashboard retries temporary errors while checking delivery. **Check again**
-looks up the same test without sending another request to your callback.
+The Dashboard waits 1.5 seconds before checking delivery. It continues checking
+pending results and retrying HTTP 503 responses for up to 30 seconds.
+**Check again** looks up the same test without sending another callback.
 Results are available for five minutes or until you change the callback.
 To stop deliveries, choose **Remove callback** and confirm the removal.
 

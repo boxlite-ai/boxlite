@@ -44,7 +44,6 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
   let sensitive: string[]
   let failure: number
   let attempt: MessageStatus | undefined
-  let recentAttempts: object[] | undefined
   const calls: { route: string; body: unknown; query: URLSearchParams; key?: string }[] = []
   const server = createServer(async (req, res) => {
     let raw = ''
@@ -78,9 +77,6 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
         return reply({ key: 'whsec_test' })
       case 'POST /endpoint/ep_1/send-example':
         return reply({ id: 'msg_test', eventType: body.eventType }, 202)
-      case 'GET /attempt/endpoint/ep_1':
-        if (!recentAttempts) return reply({ detail: 'private upstream detail' }, 429)
-        return reply({ done: true, data: recentAttempts })
       case 'GET /attempt/msg/msg_test':
         if (failure) return reply({ detail: 'private upstream detail' }, failure)
         return reply({
@@ -140,7 +136,6 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
     sensitive = []
     failure = 0
     attempt = undefined
-    recentAttempts = undefined
     calls.length = 0
     org = { id: randomUUID(), name: 'Test' } as Organization
     await db.query('DELETE FROM organization')
@@ -237,49 +232,28 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
     await expect(result()).rejects.toMatchObject({ status: 404 })
   })
 
-  it.each([404, 503])('confirms the exact delivery when message lookup consistently returns HTTP %i', async (code) => {
-    await service.save(org, first)
-    const test = await service.test(org)
-    failure = code
-    const delivered = {
-      endpointId: 'ep_1',
-      msgId: 'msg_test',
-      url: first,
-      status: MessageStatus.Success,
-      responseStatusCode: 204,
-      responseDurationMs: 20,
-      response: 'private response',
-    }
-    recentAttempts = [
-      { ...delivered, msgId: 'msg_previous' },
-      { ...delivered, endpointId: 'ep_other' },
-    ]
-    const result = () => service.result(org.id, test.testId)
-    await expect(result()).resolves.toEqual(test)
-    recentAttempts.push(delivered)
-    await expect(result()).resolves.toEqual({ ...test, status: 'success', httpStatus: 204, durationMs: 20 })
-    expect(calls.at(-1)?.query.get('event_types')).toBe('svix.ping')
-    expect(calls.at(-1)?.query.get('with_content')).toBe('false')
-    expect(calls.filter((c) => c.route.endsWith('/send-example'))).toHaveLength(1)
-    delivered.url = second
-    await expect(result()).rejects.toMatchObject({ status: 404 })
-  })
-
-  it.each([401, 403, 429, 422])('diagnoses HTTP %i safely when no lookup succeeds', async (code) => {
-    await service.save(org, first)
-    const test = await service.test(org)
-    failure = code
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
-    try {
-      await expect(service.result(org.id, test.testId)).rejects.toMatchObject({ status: 503 })
-      expect(calls.some((c) => c.route.startsWith('GET /attempt/endpoint/'))).toBe(code === 422)
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`HTTP ${code}`))
-      if (code === 422) expect(warn).toHaveBeenCalledWith(expect.stringContaining('HTTP 429'))
-      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|https:|whsec_/)
-    } finally {
-      warn.mockRestore()
-    }
-  })
+  it.each([401, 403, 404, 422, 429, 503])(
+    'rechecks only the original message after Svix returns HTTP %i',
+    async (code) => {
+      await service.save(org, first)
+      const test = await service.test(org)
+      const result = () => service.result(org.id, test.testId)
+      failure = code
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+      try {
+        await expect(result()).rejects.toMatchObject({ status: 503 })
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(`HTTP ${code}`))
+        expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|https:|whsec_/)
+      } finally {
+        warn.mockRestore()
+      }
+      failure = 0
+      attempt = MessageStatus.Success
+      await expect(result()).resolves.toEqual({ ...test, status: 'success', httpStatus: 204, durationMs: 15 })
+      expect(calls.some((c) => c.route.startsWith('GET /attempt/endpoint/'))).toBe(false)
+      expect(calls.filter((c) => c.route.endsWith('/send-example'))).toHaveLength(1)
+    },
+  )
 
   it('imports an existing simple endpoint without issuing writes and preserves its ID', async () => {
     endpoints = [{ id: 'ep_1', url: first }]

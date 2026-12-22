@@ -110,6 +110,7 @@ describe('Organization settings', () => {
     act(() => root?.unmount())
     root = null
     queryClient.clear()
+    vi.useRealTimers()
     document.body.innerHTML = ''
     vi.restoreAllMocks()
     vi.clearAllMocks()
@@ -179,6 +180,15 @@ describe('Organization settings', () => {
   async function clickCallback(text: string) {
     await act(async () => callbackButton(text).click())
   }
+  async function advanceDelivery(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
+    })
+  }
+  async function sendTest() {
+    vi.useFakeTimers()
+    await clickCallback('Send test')
+  }
   async function editAddress(url: string) {
     const input = document.querySelector<HTMLInputElement>('#webhook-url')
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
@@ -213,8 +223,11 @@ describe('Organization settings', () => {
     await vi.waitFor(() => expect(callbackButton('Send test').disabled).toBe(false))
     expect(webhook.saveWebhookCallback).toHaveBeenLastCalledWith('org-1', { url: next })
     expect(document.querySelectorAll('#webhook-url')).toHaveLength(1)
-    await clickCallback('Send test')
-    await vi.waitFor(() => expect(document.body.textContent).toContain('Test delivered · HTTP 204 · 21 ms'))
+    await sendTest()
+    await advanceDelivery(1499)
+    expect(webhook.getWebhookCallbackTest).not.toHaveBeenCalled()
+    await advanceDelivery(10)
+    expect(document.body.textContent).toContain('Test delivered · HTTP 204 · 21 ms')
     expect(webhook.testWebhookCallback).toHaveBeenCalledWith('org-1')
     expect(webhook.getWebhookCallbackTest).toHaveBeenCalledWith('org-1', 'delivery', undefined, expect.anything())
     expect(open).not.toHaveBeenCalled()
@@ -225,64 +238,47 @@ describe('Organization settings', () => {
     webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'test', status: 'pending' } })
     webhook.getWebhookCallbackTest.mockResolvedValue({ data: { status: 'failed', httpStatus: 502 } })
     await openCallbacks()
-    await clickCallback('Send test')
-    await vi.waitFor(() => expect(document.body.textContent).toContain('Test delivery failed · HTTP 502'))
+    await sendTest()
+    await advanceDelivery(1510)
+    expect(document.body.textContent).toContain('Test delivery failed · HTTP 502')
   })
 
-  it('recovers a transient test result error without sending another callback', async () => {
+  it('recovers from repeated 503s within the polling window without sending another callback', async () => {
     webhook.getWebhookCallback.mockResolvedValue({ data: initial })
     webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'delivery', status: 'pending' } })
+    webhook.getWebhookCallbackTest.mockRejectedValue(new BoxliteError('Unavailable', { statusCode: 503 }))
+    await openCallbacks()
+    await sendTest()
+    await advanceDelivery(20_000)
+    expect(document.body.textContent).toContain('Delivery confirmation pending.')
     webhook.getWebhookCallbackTest
-      .mockRejectedValueOnce(new BoxliteError('Unavailable', { statusCode: 503 }))
       .mockResolvedValueOnce({ data: { status: 'pending' } })
-      .mockResolvedValue({ data: { status: 'success', httpStatus: 200, durationMs: 18 } })
-    await openCallbacks()
-    vi.useFakeTimers()
-    try {
-      await clickCallback('Send test')
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000)
-      })
-      expect(document.body.textContent).toContain('Test delivered · HTTP 200 · 18 ms')
-      expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
-      expect(webhook.getWebhookCallbackTest.mock.calls.map((args) => args[1])).toEqual([
-        'delivery',
-        'delivery',
-        'delivery',
-      ])
-    } finally {
-      vi.useRealTimers()
-    }
+      .mockResolvedValue({ data: { status: 'success', httpStatus: 204, durationMs: 1250 } })
+    await advanceDelivery(4000)
+    expect(document.body.textContent).toContain('Test delivered · HTTP 204 · 1250 ms')
+    expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
+    expect(webhook.getWebhookCallbackTest.mock.calls.every((args) => args[1] === 'delivery')).toBe(true)
   })
 
-  it('allows checking the same test again after repeated result errors', async () => {
+  it('stops automatic checks after 30 seconds and lets the owner check the same test again', async () => {
     webhook.getWebhookCallback.mockResolvedValue({ data: initial })
     webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'delivery', status: 'pending' } })
-    webhook.getWebhookCallbackTest.mockRejectedValue(new BoxliteError('Network error'))
+    webhook.getWebhookCallbackTest.mockRejectedValue(new BoxliteError('Unavailable', { statusCode: 503 }))
     await openCallbacks()
-    vi.useFakeTimers()
-    try {
-      await clickCallback('Send test')
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(35_000)
-      })
-      expect(document.body.textContent).not.toContain('Send another test')
-      const reads = webhook.getWebhookCallbackTest.mock.calls.length
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000)
-      })
-      expect(webhook.getWebhookCallbackTest).toHaveBeenCalledTimes(reads)
-      webhook.getWebhookCallbackTest.mockResolvedValue({ data: { status: 'success', httpStatus: 204 } })
-      await clickCallback('Check again')
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10)
-      })
-      expect(document.body.textContent).toContain('Test delivered · HTTP 204')
-      expect(webhook.getWebhookCallbackTest).toHaveBeenLastCalledWith('org-1', 'delivery', undefined, expect.anything())
-      expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
-    } finally {
-      vi.useRealTimers()
-    }
+    await sendTest()
+    await advanceDelivery(28_600)
+    expect(document.body.textContent).not.toContain('Check again')
+    await advanceDelivery(1500)
+    const reads = webhook.getWebhookCallbackTest.mock.calls.length
+    expect(reads).toBeGreaterThan(4)
+    await advanceDelivery(5000)
+    expect(webhook.getWebhookCallbackTest).toHaveBeenCalledTimes(reads)
+    webhook.getWebhookCallbackTest.mockResolvedValue({ data: { status: 'success', httpStatus: 204 } })
+    await clickCallback('Check again')
+    await advanceDelivery(10)
+    expect(document.body.textContent).toContain('Test delivered · HTTP 204')
+    expect(webhook.getWebhookCallbackTest).toHaveBeenLastCalledWith('org-1', 'delivery', undefined, expect.anything())
+    expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
   })
 
   it.each([
@@ -293,8 +289,9 @@ describe('Organization settings', () => {
     webhook.testWebhookCallback.mockResolvedValue({ data: { testId: 'delivery', status: 'pending' } })
     webhook.getWebhookCallbackTest.mockRejectedValue(new BoxliteError('Unavailable', { statusCode }))
     await openCallbacks()
-    await clickCallback('Send test')
-    await vi.waitFor(() => expect(document.body.textContent).toContain(message))
+    await sendTest()
+    await advanceDelivery(5000)
+    expect(document.body.textContent).toContain(message)
     expect(webhook.getWebhookCallbackTest).toHaveBeenCalledTimes(1)
     expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(1)
     expect(document.body.textContent).not.toContain('Check again')
