@@ -52,6 +52,21 @@ The integration suite covers the public boundaries. A production scheduler,
 inventory reconciliation, real identity checks, durable business event
 consumers and native VM qualification require separate work.
 
+## Source layout
+
+Use snake_case file names. Keep each client’s public exports in `src/lib.rs`.
+Use `name.rs` for a module and `name/` for its children. Keep `mod.rs` in
+single-file directories specified by the control-plane contracts and in
+`tests/support/` or `examples/support/` to avoid extra Cargo targets.
+
+| Client | Implementation modules |
+| --- | --- |
+| [Database](clients/database/src/) | [Pool settings](clients/database/src/config.rs), [pool lifecycle](clients/database/src/pool.rs), [transactions](clients/database/src/transaction.rs), [batch policy](clients/database/src/batch.rs) |
+| [Valkey](clients/valkey/src/) | `config.rs`, `pool.rs`, `command.rs`, `error.rs` |
+| [HTTP](clients/http/src/) | `config.rs`, `client.rs`, `response.rs` |
+| [Pub/Sub](clients/pubsub/src/) | `client.rs`, `publish.rs`, `subscription.rs` |
+| [Storage](clients/storage/src/) | `client.rs`, `metadata.rs` |
+
 ## Service adapters and working examples
 
 | Caller | Start here | Local verification |
@@ -59,11 +74,11 @@ consumers and native VM qualification require separate work.
 | API server | [HttpServer::bind and Backend](api/README.md) | [Rust REST client and WebSocket](api/tests/http.rs) |
 | API and Runner | [Pool::connection and Server::bind](rpc/README.md) | [Two versions in separate processes](ci/peers/README.md) |
 | API | [Commerce::new and shared cache](api/COMMERCE.md) | [Plans, entitlements and metering](api/tests/commerce.rs) |
-| API | [Lifecycle writer](api/src/backend/lifecycle/writer.rs) | [Late acknowledgement and partial conflicts](api/tests/batch.rs) |
+| API | [Lifecycle writer](api/src/backend/lifecycle/writer.rs) | [Late acknowledgement and partial conflicts](api/tests/lifecycle_batch.rs) |
 | API and audit worker | [PendingAudit](api/AUDIT.md) and [Cloud Logging](consumers/audit/README.md) | [Broker redelivery after a failed log write](api/tests/audit.rs) |
 | Runner | [Heartbeat, storage and usage publication](runner/README.md) | [Real adapters on local endpoints](runner/tests/clients.rs) |
 | Telemetry producer | [Telemetry::init](common/README.md) | [OTLP Collector to local ClickHouse](api/tests/collector.rs) |
-| Operator | [ClickHouse reader](api/CLICKHOUSE.md) | [Read back a trace from an SDK creation](api/tests/flow.rs) |
+| Operator | [ClickHouse reader](api/CLICKHOUSE.md) | [Read back a trace from an SDK creation](api/tests/sdk_runner_flow.rs) |
 
 The eight libraries own shared protocols, transport and process primitives.
 The service modules own credentials policy, business requests and lifecycle

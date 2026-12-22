@@ -41,7 +41,7 @@ terminal result. Failure also requires evidence that resources were released.
 
 ## Connect a service
 
-Follow [the end-to-end test](tests/flow.rs) for initialization and shutdown.
+Follow [the end-to-end test](tests/sdk_runner_flow.rs) for initialization and shutdown.
 The verifier in `backend::registration::register` supplies the trusted VM,
 disk, placement, epochs and control revision. The test uses a local proof.
 An older retry cannot reopen a draining host. Retry the same registration

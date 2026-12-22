@@ -1,17 +1,9 @@
-//! object_load <storage|audit> [items=1000000] [seconds=60] [in_flight=64]
-//! Each arrival is one HTTP operation. Only the local recorder is reachable.
-//! CP_OFFER_MS sets the arrival schedule length within the observation window.
-//! The scheduler runs on the runtime's calling thread, separate from its workers.
-#![recursion_limit = "512"]
-
+//! One authenticated HTTP operation per arrival. CP_OFFER_MS controls the offer interval.
 use bytes::Bytes;
 use cp_common::error::{Error, Kind};
-use cp_contracts::events::{BusinessEvent, Fact};
 use cp_http::{Client as Http, Config};
-use cp_pubsub::Message;
-use cp_storage::Version;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{
@@ -24,16 +16,15 @@ use std::{
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const OBJECT: &str = "small.bin";
-const PROJECT: &str = "cp-local";
-const BUCKET: &str = "cp-local-probe";
-// Synthetic object contains b"123456789".
-const VERSION: Version = Version {
-    generation: 7,
-    crc32c: 0xe3069283,
-};
-const META: &[u8] = br#"{"generation":"7","crc32c":"4waSgw=="}"#;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub trait Operation: Send + Sync + Sized + 'static {
+    const MODE: &'static str;
+    fn new(http: Http, items: usize) -> Result<Self>;
+    fn check(&self, parts: &hyper::http::request::Parts, body: &[u8]) -> Option<&'static [u8]>;
+    fn send(&self, index: usize) -> impl Future<Output = std::result::Result<(), Error>> + Send;
+    async fn close(&self) -> std::result::Result<(), Error>;
+}
 
 #[derive(Default)]
 struct Recorder {
@@ -41,60 +32,15 @@ struct Recorder {
     requests: AtomicUsize,
     reused: AtomicUsize,
     valid: AtomicUsize,
-    seen: Vec<AtomicBool>,
 }
 
 impl Recorder {
-    fn check(&self, parts: &hyper::http::request::Parts, bytes: &[u8]) -> Option<&'static [u8]> {
-        if parts.headers.get("authorization")? != "Bearer synthetic" {
-            return None;
-        }
-        if self.seen.is_empty() {
-            let valid = parts.method == Method::GET
-                && parts.uri.path() == "/storage/v1/b/cp-local-probe/o/small.bin"
-                && parts.uri.query() == Some("fields=generation%2Ccrc32c")
-                && bytes.is_empty();
-            return valid.then_some(META);
-        }
-        if parts.method != Method::POST || parts.uri.path() != "/v2/entries:write" {
-            return None;
-        }
-        let doc: Value = serde_json::from_slice(bytes).ok()?;
-        let entries = doc["entries"].as_array()?;
-        if entries.len() != 1
-            || doc["partialSuccess"] != false
-            || doc["dryRun"] != false
-            || doc["logName"] != "projects/cp-local/logs/boxlite-audit"
-        {
-            return None;
-        }
-        let entry = &entries[0];
-        let data = &entry["jsonPayload"];
-        if data["kind"] != "audit"
-            || data["action"] != "admission"
-            || data["outcome"] != "accepted"
-            || data["operation_sha256"].as_str()?.len() != 64
-            || data["org_sha256"].as_str()?.len() != 64
-        {
-            return None;
-        }
-        let index = entry["insertId"]
-            .as_str()?
-            .strip_prefix("event-")?
-            .parse::<usize>()
-            .ok()?
-            .checked_sub(1)?;
-        if self.seen.get(index)?.swap(true, Relaxed) {
-            return None;
-        }
-        Some(b"{}")
-    }
-
-    async fn serve(self: Arc<Self>, socket: TcpListener) {
+    async fn serve(self: Arc<Self>, socket: TcpListener, operation: Arc<impl Operation>) {
         while let Ok((stream, _)) = socket.accept().await {
             self.connections.fetch_add(1, Relaxed);
             let _ = stream.set_nodelay(true);
             let recorder = self.clone();
+            let operation = operation.clone();
             let reused = AtomicBool::new(false);
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<Incoming>| {
@@ -103,13 +49,15 @@ impl Recorder {
                         recorder.reused.fetch_add(1, Relaxed);
                     }
                     let recorder = recorder.clone();
+                    let operation = operation.clone();
                     async move {
                         let (parts, body) = request.into_parts();
-                        let checked = body
-                            .collect()
-                            .await
-                            .ok()
-                            .and_then(|b| recorder.check(&parts, &b.to_bytes()));
+                        let checked = body.collect().await.ok().and_then(|b| {
+                            if parts.headers.get("authorization")? != "Bearer synthetic" {
+                                return None;
+                            }
+                            operation.check(&parts, &b.to_bytes())
+                        });
                         let status = if checked.is_some() {
                             recorder.valid.fetch_add(1, Relaxed);
                             200
@@ -132,71 +80,26 @@ impl Recorder {
     }
 }
 
-enum Client {
-    Storage(cp_storage::Client),
-    Audit(cp_audit::Client),
-}
-
-impl Client {
-    async fn send(&self, index: usize) -> std::result::Result<(), Error> {
-        match self {
-            Self::Storage(client) => {
-                if client.head(OBJECT).await? != VERSION {
-                    return Err(Error::new(Kind::Permanent, "object metadata mismatch"));
-                }
-                Ok(())
-            }
-            Self::Audit(client) => {
-                let event = BusinessEvent {
-                    version: 1,
-                    event_id: format!("event-{}", index + 1),
-                    org_id: format!("org-{}", index % 1000),
-                    operation_id: format!("op-{}", index + 1),
-                    occurred_at_ms: 1_785_542_400_000 + index as u64,
-                    fact: Fact::Audit {
-                        action: "admission".into(),
-                        outcome: "accepted".into(),
-                    },
-                };
-                let data = serde_json::to_vec(&event)
-                    .map_err(|_| Error::new(Kind::Permanent, "audit encoding"))?;
-                client
-                    .write(&Message {
-                        event_id: event.event_id,
-                        data,
-                    })
-                    .await
-            }
-        }
-    }
-    async fn close(&self) -> std::result::Result<(), Error> {
-        match self {
-            Self::Storage(client) => client.close().await,
-            Self::Audit(client) => client.close().await,
-        }
-    }
-}
-
-struct Finished {
-    scheduled: Instant,
-    finished: Instant,
-    result: std::result::Result<(), Error>,
+pub struct Finished {
+    pub scheduled: Instant,
+    pub finished: Instant,
+    pub result: std::result::Result<(), Error>,
 }
 
 #[derive(Default)]
-struct Counts {
-    completed: usize,
-    failed: usize,
-    rejected: usize,
+pub struct Counts {
+    pub completed: usize,
+    pub failed: usize,
+    pub rejected: usize,
 }
 
 impl Counts {
-    fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.completed + self.failed + self.rejected
     }
 }
 
-fn offer_length(window: Duration, value: Option<&str>) -> Result<Duration> {
+pub fn offer_length(window: Duration, value: Option<&str>) -> Result<Duration> {
     let Some(ms) = value else {
         return Ok(window);
     };
@@ -207,7 +110,7 @@ fn offer_length(window: Duration, value: Option<&str>) -> Result<Duration> {
     Ok(offer)
 }
 
-fn record(
+pub fn record(
     item: Finished,
     end: Instant,
     window: &mut Counts,
@@ -225,7 +128,7 @@ fn record(
     }
 }
 
-fn percentiles(mut values: Vec<u64>) -> Value {
+pub fn percentiles(mut values: Vec<u64>) -> Value {
     values.sort_unstable();
     let p = |q: usize| {
         values
@@ -247,10 +150,9 @@ fn wait_until(due: Instant) {
     }
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<()> {
+pub async fn run<T: Operation>() -> Result<()> {
+    let mode = T::MODE;
     let mut args = std::env::args().skip(1);
-    let mode = args.next().ok_or("expected storage or audit")?;
     let items: usize = args.next().unwrap_or_else(|| "1000000".into()).parse()?;
     let seconds: u64 = args.next().unwrap_or_else(|| "60".into()).parse()?;
     let limit: usize = args.next().unwrap_or_else(|| "64".into()).parse()?;
@@ -277,20 +179,9 @@ async fn main() -> Result<()> {
         },
         Arc::new(|| Ok("synthetic".into())),
     )?;
-    let client = Arc::new(match mode.as_str() {
-        "storage" => Client::Storage(cp_storage::Client::new(http, BUCKET)?),
-        "audit" => Client::Audit(cp_audit::Client::new(http, PROJECT)?),
-        _ => return Err("expected storage or audit".into()),
-    });
-    let recorder = Arc::new(Recorder {
-        seen: if mode == "audit" {
-            (0..items).map(|_| AtomicBool::new(false)).collect()
-        } else {
-            vec![]
-        },
-        ..Default::default()
-    });
-    let server = tokio::spawn(recorder.clone().serve(socket));
+    let client = Arc::new(T::new(http, items)?);
+    let recorder = Arc::new(Recorder::default());
+    let server = tokio::spawn(recorder.clone().serve(socket, client.clone()));
     let mut tasks = JoinSet::<Finished>::new();
     let mut window = Counts::default();
     let mut after = Counts::default();
@@ -368,77 +259,4 @@ async fn main() -> Result<()> {
         return Err("synthetic requests failed validation or missed the deadline".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn offering_faster_keeps_the_original_deadline() {
-        let window = Duration::from_secs(60);
-        assert_eq!(offer_length(window, None).unwrap(), window);
-        assert_eq!(
-            offer_length(window, Some("59000")).unwrap(),
-            Duration::from_secs(59)
-        );
-        for bad in ["0", "60001", "n/a"] {
-            assert!(offer_length(window, Some(bad)).is_err());
-        }
-    }
-
-    #[test]
-    fn window_and_drain_count_every_attempt_once() {
-        let start = Instant::now();
-        let end = start + Duration::from_secs(1);
-        let mut window = Counts::default();
-        let mut after = Counts::default();
-        let mut latency = Vec::new();
-        for (finished, result) in [
-            (end, Ok(())),
-            (end, Err(Error::new(Kind::Rejected, "busy"))),
-            (end + Duration::from_micros(1), Ok(())),
-            (
-                end + Duration::from_secs(1),
-                Err(Error::new(Kind::UnknownWrite, "late")),
-            ),
-        ] {
-            let item = Finished {
-                scheduled: start,
-                finished,
-                result,
-            };
-            record(item, end, &mut window, &mut after, &mut latency);
-        }
-        assert_eq!((window.completed, window.rejected), (1, 1));
-        assert_eq!((after.completed, after.failed), (1, 1));
-        assert_eq!(window.total() + after.total(), 4);
-        assert_eq!(
-            percentiles(latency),
-            json!({"p50":1000000,"p95":1000001,"p99":1000001})
-        );
-    }
-
-    #[test]
-    fn audit_recorder_rejects_duplicate_insert_ids() {
-        let recorder = Recorder {
-            seen: vec![AtomicBool::new(false)],
-            ..Default::default()
-        };
-        let (parts, _) = Request::post("/v2/entries:write")
-            .header("authorization", "Bearer synthetic")
-            .body(())
-            .unwrap()
-            .into_parts();
-        let body = json!({
-            "logName":"projects/cp-local/logs/boxlite-audit", "partialSuccess":false,"dryRun":false,
-            "entries":[{"insertId":"event-1","jsonPayload":{
-                "kind":"audit","action":"admission","outcome":"accepted",
-                "operation_sha256":"a".repeat(64),"org_sha256":"b".repeat(64)
-            }}]
-        })
-        .to_string();
-        assert!(recorder.check(&parts, body.as_bytes()).is_some());
-        assert!(recorder.check(&parts, body.as_bytes()).is_none());
-    }
 }

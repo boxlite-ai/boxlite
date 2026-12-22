@@ -22,4 +22,4 @@ cp-demand-load:
 # Build beforehand so compilation cannot delay a synchronized start.
 .PHONY: cp-runner-load
 cp-runner-load:
-	python3 -B apps/control-plane/bench/runner_load.py --binary target/release/examples/edge_load $(CP_RUNNER_ARGS)
+	python3 -B apps/control-plane/bench/runner_load.py --binary target/release/examples/runner_load $(CP_RUNNER_ARGS)
