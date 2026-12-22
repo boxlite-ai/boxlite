@@ -490,7 +490,10 @@ impl TmpFileLockManager {
 
 /// Candidate tmpfs roots, most private first. Each is used only when `statfs`
 /// confirms it is a tmpfs and the private directory chain can be created in it;
-/// elsewhere the runtime keeps its lock files under the home.
+/// elsewhere the runtime keeps its lock files under the home. Neither root is
+/// subject to systemd-tmpfiles aging, which could delete the lock files of an
+/// idle box while the runtime is up; `/tmp` is aged at ten days upstream and
+/// therefore not a candidate.
 fn tmpfs_root_candidates() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -499,7 +502,6 @@ fn tmpfs_root_candidates() -> Vec<PathBuf> {
             roots.push(PathBuf::from(xdg));
         }
         roots.push(PathBuf::from("/dev/shm"));
-        roots.push(PathBuf::from("/tmp"));
         roots
     }
     #[cfg(not(target_os = "linux"))]
@@ -944,16 +946,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn tmpfs_candidates_are_used_only_when_they_really_are_a_tmpfs() {
-        for root in [Path::new("/dev/shm"), Path::new("/tmp")] {
-            let used = locks_dir_under(Path::new("/var/lib/boxlite-probe"), root).is_some();
+        assert!(tmpfs_root_candidates().contains(&PathBuf::from("/dev/shm")));
+        // systemd-tmpfiles ages /tmp contents upstream; never put lock files there.
+        assert!(!tmpfs_root_candidates().contains(&PathBuf::from("/tmp")));
+        for root in tmpfs_root_candidates() {
+            let used = locks_dir_under(Path::new("/var/lib/boxlite-probe"), &root).is_some();
             assert!(
-                !used || is_tmpfs(root),
+                !used || is_tmpfs(&root),
                 "{} used although it is not a tmpfs",
                 root.display()
             );
         }
-        assert!(tmpfs_root_candidates().contains(&PathBuf::from("/dev/shm")));
-        assert!(tmpfs_root_candidates().contains(&PathBuf::from("/tmp")));
     }
 
     #[test]

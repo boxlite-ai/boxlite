@@ -129,13 +129,14 @@ Each lock file is only a flock carrier: it is empty, the kernel keeps the lock
 state, and startup recovery deletes every lock file and rebuilds both sets from
 the database. The runtime's two managers therefore use `TmpFileLockManager`,
 which keeps the files in memory where the host offers a tmpfs and falls back to
-`<home>/locks` elsewhere. It probes `$XDG_RUNTIME_DIR`, `/dev/shm` and `/tmp` in
-that order, uses a root only when `statfs` confirms it is a tmpfs and a 0700
-directory owned by the current user can be created under it, and places the
-files at `<root>/boxlite-<uid>/<sha256 of the home path>/locks`; a squatted or
-unwritable root is skipped. It also reserves the ID under the allocation lock
-and creates the file outside it, undoing the reservation if creation fails, so
-a slow lock-file creation queues no concurrent create behind it.
+`<home>/locks` elsewhere. It probes `$XDG_RUNTIME_DIR`, then `/dev/shm`, uses a
+root only when `statfs` confirms it is a tmpfs and a 0700 directory owned by the
+current user can be created under it, and places the files at
+`<root>/boxlite-<uid>/<sha256 of the home path>/locks`; a squatted or unwritable
+root is skipped. `/tmp` is not a candidate: systemd-tmpfiles may age its
+contents while the runtime is up. Allocation reserves the ID under the
+allocation lock and creates the file outside it, undoing the reservation if
+creation fails, so a slow lock-file creation queues no concurrent create.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the

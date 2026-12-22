@@ -707,7 +707,7 @@ impl RuntimeImpl {
         })?;
 
         // Both namespaces keep their lock files in memory (TmpFileLockManager):
-        // the first of $XDG_RUNTIME_DIR, /dev/shm and /tmp that is a tmpfs and
+        // the first of $XDG_RUNTIME_DIR and /dev/shm that is a tmpfs and
         // takes a private directory, else <home>/locks. The files are only
         // flock carriers, and recover_boxes clears them all at startup before
         // rebuilding both sets from the database, so they never need to outlive
