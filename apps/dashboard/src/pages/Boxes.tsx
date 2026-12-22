@@ -58,6 +58,38 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 import { getBoxDisplayName } from '@/lib/box-identity'
 import { toast } from 'sonner'
 
+// Back can restore just the selection without changing the query or starting a request.
+function useVerifySelection(key: QueryKey, selectedId: string | undefined, result: ReturnType<typeof useBoxes>) {
+  const { data, isPlaceholderData, error, isFetching, refetch } = result
+  const visit = JSON.stringify([key, selectedId])
+  const [checked, setChecked] = useState<string>()
+  const needsCheck = !!(
+    checked !== visit &&
+    selectedId &&
+    selectedId !== 'none' &&
+    data &&
+    !isPlaceholderData &&
+    !error &&
+    !isFetching &&
+    !data.items.some((box) => box.id === selectedId)
+  )
+  useEffect(() => {
+    if (checked === visit) return
+    if (!needsCheck) {
+      setChecked(visit)
+      return
+    }
+    let current = true
+    void refetch({ cancelRefetch: false }).then(() => {
+      if (current) setChecked(visit)
+    })
+    return () => {
+      current = false
+    }
+  }, [visit, checked, needsCheck, refetch])
+  return needsCheck
+}
+
 /** Lists and filters paginated Boxes, with permission-gated lifecycle actions. */
 const Boxes: React.FC = () => {
   usePageTitle('Boxes')
@@ -109,15 +141,17 @@ const Boxes: React.FC = () => {
     [selectedOrganization?.id, queryParams],
   )
 
+  const result = useBoxes(queryKey, queryParams)
+  const verifyingSelection = useVerifySelection(queryKey, table.selectedId, result)
   const {
     data: boxesData,
     isPlaceholderData: boxesDataIsPlaceholderData,
     error: boxesDataError,
     isFetching: boxesFetching,
     refetch: refetchBoxes,
-  } = useBoxes(queryKey, queryParams)
-  // A cached destination can be missing the Box restored by Back until the refetch settles.
-  const pageUnconfirmed = !boxesData || boxesDataIsPlaceholderData || boxesFetching || !!boxesDataError
+  } = result
+  const pageUnconfirmed =
+    !boxesData || boxesDataIsPlaceholderData || boxesFetching || !!boxesDataError || verifyingSelection
   const hasBoxes = (boxesData?.items.length ?? 0) > 0 || (boxesData?.total ?? 0) > 0
 
   const updateBoxInCache = useCallback(

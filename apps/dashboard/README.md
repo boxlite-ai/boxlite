@@ -42,9 +42,11 @@ Clear both search and status to see new Boxes automatically on the first page wi
 The panel follows its Box through reordering.
 If a successful response omits the selected Box, the panel closes and lost keyboard focus returns to search.
 
-Back waits for fresh results before clearing a selection missing from a cached page.
+If Back restores a Box missing from a cached page, the dashboard checks the server once before clearing the selection.
 While results are pending or a request has failed, the list and panel actions are disabled.
-The current terminal stays open.
+
+An open actions menu and the current terminal stay open during a refresh.
+When the list becomes available, keyboard focus returns to the same control if it still exists and you haven't moved focus.
 
 If loading the list or looking up an exact UUID fails, choose **Retry** above the list and panel.
 A missing UUID still shows any Boxes whose names start with the search text.
@@ -1937,7 +1939,8 @@ having distinct memberships and resources before production rollout.
 ## Signing out and switching accounts
 
 During session restoration, the public frame shows the brand and the Boxes title on a direct inventory visit.
-Account details, organization names and page controls wait for access checks.
+On narrow screens, the static **Name or ID** and **Filter** labels occupy the same space as the search controls.
+Search terms, account details, organization names and interactive controls wait for access checks.
 
 Hosted sign-in, registration checks, sign-out and account switching use the same delayed status.
 After five seconds in an entry wait, **Contact support** becomes available. Returning through the browser's back/forward cache restores manual entry.

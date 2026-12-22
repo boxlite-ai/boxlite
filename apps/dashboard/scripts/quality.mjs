@@ -239,12 +239,17 @@ async function checkView(browser, width, theme) {
       await route.continue()
     })
     let frame
+    let searchFrame
     try {
       await page.goto(fleetUrl, { waitUntil: 'domcontentloaded' })
       const title = page.locator('.box-toolbar span.resource-title')
       await title.waitFor()
       await page.evaluate(() => document.fonts.ready)
       frame = await title.boundingBox()
+      if (width < 665) {
+        searchFrame = await page.locator('.box-entry-labels .resource-filter').boundingBox()
+        assert.ok(searchFrame, name + ' missing public search label')
+      }
     } finally {
       resume()
     }
@@ -255,6 +260,13 @@ async function checkView(browser, width, theme) {
     await table.getByRole('link', { name: 'web-api', exact: true }).waitFor()
     await page.evaluate(() => document.fonts.ready)
     assert.ok(await page.locator('html.' + theme).count())
+    if (searchFrame) {
+      assert.deepEqual(
+        await page.locator('.box-tools .resource-filter').boundingBox(),
+        searchFrame,
+        name + ' search moved after admission',
+      )
+    }
     assert.deepEqual(
       await page.getByRole('heading', { name: 'Boxes', exact: true }).boundingBox(),
       frame,

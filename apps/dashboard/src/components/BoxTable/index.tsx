@@ -3,6 +3,7 @@
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
+import { useLayoutEffect, useRef } from 'react'
 import { generatePath } from 'react-router-dom'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { RoutePath } from '@/enums/RoutePath'
@@ -98,6 +99,15 @@ export function BoxTable({
   const writePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const deletePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_BOXES)
 
+  // Chromium can blur a disabled control during the DOM update, before layout effects run.
+  const focusedControl = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    if (isPageLocked) return
+    const target = focusedControl.current
+    focusedControl.current = null
+    if (target?.isConnected && document.activeElement === document.body) target.focus({ preventScroll: true })
+  }, [isPageLocked])
+
   const hasFilter = Boolean(filters.idOrName || filters.states?.length)
   const pageIndex = pagination.pageIndex
   const pageSize = pagination.pageSize
@@ -187,8 +197,8 @@ export function BoxTable({
           </AsciiButton>
         )}
         {(canStop || canCheckpoint || deletePermitted) && (
-          <DropdownMenu key={isPageLocked ? 'locked' : 'ready'}>
-            <DropdownMenuTrigger asChild>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild disabled={isPageLocked}>
               <AsciiButton
                 variant="quiet"
                 size="icon"
@@ -202,20 +212,20 @@ export function BoxTable({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-[12rem]">
               {canStop && (
-                <DropdownMenuItem onClick={() => handleStop(box.id)}>
+                <DropdownMenuItem disabled={isPageLocked} onSelect={() => handleStop(box.id)}>
                   <Square className="size-4" /> Stop
                 </DropdownMenuItem>
               )}
               {canCheckpoint && (
-                <DropdownMenuItem onClick={() => onCreateCheckpoint?.(box)}>
+                <DropdownMenuItem disabled={isPageLocked} onSelect={() => onCreateCheckpoint?.(box)}>
                   <Plus className="size-4" /> Checkpoint
                 </DropdownMenuItem>
               )}
               {deletePermitted && (
                 <DropdownMenuItem
                   className="cursor-pointer text-destructive focus:text-destructive"
-                  disabled={!!boxIsLoading[box.id]}
-                  onClick={() => handleDelete(box.id)}
+                  disabled={isPageLocked || !!boxIsLoading[box.id]}
+                  onSelect={() => handleDelete(box.id)}
                 >
                   <Trash2 className="size-4" />
                   Delete
@@ -257,7 +267,15 @@ export function BoxTable({
   const detailLink = (box: Box) =>
     generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
   return (
-    <div className="box-collection">
+    <div
+      className="box-collection"
+      onFocusCapture={({ target }) => {
+        focusedControl.current = target
+      }}
+      onBlurCapture={() => {
+        if (!isPageLocked) focusedControl.current = null
+      }}
+    >
       <div className="box-scroll" inert={isPageLocked || undefined} hidden={view !== 'list'} aria-busy={isPageFetching}>
         {!data.length ? (
           emptyState

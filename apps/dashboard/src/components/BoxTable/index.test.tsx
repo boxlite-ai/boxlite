@@ -234,6 +234,46 @@ describe('BoxTable pagination controls', () => {
     expect(props.handleRecover).not.toHaveBeenCalled()
   })
 
+  it('returns focus after a poll unless the user focused another control', () => {
+    const props = renderBoxTable({ data: [makeBox('polling')], view: 'list' })
+    const trigger = getRequiredElement<HTMLButtonElement>('table [aria-label^="Actions for "]')
+    const search = document.body.appendChild(document.createElement('input'))
+    trigger.focus()
+    act(() => root?.render(<BoxTable {...props} isPageLocked />))
+    // jsdom ignores blur() on disabled buttons. Simulate Chromium moving focus to the body.
+    document.body.tabIndex = -1
+    document.body.focus()
+    document.body.removeAttribute('tabindex')
+    expect(document.activeElement).toBe(document.body)
+    act(() => root?.render(<BoxTable {...props} />))
+    expect(document.activeElement).toBe(trigger)
+    act(() => root?.render(<BoxTable {...props} isPageLocked />))
+    search.focus()
+    act(() => root?.render(<BoxTable {...props} />))
+    expect(document.activeElement).toBe(search)
+  })
+
+  it('keeps an open actions menu mounted and blocks stale actions until refresh finishes', async () => {
+    const box = { ...makeBox('polling'), state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
+    const props = renderBoxTable({ data: [box], view: 'list' })
+    const trigger = getRequiredElement<HTMLButtonElement>('table [aria-label^="Actions for "]')
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+    })
+    const stop = getRequiredElement<HTMLElement>('[role="menuitem"]')
+    expect(stop.textContent?.trim()).toBe('Stop')
+    await act(async () => root?.render(<BoxTable {...props} isPageLocked />))
+    expect(trigger.isConnected).toBe(true)
+    expect(stop.isConnected).toBe(true)
+    expect(stop.getAttribute('aria-disabled')).toBe('true')
+    act(() => stop.click())
+    expect(props.handleStop).not.toHaveBeenCalled()
+    await act(async () => root?.render(<BoxTable {...props} />))
+    expect(stop.isConnected).toBe(true)
+    await act(async () => stop.click())
+    expect(props.handleStop).toHaveBeenCalledWith(box.id)
+  })
+
   it.each(['tr', '.box-card'])('stops from the selected %s menu without opening details', async (selector) => {
     const box = { ...makeBox('target'), state: BoxState.STARTED }
     const props = renderBoxTable({ data: [box] })

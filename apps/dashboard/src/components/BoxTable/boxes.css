@@ -77,7 +77,12 @@
   padding: 0 8px 0 10px;
   border-radius: 7px;
 }
-.box-tools input {
+.box-entry-labels {
+  display: none;
+  pointer-events: none;
+}
+.box-tools input,
+.box-entry-labels .resource-filter > span {
   font-size: 12.5px;
 }
 .box-tools .resource-filter:has(input:placeholder-shown)::after {
@@ -681,6 +686,9 @@
 }
 
 @container boxes-page (max-width:664px) {
+  .box-entry-labels {
+    display: flex;
+  }
   .box-toolbar {
     min-height: 0;
     padding: 13px 14px;
@@ -736,6 +744,7 @@
     min-height: 46px;
   }
   .box-tools .resource-filter,
+  .box-entry-labels .box-filter-toggle,
   .box-toolbar button,
   .box-inspector button,
   .box-actions > :is(a, button) {
@@ -753,7 +762,8 @@
   .boxes-table .box-actions > :not([title='More']) {
     display: none;
   }
-  .box-tools input {
+  .box-tools input,
+  .box-entry-labels .resource-filter > span {
     font-size: 16px;
   }
   .box-copy {

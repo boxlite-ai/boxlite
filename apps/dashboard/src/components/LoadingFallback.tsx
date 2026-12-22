@@ -7,6 +7,8 @@
 import { ConsoleBrand } from '@/assets/Logo'
 import { RoutePath } from '@/enums/RoutePath'
 import { readSidebarExpanded } from '@/lib/sidebar'
+import { ListFilter, Search } from './ui/icon'
+import { boxFilterLabel, boxSearchPlaceholder } from './BoxTable/filterLabels'
 import { LoadingStatus } from './LoadingStatus'
 
 /** This fallback also runs outside BrowserRouter. Never render an account or a URL parameter here. */
@@ -32,6 +34,16 @@ export default function LoadingFallback() {
         {boxes && (
           <div className="box-toolbar" aria-hidden="true">
             <span className="resource-title">Boxes</span>
+            <div className="box-tools box-entry-labels">
+              <span className="resource-filter console-input-surface text-muted-foreground">
+                <Search className="size-4 shrink-0" />
+                <span className="font-sans text-body">{boxSearchPlaceholder}</span>
+              </span>
+              <span className="box-filter-toggle">
+                <ListFilter className="size-4" />
+                {boxFilterLabel}
+              </span>
+            </div>
           </div>
         )}
         <LoadingStatus title={boxes ? 'Loading Boxes…' : 'Loading workspace…'} offerHelp />

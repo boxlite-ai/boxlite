@@ -86,8 +86,16 @@ vi.mock('@/components/ui/dropdown-menu', () => {
     DropdownMenuCheckboxItem: Passthrough,
     DropdownMenuRadioGroup: Passthrough,
     DropdownMenuRadioItem: Passthrough,
-    DropdownMenuItem: ({ children, onClick }: { children?: ReactNode; onClick?: () => void }) => (
-      <button type="button" onClick={onClick}>
+    DropdownMenuItem: ({
+      children,
+      onSelect,
+      disabled,
+    }: {
+      children?: ReactNode
+      onSelect?: () => void
+      disabled?: boolean
+    }) => (
+      <button type="button" onClick={onSelect} disabled={disabled}>
         {children}
       </button>
     ),
@@ -227,6 +235,7 @@ describe('Boxes page, empty account', () => {
     state.placeholder = false
     state.fetching = false
     mocks.url.mockClear()
+    mocks.refetch.mockReset().mockResolvedValue(undefined)
     state.socketEnabled = false
     state.filteredTotal = undefined
     // Most cases need a non-empty organization; the Quickstart redirect has its own case.
@@ -387,6 +396,28 @@ describe('Boxes page, empty account', () => {
       expect(mocks.useBoxes.mock.lastCall?.[1]).toMatchObject({ page: 1, sorting: { field: 'name', direction } })
       expect(document.querySelector('aside h2')?.textContent).toBe('web-worker')
     }
+  })
+
+  it('rechecks a missing selection once even when a fresh cache hit skips fetching', async () => {
+    state.items = [other]
+    state.total = 1
+    let finish!: () => void
+    mocks.refetch.mockReturnValue(
+      new Promise<void>((resolve) => {
+        finish = resolve
+      }),
+    )
+    render('?q=web&box=first')
+    expect(mocks.refetch).toHaveBeenCalledTimes(1)
+    expect(mocks.url).not.toHaveBeenCalled()
+    state.items = [running]
+    await act(async () => {
+      finish()
+      refreshQuery()
+    })
+    expect(document.querySelector('aside h2')?.textContent).toBe('web-api')
+    expect(mocks.url).not.toHaveBeenCalled()
+    expect(mocks.refetch).toHaveBeenCalledTimes(1)
   })
 
   it('waits for fresh rows before retiring a restored selection missing from the cache', () => {

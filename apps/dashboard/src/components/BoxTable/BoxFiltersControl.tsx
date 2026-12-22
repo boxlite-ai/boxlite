@@ -6,6 +6,7 @@
 import { useContext, useEffect, useRef } from 'react'
 import { BoxSearchShortcut } from '@/contexts/BoxSearchShortcut'
 import { statuses } from './statuses'
+import { boxFilterLabel, boxSearchPlaceholder } from './filterLabels'
 import { ListFilter, X, Check } from '@/components/ui/icon'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ResourceFilter, StatusIndicator } from '@/components/ResourceLayout'
@@ -54,7 +55,7 @@ export function BoxFiltersControl({
       <div className="box-tools" ref={tools}>
         <ResourceFilter
           label="Search by name or ID"
-          placeholder="Name or ID"
+          placeholder={boxSearchPlaceholder}
           value={filters.idOrName ?? ''}
           onChange={(value) => onChange({ ...filters, idOrName: value || undefined })}
           count={
@@ -79,7 +80,7 @@ export function BoxFiltersControl({
           <PopoverTrigger asChild>
             <button type="button" className="box-filter-toggle" aria-label="Filter by status">
               <ListFilter className="size-4" />
-              Filter
+              {boxFilterLabel}
             </button>
           </PopoverTrigger>
           <PopoverContent aria-label="Filter by status" align="end" className="w-[190px] p-1.5">
