@@ -7,10 +7,10 @@ package diskload
 
 import "syscall"
 
-// openBurstFile uses synchronous writes off Linux. macOS has no O_DIRECT;
+// openDirectFile uses synchronous writes off Linux. macOS has no O_DIRECT;
 // O_SYNC still makes each write reach the device before it returns.
-func openBurstFile(path string) (int, error) {
-	return syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC|syscall.O_SYNC, 0o600)
+func openDirectFile(path string, extra int) (int, error) {
+	return syscall.Open(path, syscall.O_WRONLY|syscall.O_CLOEXEC|extra|syscall.O_SYNC, 0o600)
 }
 
 // preallocate sets the file size so the writers stay inside it, as on Linux.

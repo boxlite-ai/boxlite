@@ -38,6 +38,9 @@ func TestCreateTriggersDataDiskLoad(t *testing.T) {
 	// network policy validation before any runtime call; no VM is needed.
 	r.Boxlite = &blclient.Client{}
 	r.DiskLoad = load
+	if err := load.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 
 	router := gin.New()
 	router.POST("/boxes", Create)

@@ -10,12 +10,13 @@ import (
 	"syscall"
 )
 
-// openBurstFile opens the burst file for direct IO, so each write reaches the
-// device before returning instead of landing in the page cache. The block and
-// the offsets are page-aligned, which ext4 requires. Filesystems without
-// direct IO (tmpfs, some overlays) fall back to synchronous writes.
-func openBurstFile(path string) (int, error) {
-	flags := syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL | syscall.O_CLOEXEC
+// openDirectFile opens path for direct IO, so each write reaches the device
+// before returning instead of landing in the page cache. The block and the
+// offsets are page-aligned, which ext4 requires. Filesystems without direct
+// IO (tmpfs, some overlays) fall back to synchronous writes. extra carries
+// the creation flags.
+func openDirectFile(path string, extra int) (int, error) {
+	flags := syscall.O_WRONLY | syscall.O_CLOEXEC | extra
 	fd, err := syscall.Open(path, flags|syscall.O_DIRECT, 0o600)
 	if errors.Is(err, syscall.EINVAL) {
 		fd, err = syscall.Open(path, flags|syscall.O_SYNC, 0o600)

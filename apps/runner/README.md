@@ -1298,31 +1298,32 @@ create, through either the v2 `CREATE_BOX` job or `POST /boxes`.
 in the process: a create that arrives while a burst runs starts nothing, and
 the create itself never waits for the burst.
 
-A burst creates `<BOXLITE_HOME_DIR>/tmp/diskload-<random>/burst`, which is on
-the data disk (`/var/lib/boxlite` on GCP), and preallocates it to 64 MiB
-with `fallocate`. For one second, sixteen writers keep 1 MiB writes of `'x'`
-in flight, cycling through that region. 4 KiB is the floor, and GCP
-documents 256 KiB as the smallest I/O size that reaches a Hyperdisk's
-throughput ceiling (4 KiB only reaches its IOPS ceiling); 1 MiB sits on the
-atomic write boundary and quarters the per-write work, and sixteen in flight
-hold 16 MiB against the device. On Linux the file is opened with `O_DIRECT`,
-so every write reaches the device before it returns: a buffered one-second
-burst would sit in the page cache and leave the disk idle.
+A burst overwrites `<BOXLITE_HOME_DIR>/tmp/diskload/burst`, a 64 MiB file on
+the data disk (`/var/lib/boxlite` on GCP) that `Init` prepares once at
+startup: it `fallocate`s the region and writes every block of it in a
+background goroutine, so the runner's startup path never waits for it. The
+runtime empties `tmp` before the runner gets there, so each runner start
+prepares the file again. For one second, sixteen writers keep 1 MiB writes
+of `'x'` in flight, cycling through the file; it stays in place afterwards.
+4 KiB is the floor, and GCP documents 256 KiB as the smallest I/O size that
+reaches a Hyperdisk's throughput ceiling (4 KiB only reaches its IOPS
+ceiling); 1 MiB sits on the atomic write boundary and quarters the per-write
+work, and sixteen in flight hold 16 MiB against the device. On Linux the file
+is opened with `O_DIRECT`, so every write reaches the device before it
+returns: a buffered one-second burst would sit in the page cache and leave
+the disk idle.
 
 Two ext4 properties shape the rest. Extending direct writes serialize on
 the exclusive inode lock, so the writers overwrite blocks inside the file
-size instead of appending. And `fallocate` hands out unwritten extents,
-which ext4 converts to written at IO completion under the inode's exclusive
-`i_data_sem`: with every write converting, the writers queue up on that
-lock after each round and the device idles between rounds. The region stays
-small so only the first pass pays that cost; the rest of the burst
-overwrites initialized blocks and completes inline. A filesystem without
-direct IO falls back to `O_SYNC`, and a disk too full for the region skips
-the preallocation and gets that slower burst. The goroutine then closes and
-removes the file and its directory. The runtime also empties `tmp` at
-startup, so a burst cut off by a crash leaves nothing behind. Hyperdisk
-limits are half-duplex, so the burst also takes the headroom the same data
-disk gives box reads.
+size instead of appending. And `fallocate` hands out unwritten extents, which
+ext4 converts to written at IO completion under the inode's exclusive
+`i_data_sem`: with every write converting, the writers queue up on that lock
+after each round and the device idles between rounds. That is why `Init`
+writes the whole file once, so a burst only ever touches initialized blocks
+and completes inline; a create that arrives before `Init` finishes starts no
+burst, since the fill itself is already loading the disk. A filesystem
+without direct IO falls back to `O_SYNC`. Hyperdisk limits are half-duplex,
+so the burst also takes the headroom the same data disk gives box reads.
 
 `RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC` (default `400`) caps the burst at that
 write throughput; below it the disk's own ceiling applies. The default sits

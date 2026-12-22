@@ -116,14 +116,20 @@ func run() int {
 
 	logger.Info("BoxLite runtime initialized")
 
-	// Benchmark data disk burst on every box create. The runtime empties its
-	// tmp directory at startup, so a burst cut off by a crash leaves nothing.
+	// Benchmark data disk burst on every box create. Init writes the burst
+	// file once on the data disk, so it stays off the startup path; a create
+	// that arrives before it finishes starts no burst.
 	diskLoad := diskload.New(diskload.Config{
-		Dir:             filepath.Join(boxliteClient.HomeDir(), "tmp"),
+		Dir:             filepath.Join(boxliteClient.HomeDir(), "tmp", "diskload"),
 		Logger:          logger,
 		TargetMiBPerSec: cfg.DiskLoadTargetMiBPerSec,
 	})
 	defer diskLoad.Wait()
+	go func() {
+		if err := diskLoad.Init(ctx); err != nil {
+			logger.Warn("Data disk burst file not ready; bursts are disabled", "error", err)
+		}
+	}()
 
 	observeSSHInventory, stopSSHUsage := startSSHUsage(ctx, cfg, boxliteClient, logger)
 	defer stopSSHUsage()

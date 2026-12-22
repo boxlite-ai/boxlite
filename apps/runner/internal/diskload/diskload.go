@@ -7,6 +7,8 @@
 package diskload
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,9 +21,12 @@ import (
 	"time"
 )
 
+// FileName is the burst file Init keeps under Dir.
+const FileName = "burst"
+
 const (
-	// DefaultDuration bounds one burst. The goroutine exits and removes its
-	// file once the deadline passes.
+	// DefaultDuration bounds one burst. The goroutine exits once the deadline
+	// passes; the file stays for the next burst.
 	DefaultDuration = time.Second
 	// DefaultBlockSize is the size of each write. It clears the 4 KiB floor
 	// and the 256 KiB minimum with which Hyperdisk reaches its throughput
@@ -32,19 +37,18 @@ const (
 	// writes hold 16 MiB against the device, several times the 6 MiB that a
 	// ~290 MB/s Hyperdisk needs in flight at its 20 ms loaded latency.
 	DefaultWriters = 16
-	// DefaultRegion is the file size the writers cycle through. fallocate
-	// hands out unwritten extents, and ext4 converts each written range
-	// under the inode's exclusive i_data_sem at IO completion, which
+	// DefaultRegion is the size of the burst file the writers cycle through.
+	// Init writes it once so that every burst overwrites initialized blocks:
+	// fallocate hands out unwritten extents, and ext4 converts each written
+	// range under the inode's exclusive i_data_sem at IO completion, which
 	// serializes the writers and leaves the device idle between rounds.
-	// Cycling through a small region keeps that first pass short: the rest
-	// of the burst overwrites initialized blocks and completes inline.
 	DefaultRegion = 64 << 20
 )
 
 type Config struct {
-	// Dir is the directory on the data disk that holds burst directories.
-	// Pass the runtime's tmp directory: the runtime empties it at startup, so
-	// a burst cut off by a crash leaves nothing behind.
+	// Dir holds the burst file. Pass a directory under the runtime's tmp
+	// directory: the runtime empties it at startup, so Init recreates the
+	// file after every runner start.
 	Dir string
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
@@ -58,8 +62,9 @@ type Config struct {
 	BlockSize int
 	Writers   int
 	Region    int
-	// OpenFile replaces the platform open in tests.
-	OpenFile func(path string) (int, error)
+	// OpenDirect replaces the platform open in tests; extra carries the
+	// creation flags.
+	OpenDirect func(path string, extra int) (int, error)
 }
 
 // Result reports one finished burst.
@@ -77,17 +82,21 @@ func (r Result) MiBPerSecond() float64 {
 	return float64(r.Bytes) / (1 << 20) / r.Duration.Seconds()
 }
 
-// Load runs at most one burst at a time.
+// Load runs at most one burst at a time over the file Init prepares.
 type Load struct {
-	dir       string
+	file      string
 	duration  time.Duration
 	blockSize int
 	writers   int
 	region    int
 	// target is the paced throughput in bytes per second; zero paces nothing.
-	target   int64
-	openFile func(path string) (int, error)
-	log      *slog.Logger
+	target     int64
+	openDirect func(path string, extra int) (int, error)
+	log        *slog.Logger
+	// block is the write buffer every writer shares. Init fills the file
+	// with it while it is still zero, then loads 'x' for the bursts.
+	block []byte
+	ready atomic.Bool
 
 	mu     sync.Mutex
 	active bool
@@ -112,19 +121,19 @@ func New(cfg Config) *Load {
 	if writers <= 0 {
 		writers = DefaultWriters
 	}
-	openFile := cfg.OpenFile
-	if openFile == nil {
-		openFile = openBurstFile
+	openDirect := cfg.OpenDirect
+	if openDirect == nil {
+		openDirect = openDirectFile
 	}
 	return &Load{
-		dir:       cfg.Dir,
-		duration:  duration,
-		blockSize: blockSize,
-		writers:   writers,
-		region:    regionSize(cfg.Region, blockSize*writers),
-		target:    int64(cfg.TargetMiBPerSec * (1 << 20)),
-		openFile:  openFile,
-		log:       logger.With(slog.String("component", "diskload")),
+		file:       filepath.Join(cfg.Dir, FileName),
+		duration:   duration,
+		blockSize:  blockSize,
+		writers:    writers,
+		region:     regionSize(cfg.Region, blockSize*writers),
+		target:     int64(cfg.TargetMiBPerSec * (1 << 20)),
+		openDirect: openDirect,
+		log:        logger.With(slog.String("component", "diskload")),
 	}
 }
 
@@ -141,9 +150,57 @@ func regionSize(configured, stride int) int {
 	return stride
 }
 
+// Init prepares the burst file: it preallocates the region and writes every
+// block of it once, so that bursts only ever overwrite initialized extents
+// and complete inline. Run it in its own goroutine at startup; it does its
+// work on the data disk and a Trigger before it finishes starts nothing.
+func (l *Load) Init(ctx context.Context) error {
+	if err := os.MkdirAll(filepath.Dir(l.file), 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", filepath.Dir(l.file), err)
+	}
+	// The runtime empties its tmp directory before the runner starts, so a
+	// leftover file is not expected; replace one anyway.
+	if err := os.Remove(l.file); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale %s: %w", l.file, err)
+	}
+	fd, err := l.openDirect(l.file, syscall.O_CREAT|syscall.O_EXCL)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", l.file, err)
+	}
+	defer syscall.Close(fd)
+	if err := preallocate(fd, int64(l.region)); err != nil {
+		return fmt.Errorf("preallocate %s: %w", l.file, err)
+	}
+	block, err := newBlock(l.blockSize)
+	if err != nil {
+		return err
+	}
+
+	start := time.Now()
+	written, err := fillRegion(ctx, fd, block, l.writers, l.region)
+	if err != nil {
+		return fmt.Errorf("fill %s: %w", l.file, err)
+	}
+	for i := range block {
+		block[i] = 'x'
+	}
+	l.block = block
+	l.ready.Store(true)
+
+	result := Result{Bytes: written, Duration: time.Since(start)}
+	l.log.Info("Data disk burst file ready", "event", "runner.disk.load.init",
+		"bytes", result.Bytes, "durationMs", result.Duration.Milliseconds(),
+		"mibPerSec", math.Round(result.MiBPerSecond()*10)/10)
+	return nil
+}
+
 // Trigger starts a burst and returns without waiting for it. It reports
-// whether a burst started; a burst already in progress absorbs the trigger.
+// whether a burst started: a burst already in progress absorbs the trigger,
+// and so does an Init that has not finished yet.
 func (l *Load) Trigger() bool {
+	if !l.ready.Load() {
+		return false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.active {
@@ -155,7 +212,7 @@ func (l *Load) Trigger() bool {
 	return true
 }
 
-// Wait blocks until the running burst, if any, has removed its files, then
+// Wait blocks until the running burst, if any, has closed the file, then
 // returns the most recent result.
 func (l *Load) Wait() Result {
 	l.mu.Lock()
@@ -187,59 +244,79 @@ func (l *Load) run(done chan struct{}) {
 	l.mu.Unlock()
 }
 
-// burst writes to a temporary file under Dir until the deadline, then removes
-// the file and its directory. Every write reaches the device before it
-// returns: a buffered one-second burst would sit in the page cache and leave
-// the disk idle.
+// burst overwrites the prepared file until the deadline. Every write reaches
+// the device before it returns and lands on initialized extents, so the
+// completion is inline and a writer re-issues without pause.
 func (l *Load) burst() Result {
-	if err := os.MkdirAll(l.dir, 0o755); err != nil {
-		return Result{Err: fmt.Errorf("create %s: %w", l.dir, err)}
-	}
-	dir, err := os.MkdirTemp(l.dir, "diskload-")
+	fd, err := l.openDirect(l.file, 0)
 	if err != nil {
-		return Result{Err: fmt.Errorf("create burst directory in %s: %w", l.dir, err)}
-	}
-	defer os.RemoveAll(dir)
-
-	path := filepath.Join(dir, "burst")
-	fd, err := l.openFile(path)
-	if err != nil {
-		return Result{Err: fmt.Errorf("open %s: %w", path, err)}
+		return Result{Err: fmt.Errorf("open %s: %w", l.file, err)}
 	}
 	defer syscall.Close(fd)
-	// Best effort: without the region every write extends the file, which
-	// ext4 serializes on the exclusive inode lock, leaving the writers one
-	// deep. A disk too full for the region still gets that slower burst.
-	_ = preallocate(fd, int64(l.region))
-
-	block, release, err := newBlock(l.blockSize)
-	if err != nil {
-		return Result{Err: fmt.Errorf("write %s: %w", path, err)}
-	}
-	defer release()
 
 	start := time.Now()
-	written, err := writeBurst(fd, block, l.writers, l.region,
+	written, err := writeBurst(fd, l.block, l.writers, l.region,
 		newPacer(l.target, int64(l.writers)*int64(l.blockSize), start), start.Add(l.duration))
 	result := Result{Bytes: written, Duration: time.Since(start)}
 	if err != nil {
-		result.Err = fmt.Errorf("write %s: %w", path, err)
+		result.Err = fmt.Errorf("write %s: %w", l.file, err)
 	}
 	return result
 }
 
-// newBlock returns a page-aligned block filled with 'x'. Direct IO requires
-// the buffer address to be aligned to the device's logical sector size, which
-// anonymous memory satisfies and heap allocation does not.
-func newBlock(size int) ([]byte, func(), error) {
+// newBlock returns a page-aligned, zeroed block. Direct IO requires the buffer
+// address to be aligned to the device's logical sector size, which anonymous
+// memory satisfies and heap allocation does not.
+func newBlock(size int) ([]byte, error) {
 	block, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
 	if err != nil {
-		return nil, nil, fmt.Errorf("allocate %d-byte write buffer: %w", size, err)
+		return nil, fmt.Errorf("allocate %d-byte write buffer: %w", size, err)
 	}
-	for i := range block {
-		block[i] = 'x'
+	return block, nil
+}
+
+// fillRegion writes every block of the region once. It stops when ctx is
+// cancelled, which leaves the file partially initialized and fails Init.
+func fillRegion(ctx context.Context, fd int, block []byte, writers, region int) (int64, error) {
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		total    int64
+		firstErr error
+	)
+	for i := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stride := int64(writers) * int64(len(block))
+			var written int64
+			var err error
+			for offset := int64(i) * int64(len(block)); offset < int64(region); offset += stride {
+				if ctx.Err() != nil {
+					err = ctx.Err()
+					break
+				}
+				n, writeErr := syscall.Pwrite(fd, block, offset)
+				if writeErr != nil {
+					err = writeErr
+					break
+				}
+				if n != len(block) {
+					err = io.ErrShortWrite
+					break
+				}
+				written += int64(n)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			total += written
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}()
 	}
-	return block, func() { syscall.Munmap(block) }, nil
+	wg.Wait()
+	return total, firstErr
 }
 
 // pacer caps the writers' combined throughput at target bytes per second.

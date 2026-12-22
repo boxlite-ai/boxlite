@@ -26,6 +26,9 @@ func TestCreateBoxTriggersDataDiskLoadWithoutWaiting(t *testing.T) {
 		Region:    4 << 20,
 	})
 	e := &Executor{backend: &memoryBackend{}, diskLoad: load}
+	if err := load.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 
 	start := time.Now()
 	if _, err := e.createBox(context.Background(), &apiclient.Job{Payload: &raw}); err != nil {
