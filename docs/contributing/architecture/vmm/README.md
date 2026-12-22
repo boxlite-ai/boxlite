@@ -1228,6 +1228,19 @@ and the shim controller:
   `VmmError::Unsupported`. In `litebox::checkpoint::pause()`, only
   `Unsupported` and `InvalidInput` disarm `ResumeGuard`; `Failed`, `TimedOut`,
   and `InvalidState` keep it armed so ambiguous pauses attempt `Resume`.
+  Before sending `Pause`, `capture_full_checkpoint_with_platform()` checks
+  `vm.list_mounts()`: non-empty active hot mounts are rejected with
+  `BoxliteError::Unsupported`, `VmmError::Unsupported` and empty results
+  proceed, and any other error fails closed.
+  `ResumeGuard` tracks a three-state machine (`Pending` / `Failed` / `Done`)
+  and verifies `VmReply::Resumed`: an explicit `Resume` transitions to `Failed`
+  before sending so a failure or panic never triggers a duplicate `Resume` in
+  `Drop`, while still cleaning `tmp/checkpoint` best-effort. When `Resume`
+  fails (including after a `Save` timeout), `capture_full_checkpoint_with_platform()`
+  leaves the VM alive without sending `Stop` and, while holding disk and
+  lifecycle admission, fences both in-memory and DB state to `BoxStatus::Paused`
+  (retaining the in-memory fence if DB persistence fails) until explicit
+  `stop()` cleans up the box.
   Runtime enablement (`EngineCapabilities::checkpoint_export` and
   `memory_checkpoint_platform()`) remains fail-closed until end-to-end restore
   and export hardening land.

@@ -977,6 +977,7 @@ async fn checkpoint_resume_guard_drops_slot_after_resume() {
         !slot_dir.exists(),
         "capture directory must be removed after Resume completes"
     );
+    assert_eq!(bx.state.read().status, BoxStatus::Running);
 }
 
 #[tokio::test]
@@ -1067,4 +1068,235 @@ async fn checkpoint_pause_timeout_and_invalid_state_keep_resume_guard_armed() {
         }
         assert_eq!(resumes.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn ensure_no_active_mounts_handles_all_four_outcomes() {
+    use crate::vmm::{ControlMount, VmmError};
+
+    let active = vec![ControlMount {
+        export: "vol0".into(),
+        source: "/host/src".into(),
+        target: "/guest/mnt".into(),
+        read_only: false,
+    }];
+    let err = ensure_no_active_mounts(Ok(active)).unwrap_err();
+    assert!(
+        matches!(err, BoxliteError::Unsupported(ref msg) if msg.contains("1 active hot mount")),
+        "unexpected error: {err:?}"
+    );
+
+    ensure_no_active_mounts(Ok(Vec::new())).unwrap();
+    ensure_no_active_mounts(Err(VmmError::Unsupported("list_mounts"))).unwrap();
+
+    let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "socket dropped");
+    let err = ensure_no_active_mounts(Err(VmmError::Unavailable(io_err))).unwrap_err();
+    assert!(
+        err.to_string().contains("socket dropped"),
+        "expected fail-closed transport error, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_save_failure_with_failed_resume_fences_paused_without_stop() {
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    prepare_checkpoint_disks(bx);
+    let tmp_dir = bx.layout.tmp_dir();
+    let slot_dir = checkpoint_capture_dir(&tmp_dir);
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let resumes_server = Arc::clone(&resumes);
+    let saw_stop = Arc::new(AtomicBool::new(false));
+    let saw_stop_server = Arc::clone(&saw_stop);
+    vmm_socket::serve(&bx.layout.sockets().vmm_sock(), move |op, _| {
+        let ControlOp::Vm { command } = op else {
+            panic!()
+        };
+        match command {
+            VmCommand::Pause => Ok(ControlReply::Vm(VmReply::Paused)),
+            VmCommand::Save => {
+                let dir = checkpoint_capture_dir(&tmp_dir);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(STATE_FILENAME), b"partial-state").unwrap();
+                Err(ControlError::Failed("save timed out".into()))
+            }
+            VmCommand::Resume => {
+                resumes_server.fetch_add(1, Ordering::SeqCst);
+                Err(ControlError::Failed("resume failed".into()))
+            }
+            VmCommand::Stop => {
+                saw_stop_server.store(true, Ordering::SeqCst);
+                Ok(ControlReply::Vm(VmReply::StopRequested))
+            }
+        }
+    })
+    .unwrap();
+
+    let error = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("Save failure with failed Resume must return an error");
+    assert!(
+        matches!(error, BoxliteError::Engine(ref msg)
+            if msg.contains("save timed out") && msg.contains("paused") && msg.contains("stop()")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
+    assert!(!saw_stop.load(Ordering::SeqCst), "must not send Stop to VM");
+    assert!(!slot_dir.exists(), "slot dir must be cleaned best-effort");
+    assert_eq!(bx.state.read().status, BoxStatus::Paused);
+    let (_, persisted) = bx
+        .runtime
+        .box_manager
+        .box_by_id(bx.id())
+        .unwrap()
+        .expect("box persisted in DB");
+    assert_eq!(persisted.status, BoxStatus::Paused);
+
+    // Subsequent export and exec must be fenced while Paused.
+    let export_err = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("Paused box must reject subsequent export");
+    assert!(
+        matches!(export_err, BoxliteError::InvalidState(ref msg) if msg.contains("is paused")),
+        "unexpected export error: {export_err:?}"
+    );
+    let exec_err = bx
+        .ensure_usable_without_rerunning_main("exec")
+        .expect_err("Paused box must reject exec");
+    assert!(
+        matches!(exec_err, BoxliteError::InvalidState(ref msg) if msg.contains("is paused")),
+        "unexpected exec error: {exec_err:?}"
+    );
+
+    // Swap shim.pid to a stand-in child so explicit stop() cleans up without
+    // signalling the test runner process.
+    let (mut child, _vm) =
+        crate::vmm::controller::stand_in_shim(&bx.layout, bx.id(), bx.config.engine_kind);
+    let mut state = bx.state.read().clone();
+    state.set_pid(Some(child.id()));
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    *bx.state.write() = state;
+
+    bx.stop().await.unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let (_, after_stop) = bx
+        .runtime
+        .box_manager
+        .box_by_id(bx.id())
+        .unwrap()
+        .expect("stopped box persisted in DB");
+    assert_eq!(after_stop.status, BoxStatus::Stopped);
+    assert_eq!(after_stop.pid, None);
+}
+
+#[tokio::test]
+async fn checkpoint_explicit_resume_failure_after_save_fences_paused_without_duplicate_resume() {
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    prepare_checkpoint_disks(bx);
+    let tmp_dir = bx.layout.tmp_dir();
+    let slot_dir = checkpoint_capture_dir(&tmp_dir);
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let resumes_server = Arc::clone(&resumes);
+    let saw_stop = Arc::new(AtomicBool::new(false));
+    let saw_stop_server = Arc::clone(&saw_stop);
+    vmm_socket::serve(&bx.layout.sockets().vmm_sock(), move |op, _| {
+        let ControlOp::Vm { command } = op else {
+            panic!()
+        };
+        match command {
+            VmCommand::Pause => Ok(ControlReply::Vm(VmReply::Paused)),
+            VmCommand::Save => {
+                let files = checkpoint_capture_files(&tmp_dir);
+                fs::create_dir_all(files.state_path.parent().unwrap()).unwrap();
+                fs::write(&files.state_path, b"state-bytes").unwrap();
+                fs::write(&files.memory_path, b"memory-bytes").unwrap();
+                Ok(ControlReply::Vm(VmReply::Saved))
+            }
+            VmCommand::Resume => {
+                resumes_server.fetch_add(1, Ordering::SeqCst);
+                Err(ControlError::Failed("resume rpc failed".into()))
+            }
+            VmCommand::Stop => {
+                saw_stop_server.store(true, Ordering::SeqCst);
+                Ok(ControlReply::Vm(VmReply::StopRequested))
+            }
+        }
+    })
+    .unwrap();
+
+    let error = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("explicit Resume failure must return an error");
+    assert!(
+        matches!(error, BoxliteError::Engine(ref msg)
+            if msg.contains("resume rpc failed") && msg.contains("paused") && msg.contains("stop()")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        resumes.load(Ordering::SeqCst),
+        1,
+        "Drop must not send a duplicate Resume after explicit Resume fails"
+    );
+    assert!(!saw_stop.load(Ordering::SeqCst), "must not send Stop to VM");
+    assert!(!slot_dir.exists(), "slot dir must be cleaned best-effort");
+    assert_eq!(bx.state.read().status, BoxStatus::Paused);
+    let (_, persisted) = bx
+        .runtime
+        .box_manager
+        .box_by_id(bx.id())
+        .unwrap()
+        .expect("box persisted in DB");
+    assert_eq!(persisted.status, BoxStatus::Paused);
+}
+
+#[tokio::test]
+async fn checkpoint_wrong_resume_reply_fences_paused() {
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    prepare_checkpoint_disks(bx);
+    vmm_socket::serve(&bx.layout.sockets().vmm_sock(), move |op, _| {
+        let ControlOp::Vm { command } = op else {
+            panic!()
+        };
+        match command {
+            VmCommand::Pause => Ok(ControlReply::Vm(VmReply::Paused)),
+            VmCommand::Save => Err(ControlError::Failed("save failed".into())),
+            VmCommand::Resume => Ok(ControlReply::Vm(VmReply::Paused)),
+            VmCommand::Stop => panic!("unexpected stop command"),
+        }
+    })
+    .unwrap();
+
+    let error = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("mismatched Resume reply must fail capture");
+    assert!(
+        matches!(error, BoxliteError::Engine(ref msg)
+            if msg.contains("save failed") && msg.contains("paused")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(bx.state.read().status, BoxStatus::Paused);
+    let (_, persisted) = bx
+        .runtime
+        .box_manager
+        .box_by_id(bx.id())
+        .unwrap()
+        .expect("box persisted in DB");
+    assert_eq!(persisted.status, BoxStatus::Paused);
 }

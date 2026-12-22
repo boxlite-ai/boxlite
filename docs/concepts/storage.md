@@ -185,7 +185,10 @@ two independent formats and version namespaces:
    - **Cancel-safe full checkpoint export (`format: "full"`):** Full checkpoint
      export rejects boxes configured with `secrets` before capture. The Runtime
      holds disk and lifecycle admission, checks for pending outbound revisions,
-     and freezes copy options. The original launch pins the writable container
+     queries `vm.list_mounts()` before sending `Pause` (rejecting non-empty
+     active hot mounts with `Unsupported`, allowing empty results and
+     `VmmError::Unsupported`, and failing closed on any other error), and
+     freezes copy options. The original launch pins the writable container
      disk (`vda`), immutable backing files in `images/disk-images` or `bases`,
      and the read-only guest disk (`vdb`) in `bases` or the box's own
      `checkpoint`; a reattached handle without that evidence cannot export
@@ -197,7 +200,15 @@ two independent formats and version namespaces:
      both are non-empty regular files owned by the current effective UID with
      distinct inodes, and copies `vda` and `vdb` before sending `Resume`. A
      host-side RAII guard removes `tmp/checkpoint` and sends best-effort
-     `Resume` on error or cancellation. After `Resume` succeeds, the Runtime
+     `Resume` (expecting `VmReply::Resumed`) on error or cancellation, without
+     resending `Resume` if the explicit `Resume` call already failed or
+     panicked. If post-pause capture fails and `Resume` also fails (including
+     `Save` timeout, mismatched reply, or explicit `Resume` failure), the
+     Runtime does not kill the VM; while still holding admission locks it
+     fences both in-memory and persisted state to `Paused` (keeping the
+     in-memory fence even if persistence fails) so subsequent `exec`, `export`,
+     and `clone` calls are rejected until an explicit `stop()` cleans up the
+     box. After `Resume` succeeds, the Runtime
      removes `tmp/checkpoint`, copies both opened descriptors into staging, and
      flattens the copied container disk against the pinned backing files. The
      blocking worker retains admission through guest channel reset even on
