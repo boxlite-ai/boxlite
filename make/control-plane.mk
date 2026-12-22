@@ -1,28 +1,29 @@
-CP_MEMBERS := cp-audit cp-contracts cp-common cp-database cp-valkey cp-storage cp-http cp-pubsub cp-rpc cp-runner cp-api cp-bench cp-autoscaler
-CP_PACKAGES := $(if $(CRATE),-p $(CRATE),-p 'cp-*')
+CP_MANIFEST := --manifest-path src/apps/Cargo.toml --locked
+CP_PACKAGES := $(if $(CRATE),-p $(CRATE),--workspace)
+
 .PHONY: cp-test cp-fmt cp-lint cp-build cp-run
 cp-test:
-	cargo test $(CP_PACKAGES) $(CP_TEST_ARGS)
+	cargo test $(CP_MANIFEST) $(CP_PACKAGES) $(CP_TEST_ARGS)
 cp-build:
-	cargo build $(CP_PACKAGES)
+	cargo build $(CP_MANIFEST) $(CP_PACKAGES)
 cp-run:
-	cargo run -p $(CRATE) $(CP_RUN_ARGS)
+	cargo run $(CP_MANIFEST) -p $(CRATE) $(CP_RUN_ARGS)
 cp-fmt:
-	cargo fmt $(foreach p,$(or $(CRATE),$(CP_MEMBERS)),-p $(p)) $(CP_FMT_ARGS)
+	cargo fmt --manifest-path src/apps/Cargo.toml $(if $(CRATE),-p $(CRATE),--all) $(CP_FMT_ARGS)
 cp-lint:
-	cargo clippy $(CP_PACKAGES) --all-targets -- -D warnings
+	cargo clippy $(CP_MANIFEST) $(CP_PACKAGES) --all-targets -- -D warnings
 include make/cp-local.mk
 
 .PHONY: cp-telemetry cp-runner cp-api cp-autoscaler
 cp-telemetry:
-	cargo run -p cp-common --example telemetry
-	cargo run -p cp-api --example trace
+	cargo run $(CP_MANIFEST) -p cp-common --example telemetry
+	cargo run $(CP_MANIFEST) -p cp-integration-tests --example trace
 cp-runner:
-	cargo run -p cp-runner --example runner
+	cargo run $(CP_MANIFEST) -p cp-runner --example runner
 cp-api:
-	$(if $(CP_DATABASE_URL),,python3 -B apps/control-plane/local/with_endpoints.py )cargo test -p cp-api -- --ignored --nocapture
+	$(if $(CP_DATABASE_URL),,python3 -B src/apps/local/with_endpoints.py )cargo test $(CP_MANIFEST) -p cp-api -p cp-integration-tests -p cp-clickhouse -- --ignored --nocapture
 cp-autoscaler:
-	cargo run -p cp-autoscaler
+	cargo run $(CP_MANIFEST) -p cp-autoscaler
 include make/cp-bench.mk
 include make/cp-ci.mk
 include make/cp-peers.mk

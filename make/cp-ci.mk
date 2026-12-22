@@ -1,13 +1,13 @@
 # Each library must compile without feature unification from another member.
 .PHONY: cp-deps cp-compat cp-kvm
 cp-deps:
-	python3 -B apps/control-plane/ci/test_boundaries.py
-	python3 -B apps/control-plane/ci/dependencies.py
+	python3 -B src/apps/ci/test_boundaries.py
+	python3 -B src/apps/ci/dependencies.py
 
 cp-compat:
-	python3 -B apps/control-plane/ci/wire.py
-	python3 -B apps/control-plane/ci/test_wire.py
-	python3 -B apps/control-plane/ci/fixtures.py
+	python3 -B src/apps/ci/wire.py
+	python3 -B src/apps/ci/test_wire.py
+	python3 -B src/apps/ci/fixtures.py
 
 # Native Runtime qualification is separate from the simulated Runner integration.
 cp-kvm: _ensure-kvm _ensure-vmm-kernel

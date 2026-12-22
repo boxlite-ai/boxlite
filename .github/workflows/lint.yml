@@ -12,6 +12,7 @@ on:
       - '**/*.h'
       - '**/*.go'
       - '**/Cargo.toml'
+      - '!src/apps/**'
       - 'Cargo.lock'
       - 'sdks/python/**'
       - 'sdks/node/**'
@@ -76,8 +77,14 @@ jobs:
           ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
           filters: |
             rust:
-              - '**/*.rs'
-              - '**/Cargo.toml'
+              - '*.rs'
+              - '!(src)/**/*.rs'
+              - 'src/*.rs'
+              - 'src/!(apps)/**/*.rs'
+              - 'Cargo.toml'
+              - '!(src)/**/Cargo.toml'
+              - 'src/Cargo.toml'
+              - 'src/!(apps)/**/Cargo.toml'
               - 'Cargo.lock'
             python:
               - 'sdks/python/**/*.py'

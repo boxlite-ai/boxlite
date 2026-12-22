@@ -50,6 +50,7 @@ on:
       - 'scripts/build/build-vmm-boot.sh'
       - 'sdks/**'
       - '**/Cargo.toml'
+      - '!src/apps/**'
       - 'Cargo.lock'
       - '.gitmodules'
       - '.github/workflows/e2e-local.yml'
@@ -69,6 +70,7 @@ on:
       - 'scripts/build/build-vmm-boot.sh'
       - 'sdks/**'
       - '**/Cargo.toml'
+      - '!src/apps/**'
       - 'Cargo.lock'
       - '.gitmodules'
       - '!**/*.md'
@@ -102,13 +104,13 @@ permissions:
   contents: read
 
 env:
-  GCP_PROJECT: boxlite-dev-project
+  GCP_PROJECT: example-ultra
   GCP_ZONE: us-east5-a
   GCP_INSTANCE: ci-gha-e2e-1
   GCP_FALLBACK_ZONE: us-east4-a
   GCP_FALLBACK_INSTANCE: ci-gha-e2e-2
-  GCP_WORKLOAD_IDENTITY_PROVIDER: projects/929248348760/locations/global/workloadIdentityPools/ci-gha-e2e/providers/github
-  GCP_SERVICE_ACCOUNT: ci-gha-e2e-ctl@boxlite-dev-project.iam.gserviceaccount.com
+  GCP_WORKLOAD_IDENTITY_PROVIDER: projects/123456789012/locations/global/workloadIdentityPools/ci-gha-e2e/providers/github
+  GCP_SERVICE_ACCOUNT: ci-gha-e2e-ctl@example-ultra.iam.gserviceaccount.com
   RUNNER_LABEL: gcp-e2e
 
 jobs:
