@@ -107,6 +107,29 @@ Run `make test:integration:vmm:nested` with a static C toolchain and Python 3.
 The test checks isolation alongside an ordinary box and runs a child vCPU to `KVM_EXIT_HLT`.
 A statically linked Native VMM boots the pinned Linux kernel with two child vCPUs and repeats after restart.
 
+## Full memory checkpoint E2E tests
+
+In addition to the ignored Rust test in `src/boxlite/tests/checkpoint_e2e.rs`,
+the CLI and SDK suites include local full memory checkpoint cross-box restore
+E2E tests. Each requires Linux x86_64, read/write `/dev/kvm`, `VMM_KERNEL` set
+to an ELF kernel (for example from `make vmm:boot`), and
+`BOXLITE_TEST_REGISTRIES=local` (the default for SDK integration targets); when
+prerequisites are absent, each test skips cleanly instead of failing.
+
+| Surface | Test file | Command |
+| --- | --- | --- |
+| CLI | `src/cli/tests/checkpoint_full_e2e.rs` | `make test:integration:cli FILTER=cli_full_checkpoint_import_and_cross_box_restore` |
+| Python | `sdks/python/tests/test_full_checkpoint_e2e.py` | `make test:integration:python PYTEST_FILTER='-k full_checkpoint'` |
+| Node.js | `sdks/node/tests/full-checkpoint.integration.test.ts` | `make test:integration:node VITEST_FILTER='tests/full-checkpoint.integration.test.ts'` |
+| Go | `sdks/go/integration/archive/full_checkpoint_test.go` | `make test:integration:go FILTER=TestIntegrationFullMemoryCheckpointCrossBoxRestore` |
+| C | `sdks/c/tests/test_full_checkpoint_integration.c` | `make test:integration:c CTEST_FILTER='-R test_full_checkpoint_integration'` |
+
+The Python and Node.js `AdvancedBoxOptions` APIs do not expose `kernel_path`
+yet, so those two tests seed the initial `Configured` native box with
+`BOXLITE_EXPERIMENTAL=custom-kernel boxlite create --vmm native --kernel "$VMM_KERNEL"`
+in an isolated home directory before reopening that home through the SDK to
+start, export, import, restore, and verify the box.
+
 ## Where to look when it stops
 
 The guest's console lands in `logs/console.log` under the box
