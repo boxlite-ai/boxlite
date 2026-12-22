@@ -245,16 +245,19 @@ The job reads the latest `CodeRabbit` run from App `347564` every 30 seconds, up
 41 reads with a 22-minute job timeout. Only completed `success`, `neutral` and `skipped`
 conclusions pass. An API error, ambiguous result, failed review or timeout fails the job.
 
-GitHub groups runs by workflow, event and PR number. A push or manual draft conversion
-requests cancellation of the previous wait for that PR. Cancellation is asynchronous.
+GitHub groups runs by workflow, event and PR number. Only the first attempt of a
+new PR event requests cancellation of the active wait. Cancellation is asynchronous.
 
 ```text
 PR 42 event      GitHub Actions               Wait A      Wait B      Draft job
 Push A       ──▶ start A                      polling
 Push B       ──▶ cancel A and schedule B      stopping    polling
+Rerun A      ──▶ queue A behind B             pending     polling
 Manual draft ──▶ cancel B and evaluate job    stopped     stopping    skipped
 ```
 
+A rerun can [replace a pending run](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+in the same group. Rerun only the current PR head.
 Automatic draft conversion by the author-review bot can suppress the event.
 Other PRs and merge groups have separate groups. The job cannot cancel the App's review.
 
@@ -263,6 +266,8 @@ request another review on the same SHA, rerun `CodeRabbit (PR)` after the review
 
 **Before considering any rule change**, verify ready PRs, forks, stack entry, cancellation
 and the named merge-group skip after the workflow lands on main.
+Check that rerunning an older workflow leaves the current wait running. During a
+same-SHA review, verify that the API returns the active run over a previous success.
 [Required status checks](https://docs.github.com/en/rest/repos/rules#update-a-repository-ruleset)
 identify a name and App. Multiple workflows can publish that name through GitHub Actions.
 

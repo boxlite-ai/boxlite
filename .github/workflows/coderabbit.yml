@@ -15,7 +15,7 @@ permissions:
 concurrency:
   # Target events share the base ref. Use the PR number across pushes and draft transitions.
   group: coderabbit-admission-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' && github.run_attempt == '1' }}
 
 jobs:
   review:

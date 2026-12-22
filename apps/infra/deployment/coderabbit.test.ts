@@ -50,23 +50,25 @@ test('CodeRabbit uses the trusted target workflow and skips drafts and merge gro
   }
 })
 
-test('a push or manual draft conversion cancels only the same PR wait', () => {
+test('only new PR events can cancel an active wait for that PR', () => {
   const { concurrency } = workflow
   assert.ok(concurrency, 'a superseded CodeRabbit wait must be cancelled at workflow level')
-  const policy = (event_name: string, event: object) => {
-    const github = { event_name, event, ref: 'refs/heads/main' }
+  const policy = (event_name: string, event: object, run_attempt = '1') => {
+    const github = { event_name, event, run_attempt, ref: 'refs/heads/main' }
     const render = (value: string) => value.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_, expr) => evaluate(expr, github))
     return { group: render(concurrency.group), cancel: render(concurrency['cancel-in-progress']) }
   }
-  const pr = (number: number, action: string, sha: string) =>
-    policy('pull_request_target', {
-      action,
-      pull_request: { number, draft: action === 'converted_to_draft', head: { sha } },
-    })
+  const pr = (number: number, action: string, sha: string, attempt?: string) =>
+    policy(
+      'pull_request_target',
+      { action, pull_request: { number, draft: action === 'converted_to_draft', head: { sha } } },
+      attempt,
+    )
   const queue = (head_sha: string) => policy('merge_group', { action: 'checks_requested', merge_group: { head_sha } })
   const first = pr(42, 'opened', 'a')
   assert.equal(first.cancel, 'true')
   assert.deepEqual(pr(42, 'synchronize', 'b'), first)
+  assert.deepEqual(pr(42, 'opened', 'a', '2'), { group: first.group, cancel: 'false' })
   assert.deepEqual(pr(42, 'converted_to_draft', 'b'), first)
   assert.notEqual(pr(43, 'opened', 'a').group, first.group)
   assert.equal(queue('a').cancel, 'false')
