@@ -3,6 +3,7 @@
 import { BoxliteError } from '@/api/errors'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Trash2 } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { useApi } from '@/hooks/useApi'
@@ -226,15 +227,38 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
                   {busy === 'test' ? 'Sending…' : 'Send test'}
                 </Button>
               )}
-              <Button
-                className="ml-auto"
-                type="submit"
-                disabled={disabled || !url.trim() || (!dirty && data.status !== 'failed')}
-              >
-                {busy === 'save' ? 'Saving…' : data.status === 'unconfigured' ? 'Save' : 'Save changes'}
-              </Button>
+              <div className="ml-auto flex items-center gap-2">
+                {data.status !== 'unconfigured' && (
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="icon"
+                    aria-label="Remove callback"
+                    title="Remove callback"
+                    aria-expanded={confirmRemove}
+                    disabled={disabled || dirty}
+                    onClick={() => setConfirmRemove(!confirmRemove)}
+                  >
+                    <Trash2 aria-hidden="true" />
+                  </Button>
+                )}
+                <Button type="submit" disabled={disabled || !url.trim() || (!dirty && data.status !== 'failed')}>
+                  {busy === 'save' ? 'Saving…' : data.status === 'unconfigured' ? 'Save' : 'Save changes'}
+                </Button>
+              </div>
             </div>
           </form>
+          {confirmRemove && data.status !== 'unconfigured' && (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <span>Stop delivery and remove this callback?</span>
+              <Button size="sm" variant="destructive" disabled={disabled} onClick={() => void run('remove')}>
+                Confirm removal
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setConfirmRemove(false)}>
+                Cancel
+              </Button>
+            </div>
+          )}
           {delivery && !dirty && active && (
             <DeliveryResult key={delivery.testId} organizationId={organizationId} test={delivery} />
           )}
@@ -264,31 +288,6 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
               >
                 {secret ? 'Hide' : 'Show'}
               </Button>
-            </div>
-          )}
-          {data.status !== 'unconfigured' && (
-            <div className="flex flex-wrap items-center gap-2">
-              {confirmRemove ? (
-                <>
-                  <span>Stop delivery and remove this callback?</span>
-                  <Button size="sm" variant="destructive" disabled={disabled} onClick={() => void run('remove')}>
-                    Confirm removal
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => setConfirmRemove(false)}>
-                    Cancel
-                  </Button>
-                </>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="text-destructive"
-                  disabled={disabled || dirty}
-                  onClick={() => setConfirmRemove(true)}
-                >
-                  Remove callback
-                </Button>
-              )}
             </div>
           )}
         </>

@@ -172,7 +172,7 @@ describe('Organization settings', () => {
   const initial = { status: 'active', url: 'https://hooks.example.com/first', revision: 1 }
   function callbackButton(text: string) {
     const button = Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-labelledby="webhook"] button')).find(
-      (b) => b.textContent === text,
+      (b) => (b.getAttribute('aria-label') ?? b.textContent) === text,
     )
     if (!button) throw Error('Missing callback button ' + text)
     return button
@@ -317,6 +317,23 @@ describe('Organization settings', () => {
     expect(webhook.saveWebhookCallback).toHaveBeenCalledWith('org-1', { url: initial.url })
   })
 
+  it('places the remove icon beside Save changes and lets the owner cancel without saving', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    await openCallbacks()
+    const remove = callbackButton('Remove callback')
+    expect(remove.nextElementSibling).toBe(callbackButton('Save changes'))
+    expect(remove.querySelector('svg')).not.toBeNull()
+    expect(remove.textContent).toBe('')
+    expect(remove.type).toBe('button')
+    await clickCallback('Remove callback')
+    await clickCallback('Cancel')
+    expect(document.body.textContent).not.toContain('Confirm removal')
+    expect(webhook.deleteWebhookCallback).not.toHaveBeenCalled()
+    expect(webhook.saveWebhookCallback).not.toHaveBeenCalled()
+    await editAddress('https://hooks.example.com/edited')
+    expect(callbackButton('Remove callback').disabled).toBe(true)
+  })
+
   it('reveals the signing secret only on demand and requires confirmation to remove', async () => {
     webhook.getWebhookCallback.mockResolvedValue({ data: initial })
     webhook.getWebhookSigningSecret.mockResolvedValue({ data: { key: 'whsec_test' } })
@@ -331,6 +348,7 @@ describe('Organization settings', () => {
     await clickCallback('Confirm removal')
     expect(webhook.deleteWebhookCallback).toHaveBeenCalledWith('org-1')
     await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>('#webhook-url')?.value).toBe(''))
+    expect(document.querySelector('button[aria-label="Remove callback"]')).toBeNull()
   })
 
   it('discards the previous secret and address when the selected organization changes', async () => {

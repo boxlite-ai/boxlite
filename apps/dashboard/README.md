@@ -418,7 +418,8 @@ The Dashboard waits 1.5 seconds before checking delivery. It continues checking
 pending results and retrying HTTP 503 responses for up to 30 seconds.
 **Check again** looks up the same test without sending another callback.
 Results are available for five minutes or until you change the callback.
-To stop deliveries, choose **Remove callback** and confirm the removal.
+To stop deliveries, select the red trash icon beside **Save changes**, then
+choose **Confirm removal**. **Cancel** keeps the callback active.
 
 If existing subscriptions require review, contact support before editing them.
 See the [callback API](../api/src/webhook/README.md#organization-callback) for
