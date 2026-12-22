@@ -129,9 +129,9 @@ Each lock file is only a flock carrier: it is empty, the kernel keeps the lock
 state, and startup recovery deletes every lock file and rebuilds both sets from
 the database. The runtime's two managers therefore use `TmpFileLockManager`,
 which keeps the files in memory under `/dev/shm/boxlite-<uid>/<home>/locks` on
-Linux and falls back to `<home>/locks` elsewhere. That takes each lock-file
-creation off the data disk, where a checkpoint import or a box removal would
-otherwise hold the allocation lock for hundreds of milliseconds and queue every
+Linux and falls back to `<home>/locks` elsewhere. It also reserves the ID
+under the allocation lock and creates the file outside it, undoing the
+reservation if creation fails, so a slow lock-file creation queues no
 concurrent create behind it.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract

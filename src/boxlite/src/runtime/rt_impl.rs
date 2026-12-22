@@ -709,9 +709,9 @@ impl RuntimeImpl {
         // Both namespaces keep their lock files in memory (TmpFileLockManager).
         // The files are only flock carriers, and recover_boxes clears them all
         // at startup before rebuilding both sets from the database, so they
-        // never need to outlive the process. Off the data disk, the lock-file
-        // create_new inside the allocation lock no longer waits behind a
-        // checkpoint import or a box removal and queues no concurrent create.
+        // never need to outlive the process. TmpFileLockManager also creates
+        // each file outside the allocation lock, so a slow lock-file creation
+        // queues no concurrent create behind it.
         let lock_manager: Arc<dyn LockManager> =
             Arc::new(TmpFileLockManager::new(layout.locks_dir()).map_err(|e| {
                 BoxliteError::Storage(format!(

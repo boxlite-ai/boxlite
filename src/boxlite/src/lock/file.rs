@@ -366,23 +366,39 @@ impl Locker for FileLock {
 unsafe impl Send for FileLock {}
 unsafe impl Sync for FileLock {}
 
-/// [`FileLockManager`] for lock files that live in memory rather than on disk.
+/// Lock manager whose lock files live in memory and whose allocation keeps the
+/// file creation out of the allocation lock.
 ///
 /// A lock file is only a flock carrier: it is empty, the kernel keeps the lock
 /// state, and nothing is read back from it. The runtime's lifecycle and disk
 /// locks need not survive the process either, because startup recovery clears
 /// every lock file and rebuilds both sets from the database. Their files can
-/// therefore sit on a tmpfs instead of the home's disk, where a checkpoint
-/// import or a box removal would otherwise turn each `create_new` inside the
-/// allocation lock into hundreds of milliseconds and queue every concurrent
-/// create behind it.
+/// therefore sit on a tmpfs instead of the home's disk.
+///
+/// Allocation also must not serialize on that file creation. [`FileLockManager`]
+/// creates the file while holding its process-wide allocation lock, which is
+/// fine for a ~50 µs metadata operation but lets a slow disk turn every
+/// concurrent create into a queue behind it. Here the lock only reserves the
+/// lowest free ID in the set; the file is created afterwards, and [`Reservation`]
+/// removes the reservation again when creation fails or panics. Two allocators
+/// still never share an ID because the reservation is one critical section.
+/// Startup recovery's `clear_all_locks` runs before the runtime allocates, so
+/// it never interleaves with a reservation whose file does not exist yet.
 ///
 /// [`Self::tmpfs_locks_dir`] names the in-memory directory for a home:
 /// `/dev/shm/boxlite-<uid>/<home>/locks` on Linux, where `/dev/shm` is a tmpfs
-/// every user can write. The locking itself is [`FileLockManager`]'s.
+/// every user can write. Everything but allocation is the wrapped
+/// [`FileLockManager`]'s; this type reaches into its private state because
+/// both live in this module.
 pub struct TmpFileLockManager {
     inner: FileLockManager,
+    /// Test seam run before a lock file is created, outside every lock.
+    #[cfg(test)]
+    create_hook: Option<CreateHook>,
 }
+
+#[cfg(test)]
+type CreateHook = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
 impl TmpFileLockManager {
     /// Open the lock directory `lock_dir`, creating it private to this user.
@@ -401,7 +417,48 @@ impl TmpFileLockManager {
         })?;
         Ok(Self {
             inner: FileLockManager::new(&lock_dir)?,
+            #[cfg(test)]
+            create_hook: None,
         })
+    }
+
+    /// Run `hook` before every lock file creation, after the ID is reserved.
+    #[cfg(test)]
+    fn with_create_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    {
+        self.create_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Reserve the lowest free ID in one allocation-lock critical section. The
+    /// caller creates the lock file afterwards, outside the lock, and undoes
+    /// the reservation if that fails.
+    fn reserve_next_id(&self) -> LockId {
+        let inner = &self.inner;
+        let _guard = inner.alloc_lock.lock().unwrap();
+        let mut allocated = inner.allocated.write().unwrap();
+        let mut id = 0u32;
+        while allocated.contains(&LockId(id)) {
+            id = id.checked_add(1).expect("lock ID overflow");
+        }
+        allocated.insert(LockId(id));
+        LockId(id)
+    }
+
+    /// Create the lock file at `path` outside the allocation lock, so that one
+    /// allocator's I/O latency cannot serialize the others.
+    fn create_lock_file(&self, path: &Path) -> std::io::Result<File> {
+        #[cfg(test)]
+        if let Some(hook) = &self.create_hook {
+            hook()?;
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
     }
 
     /// The in-memory lock directory for `home_dir`, when the host has a tmpfs
@@ -427,9 +484,58 @@ impl TmpFileLockManager {
     }
 }
 
+/// Removes a reserved ID from a manager's `allocated` set when dropped before
+/// [`Self::disarm`], so a failed or panicking lock-file creation leaves no ID
+/// without a file behind.
+struct Reservation<'a> {
+    manager: &'a FileLockManager,
+    id: LockId,
+    armed: bool,
+}
+
+impl Reservation<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.manager.allocated.write().unwrap().remove(&self.id);
+        }
+    }
+}
+
 impl LockManager for TmpFileLockManager {
     fn allocate(&self) -> BoxliteResult<LockId> {
-        self.inner.allocate()
+        let id = self.reserve_next_id();
+        let mut reservation = Reservation {
+            manager: &self.inner,
+            id,
+            armed: true,
+        };
+        let path = self.inner.lock_path(id);
+        let file = self.create_lock_file(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                // The ID is free in the set but its file lingers: a concurrent
+                // `free` removes the set entry before the file.
+                BoxliteError::Internal(format!("lock file already exists: {}", path.display()))
+            } else {
+                BoxliteError::Storage(format!(
+                    "failed to create lock file {}: {}",
+                    path.display(),
+                    e
+                ))
+            }
+        })?;
+        reservation.disarm();
+
+        drop(file);
+
+        self.inner.gates.get(id);
+
+        Ok(id)
     }
 
     fn retrieve(&self, id: LockId) -> BoxliteResult<Arc<dyn Locker>> {
@@ -437,7 +543,39 @@ impl LockManager for TmpFileLockManager {
     }
 
     fn allocate_and_retrieve(&self, id: LockId) -> BoxliteResult<Arc<dyn Locker>> {
-        self.inner.allocate_and_retrieve(id)
+        // Atomic check-and-reserve: the ID is given, so only the set decides.
+        {
+            let _guard = self.inner.alloc_lock.lock().unwrap();
+            let mut allocated = self.inner.allocated.write().unwrap();
+            if !allocated.insert(id) {
+                return Err(lock_already_allocated(id));
+            }
+        }
+
+        let mut reservation = Reservation {
+            manager: &self.inner,
+            id,
+            armed: true,
+        };
+        let path = self.inner.lock_path(id);
+        let file = self.create_lock_file(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                lock_already_allocated(id)
+            } else {
+                BoxliteError::Storage(format!(
+                    "failed to create lock file {}: {}",
+                    path.display(),
+                    e
+                ))
+            }
+        })?;
+        reservation.disarm();
+
+        Ok(Arc::new(FileLock {
+            id,
+            file,
+            gate: self.inner.gates.get(id),
+        }))
     }
 
     fn clear_all_locks(&self) -> BoxliteResult<()> {
@@ -491,14 +629,28 @@ fn effective_uid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::Path;
     use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     fn create_test_manager() -> (FileLockManager, TempDir) {
         let temp_dir = TempDir::new().expect("create temp dir");
         let lock_dir = temp_dir.path().join("locks");
         let manager = FileLockManager::new(&lock_dir).expect("create manager");
+        (manager, temp_dir)
+    }
+
+    fn create_tmp_manager() -> (TmpFileLockManager, TempDir) {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let lock_dir = temp_dir.path().join("locks");
+        let manager = TmpFileLockManager::new(&lock_dir).expect("create manager");
         (manager, temp_dir)
     }
 
@@ -714,6 +866,388 @@ mod tests {
         assert_eq!(tmpfs_root(), Some(PathBuf::from("/dev/shm")));
         assert!(is_tmpfs(Path::new("/dev/shm")));
         assert!(!is_tmpfs(Path::new("/nonexistent-boxlite-probe")));
+    }
+
+    /// One lock file creation under an I/O storm.
+    const CREATE_LATENCY: Duration = Duration::from_millis(200);
+    /// The concurrent creates that queued on one runner in the field report.
+    const CONCURRENT_CREATORS: usize = 14;
+
+    fn slow_tmp_manager() -> (TmpFileLockManager, TempDir) {
+        let (manager, temp) = create_tmp_manager();
+        let manager = manager.with_create_hook(|| {
+            thread::sleep(CREATE_LATENCY);
+            Ok(())
+        });
+        (manager, temp)
+    }
+
+    /// Run `op` per thread, released together by a barrier. Returns the wall
+    /// time and each thread's result in thread order.
+    fn concurrent_run<T: Send>(
+        threads: usize,
+        op: impl Fn(usize) -> T + Sync,
+    ) -> (Duration, Vec<T>) {
+        let barrier = Barrier::new(threads);
+        let start = Instant::now();
+        let results = thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|i| {
+                    let barrier = &barrier;
+                    let op = &op;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        op(i)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        (start.elapsed(), results)
+    }
+
+    /// Every creator pays only its own `CREATE_LATENCY`: finishing in under
+    /// half the serialized time rules out queueing on the allocation lock.
+    fn assert_creations_do_not_serialize(elapsed: Duration) {
+        let serialized = CREATE_LATENCY * CONCURRENT_CREATORS as u32;
+        assert!(
+            elapsed < serialized / 2,
+            "lock file creation still runs inside the allocation lock: \
+             {elapsed:?} for {CONCURRENT_CREATORS} creators, serialized would be {serialized:?}"
+        );
+    }
+
+    fn lock_files(lock_dir: &Path) -> HashSet<LockId> {
+        fs::read_dir(lock_dir)
+            .expect("read lock directory")
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .map(LockId)
+            .collect()
+    }
+
+    /// xorshift64 with per-thread seeds, so the interleavings vary without
+    /// an RNG dependency.
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn new(seed: usize) -> Self {
+            Self((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn injected_io_error() -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, "injected create failure")
+    }
+
+    #[test]
+    fn tmp_allocate_pays_only_its_own_file_creation() {
+        let (manager, _temp) = slow_tmp_manager();
+
+        let (elapsed, ids) = concurrent_run(CONCURRENT_CREATORS, |_| manager.allocate().unwrap());
+
+        assert_creations_do_not_serialize(elapsed);
+        let ids: HashSet<LockId> = ids.into_iter().collect();
+        assert_eq!(
+            ids.len(),
+            CONCURRENT_CREATORS,
+            "concurrent allocators received duplicate IDs"
+        );
+        for id in &ids {
+            assert!(
+                manager.inner.lock_path(*id).exists(),
+                "returned ID {id} has no lock file"
+            );
+        }
+        assert_eq!(
+            manager.allocated_count().unwrap() as usize,
+            CONCURRENT_CREATORS
+        );
+        assert_eq!(lock_files(&manager.inner.lock_dir), ids);
+    }
+
+    #[test]
+    fn tmp_allocate_and_retrieve_pays_only_its_own_file_creation() {
+        let (manager, _temp) = slow_tmp_manager();
+
+        let (elapsed, locks) = concurrent_run(CONCURRENT_CREATORS, |i| {
+            manager.allocate_and_retrieve(LockId(i as u32)).unwrap()
+        });
+
+        assert_creations_do_not_serialize(elapsed);
+        for (i, lock) in locks.iter().enumerate() {
+            assert_eq!(lock.id(), LockId(i as u32));
+            assert!(manager.inner.lock_path(lock.id()).exists());
+        }
+        assert_eq!(
+            manager.allocated_count().unwrap() as usize,
+            CONCURRENT_CREATORS
+        );
+    }
+
+    #[test]
+    fn tmp_concurrent_allocate_and_free_keep_live_ids_unique() {
+        const THREADS: usize = 64;
+        const ALLOCATIONS: usize = 100;
+        let (manager, _temp) = create_tmp_manager();
+        // Slot i is set while some thread holds ID i. It is cleared before
+        // `free` so the next holder never observes a stale flag. No ID can
+        // exceed THREADS * ALLOCATIONS because that many are never live.
+        let live: Vec<AtomicBool> = (0..THREADS * ALLOCATIONS)
+            .map(|_| AtomicBool::new(false))
+            .collect();
+
+        let stats = thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let manager = &manager;
+                    let live = &live;
+                    scope.spawn(move || {
+                        let mut rng = Xorshift::new(t);
+                        let (mut held, mut freed, mut raced) = (Vec::new(), 0usize, 0usize);
+                        for _ in 0..ALLOCATIONS {
+                            match manager.allocate() {
+                                Ok(id) => {
+                                    assert!(
+                                        manager.inner.lock_path(id).exists(),
+                                        "returned ID {id} has no lock file"
+                                    );
+                                    assert!(
+                                        !live[id.0 as usize].swap(true, Ordering::SeqCst),
+                                        "ID {id} was handed out twice while live"
+                                    );
+                                    held.push(id);
+                                }
+                                // The allocate/free window: `free` dropped the
+                                // set entry before its file. This is the only
+                                // permitted failure.
+                                Err(BoxliteError::Internal(message))
+                                    if message.contains("already exists") =>
+                                {
+                                    raced += 1;
+                                }
+                                Err(error) => panic!("unexpected allocate error: {error}"),
+                            }
+                            if !held.is_empty() && rng.next().is_multiple_of(3) {
+                                let index = (rng.next() % held.len() as u64) as usize;
+                                let id = held.swap_remove(index);
+                                live[id.0 as usize].store(false, Ordering::SeqCst);
+                                manager.free(id).expect("freeing a live ID");
+                                freed += 1;
+                            }
+                        }
+                        (held.len(), freed, raced)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let held: usize = stats.iter().map(|(held, _, _)| held).sum();
+        let freed: usize = stats.iter().map(|(_, freed, _)| freed).sum();
+        let raced: usize = stats.iter().map(|(_, _, raced)| raced).sum();
+        eprintln!("{THREADS} threads: {held} live, {freed} freed, {raced} allocate/free races");
+        for (thread_held, thread_freed, thread_raced) in &stats {
+            assert_eq!(
+                thread_held + thread_freed + thread_raced,
+                ALLOCATIONS,
+                "every allocation is held, freed or lost to the allocate/free race"
+            );
+        }
+        let live_ids: HashSet<LockId> = live
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.load(Ordering::SeqCst))
+            .map(|(id, _)| LockId(id as u32))
+            .collect();
+        assert_eq!(live_ids.len(), held);
+        assert_eq!(
+            manager.allocated_count().unwrap() as usize,
+            held,
+            "the allocated set must match the live IDs"
+        );
+        assert_eq!(
+            lock_files(&manager.inner.lock_dir),
+            live_ids,
+            "every live ID has a file and no stale file remains"
+        );
+    }
+
+    #[test]
+    fn tmp_allocate_undoes_the_reservation_when_file_creation_fails() {
+        let (manager, _temp) = create_tmp_manager();
+        // The allocate/free window leaves a file for an ID free in the set.
+        fs::write(manager.inner.lock_path(LockId(0)), b"").unwrap();
+        assert!(matches!(
+            manager.allocate().unwrap_err(),
+            BoxliteError::Internal(message) if message.contains("already exists")
+        ));
+        assert_eq!(
+            manager.allocated_count().unwrap(),
+            0,
+            "a failed creation must release the ID"
+        );
+        fs::remove_file(manager.inner.lock_path(LockId(0))).unwrap();
+        assert_eq!(
+            manager.allocate().unwrap(),
+            LockId(0),
+            "the reserved ID must be available again"
+        );
+
+        let (manager, _temp) = create_tmp_manager();
+        let attempts = AtomicUsize::new(0);
+        let manager = manager.with_create_hook(move || {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(injected_io_error())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            manager.allocate().unwrap_err(),
+            BoxliteError::Storage(_)
+        ));
+        assert_eq!(manager.allocated_count().unwrap(), 0);
+        assert!(!manager.inner.lock_path(LockId(0)).exists());
+        assert_eq!(manager.allocate().unwrap(), LockId(0));
+    }
+
+    #[test]
+    fn tmp_allocate_and_retrieve_undoes_the_reservation_when_file_creation_fails() {
+        let (manager, _temp) = create_tmp_manager();
+        fs::write(manager.inner.lock_path(LockId(42)), b"").unwrap();
+        assert!(matches!(
+            manager
+                .allocate_and_retrieve(LockId(42))
+                .err()
+                .expect("a lingering file rejects the ID"),
+            BoxliteError::InvalidState(_)
+        ));
+        assert_eq!(
+            manager.allocated_count().unwrap(),
+            0,
+            "a failed creation must release the ID"
+        );
+        fs::remove_file(manager.inner.lock_path(LockId(42))).unwrap();
+        assert_eq!(
+            manager.allocate_and_retrieve(LockId(42)).unwrap().id(),
+            LockId(42)
+        );
+
+        let (manager, _temp) = create_tmp_manager();
+        let attempts = AtomicUsize::new(0);
+        let manager = manager.with_create_hook(move || {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(injected_io_error())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            manager
+                .allocate_and_retrieve(LockId(7))
+                .err()
+                .expect("the injected failure rejects the ID"),
+            BoxliteError::Storage(_)
+        ));
+        assert_eq!(manager.allocated_count().unwrap(), 0);
+        assert!(!manager.inner.lock_path(LockId(7)).exists());
+        assert_eq!(
+            manager.allocate_and_retrieve(LockId(7)).unwrap().id(),
+            LockId(7)
+        );
+    }
+
+    #[test]
+    fn tmp_allocate_undoes_the_reservation_when_file_creation_panics() {
+        let (manager, _temp) = create_tmp_manager();
+        let first = AtomicBool::new(true);
+        let manager = manager.with_create_hook(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                panic!("injected lock file creation panic");
+            }
+            Ok(())
+        });
+
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| manager.allocate())).is_err(),
+            "the panic must propagate"
+        );
+        assert_eq!(
+            manager.allocated_count().unwrap(),
+            0,
+            "a panicking creation must release the ID"
+        );
+        assert!(!manager.inner.lock_path(LockId(0)).exists());
+        assert_eq!(manager.allocate().unwrap(), LockId(0));
+    }
+
+    #[test]
+    fn tmp_allocate_and_retrieve_undoes_the_reservation_when_file_creation_panics() {
+        let (manager, _temp) = create_tmp_manager();
+        let first = AtomicBool::new(true);
+        let manager = manager.with_create_hook(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                panic!("injected lock file creation panic");
+            }
+            Ok(())
+        });
+
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                manager.allocate_and_retrieve(LockId(9))
+            }))
+            .is_err(),
+            "the panic must propagate"
+        );
+        assert_eq!(
+            manager.allocated_count().unwrap(),
+            0,
+            "a panicking creation must release the ID"
+        );
+        assert!(!manager.inner.lock_path(LockId(9)).exists());
+        assert_eq!(
+            manager.allocate_and_retrieve(LockId(9)).unwrap().id(),
+            LockId(9)
+        );
+    }
+
+    #[test]
+    fn tmp_concurrent_allocate_and_retrieve_of_one_id_admits_exactly_one() {
+        let (manager, _temp) = create_tmp_manager();
+
+        let (_, results) = concurrent_run(CONCURRENT_CREATORS, |_| {
+            manager.allocate_and_retrieve(LockId(7)).map(|_| ())
+        });
+
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "exactly one caller may claim an ID"
+        );
+        for result in results.iter().filter(|result| result.is_err()) {
+            assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+        }
+        assert!(manager.inner.lock_path(LockId(7)).exists());
+        assert_eq!(manager.allocated_count().unwrap(), 1);
+        manager.free(LockId(7)).unwrap();
+        assert_eq!(
+            manager.allocate_and_retrieve(LockId(7)).unwrap().id(),
+            LockId(7)
+        );
     }
 }
 
