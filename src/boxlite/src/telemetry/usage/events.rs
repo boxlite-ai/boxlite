@@ -83,7 +83,7 @@ impl State {
                 continue;
             }
             let current = meta.len();
-            let mut last = [b'\n'];
+            let mut last = *b"\n";
             if current > 0 {
                 file.read_exact_at(&mut last, current - 1)?;
             }
