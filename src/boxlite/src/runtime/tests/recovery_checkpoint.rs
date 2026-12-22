@@ -539,6 +539,35 @@ async fn paused_stop_cleans_reused_pid_without_killing_unrelated_process() {
 }
 
 #[test]
+fn force_remove_paused_exited_box_succeeds_without_cgroup() {
+    let (runtime, _temp) = create_test_runtime();
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = None;
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    runtime
+        .remove_box(&config.id, true)
+        .expect("force-remove of paused exited box must succeed when no cgroup exists");
+
+    assert!(
+        runtime.box_manager.box_by_id(&config.id).unwrap().is_none(),
+        "DB row must be removed after force-remove succeeds"
+    );
+    assert!(
+        !layout.root().exists(),
+        "box directory must be removed after force-remove succeeds"
+    );
+}
+
+#[test]
 fn recovery_persists_legacy_lock_id_on_unverified_live_pid_and_handles_dead_shim_pid() {
     let (runtime, _temp) = create_test_runtime();
     let (pid, child) = spawn_dummy_process();
