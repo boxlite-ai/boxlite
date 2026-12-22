@@ -35,12 +35,17 @@ impl Origin {
         state::directory()
     }
 
-    pub(super) fn writer(home: PathBuf, context: counts::Context) -> Self {
+    pub(super) fn writer(
+        home: PathBuf,
+        context: counts::Context,
+        target: super::schedule::Target,
+    ) -> Self {
         Self {
             #[cfg(test)]
             root: home.join("test-state"),
             home,
             context,
+            target,
             namespace: String::new(),
             timer: Default::default(),
             series: Default::default(),
@@ -121,7 +126,7 @@ impl Origin {
             }
             let _guard = state.lock_schedule()?;
             schedule = state.schedule(now, settings.interval_hours)?;
-            schedule.register(&state, endpoint, &self.context)?;
+            schedule.register(&state, endpoint, &self.context, &self.target)?;
         }
         if let Some(page) = page
             && schedule.known(&self.context)

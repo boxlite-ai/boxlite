@@ -52,6 +52,11 @@ pub enum Sdk {
 pub fn preview() -> serde_json::Result<String> {
     serde_json::to_string_pretty(&serde_json::json!({
         "v": USAGE_VERSION, "installation_id":"47c1fc6b-b926-4b49-b067-8e02da9adc9a",
+        "active_today":{
+            "day":"2026-01-02","source":"cli","cli_version":"0.17","runtime_version":"0.17",
+            "backend":"local","ci":"no","os":"linux","arch":"x86_64",
+            "timezone":"Etc/UTC","wsl2":true
+        },
         "pending_days":[], "events":[{
            "event_id":"246becb9-4c18-44f2-8380-62ea5ce049f5",
            "box_ref":"dc5fe96d-ce64-4c0c-b262-b1c30914f3e0",

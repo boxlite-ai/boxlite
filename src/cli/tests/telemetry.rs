@@ -165,6 +165,10 @@ fn telemetry_preview_is_offline_and_contains_only_examples() {
     };
     let body = preview();
     assert_eq!(body["v"], 1);
+    assert_eq!(body["active_today"]["os"], "linux");
+    assert_eq!(body["active_today"]["arch"], "x86_64");
+    assert_eq!(body["active_today"]["timezone"], "Etc/UTC");
+    assert_eq!(body["active_today"]["wsl2"], true);
     assert_eq!(body["events"][0]["event"], "box.start");
     assert_eq!(body, preview());
     assert!(!home.exists());

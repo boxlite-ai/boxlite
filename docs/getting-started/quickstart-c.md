@@ -7,6 +7,8 @@ Get up and running with BoxLite C SDK in 5 minutes.
 **Usage reporting is on by default across local and remote clients.**
 Set `BOXLITE_TELEMETRY=off` before use to opt out. The service receives
 a persistent user UUID, counts and sampled Box operations.
+Daily activity includes client OS, architecture, the system time zone
+when available and a flag when BoxLite detects WSL2.
 
 The default receiver at `telemetry.boxlite.ai` can retain the full exit
 IP and city-level location without automatic expiry.

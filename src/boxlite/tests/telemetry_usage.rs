@@ -281,6 +281,11 @@ fn client_backend_matrix() {
                 );
                 assert_eq!(marker["sdk"].as_str().unwrap_or("cli"), *name);
                 assert_eq!(marker["source"], if *name == "cli" { "cli" } else { "sdk" });
+                assert_eq!(marker["os"], std::env::consts::OS);
+                assert_eq!(marker["arch"], std::env::consts::ARCH);
+                if let Ok(zone) = iana_time_zone::get_timezone() {
+                    assert_eq!(marker["timezone"], zone);
+                }
                 assert_eq!(body["pending_days"], serde_json::json!([]));
             }
         }
@@ -313,6 +318,9 @@ fn client_backend_matrix() {
                     })
                     .expect("missing client/backend pair");
                 assert_eq!(row["counts"]["box.create"], 1);
+                for key in ["os", "arch", "timezone", "wsl2"] {
+                    assert!(row.get(key).is_none());
+                }
             }
         }
         assert!(listener.accept().is_err());
