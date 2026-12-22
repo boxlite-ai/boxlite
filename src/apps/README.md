@@ -53,7 +53,6 @@ for a Runner. Keep lifecycle SQL and admission Lua in the API.
 | [Pub/Sub](crates/clients/pubsub/README.md) | Explicit authentication, publish, pull and acknowledgement |
 | [Storage](crates/clients/storage/README.md) | Conditional GCS writes and verified streamed reads |
 | [Commerce](crates/clients/commerce/README.md) | Authenticated reads, period uploads and full snapshots. API owns cache and quota policy. |
-| [ClickHouse](crates/clients/clickhouse/README.md) | Read-only telemetry queries with bound parameters |
 
 See the [check matrix](ci/README.md) and [benchmark instructions](bench/README.md).
 The integration suite covers the public boundaries. A production scheduler,
@@ -75,7 +74,6 @@ single-file directories specified by the control-plane contracts and in
 | [Pub/Sub](crates/clients/pubsub/src/) | `client.rs`, `publish.rs`, `subscription.rs` |
 | [Storage](crates/clients/storage/src/) | `client.rs`, `metadata.rs` |
 | [Commerce](crates/clients/commerce/src/) | `client.rs`, `plans.rs`, `billing.rs`, `usage.rs`, `referral.rs` |
-| [ClickHouse](crates/clients/clickhouse/src/) | `config.rs`, `client.rs`, `reader.rs` |
 
 ## Service adapters and working examples
 
@@ -87,10 +85,10 @@ single-file directories specified by the control-plane contracts and in
 | API | [Lifecycle writer](api/src/backend/lifecycle/writer.rs) | [Late acknowledgement and partial conflicts](api/tests/lifecycle_batch.rs) |
 | API and audit worker | [PendingAudit](api/AUDIT.md) and [Cloud Logging](consumers/audit/README.md) | [Broker redelivery after a failed log write](tests/tests/audit.rs) |
 | Runner | [Heartbeat, storage and usage publication](runner/README.md) | [Real adapters on local endpoints](runner/tests/clients.rs) |
-| Telemetry producer | [Telemetry::init](crates/common/README.md) | [OTLP Collector to local ClickHouse](crates/clients/clickhouse/tests/collector.rs) |
-| Operator | [ClickHouse reader](crates/clients/clickhouse/README.md) | [Read back a trace from an SDK creation](tests/tests/sdk_runner_flow.rs) |
+| Telemetry producer | [Telemetry::init](crates/common/README.md) | [OTLP Collector to local ClickHouse](tests/tests/collector.rs) |
+| Integration tests | [Telemetry queries](tests/src/telemetry.rs) | [Read back a trace from an SDK creation](tests/tests/sdk_runner_flow.rs) |
 
-The ten libraries own shared protocols, transport and process primitives.
+The nine libraries own shared protocols, transport and process primitives.
 The service modules own credentials policy, business requests and lifecycle
 decisions. The audit worker is a separate consumer. Inject a credential
 provider when constructing clients and stop work before closing their pools.

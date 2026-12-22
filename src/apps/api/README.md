@@ -60,5 +60,5 @@ legacy ledger with no estimate index before reopening dispatch.
 Share one `lifecycle::Writer` per process. A solitary creation goes straight
 to PostgreSQL. Queued items can share a bounded transaction. An ambiguous
 commit requires primary verification. Drain the writer before closing the
-database. Publish [audit decisions](AUDIT.md) asynchronously and use the
-[ClickHouse client](../crates/clients/clickhouse/README.md) for authorized telemetry queries.
+database. Publish [audit decisions](AUDIT.md) asynchronously. Send telemetry to the
+OpenTelemetry Collector over OTLP. The API does not connect to ClickHouse.

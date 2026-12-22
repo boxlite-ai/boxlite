@@ -23,9 +23,13 @@ class Boundaries(unittest.TestCase):
                          {"cp-contracts", "tarpc"})
 
     def test_extracted_clients_do_not_depend_on_services(self):
-        for client in ("cp-commerce", "cp-clickhouse"):
+        for client in ("cp-commerce", "cp-storage"):
             with self.subTest(client=client):
                 self.assertEqual(violations(client, {"cp-api", "cp-http", "cp-common"}), {"cp-api"})
+
+    def test_clickhouse_is_only_for_test_and_benchmark_queries(self):
+        for package in ("cp-api", "cp-runner", "cp-audit", "cp-common", "cp-http"):
+            self.assertEqual(violations(package, {"clickhouse"}), {"clickhouse"})
 
     def test_allows_shared_library_composition(self):
         self.assertFalse(violations("cp-runner", {"cp-contracts", "cp-rpc", "rusqlite"}))

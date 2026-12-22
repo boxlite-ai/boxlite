@@ -29,7 +29,6 @@ cp-pubsub = { path = "crates/clients/pubsub" }
 cp-storage = { path = "crates/clients/storage" }
 cp-http = { path = "crates/clients/http" }
 cp-commerce = { path = "crates/clients/commerce" }
-cp-clickhouse = { path = "crates/clients/clickhouse" }
 cp-api = { path = "api" }
 cp-audit = { path = "consumers/audit" }
 cp-runner = { path = "runner" }
@@ -41,6 +40,7 @@ futures-util = "0.3"
 http-body-util = "0.1"
 http = "1"
 chrono = "0.4"
+clickhouse = { version = "0.13.3", default-features = false }
 libc = "0.2"
 crc32c = "0.6"
 hyper = { version = "1", features = ["server", "http1"] }

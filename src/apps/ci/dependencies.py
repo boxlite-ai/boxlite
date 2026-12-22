@@ -9,7 +9,7 @@ MANIFEST = "src/apps/Cargo.toml"
 LIBRARIES = {
     "cp-contracts", "cp-common", "cp-rpc", "cp-database",
     "cp-valkey", "cp-pubsub", "cp-storage", "cp-http",
-    "cp-commerce", "cp-clickhouse",
+    "cp-commerce",
 }
 NETWORK = {"reqwest", "hyper", "redis", "deadpool", "rusqlite", "r2d2", "bb8"}
 SERVICES = {"cp-audit", "cp-runner", "cp-api", "cp-autoscaler"}
@@ -18,6 +18,8 @@ SERVICES = {"cp-audit", "cp-runner", "cp-api", "cp-autoscaler"}
 def violations(package, dependencies):
     invalid = set()
     for dep in dependencies - {package}:
+        if package in LIBRARIES | SERVICES and dep == "clickhouse":
+            invalid.add(dep)
         if package == "boxlite" and dep.startswith("cp-"):
             invalid.add(dep)
         if package != "cp-runner" and dep == "boxlite" and package.startswith("cp-"):
