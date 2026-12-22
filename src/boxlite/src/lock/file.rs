@@ -515,7 +515,17 @@ fn prepare_locks_dir_under(home_dir: &Path, root: &Path) -> Option<PathBuf> {
     ensure_owned_private_dir(&uid_dir).ok()?;
     ensure_owned_private_dir(&uid_dir.join(&home_key)).ok()?;
     ensure_owned_private_dir(&locks).ok()?;
-    Some(locks)
+    // The check above repairs only group/other bits; an owner without full
+    // access could not create lock files here, so the next root gets a turn.
+    owner_has_access(&locks).then_some(locks)
+}
+
+/// Whether the owner of `dir` holds read, write and execute on it.
+fn owner_has_access(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(dir)
+        .map(|meta| meta.permissions().mode() & 0o700 == 0o700)
+        .unwrap_or(false)
 }
 
 /// First 32 hex characters of the SHA-256 of the home path's bytes: a fixed
@@ -965,6 +975,26 @@ mod tests {
         assert_eq!(manager.retrieve(id).unwrap().id(), id);
         manager.free(id).unwrap();
         assert!(!lock_dir.join(id.to_string()).exists());
+    }
+
+    #[test]
+    fn tmpfs_locks_dir_skips_a_root_whose_locks_dir_the_owner_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Path::new("/var/lib/boxlite");
+        let root = TempDir::new().unwrap();
+        let locks =
+            prepare_locks_dir_under(home, root.path()).expect("a fresh root is a candidate");
+        // Readable and owned by this user, yet unable to take a lock file.
+        for mode in [0o500, 0o600, 0o400] {
+            fs::set_permissions(&locks, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                prepare_locks_dir_under(home, root.path()),
+                None,
+                "mode {mode:o} must move on to the next root"
+            );
+        }
+        fs::set_permissions(&locks, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(prepare_locks_dir_under(home, root.path()), Some(locks));
     }
 
     /// One lock file creation under an I/O storm.
