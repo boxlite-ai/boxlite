@@ -17,9 +17,11 @@ gh workflow run e2e-cloud.yml -f stage=dev -f tag=v0.13.1
 ```
 
 Tests still come from the selected checkout and target the selected deployed
-stage. On dev, C/Go domain drivers link the released C library; Go SDK source
-comes from the release tag. The Rust domain driver compiles against that tag's
-Rust SDK, so dev still has some Rust compilation. All driver source programs
+stage. On dev, the C domain driver and both Go drivers (`domain-go` and `box-go`)
+link the released C library. Go SDK source comes from the release tag.
+Cargo builds `domain-rust` and `exists-rust` against the tagged Rust SDK.
+When adding a driver, update the release build and the command and output
+checks in `tests/scripts/test_e2e_release.py` together. All driver source programs
 come from the test checkout, preserving current acceptance coverage. A release
 that lacks APIs required by current tests fails those tests or driver builds.
 Prod retains its Python-only smoke selection. This input changes client versions;
