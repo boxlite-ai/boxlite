@@ -326,10 +326,9 @@ fn checkpoint_restore_allows_missing_kernel_and_keeps_engine_guards() {
     spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
 
     assert!(unsupported_requests(&spec).is_empty());
-    let error = Native.create(spec).err().expect("create fails");
     assert!(
-        matches!(&error, BoxliteError::Unsupported(message) if message.contains("checkpoint restore")),
-        "capability gate stays fail-closed: {error:?}"
+        Native.create(spec).is_ok(),
+        "Linux x86_64 native build enables checkpoint restore"
     );
 
     let mut guarded = test_box.spec(None);

@@ -185,10 +185,19 @@ fn checkpoint_manifest_is_checked_before_archive_members_are_extracted() {
         assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
     }
 
-    // Without platform override, production path remains fail-closed.
+    // Without platform override, Linux x86_64 native passes preflight and hits the corrupt tar tail;
+    // other builds remain fail-closed with Unsupported.
     write_corrupt_tail_archive(&archive_path, &valid.to_json_bytes().unwrap());
     let err = extract_and_validate(&archive_path, &layout).unwrap_err();
-    assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+    if cfg!(all(
+        feature = "native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )) {
+        assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+    } else {
+        assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+    }
 }
 
 #[tokio::test]

@@ -22,8 +22,15 @@ impl InstanceSpec {
         if self.hotplug_mib != 0 && !caps.dynamic_memory {
             return Err(VmmError::Unsupported("memory hotplug reserve"));
         }
-        if self.checkpoint_restore.is_some() && !caps.checkpoint_restore {
-            return Err(VmmError::Unsupported("checkpoint restore"));
+        if self.checkpoint_restore.is_some() {
+            if !caps.checkpoint_restore {
+                return Err(VmmError::Unsupported("checkpoint restore"));
+            }
+            if self.nested_virtualization {
+                return Err(VmmError::Unsupported(
+                    "checkpoint restore with nested virtualization",
+                ));
+            }
         }
         if self.nested_virtualization && !caps.nested_virtualization {
             return Err(VmmError::Unsupported("nested virtualization"));
@@ -94,6 +101,8 @@ impl EngineCapabilities {
                 disk_resize: linux_x86,
                 dynamic_memory: linux_x86,
                 hot_mounts: linux_x86 && cfg!(feature = "native"),
+                checkpoint_export: linux_x86 && cfg!(feature = "native"),
+                checkpoint_restore: linux_x86 && cfg!(feature = "native"),
                 ..Self::default()
             },
             VmmKind::Firecracker => Self::default(),

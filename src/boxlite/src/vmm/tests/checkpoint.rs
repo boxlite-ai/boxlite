@@ -7,24 +7,47 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn vmm_kind_memory_checkpoint_fail_closed_and_engine_id() {
+fn vmm_kind_memory_checkpoint_gating_and_engine_id() {
+    let native_enabled = cfg!(all(
+        feature = "native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ));
     for (kind, name) in [
         (VmmKind::Libkrun, "libkrun"),
         (VmmKind::Firecracker, "firecracker"),
         (VmmKind::Native, "native"),
     ] {
         assert_eq!(kind.as_checkpoint_engine_id(), name);
-        assert_eq!(kind.memory_checkpoint_platform(), None);
+        let enabled = kind == VmmKind::Native && native_enabled;
+        let expected_platform = enabled.then_some("linux-x86_64-kvm");
+        assert_eq!(kind.memory_checkpoint_platform(), expected_platform);
         for action in ["export", "restore", "unknown"] {
             for nested in [false, true] {
-                assert!(
-                    matches!(
-                        kind.validate_memory_checkpoint(action, nested),
-                        Err(BoxliteError::Unsupported(ref msg))
-                            if msg.contains(kind.as_checkpoint_engine_id())
-                    ),
-                    "expected Unsupported naming engine for {kind:?} action={action} nested={nested}"
-                );
+                if enabled && action != "unknown" && !nested {
+                    assert_eq!(
+                        kind.validate_memory_checkpoint(action, nested).unwrap(),
+                        "linux-x86_64-kvm"
+                    );
+                } else if enabled && action != "unknown" && nested {
+                    assert!(
+                        matches!(
+                            kind.validate_memory_checkpoint(action, nested),
+                            Err(BoxliteError::Unsupported(ref msg))
+                                if msg.contains("nested virtualization")
+                        ),
+                        "expected nested virtualization rejection for {kind:?} action={action}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            kind.validate_memory_checkpoint(action, nested),
+                            Err(BoxliteError::Unsupported(ref msg))
+                                if msg.contains(kind.as_checkpoint_engine_id())
+                        ),
+                        "expected Unsupported naming engine for {kind:?} action={action} nested={nested}"
+                    );
+                }
             }
         }
     }

@@ -239,8 +239,17 @@ fn vm_contract_capabilities_describe_wired_operations() {
     assert_eq!(native.hot_mounts, supported && cfg!(feature = "native"));
     assert_eq!(native.dynamic_memory, supported);
     assert!(!krun.dynamic_memory);
+    assert_eq!(
+        native.checkpoint_export,
+        supported && cfg!(feature = "native")
+    );
+    assert_eq!(
+        native.checkpoint_restore,
+        supported && cfg!(feature = "native")
+    );
+    assert!(!krun.checkpoint_export && !krun.checkpoint_restore);
     for caps in [native, krun] {
-        assert!(!caps.dynamic_vcpus && !caps.checkpoint_export && !caps.checkpoint_restore);
+        assert!(!caps.dynamic_vcpus);
     }
     assert_eq!(
         VmHandle::engine_capabilities(VmmKind::Firecracker),

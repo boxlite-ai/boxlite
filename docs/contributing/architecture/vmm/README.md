@@ -910,10 +910,10 @@ exercise the same restore paths under coverage.
   The dispatcher routes Stop, Pause and Resume to the registered Native control
   (`NativeControl::status` also reports the live `VmStatus`). `VmCommand::Save`
   is wired through `capture_checkpoint()` to `VmControl::save_checkpoint()`,
-  while `EngineCapabilities::checkpoint_export` and
-  `memory_checkpoint_platform()` remain disabled until end-to-end restore and
-  export hardening land. Mount and resize requests are admitted independently at
-  both ends of the socket.
+  while `EngineCapabilities::{checkpoint_export, checkpoint_restore}` and
+  `memory_checkpoint_platform()` are enabled only for `VmmKind::Native` on
+  Linux x86_64 builds with the `native` feature (`"linux-x86_64-kvm"`). Mount
+  and resize requests are admitted independently at both ends of the socket.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,
@@ -1163,10 +1163,11 @@ and the shim controller:
   maps each engine to a stable lowercase metadata identifier (`"libkrun"`,
   `"firecracker"`, `"native"`). `VmmKind::memory_checkpoint_platform()` and
   `VmmKind::validate_memory_checkpoint()` separate *metadata compatibility* from
-  *runtime enablement*: until an engine's checkpoint capture/restore wiring is
-  landed and enabled, `memory_checkpoint_platform()` returns `None` (fail-closed)
-  for all engines so export/restore requests fail with `BoxliteError::Unsupported`
-  rather than silently proceeding.
+  *runtime enablement*: `memory_checkpoint_platform()` returns
+  `Some("linux-x86_64-kvm")` only for `VmmKind::Native` on Linux x86_64 builds
+  with the `native` feature, and `None` for all other engines and platforms so
+  export/restore requests fail closed with `BoxliteError::Unsupported` rather
+  than silently proceeding.
 - **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
   and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
   per-box `checkpoint/` staging directory, while `BoxFilesystemLayout::prepare()`
@@ -1180,10 +1181,11 @@ and the shim controller:
   the [archive transaction](../../../concepts/storage.md).
 - **Capability-gated dual-file contract and seccomp-safe atomic capture:**
   `VmmKind::validate_memory_checkpoint()` checks
-  `EngineCapabilities::{checkpoint_export, checkpoint_restore}` (currently
-  `false` for all engines, returning `Unsupported` naming the engine ID),
-  while `memory_checkpoint_platform()` remains `None` (fail-closed) until
-  Native engine checkpoint wiring is enabled. `CheckpointTarget` and
+  `EngineCapabilities::{checkpoint_export, checkpoint_restore}` (`true` only
+  for `VmmKind::Native` on Linux x86_64 builds with the `native` feature) and
+  `memory_checkpoint_platform()` (`Some("linux-x86_64-kvm")` on that target,
+  `None` elsewhere), while rejecting `nested_virtualization = true` for both
+  export and restore (also enforced in `InstanceSpec::validate_capabilities()`). `CheckpointTarget` and
   `CheckpointFiles`
   both carry `{ state_path, memory_path }` pairs. Each Native backend owns its
   pause/save/resume state machine, concurrency exclusion, and terminal shutdown
@@ -1243,9 +1245,10 @@ and the shim controller:
   lifecycle admission, fences both in-memory and DB state to `BoxStatus::Paused`
   (retaining the in-memory fence if DB persistence fails) until explicit
   `stop()` cleans up the box.
-  Runtime enablement (`EngineCapabilities::checkpoint_export` and
-  `memory_checkpoint_platform()`) remains fail-closed until end-to-end restore
-  and export hardening land.
+  `EngineCapabilities::{checkpoint_export, checkpoint_restore}` and
+  `memory_checkpoint_platform()` are enabled for `VmmKind::Native` on Linux
+  x86_64 with the `native` feature (unjailed restore only; `nested_virtualization`
+  and `jailer_enabled = true` restore remain rejected).
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<CheckpointFiles>` (`#[serde(default)]`)
   carries optional saved `state` and `memory` file paths from the host launcher
@@ -1259,11 +1262,8 @@ and the shim controller:
   kills and reaps the child before any config is delivered. `ShimController::start()`
   enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
   before spawning the shim so unsupported/unenabled engines fail closed with
-  `BoxliteError::Unsupported`, while the Native engine itself now accepts
-  restore shapes in `unsupported_requests()` and fails closed via the shared
-  `validate_capabilities()` gate while `EngineCapabilities::checkpoint_restore`
-  remains `false`. Other engines without checkpoint restore continue to reject
-  `checkpoint_restore.is_some()` in `unsupported_requests()`. When
+  `BoxliteError::Unsupported`. Other engines without checkpoint restore continue
+  to reject `checkpoint_restore.is_some()` in `unsupported_requests()`. When
   `checkpoint_restore` is enabled and set, `ShimController` collects both
   `state_path` and `memory_path` plus any read-only `BlockDevice` paths via
   `collect_extra_ro_paths()` and passes them to
@@ -1282,9 +1282,10 @@ and the shim controller:
   every share tag equals `boxlite_shared::constants::mount_tags::SHARED`
   (`"BoxLiteShared"`); empty share lists or any user volume share keep
   `rebind_fs_roots = false` so strict `(dev, ino)` verification remains active.
-  `EngineCapabilities::checkpoint_restore` and `memory_checkpoint_platform()`
-  remain disabled so `Native::create()` still fails closed in
-  `validate_capabilities()`.
+  On Linux x86_64 builds with the `native` feature, unjailed restore passes
+  `validate_capabilities()` and `ShimController::spawn_inner()`;
+  `jailer_enabled = true` restore and `nested_virtualization = true` remain
+  rejected.
 
 ## References
 

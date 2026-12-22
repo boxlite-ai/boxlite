@@ -4,8 +4,18 @@ The native engine runs a box on BoxLite's own VMM (`boxlite-vmm`) instead of
 the default `libkrun` engine. It currently targets Linux x86_64 and supports
 virtio-blk, reporting balloon, vsock, aggregate virtio-fs, Linux gvproxy
 networking, and virtio-console. Unsupported requests fail explicitly:
-missing or non-ELF kernels, a virtio-fs root, checkpoint restore, and datagram
-network backends.
+missing or non-ELF kernels, a virtio-fs root, full memory checkpoint export or
+restore with nested virtualization, jailer-enabled checkpoint restore, and
+datagram network backends. On Linux x86_64 builds with the `native` feature,
+unjailed boxes (`jailer_enabled = false`) support full memory checkpoint export
+(`ExportOptions::full()`) and cross-box restore (`runtime.import_box`).
+
+Run the ignored KVM E2E test with `VMM_KERNEL` set to an ELF kernel and a
+`boxlite-shim` built with the `native` feature:
+
+```sh
+VMM_KERNEL=/path/to/vmlinux cargo test -p boxlite --features native --test checkpoint_e2e -- --ignored --test-threads=1
+```
 
 Selecting a VMM (`libkrun` or `native`) is a formal local-runtime option on
 `create` and `run`. Because the native VMM does not bundle a kernel yet,

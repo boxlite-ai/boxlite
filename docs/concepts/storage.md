@@ -162,7 +162,7 @@ two independent formats and version namespaces:
      import verifies non-empty `container_disk_checksum`, `state_size_bytes > 0`,
      `memory_size_bytes > 0`, `ArchiveImportPolicy::Trusted` (untrusted uploads
      are rejected with `Unsupported`), `"native"` engine/platform compatibility
-     (fail-closed while the local backend keeps memory checkpoints disabled),
+     (rejected for unsupported engines/platforms or nested virtualization),
      the `sha256:` prefix on `state_checksum`, and the `sparse-sha256:` prefix
      on `memory_checksum` before extracting, checking logical sizes of `state`
      and `memory`, and verifying all four checksums (`disk.qcow2`, `state`,
@@ -218,8 +218,12 @@ two independent formats and version namespaces:
      captured policy, writes a `format: "full"` (`format_version: 1`) archive
      with `engine: "native"` to a temporary file, and syncs it; only the
      still-polling caller atomically renames the completed archive into place.
-     Full checkpoint support remains fail-closed until the `native` engine
-     implements the [VM control contract](../contributing/architecture/vmm/README.md).
+     On Linux x86_64 builds with the `native` feature, full checkpoint export
+     and unjailed cross-box restore (`jailer_enabled = false`) are enabled under
+     platform `"linux-x86_64-kvm"` (nested virtualization and jailed restore
+     remain rejected with `Unsupported`); all other engines and platforms stay
+     fail-closed. See the
+     [VM control contract](../contributing/architecture/vmm/README.md).
 
 **Fail-closed rejection rules:**
 
