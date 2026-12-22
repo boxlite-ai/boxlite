@@ -136,6 +136,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             return Err(err);
         }
 
+        if inputs.checkpoint_restore && !inputs.options.secrets.is_empty() {
+            let err = BoxliteError::Unsupported(
+                "full memory checkpoint restore is not supported for boxes with secrets".into(),
+            );
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
+
         // Build config and get outputs
         let (instance_spec, volume_mgr, rootfs_init, container_mounts, network_backend, confirmed) =
             build_config(&box_id, &inputs, declared)

@@ -146,6 +146,10 @@ impl BuiltBox {
             .expect("BuiltBox holds the VM handle until disarm")
     }
 
+    pub(crate) fn is_restoring_checkpoint(&self) -> bool {
+        self.guard.is_checkpoint_restore_spawned()
+    }
+
     #[allow(dead_code, reason = "called by commit_built_box in restore commit PR")]
     pub(crate) fn confirm_restore(
         &self,
