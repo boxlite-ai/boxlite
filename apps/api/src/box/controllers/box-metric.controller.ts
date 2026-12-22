@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { BadRequestException, Body, Controller, HttpCode, Post, UseGuards } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
-import { InjectRepository } from '@nestjs/typeorm'
-import { In, Not, Repository } from 'typeorm'
+import { In, Not } from 'typeorm'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
 import { RunnerContextDecorator } from '../../common/decorators/runner-context.decorator'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
-import { Box } from '../entities/box.entity'
+import { BoxRepository } from '../repositories/box.repository'
 import { isBoxId } from '../utils/box-id.util'
 
 @ApiExcludeController()
 @Controller()
 export class BoxMetricController {
-  constructor(@InjectRepository(Box) private readonly boxes: Repository<Box>) {}
+  constructor(private readonly boxes: BoxRepository) {}
 
   @Post('runners/me/box-metric-owners')
   @HttpCode(200)
@@ -39,10 +38,7 @@ export class BoxMetricController {
       },
     })
     return Object.fromEntries(
-      assigned.map((box) => [
-        box.id,
-        { organizationId: box.organizationId, assignedAtMs: box.createdAt.getTime() },
-      ]),
+      assigned.map((box) => [box.id, { organizationId: box.organizationId, assignedAtMs: box.createdAt.getTime() }]),
     )
   }
 }

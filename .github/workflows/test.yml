@@ -1032,9 +1032,11 @@ jobs:
           GO_TEST_ARCHIVE_READY: '1'
           GO_SDK_COVERAGE_TAGS: ${{ matrix.platform.target == 'linux-x64-gnu' && 'boxlite_runner,boxlite_ssh_usage_test' || 'boxlite_runner' }}
           GO_COVERAGE_DEFER_KVM: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
-        run: |
-          make coverage:go
-          make test:apps:box-metric-collector
+        run: make coverage:go
+
+      - &run-box-metric-collector-tests
+        name: Run box-metric OTel collector tests
+        run: make test:apps:box-metric-collector
 
       - name: Run native metadata, SSH usage and runner shutdown tests with KVM
         if: matrix.platform.target == 'linux-x64-gnu'
@@ -1094,6 +1096,7 @@ jobs:
         run: printf 'BOXLITE_RUNTIME_DIR=%s\nSETUP_DONE=1\n' "$GITHUB_WORKSPACE/target/debug/runtime" >> "$GITHUB_ENV"
       - *fetch-go-deps
       - *run-go-coverage
+      - *run-box-metric-collector-tests
       - *upload-go-coverage
 
   go-darwin-arm64:
