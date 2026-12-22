@@ -25,6 +25,7 @@ import { parseCallbackUrl, validateCallbackUrl } from './callback-url'
 import { WebhookService } from './webhook.service'
 
 const endpointUid = 'boxlite-default'
+const testEvent = 'svix.ping'
 const conflict = () =>
   new ConflictException({ code: 'webhook_conflict', message: 'Existing webhook subscriptions need review.' })
 const unavailable = () => new ServiceUnavailableException('Webhook service temporarily unavailable.')
@@ -305,7 +306,7 @@ export class WebhookCallbackService {
       signal.throwIfAborted()
       const message = await this.webhooks
         .getCallbackClient()
-        .endpoint.sendExample(id, endpoint.id, { eventType: 'svix.ping' }, { idempotencyKey: testId })
+        .endpoint.sendExample(id, endpoint.id, { eventType: testEvent }, { idempotencyKey: testId })
         .catch(() => {
           throw unavailable()
         })
@@ -318,18 +319,32 @@ export class WebhookCallbackService {
     return `webhook:test:${row.organizationId}:${row.svixEndpointId}:${row.revision}:${testId}`
   }
 
+  private warnLookup(testId: string, lookup: 'message' | 'endpoint', error: unknown) {
+    const reason =
+      error instanceof ApiException ? `HTTP ${error.code}` : error instanceof Error ? error.name : 'unknown'
+    this.logger.warn(`Svix ${lookup} lookup failed for webhook test ${testId} (${reason})`)
+  }
+
   async result(id: string, testId: string): Promise<WebhookCallbackTestDto> {
     const client = this.webhooks.getCallbackClient()
     const row = await this.rows.findOneBy({ organizationId: id })
     if (!row?.svixEndpointId || row.syncStatus !== 'active') throw new NotFoundException()
     const messageId = await this.redis.get(this.testKey(row, testId))
     if (!messageId) throw new NotFoundException()
-    const { data } = await client.messageAttempt
-      .listByMsg(id, messageId, { endpointId: row.svixEndpointId, withContent: false, expandedStatuses: true })
-      .catch(() => {
-        throw unavailable()
-      })
-    const attempt = data.find((a) => a.endpointId === row.svixEndpointId && a.msgId === messageId)
+    const endpointId = row.svixEndpointId
+    const options = { withContent: false, expandedStatuses: true }
+    const { data } = await client.messageAttempt.listByMsg(id, messageId, { endpointId, ...options }).catch((error) => {
+      this.warnLookup(testId, 'message', error)
+      if (error instanceof ApiException && [401, 403, 429].includes(error.code)) throw unavailable()
+      // An accepted ping may already be visible in the endpoint's delivery history.
+      return client.messageAttempt
+        .listByEndpoint(id, endpointId, { ...options, eventTypes: [testEvent], limit: 100 })
+        .catch((endpointError) => {
+          this.warnLookup(testId, 'endpoint', endpointError)
+          throw unavailable()
+        })
+    })
+    const attempt = data.find((a) => a.endpointId === endpointId && a.msgId === messageId)
     if (!attempt || attempt.status === MessageStatus.Pending || attempt.status === MessageStatus.Sending)
       return { testId, status: 'pending' }
     if (attempt.url !== (await this.encryption.decrypt(row.url))) throw new NotFoundException()

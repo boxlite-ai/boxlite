@@ -117,6 +117,13 @@ Poll for `pending`, `success` or `failed` and inspect
 `httpStatus` and `durationMs` when available. BoxLite omits response bodies.
 Test IDs expire after five minutes and become invalid when the configuration changes.
 
+If Svix cannot look up the message, BoxLite checks the endpoint's recent
+`svix.ping` attempts. The message ID, endpoint ID and destination must match
+the original test. An empty history leaves the test pending. No lookup
+sends another callback. Authentication, authorization and rate limit errors
+stop the lookup immediately. For HTTP 503, use the test ID to find the
+failed lookup and upstream status in API logs.
+
 ### Get App Portal Access
 
 ```http
