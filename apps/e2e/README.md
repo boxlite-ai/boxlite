@@ -921,10 +921,10 @@ The Linux x64 Go Tests job gives native KVM checks five minutes and the
 eleven dual Runner cases a separate 30 minutes. Each step restores the
 original KVM permissions on exit. The `dual_runner` filter in
 `.github/workflows/test.yml` selects the Go prerequisites, Node setup and
-dual Runner cases for Agent installation and delivery, checkpoint and
-migration code, the shared test harness and the Test workflow. Unrelated
-Go and Secret Server changes run the native checks only. Other E2E cases
-do not select this suite. Weekly and manual runs include both steps.
+dual Runner cases for changes to Agent installation, mount planning,
+legacy bundle rebinding or the suite itself. Changes confined to shared
+E2E helpers, generic checkpoint or migration code, SDKs or the workflow
+do not select the suite. Weekly and manual runs include both steps.
 
 Drafts defer Test. Compose waits for PostgreSQL and Redis using their
 container health checks. Runner A starts with the published Linux x64
