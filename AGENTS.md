@@ -42,7 +42,7 @@
 - High-cohesion facade (the shared Design rule's exemplar here): [`ImageManager`](src/boxlite/src/images/manager.rs) exposes `new`/`pull`/`list`/`load_from_local` and hides `Arc<ImageStore>`, blob sources, and manifest handling.
 - Facade exception — stateless utilities: [`jailer/common/`](src/boxlite/src/jailer/common/) async-signal-safe helpers.
 
-<!-- agent-tooling:guidance:begin rev=3a37a46d3737 sha256=73aba8416848 -->
+<!-- agent-tooling:guidance:begin rev=f5f2d94fde48 sha256=70dad9f7b292 -->
 
 > Managed by **boxlite-ai/agent-tooling** — do not edit between the markers. Change `plugins/boxlite-agent-tooling/guidance/workflow.md` there, then rerun `./.agent-tooling/install.sh` here.
 
@@ -51,6 +51,7 @@
 Every change goes: understand → research → design → implement → test → verify.
 
 Apply the `boxlite-clean-code` skill for design, implementation, refactoring, and maintainability review.
+Apply the `boxlite-frontend-engineering` skill to web UI design or code.
 
 MANDATORY: File all agent-tooling issues from any consumer in [upstream GitHub Issues](https://github.com/boxlite-ai/agent-tooling/issues).
 
@@ -170,7 +171,8 @@ Scope:
 
 ### Disclosure
 
-- Public artifacts and delegates need public evidence or disclosure approval for the exact content and destination.
+- Run required design, commit and push reviews without a disclosure prompt. Configured auditors, advisors and referees may receive their assigned inputs, including retries.
+- Public artifacts and other delegates need public evidence or disclosure approval for the exact content and destination.
 - This covers private messages, memory citations, local paths, internal context, and paraphrases.
 - Omit uncertain material.
 - Edits invalidate approval; task authorization and hook passes grant none.
