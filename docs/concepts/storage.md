@@ -182,6 +182,33 @@ two independent formats and version namespaces:
      directories only after persisting DB state. Offline disk mutations
      (snapshots and clones) reject boxes with `pending_memory_restore`,
      `Paused` status, or a live shim on a non-`Running` row.
+   - **Cancel-safe full checkpoint export (`format: "full"`):** Full checkpoint
+     export rejects boxes configured with `secrets` before capture. The Runtime
+     holds disk and lifecycle admission, checks for pending outbound revisions,
+     and freezes copy options. The original launch pins the writable container
+     disk (`vda`), immutable backing files in `images/disk-images` or `bases`,
+     and the read-only guest disk (`vdb`) in `bases` or the box's own
+     `checkpoint`; a reattached handle without that evidence cannot export
+     memory. Capture runs a serialized `Pause -> Save -> Resume` sequence over
+     the host-only `vmm.sock` control channel: while paused, the shim writes
+     dual checkpoint artifacts to `tmp/checkpoint/{state,memory}`, and the
+     Runtime verifies `tmp/checkpoint` as a real directory (`O_NOFOLLOW`),
+     opens both files with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, checks that
+     both are non-empty regular files owned by the current effective UID with
+     distinct inodes, and copies `vda` and `vdb` before sending `Resume`. A
+     host-side RAII guard removes `tmp/checkpoint` and sends best-effort
+     `Resume` on error or cancellation. After `Resume` succeeds, the Runtime
+     removes `tmp/checkpoint`, copies both opened descriptors into staging, and
+     flattens the copied container disk against the pinned backing files. The
+     blocking worker retains admission through guest channel reset even on
+     cancellation. Finalization computes all four file checksums in parallel
+     (`disk.qcow2`, `state`, and `guest-rootfs.ext4` with `sha256_file`;
+     `memory` with `sparse_sha256_file`), derives `outbound_disabled` from the
+     captured policy, writes a `format: "full"` (`format_version: 1`) archive
+     with `engine: "native"` to a temporary file, and syncs it; only the
+     still-polling caller atomically renames the completed archive into place.
+     Full checkpoint support remains fail-closed until the `native` engine
+     implements the [VM control contract](../contributing/architecture/vmm/README.md).
 
 **Fail-closed rejection rules:**
 

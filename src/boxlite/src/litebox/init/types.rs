@@ -391,7 +391,13 @@ pub struct CleanupGuard {
     /// retained across rollback until stop, cgroup reap, and `Failed`
     /// persistence complete. Released last.
     op_lock: Option<crate::lock::OwnedLockGuard>,
+    /// Set once a fresh container rootfs disk has been atomically published so
+    /// Drop preserves initialization evidence even if a later stage fails.
+    rootfs_initialized: bool,
     armed: bool,
+    /// Set inside `BeforeWrite` once the durable DB restore latch is consumed.
+    checkpoint_restore_spawned: bool,
+    pub(crate) checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks>,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
     /// `None` if Drop fires without an explicit cause — falls back to a
@@ -446,6 +452,14 @@ impl RollbackTarget {
         }
     }
 
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Vm(vm) => Some(vm.pid()),
+            #[cfg(test)]
+            Self::Handler(_) => None,
+        }
+    }
+
     fn finish_stop(&self, final_stop: HandlerFinalStop) -> BoxliteResult<()> {
         match self {
             Self::Vm(vm) => match final_stop {
@@ -470,6 +484,8 @@ struct CleanupPayload {
     target: Option<RollbackTarget>,
     box_state: Option<std::sync::Arc<parking_lot::RwLock<crate::runtime::types::BoxState>>>,
     resolved_image: Option<crate::images::ResolvedImage>,
+    rootfs_initialized: bool,
+    checkpoint_restore_spawned: bool,
     #[cfg(target_os = "linux")]
     bind_mount: Option<BindMountHandle>,
     post_stop_drop: Option<Box<dyn Send>>,
@@ -503,9 +519,9 @@ impl CleanupPayload {
         }
     }
 
-    fn persist_failed_state(&mut self) {
+    fn persist_failed_state(&mut self, stopped: bool, paused_pid: Option<u32>) -> bool {
         let Some(runtime) = self.runtime.as_ref() else {
-            return;
+            return false;
         };
         let reason = self
             .last_error
@@ -518,8 +534,20 @@ impl CleanupPayload {
         //    artifacts are torn down. Deletion is user-initiated."
         let synced_failed_state = match runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
-                state.mark_failed(reason);
+                if self.checkpoint_restore_spawned {
+                    state.pending_memory_restore = false;
+                }
+                if self.checkpoint_restore_spawned && !stopped {
+                    state.set_status(crate::runtime::types::BoxStatus::Paused);
+                    state.set_pid(paused_pid);
+                    state.error_reason = Some(reason.to_owned());
+                } else {
+                    state.mark_failed(reason);
+                }
                 state.record_resolved_image(self.resolved_image.take());
+                if self.rootfs_initialized {
+                    state.rootfs_initialized = Some(true);
+                }
                 match runtime.box_manager.save_box(&self.box_id, &state) {
                     Ok(()) => Some(state),
                     Err(e) => {
@@ -542,6 +570,8 @@ impl CleanupPayload {
             }
         };
 
+        let persisted = synced_failed_state.is_some();
+
         // Update cached in-memory state only after DB persistence succeeds and
         // its lock is released, keeping DB and memory aligned without nested locks.
         if let (Some(failed_state), Some(box_state)) = (synced_failed_state, &self.box_state) {
@@ -553,6 +583,8 @@ impl CleanupPayload {
             .runtime_metrics
             .boxes_failed
             .fetch_add(1, Ordering::Relaxed);
+
+        persisted
     }
 
     /// Move all remaining owned cleanup resources into a fresh payload marked
@@ -566,6 +598,8 @@ impl CleanupPayload {
             target: self.target.take(),
             box_state: self.box_state.take(),
             resolved_image: self.resolved_image.take(),
+            rootfs_initialized: self.rootfs_initialized,
+            checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
@@ -579,10 +613,12 @@ impl CleanupPayload {
 
     /// Execute the blocking cleanup tail strictly in order:
     /// 1. finalize VM stop + `reap_box`,
-    /// 2. log preserved diagnostics and persist `Failed` state under `op_lock`,
-    /// 3. drop any attached `post_stop_drop` resources (e.g., bind mounts and
+    /// 2. log preserved diagnostics and persist `Failed` (or `Paused` for an
+    ///    unstopped checkpoint restore) state under `op_lock`,
+    /// 3. remove stopped restore artifacts after DB persistence succeeds,
+    /// 4. drop any attached `post_stop_drop` resources (e.g., bind mounts and
     ///    disks) while `op_lock` is still held,
-    /// 4. release (or return when requested by `cleanup()`) `op_lock` last.
+    /// 5. release (or return when requested by `cleanup()`) `op_lock` last.
     fn finish_blocking(
         mut self,
         final_stop: HandlerFinalStop,
@@ -590,14 +626,71 @@ impl CleanupPayload {
     ) -> Option<crate::lock::OwnedLockGuard> {
         self.completed = true;
 
-        if let Some(target) = self.target.take()
-            && let Err(e) = target.finish_stop(final_stop)
-        {
-            tracing::warn!("Failed to stop VM during cleanup: {}", e);
-        }
+        let target_pid = self.target.as_ref().and_then(RollbackTarget::pid);
+        let (stopped, paused_pid) = if let Some(target) = self.target.take() {
+            let vm_stopped = target
+                .finish_stop(final_stop)
+                .inspect_err(|e| {
+                    tracing::warn!("Failed to stop VM during cleanup: {}", e);
+                })
+                .is_ok();
+            if self.checkpoint_restore_spawned {
+                let live = self.layout.as_ref().and_then(|layout| {
+                    crate::util::PidFileReader::at(layout.pid_file_path()).live_shim()
+                });
+                if vm_stopped && live.is_none() {
+                    (true, None)
+                } else if let Some(live) = live {
+                    (false, Some(live.identity().pid))
+                } else {
+                    (false, target_pid)
+                }
+            } else {
+                (vm_stopped, target_pid)
+            }
+        } else if self.checkpoint_restore_spawned {
+            match self
+                .layout
+                .as_ref()
+                .map(|layout| crate::util::PidFileReader::at(layout.pid_file_path()))
+            {
+                Some(reader) => match reader.live_shim() {
+                    Some(live) => (false, Some(live.identity().pid)),
+                    None if reader
+                        .read_shim()
+                        .is_ok_and(|record| record.identity().start_time.is_some()) =>
+                    {
+                        (true, None)
+                    }
+                    None => (false, None),
+                },
+                None => (false, None),
+            }
+        } else {
+            (false, None)
+        };
 
         self.log_layout();
-        self.persist_failed_state();
+        let persisted = self.persist_failed_state(stopped, paused_pid);
+
+        // Remove checkpoint artifacts and shim.pid only after DB persistence
+        // confirms Failed(pending=false, pid=None) and the shim is stopped.
+        if self.checkpoint_restore_spawned
+            && stopped
+            && persisted
+            && let Some(layout) = &self.layout
+        {
+            if let Err(error) = std::fs::remove_dir_all(layout.checkpoint_dir())
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(box_id = %self.box_id, %error, "failed to clean stopped restore");
+            }
+            if let Err(error) = std::fs::remove_file(layout.pid_file_path())
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(box_id = %self.box_id, %error, "failed to remove stopped restore shim.pid");
+            }
+        }
 
         #[cfg(target_os = "linux")]
         drop(self.bind_mount.take());
@@ -705,6 +798,8 @@ impl Drop for CleanupPayload {
             target: self.target.take(),
             box_state: self.box_state.take(),
             resolved_image: self.resolved_image.take(),
+            rootfs_initialized: self.rootfs_initialized,
+            checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
@@ -754,7 +849,10 @@ impl CleanupGuard {
             bind_mount: None,
             #[cfg(test)]
             post_stop_drop: None,
+            rootfs_initialized: false,
             armed: true,
+            checkpoint_restore_spawned: false,
+            checkpoint_disks: None,
             last_error: None,
         }
     }
@@ -776,6 +874,15 @@ impl CleanupGuard {
     /// Register the VM for cleanup on failure.
     pub fn set_vm(&mut self, vm: VmHandle) {
         self.vm = Some(vm);
+    }
+
+    /// Record that the single-use DB restore latch has been committed.
+    pub fn mark_checkpoint_restore_spawned(&mut self) {
+        self.checkpoint_restore_spawned = true;
+    }
+
+    pub(crate) fn is_checkpoint_restore_spawned(&self) -> bool {
+        self.checkpoint_restore_spawned
     }
 
     /// Register the owning box's cached state so cleanup can sync `Failed` after DB save.
@@ -802,6 +909,12 @@ impl CleanupGuard {
     /// cleanup preserves it when a later initialization stage fails.
     pub fn set_resolved_image(&mut self, resolved_image: Option<crate::images::ResolvedImage>) {
         self.resolved_image = resolved_image;
+    }
+
+    /// Record that a fresh container rootfs disk was created and atomically
+    /// published so Drop preserves that evidence when a later stage fails.
+    pub fn mark_rootfs_initialized(&mut self) {
+        self.rootfs_initialized = true;
     }
 
     /// The VM this start created, while the guard still holds rollback authority.
@@ -881,6 +994,8 @@ impl CleanupGuard {
             target,
             box_state: self.box_state.take(),
             resolved_image: self.resolved_image.take(),
+            rootfs_initialized: self.rootfs_initialized,
+            checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             #[cfg(test)]
@@ -987,6 +1102,8 @@ pub struct InitPipelineContext {
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
     pub verified_shim: Option<crate::util::PidRecord>,
+    /// Restore from box-staged memory checkpoint artifacts instead of cold booting.
+    pub checkpoint_restore: bool,
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
@@ -1050,6 +1167,7 @@ impl InitPipelineContext {
             never_started: false,
             skip_guest_wait,
             verified_shim: None,
+            checkpoint_restore: false,
             layout: None,
             boot_assets: None,
             container_image_config: None,

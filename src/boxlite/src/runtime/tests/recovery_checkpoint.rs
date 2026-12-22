@@ -50,7 +50,15 @@ fn pending_memory_restore_and_rootfs_initialized_serde_roundtrip() {
     let default_state = BoxState::new();
     let json = serde_json::to_value(&default_state).unwrap();
     assert!(json.get("pending_memory_restore").is_none());
-    assert!(json.get("rootfs_initialized").is_none());
+    assert_eq!(
+        json.get("rootfs_initialized"),
+        Some(&serde_json::json!(false))
+    );
+
+    let mut legacy = BoxState::new();
+    legacy.rootfs_initialized = None;
+    let legacy_json = serde_json::to_value(&legacy).unwrap();
+    assert!(legacy_json.get("rootfs_initialized").is_none());
 
     let mut active = BoxState::new();
     active.pending_memory_restore = true;
@@ -531,6 +539,35 @@ async fn paused_stop_cleans_reused_pid_without_killing_unrelated_process() {
 }
 
 #[test]
+fn force_remove_paused_exited_box_succeeds_without_cgroup() {
+    let (runtime, _temp) = create_test_runtime();
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = None;
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    runtime
+        .remove_box(&config.id, true)
+        .expect("force-remove of paused exited box must succeed when no cgroup exists");
+
+    assert!(
+        runtime.box_manager.box_by_id(&config.id).unwrap().is_none(),
+        "DB row must be removed after force-remove succeeds"
+    );
+    assert!(
+        !layout.root().exists(),
+        "box directory must be removed after force-remove succeeds"
+    );
+}
+
+#[test]
 fn recovery_persists_legacy_lock_id_on_unverified_live_pid_and_handles_dead_shim_pid() {
     let (runtime, _temp) = create_test_runtime();
     let (pid, child) = spawn_dummy_process();
@@ -929,4 +966,24 @@ async fn start_refuses_configured_box_without_checkpoint_when_legacy_live_shim_e
     assert!(crate::util::is_process_alive(pid));
     assert!(layout.pid_file_path().exists());
     assert!(!layout.checkpoint_dir().exists());
+}
+
+#[test]
+fn recovery_keeps_remove_on_stop_paused_box_with_unverified_live_pid() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (mut cfg, mut state, layout) = staged_checkpoint(&runtime);
+    cfg.options.auto_delete = Some(0);
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    // No shim.pid file on disk.
+    runtime.box_manager.add_box(&cfg, &state).unwrap();
+
+    runtime.recover_boxes().unwrap();
+    assert!(crate::util::is_process_alive(pid));
+    assert!(runtime.box_manager.box_by_id(&cfg.id).unwrap().is_some());
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
 }

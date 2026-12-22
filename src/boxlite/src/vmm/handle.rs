@@ -135,6 +135,12 @@ impl VmHandle {
         self.run.identity.process.pid
     }
 
+    #[cfg(test)]
+    pub(crate) fn retention_probe(&self) -> impl Fn() -> bool + use<> {
+        let weak = Arc::downgrade(&self.run);
+        move || weak.upgrade().is_some()
+    }
+
     fn handler(&self) -> boxlite_shared::BoxliteResult<std::sync::MutexGuard<'_, ShimHandler>> {
         self.run
             .handler

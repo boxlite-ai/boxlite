@@ -1753,11 +1753,25 @@ impl RuntimeImpl {
     }
 
     #[cfg(test)]
-    fn cached_box_impl(&self, id: &BoxID) -> Option<SharedBoxImpl> {
+    pub(crate) fn cached_box_impl(&self, id: &BoxID) -> Option<SharedBoxImpl> {
         let sync = self.sync_state.read().unwrap();
         sync.active_boxes_by_id
             .get(id)
             .and_then(|weak| weak.upgrade())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_cached_box_for_test(
+        &self,
+        bx: &SharedBoxImpl,
+        exec_token: Option<CancellationToken>,
+    ) {
+        let mut sync = self.sync_state.write().unwrap();
+        sync.active_boxes_by_id
+            .insert(bx.id().clone(), Arc::downgrade(bx));
+        if let Some(token) = exec_token {
+            sync.box_exec_tokens.insert(bx.id().clone(), token);
+        }
     }
 
     pub(crate) async fn apply_box_observation(
@@ -1872,19 +1886,73 @@ impl RuntimeImpl {
 
         if let Some(box_impl) = box_impl {
             // Box exists in-memory only (not yet started/persisted)
-            let state = box_impl.state.read();
-            if state.lock_id.is_some() {
+            let (status, state_pid, lock_id) = {
+                let state = box_impl.state.read();
+                (state.status, state.pid, state.lock_id)
+            };
+            if lock_id.is_some() {
                 // Persisted box missing from DB: a concurrent removal already deleted the DB row
                 // and owns cleanup and exec token termination.
                 return Err(BoxliteError::NotFound(id.to_string()));
             }
-            if state.status.is_active() && !force {
+            if status.is_active() && !force {
                 return Err(BoxliteError::InvalidState(format!(
                     "cannot remove active box {} (status: {:?}). Use force=true to stop first",
-                    id, state.status
+                    id, status
                 )));
             }
-            drop(state);
+            let is_paused = status == BoxStatus::Paused;
+            let (paused_vm, paused_exited) = if force && is_paused {
+                match crate::util::PidFileReader::at(box_impl.layout.pid_file_path())
+                    .inspect_for_pid(state_pid)
+                {
+                    crate::util::PausedShimState::Live(shim) => (
+                        Some(crate::vmm::VmHandle::from_pid(crate::vmm::VmIdentity {
+                            box_id: box_impl.config.id.clone(),
+                            layout: box_impl.layout.clone(),
+                            engine: box_impl.config.engine_kind,
+                            process: shim.identity(),
+                        })),
+                        false,
+                    ),
+                    crate::util::PausedShimState::Exited => (None, true),
+                    crate::util::PausedShimState::UnverifiedLive => {
+                        return Err(BoxliteError::InvalidState(format!(
+                            "cannot force-remove paused box {} without verified shim.pid identity",
+                            id
+                        )));
+                    }
+                }
+            } else {
+                (None, false)
+            };
+            if paused_exited {
+                // Reap any surviving detached sandbox process tree by box ID
+                // without signalling a potentially reused bare PID.
+                crate::jailer::try_reap_box(id).map_err(|e| {
+                    BoxliteError::InvalidState(format!(
+                        "cannot remove paused box {}: failed to reap sandbox cgroup: {}",
+                        id, e
+                    ))
+                })?;
+            } else if let Some(vm) = paused_vm {
+                tracing::info!(
+                    box_id = %id,
+                    pid = vm.pid(),
+                    "Force stopping in-memory paused box process tree"
+                );
+                vm.stop_with_timeout(std::time::Duration::from_secs(2))?;
+                if !matches!(
+                    crate::util::PidFileReader::at(box_impl.layout.pid_file_path())
+                        .inspect_for_pid(state_pid),
+                    crate::util::PausedShimState::Exited
+                ) {
+                    return Err(BoxliteError::InvalidState(format!(
+                        "cannot remove paused box {} until shim exit is confirmed",
+                        id
+                    )));
+                }
+            }
 
             // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
             let affected_base_ids = self
@@ -2014,16 +2082,45 @@ impl RuntimeImpl {
         F: FnMut(),
     {
         let mut state = state;
+        let is_paused = state.status == BoxStatus::Paused;
         if state.status.is_active() || state.pid.is_some() {
             if force {
                 // An identity refusal must leave the running box's handles usable.
                 let run = BoxRun::from_state(&state);
-                let observed = run.filter(|&run| self.watchers.exit_observed(id, run));
-                let verified = if let Some(run) = run.filter(|_| observed.is_none()) {
-                    let layout = self.layout.box_layout(id.as_str(), false)?;
-                    self.cleanup_handle(&config, &layout, run)?
+                let observed =
+                    run.filter(|&run| !is_paused && self.watchers.exit_observed(id, run));
+                let layout = if is_paused || run.is_some() {
+                    Some(self.layout.box_layout(id.as_str(), false)?)
                 } else {
                     None
+                };
+                let (verified, paused_exited) = if is_paused {
+                    let layout = layout.as_ref().expect("layout resolved for paused box");
+                    match crate::util::PidFileReader::at(layout.pid_file_path())
+                        .inspect_for_pid(state.pid)
+                    {
+                        crate::util::PausedShimState::Live(shim) => (
+                            Some(crate::vmm::VmHandle::from_pid(crate::vmm::VmIdentity {
+                                box_id: config.id.clone(),
+                                layout: layout.clone(),
+                                engine: config.engine_kind,
+                                process: shim.identity(),
+                            })),
+                            false,
+                        ),
+                        crate::util::PausedShimState::Exited => (None, true),
+                        crate::util::PausedShimState::UnverifiedLive => {
+                            return Err(BoxliteError::InvalidState(format!(
+                                "cannot force-remove paused box {} without verified shim.pid identity",
+                                id
+                            )));
+                        }
+                    }
+                } else if let Some(run) = run.filter(|_| observed.is_none()) {
+                    let layout = layout.as_ref().expect("layout resolved for run");
+                    (self.cleanup_handle(&config, layout, run)?, false)
+                } else {
+                    (None, false)
                 };
 
                 // Evict cached handle/token and cancel in-flight exec waiters before
@@ -2052,23 +2149,52 @@ impl RuntimeImpl {
                 let stopped = if observed.is_some() {
                     crate::jailer::reap_box(id);
                     true
+                } else if paused_exited {
+                    // Reap any surviving detached sandbox process tree by box ID
+                    // without signalling a potentially reused bare PID.
+                    crate::jailer::try_reap_box(id).map_err(|e| {
+                        BoxliteError::InvalidState(format!(
+                            "cannot remove paused box {}: failed to reap sandbox cgroup: {}",
+                            id, e
+                        ))
+                    })?;
+                    true
+                } else if let Some(vm) = verified {
+                    tracing::info!(box_id = %id, pid = vm.pid(), "Force stopping box process tree");
+                    vm.stop_with_timeout(std::time::Duration::from_secs(2))?;
+                    if is_paused
+                        && let Some(layout) = &layout
+                        && !matches!(
+                            crate::util::PidFileReader::at(layout.pid_file_path())
+                                .inspect_for_pid(state.pid),
+                            crate::util::PausedShimState::Exited
+                        )
+                    {
+                        return Err(BoxliteError::InvalidState(format!(
+                            "cannot remove paused box {} until shim exit is confirmed",
+                            id
+                        )));
+                    }
+                    true
                 } else if let Some(pid) = state.pid {
                     tracing::info!(box_id = %id, pid = pid, "Force stopping box process tree");
-                    if let Some(vm) = verified {
-                        vm.stop_with_timeout(std::time::Duration::from_secs(2))?;
-                        true
-                    } else {
-                        let mut handler = ShimHandler::from_pid(pid, config.id.clone());
-                        handler.stop().is_ok()
-                    }
+                    let mut handler = ShimHandler::from_pid(pid, config.id.clone());
+                    handler.stop().is_ok()
                 } else {
                     false
                 };
                 // Update status to stopped and save
                 state.set_status(BoxStatus::Stopped);
                 state.set_pid(None);
+                state.pending_memory_restore = false;
                 self.box_manager.save_box(id, &state)?;
                 if let Some(run) = observed {
+                    self.watchers.reap_committed_exit(id, run);
+                } else if paused_exited
+                    && let Some(run) = run
+                    && (self.watchers.exit_observed(id, run)
+                        || self.watchers.verified_shim(id, run).is_some())
+                {
                     self.watchers.reap_committed_exit(id, run);
                 }
                 if stopped && let Some(run) = run {

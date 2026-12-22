@@ -220,9 +220,19 @@ impl BoxManager {
 
     /// Atomically consume a pending memory checkpoint restore latch and bind
     /// it to `shim_pid`.
-    #[allow(dead_code, reason = "called by VmmSpawnTask in checkpoint restore PR")]
     pub fn consume_memory_restore(&self, id: &BoxID, shim_pid: u32) -> BoxliteResult<BoxState> {
         self.store.consume_memory_restore(id.as_str(), shim_pid)
+    }
+
+    /// Mark a box's container rootfs disk as initialized without modifying
+    /// lifecycle columns (`status`, `pid`).
+    pub fn mark_rootfs_initialized(
+        &self,
+        id: &BoxID,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        self.store
+            .mark_rootfs_initialized(id.as_str(), resolved_image)
     }
 
     // ========================================================================
