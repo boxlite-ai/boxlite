@@ -10,10 +10,16 @@ _TRANSIENT = (errors.NetworkError, errors.UpstreamUnavailableError, errors.Timeo
 async def _request_removal(rt, box_id):
     try:
         await rt.remove(box_id, force=True)
-    except errors.InvalidArgumentError as error:
-        if "state change in progress" not in str(error).lower():
-            raise
-        return False
+    except (errors.InvalidStateError, errors.InvalidArgumentError) as error:
+        message = str(error)
+        if isinstance(error, errors.InvalidStateError) and message.endswith(
+            f"Box {box_id} is being deleted"
+        ):
+            return True
+        # Older deployments report a pending state change as invalid_argument.
+        if "state change in progress" in message.lower():
+            return False
+        raise
     except errors.NotFoundError:
         # A concurrent delete may have won. Confirm absence through get_info.
         return True
