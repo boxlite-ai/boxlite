@@ -376,6 +376,18 @@ mod registry_options_tests {
     }
 }
 
+pub(crate) const DEFAULT_MEMORY_CEILING_MULTIPLIER: u32 = 8;
+pub(crate) const DEFAULT_MEMORY_CEILING_CAP_MIB: u32 = 32 * 1024;
+pub(crate) const MEMORY_RESIZE_INCREMENT_MIB: u32 = 128;
+
+pub(crate) fn default_hotplug_mib(boot_mib: u32) -> u32 {
+    let target_ceiling = boot_mib
+        .saturating_mul(DEFAULT_MEMORY_CEILING_MULTIPLIER)
+        .min(DEFAULT_MEMORY_CEILING_CAP_MIB);
+    let raw_hotplug = target_ceiling.saturating_sub(boot_mib);
+    (raw_hotplug / MEMORY_RESIZE_INCREMENT_MIB) * MEMORY_RESIZE_INCREMENT_MIB
+}
+
 /// Box options with inline secret values. Use [`BoxOptions::with_secret_reference`] to
 /// include hosted organization secrets when creating a box.
 pub type BoxOptions = CreateBoxOptions<Vec<Secret>>;
@@ -768,6 +780,30 @@ impl<S> CreateBoxOptions<S> {
             tty: false,
             secrets: S::default(),
         }
+    }
+
+    pub(crate) fn native_hotplug_mib(&self, engine: crate::vmm::VmmKind) -> u32 {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || engine != crate::vmm::VmmKind::Native
+        {
+            return 0;
+        }
+        let boot_mib = self
+            .memory_mib
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+        default_hotplug_mib(boot_mib)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn default_memory_ceiling_mib(&self, engine: crate::vmm::VmmKind) -> Option<u32> {
+        let hotplug_mib = self.native_hotplug_mib(engine);
+        if hotplug_mib == 0 {
+            return None;
+        }
+        let boot_mib = self
+            .memory_mib
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+        Some(boot_mib + hotplug_mib)
     }
 
     #[allow(deprecated)]
@@ -4041,5 +4077,94 @@ mod tests {
             ..Default::default()
         };
         assert!(opts.validate_secrets().is_ok());
+    }
+
+    #[test]
+    fn default_hotplug_mib_computes_8x_ceiling_capped_at_32gib_and_aligned_to_128mib() {
+        let cases = [
+            (128, 896),
+            (256, 1792),
+            (500, 3456),
+            (512, 3584),
+            (1024, 7168),
+            (2048, 14336),
+            (4096, 28672),
+            (16384, 16384),
+            (32768, 0),
+            (65536, 0),
+        ];
+        for (boot_mib, expected_hotplug) in cases {
+            assert_eq!(
+                default_hotplug_mib(boot_mib),
+                expected_hotplug,
+                "unexpected default_hotplug_mib for boot_mib={boot_mib}"
+            );
+            assert_eq!(expected_hotplug % MEMORY_RESIZE_INCREMENT_MIB, 0);
+        }
+    }
+
+    #[test]
+    fn native_hotplug_mib_gates_on_platform_and_engine_without_mutating_default_engine() {
+        let default_opts = BoxOptions::default();
+        assert_eq!(default_opts.advanced.vmm, None);
+        assert_eq!(crate::vmm::VmmKind::default(), crate::vmm::VmmKind::Libkrun);
+
+        for non_native in [
+            crate::vmm::VmmKind::Libkrun,
+            crate::vmm::VmmKind::Firecracker,
+        ] {
+            assert_eq!(default_opts.native_hotplug_mib(non_native), 0);
+            assert_eq!(default_opts.default_memory_ceiling_mib(non_native), None);
+        }
+
+        let opts_512 = BoxOptions {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        let opts_at_cap = BoxOptions {
+            memory_mib: Some(DEFAULT_MEMORY_CEILING_CAP_MIB),
+            ..Default::default()
+        };
+
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(
+                default_opts.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                7168
+            );
+            assert_eq!(
+                default_opts.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                Some(8192)
+            );
+            assert_eq!(
+                opts_512.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                3584
+            );
+            assert_eq!(
+                opts_512.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                Some(4096)
+            );
+            assert_eq!(
+                opts_at_cap.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                0
+            );
+            assert_eq!(
+                opts_at_cap.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+        } else {
+            assert_eq!(
+                default_opts.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                0
+            );
+            assert_eq!(
+                default_opts.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+            assert_eq!(opts_512.native_hotplug_mib(crate::vmm::VmmKind::Native), 0);
+            assert_eq!(
+                opts_512.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+        }
     }
 }

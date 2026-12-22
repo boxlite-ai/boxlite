@@ -81,6 +81,12 @@ service Guest {
   // deadline retains admission until it completes. A concurrent call returns
   // UNAVAILABLE and can be retried.
   rpc SetOnlineCpus(SetOnlineCpusRequest) returns (SetOnlineCpusResponse);
+
+  // Host-only observation for the native memory resize protocol.
+  rpc MemoryObservation(MemoryObservationRequest) returns (MemoryObservationResponse);
+
+  // Host-only update of a running container's cgroup memory.max after online memory resize.
+  rpc SetContainerMemoryLimit(SetContainerMemoryLimitRequest) returns (SetContainerMemoryLimitResponse);
 }
 
 // Persistent SSH desired state and live listener control.
@@ -851,3 +857,19 @@ message DownloadChunk {
   reserved 2;
   reserved "source_is_dir";
 }
+
+message MemoryObservationRequest {
+  bool qualify = 1;
+}
+
+message MemoryObservationResponse {
+  uint32 version = 1;
+  uint64 managed_bytes = 2;
+}
+
+message SetContainerMemoryLimitRequest {
+  string container_id = 1;
+  uint64 memory_limit_bytes = 2;
+}
+
+message SetContainerMemoryLimitResponse {}

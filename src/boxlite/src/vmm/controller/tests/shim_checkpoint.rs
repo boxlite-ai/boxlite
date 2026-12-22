@@ -221,13 +221,10 @@ fn vm_contract_capabilities_describe_wired_operations() {
         supported || cfg!(all(target_os = "macos", target_arch = "aarch64"))
     );
     assert_eq!(native.hot_mounts, supported && cfg!(feature = "native"));
+    assert_eq!(native.dynamic_memory, supported);
+    assert!(!krun.dynamic_memory);
     for caps in [native, krun] {
-        assert!(
-            !caps.dynamic_memory
-                && !caps.dynamic_vcpus
-                && !caps.checkpoint_export
-                && !caps.checkpoint_restore
-        );
+        assert!(!caps.dynamic_vcpus && !caps.checkpoint_export && !caps.checkpoint_restore);
     }
     assert_eq!(
         VmHandle::engine_capabilities(VmmKind::Firecracker),

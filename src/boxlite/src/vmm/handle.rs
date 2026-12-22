@@ -231,14 +231,16 @@ impl VmHandle {
         self.handler()?.stop_run(&self.run.identity, timeout)
     }
 
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     pub async fn set_memory_target_mib(
         &self,
-        _total_mib: u32,
+        _added_mib: u32,
         _timeout: Duration,
     ) -> VmmResult<()> {
         Err(VmmError::Unsupported("set_memory_target_mib"))
     }
 
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     pub async fn memory_status(&self, _timeout: Duration) -> VmmResult<MemoryStatus> {
         Err(VmmError::Unsupported("memory_status"))
     }
@@ -399,6 +401,37 @@ mod devices {
             };
             match self.exchange(op, None, timeout).await? {
                 ControlReply::DiskSize(actual) => Ok(actual),
+                _ => Err(unexpected()),
+            }
+        }
+
+        /// Publish a hotplug memory target relative to boot RAM, in MiB.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub async fn set_memory_target_mib(
+            &self,
+            added_mib: u32,
+            timeout: Duration,
+        ) -> VmmResult<()> {
+            let op = ControlOp::Memory {
+                target_mib: Some(added_mib),
+            };
+            match self.exchange(op, None, timeout).await? {
+                ControlReply::MemoryTargetPublished => Ok(()),
+                _ => Err(unexpected()),
+            }
+        }
+
+        /// Query hotplug-window memory state relative to boot RAM, in MiB.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub async fn memory_status(&self, timeout: Duration) -> VmmResult<MemoryStatus> {
+            let op = ControlOp::Memory { target_mib: None };
+            match self.exchange(op, None, timeout).await? {
+                ControlReply::Memory(status) => Ok(MemoryStatus {
+                    requested_mib: status.requested_mib,
+                    plugged_mib: status.plugged_mib,
+                    mapped_mib: status.mapped_mib,
+                    retained_empty_mib: status.retained_empty_mib,
+                }),
                 _ => Err(unexpected()),
             }
         }

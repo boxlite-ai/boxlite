@@ -1,0 +1,312 @@
+//! Pure command-line assembly and length budgeting for the native VMM engine.
+//!
+//! Compiled cross-platform so startup budgeting logic and boundary tests run
+//! without requiring the Linux `native` VMM feature.
+
+use std::collections::HashSet;
+
+use crate::rootfs::guest::Strategy;
+use crate::vmm::{InstanceSpec, guest_args};
+
+/// Bytes of the command line the x86_64 Linux kernel copies, NUL included
+/// (`COMMAND_LINE_SIZE` in `arch/x86/include/asm/setup.h`, matching `boxlite-vmm`).
+pub(crate) const MAX_CMDLINE_BYTES: usize = 2048;
+
+/// The command line when the box brings no custom one: the virtio console, a
+/// reset on panic and on `reboot`, as the VMM's own boot tests use.
+pub(crate) const DEFAULT_CMDLINE: &str = "console=hvc0 panic=-1 reboot=k";
+
+/// Kernel arguments prepended by `boxlite-vmm` when virtio-mem hotplug is enabled.
+/// Must match `boxlite_vmm::devices::HOTPLUG_CMDLINE`.
+pub(crate) const HOTPLUG_CMDLINE: &str =
+    "memhp_default_state=online memory_hotplug.online_policy=auto-movable";
+
+/// Virtio-MMIO window layout constants matching `boxlite_vmm::virtio::mmio`.
+const MMIO_WINDOW_START: u64 = 0xd000_0000;
+const MMIO_WINDOW_LEN: u64 = 0x1000;
+const MMIO_FIRST_GSI: u32 = 5;
+
+/// Whether `guest_args` still names a Unix socket for `--listen` or `--notify`,
+/// as a separate argument or inside a shell command string.
+pub(crate) fn needs_vsock_bridge(guest_args: &[String]) -> bool {
+    ["listen", "notify"].iter().any(|arg_name| {
+        let flag = format!("--{arg_name}");
+        let pattern = format!("--{arg_name} unix://");
+        guest_args
+            .windows(2)
+            .any(|pair| pair[0] == flag && pair[1].starts_with("unix://"))
+            || guest_args.iter().any(|arg| arg.contains(&pattern))
+    })
+}
+
+/// Extracts environment variable keys already declared before `--` in a custom
+/// kernel command line, respecting double-quoted tokens containing spaces.
+fn custom_env_keys(custom: &str) -> HashSet<&str> {
+    let mut keys = HashSet::new();
+    let mut chars = custom.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut in_quotes = false;
+        let mut end = custom.len();
+        for (idx, c) in chars.by_ref() {
+            if c == '"' {
+                in_quotes = !in_quotes;
+            } else if c.is_whitespace() && !in_quotes {
+                end = idx;
+                break;
+            }
+        }
+        let token = &custom[start..end];
+        if token == "--" {
+            break;
+        }
+        let unquoted = token.strip_prefix('"').unwrap_or(token);
+        if let Some((key, _)) = unquoted.split_once('=').filter(|(k, _)| !k.is_empty()) {
+            keys.insert(key);
+        }
+    }
+    keys
+}
+
+/// The kernel command line: the custom or default base, the root disk, the
+/// agent as `init`, its environment as quoted `"KEY=value"` parameters, and
+/// its arguments after `--` with the Unix socket URIs rewritten to the guest's
+/// vsock ports.
+pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String {
+    let overridden_keys = custom.map(custom_env_keys).unwrap_or_default();
+    let mut parts = vec![custom.unwrap_or(DEFAULT_CMDLINE).to_string()];
+    if let Strategy::Disk {
+        device_path: Some(device),
+        ..
+    } = &spec.guest_rootfs.strategy
+    {
+        parts.push(format!("root={device} rootfstype=ext4 ro"));
+    }
+    parts.push(format!("init={}", spec.guest_entrypoint.executable));
+    // Each entry is one quoted parameter, as libkrun writes it, so a space in
+    // a value cannot split off a kernel parameter such as `root=`. The kernel
+    // has no escape for `"`, so an entry holding one is dropped.
+    parts.extend(spec.guest_entrypoint.env.iter().filter_map(|(key, value)| {
+        if overridden_keys.contains(key.as_str()) {
+            return None;
+        }
+        if key.contains('"') || value.contains('"') {
+            tracing::warn!(
+                env_key = %key,
+                "Skipping env var: the kernel command line cannot quote '\"'"
+            );
+            return None;
+        }
+        Some(format!("\"{key}={value}\""))
+    }));
+    let args = guest_args::transform_guest_args(spec.guest_entrypoint.args.clone());
+    if !args.is_empty() {
+        parts.push("--".to_string());
+        parts.extend(args);
+    }
+    parts.join(" ")
+}
+
+/// Number of virtio-mmio slots `boxlite-vmm` will announce for a native `InstanceSpec`.
+///
+/// Mirrors the exact device order in `boxlite_vmm::devices::add_all` and
+/// `crate::vmm::native::engine::build_config`:
+/// disks, balloon, aggregate virtio-fs, optional vsock, optional virtio-net,
+/// virtio-console, and optional virtio-mem.
+fn virtio_mmio_slot_count(spec: &InstanceSpec, include_hotplug: bool) -> usize {
+    let disks = spec.block_devices.devices().len();
+    let balloon = 1;
+    let filesystem = 1;
+    let vsock = usize::from(needs_vsock_bridge(&spec.guest_entrypoint.args));
+    // `vmm_spawn` populates `network_backend_spec` before the shim resolves it
+    // into `network_backend_endpoint`; accept either so pre-spawn and in-shim
+    // calculations agree.
+    let network =
+        usize::from(spec.network_backend_endpoint.is_some() || spec.network_backend_spec.is_some());
+    let virtio_console = 1;
+    let virtio_mem = usize::from(include_hotplug);
+    disks + balloon + filesystem + vsock + network + virtio_console + virtio_mem
+}
+
+/// The full kernel command line after `boxlite-vmm` prepends hotplug defaults
+/// (when enabled) and all `virtio_mmio.device=` slot announcements.
+pub(crate) fn announced_cmdline(spec: &InstanceSpec, include_hotplug: bool) -> String {
+    let custom = spec
+        .kernel
+        .as_ref()
+        .and_then(|kernel| kernel.command_line.as_deref());
+    let mut cmdline = build_cmdline(spec, custom);
+    if include_hotplug {
+        cmdline = match cmdline.as_str() {
+            "" => HOTPLUG_CMDLINE.to_owned(),
+            caller => format!("{HOTPLUG_CMDLINE} {caller}"),
+        };
+    }
+
+    let slot_count = virtio_mmio_slot_count(spec, include_hotplug);
+    if slot_count == 0 {
+        return cmdline;
+    }
+
+    let mut announced = (0..slot_count)
+        .map(|index| {
+            let index = index as u32;
+            let base = MMIO_WINDOW_START + u64::from(index) * MMIO_WINDOW_LEN;
+            let gsi = MMIO_FIRST_GSI + index + u32::from(MMIO_FIRST_GSI + index >= 8);
+            format!("virtio_mmio.device=4K@{base:#x}:{gsi}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !cmdline.is_empty() {
+        announced.push(' ');
+        announced.push_str(&cmdline);
+    }
+    announced
+}
+
+/// Final byte length of the announced kernel command line for `spec`.
+pub(crate) fn announced_cmdline_len(spec: &InstanceSpec, include_hotplug: bool) -> usize {
+    announced_cmdline(spec, include_hotplug).len()
+}
+
+/// Whether enabling default memory hotplug pushes an otherwise valid native
+/// kernel command line to or past `MAX_CMDLINE_BYTES`.
+pub(crate) fn hotplug_exceeds_cmdline_budget(spec: &InstanceSpec) -> bool {
+    announced_cmdline_len(spec, true) >= MAX_CMDLINE_BYTES
+        && announced_cmdline_len(spec, false) < MAX_CMDLINE_BYTES
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::experimental::custom_kernel::KernelFormat;
+    use crate::vmm::{BlockDevice, DiskFormat, PreparedKernel, VmmKind};
+
+    fn native_spec_with_custom_cmdline(custom: Option<&str>) -> InstanceSpec {
+        let mut spec = crate::vmm::tests::instance_spec();
+        spec.engine = VmmKind::Native;
+        spec.kernel = Some(PreparedKernel {
+            path: PathBuf::from("/tmp/vmlinux"),
+            format: KernelFormat::Elf,
+            initramfs: None,
+            command_line: custom.map(str::to_owned),
+        });
+        spec
+    }
+
+    fn set_custom_cmdline_for_target_len(
+        spec: &mut InstanceSpec,
+        include_hotplug: bool,
+        target_len: usize,
+    ) {
+        let base_prefix = "console=hvc0 ";
+        spec.kernel.as_mut().unwrap().command_line = Some(base_prefix.to_owned());
+        let current = announced_cmdline_len(spec, include_hotplug);
+        assert!(
+            target_len >= current,
+            "target {target_len} smaller than base {current}"
+        );
+        let pad = "a".repeat(target_len - current);
+        spec.kernel.as_mut().unwrap().command_line = Some(format!("{base_prefix}{pad}"));
+        assert_eq!(announced_cmdline_len(spec, include_hotplug), target_len);
+    }
+
+    #[test]
+    fn announced_cmdline_matches_slot_order_gsi_skip_and_network_spec() {
+        let mut spec = native_spec_with_custom_cmdline(Some("console=hvc0"));
+        spec.block_devices.add(BlockDevice {
+            block_id: "vda".into(),
+            disk_path: PathBuf::from("/disks/container.qcow2"),
+            read_only: false,
+            format: DiskFormat::Qcow2,
+        });
+        spec.block_devices.add(BlockDevice {
+            block_id: "vdb".into(),
+            disk_path: PathBuf::from("/bases/guest.ext4"),
+            read_only: true,
+            format: DiskFormat::Raw,
+        });
+        spec.guest_entrypoint.args = vec![
+            "--listen".into(),
+            "unix:///tmp/box.sock".into(),
+            "--notify".into(),
+            "unix:///tmp/ready.sock".into(),
+        ];
+        spec.network_backend_spec = Some(crate::net::NetworkBackendSpec {
+            socket_path: PathBuf::from("/tmp/net.sock"),
+            outbound_disabled: false,
+            allow_net: Vec::new(),
+            secrets: Vec::new(),
+            ca_cert_pem: None,
+            ca_key_pem: None,
+            rate_limit: Default::default(),
+        });
+
+        // 2 disks + balloon + fs + vsock + net + console = 7 slots (GSIs 5,6,7,9,10,11,12)
+        // + virtio-mem when include_hotplug = true -> 8 slots (adds GSI 13).
+        let without = announced_cmdline(&spec, false);
+        assert!(without.starts_with(
+            "virtio_mmio.device=4K@0xd0000000:5 \
+             virtio_mmio.device=4K@0xd0001000:6 \
+             virtio_mmio.device=4K@0xd0002000:7 \
+             virtio_mmio.device=4K@0xd0003000:9 \
+             virtio_mmio.device=4K@0xd0004000:10 \
+             virtio_mmio.device=4K@0xd0005000:11 \
+             virtio_mmio.device=4K@0xd0006000:12 \
+             console=hvc0"
+        ));
+
+        let with = announced_cmdline(&spec, true);
+        assert!(with.starts_with(&format!(
+            "virtio_mmio.device=4K@0xd0000000:5 \
+             virtio_mmio.device=4K@0xd0001000:6 \
+             virtio_mmio.device=4K@0xd0002000:7 \
+             virtio_mmio.device=4K@0xd0003000:9 \
+             virtio_mmio.device=4K@0xd0004000:10 \
+             virtio_mmio.device=4K@0xd0005000:11 \
+             virtio_mmio.device=4K@0xd0006000:12 \
+             virtio_mmio.device=4K@0xd0007000:13 \
+             {HOTPLUG_CMDLINE} console=hvc0"
+        )));
+
+        // Switching from network_backend_spec to network_backend_endpoint yields the same length.
+        let spec_len_with = announced_cmdline_len(&spec, true);
+        spec.network_backend_spec = None;
+        spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+            path: PathBuf::from("/tmp/net.sock"),
+            connection_type: crate::net::ConnectionType::UnixStream,
+            mac_address: [0x02, 0, 0, 0, 0, 1],
+        });
+        assert_eq!(announced_cmdline_len(&spec, true), spec_len_with);
+    }
+
+    #[test]
+    fn hotplug_budget_boundary_checks() {
+        // Case 1: Fits even with hotplug (2047 bytes) -> false.
+        let mut fits_with_hotplug = native_spec_with_custom_cmdline(None);
+        set_custom_cmdline_for_target_len(&mut fits_with_hotplug, true, MAX_CMDLINE_BYTES - 1);
+        assert!(!hotplug_exceeds_cmdline_budget(&fits_with_hotplug));
+
+        // Case 2: Exactly hits 2048 bytes only when hotplug is added -> true.
+        let mut exceeds_by_one = native_spec_with_custom_cmdline(None);
+        set_custom_cmdline_for_target_len(&mut exceeds_by_one, true, MAX_CMDLINE_BYTES);
+        assert!(announced_cmdline_len(&exceeds_by_one, false) < MAX_CMDLINE_BYTES);
+        assert!(hotplug_exceeds_cmdline_budget(&exceeds_by_one));
+
+        // Case 3: Without hotplug is 2047 bytes, with hotplug >= 2048 -> true.
+        let mut edge_without_hotplug = native_spec_with_custom_cmdline(None);
+        set_custom_cmdline_for_target_len(&mut edge_without_hotplug, false, MAX_CMDLINE_BYTES - 1);
+        assert!(announced_cmdline_len(&edge_without_hotplug, true) >= MAX_CMDLINE_BYTES);
+        assert!(hotplug_exceeds_cmdline_budget(&edge_without_hotplug));
+
+        // Case 4: Already >= 2048 bytes even without hotplug -> false (let VMM reject it).
+        let mut already_too_long = native_spec_with_custom_cmdline(None);
+        set_custom_cmdline_for_target_len(&mut already_too_long, false, MAX_CMDLINE_BYTES);
+        assert!(!hotplug_exceeds_cmdline_budget(&already_too_long));
+    }
+}
