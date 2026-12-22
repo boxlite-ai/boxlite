@@ -262,19 +262,47 @@ describe('Boxes page, empty account', () => {
     })
   }
 
-  it('only refetches the default list on box creation before the first search', () => {
+  function expectCreation(refetchType: 'active' | 'none') {
+    mocks.invalidateQueries.mockClear()
+    act(() => mocks.handlers.get('box.created')?.({}))
+    expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ['boxes', 'org-1'], refetchType })
+  }
+
+  it.each([
+    ['chip', 'empty', 'active'],
+    ['menu', 'empty', 'active'],
+    ['chip', 'active', 'none'],
+    ['menu', 'erased', 'active'],
+  ] as const)('handles new Boxes after clearing status via %s with %s search', async (control, query, refetch) => {
     state.socketEnabled = true
     render()
-    const expectCreation = (refetchType: 'active' | 'none') => {
-      mocks.invalidateQueries.mockClear()
-      act(() => mocks.handlers.get('box.created')?.({}))
-      expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ['boxes', 'org-1'], refetchType })
+    if (query !== 'empty') search('web')
+    const toggle = required(buttonWith('Filter'), 'status filter')
+    await act(async () => toggle.click())
+    const running = required(buttonWith('Running'), 'Running status')
+    act(() => running.click())
+    expect(mocks.useBoxes.mock.lastCall?.[1].filters.states).toEqual(['started'])
+    expectCreation('active')
+    if (query === 'erased') search('')
+    if (control === 'chip') {
+      await act(async () => toggle.click())
+      act(() => required(buttonWith('Running'), 'Running chip').click())
+    } else {
+      act(() => running.click())
     }
+    expect(mocks.useBoxes.mock.lastCall?.[1].filters.states).toBeUndefined()
+    expectCreation(refetch)
+  })
+
+  it.each(['typing', 'button'])('resumes automatic refresh after clearing search by %s', (method) => {
+    state.socketEnabled = true
+    render()
     expectCreation('active')
     search('web')
     expectCreation('none')
-    search('')
-    expectCreation('none')
+    if (method === 'typing') search('')
+    else act(() => required(document.querySelector<HTMLButtonElement>('[aria-label="Clear search"]'), 'clear').click())
+    expectCreation('active')
   })
 
   it.each([1, 9, 10, 100])('loads only the onboarding count for %i Boxes and keeps idle search clear', (count) => {

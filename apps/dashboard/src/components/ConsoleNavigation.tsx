@@ -10,6 +10,7 @@ import { AccountAvatar, accountInitials } from '@/components/AccountAvatar'
 import { ConsoleBrand } from '@/assets/Logo'
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -22,6 +23,8 @@ import {
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import { BOXLITE_DOCS_URL, BOXLITE_SLACK_URL } from '@/constants/ExternalLinks'
 import { Theme, useTheme } from '@/contexts/ThemeContext'
+import { BOX_SEARCH_SHORTCUT_KEY, BoxSearchShortcut } from '@/contexts/BoxSearchShortcut'
+import { getLocalStorageItem, setLocalStorageItem } from '@/lib/local-storage'
 import { RoutePath } from '@/enums/RoutePath'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { OrganizationSwitcher } from './OrganizationExperience'
@@ -98,6 +101,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
   const pathname = matchPath(RoutePath.QUICKSTART, locationPathname) ? RoutePath.BOXES : locationPathname
   const compact = !useMatchMedia('(min-width: 1024px)')
   const [sidebarOpen, setSidebarOpen] = useState(readSidebarExpanded)
+  const [searchShortcut, setSearchShortcut] = useState(() => getLocalStorageItem(BOX_SEARCH_SHORTCUT_KEY) !== 'false')
   const desktopToggle = useRef<HTMLButtonElement>(null)
   const [switchAccountOpen, setSwitchAccountOpen] = useState(false)
 
@@ -286,6 +290,16 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
             <DropdownMenuSeparator />
             <ThemeMenuItems theme={theme} setTheme={setTheme} />
             <DropdownMenuSeparator />
+            <DropdownMenuCheckboxItem
+              checked={searchShortcut}
+              onCheckedChange={(enabled) => {
+                setSearchShortcut(enabled)
+                setLocalStorageItem(BOX_SEARCH_SHORTCUT_KEY, String(enabled))
+              }}
+            >
+              Use / to search Boxes
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem asChild className="cursor-pointer">
               <Link to={RoutePath.QUICKSTART}>
                 <Code2 className="size-4" />
@@ -316,7 +330,9 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
           </DropdownMenuContent>
         </DropdownMenu>
       </header>
-      <div className="workspace-content flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+      <div className="workspace-content flex min-h-0 min-w-0 flex-1 flex-col">
+        <BoxSearchShortcut.Provider value={searchShortcut}>{children}</BoxSearchShortcut.Provider>
+      </div>
     </div>
   )
 }

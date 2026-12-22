@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { useEffect, useRef } from 'react'
+import { useContext, useEffect, useRef } from 'react'
+import { BoxSearchShortcut } from '@/contexts/BoxSearchShortcut'
 import { ListBoxesPaginatedStatesEnum as State } from '@boxlite-ai/api-client'
 import { ListFilter, X, Check } from '@/components/ui/icon'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -30,12 +31,14 @@ export function BoxFiltersControl({
   count: string | number
 }) {
   const tools = useRef<HTMLDivElement>(null)
+  const shortcutEnabled = useContext(BoxSearchShortcut)
   const selected = statuses.filter((option) => filters.states?.includes(option.states[0]))
   function toggle(option: (typeof statuses)[number]) {
     const next = selected.includes(option) ? selected.filter((item) => item !== option) : [...selected, option]
     onChange({ ...filters, states: next.length ? next.flatMap((item) => item.states) : undefined })
   }
   useEffect(() => {
+    if (!shortcutEnabled) return
     const focusSearch = (event: KeyboardEvent) => {
       if (
         event.key !== '/' ||
@@ -55,7 +58,7 @@ export function BoxFiltersControl({
     }
     document.addEventListener('keydown', focusSearch)
     return () => document.removeEventListener('keydown', focusSearch)
-  }, [])
+  }, [shortcutEnabled])
   return (
     <>
       <div className="box-tools" ref={tools}>

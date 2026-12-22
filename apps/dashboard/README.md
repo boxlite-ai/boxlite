@@ -15,6 +15,7 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Goal | Action |
 | --- | --- |
 | Find a Box | Press `/` and enter a name prefix or an exact UUID |
+| Turn off the shortcut | Uncheck **Use / to search Boxes** in the profile menu. This browser remembers your choice |
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
 | Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
@@ -26,8 +27,11 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Open **Quickstart** in the profile menu |
 
-Changing layouts preserves the search, page and selected Box. Filters return to page one.
+Changing layouts preserves the search, page and selected Box.
 The panel follows its Box through reordering and closes when the Box leaves the results.
+
+Changing the filters returns to page one. Removing the last status keeps any active search.
+Clear both search and status to see new Boxes automatically on the first page with the default sort when a creation event arrives.
 
 | Data | Availability |
 | --- | --- |

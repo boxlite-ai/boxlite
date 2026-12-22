@@ -268,7 +268,7 @@ const Boxes: React.FC = () => {
       updateOnboardingProgress({ boxCreated: true })
 
       const isFirstPage = paginationParams.pageIndex === 0
-      const isDefaultFilters = Object.keys(filters).length === 0
+      const isDefaultFilters = !filters.idOrName && !filters.states?.length
       const isDefaultSorting =
         sorting.field === DEFAULT_BOX_SORTING.field && sorting.direction === DEFAULT_BOX_SORTING.direction
 
