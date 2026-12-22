@@ -218,6 +218,13 @@ impl BoxManager {
             .ok_or_else(|| BoxliteError::NotFound(id.to_string()))
     }
 
+    /// Atomically consume a pending memory checkpoint restore latch and bind
+    /// it to `shim_pid`.
+    #[allow(dead_code, reason = "called by VmmSpawnTask in checkpoint restore PR")]
+    pub fn consume_memory_restore(&self, id: &BoxID, shim_pid: u32) -> BoxliteResult<BoxState> {
+        self.store.consume_memory_restore(id.as_str(), shim_pid)
+    }
+
     // ========================================================================
     // Recovery helpers
     // ========================================================================
