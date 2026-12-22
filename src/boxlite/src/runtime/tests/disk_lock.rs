@@ -170,30 +170,32 @@ async fn disk_lock_recovery_duplicate_persisted_ids_fails_initialization() {
 }
 
 #[tokio::test]
-async fn disk_lock_recovery_disk_rebuild_failure_rolls_back_lifecycle() {
+async fn disk_lock_recovery_disk_rebuild_failure_rejects_initialization() {
     let home = TempDir::new_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
     let handle = create(&runtime).await;
-    let id = assert_pair(&runtime, handle.id(), true);
-    let disk_path = runtime.layout.disk_locks_dir().join(id.to_string());
-    let lifecycle_path = runtime.layout.locks_dir().join(id.to_string());
+    let box_id = handle.id().clone();
+    let id = assert_pair(&runtime, &box_id, true);
+    let disk_dir = runtime.layout.disk_locks_dir();
     drop(handle);
     drop(runtime);
     // A numeric directory survives numeric-file cleanup but cannot become a lock.
-    std::fs::remove_file(&disk_path).unwrap();
-    std::fs::create_dir(&disk_path).unwrap();
+    // Where lock files persist the previous runtime left `id` behind; where they
+    // live in memory the directory went with it. Either way the fault is planted
+    // where the next runtime will look.
+    std::fs::create_dir_all(&disk_dir).unwrap();
+    let obstacle = disk_dir.join(id.to_string());
+    let _ = std::fs::remove_file(&obstacle);
+    std::fs::create_dir(&obstacle).unwrap();
     assert!(matches!(
         RuntimeImpl::new_for_test(options(&home)),
         Err(BoxliteError::InvalidState(_))
     ));
-    assert!(
-        !lifecycle_path.exists(),
-        "partial lifecycle allocation was leaked"
-    );
-    assert!(
-        disk_path.is_dir(),
-        "failed allocation removed someone else's path"
-    );
+    // The rejected start left the database intact: without the obstacle the
+    // box comes back on its persisted ID.
+    let _ = std::fs::remove_dir(&obstacle);
+    let recovered = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    assert_eq!(assert_pair(&recovered, &box_id, true), id);
 }
 
 struct ReadOnlyDir {
@@ -320,7 +322,6 @@ async fn disk_lock_b3_legacy_pair_allocation_failure_rejects_initialization() {
 
 #[tokio::test]
 async fn disk_lock_c4_legacy_backfill_save_failure_recovers_on_restart() {
-    use std::os::unix::fs::MetadataExt;
     let home = TempDir::new_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
     let existing = create(&runtime).await;
@@ -350,8 +351,6 @@ async fn disk_lock_c4_legacy_backfill_save_failure_recovers_on_restart() {
          BEGIN SELECT RAISE(ABORT, 'injected legacy backfill save failure'); END;",
         )
         .unwrap();
-    let disk_dir = runtime.layout.disk_locks_dir();
-    let lifecycle_dir = runtime.layout.locks_dir();
     drop(existing);
     drop(failing);
     drop(completed);
@@ -375,31 +374,12 @@ async fn disk_lock_c4_legacy_backfill_save_failure_recovers_on_restart() {
         .expect("first legacy row was saved");
     assert!(read_state(&failing_box).lock_id.is_none());
     assert_eq!(read_state(&existing_box).lock_id, Some(existing_lock));
-    let orphans: Vec<crate::lock::LockId> = std::fs::read_dir(&disk_dir)
-        .unwrap()
-        .map(|entry| {
-            crate::lock::LockId(
-                entry
-                    .unwrap()
-                    .file_name()
-                    .to_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap(),
-            )
-        })
-        .filter(|id| *id != existing_lock && *id != persisted)
-        .collect();
-    assert_eq!(
-        orphans.len(),
-        1,
-        "failed save must leave one unpublished lock pair"
-    );
-    let orphan = orphans[0];
-    let orphan_path = disk_dir.join(orphan.to_string());
-    assert!(lifecycle_dir.join(orphan.to_string()).is_file());
-    // Retain the old inode so the restart cannot reuse it after unlinking.
-    let old_file = std::fs::File::open(&orphan_path).unwrap();
+    // The rejected start gave the unsaved row the lowest ID free after the
+    // persisted pair; the restart hands that row the same ID.
+    let orphan = (0u32..)
+        .map(crate::lock::LockId)
+        .find(|id| *id != existing_lock && *id != persisted)
+        .expect("a free lock ID");
     database
         .execute_batch("DROP TRIGGER reject_backfill")
         .unwrap();
@@ -407,10 +387,6 @@ async fn disk_lock_c4_legacy_backfill_save_failure_recovers_on_restart() {
     assert_eq!(assert_pair(&recovered, &existing_box, true), existing_lock);
     assert_eq!(assert_pair(&recovered, &completed_box, true), persisted);
     assert_eq!(assert_pair(&recovered, &failing_box, true), orphan);
-    assert_ne!(
-        old_file.metadata().unwrap().ino(),
-        std::fs::metadata(orphan_path).unwrap().ino()
-    );
     assert_eq!(recovered.lock_manager.allocated_count().unwrap(), 3);
     assert_eq!(recovered.disk_lock_manager.allocated_count().unwrap(), 3);
 }

@@ -1283,6 +1283,22 @@ mod tests {
     }
 
     #[test]
+    fn tmp_allocate_and_retrieve_leaves_a_directory_at_the_lock_path_in_place() {
+        let (manager, _temp) = create_tmp_manager();
+        let path = manager.inner.lock_path(LockId(3));
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            manager
+                .allocate_and_retrieve(LockId(3))
+                .err()
+                .expect("a directory at the lock path rejects the ID"),
+            BoxliteError::InvalidState(_)
+        ));
+        assert!(path.is_dir(), "a foreign path must be left alone");
+        assert_eq!(manager.allocated_count().unwrap(), 0);
+    }
+
+    #[test]
     fn tmp_allocate_undoes_the_reservation_when_file_creation_panics() {
         let (manager, _temp) = create_tmp_manager();
         let first = AtomicBool::new(true);
