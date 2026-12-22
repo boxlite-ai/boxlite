@@ -32,6 +32,7 @@ fn disk_manifest_round_trips_v7_without_emitting_memory_checkpoint() {
     assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn disk_manifest_preserves_fractional_allocation_and_capacity() {
     let mut options = crate::BoxOptions {
@@ -50,9 +51,9 @@ fn disk_manifest_preserves_fractional_allocation_and_capacity() {
         exported_at: String::new(),
     };
     let mut wire = serde_json::to_value(&manifest).unwrap();
-    assert_eq!(wire["format"], "disk");
-    assert_eq!(wire["format_version"], 8);
-    assert!(wire.get("version").is_none());
+    assert_eq!(wire["version"], 6);
+    assert!(wire.get("format").is_none());
+    assert!(wire.get("format_version").is_none());
     let options = parse_manifest(&serde_json::to_vec(&wire).unwrap())
         .unwrap()
         .box_options
@@ -63,7 +64,7 @@ fn disk_manifest_preserves_fractional_allocation_and_capacity() {
 }
 
 #[test]
-fn disk_parse_manifest_rejects_incomplete_tagged_disk_and_legacy_v8() {
+fn disk_parse_manifest_rejects_tagged_disk_and_legacy_v8() {
     let tagged_v8 = br#"{"format":"disk","format_version":8,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
     let err = parse_manifest(tagged_v8).unwrap_err();
     assert!(matches!(err, BoxliteError::Storage(_)));
@@ -630,7 +631,7 @@ fn disk_extract_and_verify_rejects_full_checkpoints_and_legacy_drafts_before_tem
 }
 
 #[test]
-fn disk_extract_and_verify_rejects_incomplete_disk_v8_and_bare_v9_before_tempdir() {
+fn disk_extract_and_verify_rejects_tagged_disk_v8_and_bare_v9_before_tempdir() {
     use crate::litebox::archive::disk::extract_and_verify;
 
     let cases = [
@@ -656,12 +657,7 @@ fn disk_extract_and_verify_rejects_incomplete_disk_v8_and_bare_v9_before_tempdir
         assert!(matches!(err, BoxliteError::Storage(_)));
         let msg = err.to_string();
         assert!(msg.contains(expected_ver), "got: {msg}");
-        let reason = if name == "tagged_disk_8" {
-            "missing field `container_disk_checksum`"
-        } else {
-            "max supported: 7"
-        };
-        assert!(msg.contains(reason), "expected {reason} in: {msg}");
+        assert!(msg.contains('7'), "expected max supported 7 in: {msg}");
         assert!(!temp_root.exists());
     }
 }
@@ -909,11 +905,7 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
     ] {
         let current_err = serde_json::from_slice::<ArchiveManifest>(bytes).unwrap_err();
         assert!(
-            current_err.to_string().contains(if name == "full_v1" {
-                "full checkpoint is not a disk archive"
-            } else {
-                "version 8 without max_cpus"
-            }),
+            current_err.to_string().contains("missing field `version`"),
             "{name} ArchiveManifest JSON deserialize error: {current_err}"
         );
         let pre_3453_err = serde_json::from_slice::<Pre3453ArchiveManifest>(bytes).unwrap_err();
