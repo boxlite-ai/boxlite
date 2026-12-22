@@ -2636,7 +2636,7 @@ impl RuntimeImpl {
         };
         let pid_reader = PidFileReader::at(&pid_path);
         let strict_unverified =
-            has_checkpoint || state.pending_memory_restore || state.status != BoxStatus::Running;
+            has_checkpoint || state.pending_memory_restore || state.status == BoxStatus::Paused;
         let shim = if strict_unverified {
             match pid_reader.inspect_for_pid(state.pid) {
                 PausedShimState::Live(record) => Some(record.identity()),
@@ -2657,9 +2657,10 @@ impl RuntimeImpl {
                 }
             }
         } else {
-            // Preserve the existing recovery contract for ordinary Running boxes
-            // without checkpoint state: missing or corrupt shim.pid settles to
-            // Stopped, while a live legacy single-line shim.pid stays adoptable.
+            // Preserve the existing recovery contract for ordinary non-Paused
+            // boxes without checkpoint state: missing or corrupt shim.pid
+            // settles as exited, while a live legacy single-line shim.pid
+            // remains adoptable.
             pid_reader.live_shim().map(|record| record.identity())
         };
 

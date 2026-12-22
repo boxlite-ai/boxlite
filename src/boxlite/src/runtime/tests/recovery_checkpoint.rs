@@ -823,3 +823,110 @@ async fn stopped_stop_kills_verified_live_checkpoint_shim_and_cleans_checkpoint(
 
     let _ = child.wait();
 }
+
+#[test]
+fn recovery_adopts_configured_box_without_checkpoint_from_legacy_live_shim_pid() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let config = test_box_config_in_layout(false, &runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(layout.root()).unwrap();
+    // Legacy single-line shim.pid without start_time fingerprint.
+    std::fs::write(layout.pid_file_path(), format!("{pid}\n")).unwrap();
+    let state = BoxState::new();
+    assert_eq!(state.status, BoxStatus::Configured);
+    assert_eq!(state.pid, None);
+    assert!(!state.pending_memory_restore);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert_eq!(watchers.len(), 1);
+    assert_eq!(watchers[0].0.id(), &config.id);
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Running);
+    assert_eq!(loaded.pid, Some(pid));
+    assert!(layout.pid_file_path().exists());
+}
+
+#[tokio::test]
+async fn recovery_keeps_configured_checkpoint_with_legacy_live_shim_and_start_refuses() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (config, mut state, layout) = staged_checkpoint(&runtime);
+    state.pending_memory_restore = false;
+    state.pid = None;
+    assert_eq!(state.status, BoxStatus::Configured);
+    // Legacy single-line shim.pid without start_time fingerprint is UnverifiedLive.
+    std::fs::write(layout.pid_file_path(), format!("{pid}\n")).unwrap();
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let watchers = runtime.recover_boxes().unwrap();
+    assert!(watchers.is_empty());
+    assert!(crate::util::is_process_alive(pid));
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Configured);
+    assert_eq!(loaded.pid, None);
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+    assert!(layout.pid_file_path().exists());
+
+    let err = crate::litebox::BoxBuilder::new(runtime.clone(), config, loaded, None)
+        .unwrap()
+        .build(false, tokio_util::sync::CancellationToken::new())
+        .await
+        .err()
+        .expect("start must refuse unresolved checkpoint with unverified live shim");
+    assert!(matches!(err, BoxliteError::InvalidState(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("unresolved checkpoint restore"),
+        "unexpected error: {err}"
+    );
+    assert!(crate::util::is_process_alive(pid));
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+}
+
+#[tokio::test]
+async fn start_refuses_configured_box_without_checkpoint_when_legacy_live_shim_exists() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let config = test_box_config_in_layout(false, &runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(layout.root()).unwrap();
+    // Legacy single-line shim.pid without start_time fingerprint is UnverifiedLive.
+    std::fs::write(layout.pid_file_path(), format!("{pid}\n")).unwrap();
+    let state = BoxState::new();
+    assert_eq!(state.status, BoxStatus::Configured);
+    assert_eq!(state.pid, None);
+    assert!(!state.pending_memory_restore);
+    assert!(!layout.checkpoint_dir().exists());
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    // Bypass recover_boxes() and invoke BoxBuilder::build directly.
+    let err = crate::litebox::BoxBuilder::new(runtime.clone(), config, state, None)
+        .unwrap()
+        .build(false, tokio_util::sync::CancellationToken::new())
+        .await
+        .err()
+        .expect("start must refuse box with live or unverified shim even without checkpoint");
+    assert!(matches!(err, BoxliteError::InvalidState(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("live or unverified shim exists"),
+        "unexpected error: {err}"
+    );
+    assert!(crate::util::is_process_alive(pid));
+    assert!(layout.pid_file_path().exists());
+    assert!(!layout.checkpoint_dir().exists());
+}
