@@ -1955,7 +1955,7 @@ pub struct ExportOptions {
     /// Include live VM memory and device state (full checkpoint archive, `format: "full"`).
     ///
     /// Targets the `native` engine on Linux x86_64 (KVM) without nested virtualization.
-    /// Remains fail-closed until native engine checkpoint wiring is enabled.
+    /// Jailed restore requires Linux cgroup v2 and an available bwrap sandbox.
     pub include_memory: bool,
 }
 

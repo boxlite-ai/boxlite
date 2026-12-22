@@ -381,3 +381,67 @@ pub(super) fn same_user(stream: &UnixStream, owner: libc::uid_t) -> io::Result<b
         Ok(uid == owner)
     }
 }
+
+/// Reports whether the peer has closed the connection or errored.
+///
+/// On Linux x86_64 and macOS this uses non-blocking `poll(2)` checking
+/// `POLLHUP | POLLERR | POLLNVAL` (`events = POLLOUT` on macOS so XNU reports
+/// `POLLHUP` when the peer disconnects while leaving `SHUT_WR` half-closes
+/// alone; `events = 0` on Linux). `poll(2)` is in the x86_64 VMM seccomp
+/// allowlist (`ppoll(2)` is not).
+///
+/// On Linux aarch64 (where `poll(2)` is absent from the seccomp policy) this
+/// uses a zero-length `sendmsg(2)` with `MSG_DONTWAIT | MSG_NOSIGNAL`.
+///
+/// Caller must ensure `fd` remains open for the duration of the call.
+#[cfg(any(
+    test,
+    feature = "krun",
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+pub(super) fn peer_closed_fd(fd: RawFd) -> bool {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let mut fds = libc::pollfd {
+            fd,
+            events: if cfg!(target_os = "macos") {
+                libc::POLLOUT
+            } else {
+                0
+            },
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `fds` points to one live `pollfd` for the duration of the call.
+            let rc = unsafe { libc::poll(&mut fds, 1, 0) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return true;
+            }
+            return rc > 0 && (fds.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // SAFETY: zeroed msghdr with empty iovec sends 0 bytes without touching user memory.
+        let msg: libc::msghdr = unsafe { zeroed() };
+        loop {
+            // SAFETY: `fd` is live for the synchronous dispatch window.
+            let rc = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if rc >= 0 {
+                return false;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return matches!(
+                err.raw_os_error(),
+                Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::EBADF)
+            );
+        }
+    }
+}

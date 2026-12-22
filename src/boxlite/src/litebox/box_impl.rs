@@ -1122,10 +1122,24 @@ impl BoxImpl {
                 }
             }
             stopped_by_handler = true;
-        } else if status == BoxStatus::Paused {
+        } else if status == BoxStatus::Paused
+            && !(cfg!(target_os = "linux") && self.config.options.advanced.security.jailer_enabled)
+        {
             // Reap any surviving detached sandbox process tree by box ID
             // without signalling a potentially reused bare PID.
             crate::jailer::reap_box(self.id());
+        }
+        // Always drain and verify the cgroup process tree before committing
+        // `Stopped` for a paused jailed Linux box, including after stopping a
+        // verified `non_running_shim` PID.
+        if status == BoxStatus::Paused
+            && cfg!(target_os = "linux")
+            && self.config.options.advanced.security.jailer_enabled
+        {
+            let timeout = deadline
+                .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(Duration::from_secs(5));
+            crate::jailer::reap_box_and_verify_empty(self.id(), timeout).await?;
         }
         // If the shim is gone (attach found nothing to attach to, or a
         // non-Running shim is provably exited / PID-reused), fall through to
@@ -2082,6 +2096,51 @@ pub(crate) struct CapturedFullCheckpoint {
     pub(crate) outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
 }
 
+/// Reject full checkpoint export when active hot mounts are present.
+/// Engines without hot-mount support (`VmmError::Unsupported`) are allowed;
+/// all other errors fail closed.
+pub(super) fn ensure_no_active_mounts(
+    result: crate::vmm::VmmResult<Vec<crate::vmm::ControlMount>>,
+) -> BoxliteResult<()> {
+    match result {
+        Ok(mounts) if mounts.is_empty() => Ok(()),
+        Ok(mounts) => Err(BoxliteError::Unsupported(format!(
+            "full memory checkpoint export is not supported while {} active hot mount(s) are \
+             attached; unmount them before exporting",
+            mounts.len()
+        ))),
+        Err(crate::vmm::VmmError::Unsupported(_)) => Ok(()),
+        Err(err) => Err(BoxliteError::from(err)),
+    }
+}
+
+fn fence_box_paused(box_id: &BoxID, state: &RwLock<BoxState>, box_manager: &super::BoxManager) {
+    let snapshot = {
+        let mut guard = state.write();
+        guard.force_status(BoxStatus::Paused);
+        guard.clone()
+    };
+    if let Err(error) = box_manager.save_box(box_id, &snapshot) {
+        tracing::error!(
+            box_id = %box_id,
+            %error,
+            "failed to persist paused fence after checkpoint resume failure; keeping in-memory paused state"
+        );
+    }
+}
+
+fn paused_fence_error(error: BoxliteError, box_id: &BoxID) -> BoxliteError {
+    let note = format!(
+        "box {box_id} remains fenced as paused because VM resume failed; call stop() to clean up"
+    );
+    match error {
+        BoxliteError::Engine(msg) => BoxliteError::Engine(format!("{msg}; {note}")),
+        BoxliteError::InvalidState(msg) => BoxliteError::InvalidState(format!("{msg}; {note}")),
+        BoxliteError::Stopped(msg) => BoxliteError::Stopped(format!("{msg}; {note}")),
+        other => BoxliteError::InvalidState(format!("{other}; {note}")),
+    }
+}
+
 impl BoxImpl {
     /// Capture a full (disk + state + memory) checkpoint of this running box
     /// into an isolated runtime staging directory.
@@ -2163,6 +2222,7 @@ impl BoxImpl {
             BoxliteError::Unsupported("checkpoint disk generation unavailable".into())
         })?;
         self.ensure_container_started(live).await?;
+        ensure_no_active_mounts(live.vm.list_mounts().await)?;
         let options = self.options_for_copy().await?;
         let container_id = self.config.container.id.as_str().to_owned();
         let engine = self.config.engine_kind.as_checkpoint_engine_id();
@@ -2170,6 +2230,8 @@ impl BoxImpl {
         let vm = live.vm.clone();
         let runtime = self.runtime.clone();
         let layout = self.layout.clone();
+        let box_id = self.id().clone();
+        let state = Arc::clone(&self.state);
         let cancel = self.shutdown_token.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
 
@@ -2182,14 +2244,30 @@ impl BoxImpl {
             let staging_dir = tempfile::Builder::new()
                 .prefix("export-ckpt-")
                 .tempdir_in(runtime.layout.temp_dir())?;
+            let resume_failed = AtomicBool::new(false);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                disks.capture(&layout, pid, staging_dir.path(), &cancel)
+                disks.capture(&layout, pid, staging_dir.path(), &cancel, &resume_failed)
             }));
+
+            let vm_left_paused = resume_failed.load(Ordering::Acquire);
+            if vm_left_paused {
+                fence_box_paused(&box_id, &state, &runtime.box_manager);
+            }
 
             // Pause/resume can reset host vsock connections.
             // Reset the cached H2 channel so subsequent RPCs on this handle reconnect.
             tokio::runtime::Handle::current().block_on(guest.reset());
-            result.map_err(|_| BoxliteError::Engine("checkpoint worker panicked".into()))??;
+            let result = match result {
+                Ok(inner) => inner,
+                Err(_) => Err(BoxliteError::Engine("checkpoint worker panicked".into())),
+            };
+            if vm_left_paused {
+                let error = result.err().unwrap_or_else(|| {
+                    BoxliteError::Engine("VM resume failed after checkpoint capture".into())
+                });
+                return Err(paused_fence_error(error, &box_id));
+            }
+            result?;
 
             let disk_path = staging_dir.path().join(disk_filenames::CONTAINER_DISK);
             let state_path = staging_dir.path().join(STATE_FILENAME);

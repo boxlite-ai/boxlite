@@ -4,8 +4,16 @@ The native engine runs a box on BoxLite's own VMM (`boxlite-vmm`) instead of
 the default `libkrun` engine. It currently targets Linux x86_64 and supports
 virtio-blk, reporting balloon, vsock, aggregate virtio-fs, Linux gvproxy
 networking, and virtio-console. Unsupported requests fail explicitly:
-missing or non-ELF kernels, a virtio-fs root, checkpoint restore, and datagram
-network backends.
+missing or non-ELF kernels, a virtio-fs root, full memory checkpoint export or
+restore with nested virtualization, and datagram network backends. On Linux
+x86_64 builds with the `native` feature, both unjailed boxes
+(`jailer_enabled = false`) and jailed boxes (`jailer_enabled = true`) on cgroup
+v2 support full memory checkpoint export (`ExportOptions::full()`) and
+cross-box restore (`runtime.import_box`). Jailed restore verifies the per-box
+cgroup v2 `cgroup.procs` is absent or empty before launch, refuses silent
+degradation if cgroup v2 setup fails, and waits for `cgroup.procs` to drain on
+`stop()` of a `Paused` box; non-Linux hosts, cgroup v1 hosts, and non-empty
+cgroups fail closed.
 
 Selecting a VMM (`libkrun` or `native`) is a formal local-runtime option on
 `create` and `run`. Because the native VMM does not bundle a kernel yet,
@@ -86,11 +94,41 @@ Native uses the same device mapping as libkrun. The workload receives the
 guest's `/dev/kvm` and opens it with its own credentials and resource limits.
 
 Native hides VMX and SVM and omits the device by default.
-Nested boxes cannot export memory snapshots.
+Nested boxes cannot export or restore full memory checkpoints.
 
 Run `make test:integration:vmm:nested` with a static C toolchain and Python 3.
 The test checks isolation alongside an ordinary box and runs a child vCPU to `KVM_EXIT_HLT`.
 A statically linked Native VMM boots the pinned Linux kernel with two child vCPUs and repeats after restart.
+
+## Full memory checkpoint E2E tests
+
+Run the ignored Rust KVM E2E test (`src/boxlite/tests/checkpoint_e2e.rs`) with
+`VMM_KERNEL` set to an ELF kernel and a `boxlite-shim` built with the `native`
+feature:
+
+```sh
+VMM_KERNEL=/path/to/vmlinux cargo test -p boxlite --features native --test checkpoint_e2e -- --ignored --test-threads=1
+```
+
+The CLI and SDK suites also include local full memory checkpoint cross-box
+restore E2E tests. Each requires Linux x86_64, read/write `/dev/kvm`, `VMM_KERNEL` set
+to an ELF kernel (for example from `make vmm:boot`), and
+`BOXLITE_TEST_REGISTRIES=local` (the default for SDK integration targets); when
+prerequisites are absent, each test skips cleanly instead of failing.
+
+| Surface | Test file | Command |
+| --- | --- | --- |
+| CLI | `src/cli/tests/checkpoint_full_e2e.rs` | `make test:integration:cli FILTER=cli_full_checkpoint_import_and_cross_box_restore` |
+| Python | `sdks/python/tests/test_full_checkpoint_e2e.py` | `make test:integration:python PYTEST_FILTER='-k full_checkpoint'` |
+| Node.js | `sdks/node/tests/full-checkpoint.integration.test.ts` | `make test:integration:node VITEST_FILTER='tests/full-checkpoint.integration.test.ts'` |
+| Go | `sdks/go/integration/archive/full_checkpoint_test.go` | `make test:integration:go FILTER=TestIntegrationFullMemoryCheckpointCrossBoxRestore` |
+| C | `sdks/c/tests/test_full_checkpoint_integration.c` | `make test:integration:c CTEST_FILTER='-R test_full_checkpoint_integration'` |
+
+The Python and Node.js `AdvancedBoxOptions` APIs do not expose `kernel_path`
+yet, so those two tests seed the initial `Configured` native box with
+`BOXLITE_EXPERIMENTAL=custom-kernel boxlite create --vmm native --kernel "$VMM_KERNEL"`
+in an isolated home directory before reopening that home through the SDK to
+start, export, import, restore, and verify the box.
 
 ## Where to look when it stops
 

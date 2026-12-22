@@ -351,9 +351,12 @@ async fn check_stop_fallback(blocked: bool) {
         release: std::sync::Mutex::new(gate),
         done: tx,
     });
-    let listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
-        Some(control.clone())
-    })
+    let listener = serve_control(
+        &layout.sockets().vmm_sock(),
+        &layout.tmp_dir(),
+        VmmKind::Native,
+        move || Some(control.clone()),
+    )
     .unwrap();
     if !blocked {
         release.send(()).unwrap();
@@ -398,9 +401,12 @@ async fn check_unconfirmed_shutdown(sync: bool) {
     let vm = reconnect_process(id, &layout, VmmKind::Native, process).await;
     let (tx, rx) = mpsc::channel();
     let control = Arc::new(Stop(tx));
-    let listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
-        Some(control.clone())
-    })
+    let listener = serve_control(
+        &layout.sockets().vmm_sock(),
+        &layout.tmp_dir(),
+        VmmKind::Native,
+        move || Some(control.clone()),
+    )
     .unwrap();
     if sync {
         vm.stop_with_timeout(Duration::from_secs(2)).unwrap();

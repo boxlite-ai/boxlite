@@ -46,6 +46,7 @@ use {
     std::{
         cell::{Cell, RefCell},
         convert::Infallible,
+        os::fd::AsRawFd,
         os::unix::net::{UnixListener, UnixStream},
     },
     tokio::{
@@ -259,6 +260,9 @@ pub(crate) enum ControlOp {
 impl ControlOp {
     pub(super) fn supported_by(&self, caps: &super::EngineCapabilities) -> bool {
         match self {
+            Self::Vm {
+                command: VmCommand::Save,
+            } => caps.checkpoint_export,
             Self::Vm { .. } => true,
             Self::ResizeDisk { .. } => caps.disk_resize,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -302,6 +306,10 @@ pub(crate) enum ControlError {
     Unsupported(String),
     #[error("invalid request: {0}")]
     InvalidInput(String),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+    #[error("timed out: {0}")]
+    TimedOut(String),
     #[error("{0}")]
     Failed(String),
     #[error("{0}")]
@@ -321,9 +329,16 @@ pub(super) mod dispatch;
 #[cfg(test)]
 pub(crate) fn serve(
     path: &Path,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+    mut handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
-    serve_until(path, std::future::pending::<()>(), handle)
+    serve_until(path, std::future::pending::<()>(), move |op, file, _| {
+        handle(op, file)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn peer_closed(stream: &UnixStream) -> bool {
+    transport::peer_closed_fd(stream.as_raw_fd())
 }
 
 #[cfg(any(
@@ -334,7 +349,7 @@ pub(crate) fn serve(
 fn serve_until(
     path: &Path,
     mut closed: impl Future + Unpin + Send + 'static,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+    handle: impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
         std::fs::remove_file(path)?;
@@ -383,7 +398,7 @@ fn serve_connections(
     runtime: &Runtime,
     incoming: impl Iterator<Item = io::Result<UnixStream>>,
     owner: libc::uid_t,
-    mut handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    mut handle: impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse,
     mut sleep: impl FnMut(Duration),
 ) {
     use io::ErrorKind::{ConnectionAborted, Interrupted};
@@ -431,15 +446,18 @@ fn answer_with_shutdown(
     runtime: &Runtime,
     stream: UnixStream,
     owner: libc::uid_t,
-    handle: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    handle: &mut impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse,
     shutdown: impl FnOnce(),
 ) -> io::Result<()> {
     let same_user = transport::same_user(&stream, owner);
     transport::prepare_stream(&stream)?;
     let terminate = Cell::new(false);
     let result = runtime.block_on(async {
+        let fd = stream.as_raw_fd();
         let stream = tokio::net::UnixStream::from_std(stream)?;
         let (stream, received) = transport::AncillaryIo::new(stream, None);
+        // `connection` owns `stream` for the entire synchronous dispatch call.
+        let is_peer_closed = || transport::peer_closed_fd(fd);
 
         // One request per connection. The listener owns the mutable handler
         // and lends it to Hyper only for synchronous dispatch.
@@ -459,7 +477,17 @@ fn answer_with_shutdown(
                         let file = received.take();
                         check_request(&op, file.is_some(), same_user.as_ref().copied())?;
                         let checkpoint = matches!(op, ControlOp::Vm { .. });
-                        let response = handle.borrow_mut()(op, file);
+                        if checkpoint && is_peer_closed() {
+                            tracing::debug!(
+                                ?op,
+                                "dropping stale VM control request for disconnected peer"
+                            );
+                            checkpoint_finished.notify_one();
+                            return Err(ControlError::TimedOut(
+                                "control client disconnected".into(),
+                            ));
+                        }
+                        let response = handle.borrow_mut()(op, file, &is_peer_closed);
                         if checkpoint {
                             checkpoint_finished.notify_one();
                         }
@@ -723,6 +751,8 @@ fn reply_status(reply: &ControlResponse) -> StatusCode {
         Ok(_) => StatusCode::OK,
         Err(ControlError::InvalidInput(_)) => StatusCode::BAD_REQUEST,
         Err(ControlError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
+        Err(ControlError::InvalidState(_)) => StatusCode::CONFLICT,
+        Err(ControlError::TimedOut(_)) => StatusCode::GATEWAY_TIMEOUT,
         Err(ControlError::Failed(_)) | Err(ControlError::ShimShutdown(_)) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
@@ -919,6 +949,8 @@ pub(crate) fn request(
     response.map_err(|error| match error {
         ControlError::Unsupported(message) => BoxliteError::Unsupported(message),
         ControlError::InvalidInput(message) => BoxliteError::InvalidArgument(message),
+        ControlError::InvalidState(message) => BoxliteError::InvalidState(message),
+        ControlError::TimedOut(message) => BoxliteError::Engine(format!("timed out: {message}")),
         ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
             BoxliteError::Engine(message)
         }

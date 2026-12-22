@@ -36,6 +36,7 @@ impl Sandbox for BwrapSandbox {
         Self::handle_cgroup_setup_result(
             ctx.id,
             cgroup::setup_cgroup_for_sandbox(ctx.id, &cgroup_config),
+            false,
         )
     }
 
@@ -80,6 +81,7 @@ impl BwrapSandbox {
     fn handle_cgroup_setup_result(
         box_id: &str,
         result: Result<PathBuf, cgroup::CgroupSetupError>,
+        require_cgroup: bool,
     ) -> BoxliteResult<()> {
         match result {
             Ok(path) => {
@@ -93,6 +95,16 @@ impl BwrapSandbox {
                 tracing::error!(id = %box_id, error = %detail, "{}", diagnostic.operator());
                 return Err(BoxliteError::Engine(diagnostic.into_client()));
             }
+            Err(cgroup::CgroupSetupError::Unavailable(e)) if require_cgroup => {
+                tracing::error!(
+                    id = %box_id,
+                    error = %e,
+                    "Cgroup setup failed for jailed checkpoint restore"
+                );
+                return Err(BoxliteError::Engine(format!(
+                    "jailed checkpoint restore requires cgroup v2 setup for box {box_id}: {e}"
+                )));
+            }
             Err(cgroup::CgroupSetupError::Unavailable(e)) => {
                 tracing::warn!(id = %box_id, error = %e,
                     "Cgroup setup failed (continuing without cgroup limits)");
@@ -101,12 +113,17 @@ impl BwrapSandbox {
         Ok(())
     }
 
-    pub(crate) async fn setup_async(&self, ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
+    pub(crate) async fn setup_async(
+        &self,
+        ctx: &SandboxContext<'_>,
+        require_cgroup: bool,
+    ) -> BoxliteResult<()> {
         self.preflight_userns()?;
         let cgroup_config = cgroup::CgroupConfig::from(ctx.resource_limits);
         Self::handle_cgroup_setup_result(
             ctx.id,
             cgroup::setup_cgroup_for_sandbox_async(ctx.id, &cgroup_config).await,
+            require_cgroup,
         )
     }
 
@@ -642,6 +659,20 @@ mod tests {
                 "unexpected BOXLITE_SHIM_TIMING for {disabled:?}"
             );
         }
+    }
+
+    #[test]
+    fn handle_cgroup_setup_result_fails_closed_when_cgroup_required() {
+        let err = || {
+            Err(cgroup::CgroupSetupError::Unavailable(
+                crate::jailer::JailerError::Cgroup("delegation unavailable".into()),
+            ))
+        };
+        BwrapSandbox::handle_cgroup_setup_result("box-cold", err(), false).unwrap();
+        let failed = BwrapSandbox::handle_cgroup_setup_result("box-restore", err(), true)
+            .expect_err("jailed restore must not degrade when cgroup setup is unavailable");
+        assert!(matches!(failed, BoxliteError::Engine(_)));
+        assert!(failed.to_string().contains("box-restore"));
     }
 }
 
