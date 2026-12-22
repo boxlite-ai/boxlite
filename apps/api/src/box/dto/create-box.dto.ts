@@ -186,7 +186,7 @@ export class CreateBoxDto {
   memory?: number
 
   @ApiPropertyOptional({
-    description: 'Disk space allocated to the box in GB',
+    description: 'Disk space allocated to the box in GiB (1 GiB = 1073741824 bytes)',
     example: 3,
     type: 'integer',
   })

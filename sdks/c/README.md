@@ -14,6 +14,12 @@ the subscription before releasing its `user_data` or the runtime.
 `headers`, including boxes managed by `boxlite serve`. See the
 [required-headers migration notes](../../docs/reference/configuration.md#secrets).
 
+## Disk capacity
+
+`boxlite_options_set_disk_size_gb(opts, 10)` requests a 10 GiB virtual root disk,
+or the base image size when larger. One GiB is 1,073,741,824 bytes.
+The sparse disk consumes host storage as data is written.
+
 ## Managed checkpoints
 
 Execution setters are rejected even when they set defaults, such as

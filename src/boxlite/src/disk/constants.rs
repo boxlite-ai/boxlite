@@ -20,7 +20,7 @@ pub mod dirs {
 
 /// QCOW2 disk image configuration
 pub mod qcow2 {
-    /// Default disk size in GB (sparse, grows as needed)
+    /// Default disk size in GiB (sparse, grows as needed)
     pub const DEFAULT_DISK_SIZE_GB: u64 = 10;
 
     /// QCOW2 cluster size in bits (64KB = 2^16)
