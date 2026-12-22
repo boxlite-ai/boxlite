@@ -3,7 +3,6 @@
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
-import { useLayoutEffect, useRef } from 'react'
 import { generatePath } from 'react-router-dom'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { RoutePath } from '@/enums/RoutePath'
@@ -36,6 +35,7 @@ import {
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
 import { BoxTableProps } from './types'
+import { useRefreshFocus } from './useRefreshFocus'
 import { ResourcePagination } from '@/components/ResourcePagination'
 
 // Releasing a drag-selection (e.g. selecting a box name to copy it) fires a
@@ -99,22 +99,7 @@ export function BoxTable({
   const writePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const deletePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_BOXES)
 
-  // Chromium can blur a disabled control during the DOM update, before layout effects run.
-  const focusedControl = useRef<HTMLElement | null>(null)
-  useLayoutEffect(() => {
-    if (isPageLocked) {
-      if (!focusedControl.current) return
-      // Moving to search and then blurring it also leaves the body active.
-      const cancelRestore = (event: FocusEvent) => {
-        if (event.target !== document.body) focusedControl.current = null
-      }
-      document.addEventListener('focusin', cancelRestore, true)
-      return () => document.removeEventListener('focusin', cancelRestore, true)
-    }
-    const target = focusedControl.current
-    focusedControl.current = null
-    if (target?.isConnected && document.activeElement === document.body) target.focus({ preventScroll: true })
-  }, [isPageLocked])
+  const refreshFocus = useRefreshFocus(isPageLocked)
 
   const hasFilter = Boolean(filters.idOrName || filters.states?.length)
   const pageIndex = pagination.pageIndex
@@ -275,15 +260,7 @@ export function BoxTable({
   const detailLink = (box: Box) =>
     generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
   return (
-    <div
-      className="box-collection"
-      onFocusCapture={({ target }) => {
-        if (!isPageLocked) focusedControl.current = target
-      }}
-      onBlurCapture={() => {
-        if (!isPageLocked) focusedControl.current = null
-      }}
-    >
+    <div className="box-collection" {...refreshFocus}>
       <div className="box-scroll" inert={isPageLocked || undefined} hidden={view !== 'list'} aria-busy={isPageFetching}>
         {!data.length ? (
           emptyState

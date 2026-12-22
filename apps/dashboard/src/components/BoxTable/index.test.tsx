@@ -9,10 +9,13 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Box, BoxDesiredState, BoxProgressPhase, BoxState } from '@boxlite-ai/api-client'
 import { BoxTable } from './index'
+import { BoxBrowser } from './BoxBrowser'
 import { type BoxTableProps } from './types'
 import { toast } from 'sonner'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn() } }))
+vi.mock('@/hooks/useRegions', () => ({ useRegions: () => ({ getRegionName: () => 'US West' }) }))
+vi.mock('@/hooks/useBoxMetrics', () => ({ useBoxMetrics: () => ({}) }))
 
 const access = vi.hoisted(() => ({ canMutate: true }))
 
@@ -234,17 +237,118 @@ describe('BoxTable pagination controls', () => {
     expect(props.handleRecover).not.toHaveBeenCalled()
   })
 
+  function focusBody() {
+    // jsdom ignores blur() on disabled buttons. Simulate Chromium moving focus to the body.
+    document.body.tabIndex = -1
+    document.body.focus()
+    document.body.removeAttribute('tabindex')
+    expect(document.activeElement).toBe(document.body)
+  }
+
+  const running = ['a', 'b', 'c'].map((id) => ({
+    ...makeBox(id),
+    state: BoxState.STARTED,
+    desiredState: BoxDesiredState.STARTED,
+  }))
+
+  function renderInspector(overrides: Partial<BoxTableProps> = {}) {
+    root ??= createRoot(document.body.appendChild(document.createElement('div')))
+    act(() => {
+      root?.render(
+        <BoxBrowser
+          {...baseProps}
+          data={running}
+          selectedId="a"
+          view="list"
+          listFallback={null}
+          onSelectionChange={vi.fn()}
+          {...overrides}
+        />,
+      )
+    })
+  }
+
+  function interruptFocus(button: HTMLButtonElement, overrides: Partial<BoxTableProps> = { isPageLocked: true }) {
+    button.focus()
+    expect(document.activeElement).toBe(button)
+    renderInspector(overrides)
+    expect(button.disabled).toBe(true)
+    focusBody()
+  }
+
+  it.each(['Next Box', 'Terminal', 'Stop'])(
+    'returns inspector focus to %s only for the same Box and control',
+    (name) => {
+      renderInspector()
+      const button = [...document.querySelectorAll<HTMLButtonElement>('aside button')].find(
+        (item) => (item.getAttribute('aria-label') ?? item.textContent) === name,
+      )
+      if (!button) throw new Error(`Missing inspector button: ${name}`)
+      interruptFocus(button)
+      renderInspector()
+      expect(document.activeElement).toBe(button)
+
+      interruptFocus(button)
+      const search = document.body.appendChild(document.createElement('input'))
+      search.focus()
+      search.blur()
+      renderInspector()
+      expect(document.activeElement).toBe(document.body)
+
+      interruptFocus(button)
+      renderInspector({ isPageLocked: true, selectedId: 'b' })
+      renderInspector({ selectedId: 'b' })
+      expect(document.querySelector('aside h2')?.textContent).toBe('box-b')
+      expect(button.isConnected && !button.disabled).toBe(true)
+      expect(document.activeElement).toBe(document.body)
+    },
+  )
+
+  it('discards inspector focus when reordering leaves Next Box disabled', () => {
+    renderInspector()
+    const next = getRequiredElement<HTMLButtonElement>('aside [aria-label="Next Box"]')
+    interruptFocus(next)
+    const focus = vi.spyOn(next, 'focus')
+    renderInspector({ data: [...running].reverse() })
+    expect(next.disabled).toBe(true)
+    expect(focus).not.toHaveBeenCalled()
+    focus.mockRestore()
+    expect(document.activeElement).toBe(document.body)
+    renderInspector()
+    expect(next.disabled).toBe(false)
+    interruptFocus(next)
+    renderInspector()
+    expect(document.activeElement).toBe(next)
+  })
+
+  it('restores inspector focus after polling but never after a Box operation alone', () => {
+    renderInspector()
+    const stop = getRequiredElement<HTMLButtonElement>('aside .box-panel-actions button:last-child')
+    expect(stop.textContent).toBe('Stop')
+    for (const key of ['boxIsLoading', 'boxStateIsTransitioning'] as const) {
+      interruptFocus(stop, { [key]: { a: true } })
+      const focus = vi.spyOn(stop, 'focus')
+      renderInspector()
+      expect(focus).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(document.body)
+      focus.mockRestore()
+    }
+    interruptFocus(stop)
+    renderInspector()
+    expect(document.activeElement).toBe(stop)
+    interruptFocus(stop)
+    renderInspector({ data: [makeBox('a')] })
+    expect(stop.isConnected).toBe(false)
+    expect(document.activeElement).toBe(document.body)
+  })
+
   it('returns focus after a poll unless the user focused another control', () => {
     const props = renderBoxTable({ data: [makeBox('polling')], view: 'list' })
     const trigger = getRequiredElement<HTMLButtonElement>('table [aria-label^="Actions for "]')
     const search = document.body.appendChild(document.createElement('input'))
     trigger.focus()
     act(() => root?.render(<BoxTable {...props} isPageLocked />))
-    // jsdom ignores blur() on disabled buttons. Simulate Chromium moving focus to the body.
-    document.body.tabIndex = -1
-    document.body.focus()
-    document.body.removeAttribute('tabindex')
-    expect(document.activeElement).toBe(document.body)
+    focusBody()
     act(() => root?.render(<BoxTable {...props} />))
     expect(document.activeElement).toBe(trigger)
     act(() => root?.render(<BoxTable {...props} isPageLocked />))

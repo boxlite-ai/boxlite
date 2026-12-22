@@ -32,6 +32,7 @@ import { getRelativeTimeString } from '@/lib/utils'
 import { isRecoverable, isStartable, isStoppable } from '@/lib/utils/box'
 import type { BoxTableProps } from './types'
 import { BoxUsage } from './BoxUsage'
+import { useRefreshFocus } from './useRefreshFocus'
 
 const Terminal = lazy(() =>
   import('@/components/boxes/BoxTerminal').then((module) => ({ default: module.BoxTerminal })),
@@ -44,9 +45,10 @@ interface InspectorProps extends Pick<BoxTableProps, 'handleStart' | 'handleStop
   total: number
   tab: Tab
   setTab: (tab: Tab) => void
+  isPageLocked: boolean
   busy: boolean
   expanded: boolean
-  onMove?: (delta: number) => void
+  onMove: (delta: number) => void
   onExpand: () => void
   onClose: () => void
 }
@@ -147,7 +149,8 @@ export function BoxInspector({
   onMove,
   onExpand,
   onClose,
-  busy,
+  isPageLocked,
+  busy: operationBusy,
   tab,
   setTab,
   handleStart,
@@ -161,6 +164,8 @@ export function BoxInspector({
   const id = getBoxPublicIdLabel(box)
   const [copied, copy] = useCopyToClipboard({ timeout: 1300 })
   const expandLabel = expanded ? 'Restore panel' : 'Expand details'
+  const refreshFocus = useRefreshFocus(isPageLocked, box.id)
+  const busy = isPageLocked || operationBusy
   const scroll = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = 0
@@ -177,8 +182,9 @@ export function BoxInspector({
           type="button"
           aria-label="Previous Box"
           title="Previous Box"
-          disabled={!onMove || index === 0}
-          onClick={() => onMove?.(-1)}
+          {...refreshFocus}
+          disabled={isPageLocked || index === 0}
+          onClick={() => onMove(-1)}
         >
           <ChevronUp />
         </button>
@@ -186,8 +192,9 @@ export function BoxInspector({
           type="button"
           aria-label="Next Box"
           title="Next Box"
-          disabled={!onMove || index + 1 === total}
-          onClick={() => onMove?.(1)}
+          {...refreshFocus}
+          disabled={isPageLocked || index + 1 === total}
+          onClick={() => onMove(1)}
         >
           <ChevronDown />
         </button>
@@ -233,7 +240,7 @@ export function BoxInspector({
             <span>{box.errorReason}</span>
           </div>
         )}
-        <div className="box-panel-actions">
+        <div className="box-panel-actions" {...refreshFocus}>
           {isStoppable(box) && (
             <button type="button" disabled={busy} onClick={() => setTab('Terminal')}>
               <SquareTerminal />

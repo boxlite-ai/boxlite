@@ -47,7 +47,10 @@ An offline retry keeps the selection until the request finishes.
 While results are pending or a request has failed, the list and panel actions stay disabled, including **Delete** in an open confirmation dialog.
 
 An open actions menu and the current terminal stay open during a refresh.
-If a refresh interrupts keyboard focus, it returns to the same control when available.
+You can still switch panel tabs, copy the Box ID, expand the panel or close it.
+
+After a refresh, keyboard focus returns to the same list or panel control if it’s still available.
+For example, **Next Box** and **Stop** regain focus only if the panel still shows the same Box and the button is enabled.
 Moving focus elsewhere cancels that return, even if you then leave the new control.
 
 If loading the list or looking up an exact UUID fails, choose **Retry** above the list and panel.
@@ -68,6 +71,9 @@ A fresh organization count of zero opens Quickstart.
 Paging appears for multiple pages and stays available when you choose a custom page size.
 
 Compare the [original inventory](review-assets/box-filters/before.png) with [cards](review-assets/box-filters/after.png), [list](review-assets/box-filters/list.png), [dark](review-assets/box-filters/dark.png) and [mobile](review-assets/box-filters/mobile.png) using synthetic data.
+
+To check keyboard focus, tab to **Next Box** and wait for a refresh.
+Compare the [missing focus ring](review-assets/inspector-focus/before.png) with the [restored focus ring](review-assets/inspector-focus/after.png).
 
 ## Dashboard quality checks
 
