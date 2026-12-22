@@ -264,7 +264,7 @@ class Project:
                 })
         if GROUP == "all":
             print("Business scripts through Envoy → Redis", flush=True)
-            for test in ("admission", "alignment", "commerce", "flow"):
+            for test in ("admission", "alignment", "commerce", "sdk_runner_flow"):
                 integration_test("api", test, {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
         if "pubsub" in groups:
             integration_test("pubsub", "emulator")

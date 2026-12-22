@@ -16,7 +16,7 @@ def run_one(binary, directory, start_ns):
     if remaining > 0:
         time.sleep(remaining / 1_000_000_000)
     launched = time.time_ns()
-    child = subprocess.run([binary, "runner"], env=env, text=True, stdout=subprocess.PIPE,
+    child = subprocess.run([binary], env=env, text=True, stdout=subprocess.PIPE,
                            check=False, timeout=180)
     # The probe emits a useful report even if it missed its deadline.
     report = json.loads(child.stdout)

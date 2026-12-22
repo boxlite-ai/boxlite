@@ -62,25 +62,34 @@ processes here run separate backends and use separate SQLite databases.
 | Make invocation | What runs |
 | --- | --- |
 | `make cp-load CP_LOAD=rpc_load` | Ten pools and four loopback tarpc peers, 32 orders per submission, synthetic ACK and STARTED |
-| `make cp-load CP_LOAD=edge_load CP_LOAD_ARGS=http` | Individual authenticated requests to Hyper, an in-memory create handler and response checks |
-| `make cp-load CP_LOAD=edge_load CP_LOAD_ARGS=runner` | One local SQLite WAL with full synchronization, zero simulated startup delay, capacity receipts and reopen checks |
-| `make cp-load CP_LOAD=mock_load CP_LOAD_ARGS='usage 5000 1 32'` | Short Commerce check with an in-process recorder. Other modes are `snapshot`, `pubsub`, `telemetry`, `clickhouse` and `http` |
-| `make cp-load CP_LOAD=object_load CP_LOAD_ARGS='storage 5000 1 64'` | Single-object metadata requests. Use `audit` for single-entry writes. Both use in-process recorders |
+| `make cp-load CP_LOAD=http_load` | Individual authenticated requests to Hyper, an in-memory create handler and response checks |
+| `make cp-load CP_LOAD=runner_load` | One local SQLite WAL with full synchronization, zero simulated startup delay, capacity receipts and reopen checks |
+| `make cp-load CP_LOAD=commerce_load CP_LOAD_ARGS='usage 5000 1 32'` | Commerce usage or `snapshot` batches |
+| `make cp-load CP_LOAD=pubsub_load CP_LOAD_ARGS='5000 1 32'` | Publish batches and check per-message receipts |
+| `make cp-load CP_LOAD=clickhouse_load CP_LOAD_ARGS='5000 1 32'` | Read back rows for a trace |
+| `make cp-load CP_LOAD=telemetry_load CP_LOAD_ARGS='5000 1 32'` | Export logs, spans and gauges to an in-process recorder |
+| `make cp-load CP_LOAD=http_batch_load CP_LOAD_ARGS='5000 1 32'` | Send batches of synthetic JSON items |
+| `make cp-load CP_LOAD=storage_load CP_LOAD_ARGS='5000 1 64'` | Read single-object metadata |
+| `make cp-load CP_LOAD=audit_load CP_LOAD_ARGS='5000 1 64'` | Write individual audit entries |
 | `make cp-demand-load` | One complete million-row backlog in memory with a fixed clock, no cloud provisioning |
 
-For `edge_load`, set `CP_HTTP_ITEMS` or `CP_RUNNER_ITEMS` per process. The
+Set `CP_HTTP_ITEMS` for `http_load` or `CP_RUNNER_ITEMS` for `runner_load` per process. The
 supported counts are 1000000, 500000, 250000, 125000, 62500, 31250, 25000 and 15625.
 Use `TMPDIR` on a real disk when comparing Runner durability.
 `CP_RUNNER_INFLIGHT` limits concurrent batches per process. The default is
 eight batches. The product of this limit and batch size cannot exceed 512
-starts. Report both settings when comparing different process counts. In
-`mock_load` and `object_load`, the optional numbers are items, seconds and
-concurrency. The generic HTTP batch is a JSON array sent by the caller. It does
-not provide an API for bulk Box creation.
+starts. Report both settings when comparing different process counts.
+
+The seven examples from `commerce_load` through `audit_load` use in-process
+receivers. Their optional numbers specify items, seconds and concurrency.
+Commerce takes a required first argument, either `usage` or `snapshot`.
+The first five examples in that group require multiples of 100 items.
+`http_batch_load` posts a JSON array to its recorder. Use `http_load` to test
+the API's individual Box creation requests.
 
 ### Dedicated services
 
-For `alloy_load` and `cache_load`, `CP_LOAD_INFLIGHT` bounds outstanding
+For `alloydb_load` and `valkey_load`, `CP_LOAD_INFLIGHT` bounds outstanding
 requests across the driver. It defaults to 4096 and accepts 1 through 16384.
 Each lifecycle writer also uses this bound for its admission queue. Changing
 it can absorb temporary stalls at the cost of memory and tail latency.
@@ -90,16 +99,16 @@ The commands do not provision or remove cloud infrastructure. Supply secrets
 through the environment of the test process, keep them out of shell history
 and remove the disposable services after the test.
 
-- For `alloy_pool` and `alloy_load`, forward a private PostgreSQL 16 primary
+- For `alloydb_pool` and `alloydb_load`, forward a private PostgreSQL 16 primary
   to 127.0.0.1 port 15439. Set `CP_DATABASE_URL` with a user, a database named
   `cp_probe_` followed by 8 to 32 lowercase hex characters, and only the
   query `sslmode=require`. This requires encryption but does not verify server
   identity. The pool test holds two connections and waits ten seconds for a
   third. The load test creates and drops its own schema. Use
-  `ALLOY_SECONDS=3 make cp-load CP_LOAD=alloy_load` for 50000 requests.
+  `ALLOY_SECONDS=3 make cp-load CP_LOAD=alloydb_load` for 50000 requests.
   The full run defaults to ten writers and up to 512 rows per transaction.
   `ALLOY_WRITERS` accepts 10 or 15. Each writer has one SQLx connection.
-- For `cache_load`, set `CP_VALKEY_URL=redis://127.0.0.1:6379` to a dedicated
+- For `valkey_load`, set `CP_VALKEY_URL=redis://127.0.0.1:6379` to a dedicated
   Envoy listener. Use `CACHE_SECONDS=3` for the short check. Select
   `CACHE_MODE=pipeline` or `CACHE_MODE=lua`. The latter reserves and compensates
   within the same slot. Each run checks its counters, ledger and cleanup.
