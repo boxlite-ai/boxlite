@@ -102,7 +102,15 @@ export function BoxTable({
   // Chromium can blur a disabled control during the DOM update, before layout effects run.
   const focusedControl = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
-    if (isPageLocked) return
+    if (isPageLocked) {
+      if (!focusedControl.current) return
+      // Moving to search and then blurring it also leaves the body active.
+      const cancelRestore = (event: FocusEvent) => {
+        if (event.target !== document.body) focusedControl.current = null
+      }
+      document.addEventListener('focusin', cancelRestore, true)
+      return () => document.removeEventListener('focusin', cancelRestore, true)
+    }
     const target = focusedControl.current
     focusedControl.current = null
     if (target?.isConnected && document.activeElement === document.body) target.focus({ preventScroll: true })
@@ -270,7 +278,7 @@ export function BoxTable({
     <div
       className="box-collection"
       onFocusCapture={({ target }) => {
-        focusedControl.current = target
+        if (!isPageLocked) focusedControl.current = target
       }}
       onBlurCapture={() => {
         if (!isPageLocked) focusedControl.current = null

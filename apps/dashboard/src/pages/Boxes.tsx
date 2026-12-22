@@ -60,7 +60,7 @@ import { toast } from 'sonner'
 
 // Back can restore just the selection without changing the query or starting a request.
 function useVerifySelection(key: QueryKey, selectedId: string | undefined, result: ReturnType<typeof useBoxes>) {
-  const { data, isPlaceholderData, error, isFetching, refetch } = result
+  const { data, isPlaceholderData, error, isFetching, isPaused, refetch } = result
   const visit = JSON.stringify([key, selectedId])
   const [checked, setChecked] = useState<string>()
   const needsCheck = !!(
@@ -71,6 +71,7 @@ function useVerifySelection(key: QueryKey, selectedId: string | undefined, resul
     !isPlaceholderData &&
     !error &&
     !isFetching &&
+    !isPaused &&
     !data.items.some((box) => box.id === selectedId)
   )
   useEffect(() => {
@@ -148,10 +149,12 @@ const Boxes: React.FC = () => {
     isPlaceholderData: boxesDataIsPlaceholderData,
     error: boxesDataError,
     isFetching: boxesFetching,
+    isPaused: boxesPaused,
     refetch: refetchBoxes,
   } = result
+  // An offline retry can retain cached rows with neither an active fetch nor a final error.
   const pageUnconfirmed =
-    !boxesData || boxesDataIsPlaceholderData || boxesFetching || !!boxesDataError || verifyingSelection
+    !boxesData || boxesDataIsPlaceholderData || boxesFetching || boxesPaused || !!boxesDataError || verifyingSelection
   const hasBoxes = (boxesData?.items.length ?? 0) > 0 || (boxesData?.total ?? 0) > 0
 
   const updateBoxInCache = useCallback(
@@ -438,6 +441,7 @@ const Boxes: React.FC = () => {
   }
 
   const handleDelete = async (id: string) => {
+    if (pageUnconfirmed) return
     setBoxIsLoading((prev) => ({ ...prev, [id]: true }))
     setBoxStateIsTransitioning((prev) => ({ ...prev, [id]: true }))
 
@@ -756,7 +760,7 @@ const Boxes: React.FC = () => {
               <AlertDialogAction
                 variant="destructive"
                 onClick={() => handleDelete(boxToDelete)}
-                disabled={boxIsLoading[boxToDelete]}
+                disabled={pageUnconfirmed || boxIsLoading[boxToDelete]}
               >
                 {boxIsLoading[boxToDelete] ? 'Deleting…' : 'Delete'}
               </AlertDialogAction>

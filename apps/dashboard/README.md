@@ -43,10 +43,12 @@ The panel follows its Box through reordering.
 If a successful response omits the selected Box, the panel closes and lost keyboard focus returns to search.
 
 If Back restores a Box missing from a cached page, the dashboard checks the server once before clearing the selection.
-While results are pending or a request has failed, the list and panel actions are disabled.
+An offline retry keeps the selection until the request finishes.
+While results are pending or a request has failed, the list and panel actions stay disabled, including **Delete** in an open confirmation dialog.
 
 An open actions menu and the current terminal stay open during a refresh.
-When the list becomes available, keyboard focus returns to the same control if it still exists and you haven't moved focus.
+If a refresh interrupts keyboard focus, it returns to the same control when available.
+Moving focus elsewhere cancels that return, even if you then leave the new control.
 
 If loading the list or looking up an exact UUID fails, choose **Retry** above the list and panel.
 A missing UUID still shows any Boxes whose names start with the search text.

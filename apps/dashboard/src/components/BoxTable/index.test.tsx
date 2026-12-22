@@ -253,6 +253,20 @@ describe('BoxTable pagination controls', () => {
     expect(document.activeElement).toBe(search)
   })
 
+  it('cancels focus restoration if the user visits search and leaves it during a poll', () => {
+    const props = renderBoxTable({ data: [makeBox('polling')], view: 'list' })
+    const trigger = getRequiredElement<HTMLButtonElement>('table [aria-label^="Actions for "]')
+    const search = document.body.appendChild(document.createElement('input'))
+    trigger.focus()
+    act(() => root?.render(<BoxTable {...props} isPageLocked />))
+    search.focus()
+    expect(document.activeElement).toBe(search)
+    search.blur()
+    expect(document.activeElement).toBe(document.body)
+    act(() => root?.render(<BoxTable {...props} />))
+    expect(document.activeElement).toBe(document.body)
+  })
+
   it('keeps an open actions menu mounted and blocks stale actions until refresh finishes', async () => {
     const box = { ...makeBox('polling'), state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
     const props = renderBoxTable({ data: [box], view: 'list' })

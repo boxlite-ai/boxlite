@@ -33,6 +33,7 @@ const state = vi.hoisted(() => ({
   boxCountFailed: false,
   placeholder: false,
   fetching: false,
+  paused: false,
   socketEnabled: false,
   filteredTotal: undefined as number | undefined,
   fleetTotal: 0,
@@ -127,6 +128,7 @@ vi.mock('@/hooks/useBoxes', async (importOriginal) => ({
       error: state.requestError,
       refetch: mocks.refetch,
       isFetching: state.fetching,
+      isPaused: state.paused,
     }
   },
 }))
@@ -234,6 +236,7 @@ describe('Boxes page, empty account', () => {
     mocks.queryOptions.length = 0
     state.placeholder = false
     state.fetching = false
+    state.paused = false
     mocks.url.mockClear()
     mocks.refetch.mockReset().mockResolvedValue(undefined)
     state.socketEnabled = false
@@ -418,6 +421,34 @@ describe('Boxes page, empty account', () => {
     expect(document.querySelector('aside h2')?.textContent).toBe('web-api')
     expect(mocks.url).not.toHaveBeenCalled()
     expect(mocks.refetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves a restored Box while its verification pauses offline', async () => {
+    state.items = [other]
+    state.total = 1
+    let resume!: () => void
+    mocks.refetch.mockReturnValue(
+      new Promise<void>((resolve) => {
+        resume = resolve
+      }),
+    )
+    render('?q=web&box=first')
+    state.fetching = true
+    rerender()
+    state.fetching = false
+    state.paused = true
+    rerender()
+    expect(mocks.url).not.toHaveBeenCalled()
+    expect(document.querySelector('.box-scroll')?.hasAttribute('inert')).toBe(true)
+    state.paused = false
+    state.items = [running]
+    await act(async () => {
+      resume()
+      refreshQuery()
+    })
+    expect(mocks.refetch).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('aside h2')?.textContent).toBe('web-api')
+    expect(mocks.url).not.toHaveBeenCalled()
   })
 
   it('waits for fresh rows before retiring a restored selection missing from the cache', () => {
@@ -736,6 +767,29 @@ describe('Boxes page, empty account', () => {
     // The page owns the confirmation, so arming it from a row must open the
     // page's dialog rather than deleting outright.
     expect(document.body.textContent).toContain('Delete “')
+  })
+
+  it('locks an open Delete confirmation until the list is confirmed', () => {
+    state.items = [running]
+    state.total = 1
+    render()
+    act(() => required(buttonWith('Delete'), 'row menu Delete').click())
+    const dialog = required(document.querySelector('[role="alertdialog"]'), 'delete dialog')
+    const confirm = required(
+      [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'Delete'),
+      'confirm',
+    )
+    expect(confirm.disabled).toBe(false)
+    state.fetching = true
+    rerender()
+    expect(confirm.disabled).toBe(true)
+    state.fetching = false
+    state.requestError = new Error('offline')
+    rerender()
+    expect(confirm.disabled).toBe(true)
+    state.requestError = undefined
+    rerender()
+    expect(confirm.disabled).toBe(false)
   })
 
   it('follows the selected ID through reordering and drops it when filtered out', () => {
