@@ -1158,3 +1158,19 @@ test\:e2e\:runner-logs: _ensure-infra-deps
 	@systemd-run --user --wait --collect --pipe --same-dir --property=RuntimeMaxSec=180 \
 		--setenv=PATH --setenv=RUNNER_LOG_IMAGE --setenv=INSECURE_REGISTRIES \
 		./apps/infra/node_modules/.bin/tsx --test apps/infra/mdeploy/tests/runner-logs.test.ts
+
+PHONY_TARGETS += test\:telemetry
+test\:telemetry: test\:telemetry\:client test\:telemetry\:cli
+
+PHONY_TARGETS += test\:telemetry\:cli
+test\:telemetry\:cli:
+	@cargo test -p boxlite-cli --bin boxlite telemetry_command_keys
+	@cargo test -p boxlite-cli --test telemetry
+
+PHONY_TARGETS += test\:telemetry\:client
+test\:telemetry\:client:
+	@cargo test -p boxlite --no-default-features --features rest --test telemetry_usage
+
+PHONY_TARGETS += test\:telemetry\:latency
+test\:telemetry\:latency:
+	@BOXLITE_DEPS_STUB=1 cargo test --release -p boxlite --no-default-features --features rest --test telemetry_usage -- --ignored --exact latency_budget --nocapture

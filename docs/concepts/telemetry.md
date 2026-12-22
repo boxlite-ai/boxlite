@@ -1,8 +1,15 @@
-# Local usage reporting
+# Client usage reporting
 
-Local BoxLite runtimes report usage by default to help the project measure adoption and identify
-operations that often fail. To turn reporting off before your first box, run `boxlite telemetry disable`
-or call the SDK function below before creating a runtime.
+CLI and SDK reporting defaults to enabled for local, self-hosted and
+Cloud backends. Server-side operations under `boxlite serve` are excluded.
+The receiver gets a persistent user UUID, client and runtime versions,
+backend, CI classification, daily usage and sampled lifecycle events.
+Daily activity includes the client OS, architecture, system time zone
+when available and a flag when the uploader detects WSL2.
+
+The hosted receiver can retain full exit IP, country, subdivision, city
+and city coordinates without a fixed expiry. Each location describes the
+network exit at upload time. A backfill retains its original operation dates.
 
 ## Choose the scope
 
@@ -10,11 +17,11 @@ Set `BOXLITE_TELEMETRY=off` or `DO_NOT_TRACK=1` before starting the process
 to disable reporting, including retries. Neither the CLI nor an SDK can
 override these variables by enabling reporting.
 
-For v4, `BOXLITE_TELEMETRY_INTERVAL` overrides the `interval` setting. Use
+`BOXLITE_TELEMETRY_INTERVAL` overrides the `interval` setting. Use
 whole hours from `1h` to `24h`. Invalid values fall back to `24h`.
 
-The [CLI](../reference/cli/README.md#boxlite-telemetry) stores a preference per BoxLite home.
-It applies to the CLI, SDKs and `boxlite serve` using that home. These commands work offline,
+The CLI writes a shared user preference and updates the selected home.
+Disabling clears unconfirmed usage. These commands work offline,
 even when another process holds the runtime lock.
 
 ```sh
@@ -25,9 +32,8 @@ boxlite telemetry enable
 ```
 
 `status` shows the home, switch, effective URL and their sources. `preview` prints a fixed
-example. Both commands work without creating a runtime. If `telemetry.json` is missing, the home
-allows reporting. An unreadable or invalid file pauses reporting. Running processes refresh the
-file at least every five seconds and check again before sending.
+array of three example requests. Both commands work without creating a runtime. If `telemetry.json` is missing, the home
+allows reporting. An unreadable or invalid file pauses reporting. The sender checks configuration again before transfer.
 
 Each SDK also has a synchronous switch for the current process. It applies to existing and future
 local runtimes, including the default runtime used by `SimpleBox`.
@@ -41,36 +47,36 @@ local runtimes, including the default runtime used by `SimpleBox`.
 | C | `boxlite_set_telemetry_enabled(0)` | `boxlite_set_telemetry_enabled(1)` |
 
 Both settings must allow reporting. The SDK switch defaults to enabled when the process starts
-and never writes a preference. Disabling stops collection, retries and final uploads. Requests
-already sent cannot be recalled. Re-enabling can resume previously queued events that are still
+and never writes a preference. The process switch stops new collection and launches. A detached sender
+already running can finish its request. Re-enabling can resume previously queued events that are still
 valid. Activities during the pause are skipped.
 
 ## Choose the receiver
 
-The CLI, local SDKs and `boxlite serve` use the first configured destination in this order.
+The CLI, local and remote SDKs use the first configured destination in this order.
 
 | Priority | Source | Scope |
 | --- | --- | --- |
 | 1 | `BOXLITE_TELEMETRY_URL` | Processes with this environment variable |
 | 2 | `endpoint` in `<home>/telemetry.json` | All processes using that BoxLite home |
-| 3 | `https://opensource.telemetry.boxlite.ai/v1/events` | Default when both overrides are absent |
+| 3 | `https://telemetry.boxlite.ai/v1/sdk-usage` | Default when both overrides are absent |
 
-Each local runtime reads the environment variable when it starts. To change the receiver for
+The client checks reporting settings before recording and sending. To change the receiver for
 one shell session, run the following before creating a runtime.
 
 ```sh
-export BOXLITE_TELEMETRY_URL=https://reports.example.org/v1/events
+export BOXLITE_TELEMETRY_URL=https://reports.example.org/v1/sdk-usage
 boxlite telemetry status
 ```
 
-The output includes `Endpoint: https://reports.example.org/v1/events (BOXLITE_TELEMETRY_URL)`.
+The output includes `Endpoint: https://reports.example.org/v1/sdk-usage (BOXLITE_TELEMETRY_URL)`.
 
 For a persistent setting, edit `telemetry.json` in the home printed by `boxlite telemetry status`.
 
 ```json
 {
   "enabled": true,
-  "endpoint": "https://reports.example.org/v1/events"
+  "endpoint": "https://reports.example.org/v1/sdk-usage"
 }
 ```
 
@@ -85,7 +91,7 @@ URL takes effect when reporting is enabled and there is no environment override.
 This example selects a local HTTP receiver and checks the setting offline.
 
 ```sh
-export BOXLITE_TELEMETRY_URL=http://127.0.0.1:4318/v1/events
+export BOXLITE_TELEMETRY_URL=http://127.0.0.1:4318/v1/sdk-usage
 boxlite telemetry status
 ```
 
@@ -95,102 +101,78 @@ Run `unset BOXLITE_TELEMETRY_URL` to use the home setting in new runtimes. Remov
 An endpoint alone leaves reporting enabled by default. `enable` and `disable` preserve the saved
 URL. Both reporting switches still apply. `BOXLITE_REST_URL` only selects a REST server.
 
-The local queue stores the custom receiver URL alongside pending events. After a change, new
-events go to the selected receiver. Events queued for another URL wait until you select it again
-or they expire. Switching from HTTPS to HTTP keeps pending HTTPS events queued even if the
-host, port and path stay the same. The queue limit and retry delay still apply to the whole home.
-
-## What leaves the machine
-
-The runtime sends JSON using the selected URL's protocol. The URL stays out of the payload.
-For a local `boxlite serve` instance, the server process records the operation once. REST
-clients and hosted runners do not report these events.
-
-Each batch contains a random installation ID, BoxLite version, entry point, OS, CPU architecture
-and, when available, the host's IANA time zone. WSL2 reports Linux with a WSL2 indicator. The
-receiver can infer the country from the connection IP. A VPN or proxy can change the apparent
-country.
-
-Each event has a random ID, UTC timestamp, operation and success flag. A random box reference
-links events for a known box. The installation ID is shared by all local runtimes using the same
-home. These identifiers and precise timestamps allow activity to be linked across sessions.
-
-| Event | What counts |
-| --- | --- |
-| `box.create` | A new box. Reusing a box with `get_or_create` adds no event. |
-| `box.start` | An explicit or implicit VM boot. Reconnecting to a running VM adds no start. |
-| `box.exec` | The guest accepts an execution. Running a box's main command adds no separate execution. |
-| `box.exec.completed` | The first observed exit, with its matching event ID, duration in milliseconds and exit code. A signal has a negative code. |
-| `box.stop` | An active VM stops by request, exit, runtime shutdown or forced removal. |
-| `box.remove` | A box is removed by request or automatically. |
-| `box.snapshot.create` | A snapshot is created. |
-| `box.clone` | One event for each new copy, with the copy's own reference. |
-
-A failed operation can report `success: false` without the error text. An accepted command that
-exits with code 2 produces a successful `box.exec` and a failed `box.exec.completed`. A cancelled
-wait alone cannot establish the exit code.
-
-Commands, arguments, input, output, command environment variables, file paths, image names,
-original resource IDs, account names and diagnostic text stay out of the payload and event queue.
-The local mapping from box IDs to random references is separate and is cleared on removal.
+Pending data is partitioned by a digest of the receiver URL. Switching
+receivers leaves existing data queued for the original destination.
+Switching from HTTPS to HTTP also changes the destination.
 
 ## Delivery and retention
 
-An idle sender immediately sends even one event. Each home has at most one request in flight.
-A batch contains up to 50 events and 64 KiB of JSON with the same original context. After a
-temporary failure, eligible events can join the retry. Event IDs stay the same across retries,
-batch splits and restarts so the receiver can identify duplicates.
+The client retains pending counts through idle days. Storage errors, an
+unavailable helper, a full disk or never using the client again can leave
+data unreported. The client does not migrate old SQLite event queues.
 
-The runtime keeps a local queue in `telemetry.sqlite3` under the home. Pending events expire after
-24 hours or five delivery attempts. Expired records are cleaned up while running and on the next
-startup. The queue holds up to 2,048 events. The installation ID persists across restarts and
-preference changes. The proposed receiver retention period for event details is 30 days. The
-receiver controls that policy.
+## Usage protocol v1
 
-Disk writes and network requests proceed independently. Each batch gets one write attempt.
-Normal shutdown waits up to **100 ms total** for both, including any requests already in flight.
-A full queue, a forced exit or an unconfirmed upload combined with a failed write can leave gaps.
-Use local audit records when a complete history is required.
-
-## Usage protocol v4
-
-The replacement protocol uses a separate endpoint, `POST /v1/sdk-usage`.
-The existing event sender and its 202 receipt are incompatible with this
-contract. Do not redirect old queues to the new endpoint.
+Send `POST /v1/sdk-usage` with the required JSON field `"v": 1`.
+The receiver rejects missing, non-integer and unsupported versions with
+HTTP 400. The user identifier remains a UUID v4. The event-only endpoint
+`POST /v1/events` expects a different body and returns a 202 receipt with
+accepted, duplicate and filtered totals. The usage sender requires 204
+after commit. Changing the URL alone cannot translate between the two.
 
 ```text
-successful public call ──► daily counts ──► periodic snapshot ─┐
-first active call ───────► active_today + older backlog ─────┼─► 204 after commit
-Box lifecycle ───────────► sampled events ───────────────────┘
+first active call  ──► POST active_today ──► 204
+counter snapshot   ──► POST pending_days ──► 204 ──► acknowledge counters
+sampled operations ──► POST events ─────────► 204 ──► remove sealed journal
 ```
 
 The [feature registry](../../src/boxlite/src/telemetry/usage/features.tsv)
 assigns each client feature a permanent one-based line number. Append new
 rows only.
 
-A activates daily usage, Q counts a query, and O counts an explicit
+A activates daily usage, Q counts a query, and O counts an observed
 option of a successful call. Registering a key does not enable collection.
 
-A system user shares one random UUID across backends. Each of CLI, Python,
-Node.js, Go, Rust and C can send one first-use marker per UTC day. A Go call
-through C belongs to Go.
+A system user shares one random UUID across backends. On each UTC day the
+first active call for each client and backend pair triggers its own
+`active_today` upload. Python, Node.js, Go, Rust, C and CLI each track
+`local`, `self_hosted` and `cloud` independently. A Go call through C
+belongs to Go. Processes sharing the user state share the same daily slots.
+Changing versions or switching between two self-hosted URLs does not
+create another slot. Query-only calls do not activate a pair.
 
 CLI uses `source=cli` and `cli_version`, omitting
 SDK fields. The service counts distinct UUIDs in each requested dimension.
-The following example combines Python Cloud activity with earlier local use.
+
+Only `active_today` reports the client environment, including for remote
+backends. The client supplies the build target OS (`linux`, `macos`,
+`windows` or `unknown`) and architecture (`x86_64`, `aarch64` or `unknown`).
+The detached uploader adds the system IANA time zone when available and
+`wsl2: true` only when it detects WSL2 on Linux. Time zone does not change
+the UTC day or determine location.
+
+These fields do not affect daily deduplication. If only counts arrive for
+a day, the receiver can recover activity but leaves its environment unknown.
+
+Each array element below is a separate POST to the same URL. The first
+reports Python Cloud activity. Two more requests deliver earlier local data.
 
 ```json
-{
-  "v": 4,
+[{
+  "v": 1,
   "installation_id": "919b7c32fa584bfeb3ed90f5cf3f07ee",
   "active_today": {
-    "day": "2026-12-26",
+    "day": "2026-01-02",
     "source": "sdk", "sdk": "python", "sdk_version": "0.17",
-    "runtime_version": "0.17", "backend": "cloud", "ci": "no"
-  },
+    "runtime_version": "0.17", "backend": "cloud", "ci": "no",
+    "os": "linux", "arch": "x86_64", "timezone": "Asia/Shanghai", "wsl2": true
+  }
+}, {
+  "v": 1,
+  "installation_id": "919b7c32fa584bfeb3ed90f5cf3f07ee",
   "pending_days": [
     {
-      "day": "2026-12-22",
+      "day": "2026-01-01",
       "series_id": "bc7896a249eb413993deb4535af0e5fc",
       "source": "sdk", "sdk": "python", "sdk_version": "0.17",
       "runtime_version": "0.17", "backend": "local", "ci": "no",
@@ -201,22 +183,31 @@ The following example combines Python Cloud activity with earlier local use.
         "sdk.codebox.run_script": 2, "box.list": 3
       }
     }
-  ],
+  ]
+}, {
+  "v": 1,
+  "installation_id": "919b7c32fa584bfeb3ed90f5cf3f07ee",
   "events": [
     {
       "event_id": "0c4ef770-74c3-418a-b33f-c08a48c54d82",
       "event": "box.exec",
-      "timestamp": "2026-12-22T12:05:00.000Z",
+      "timestamp": "2026-01-01T12:05:00.000Z",
       "source": "sdk", "sdk": "python", "sdk_version": "0.17",
       "runtime_version": "0.17", "backend": "local", "ci": "no",
       "box_ref": "3c6c0bc4-8ddd-419a-966d-850a7e836dda",
       "success": true
     }
   ]
-}
+}]
 ```
 
-Periodic uploads omit `active_today`. A series belongs to one day and set
+The first-use marker goes out before the helper opens the backlog.
+After that attempt the helper checks previous UTC days. Periodic uploads
+include the current day. Each nonempty component has its own POST and
+acknowledgement, so a rejected count upload still allows trace delivery.
+The receiver records each request's trusted ingress location separately.
+
+A series belongs to one day and set
 of dimensions. Merge cumulative counts by maximum per UUID, day, series and
 key.
 
@@ -244,9 +235,15 @@ on a local filesystem with working locks.
 Keep this directory across SDK upgrades. Exclude it from machine images
 to avoid copying one user's UUID to other machines.
 
-A counter file stores one UTC day's totals for one series. Each update
-checks the registered key, takes the user lock, and maps a fixed-size
-file. Independent destinations use separate queues.
+Each series uses a fixed-size mmap file for one UTC day. Producers
+increment registered counters atomically. The sender reads each counter
+atomically, so a call that changes several counters can straddle two
+snapshots. The next cumulative snapshot includes both changes.
+
+A client can reuse a mapping for up to one second. Each call checks
+preferences, the receiver, the user state directory, the UTC day and
+whether the mapped file still exists. The periodic deadline also expires
+the cache. Disabling collection unlinks the mapped files.
 
 The trace journal uses a private random seed to derive a stable Box
 reference within a resource namespace. Incomplete JSONL lines are skipped
@@ -257,13 +254,115 @@ eligible regardless of time offline. Acknowledging a snapshot of 100
 while the live count reaches 120 leaves 120 eligible for the next upload.
 
 First use requests bypass the interval. With a six-hour period, Python
-at 09:00 and CLI at 10:00 each trigger a first-use request. The next
-shared snapshot is due at 15:00 UTC.
+embedded at 09:00, Python Cloud at 09:30 and CLI Cloud at 10:00 each
+trigger a request. The next shared snapshot is due at 15:00 UTC.
+The uploader claims the daily slot before HTTP. A failed attempt leaves
+the counts available for later delivery. The receiver can recover the
+pair's activity from these counts.
+
+### What happens before a call returns
+
+Each enabled client checks its reporting settings and writes a bounded
+record to a local Unix socket. One detached collector serves concurrent
+clients with the same user state, destination and interval. The socket
+lives inside the private user directory. The BoxLite home path is used
+locally to recheck settings and never enters the HTTP request.
+
+The collector drains complete records even after clients exit. It uses
+the caller's UTC timestamp, updates mmap counters, appends JSONL and
+starts the HTTP sender. After the last connection closes it waits briefly
+for new clients, then removes the socket and exits. A successful local
+write does not guarantee persistence if the collector or machine crashes.
+
+If the local connection fails, the client tries to record directly.
+This can take longer on a busy or slow filesystem. The sender syncs
+its claim before HTTP and saves acknowledgements separately.
 
 The sender checks the destination and opt-out again before sending.
 Redirects and automatic HTTP retries are disabled. A timeout, lost
-response or non-204 status leaves the snapshot pending.
+response or non-204 status leaves the affected counts or traces pending.
+An attempted marker consumes its daily slot even on failure.
 
 Build the helper with `make build:telemetry`. Release runtimes include
 `boxlite-telemetry-upload`. A missing helper leaves pending records on disk.
 It never re-executes a host Python, Node.js or Go program.
+For a client invoked as `./client`, a relative image path must resolve to
+the running executable before the launcher can use its absolute directory.
+The directory and helper must still pass ownership and permission checks.
+The launcher checks for a sibling or a helper under `runtime/` before
+looking in the embedded runtime. Ship the matching helper alongside the
+client to avoid extracting the full runtime on a remote client's first call.
+
+The official HTTPS API origin is classified as Cloud. Other HTTP(S)
+origins are classified as self-hosted. Custom Cloud domains require a
+trusted mapping before they can be classified as Cloud.
+
+A streamed download counts once at clean EOF. Dropping the stream early
+or observing an error prevents counting. An accepted execution counts
+once even when the guest command later exits with a nonzero code.
+
+Resource handles retain the originating client. Opening an event stream
+counts one subscription. Reading messages does not increment it.
+
+Python and Node.js count a successful outer wrapper call separately
+from native work. For example, run_script delegates to run but only
+increments the script wrapper. Orchestration uses the underlying client
+once a managed box has supplied one.
+
+CLI command counts include direct App and API requests. Aliases resolve
+to the canonical command. Help, completion and reporting preferences do
+not count as activity.
+
+Option keys describe input presence, selected modes and enabled policies.
+Several bindings materialize defaults before calling Rust. These counters
+cannot distinguish explicit defaults from identical implicit values.
+Repeated mounts of the same kind increment a single counter per create.
+
+## Measuring the cost of recording
+
+Run `make test:telemetry:latency` on an idle host. The release test waits
+for 100 separate processes to be ready before releasing each group. It
+measures elapsed time in the calling thread from constructing the Rust
+usage handle through recording one successful execution. The target is
+under 5 ms for every sample. It excludes process startup, process exit,
+the execution itself and the detached upload.
+
+The test starts with empty user state, moves the first day's files and
+schedule back one UTC day, then repeats with an existing daily marker.
+A loopback receiver checks the user ID, daily markers, backfill and totals.
+Run the test several times. Report the maximum and number over budget
+alongside percentiles. Filesystem stalls and OS preemption count toward
+the measured latency.
+
+## Local limits and release checks
+
+The client reserves journal space in 256 KiB chunks. It stops allocating
+journal chunks at a 64 MiB user budget and reserves another 16 MiB for
+counters and acknowledgements. These are admission thresholds. File
+system metadata and temporary files can affect actual disk usage. The
+uploader gives up after 250 ms of contention on its state lock. Producers
+do not acquire that lock. Check `boxlite telemetry status` for a local gap
+indicator. Disabling via CLI clears it and the
+pending data. It preserves the user identity and attempted daily slots.
+
+A remote delete by name cannot supply a stable Box ID. It contributes
+to counts only. Runtime versions supply the version label for bindings
+built together. Independent SDK package versions are not detected.
+
+Before releasing new feature keys, confirm the destination accepts the
+updated registry and v1 requests. Test an isolated package with a loopback
+receiver, verify its uploader is executable and cannot be replaced by
+other users, and confirm opt-out before enabling wider rollout.
+
+The client matrix exercises Python, Node.js, Go, Rust, C and CLI tags
+against three backend settings. Embedded clients report `local`. REST
+clients report `self_hosted` or `cloud` according to the configured origin.
+For one user on one UTC day, the matrix expects 18 first-use markers,
+18 count series and one distinct user. The client test selects origins
+without calling a Cloud account.
+
+Run `make test:telemetry` for both the client and CLI suites. They use
+loopback listeners and require no database or external service. Run
+`make test:unit:rust FILTER=telemetry` for the Rust unit tests. Also
+check each language distribution on its supported platforms. For rollback
+pause collection with `BOXLITE_TELEMETRY=off` and preserve the local queue.
