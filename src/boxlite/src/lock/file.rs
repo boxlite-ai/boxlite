@@ -1362,3 +1362,7 @@ mod tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "tests/flock_errno.rs"]
 mod flock_errno_tests;
+
+#[cfg(test)]
+#[path = "tests/benchmark.rs"]
+mod benchmark_tests;
