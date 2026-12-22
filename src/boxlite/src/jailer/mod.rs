@@ -105,10 +105,65 @@ pub(crate) fn reap_box(box_id: &crate::runtime::id::BoxID) -> bool {
     cgroup::kill_cgroup(box_id)
 }
 
+pub(super) const JAILED_RESTORE_UNSUPPORTED: &str =
+    "jailed checkpoint restore requires Linux cgroup v2";
+
 /// See the Linux variant. No host-side sandbox process tree to reap here.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn reap_box(_box_id: &crate::runtime::id::BoxID) -> bool {
     false
+}
+
+/// Verify that a jailed checkpoint restore can safely launch for `box_id`.
+///
+/// Requires Linux cgroup v2 and an absent or empty per-box `cgroup.procs` so
+/// no prior sandbox process tree can share the box cgroup.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_jailed_restore_ready(box_id: &crate::runtime::id::BoxID) -> BoxliteResult<()> {
+    cgroup::verify_box_cgroup_empty(box_id)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verify_jailed_restore_ready(
+    _box_id: &crate::runtime::id::BoxID,
+) -> BoxliteResult<()> {
+    Err(boxlite_shared::errors::BoxliteError::Unsupported(
+        JAILED_RESTORE_UNSUPPORTED.into(),
+    ))
+}
+
+/// Reap a box's cgroup process tree and wait up to `timeout` for `cgroup.procs`
+/// to drain empty.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reap_box_and_verify_empty(
+    box_id: &crate::runtime::id::BoxID,
+    timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box(box_id);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match cgroup::verify_box_cgroup_empty(box_id) {
+            Ok(()) => return Ok(()),
+            Err(err @ boxlite_shared::errors::BoxliteError::InvalidState(_)) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                tokio::time::sleep(remaining.min(std::time::Duration::from_millis(10))).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn reap_box_and_verify_empty(
+    _box_id: &crate::runtime::id::BoxID,
+    _timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    Err(boxlite_shared::errors::BoxliteError::Unsupported(
+        JAILED_RESTORE_UNSUPPORTED.into(),
+    ))
 }
 
 // Volume specification (convenience re-export)
@@ -698,12 +753,19 @@ pub(crate) struct LinuxSpawnPlan {
 
 #[cfg(target_os = "linux")]
 impl Jailer<PlatformSandbox> {
-    pub(crate) async fn prepare_async(&self) -> BoxliteResult<()> {
+    pub(crate) async fn prepare_async(&self, require_cgroup: bool) -> BoxliteResult<()> {
         if !self.security.jailer_enabled {
             return Ok(());
         }
+        if require_cgroup && !self.sandbox.is_available() {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                "jailed checkpoint restore requires an available Linux sandbox".into(),
+            ));
+        }
         self.prepare_sockets()?;
-        self.sandbox.setup_async(&self.setup_context()).await
+        self.sandbox
+            .setup_async(&self.setup_context(), require_cgroup)
+            .await
     }
 
     pub(crate) fn build_linux_spawn_plan(
@@ -744,7 +806,12 @@ impl Jailer<PlatformSandbox> {
 
 #[cfg(not(target_os = "linux"))]
 impl Jailer<PlatformSandbox> {
-    pub(crate) async fn prepare_async(&self) -> BoxliteResult<()> {
+    pub(crate) async fn prepare_async(&self, require_cgroup: bool) -> BoxliteResult<()> {
+        if require_cgroup && self.security.jailer_enabled {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                JAILED_RESTORE_UNSUPPORTED.into(),
+            ));
+        }
         self.prepare()
     }
 }

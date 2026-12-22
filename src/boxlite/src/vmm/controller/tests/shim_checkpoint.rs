@@ -151,6 +151,66 @@ async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
 }
 
 #[test]
+fn jailed_restore_ready_check_requires_linux_cgroup_v2() {
+    let box_id = BoxID::parse("01TESTJA1LEDRESTORE0000000").unwrap();
+    let result = crate::jailer::verify_jailed_restore_ready(&box_id);
+    #[cfg(not(target_os = "linux"))]
+    assert!(matches!(
+        result,
+        Err(BoxliteError::Unsupported(msg)) if msg.contains("cgroup v2")
+    ));
+    #[cfg(target_os = "linux")]
+    if crate::jailer::cgroup::is_cgroup_v2_available() {
+        result.expect("absent per-box cgroup should allow jailed restore on cgroup v2");
+    } else {
+        assert!(matches!(
+            result,
+            Err(BoxliteError::Unsupported(msg)) if msg.contains("cgroup v2")
+        ));
+    }
+}
+
+#[tokio::test]
+async fn shim_controller_jailed_restore_keeps_permit_requirement_and_platform_gate() {
+    use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+    use crate::runtime::options::BoxOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let box_id = BoxID::parse("01TESTJA1LEDRESTORE0000001").unwrap();
+    let layout = BoxFilesystemLayout::new(
+        dir.path().to_path_buf(),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    );
+    let binary_path = std::env::current_exe().unwrap();
+    let spec = make_test_spec(
+        Some(CheckpointFiles::in_dir(dir.path().join("checkpoint"))),
+        dir.path().join("checkpoint/guest-rootfs.ext4"),
+    );
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = true;
+
+    let controller =
+        ShimController::new(binary_path, VmmKind::Native, box_id, options, layout).unwrap();
+    let err = controller
+        .spawn_inner(&spec, None)
+        .await
+        .err()
+        .expect("jailed restore without permit must fail closed");
+    assert!(matches!(err, BoxliteError::Unsupported(_)));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let err = controller
+            .spawn_inner(&spec, Some(Box::new(|_| Ok(()))))
+            .await
+            .err()
+            .expect("jailed restore must fail closed on non-Linux");
+        assert!(matches!(err, BoxliteError::Unsupported(_)));
+    }
+}
+
+#[test]
 fn vm_contract_stop_distinguishes_reused_pid_from_exit_before_signal() {
     let mut child = std::process::Command::new("cat")
         .stdin(std::process::Stdio::piped())

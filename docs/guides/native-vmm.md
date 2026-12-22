@@ -5,10 +5,15 @@ the default `libkrun` engine. It currently targets Linux x86_64 and supports
 virtio-blk, reporting balloon, vsock, aggregate virtio-fs, Linux gvproxy
 networking, and virtio-console. Unsupported requests fail explicitly:
 missing or non-ELF kernels, a virtio-fs root, full memory checkpoint export or
-restore with nested virtualization, jailer-enabled checkpoint restore, and
-datagram network backends. On Linux x86_64 builds with the `native` feature,
-unjailed boxes (`jailer_enabled = false`) support full memory checkpoint export
-(`ExportOptions::full()`) and cross-box restore (`runtime.import_box`).
+restore with nested virtualization, and datagram network backends. On Linux
+x86_64 builds with the `native` feature, both unjailed boxes
+(`jailer_enabled = false`) and jailed boxes (`jailer_enabled = true`) on cgroup
+v2 support full memory checkpoint export (`ExportOptions::full()`) and
+cross-box restore (`runtime.import_box`). Jailed restore verifies the per-box
+cgroup v2 `cgroup.procs` is absent or empty before launch, refuses silent
+degradation if cgroup v2 setup fails, and waits for `cgroup.procs` to drain on
+`stop()` of a `Paused` box; non-Linux hosts, cgroup v1 hosts, and non-empty
+cgroups fail closed.
 
 Run the ignored KVM E2E test with `VMM_KERNEL` set to an ELF kernel and a
 `boxlite-shim` built with the `native` feature:

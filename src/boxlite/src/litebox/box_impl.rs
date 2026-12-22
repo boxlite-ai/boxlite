@@ -1122,10 +1122,24 @@ impl BoxImpl {
                 }
             }
             stopped_by_handler = true;
-        } else if status == BoxStatus::Paused {
+        } else if status == BoxStatus::Paused
+            && !(cfg!(target_os = "linux") && self.config.options.advanced.security.jailer_enabled)
+        {
             // Reap any surviving detached sandbox process tree by box ID
             // without signalling a potentially reused bare PID.
             crate::jailer::reap_box(self.id());
+        }
+        // Always drain and verify the cgroup process tree before committing
+        // `Stopped` for a paused jailed Linux box, including after stopping a
+        // verified `non_running_shim` PID.
+        if status == BoxStatus::Paused
+            && cfg!(target_os = "linux")
+            && self.config.options.advanced.security.jailer_enabled
+        {
+            let timeout = deadline
+                .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(Duration::from_secs(5));
+            crate::jailer::reap_box_and_verify_empty(self.id(), timeout).await?;
         }
         // If the shim is gone (attach found nothing to attach to, or a
         // non-Running shim is provably exited / PID-reused), fall through to

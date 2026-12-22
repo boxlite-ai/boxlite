@@ -1,4 +1,4 @@
-//! End-to-end unjailed full memory checkpoint export and cross-box restore on KVM.
+//! End-to-end full memory checkpoint export and cross-box restore on KVM.
 //!
 //! Run on Linux x86_64 with `/dev/kvm` and `VMM_KERNEL`:
 //! ```sh
@@ -81,9 +81,33 @@ fn read_console_tail(home: &PerTestBoxHome, bx: &LiteBox) -> String {
     std::fs::read_to_string(&console_log).unwrap_or_default()
 }
 
-#[tokio::test]
-#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
-async fn unjailed_full_checkpoint_export_and_cross_box_restore() {
+fn box_cgroup_procs_path(box_id: &str) -> std::path::PathBuf {
+    // SAFETY: `getuid()` has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let base = if uid == 0 {
+        std::path::PathBuf::from("/sys/fs/cgroup")
+    } else {
+        let user_base = std::path::PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+        ));
+        if user_base.exists() {
+            user_base
+        } else {
+            std::path::PathBuf::from("/sys/fs/cgroup")
+        }
+    };
+    base.join("boxlite").join(box_id).join("cgroup.procs")
+}
+
+fn read_cgroup_procs(box_id: &str) -> Option<String> {
+    match std::fs::read_to_string(box_cgroup_procs_path(box_id)) {
+        Ok(contents) => Some(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => panic!("failed to read cgroup.procs for box {box_id}: {err}"),
+    }
+}
+
+async fn run_full_checkpoint_export_and_cross_box_restore(jailer_enabled: bool) {
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
     // Avoid SharedResources warm-up, which boots a jailed default-engine box
     // and fails on hosts that restrict unprivileged user namespaces.
@@ -91,14 +115,14 @@ async fn unjailed_full_checkpoint_export_and_cross_box_restore() {
     let runtime = native_runtime(&home);
 
     let mut options = common::alpine_opts();
-    options.advanced.security.jailer_enabled = false;
+    options.advanced.security.jailer_enabled = jailer_enabled;
     custom_kernel::configure(
         &mut options,
         KernelOptions::new(kernel).with_format(KernelFormat::Elf),
     );
     options.advanced.vmm = Some(VmmKind::Native);
 
-    // 1. Start unjailed Native VMM Box A.
+    // 1. Start Native VMM Box A.
     let source = runtime
         .create(options, Some("ckpt-source".to_string()))
         .await
@@ -302,9 +326,36 @@ async fn unjailed_full_checkpoint_export_and_cross_box_restore() {
     .await;
     assert_eq!(restored_isolation, DISK_SENTINEL);
 
-    // 7. Stop and remove both boxes.
+    // 7. Confirm jailed restored box runs inside its cgroup, then stop and verify cleanup.
+    if jailer_enabled {
+        let procs = read_cgroup_procs(restored.id().as_str())
+            .expect("jailed restored box must have a cgroup.procs while running");
+        assert!(
+            !procs.trim().is_empty(),
+            "jailed restored box cgroup.procs must be non-empty while running"
+        );
+    }
+
     restored.stop().await.expect("stop restored box");
     source.stop().await.expect("stop source box");
+
+    if jailer_enabled {
+        for id in [restored.id().as_str(), source.id().as_str()] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let empty = read_cgroup_procs(id).is_none_or(|p| p.trim().is_empty());
+                if empty {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "cgroup.procs for box {id} remained non-empty after stop"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+
     runtime
         .remove(restored.id().as_str(), true)
         .await
@@ -313,4 +364,16 @@ async fn unjailed_full_checkpoint_export_and_cross_box_restore() {
         .remove(source.id().as_str(), true)
         .await
         .expect("remove source box");
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
+async fn unjailed_full_checkpoint_export_and_cross_box_restore() {
+    run_full_checkpoint_export_and_cross_box_restore(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, cgroup v2, user namespaces, VMM_KERNEL and a boxlite-shim built with native"]
+async fn jailed_full_checkpoint_export_and_cross_box_restore() {
+    run_full_checkpoint_export_and_cross_box_restore(true).await;
 }

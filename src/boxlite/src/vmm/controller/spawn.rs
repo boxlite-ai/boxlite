@@ -537,9 +537,10 @@ impl<'a> ShimSpawner<'a> {
         detach: bool,
         permit: Option<BeforeWrite<'_>>,
     ) -> BoxliteResult<SpawnedShim> {
+        let require_cgroup = permit.is_some() && self.options.advanced.security.jailer_enabled;
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
         let prepare = async {
-            jail.prepare_async().await?;
+            jail.prepare_async(require_cgroup).await?;
             self.spawn_child(&jail)
         };
         self.finish_spawn_async(prepare, keepalive, child_setup, config_json, permit)

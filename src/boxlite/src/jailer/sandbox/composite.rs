@@ -117,9 +117,20 @@ impl CompositeSandbox {
         super::BwrapSandbox::new().wrap_command(ctx, cmd);
     }
 
-    pub(crate) async fn setup_async(&self, ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
+    pub(crate) async fn setup_async(
+        &self,
+        ctx: &SandboxContext<'_>,
+        require_cgroup: bool,
+    ) -> BoxliteResult<()> {
         if self.bwrap_only {
-            return super::BwrapSandbox::new().setup_async(ctx).await;
+            return super::BwrapSandbox::new()
+                .setup_async(ctx, require_cgroup)
+                .await;
+        }
+        if require_cgroup {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                crate::jailer::JAILED_RESTORE_UNSUPPORTED.into(),
+            ));
         }
         self.setup(ctx)
     }

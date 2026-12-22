@@ -219,10 +219,15 @@ two independent formats and version namespaces:
      with `engine: "native"` to a temporary file, and syncs it; only the
      still-polling caller atomically renames the completed archive into place.
      On Linux x86_64 builds with the `native` feature, full checkpoint export
-     and unjailed cross-box restore (`jailer_enabled = false`) are enabled under
-     platform `"linux-x86_64-kvm"` (nested virtualization and jailed restore
-     remain rejected with `Unsupported`); all other engines and platforms stay
-     fail-closed. See the
+     and cross-box restore are enabled under platform `"linux-x86_64-kvm"` for
+     both unjailed (`jailer_enabled = false`) and jailed
+     (`jailer_enabled = true`) boxes when Linux cgroup v2 is available. Jailed
+     restore requires an absent or empty per-box `cgroup.procs` before spawn,
+     disables silent cgroup degradation during sandbox setup, and waits for
+     `cgroup.procs` to drain before committing `Stopped` from `Paused` (non-Linux
+     hosts, cgroup v1, unreadable/corrupt cgroup paths, and non-empty process
+     trees fail closed). Nested virtualization, other engines, and other
+     platforms stay fail-closed. See the
      [VM control contract](../contributing/architecture/vmm/README.md).
 
 **Fail-closed rejection rules:**

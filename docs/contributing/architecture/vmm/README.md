@@ -1247,19 +1247,29 @@ and the shim controller:
   `stop()` cleans up the box.
   `EngineCapabilities::{checkpoint_export, checkpoint_restore}` and
   `memory_checkpoint_platform()` are enabled for `VmmKind::Native` on Linux
-  x86_64 with the `native` feature (unjailed restore only; `nested_virtualization`
-  and `jailer_enabled = true` restore remain rejected).
+  x86_64 with the `native` feature (unjailed restore, plus jailed restore when
+  Linux cgroup v2 is available and the per-box `cgroup.procs` is absent or
+  empty; `nested_virtualization` restore remains rejected).
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<CheckpointFiles>` (`#[serde(default)]`)
   carries optional saved `state` and `memory` file paths from the host launcher
   into `boxlite-shim` via `build_serializable_config()`.
 - **Restore delivery:** `VmHandle::start_restore()` accepts a synchronous
   `BeforeWrite` callback executed after child spawn and `shim.pid` creation but
-  before the first config byte is written to stdin. `ShimController` accepts
-  `checkpoint_restore` only for a direct, unjailed child with a supplied permit
-  (`permit.is_none() || jailer_enabled` fails closed with
-  `BoxliteError::Unsupported`). If the permit returns an error, `ChildGuard`
-  kills and reaps the child before any config is delivered. `ShimController::start()`
+  before the first config byte is written to stdin. `ShimController` always
+  requires a supplied permit (`permit.is_none()` fails closed with
+  `BoxliteError::Unsupported`). When `jailer_enabled` is true, restore calls
+  `jailer::verify_jailed_restore_ready()` to require Linux cgroup v2 and an
+  absent or empty per-box `cgroup.procs` (non-Linux / cgroup v1 return
+  `Unsupported`, live PIDs return `InvalidState`, unreadable or non-directory
+  cgroup paths return `Engine`), and `ShimSpawner::spawn_with_permit()` passes
+  `require_cgroup = true` to `jail.prepare_async()` so sandbox or cgroup setup
+  failures fail closed instead of degrading without a cgroup. On `stop()` of a
+  `Paused` jailed Linux box, `BoxImpl::stop_inner()` calls
+  `jailer::reap_box_and_verify_empty()` and refuses to commit `Stopped` until
+  `cgroup.procs` drains empty within the stop deadline. If the permit returns an
+  error, `ChildGuard` kills and reaps the child before any config is delivered.
+  `ShimController::start()`
   enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
   before spawning the shim so unsupported/unenabled engines fail closed with
   `BoxliteError::Unsupported`. Other engines without checkpoint restore continue
@@ -1282,10 +1292,11 @@ and the shim controller:
   every share tag equals `boxlite_shared::constants::mount_tags::SHARED`
   (`"BoxLiteShared"`); empty share lists or any user volume share keep
   `rebind_fs_roots = false` so strict `(dev, ino)` verification remains active.
-  On Linux x86_64 builds with the `native` feature, unjailed restore passes
-  `validate_capabilities()` and `ShimController::spawn_inner()`;
-  `jailer_enabled = true` restore and `nested_virtualization = true` remain
-  rejected.
+  On Linux x86_64 builds with the `native` feature, both unjailed restore and
+  cgroup v2 jailed restore pass `validate_capabilities()` and
+  `ShimController::spawn_inner()` (with jailed restore failing closed on
+  non-Linux, cgroup v1, non-empty `cgroup.procs`, or unavailable sandbox/cgroup
+  setup); `nested_virtualization = true` remains rejected.
 
 ## References
 
