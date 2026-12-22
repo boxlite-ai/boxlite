@@ -24,7 +24,7 @@ func newTestLoad(dir string, duration time.Duration) *Load {
 
 func TestRegionSizeIsWholeStrides(t *testing.T) {
 	for _, tc := range []struct{ configured, stride, want int }{
-		{0, 8 << 20, DefaultRegion},
+		{0, 16 << 20, DefaultRegion},
 		{10, 4096, 4096},
 		{10000, 4096, 8192},
 		{1 << 20, 64 << 10, 1 << 20},

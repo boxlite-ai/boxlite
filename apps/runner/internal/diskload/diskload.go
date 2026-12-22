@@ -24,17 +24,21 @@ const (
 	// file once the deadline passes.
 	DefaultDuration = time.Second
 	// DefaultBlockSize is the size of each write. It clears the 4 KiB floor
-	// and is the smallest I/O size with which Hyperdisk reaches its
-	// throughput ceiling; 4 KiB writes only reach its IOPS ceiling.
-	DefaultBlockSize = 256 << 10
-	// DefaultWriters is the number of writes kept in flight. Thirty-two
-	// 256 KiB writes hold 8 MiB against the device, which covers the ~290 MB/s
-	// target even when Hyperdisk's sub-millisecond latency spikes.
-	DefaultWriters = 32
-	// DefaultRegion is the file size the writers cycle through. Writes stay
-	// inside it so the file is preallocated once and every write overwrites
-	// blocks the file already owns.
-	DefaultRegion = 512 << 20
+	// and the 256 KiB minimum with which Hyperdisk reaches its throughput
+	// ceiling, sits on the 1 MiB atomic write boundary, and quarters the
+	// per-write work (system call, extent conversion) compared to 256 KiB.
+	DefaultBlockSize = 1 << 20
+	// DefaultWriters is the number of writes kept in flight. Sixteen 1 MiB
+	// writes hold 16 MiB against the device, several times the 6 MiB that a
+	// ~290 MB/s Hyperdisk needs in flight at its 20 ms loaded latency.
+	DefaultWriters = 16
+	// DefaultRegion is the file size the writers cycle through. fallocate
+	// hands out unwritten extents, and ext4 converts each written range
+	// under the inode's exclusive i_data_sem at IO completion, which
+	// serializes the writers and leaves the device idle between rounds.
+	// Cycling through a small region keeps that first pass short: the rest
+	// of the burst overwrites initialized blocks and completes inline.
+	DefaultRegion = 64 << 20
 )
 
 type Config struct {
