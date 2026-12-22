@@ -244,7 +244,9 @@ async def test_full_checkpoint_export_and_cross_box_restore(
         tick_before_export = int(tick_str)
         assert tick_before_export >= 2
 
-        src_state = (await _shell_output(source, _worker_liveness_script(src_pid))).strip()
+        src_state = (
+            await _shell_output(source, _worker_liveness_script(src_pid))
+        ).strip()
         assert src_state != "Z", "source worker must not be a zombie"
 
         # 3. Export a full memory checkpoint while source keeps running.
@@ -278,13 +280,13 @@ async def test_full_checkpoint_export_and_cross_box_restore(
             await _shell_output(restored, _worker_liveness_script(src_pid))
         ).strip()
         assert restored_state != "Z", "restored worker must not be a zombie"
-        restored_pid = int(
-            (await _shell_output(restored, f"cat {PID_FILE}")).strip()
-        )
+        restored_pid = int((await _shell_output(restored, f"cat {PID_FILE}")).strip())
         assert restored_pid == src_pid
 
         assert await _shell_output(restored, f"cat {RAM_SENTINEL_PATH}") == RAM_SENTINEL
-        assert await _shell_output(restored, f"cat {DISK_SENTINEL_PATH}") == DISK_SENTINEL
+        assert (
+            await _shell_output(restored, f"cat {DISK_SENTINEL_PATH}") == DISK_SENTINEL
+        )
 
         post_restore_tick_base = int(
             (await _shell_output(restored, f"cat {TICK_FILE}")).strip()
@@ -295,7 +297,7 @@ async def test_full_checkpoint_export_and_cross_box_restore(
             'i=0; while [ "$i" -lt 50 ]; do '
             f"  tick=$(cat {TICK_FILE}); "
             f'  if [ "$tick" -gt {post_restore_tick_base} ]; then '
-            '    printf \'%s\' "$tick"; exit 0; '
+            "    printf '%s' \"$tick\"; exit 0; "
             "  fi; "
             "  i=$((i+1)); sleep 0.1; "
             "done; "

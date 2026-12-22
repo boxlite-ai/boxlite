@@ -224,7 +224,10 @@ describe.skipIf(skipReason !== null)(
 
         // 1. Open and start the seeded Native VMM source box.
         source = await runtime.get("source-box");
-        expect(source, "seeded source-box must exist in shared home").not.toBeNull();
+        expect(
+          source,
+          "seeded source-box must exist in shared home",
+        ).not.toBeNull();
         const sourceBox = source!;
         await sourceBox.start();
         const sourceInfo = await sourceBox.info();
@@ -329,7 +332,7 @@ describe.skipIf(skipReason !== null)(
           'i=0; while [ "$i" -lt 50 ]; do ' +
           `  tick=$(cat ${TICK_FILE}); ` +
           `  if [ "$tick" -gt ${postRestoreTickBase} ]; then ` +
-          '    printf \'%s\' "$tick"; exit 0; ' +
+          "    printf '%s' \"$tick\"; exit 0; " +
           "  fi; " +
           "  i=$((i+1)); sleep 0.1; " +
           "done; " +
