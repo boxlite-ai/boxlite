@@ -87,13 +87,16 @@ Playwright checks both themes at 375px and 1280px. It tests search, empty result
 It also checks Box selection, audit history, terminal sizing and returning to the list.
 
 The [inspector focus checks](scripts/tests/box-focus.mjs) delay mock replies while the dashboard polls normally.
+They track the original **Start** button because a poll can replace it before Playwright checks whether it disappeared.
 
 | Before the poll | While the list reply is pending | After the reply |
 | --- | --- | --- |
 | Focus **Terminal** | Chromium blurs the disabled button | Focus returns to that exact button |
 | Focus **Terminal** | Visit search and leave it | Focus stays off **Terminal** |
+| Focus **Next Box** on **batch-worker** | Go Back to **web-api**, then Forward to **batch-worker** | Focus stays on the page body even though the same button is available |
 | Start **batch-worker** | Keep the start request pending | **Start** stays disabled and does not reclaim focus when the operation finishes |
 | Start **batch-worker** and focus **Next Box** | Keep the start request pending | **Next Box** regains focus and keeps it when the operation finishes |
+| Start **batch-worker** and focus **Next Box** | Finish Start first and verify the inspector stays locked | **Next Box** regains focus and **Start** becomes available |
 
 At 360px tall, Playwright checks scrolling, reopening after reload and resizing across 1024px.
 It also checks Escape, focus return and accessibility in the open drawer at 375px and 1023px wide.
