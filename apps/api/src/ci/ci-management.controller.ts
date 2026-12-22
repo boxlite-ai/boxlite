@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import {
+  BadRequestException,
   Controller,
   Body,
   Delete,
@@ -14,7 +15,7 @@ import {
   ValidationPipe,
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
-import { IsBoolean, IsOptional, IsString, IsInt, Min, Max, MaxLength } from 'class-validator'
+import { IsBoolean, IsOptional, IsString, IsInt, Min, Max, MaxLength, Matches } from 'class-validator'
 import { Type } from 'class-transformer'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
@@ -59,6 +60,20 @@ export class CiRepositoryQuery {
   limit = 25
 }
 
+class CiJobParams {
+  @Matches(/^[1-9]\d{0,15}$/)
+  jobId!: string
+
+  @IsOptional()
+  @IsString()
+  prefix?: string
+}
+
+class CiJobQuery {
+  @Matches(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/(?!\.{1,2}$)[a-zA-Z0-9._-]{1,100}$/)
+  repo!: string
+}
+
 @Controller(['v1/ci', 'v1/:prefix/ci'])
 @ApiExcludeController()
 @UseGuards(CombinedAuthGuard, AuthenticatedRateLimitGuard)
@@ -77,6 +92,14 @@ export class CiManagementController {
       this.settings.capacity(actor.organizationId),
     ])
     return { ...runners, capacity }
+  }
+
+  @Get('jobs/:jobId')
+  @UseGuards(OrganizationResourceActionGuard)
+  job(@AuthContext() actor: OrganizationAuthContext, @Param() params: CiJobParams, @Query() query: CiJobQuery) {
+    const jobId = Number(params.jobId)
+    if (!Number.isSafeInteger(jobId)) throw new BadRequestException('Invalid CI job ID')
+    return this.workers.job(actor.organizationId, query.repo, jobId)
   }
 
   @Patch('connections/:id')

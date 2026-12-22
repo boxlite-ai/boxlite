@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+export { isJitRunnerName, parseJitRunnerName, JIT_RUNNER_NAME_PATTERN } from './jit-runner-name'
 export type { WorkerExecutor, WorkerLaunch, WorkerState } from './worker'
 export { DEFAULT_WORKER_DISK_GIB, validateWorkerResources } from './worker'
 export {

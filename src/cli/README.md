@@ -59,7 +59,38 @@ The App’s **Authentication** tab manages site sign-in providers and visitors.
 For example, `boxlite api GET /apps/shop/envs/main/auth` reads their configuration.
 See the [App command reference](../../docs/reference/cli/app.md).
 
-## GitHub CI connect (in development)
+## GitHub CI (in development)
+
+Use the current BoxLite organization's REST context for CI commands. Remote endpoints require HTTPS. Local HTTP is supported on `localhost`, `127.0.0.1` and `[::1]`.
+
+| Command | Result |
+| --- | --- |
+| `boxlite ci list` | Active CI Boxes, newest first, with the assigned GitHub run and job ID. |
+| `boxlite ci list -a -q` | IDs for all CI Boxes in the inventory, one per line. |
+| `boxlite ci job 149425331404 --repo boxlite-ai/boxlite` | Latest local job status, labels, run ID and confirmed Box ID. |
+| `boxlite ci status` | CI availability, occupied slots and effective slot limit. |
+| `boxlite ci connection list` | List saved GitHub accounts, listener status and private-repository policy. |
+| `boxlite ci repo list` | List repositories authorized for the GitHub App, grouped by connected account. |
+| `boxlite ci connection remove boxlite-ai` | Disconnect the named GitHub account from this BoxLite organization. |
+| `boxlite ci limit` | Configured and effective CI limits. |
+
+Use `ci ls` as an alias for `ci list` and `--format json` or `--format yaml` for structured inventory. The CLI fetches successive inventory pages. Missing assignments display as `—` in tables and `null` in structured output.
+
+After cleanup, `ci list` omits the destroyed Box. Use `ci job` to look up its original Box ID while BoxLite retains the verified assignment and job records.
+
+If two Boxes claim the same job or two jobs in one run claim the same runner, `ci job` still shows each job's status and displays `—` for the disputed Box ID. The `ci list` table shows `—` for the disputed job ID. Filtering the list or receiving a completion event without a runner leaves the conflict unresolved.
+
+Organization CI readers can inspect public and private jobs belonging to their organization. If the saved records cannot identify the organization and repository, the API returns 404.
+
+Owners with `write:boxes` and `delete:boxes` can inspect connections, list repositories and change limits. Use `boxlite ci limit 4` to set four slots, `boxlite ci limit 0` to pause new admissions, and `boxlite ci limit --reset` to inherit the account allowance.
+
+`boxlite ci repo list` (alias `ci repo ls`) follows all pages for each connected account. Use `--account boxlite-ai` to query one account, `-q` to print one `OWNER/REPO` per line, or `--format json` or `--format yaml` for grouped results. A private repository can appear here even when the connection policy prevents its jobs from running.
+
+Disconnecting stops new jobs for the binding and lets running jobs finish. The server cancels pending browser authorizations in the organization and pending device authorizations for that CI App. On success, the CLI prints `Disconnected.` to stdout.
+
+`ci connection remove` sends the disconnect request once. A retry could cancel an authorization that started after the first request succeeded. If the result is uncertain, check `boxlite ci connection list` before trying again.
+
+### Connect a GitHub account
 
 `boxlite --context dev ci connect GITHUB_ACCOUNT` binds a GitHub App installation
 using the selected remote BoxLite context and a browser device authorization.
