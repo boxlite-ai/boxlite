@@ -128,11 +128,14 @@ locks when the last owning descriptor closes.
 Each lock file is only a flock carrier: it is empty, the kernel keeps the lock
 state, and startup recovery deletes every lock file and rebuilds both sets from
 the database. The runtime's two managers therefore use `TmpFileLockManager`,
-which keeps the files in memory under `/dev/shm/boxlite-<uid>/<home>/locks` on
-Linux and falls back to `<home>/locks` elsewhere. It also reserves the ID
-under the allocation lock and creates the file outside it, undoing the
-reservation if creation fails, so a slow lock-file creation queues no
-concurrent create behind it.
+which keeps the files in memory where the host offers a tmpfs and falls back to
+`<home>/locks` elsewhere. It probes `$XDG_RUNTIME_DIR`, `/dev/shm` and `/tmp` in
+that order, uses a root only when `statfs` confirms it is a tmpfs and a 0700
+directory owned by the current user can be created under it, and places the
+files at `<root>/boxlite-<uid>/<sha256 of the home path>/locks`; a squatted or
+unwritable root is skipped. It also reserves the ID under the allocation lock
+and creates the file outside it, undoing the reservation if creation fails, so
+a slow lock-file creation queues no concurrent create behind it.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the
@@ -387,7 +390,9 @@ awaiting stops and clears it only after every stop succeeds. Timeout, failure, o
 cancellation leaves a later synchronous shutdown or runtime Drop able to retry.
 
 Disk APIs use the runtime's shared lock manager with persisted box lock IDs in
-an independent `<home>/locks/disk/` namespace, serializing operations across handles.
+an independent `disk/` namespace beneath the lifecycle lock directory (see
+[Reader/writer locks](#readerwriter-locks) for where that directory lives),
+serializing operations across handles.
 Blocking acquisition follows disk → lifecycle → short state guard order, with
 box existence rechecked after disk admission and before disk side effects.
 

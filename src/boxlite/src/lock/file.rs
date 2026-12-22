@@ -14,6 +14,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::{LockGates, LockId, LockManager, Locker};
 use super::{lock_already_allocated, lock_not_allocated, lock_not_found};
+use crate::net::socket_path::ensure_owned_private_dir;
 
 /// File-based lock manager for cross-process locking.
 ///
@@ -385,11 +386,15 @@ unsafe impl Sync for FileLock {}
 /// Startup recovery's `clear_all_locks` runs before the runtime allocates, so
 /// it never interleaves with a reservation whose file does not exist yet.
 ///
-/// [`Self::tmpfs_locks_dir`] names the in-memory directory for a home:
-/// `/dev/shm/boxlite-<uid>/<home>/locks` on Linux, where `/dev/shm` is a tmpfs
-/// every user can write. Everything but allocation is the wrapped
-/// [`FileLockManager`]'s; this type reaches into its private state because
-/// both live in this module.
+/// [`TmpFileLockManager::tmpfs_locks_dir`] names the in-memory directory for
+/// a home: the first candidate root that is a tmpfs and in which this user can
+/// create a verified private directory wins, `$XDG_RUNTIME_DIR` before
+/// `/dev/shm`, giving `<root>/boxlite-<uid>/<sha256 of the home path>/locks`.
+/// Each level is checked to be a real directory owned by this user, so a
+/// squatted path is refused rather than used. Where no candidate works the
+/// layout keeps `<home>/locks`; the allocation below does not depend on the
+/// location. Everything but allocation is the wrapped [`FileLockManager`]'s;
+/// this type reaches into its private state because both live in this module.
 pub struct TmpFileLockManager {
     inner: FileLockManager,
     /// Test seam run before a lock file is created, outside every lock.
@@ -461,27 +466,83 @@ impl TmpFileLockManager {
             .open(path)
     }
 
-    /// The in-memory lock directory for `home_dir`, when the host has a tmpfs
-    /// for it. Callers without one keep `<home_dir>/locks`.
+    /// The in-memory lock directory for `home_dir`: the first tmpfs root in
+    /// which this user can create a verified private directory. Callers
+    /// without one keep `<home_dir>/locks`.
     pub(crate) fn tmpfs_locks_dir(home_dir: &Path) -> Option<PathBuf> {
-        Self::resolve_locks_dir(home_dir, tmpfs_root().as_deref(), effective_uid())
+        tmpfs_root_candidates()
+            .into_iter()
+            .find_map(|root| locks_dir_under(home_dir, &root))
     }
 
-    fn resolve_locks_dir(home_dir: &Path, tmpfs_root: Option<&Path>, uid: u32) -> Option<PathBuf> {
-        let key: String = home_dir
-            .to_string_lossy()
-            .trim_start_matches('/')
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let key = if key.is_empty() { "_".to_string() } else { key };
-        Some(
-            tmpfs_root?
-                .join(format!("boxlite-{uid}"))
-                .join(key)
-                .join("locks"),
-        )
+    /// Remove the in-memory directory of `home_dir` once no runtime uses it.
+    pub(crate) fn remove_tmpfs_locks_dir(home_dir: &Path) {
+        // `locks` is `<root>/boxlite-<uid>/<home digest>/locks`; the digest
+        // directory is this home's alone.
+        if let Some(locks) = Self::tmpfs_locks_dir(home_dir)
+            && let Some(home_dir) = locks.parent()
+            && let Err(e) = fs::remove_dir_all(home_dir)
+        {
+            tracing::debug!(dir = %home_dir.display(), error = %e, "tmpfs lock directory left behind");
+        }
     }
+}
+
+/// Candidate tmpfs roots, most private first. Each is used only when `statfs`
+/// confirms it is a tmpfs and the private directory chain can be created in it;
+/// elsewhere the runtime keeps its lock files under the home.
+fn tmpfs_root_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut roots = Vec::new();
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(xdg));
+        }
+        roots.push(PathBuf::from("/dev/shm"));
+        roots.push(PathBuf::from("/tmp"));
+        roots
+    }
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
+/// `locks` for `home_dir` under `root`, when `root` is a tmpfs and the private
+/// directory chain can be created and verified. Any failure yields `None`, so
+/// the caller tries the next candidate or keeps the home.
+fn locks_dir_under(home_dir: &Path, root: &Path) -> Option<PathBuf> {
+    if !is_tmpfs(root) {
+        return None;
+    }
+    prepare_locks_dir_under(home_dir, root)
+}
+
+/// Create `<root>/boxlite-<uid>/<home digest>/locks`, every level a 0700 real
+/// directory owned by this user, and refuse a squatted path.
+fn prepare_locks_dir_under(home_dir: &Path, root: &Path) -> Option<PathBuf> {
+    let uid_dir = root.join(format!("boxlite-{}", current_uid()));
+    let home_key = home_digest(home_dir);
+    let locks = uid_dir.join(&home_key).join("locks");
+    ensure_owned_private_dir(&uid_dir).ok()?;
+    ensure_owned_private_dir(&uid_dir.join(&home_key)).ok()?;
+    ensure_owned_private_dir(&locks).ok()?;
+    Some(locks)
+}
+
+/// First 32 hex characters of the SHA-256 of the home path's bytes: a fixed
+/// length directory name that two different homes never share.
+fn home_digest(home_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(home_dir.as_os_str().as_encoded_bytes());
+    digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn current_uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
 }
 
 /// Removes a reserved ID from a manager's `allocated` set when dropped before
@@ -599,15 +660,8 @@ impl LockManager for TmpFileLockManager {
     }
 }
 
-/// `/dev/shm` when it is a tmpfs, which every user on the host can write.
-fn tmpfs_root() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    if is_tmpfs(Path::new("/dev/shm")) {
-        return Some(PathBuf::from("/dev/shm"));
-    }
-    None
-}
-
+/// Whether `path` is on a tmpfs. Checked with `statfs`, so a candidate root is
+/// never assumed to be in memory.
 #[cfg(target_os = "linux")]
 fn is_tmpfs(path: &Path) -> bool {
     // `f_type` is `c_ulong` on musl and a signed `__fsword_t` on glibc.
@@ -621,9 +675,9 @@ fn is_tmpfs(path: &Path) -> bool {
     unsafe { libc::statfs(path.as_ptr(), &mut stat) == 0 && stat.f_type as u64 == TMPFS_MAGIC }
 }
 
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
+#[cfg(not(target_os = "linux"))]
+fn is_tmpfs(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -819,25 +873,87 @@ mod tests {
     }
 
     #[test]
-    fn tmpfs_locks_dir_is_per_user_and_per_home() {
+    fn tmpfs_locks_dir_is_private_per_user_and_per_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
         let home = Path::new("/var/lib/boxlite");
+        let locks = prepare_locks_dir_under(home, root.path()).unwrap();
+        let uid_dir = root.path().join(format!("boxlite-{}", current_uid()));
+        assert_eq!(locks, uid_dir.join(home_digest(home)).join("locks"));
+        assert_eq!(home_digest(home).len(), 32);
+        assert!(home_digest(home).chars().all(|c| c.is_ascii_hexdigit()));
+        for dir in [&uid_dir, &uid_dir.join(home_digest(home)), &locks] {
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+
+        // Two homes of one user never share a directory, whatever separates
+        // their components: `clear_all_locks` of one would wipe the other's files.
+        let other = Path::new("/tmp/team_a");
+        assert_ne!(home_digest(other), home_digest(Path::new("/tmp/team-a")));
+        assert_ne!(home_digest(other), home_digest(Path::new("/tmp/team/a")));
         assert_eq!(
-            TmpFileLockManager::resolve_locks_dir(home, Some(Path::new("/dev/shm")), 0),
-            Some(PathBuf::from("/dev/shm/boxlite-0/var_lib_boxlite/locks"))
+            prepare_locks_dir_under(other, root.path()),
+            Some(uid_dir.join(home_digest(other)).join("locks"))
         );
-        // Two homes of one user, such as parallel test runtimes, never share a
-        // directory: `clear_all_locks` of one would wipe the other's files.
+
+        // A long home keeps a short, fixed-size component.
+        let long = Path::new("/tmp").join("x".repeat(300));
+        assert_eq!(home_digest(&long).len(), 32);
+        assert!(prepare_locks_dir_under(&long, root.path()).is_some());
+    }
+
+    #[test]
+    fn tmpfs_locks_dir_refuses_an_unwritable_or_squatted_root() {
+        use std::os::unix::fs::PermissionsExt;
+        if current_uid() == 0 {
+            // root writes through 0o555, so the permission probe cannot fail.
+            return;
+        }
+        let home = Path::new("/var/lib/boxlite");
+
+        let readonly = TempDir::new().unwrap();
+        fs::set_permissions(readonly.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(prepare_locks_dir_under(home, readonly.path()), None);
+        fs::set_permissions(readonly.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        // An entry at our uid directory that is not ours: refuse it.
+        let squatted = TempDir::new().unwrap();
+        let squat = squatted.path().join(format!("boxlite-{}", current_uid()));
+        fs::write(&squat, b"").unwrap();
+        assert_eq!(prepare_locks_dir_under(home, squatted.path()), None);
+        assert_eq!(fs::read_dir(squatted.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_root_that_is_not_a_tmpfs_is_never_assumed_to_be_in_memory() {
+        let root = TempDir::new().unwrap();
+        if is_tmpfs(root.path()) {
+            // The temp dir itself is a tmpfs here; nothing non-tmpfs to probe.
+            return;
+        }
         assert_eq!(
-            TmpFileLockManager::resolve_locks_dir(
-                Path::new("/home/alïce x/.boxlite"),
-                Some(Path::new("/dev/shm")),
-                1000
-            ),
-            Some(PathBuf::from(
-                "/dev/shm/boxlite-1000/home_al_ce_x__boxlite/locks"
-            ))
+            locks_dir_under(Path::new("/var/lib/boxlite"), root.path()),
+            None
         );
-        assert_eq!(TmpFileLockManager::resolve_locks_dir(home, None, 0), None);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmpfs_candidates_are_used_only_when_they_really_are_a_tmpfs() {
+        for root in [Path::new("/dev/shm"), Path::new("/tmp")] {
+            let used = locks_dir_under(Path::new("/var/lib/boxlite-probe"), root).is_some();
+            assert!(
+                !used || is_tmpfs(root),
+                "{} used although it is not a tmpfs",
+                root.display()
+            );
+        }
+        assert!(tmpfs_root_candidates().contains(&PathBuf::from("/dev/shm")));
+        assert!(tmpfs_root_candidates().contains(&PathBuf::from("/tmp")));
     }
 
     #[test]
@@ -858,14 +974,6 @@ mod tests {
         assert_eq!(manager.retrieve(id).unwrap().id(), id);
         manager.free(id).unwrap();
         assert!(!lock_dir.join(id.to_string()).exists());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn dev_shm_is_the_tmpfs_root_only_because_it_is_a_tmpfs() {
-        assert_eq!(tmpfs_root(), Some(PathBuf::from("/dev/shm")));
-        assert!(is_tmpfs(Path::new("/dev/shm")));
-        assert!(!is_tmpfs(Path::new("/nonexistent-boxlite-probe")));
     }
 
     /// One lock file creation under an I/O storm.

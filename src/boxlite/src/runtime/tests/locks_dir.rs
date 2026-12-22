@@ -35,19 +35,22 @@ fn assert_pair_on_disk(runtime: &RuntimeImpl, lock_id: crate::lock::LockId) {
 #[tokio::test]
 async fn lock_files_live_in_memory_and_are_rebuilt_once_the_directory_is_cleared() {
     let home = TempDir::new_in("/tmp").unwrap();
+    // Only a host with a tmpfs candidate puts lock files in memory; without
+    // one the layout keeps <home>/locks, which the fallback test covers.
+    let Some(expected) = TmpFileLockManager::tmpfs_locks_dir(home.path()) else {
+        eprintln!("no tmpfs candidate on this host; in-memory placement not exercised");
+        return;
+    };
     let runtime = RuntimeImpl::new_for_test(options(home.path())).unwrap();
     let bx = create(&runtime).await;
     let box_id = bx.id().clone();
     let lock_id = lock_id_of(&runtime, &box_id);
     let locks_dir = runtime.layout.locks_dir();
+    assert_eq!(locks_dir, expected, "lock files belong in memory");
     assert!(
-        locks_dir.starts_with("/dev/shm/boxlite-"),
-        "lock files belong on the tmpfs: {}",
+        !locks_dir.starts_with(home.path()),
+        "the home keeps no lock directory: {}",
         locks_dir.display()
-    );
-    assert!(
-        !home.path().join("locks").exists(),
-        "the home keeps no lock directory"
     );
     assert_pair_on_disk(&runtime, lock_id);
     runtime.shutdown(None).await.unwrap();
@@ -61,13 +64,13 @@ async fn lock_files_live_in_memory_and_are_rebuilt_once_the_directory_is_cleared
     assert_eq!(lock_id_of(&recovered, &box_id), lock_id);
     assert_pair_on_disk(&recovered, lock_id);
     recovered.shutdown(None).await.unwrap();
-    let _ = std::fs::remove_dir_all(locks_dir.parent().unwrap());
 }
 
 #[cfg(not(target_os = "linux"))]
 #[tokio::test]
 async fn lock_files_stay_under_the_home_without_a_tmpfs() {
     let home = TempDir::new_in("/tmp").unwrap();
+    assert_eq!(TmpFileLockManager::tmpfs_locks_dir(home.path()), None);
     let runtime = RuntimeImpl::new_for_test(options(home.path())).unwrap();
     let bx = create(&runtime).await;
     let lock_id = lock_id_of(&runtime, bx.id());

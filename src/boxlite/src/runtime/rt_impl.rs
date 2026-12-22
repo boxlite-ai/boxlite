@@ -706,12 +706,14 @@ impl RuntimeImpl {
             BoxliteError::Storage(format!("Failed to recover local volume store: {error}"))
         })?;
 
-        // Both namespaces keep their lock files in memory (TmpFileLockManager).
-        // The files are only flock carriers, and recover_boxes clears them all
-        // at startup before rebuilding both sets from the database, so they
-        // never need to outlive the process. TmpFileLockManager also creates
-        // each file outside the allocation lock, so a slow lock-file creation
-        // queues no concurrent create behind it.
+        // Both namespaces keep their lock files in memory (TmpFileLockManager):
+        // the first of $XDG_RUNTIME_DIR, /dev/shm and /tmp that is a tmpfs and
+        // takes a private directory, else <home>/locks. The files are only
+        // flock carriers, and recover_boxes clears them all at startup before
+        // rebuilding both sets from the database, so they never need to outlive
+        // the process. TmpFileLockManager also creates each file outside the
+        // allocation lock, so a slow lock-file creation queues no concurrent
+        // create behind it.
         let lock_manager: Arc<dyn LockManager> =
             Arc::new(TmpFileLockManager::new(layout.locks_dir()).map_err(|e| {
                 BoxliteError::Storage(format!(
@@ -3469,6 +3471,9 @@ impl Drop for RuntimeImpl {
         // PendingRollbackGuard.
         self.shutdown_sync_inner(false);
         self.watchers.runtime_dropped.cancel();
+        // Still holding the runtime lock, so no other runtime of this home is
+        // alive: the in-memory lock directory of this home can go with us.
+        TmpFileLockManager::remove_tmpfs_locks_dir(self.layout.home_dir());
     }
 }
 

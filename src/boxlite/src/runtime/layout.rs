@@ -207,8 +207,9 @@ impl FilesystemLayout {
         self.home_dir.join("bases")
     }
 
-    /// Per-entity locks directory: in memory where the host has a tmpfs
-    /// (Linux: `/dev/shm/boxlite-<uid>/<home>/locks`), else `~/.boxlite/locks`.
+    /// Per-entity locks directory: in memory where the host has a usable tmpfs
+    /// (Linux: `<$XDG_RUNTIME_DIR | /dev/shm | /tmp>/boxlite-<uid>/<home
+    /// digest>/locks`), else `~/.boxlite/locks`. See `TmpFileLockManager`.
     ///
     /// Contains lock files managed by TmpFileLockManager for multiprocess-safe
     /// locking of individual entities (boxes, volumes, etc.). The files are
