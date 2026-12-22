@@ -1,0 +1,241 @@
+/* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import test from 'node:test'
+import { chromium } from 'playwright-core'
+import postcss from 'postcss'
+import tailwind from 'tailwindcss'
+import config from '../../tailwind.config.js'
+import { formStyles } from '../../../infra/auth0/form-styles.ts'
+import { FileBrandingSource } from '../../../infra/auth0/universal-login.ts'
+import { loadAccountLinkForm } from '../../../infra/bootstrap/account-link-form.ts'
+
+const apps = join(import.meta.dirname, '../../..')
+const read = (path) => readFileSync(join(apps, path), 'utf8')
+const axe = createRequire(import.meta.url).resolve('axe-core/axe.min.js')
+const email = 'long-address-for-mobile-wrapping-1234567890@example.com'
+const { theme, target } = await new FileBrandingSource().load('dev')
+const roles = JSON.parse(read('infra/auth0/branding/theme.json'))
+const styles = formStyles(theme, read('infra/auth0/branding/forms.css'))
+const verification = JSON.parse(read('infra/bootstrap/auth0/email-verification-form.json')).form
+const linking = loadAccountLinkForm(target.auth0TenantDomain)
+
+// Only the hosted renderer is simulated. The graphs, content, custom fields and deployed CSS are production inputs.
+function component({ type, id, category, label, config }) {
+  const field = category === 'FIELD'
+  const caption = label
+    ? `<label for="${id}" class="af-field-label"><span class="af-fieldLabel-text">${label}</span></label>`
+    : ''
+  let content
+  switch (type) {
+    case 'RICH_TEXT':
+      content = config.content
+        .replace('{{context.user.email}}', email)
+        .replace('{{vars.title}}', 'Link your GitHub sign-in')
+        .replace('{{vars.lead}}', 'An account already uses this email. Enter its password to link them.')
+        .replace('{{vars.error}}', '')
+      break
+    case 'CUSTOM':
+      content = ''
+      break
+    case 'PASSWORD':
+      content = `<input id="${id}" type="password" class="af-passwordField-input" autofocus>`
+      break
+    case 'NUMBER':
+      content = `<input id="${id}" type="number" autofocus>`
+      break
+    case 'NEXT_BUTTON':
+      content = `<button class="af-button af-nextButton">${config.text}</button>`
+      break
+    case 'RESEND_BUTTON':
+      content = `${config.active_text} <button class="af-button">${config.button_text}</button>`
+      break
+    default:
+      assert.fail('Unhandled Form component ' + type)
+  }
+  return `<div class="af-component af-componentId-${id} ${field ? 'af-field' : ''}">${caption}${content}</div>`
+}
+
+async function renderForm(page, graph) {
+  const fields = graph.nodes.find((node) => node.type === 'STEP').config.components
+  const { colors, borders } = theme
+  await page.setContent(`<!doctype html><html lang="en"><title>Account</title>
+    <style>
+      body { display: flex; min-height: 100svh; margin: 0; padding: 16px; box-sizing: border-box; background: ${theme.page_background.background_color}; }
+      main { box-sizing: border-box; width: 100%; margin: auto; max-width: 400px; padding: 24px;
+        border: 1px solid ${colors.widget_border}; border-radius: ${borders.widget_corner_radius}px; background: ${colors.widget_background}; }
+      @media (min-width: 640px) { main { padding: 40px; } }
+      .af-component { margin-bottom: 24px; }
+      .af-component:last-child, p { margin: 0; }
+      .af-componentId-resend_button { text-align: center; }
+      button { background: none; border: none; }
+    </style><style>${styles}</style>
+    <main>${fields.map(component).join('')}</main></html>`)
+  if (graph === linking) {
+    for (const { config } of fields.filter((item) => item.type === 'CUSTOM'))
+      await page.addScriptTag({ content: config.code })
+    await page.evaluate((address) => {
+      const params = { address, mode: 'password' }
+      const context = { custom: { getParams: () => params }, form: { goForward: () => {} } }
+      const account = linkAccountField(context)
+      const input = account.init() // Injects the embedded fallback after the managed stylesheet.
+      input.id = 'account'
+      document.querySelector('.af-componentId-account').append(input)
+      account.update()
+      document.querySelector('.af-componentId-cancel').append(linkCancelField(context).init())
+      window.showCode = () => {
+        params.mode = 'code'
+        document.querySelector('.af-componentId-error strong').textContent = ''
+        document.querySelector('.af-componentId-intro p').textContent =
+          'An account already uses this email. Continue to get a code at this address, then enter it to link them.'
+        account.update()
+      }
+    }, email)
+  }
+  await page.waitForFunction(() => document.activeElement?.autofocus)
+  assert.ok(await page.evaluate(async () => (await document.fonts.load('700 13px "BoxLite Console"')).length))
+}
+
+// Use the browser's CSS cascade and color conversion to check every resolved role.
+async function consoleColors(page) {
+  const tokens = { ...roles.colors, page: roles.page_background.background_color }
+  delete tokens.captcha_widget_theme
+  const colors = await page.evaluate((tokens) => {
+    const sample = document.body.appendChild(document.createElement('span'))
+    const css = getComputedStyle(sample)
+    const resolved = {}
+    for (const [key, token] of Object.entries(tokens)) {
+      const value = css.getPropertyValue(token).trim()
+      sample.style.color = CSS.supports('color', value) ? value : `hsl(${value})`
+      if (!sample.style.color) throw new Error('Invalid Console color ' + token)
+      resolved[key] = css.color
+    }
+    sample.remove()
+    return resolved
+  }, tokens)
+  const model = { ...theme.colors, page: theme.page_background.background_color }
+  for (const [role, rgb] of Object.entries(colors)) {
+    const hex = rgb
+      .match(/\d+/g)
+      .map((v) => Number(v).toString(16).padStart(2, '0'))
+      .join('')
+    assert.equal(model[role], '#' + hex.toUpperCase(), role)
+  }
+  return colors
+}
+
+async function checkAutofill(page, field, colors) {
+  const session = await page.context().newCDPSession(page)
+  await session.send('DOM.enable')
+  await session.send('CSS.enable')
+  const { root } = await session.send('DOM.getDocument')
+  const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector: 'input:focus' })
+  await session.send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: ['autofill'] })
+  assert.ok(await field.evaluate((el, bg) => getComputedStyle(el).boxShadow.includes(bg), colors.input_background))
+  assert.equal(await field.evaluate((el) => getComputedStyle(el).webkitTextFillColor), colors.input_filled_text)
+  await session.detach()
+}
+
+// Compare the same text and fill to the real Console action, independent of platform font rasterization.
+async function action(locator) {
+  const box = await locator.boundingBox()
+  const clip = { x: Math.round(box.x + box.width / 2) - 60, y: Math.round(box.y) + 4, width: 120, height: 40 }
+  const pixels = await locator.page().screenshot({ clip })
+  const radius = await locator.evaluate((el) => getComputedStyle(el).borderRadius)
+  return { geometry: { radius, width: box.width, height: box.height }, pixels }
+}
+
+test('Forms match the rendered Console at phone and desktop widths', async (t) => {
+  const html = read('dashboard/auth-error.html')
+  const { css } = await postcss([tailwind({ ...config, content: [{ raw: html, extension: 'html' }] })]).process(
+    read('dashboard/src/index.css'),
+    { from: join(apps, 'dashboard/src/index.css') },
+  )
+  const browser = await chromium.launch({ executablePath: chromium.executablePath() })
+  t.after(() => browser.close())
+  for (const width of [320, 1280]) {
+    const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 320 })
+    page.setDefaultTimeout(5000)
+    await page.route('**/*', (route) => {
+      const url = new URL(route.request().url())
+      if (url.href === 'https://console.test/') return route.fulfill({ contentType: 'text/html', body: html })
+      if (url.pathname === '/src/index.css') return route.fulfill({ contentType: 'text/css', body: css })
+      if (!/^\/auth0\/[\w-]+\.(woff2|png)$/.test(url.pathname)) return route.abort()
+      return route.fulfill({
+        path: join(apps, 'dashboard/public', url.pathname),
+        headers: { 'Access-Control-Allow-Origin': '*' },
+      })
+    })
+    await page.goto('https://console.test/')
+    const button = page.getByRole('link')
+    await button.evaluate((el) => {
+      el.textContent = 'Continue'
+    })
+    await page.evaluate(() => document.fonts.ready)
+    const expected = await action(button)
+    const colors = await consoleColors(page)
+    const body = await button.evaluate((el) => parseFloat(getComputedStyle(el).fontSize))
+    const heading = await page.getByRole('heading').evaluate((el) => getComputedStyle(el).fontSize)
+    const radius = await page.getByRole('main').evaluate((el) => getComputedStyle(el).borderRadius)
+    for (const graph of [verification, linking]) {
+      await page.goto('about:blank')
+      await renderForm(page, graph)
+      assert.equal(await page.getByRole('main').evaluate((el) => getComputedStyle(el).borderRadius), radius)
+      assert.equal(await page.getByRole('heading').evaluate((el) => getComputedStyle(el).fontSize), heading)
+      const field = page.getByLabel(graph === linking ? 'Password' : 'Verification code')
+      assert.equal(await field.evaluate((el) => getComputedStyle(el).outlineWidth), '2px')
+      assert.equal(
+        await field.evaluate((el) => parseFloat(getComputedStyle(el).fontSize)),
+        width === 320 ? Math.max(16, body) : body,
+      )
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
+      const actual = await action(page.getByRole('button', { name: 'Continue' }))
+      assert.ok(actual.pixels.equals(expected.pixels), `${graph.name} at ${width}px must match the Console pixels`)
+      assert.deepEqual(actual.geometry, expected.geometry)
+      await field.fill(graph === linking ? 'sample' : '123456')
+      await checkAutofill(page, field, colors)
+      await field.evaluate((el) => el.setAttribute('aria-invalid', 'true'))
+      assert.equal(await field.evaluate((el) => getComputedStyle(el).borderColor), colors.error)
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Continue')
+      if (graph === linking) {
+        assert.equal(await page.getByLabel('Email address').inputValue(), email)
+        assert.equal(await page.getByLabel('Email address').isDisabled(), true)
+        assert.equal(await page.getByRole('button', { name: 'Cancel' }).isVisible(), true)
+        await page.locator('.af-componentId-error strong').evaluate((el) => {
+          el.textContent = 'Could not link this account.'
+        })
+      } else {
+        const resend = page.getByRole('button', { name: 'Resend' })
+        assert.equal(await resend.evaluate((el) => getComputedStyle(el).color), colors.links_focused_components)
+        assert.equal(await resend.evaluate((el) => getComputedStyle(el).textDecorationLine), 'underline')
+        await resend.evaluate((el) => {
+          el.disabled = true
+          el.textContent = 'Resend in 60 seconds'
+        })
+        assert.equal(await resend.evaluate((el) => getComputedStyle(el).color), colors.input_labels_placeholders)
+      }
+      await page.addScriptTag({ path: axe })
+      await checkAccessibility(page, graph.name)
+      if (graph === linking) {
+        await page.evaluate(() => window.showCode())
+        assert.equal(await field.isHidden(), true)
+        const code = await action(page.getByRole('button', { name: 'Continue' }))
+        assert.deepEqual(code.geometry, expected.geometry)
+        assert.ok(code.pixels.equals(expected.pixels), 'Link by code must match the Console pixels')
+        await checkAccessibility(page, 'Link by code')
+      }
+    }
+    await page.close()
+  }
+})
+
+async function checkAccessibility(page, name) {
+  const ids = await page.evaluate(async () => {
+    const runOnly = { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] }
+    return (await window.axe.run(document, { runOnly })).violations.map((violation) => violation.id)
+  })
+  assert.deepEqual(ids, [], name + ' accessibility')
+}

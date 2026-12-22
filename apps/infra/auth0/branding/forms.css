@@ -2,14 +2,16 @@
 :root .af-component, :root .af-scenarioMessage-error {
   min-width: 0;
   overflow-wrap: anywhere;
-  font: 400 13px/20px 'BoxLite Console', system-ui, sans-serif;
+  font: 400 var(--bl-body)/20px 'BoxLite Console', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   color: var(--bl-body_text);
 }
 :root .af-component p, :root .af-component button, :root .af-fieldLabel-text { font: inherit; color: inherit; }
 :root :is(.af-componentId-intro, .af-componentId-verification_instructions) { text-align: center; }
 :root .af-component h2 {
   margin: 0 0 12px;
-  font: 700 20px/1.25 'BoxLite Console', system-ui, sans-serif;
+  font: 700 var(--bl-section)/1.25 'BoxLite Console', system-ui, sans-serif;
   letter-spacing: -0.01em;
   color: var(--bl-header);
 }
@@ -24,14 +26,14 @@
   color: var(--bl-input_labels_placeholders);
 }
 :root .af-field:focus-within .af-fieldLabel-text { color: var(--bl-base_focus_color); }
-:root .af-component input, :root .af-component .af-button {
+:root .af-component input, :root .af-componentId-continue_button .af-button {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
   height: 48px;
   padding: 0 12px;
   border: 1px solid var(--bl-input_border);
-  border-radius: 8px;
+  border-radius: var(--bl-control);
   background: var(--bl-input_background);
   color: var(--bl-input_filled_text);
   font: inherit;
@@ -53,17 +55,25 @@
 :root .af-component :focus-visible { outline: 2px solid var(--bl-base_focus_color); outline-offset: 2px; }
 :root .af-component.af-field-invalid input, :root .af-component input[aria-invalid=true] { border-color: var(--bl-error); }
 :root .af-componentId-error strong { color: var(--bl-error); }
-:root .af-scenarioMessage-error { color: var(--bl-error); border: 1px solid; border-radius: 8px; background: transparent; }
-:root .af-component .af-button {
+:root .af-scenarioMessage-error { color: var(--bl-error); border: 1px solid; border-radius: var(--bl-control); background: transparent; }
+:root .af-componentId-continue_button .af-button {
   background: var(--bl-primary_button);
   border-color: var(--bl-primary_button);
   color: var(--bl-primary_button_label);
   font-weight: 700;
 }
-:root .af-component .af-button:enabled:hover { opacity: 0.9; }
+:root .af-componentId-continue_button .af-button:enabled:hover { opacity: 0.9; }
 :root .bl-link-cancel button, :root .af-componentId-resend_button :is(button, a) {
   min-height: 24px;
+  background: transparent;
+  border: none;
+  padding: 0;
   color: var(--bl-links_focused_components);
   text-decoration: underline;
 }
-@media (pointer: coarse) { :root .af-component input { font-size: 16px; } }
+:root .af-componentId-resend_button :is(button:disabled, [aria-disabled=true]) {
+  color: var(--bl-input_labels_placeholders);
+  text-decoration: none;
+  opacity: 1;
+}
+@media (pointer: coarse) { :root .af-component input { font-size: max(16px, var(--bl-body)); } }

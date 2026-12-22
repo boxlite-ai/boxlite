@@ -10,12 +10,13 @@ The browser loads Universal Login branding from the selected stage's dashboard
 origin. Source files live in `apps/dashboard/public/auth0/`; Vite copies them
 into the dashboard build and Nest serves them through the stack domain.
 
-Use Scout with the BoxLite name for invitations and authentication.
+Use the compact Scout symbol for sign-in and the full name on invitations.
 Keep previously published files so existing links work. Exclude unpublished drafts from the public directory.
 
 | Public file                            | Source                                                                  | SHA-256                                                            |
 | -------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `boxlite-light-160fe74b.png`           | [Login widget](../../../../assets/logo/sources/login.svg), 608×192 px | `160fe74b24a912007962daaa31079a2f32af1d4425a50ef1b26c28373bc3576a` |
+| `scout-774b20cf.png` | [Dark Scout](../../../../assets/logo/boxlite-symbol-dark.png), 192×192 px | `774b20cf6ccde06ee10da9f3ecfb40811f9b0905ad195aed59a9ea279c49a371` |
+| `boxlite-light-160fe74b.png`           | [Retained login lockup](../../../../assets/logo/sources/login.svg), 608×192 px | `160fe74b24a912007962daaa31079a2f32af1d4425a50ef1b26c28373bc3576a` |
 | `boxlite-link-9100f302.png`            | [Account link Form](../../../../assets/logo/sources/account-link.svg), 230×72 px | `9100f3022e150b75abd0f5803cf373fd5c728d705a341c9903d918aba35ce83d` |
 | `boxlite-light-e912d3c8.png`           | Retained for previously published URLs                                  | `e912d3c8c795ff341e94906af378b395f3c4bfd35e8e0259732374c8cff47100` |
 | `boxlite-black-c4762aa9.png`           | [Invitation and tenant](../../../../assets/logo/sources/invitation.svg), 206×64 px | `c4762aa9541b9d32c69be3de58be5108ee6ba2fe0bd0827f48326040be37f609` |
@@ -37,12 +38,58 @@ Auth0's built-in SVG has a fixed near-black fill. Manage the icon through the co
 `options.icon_url` separately from theme updates.
 
 The [logo exporter](../../../../assets/logo/README.md#updating-exports) renders each lockup at 2×.
-The dark widget displays the glass artwork from `branding/theme.json` at 72 px (`widget.logo_url`).
+The dark login widget displays the 4× Scout symbol at 48 px.
 The 36 px account link Form uses a dedicated flat lockup with cyan lettering.
 
-Consent screens, MFA and emails use the deep cyan lockup from `branding/tenant.json`
+Keep the deep cyan fallback for light consent, MFA and email surfaces in `branding/tenant.json`
 (`picture_url`, `PATCH tenants/settings`). The `black` filename prefix identifies
 the light-background asset. Invitations display it at 32 px.
+
+## Screen coverage
+
+The default theme supplies the widget, page, controls, labels, icons, links,
+focus, hover, read-only, success and error colors across Universal Login.
+The dark CAPTCHA preference applies where supported. A new native prompt
+inherits the theme without a new CSS selector.
+
+The [Auth0 text catalog](https://auth0.com/docs/customize/login-pages/universal-login/customize-text-elements#prompt-values)
+lists 81 screens in 36 families at review time. Use this checklist to review a
+tenant. Availability depends on enabled features.
+
+| Journey | Native prompt families | Screens |
+| --- | --- | ---: |
+| Sign-in and sign-out | login, login-id, login-password, login-passwordless, login-email-verification, logout | 8 |
+| Create an account | signup, signup-id, signup-password | 3 |
+| Verify identity | email-identifier-challenge, email-otp-challenge, email-verification, phone-identifier-challenge, phone-identifier-enrollment | 5 |
+| Recovery | reset-password, including status, errors and MFA challenges | 14 |
+| MFA | mfa, mfa-email, mfa-otp, mfa-phone, mfa-push, mfa-recovery-code, mfa-sms, mfa-voice, mfa-webauthn | 31 |
+| Passkeys | passkey-enrollment, passkey-enrollment-local | 2 |
+| Device and approval | device-flow, async-approval-flow, consent | 8 |
+| Organization | organizations, invitation | 3 |
+| Protection, tickets and status | brute-force-protection, captcha, common, status | 6 |
+| Hosted Form frame | custom-form | 1 |
+
+The [Management API](https://auth0.com/docs/api/management/v2/prompts/put-custom-text-by-language)
+also names `confirmation`, `customized-consent` and `passkeys`. Check enabled
+variants in the tenant preview. Keep native translations and security messages
+unless a [managed English field](prompts/en) replaces them.
+
+| Separate surface | Styling and review |
+| --- | --- |
+| [Console entry](../../../dashboard/src/pages/LandingPage.tsx) | Saved theme, legal links, signed-out, retry, cancellation and switching |
+| [Verification](../../bootstrap/auth0/email-verification-form.json) | Form CSS for the address, code, errors, resend and cooldown |
+| [Account linking](../../bootstrap/auth0/account-link-form.json) | Form CSS for read-only email, password, code handoff, cancel, error and focus |
+| [Tenant error](../../../dashboard/auth-error.html) | Script-free recovery document with no query reflection. Set its URL during [setup](../../docs/identity-and-mail.md#set-up-each-environment-once) |
+| [CLI callback](../../../../src/cli/web/auth-return.html) | Offline terminal guidance for both outcomes, packaged in the CLI |
+
+Review signup, recovery, OTP delivery, MFA enrollment and account linking
+with disposable identities on dev. `make test:apps:dashboard:auth0` renders
+the Form graphs locally and exercises an intercepted browser flow. The release
+browser checks the actual sign-in and signup prompts and a returning dev session.
+
+Identity providers control their own pages. Browsers and operating systems
+control passkey dialogs. Auth0 email templates use the separate
+[mail procedure](../../docs/identity-and-mail.md#outbound-mail).
 
 ## Runtime contract
 
@@ -51,8 +98,24 @@ on a different origin and cannot read the user's saved Console preference.
 
 In [theme.json](theme.json), color names beginning with `--` refer to
 `.dark` declarations in the [Console stylesheet](../../../dashboard/src/index.css).
-Use literal HSL channels or six-digit hex values. A missing role, alias or
-unsupported expression stops the sync.
+Use HSL channels, six-digit hex or a direct CSS variable reference. Missing
+roles, cyclic references and unsupported expressions stop the sync.
+
+[Console sizes](../../../dashboard/console-theme.json) drive Tailwind and the hosted type
+scale. Auth0 accepts up to 150% for titles. The generator chooses a reference
+size large enough to represent both body and heading text.
+
+Use a content-hashed WOFF2 under `public/auth0/` for the first sans face and
+keep the preload URL aligned. Older files must remain available for rollback.
+
+| Console roles | Use | Minimum contrast |
+| --- | --- | --- |
+| card-foreground, muted-foreground, link, status colors | Headings, labels, links, feedback | 4.5 against the card |
+| primary-foreground on primary | Main action | 4.5 |
+| foreground on field-surface, muted-foreground on secondary | Entered and read-only values | 4.5 |
+| border-hover, ring, icons | Control edges, keyboard focus and icons | 3 against adjacent surfaces |
+| control, surface | Button and input corners, outer widget | 1–10 px and 0–50 px |
+
 
 The [Forms stylesheet](forms.css) uses the same theme colors and font for
 verification and account linking. For example, `--primary` supplies the theme's

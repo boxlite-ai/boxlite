@@ -6,7 +6,7 @@
 import { LegalDocumentLinks } from '@/components/LegalDocumentLinks'
 import { useConfig } from '@/hooks/useConfig'
 import LoadingFallback from '@/components/LoadingFallback'
-import { AccountEntryLayout } from '@/components/SetupLayout'
+import { Logo } from '@/assets/Logo'
 import { AsciiButton } from '@/components/ascii'
 import { RoutePath } from '@/enums/RoutePath'
 import { getSignInIntent, prepareSignIn, safeReturnTo } from '@/lib/auth-session'
@@ -78,31 +78,35 @@ const LandingPage: React.FC = () => {
   if (isAuthenticated && !error && !intent) return <Navigate to={returnTo} replace />
 
   return (
-    <AccountEntryLayout
-      size="compact"
-      centered
-      title="Sign in to BoxLite"
-      description={intent?.signedOut ? 'You’re signed out.' : 'Sign in to manage your Boxes and organizations.'}
-    >
-      <AsciiButton variant="primary" onClick={() => void signIn(false)} className="h-10 w-full justify-center px-4">
-        {legal ? 'Continue to BoxLite' : 'Sign in'}
-      </AsciiButton>
-      <AsciiButton variant="quiet" onClick={() => void signIn(true)} className="mt-2 h-10 w-full justify-center px-4">
-        Use another account
-      </AsciiButton>
-      {legal && (
-        <p className="mt-4 text-body text-muted-foreground">
-          Review the <LegalDocumentLinks legal={legal} /> before continuing.
-        </p>
-      )}
-      {(failure || (error && !cancelled)) && (
-        <p role="alert" className="mt-4 text-body text-destructive">
-          {errorCode === 'mock_auth_unavailable'
-            ? 'Account switching requires the real sign-in service. This preview uses a test identity.'
-            : 'We couldn’t sign you in. Please try again.'}
-        </p>
-      )}
-    </AccountEntryLayout>
+    <main className="flex min-h-svh items-center justify-center bg-background p-4 font-sans text-foreground">
+      <div className="w-full max-w-[400px] rounded-surface border border-border bg-card p-6 text-center sm:p-8">
+        <Logo decorative className="size-12" />
+        <h1 className="mt-4 text-section font-bold">Sign in to BoxLite</h1>
+        {intent?.signedOut && <p className="mt-2 text-body text-muted-foreground">You’re signed out.</p>}
+        {(failure || (error && !cancelled)) && (
+          <p role="alert" className="mt-4 text-body text-destructive-foreground">
+            {errorCode === 'mock_auth_unavailable'
+              ? 'Account switching requires the real sign-in service. This preview uses a test identity.'
+              : 'We couldn’t sign you in. Please try again.'}
+          </p>
+        )}
+        <AsciiButton variant="primary" onClick={() => void signIn(false)} className="mt-6 h-12 w-full">
+          {legal ? 'Continue to BoxLite' : 'Sign in'}
+        </AsciiButton>
+        <AsciiButton
+          variant="quiet"
+          onClick={() => void signIn(true)}
+          className="mt-2 h-12 w-full text-[color:var(--link)]"
+        >
+          Use another account
+        </AsciiButton>
+        {legal && (
+          <p className="mt-4 text-body text-muted-foreground [&_a]:text-[color:var(--link)]">
+            Review the <LegalDocumentLinks legal={legal} /> before continuing.
+          </p>
+        )}
+      </div>
+    </main>
   )
 }
 export default LandingPage

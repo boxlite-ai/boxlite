@@ -17,7 +17,6 @@ export function AccountEntryLayout({
   label,
   identity,
   size = 'default',
-  centered = false,
   showSetupCaption = false,
   title,
   description,
@@ -29,7 +28,6 @@ export function AccountEntryLayout({
   label?: string
   identity?: ReactNode
   size?: 'default' | 'compact'
-  centered?: boolean
   showSetupCaption?: boolean
   title: string
   description?: string
@@ -39,11 +37,9 @@ export function AccountEntryLayout({
   compactFooter?: boolean
 }) {
   return (
-    <div className={`min-h-svh bg-background font-sans text-foreground ${centered ? 'flex flex-col' : ''}`}>
+    <div className="min-h-svh bg-background font-sans text-foreground">
       <SetupHeader showCaption={showSetupCaption} identity={identity} />
-      <main
-        className={`mx-auto w-full px-6 ${centered ? 'my-auto py-12 sm:-translate-y-6' : 'pb-12 pt-12 sm:pt-20'} ${size === 'compact' ? 'max-w-[408px]' : 'max-w-[560px]'}`}
-      >
+      <main className={`mx-auto w-full px-6 py-12 sm:pt-20 ${size === 'compact' ? 'max-w-[408px]' : 'max-w-[560px]'}`}>
         {label && <p className="mb-4 text-label text-muted-foreground">{label}</p>}
         <h1 className="text-page font-semibold tracking-tight">{title}</h1>
         {description && (

@@ -24,11 +24,15 @@ on:
       allow_e2e_override: { required: false, type: boolean, default: false }
       e2e_waived: { required: false, type: boolean, default: false }
       accepted_attempt: { required: false, type: string }
+      deployment_attempt: { required: false, type: string }
+      dev_login: { required: false, type: string }
       components: { required: true, type: string }
       apply: { required: true, type: boolean }
       confirm: { required: true, type: boolean }
     secrets:
       AUTH0_BRANDING_CLIENT_SECRET: { required: false }
+      AUTH0_BRANDING_TEST_EMAIL: { required: false }
+      AUTH0_BRANDING_TEST_PASSWORD: { required: false }
       SLACK_WEBHOOK_URL: { required: false }
       SLACK_DEV_DEPLOYMENT_WEBHOOK_URL: { required: false }
       BOXLITE_DEV_API_KEY: { required: false }
@@ -56,6 +60,9 @@ on:
       deployment_attempt:
         description: Attempt that applied the dev release candidate
         value: ${{ jobs.plan.outputs.deployment_attempt }}
+      dev_login:
+        description: Hosted dev login verified against the deployment candidate and branding
+        value: ${{ jobs.plan.outputs.dev_login }}
       e2e_attempt:
         description: Attempt that produced the release E2E evidence
         value: ${{ jobs.e2e.outputs.e2e_attempt }}
@@ -466,8 +473,11 @@ jobs:
 
       - &verify-dev-acceptance
         name: Verify dev acceptance for the production candidate
+        id: dev_acceptance
         if: inputs.release_sha && inputs.stage == 'prod'
         env:
+          DEV_LOGIN: ${{ inputs.dev_login }}
+          DEPLOYMENT_ATTEMPT: ${{ inputs.deployment_attempt }}
           E2E_WAIVED: ${{ inputs.e2e_waived }}
           PINS: ${{ inputs.registry_digests }}
           ACCEPTED_ATTEMPT: ${{ inputs.accepted_attempt }}
@@ -477,8 +487,17 @@ jobs:
           SHA: ${{ inputs.release_sha }}
         run: |
           set -euo pipefail
-          [[ "$CANDIDATE" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          [[ "$ACCEPTED_ATTEMPT" =~ ^[1-9][0-9]*$ && "$ACCEPTED_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT" ]]
+          # E2E may be retried or waived. The hosted login must pass on the actual deployment.
+          [[ "$CANDIDATE" =~ ^[1-9][0-9]*$ && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ &&
+             "$ACCEPTED_ATTEMPT" =~ ^[1-9][0-9]*$ && "$ACCEPTED_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT" &&
+             "$DEPLOYMENT_ATTEMPT" =~ ^[1-9][0-9]*$ && "$DEPLOYMENT_ATTEMPT" -le "$ACCEPTED_ATTEMPT" ]] ||
+            { echo '::error::Invalid release candidate or deployment attempt'; exit 1; }
+          branding=$(jq -ner --argjson login "$DEV_LOGIN" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$DEPLOYMENT_ATTEMPT" \
+            --argjson id "$CANDIDATE" --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" \
+            '$login | select(.stage == "dev" and .status == "passed" and .run == $run and .attempt == $attempt and
+              .candidate == $id and .digest == $digest and .tag == $tag and .sha == $sha) |
+              .branding | select(test("^sha256:[a-f0-9]{64}\\z"))') ||
+            { echo '::error::Missing or mismatched hosted dev login'; exit 1; }
           receipt=$(mktemp -d "$RUNNER_TEMP/acceptance.XXXXXX")
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "dev-accepted-$CANDIDATE" --dir "$receipt"
           decision=passed
@@ -490,6 +509,7 @@ jobs:
               (.approval.evidence_id | test("^[1-9][0-9]*$")) and .images == $pins.images and .runner == $pins.runner
             )) and .run == $run and .candidate == $id and .attempt == $attempt and .digest == $digest and .tag == $tag and .sha == $sha' \
             "$receipt/acceptance.json" >/dev/null
+          printf 'branding=%s\n' "$branding" >> "$GITHUB_OUTPUT"
 
       - name: Read immutable release image and Runner digests
         id: pins
@@ -552,6 +572,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       deployment_attempt: ${{ steps.applied.outputs.attempt }}
+      dev_login: ${{ steps.applied.outputs.login }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -598,6 +619,26 @@ jobs:
           ref: ${{ needs.resolve.outputs.infra_sha }}
           path: candidate-source
           persist-credentials: false
+
+      - name: Check out released branding data
+        id: branding_source
+        if: >-
+          inputs.apply && github.ref == 'refs/heads/main' &&
+          inputs.release_sha && inputs.release_sha == needs.resolve.outputs.sha &&
+          (inputs.stage == 'dev' || inputs.stage == 'prod') &&
+          (inputs.components == 'api' || inputs.components == 'api+runner')
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: branding-source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /apps/dashboard/src/index.css
+            /apps/dashboard/console-theme.json
+            /apps/infra/auth0/branding/theme.json
+            /apps/infra/auth0/branding/forms.css
+            /apps/infra/auth0/branding/prompts/en/*.json
 
       - uses: ./.github/actions/setup-infra
         with:
@@ -649,6 +690,23 @@ jobs:
           args=(--tag "$SHA" --version "$VERSION" --ghcr "$GHCR_REPOSITORY" --stage "$STAGE")
           if [[ "$COMPONENTS" == api ]]; then args+=(--artifact "$COMPONENTS"); fi
           npm run --silent mbuild import-release -- "${args[@]}" --check-manifest
+
+      - name: Check Auth0 setup and released branding before deployment
+        id: branding_preflight
+        if: steps.branding_source.outcome == 'success'
+        working-directory: candidate-source/apps/infra
+        env: &branding-env
+          STAGE: ${{ inputs.stage }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+          EXPECTED_DIGEST: ${{ steps.dev_acceptance.outputs.branding }}
+          AUTH0_BRANDING_CLIENT_ID: ${{ vars.AUTH0_BRANDING_CLIENT_ID }}
+          AUTH0_VERIFICATION_FORM_ID: ${{ vars.AUTH0_VERIFICATION_FORM_ID }}
+          AUTH0_LINK_FORM_ID: ${{ vars.AUTH0_LINK_FORM_ID }}
+          AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
+          HAVE_TEST_CREDENTIALS: ${{ inputs.stage != 'dev' || (secrets.AUTH0_BRANDING_TEST_EMAIL != '' && secrets.AUTH0_BRANDING_TEST_PASSWORD != '') }}
+        run: |-
+          [[ "$HAVE_TEST_CREDENTIALS" == true ]] || { echo '::error::Missing dev login test credentials'; exit 1; }
+          node --conditions=development --import tsx auth0/release-branding.ts --preflight
 
       # Stable tags run workflow-owned infrastructure. Commit build legs leave the
       # callback to the separately approved deploy job after this matrix succeeds.
@@ -837,49 +895,54 @@ jobs:
           apply: ${{ inputs.apply }}
           confirm: ${{ inputs.confirm }}
 
-      - name: Check Auth0 branding opt-in
-        id: branding
-        if: >-
-          steps.released.outcome == 'success' && inputs.apply && github.ref == 'refs/heads/main' &&
-          inputs.release_sha && inputs.release_sha == needs.resolve.outputs.sha &&
-          (inputs.components == 'api' || inputs.components == 'api+runner')
-        env:
-          ENABLED: ${{ vars.AUTH0_BRANDING_ENABLED == 'true' }}
-        run: |
-          echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
-          if [[ "$ENABLED" != true ]]; then
-            echo "::warning::Skipping Auth0 branding because AUTH0_BRANDING_ENABLED is off"
-          fi
-
-      - name: Check out released branding data
-        id: branding_source
-        if: steps.branding.outputs.enabled == 'true'
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve.outputs.sha }}
-          path: branding-source
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /apps/dashboard/src/index.css
-            /apps/infra/auth0/branding/theme.json
-            /apps/infra/auth0/branding/forms.css
-
       - name: Sync Auth0 branding
-        if: steps.branding_source.outcome == 'success'
+        id: branding_apply
+        if: steps.released.outcome == 'success' && steps.branding_preflight.outcome == 'success'
+        working-directory: candidate-source/apps/infra
+        env: *branding-env
+        run: node --conditions=development --import tsx auth0/release-branding.ts --apply
+
+      - name: Check the hosted login
+        id: hosted_login
+        if: steps.branding_apply.outcome == 'success'
+        timeout-minutes: 5
         working-directory: candidate-source/apps/infra
         env:
           STAGE: ${{ inputs.stage }}
-          AUTH0_BRANDING_CLIENT_ID: ${{ vars.AUTH0_BRANDING_CLIENT_ID }}
-          AUTH0_VERIFICATION_FORM_ID: ${{ vars.AUTH0_VERIFICATION_FORM_ID }}
-          AUTH0_LINK_FORM_ID: ${{ vars.AUTH0_LINK_FORM_ID }}
-          AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
-        run: node --import tsx auth0/release-branding.ts --apply
+          AUTH0_BRANDING_TEST_EMAIL: ${{ inputs.stage == 'dev' && secrets.AUTH0_BRANDING_TEST_EMAIL || '' }}
+          AUTH0_BRANDING_TEST_PASSWORD: ${{ inputs.stage == 'dev' && secrets.AUTH0_BRANDING_TEST_PASSWORD || '' }}
+        run: node --import tsx auth0/tests/hosted-login.ts
+
+      - name: Verify and save the release branding
+        id: branding_verified
+        if: steps.hosted_login.outcome == 'success'
+        working-directory: candidate-source/apps/infra
+        env: *branding-env
+        run: node --conditions=development --import tsx auth0/release-branding.ts --verify
+
+      - name: Restore previous branding after failed verification
+        if: always() && steps.branding_apply.outcome == 'success' && steps.branding_verified.outcome != 'success'
+        timeout-minutes: 5
+        working-directory: candidate-source/apps/infra
+        env: *branding-env
+        run: node --conditions=development --import tsx auth0/release-branding.ts --restore
 
       - name: Record the approved dev apply
         id: applied
-        if: inputs.apply && inputs.release_sha && inputs.stage == 'dev'
-        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+        if: steps.branding_verified.outcome == 'success' && inputs.stage == 'dev'
+        env:
+          BRANDING: ${{ steps.branding_preflight.outputs.digest }}
+          TAG: ${{ inputs.ref }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          CANDIDATE: ${{ needs.resolve.outputs.candidate_id }}
+          DIGEST: ${{ needs.resolve.outputs.candidate_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANDING" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo '::error::Invalid branding digest'; exit 1; }
+          login=$(jq -cn --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --argjson id "$CANDIDATE" \
+            --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" --arg branding "$BRANDING" \
+            '{stage:"dev",status:"passed",run:$run,attempt:$attempt,candidate:$id,digest:$digest,tag:$tag,sha:$sha,branding:$branding}')
+          printf 'attempt=%s\nlogin=%s\n' "$GITHUB_RUN_ATTEMPT" "$login" >> "$GITHUB_OUTPUT"
 
   notify-deploy:
     name: Notify reviewers of the commit deployment

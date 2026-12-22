@@ -280,10 +280,9 @@ test('the file source discovers one complete prompt document per language and pr
         },
       }),
     )
-    writeFileSync(
-      join(root, 'branding', 'theme.json'),
-      JSON.stringify({ ...THEME, fonts: { font_url: '/auth0/font.woff2' }, widget: { logo_url: '/auth0/logo.png' } }),
-    )
+    const theme = JSON.parse(readFileSync(join(import.meta.dirname, 'branding/theme.json'), 'utf8'))
+    theme.widget.logo_url = '/auth0/logo.png'
+    writeFileSync(join(root, 'branding', 'theme.json'), JSON.stringify(theme))
     writeFileSync(join(root, 'branding', 'tenant.json'), JSON.stringify({ picture_url: '/auth0/tenant-logo.png' }))
     writeFileSync(join(root, 'branding', 'prompts', 'en', 'login.json'), JSON.stringify(PROMPTS[0].text))
     writeFileSync(join(root, 'branding', 'prompts', 'en', 'signup.json'), JSON.stringify(PROMPTS[1].text))
@@ -292,7 +291,10 @@ test('the file source discovers one complete prompt document per language and pr
     const result = await source.load('dev')
     assert.deepEqual(result.prompts, PROMPTS)
     assert.deepEqual(result.tenant, TENANT)
-    assert.deepEqual(result.assetUrls, [THEME.widget.logo_url, THEME.fonts.font_url, TENANT.picture_url])
+    const font = new URL(String((result.theme.fonts as JsonObject).font_url))
+    assert.equal(font.origin, TARGET.stackOrigin)
+    assert.match(font.pathname, /^\/auth0\/[\w-]+-[a-f0-9]{8}\.woff2$/)
+    assert.deepEqual(result.assetUrls, [THEME.widget.logo_url, font.href, TENANT.picture_url])
 
     writeFileSync(join(root, 'branding', 'tenant.json'), JSON.stringify({ picture_url: '/auth0/x.png', flags: {} }))
     await assert.rejects(() => source.load('dev'), /manages only picture_url; remove flags/)
@@ -347,19 +349,19 @@ test('the checked-in source binds dev to the reviewed stack, issuer, tenant, and
   })
   assert.equal(
     source.theme.widget && (source.theme.widget as JsonObject).logo_url,
-    'https://dev.boxlite.ai/auth0/boxlite-light-160fe74b.png',
+    'https://dev.boxlite.ai/auth0/scout-774b20cf.png',
   )
   const copy = new Map(source.prompts.map((prompt) => [prompt.prompt, prompt.text]))
-  assert.deepEqual([...copy.keys()].sort(), ['login', 'login-id', 'signup', 'signup-id'])
-  // Identifier First serves login-id/signup-id, so both variants of each screen carry the same copy.
-  for (const [prompt, text] of [
-    // A zero-width space keeps Auth0 from rendering its default subtitle on the login screens.
-    ['login-id', { title: 'Start building on BoxLite', description: '\u200b' }],
-    ['login', { title: 'Start building on BoxLite', description: '\u200b' }],
-    ['signup-id', { title: 'Welcome to BoxLite', description: 'Boxes your agents build in, and ship from.' }],
-    ['signup', { title: 'Welcome to BoxLite', description: 'Boxes your agents build in, and ship from.' }],
-  ] as const) {
-    assert.deepEqual(copy.get(prompt), { [prompt]: text })
+  for (const [prompt, heading] of [
+    ['login', 'Sign in to BoxLite'],
+    ['signup', 'Create your BoxLite account'],
+  ]) {
+    for (const screen of [prompt, prompt + '-id']) {
+      const content = copy.get(screen)?.[screen] as JsonObject
+      assert.equal(content.title, heading)
+      assert.equal(content.description, '\u200b')
+      if (screen.endsWith('-id')) assert.equal(content.buttonText, 'Continue with email')
+    }
   }
   assert.equal(source.tenant.picture_url, 'https://dev.boxlite.ai/auth0/boxlite-black-c4762aa9.png')
   assert.equal('_comment' in source.theme, false)
@@ -380,7 +382,7 @@ test('the checked-in prod target checks stack identity on the prod API host', as
   assert.deepEqual(calls, ['https://api.boxlite.ai/api/config'])
 })
 
-test('the active mail, login and README logos ship at 2x resolution', async () => {
+test('the mail and README logos ship at 2x and the compact Scout at 4x', async () => {
   const apps = join(import.meta.dirname, '..', '..')
   const source = await new FileBrandingSource().load('dev')
   const widget = source.theme.widget as JsonObject
@@ -392,7 +394,8 @@ test('the active mail, login and README logos ship at 2x resolution', async () =
   }
 
   assert.deepEqual(pngSize(publicFile(String(source.tenant.picture_url))), [206, 64])
-  assert.deepEqual(pngSize(publicFile(String(widget.logo_url))), [608, 192])
+  assert.deepEqual(pngSize(publicFile(String(widget.logo_url))), [192, 192])
+  assert.equal(widget.logo_height, 48)
   for (const mode of ['light', 'dark']) {
     const banner = join(apps, '..', '.github', 'assets', `boxlite-banner-${mode}.png`)
     assert.deepEqual(pngSize(banner), [1120, 284], mode)
@@ -402,6 +405,7 @@ test('the active mail, login and README logos ship at 2x resolution', async () =
 test('the dashboard ships only the documented content-addressed Auth0 assets', () => {
   const root = join(import.meta.dirname, '..', '..', 'dashboard', 'public', 'auth0')
   const expectedHashes = {
+    'scout-774b20cf.png': '774b20cf6ccde06ee10da9f3ecfb40811f9b0905ad195aed59a9ea279c49a371',
     'IBM-Plex-OFL-d741e57d.txt': 'd741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f',
     'boxlite-black-c4762aa9.png': 'c4762aa9541b9d32c69be3de58be5108ee6ba2fe0bd0827f48326040be37f609',
     'boxlite-black-3f7875da.png': '3f7875daa9a48723b208f68ac5bc59ed3d98c8d018443207ba16784ad5ccb656',

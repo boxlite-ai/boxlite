@@ -60,7 +60,14 @@ At 360px tall, Playwright checks scrolling, reopening after reload and resizing 
 It also checks Escape, focus return and accessibility in the open drawer at 375px and 1023px wide.
 
 At 375px, it waits for populated Checkpoints, Images, registries, image details, Quickstart, Applet, members and invitations before running axe.
+
 At 320px, it checks both Audit views, Applet details, provider sign-in, billing usage and history, and the profile menu.
+
+It checks the signed-out card, account-switch error and static sign-in error page at this width too.
+The error page must ignore query text, load without scripts and expose a keyboard-accessible return link.
+
+Run `make test:apps:dashboard:auth0` for a focused check of the styled Forms and the hosted login flow with intercepted browser traffic.
+The [release checks](../infra/docs/identity-and-mail.md#release-branding) exercise the deployed identity provider.
 
 Check the public frame before access, then verify the selected tabs, keyboard scrolling and action names against the rendered page.
 [Dashboard Tests](../../.github/workflows/README.md#dashboard-browser-checks) also enforces Lighthouse budgets.
@@ -1321,13 +1328,16 @@ Usage on Images and Domains wraps as needed. Private registries supports local f
 
 Billing pagers retain Previous on a failed later page with unknown totals. Cached Images refresh failures identify the retained rows as previously loaded data. Unknown invoice statuses preserve the upstream text. Create Box pricing and validation scroll inside the body while header and action footer remain visible.
 
-The signed-out landing state shares the registration entry header and top-aligned,
-left-aligned content layout, a semantic heading,
-and a primary Sign in action with a secondary Use another account recovery action.
-The compact authentication variant has a 360px inner content width.
-An explicit logout remains manual across reloads and Back until authentication succeeds.
-Ordinary unauthenticated visits and expired-session recovery start hosted sign-in once;
-cancellation or failure leaves the same retryable entry screen.
+### Sign in to BoxLite
+
+The centered sign-in card is at most 400px wide. A decorative Scout sits above the heading.
+
+When legal links are configured, review the Terms of Service and Privacy Policy, then select **Continue to BoxLite**.
+Otherwise, a signed-out visit starts hosted sign-in automatically unless a previous attempt needs your input.
+
+After explicit sign-out, the card stays available through reloads and Back. Choose **Sign in** or **Use another account**.
+
+Cancellation returns quietly to the card. A failed attempt shows an error above the actions so you can retry.
 
 ## Console navigation
 

@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { checkContrast, consoleFont, consolePixels } from './console-theme.js'
 
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000
 const DEFAULT_READBACK_TIMEOUT_MS = 15_000
@@ -256,12 +257,20 @@ function requireRelativeAsset(name: string, value: JsonValue | undefined, stackO
 // Auth0 needs concrete hex colors before the browser sees a prompt.
 function consoleColors(css: string) {
   const tokens = new Map<string, string>()
-  for (const [, block] of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/(?:^|\s)\.dark\s*\{([^{}]*)\}/g)) {
-    for (const [, key, value] of block.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) tokens.set(key, value.trim())
+  for (const [, block] of css.matchAll(/(?:^|\s)\.dark\s*\{([^{}]*)\}/g)) {
+    for (const [, key, value] of block.matchAll(/(--[\w-]+)\s*:\s*([^;]+)(?:;|$)/g)) tokens.set(key, value.trim())
   }
   return (key: JsonValue) => {
-    if (typeof key !== 'string' || !key.startsWith('--')) return key
-    const value = tokens.get(key) ?? ''
+    if (typeof key !== 'string' || !key.startsWith('--')) throw new Error('expected a Console color role')
+    const visited = new Set<string>()
+    let value = tokens.get(key) ?? ''
+    for (;;) {
+      const alias = /^var\(\s*(--[\w-]+)\s*\)$/.exec(value)?.[1]
+      if (!alias) break
+      if (visited.has(alias)) throw new Error('cyclic Console color ' + alias)
+      visited.add(alias)
+      value = tokens.get(alias) ?? ''
+    }
     if (/^#[\da-f]{6}$/i.test(value)) return value.toUpperCase()
     const hsl = /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)%\s+(\d+(?:\.\d+)?)%$/.exec(value)
     if (!hsl) throw new Error(`missing or unsupported dark Console color ${key}`)
@@ -285,24 +294,32 @@ export function prepareTheme(
   raw: JsonObject,
   target: BrandingTarget,
   css = readFileSync(join(import.meta.dirname, '../../dashboard/src/index.css'), 'utf8'),
+  metrics?: string,
 ) {
   const theme = withoutComments(raw) as JsonObject
-  if (!isObject(theme.colors) || !isObject(theme.fonts) || !isObject(theme.widget)) {
-    throw new Error('branding/theme.json needs colors, fonts, and widget objects')
+  const { colors, fonts, borders, widget, page_background: page } = theme
+  if (!isObject(colors) || !isObject(fonts) || !isObject(borders) || !isObject(widget) || !isObject(page)) {
+    throw new Error('incomplete Console branding/theme.json')
   }
+  css = css.replace(/\/\*[\s\S]*?\*\//g, '')
   const resolveColor = consoleColors(css)
-  for (const key of Object.keys(theme.colors)) theme.colors[key] = resolveColor(theme.colors[key])
-  if (isObject(theme.page_background)) {
-    theme.page_background.background_color = resolveColor(theme.page_background.background_color)
+  for (const key of Object.keys(colors)) {
+    if (key !== 'captcha_widget_theme') colors[key] = resolveColor(colors[key])
   }
-  const fonts = theme.fonts
-  const widget = theme.widget
-  theme.widget = { ...widget, logo_url: requireRelativeAsset('widget.logo_url', widget.logo_url, target.stackOrigin) }
-  if (fonts.font_url !== undefined) {
-    theme.fonts = {
-      ...fonts,
-      font_url: requireRelativeAsset('fonts.font_url', fonts.font_url, target.stackOrigin),
-    }
+  page.background_color = resolveColor(page.background_color)
+  checkContrast(colors)
+  const { control, surface, body, section } = consolePixels(metrics)
+  borders.button_border_radius = borders.input_border_radius = control
+  borders.widget_corner_radius = surface
+  widget.logo_url = requireRelativeAsset('widget.logo_url', widget.logo_url, target.stackOrigin)
+  fonts.font_url = requireRelativeAsset('fonts.font_url', consoleFont(css), target.stackOrigin)
+  // Auth0 expresses sizes relative to one reference, with a maximum of 150%.
+  const reference = Math.max(body, Math.ceil(section / 1.5))
+  fonts.reference_text_size = reference
+  for (const key of ['title', 'subtitle', 'body_text', 'buttons_text', 'input_labels', 'links']) {
+    const role = fonts[key]
+    if (!isObject(role)) throw new Error('missing Console font role ' + key)
+    role.size = Math.round((100 * (key === 'title' ? section : body)) / reference)
   }
   return theme
 }

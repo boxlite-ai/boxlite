@@ -1,0 +1,15 @@
+{
+  "device-code-activation": {
+    "title": "Connect a device",
+    "description": "Enter the code from your device. Only continue if you started this sign-in."
+  },
+  "device-code-confirmation": { "title": "Confirm the code on your device" },
+  "device-code-activation-allowed": {
+    "eventTitle": "Device connected",
+    "description": "You can close this tab and return to your device."
+  },
+  "device-code-activation-denied": {
+    "eventTitle": "Device not connected",
+    "description": "To try again, start a new sign-in on your device."
+  }
+}

@@ -304,25 +304,41 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
   )
   const sha = 'a'.repeat(40),
     digest = 'sha256:' + 'b'.repeat(64)
-  const accepted = { status: 'passed', run: 44, attempt: 1, candidate: 77, digest, sha, tag: 'v1.2.3' }
+  const accepted = { status: 'passed', run: 44, attempt: 2, candidate: 77, digest, sha, tag: 'v1.2.3' }
   const env = {
     ...process.env,
     PATH: dir + ':' + process.env.PATH,
     RUNNER_TEMP: dir,
     RECEIPT: join(dir, 'receipt'),
-    GITHUB_RUN_ATTEMPT: '2',
+    GITHUB_RUN_ATTEMPT: '3',
     GITHUB_RUN_ID: '44',
     GITHUB_REPOSITORY: 'boxlite-ai/boxlite',
     E2E_WAIVED: 'false',
     PINS: JSON.stringify({ images: { api: digest }, runner: { manifest: digest, archive: digest } }),
-    ACCEPTED_ATTEMPT: '1',
+    ACCEPTED_ATTEMPT: '2',
+    DEPLOYMENT_ATTEMPT: '1',
+    GITHUB_OUTPUT: join(dir, 'output'),
     CANDIDATE: '77',
     DIGEST: digest,
     TAG: accepted.tag,
     SHA: sha,
   }
+  const stamp = rollout.jobs.plan.steps.find(step => step.id === 'applied')
+  for (const key of ['deployment_attempt', 'dev_login']) {
+    assert.equal(rollout.on.workflow_call.outputs[key].value, '${{ jobs.plan.outputs.' + key + ' }}')
+    assert.equal(release.jobs.prod.with[key], '${{ needs.dev.outputs.' + key + ' }}')
+  }
+  assert.equal(stamp.env.BRANDING, '${{ steps.branding_preflight.outputs.digest }}')
+  const branding = 'sha256:' + 'f'.repeat(64)
+  const stamped = spawnSync('bash', ['-c', stamp.run], {
+    env: { ...env, GITHUB_RUN_ATTEMPT: '1', BRANDING: branding }, encoding: 'utf8',
+  })
+  assert.equal(stamped.status, 0, stamped.stderr)
+  env.DEV_LOGIN = readFileSync(env.GITHUB_OUTPUT, 'utf8').split('login=')[1]?.trim() ?? ''
   for (const job of [rollout.jobs.plan, rollout.jobs.resolve]) {
     const guard = job.steps.find((step) => step.name === 'Verify dev acceptance for the production candidate')
+    assert.equal(guard.env.DEV_LOGIN, '${{ inputs.dev_login }}')
+    assert.equal(guard.env.DEPLOYMENT_ATTEMPT, '${{ inputs.deployment_attempt }}')
     for (const [changed, expected] of [
       [{}, 0],
       [{ candidate: 78 }, 1],
@@ -333,10 +349,23 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
       [{ tag: 'v1.2.4' }, 1],
     ]) {
       writeFileSync(env.RECEIPT, JSON.stringify({ ...accepted, ...changed }))
+      writeFileSync(env.GITHUB_OUTPUT, '')
       const result = spawnSync('bash', ['-c', guard.run], { env, encoding: 'utf8' })
       assert.equal(result.status === 0, expected === 0, 'receipt ' + JSON.stringify(changed) + ' ' + result.stderr)
+      assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), expected === 0 ? 'branding=' + branding + '\n' : '')
     }
     const waived = { ...accepted, ...JSON.parse(env.PINS), status: 'waived', approval: { reviewer: 'operator', reason: 'known failure', evidence_id: '34', review_id: 'DR_34' } }
+    for (const decision of [accepted, waived]) {
+      writeFileSync(env.RECEIPT, JSON.stringify(decision))
+      for (const change of [null, { stage: 'prod' }, { status: 'failed' }, { run: 43 }, { attempt: 2 }, { candidate: 78 },
+        { sha: 'b'.repeat(40) }, { tag: 'v1.2.4' }, { digest: branding }, { branding: '' }, { branding: branding + '\n' }]) {
+        const login = change && JSON.stringify({ ...JSON.parse(env.DEV_LOGIN), ...change })
+        const result = spawnSync('bash', ['-c', guard.run], {
+          env: { ...env, E2E_WAIVED: String(decision === waived), DEV_LOGIN: login ?? '' },
+        })
+        assert.notEqual(result.status, 0, 'accepted invalid hosted login ' + JSON.stringify(change))
+      }
+    }
     for (const [changes, allowed] of [[{}, true], [{ status: 'passed' }, false], [{ approval: {} }, false], [{ images: {} }, false], [{ runner: {} }, false]]) {
       writeFileSync(env.RECEIPT, JSON.stringify({ ...waived, ...changes }))
       const result = spawnSync('bash', ['-c', guard.run], { env: { ...env, E2E_WAIVED: 'true' } })

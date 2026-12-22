@@ -1,6 +1,7 @@
 {
   "_comment": [
-    "Resolve --color references from the dark theme in apps/dashboard/src/index.css.",
+    "Read dark colors and the primary sans face from the Console stylesheet.",
+    "Use console-theme.json for text sizes and corner radii.",
     "Apply with npm run auth0:universal-login -- apply --stage <name>.",
     "Keys beginning with _ are stripped before the Management API call.",
     "Asset paths are resolved only from the selected target's stackOrigin.",
@@ -12,11 +13,11 @@
   "colors": {
     "widget_background": "--card",
     "widget_border": "--border",
-    "header": "--foreground",
-    "body_text": "--foreground",
+    "header": "--card-foreground",
+    "body_text": "--card-foreground",
     "input_labels_placeholders": "--muted-foreground",
     "icons": "--muted-foreground",
-    "input_background": "--card",
+    "input_background": "--field-surface",
     "input_border": "--border-hover",
     "input_filled_text": "--foreground",
     "primary_button": "--primary",
@@ -24,8 +25,8 @@
     "secondary_button_border": "--border-hover",
     "secondary_button_label": "--foreground",
     "links_focused_components": "--link",
-    "base_focus_color": "--primary",
-    "base_hover_color": "--secondary",
+    "base_focus_color": "--ring",
+    "base_hover_color": "--control-hover",
     "error": "--destructive-foreground",
     "success": "--success-foreground",
     "read_only_background": "--secondary",
@@ -35,9 +36,6 @@
   "borders": {
     "buttons_style": "rounded",
     "inputs_style": "rounded",
-    "button_border_radius": 8,
-    "input_border_radius": 8,
-    "widget_corner_radius": 12,
     "button_border_weight": 1,
     "input_border_weight": 1,
     "widget_border_weight": 1,
@@ -45,14 +43,12 @@
   },
 
   "fonts": {
-    "font_url": "/auth0/manrope-8c2def02.woff2",
-    "reference_text_size": 14,
-    "title": { "bold": true, "size": 143 },
-    "subtitle": { "bold": false, "size": 93 },
-    "body_text": { "bold": false, "size": 100 },
-    "buttons_text": { "bold": true, "size": 100 },
-    "input_labels": { "bold": false, "size": 100 },
-    "links": { "bold": false, "size": 100 },
+    "title": { "bold": true },
+    "subtitle": { "bold": false },
+    "body_text": { "bold": false },
+    "buttons_text": { "bold": true },
+    "input_labels": { "bold": false },
+    "links": { "bold": false },
     "links_style": "underlined"
   },
 
@@ -65,8 +61,8 @@
   "widget": {
     "header_text_alignment": "center",
     "logo_position": "center",
-    "logo_height": 72,
-    "logo_url": "/auth0/boxlite-light-160fe74b.png",
+    "logo_height": 48,
+    "logo_url": "/auth0/scout-774b20cf.png",
     "social_buttons_layout": "top"
   }
 }

@@ -325,6 +325,11 @@ jobs:
             dashboard:
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
               - 'apps/dashboard/**/!(*.md)'
+              - 'apps/infra/auth0/*.ts'
+              - 'apps/infra/auth0/tests/hosted-login*.ts'
+              - 'apps/infra/auth0/branding/{theme.json,forms.css,prompts/**/*.json}'
+              - 'apps/infra/bootstrap/account-link-form.ts'
+              - 'apps/infra/bootstrap/auth0/{account-link-form.json,account-link-form/*,email-verification-form.json}'
               - 'assets/logo/**/!(*.md)'
               - 'src/cli/web/favicon.svg'
               - 'src/cli/web/favicon.ico'
@@ -358,6 +363,7 @@ jobs:
             infra:
               - 'apps/infra/**/!(*.md)'
               - 'apps/dashboard/public/auth0/**'
+              - 'apps/dashboard/{console-theme.json,src/index.css}'
               - '.github/**/!(*.md)'
               - 'sdks/python/pyproject.toml'
               - 'Makefile'

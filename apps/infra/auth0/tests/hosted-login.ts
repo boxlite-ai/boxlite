@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 BoxLite AI
+
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { chromium, type Page } from 'playwright-core'
+import { readRelease } from '../release-branding.js'
+import targets from '../targets.json' with { type: 'json' }
+import { parseTarget, prepareTheme, type JsonObject } from '../universal-login.js'
+
+async function checkPrompt(page: Page, title: string, action: string, theme: JsonObject) {
+  await page.getByRole('heading', { name: title, exact: true }).waitFor()
+  const button = page.getByRole('button', { name: action, exact: true })
+  await button.waitFor()
+  const colors = theme.colors as JsonObject
+  const widget = theme.widget as JsonObject
+  const rgb = (hex: unknown) => {
+    const bytes = String(hex).slice(1).match(/../g)
+    return `rgb(${bytes?.map((pair) => parseInt(pair, 16)).join(', ')})`
+  }
+  const matches = await button.evaluate(
+    async (element, expected) => {
+      const logo = [...document.images].find((image) => image.currentSrc === expected.logo)
+      if (!logo) return false
+      await logo.decode()
+      await document.fonts.ready
+      const style = getComputedStyle(element)
+      let card = element.parentElement
+      while (card && getComputedStyle(card).backgroundColor !== expected.card) card = card.parentElement
+      return (
+        card !== null &&
+        getComputedStyle(document.body).backgroundColor === expected.background &&
+        style.backgroundColor === expected.primary &&
+        style.color === expected.label &&
+        style.borderRadius === expected.radius &&
+        logo.getBoundingClientRect().height === expected.height &&
+        performance.getEntriesByName(expected.font).length > 0
+      )
+    },
+    {
+      card: rgb(colors.widget_background),
+      background: rgb((theme.page_background as JsonObject).background_color),
+      primary: rgb(colors.primary_button),
+      label: rgb(colors.primary_button_label),
+      radius: `${(theme.borders as JsonObject).button_border_radius}px`,
+      logo: String(widget.logo_url),
+      height: Number(widget.logo_height),
+      font: String((theme.fonts as JsonObject).font_url),
+    },
+  )
+  if (!matches) throw new Error('Unexpected hosted theme')
+}
+
+// Pin the controls to the checked document. A locator could resolve again after navigation.
+async function credential(page: Page, endpoint: string, selector: string, action: string, value: string) {
+  const field = await page.locator(selector).elementHandle()
+  const button = await page.getByRole('button', { name: action, exact: true }).elementHandle()
+  const safe = await button.evaluate(
+    (node, { endpoint, field }) => {
+      if (!(node instanceof HTMLButtonElement) || !(field instanceof HTMLInputElement)) return false
+      const form = node.form
+      if (!form || form !== field.form) return false
+      // Auth0's buttons are named "action" and shadow the form.action DOM property.
+      const target = new URL(form.getAttribute('action') || location.href, document.baseURI)
+      return (
+        location.origin + location.pathname === endpoint &&
+        form.method === 'post' &&
+        target.origin + target.pathname === endpoint &&
+        !node.hasAttribute('formaction') &&
+        !node.hasAttribute('formmethod')
+      )
+    },
+    { endpoint, field },
+  )
+  if (!safe) throw new Error('Unexpected credential form')
+  await field.fill(value)
+  await button.click()
+}
+
+export async function verifyHostedLogin(page: Page, env: NodeJS.ProcessEnv, read: (path: string) => string) {
+  let step = 'configuration'
+  try {
+    const { STAGE: stage, AUTH0_BRANDING_TEST_EMAIL: email = '', AUTH0_BRANDING_TEST_PASSWORD: password = '' } = env
+    if (stage !== 'dev' && stage !== 'prod') throw new Error()
+    if (stage === 'dev' ? !email || !password : email || password) throw new Error()
+    const target = parseTarget(targets, stage)
+    const theme = prepareTheme(
+      JSON.parse(read('apps/infra/auth0/branding/theme.json')),
+      target,
+      read('apps/dashboard/src/index.css'),
+      read('apps/dashboard/console-theme.json'),
+    )
+    const issuer = new URL(target.publicOidcIssuer).origin
+    const destination = `${target.stackOrigin}/dashboard/images`
+    const login = `${issuer}/u/login/identifier`
+    let state = ''
+    let callback = false
+    let authorizations = 0
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      const params = url.searchParams
+      if (url.origin === issuer && url.pathname === '/authorize') {
+        authorizations++
+        if (params.get('redirect_uri')?.replace(/\/$/, '') === target.stackOrigin) state = params.get('state') ?? ''
+      }
+      if (
+        request.isNavigationRequest() &&
+        request.frame() === page.mainFrame() &&
+        url.origin === target.stackOrigin &&
+        url.pathname === '/' &&
+        params.has('state')
+      ) {
+        callback = Boolean(state && params.get('state') === state && params.get('code') && !params.has('error'))
+      }
+    })
+
+    step = 'Console entry'
+    await page.goto(destination, { waitUntil: 'domcontentloaded' })
+    const entry = page.getByRole('button', { name: 'Continue to BoxLite', exact: true })
+    await Promise.race([entry.waitFor(), page.waitForURL((url) => url.origin === issuer)])
+    if (new URL(page.url()).origin === target.stackOrigin) await entry.click()
+    step = 'hosted sign-in'
+    await page.waitForURL((url) => url.origin + url.pathname === login)
+    if (!state || authorizations !== 1) throw new Error()
+    await checkPrompt(page, 'Sign in to BoxLite', 'Continue with email', theme)
+    await page.locator('input[name=username]').waitFor()
+    step = 'hosted signup'
+    await page.getByRole('link', { name: 'Create an account', exact: true }).click()
+    await page.waitForURL((url) => url.origin === issuer && url.pathname === '/u/signup/identifier')
+    await checkPrompt(page, 'Create your BoxLite account', 'Continue with email', theme)
+    if (stage === 'prod') return
+
+    step = 'email'
+    await page.getByRole('link', { name: 'Sign in', exact: true }).click()
+    await page.waitForURL((url) => url.origin + url.pathname === login)
+    await credential(page, login, 'input[name=username]', 'Continue with email', email)
+    step = 'password'
+    await checkPrompt(page, 'Enter your password', 'Sign in', theme)
+    const session = async (navigate: () => Promise<unknown>) => {
+      const [response] = await Promise.all([
+        page.waitForResponse((response) => {
+          const url = new URL(response.url())
+          return (
+            url.origin === target.apiOrigin &&
+            ['/users/me', '/api/users/me'].includes(url.pathname) &&
+            response.request().method() === 'GET' &&
+            response.frame() === page.mainFrame()
+          )
+        }),
+        navigate(),
+      ])
+      if (response.status() !== 200 || !callback || authorizations !== 1) throw new Error()
+      const user = await response.json()
+      if (typeof user.id !== 'string' || !user.id || user.email.toLowerCase() !== email.toLowerCase()) throw new Error()
+      await page.locator('header[aria-label="Application navigation"]').waitFor()
+      if (page.url() !== destination || authorizations !== 1) throw new Error()
+      return user.id
+    }
+    step = 'password submission and callback'
+    const id = await session(() =>
+      credential(page, `${issuer}/u/login/password`, 'input[type=password]', 'Sign in', password),
+    )
+    step = 'session restoration'
+    if ((await session(() => page.reload())) !== id) throw new Error()
+  } catch {
+    // Browser exceptions may echo fill values, response bodies and redirect URLs.
+    throw new Error(`Hosted login failed at ${step}`)
+  }
+}
+
+if (fileURLToPath(import.meta.url) === resolve(process.argv[1] ?? '')) {
+  if (process.env.DEBUG || process.env.NODE_DEBUG || process.env.PWDEBUG)
+    throw new Error('Disable browser debug logging')
+  const browser = await chromium.launch({ channel: 'chrome', env: { PATH: process.env.PATH, HOME: process.env.HOME } })
+  try {
+    const page = await browser.newPage({ locale: 'en-US', serviceWorkers: 'block', acceptDownloads: false })
+    page.setDefaultTimeout(20000)
+    await verifyHostedLogin(page, process.env, readRelease)
+    console.log('Verified hosted login')
+  } finally {
+    await browser.close()
+  }
+}

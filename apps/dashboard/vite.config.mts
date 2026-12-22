@@ -114,6 +114,7 @@ export default defineConfig((mode) => ({
     },
     // we'd ideally polyfill it but until https://github.com/davidmyersdev/vite-plugin-node-polyfills/issues/118 gets resolved we can just exclude it
     rollupOptions: {
+      input: { index: path.resolve(__dirname, 'index.html'), error: path.resolve(__dirname, 'auth-error.html') },
       external: ['tar'],
       output: {
         // Pin two broadly-shared vendor groups into stable, cacheable chunks:

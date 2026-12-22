@@ -80,8 +80,10 @@ esac
   }
   assert.equal(plan.strategy.matrix.component, '${{ fromJSON(needs.resolve.outputs.prepare_components) }}')
   assert.equal(workflow.jobs.resolve.outputs.prepare_components, '${{ steps.tag.outputs.prepare_components }}')
-  assert.deepEqual(plan.outputs, { deployment_attempt: '${{ steps.applied.outputs.attempt }}' })
-  assert.equal(plan.steps.find((s: any) => s.id === 'applied').if, "inputs.apply && inputs.release_sha && inputs.stage == 'dev'")
+  assert.deepEqual(plan.outputs, {
+    deployment_attempt: '${{ steps.applied.outputs.attempt }}', dev_login: '${{ steps.applied.outputs.login }}',
+  })
+  assert.equal(plan.steps.find((s: any) => s.id === 'applied').if, "steps.branding_verified.outcome == 'success' && inputs.stage == 'dev'")
   assert.equal(workflow.jobs.deploy.steps.find((step: any) => step.uses === './.github/actions/mdeploy').with['api-route'], 'skip')
   assert.deepEqual(workflow.jobs.deploy.needs, ['resolve', 'plan', 'notify-deploy'])
 })

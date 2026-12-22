@@ -59,6 +59,9 @@ it('shows the hosted legal notice before starting sign-in', async () => {
   config.legal = { tosUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' }
   await mount(true)
   expect(auth.signinRedirect).not.toHaveBeenCalled()
+  expect(container.querySelector('main h1')?.textContent).toBe('Sign in to BoxLite')
+  expect(container.querySelector('main img[alt=""][aria-hidden="true"]')).not.toBeNull()
+  expect(container.querySelector('img[alt="BoxLite"]')).toBeNull()
   expect(container.querySelector('button')?.textContent).toBe('Continue to BoxLite')
   expect([...container.querySelectorAll('a')].map((link) => link.href)).toEqual([
     config.legal.tosUrl,
@@ -104,7 +107,11 @@ describe('account entry regression', () => {
     root = createRoot(container)
     await mount()
     expect(auth.signinRedirect).not.toHaveBeenCalled()
-    expect(container.querySelector('button')).not.toBeNull()
+    expect(container.textContent).toContain('You’re signed out.')
+    expect([...container.querySelectorAll('button')].map((button) => button.textContent)).toEqual([
+      'Sign in',
+      'Use another account',
+    ])
   })
   it('replaces pending actions with loading and prevents duplicate requests', async () => {
     markJustLoggedOut()

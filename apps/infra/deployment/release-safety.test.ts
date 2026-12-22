@@ -1634,45 +1634,82 @@ test('release deployment consumes one published version for both components', ()
   )
 })
 
-test('only opted-in product API releases sync Auth0 after deployment and before dev acceptance', () => {
+test('product API releases require Auth0 setup before deployment and hosted login before acceptance', () => {
   const steps: any[] = load(readFileSync(join(REPO_ROOT, '.github/workflows/mdeploy-all.yml'), 'utf8')).jobs.plan.steps
-  const [deploy, gate, checkout, sync, applied] = steps.slice(
-    steps.findIndex((step) => step.uses === './.github/actions/mdeploy'),
-  )
+  const checkout = steps.find((step) => step.id === 'branding_source')
+  const preflight = steps.find((step) => step.id === 'branding_preflight')
+  const [deploy, sync, probe, verify, restore, applied] = steps.slice(steps.findIndex((step) => step.id === 'released'))
+  assert.ok(steps.indexOf(checkout) < steps.indexOf(preflight))
+  assert.ok(steps.indexOf(preflight) < steps.findIndex((step) => step.id === 'release_env'))
   assert.equal(deploy.if, "needs.resolve.outputs.version != ''")
   assert.equal(applied.id, 'applied')
-  const eligible = (inputs = {}, ref = 'refs/heads/main', outcome = 'success') =>
+  const eligible = (inputs = {}, ref = 'refs/heads/main') =>
     Boolean(
-      workflowExpression(gate.if, {
-        inputs: { apply: true, components: 'api+runner', release_sha: 'abc', ...inputs },
+      workflowExpression(checkout.if, {
+        inputs: { stage: 'dev', apply: true, components: 'api+runner', release_sha: 'abc', ...inputs },
         github: { ref },
         needs: { resolve: { outputs: { sha: 'abc' } } },
-        steps: { [deploy.id]: { outcome } },
       }),
     )
-  assert.ok(eligible() && eligible({ components: 'api' }))
-  for (const inputs of [{ apply: false }, { components: 'runner' }, { release_sha: '' }, { release_sha: 'other' }]) {
+  assert.ok(eligible() && eligible({ stage: 'prod' }) && eligible({ components: 'api' }))
+  for (const inputs of [{ stage: 'stage' }, { apply: false }, { components: 'runner' }, { release_sha: '' }, { release_sha: 'other' }]) {
     assert.equal(eligible(inputs), false, JSON.stringify(inputs))
   }
   assert.equal(eligible({}, 'refs/heads/topic'), false)
-  for (const outcome of ['skipped', 'failure']) assert.equal(eligible({}, undefined, outcome), false)
-  assert.equal(gate.env.ENABLED, "${{ vars.AUTH0_BRANDING_ENABLED == 'true' }}")
-  assert.match(gate.run, /if \[\[ "\$ENABLED" != true \]\]; then\s+echo "::warning::/)
-  assert.equal(checkout.if, `steps.${gate.id}.outputs.enabled == 'true'`)
   assert.equal(checkout.with.path, 'branding-source')
   assert.equal(checkout.with.ref, '${{ needs.resolve.outputs.sha }}')
   assert.equal(checkout.with['persist-credentials'], false)
-  assert.equal(sync.if, `steps.${checkout.id}.outcome == 'success'`)
-  assert.equal(sync['working-directory'], 'candidate-source/apps/infra')
-  assert.equal(sync.run, 'node --import tsx auth0/release-branding.ts --apply')
+  assert.match(checkout.with['sparse-checkout'], /\/apps\/dashboard\/console-theme\.json/)
+  assert.match(checkout.with['sparse-checkout'], /\/branding\/prompts\/en\/\*\.json/)
+  assert.equal(preflight.if, "steps.branding_source.outcome == 'success'")
+  assert.equal(sync.if, "steps.released.outcome == 'success' && steps.branding_preflight.outcome == 'success'")
+  assert.equal(probe.if, "steps.branding_apply.outcome == 'success'")
+  assert.equal(verify.if, "steps.hosted_login.outcome == 'success'")
+  assert.equal(probe.run, 'node --import tsx auth0/tests/hosted-login.ts')
+  assert.ok(!probe['continue-on-error'])
+  assert.equal(probe['working-directory'], 'candidate-source/apps/infra')
+  for (const [step, operation] of [[preflight, 'preflight'], [sync, 'apply'], [verify, 'verify'], [restore, 'restore']]) {
+    assert.equal(step['working-directory'], 'candidate-source/apps/infra')
+    assert.ok(step.run.endsWith('node --conditions=development --import tsx auth0/release-branding.ts --' + operation))
+    assert.deepEqual(step.env, sync.env)
+    assert.ok(!step['continue-on-error'])
+  }
+  assert.equal(sync.env.RELEASE_SHA, '${{ needs.resolve.outputs.sha }}')
+  assert.equal(sync.env.EXPECTED_DIGEST, '${{ steps.dev_acceptance.outputs.branding }}')
   assert.equal(sync.env.AUTH0_BRANDING_CLIENT_SECRET, '${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}')
   assert.deepEqual(
     steps.filter((step) => step.env?.AUTH0_BRANDING_CLIENT_SECRET),
-    [sync],
+    [preflight, sync, verify, restore],
   )
+  const secrets = { AUTH0_BRANDING_TEST_EMAIL: 'test', AUTH0_BRANDING_TEST_PASSWORD: 'password' }
+  const missingCredentials = spawnSync('bash', ['-c', preflight.run], {
+    env: { HAVE_TEST_CREDENTIALS: 'false' }, encoding: 'utf8',
+  })
+  assert.equal(missingCredentials.status, 1)
+  assert.match(missingCredentials.stdout, /Missing dev login test credentials/)
+  for (const key of Object.keys(secrets)) assert.deepEqual(steps.filter((step) => step.env?.[key]), [probe])
+  for (const stage of ['dev', 'prod']) {
+    const inputs = { stage }
+    assert.equal(workflowExpression(preflight.env.HAVE_TEST_CREDENTIALS, { inputs, secrets }), true)
+    for (const key of Object.keys(secrets) as (keyof typeof secrets)[]) {
+      assert.equal(workflowExpression(probe.env[key], { inputs, secrets }), stage === 'dev' ? secrets[key] : '')
+      const missing = { ...secrets, [key]: '' }
+      assert.equal(workflowExpression(preflight.env.HAVE_TEST_CREDENTIALS, { inputs, secrets: missing }), stage !== 'dev')
+    }
+  }
+  for (const apply of ['success', 'failure', 'skipped']) {
+    for (const outcome of ['success', 'failure', 'skipped', 'cancelled']) {
+      const steps = { branding_apply: { outcome: apply }, branding_verified: { outcome } }
+      assert.equal(workflowExpression(restore.if, { steps, always: () => true }), apply === 'success' && outcome !== 'success')
+    }
+  }
   const callers = load(readFileSync(join(REPO_ROOT, '.github/workflows/mbuild-release.yml'), 'utf8')).jobs
-  for (const job of [callers.dev, callers.prod]) {
-    assert.equal(job.secrets.AUTH0_BRANDING_CLIENT_SECRET, sync.env.AUTH0_BRANDING_CLIENT_SECRET)
+  for (const stage of ['dev', 'prod']) {
+    const forwarded = callers[stage].secrets
+    assert.equal(forwarded.AUTH0_BRANDING_CLIENT_SECRET, sync.env.AUTH0_BRANDING_CLIENT_SECRET)
+    for (const key of Object.keys(secrets)) {
+      assert.equal(forwarded[key], stage === 'dev' ? '${{ secrets.' + key + ' }}' : undefined)
+    }
   }
 })
 
