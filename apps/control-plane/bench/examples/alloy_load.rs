@@ -7,7 +7,7 @@ mod postgres;
 use cp_api::backend::lifecycle::Writer;
 use cp_contracts::rpc::{Event, Item, ReservationRef, RunnerResult};
 use cp_database::{BatchPolicy, Config, Database};
-use load::{Schedule, WINDOW, setting};
+use load::{Schedule, setting};
 use postgres::{Check, Tunnel};
 use prost::Message;
 use serde_json::{Value, json};
@@ -162,7 +162,7 @@ async fn exercise(
                 max_rows,
                 max_wait: Duration::from_secs(1),
             },
-            WINDOW,
+            schedule.window,
         )
         .map_err(|_| "writer init")?;
         lanes.push(Arc::new(Lane {

@@ -10,7 +10,7 @@ use std::{
 use tokio::task::{JoinError, JoinSet};
 
 pub type Check<T = ()> = Result<T, &'static str>;
-pub const WINDOW: usize = 4096;
+const DEFAULT_WINDOW: usize = 4096;
 
 pub fn setting(name: &str, default: u64) -> Check<u64> {
     match env::var(name) {
@@ -25,6 +25,7 @@ pub struct Schedule {
     seconds: u64,
     offer_ms: u64,
     target: u64,
+    pub window: usize,
 }
 
 impl Schedule {
@@ -33,7 +34,16 @@ impl Schedule {
         Self::new(
             seconds,
             setting("CP_OFFER_MS", seconds.saturating_mul(1000))?,
-        )
+        )?
+        .with_window(setting("CP_LOAD_INFLIGHT", DEFAULT_WINDOW as u64)?)
+    }
+
+    fn with_window(mut self, window: u64) -> Check<Self> {
+        if !(1..=16_384).contains(&window) {
+            return Err("CP_LOAD_INFLIGHT outside 1..=16384");
+        }
+        self.window = window as usize;
+        Ok(self)
     }
 
     fn new(seconds: u64, offer_ms: u64) -> Check<Self> {
@@ -49,6 +59,7 @@ impl Schedule {
             seconds,
             offer_ms,
             target,
+            window: DEFAULT_WINDOW,
         })
     }
 
@@ -114,7 +125,7 @@ impl Stats {
         let dropped = self.saturated + self.late;
         json!({
             "target":schedule.target,"seconds":schedule.seconds,"offer_ms":schedule.offer_ms,
-            "max_in_flight":WINDOW,"success_by_cutoff":self.by_cutoff,
+            "max_in_flight":schedule.window,"success_by_cutoff":self.by_cutoff,
             "success_after_cutoff":success-self.by_cutoff,"success_total":success,
             "drain_ms":drain.as_millis(),"inflight_limit":self.saturated,
             "missed_deadline":self.late,"dropped":dropped,"writer_rejected":self.rejected,
@@ -164,7 +175,7 @@ where
             stats.late = schedule.target - index;
             break;
         }
-        if jobs.len() >= WINDOW {
+        if jobs.len() >= schedule.window {
             stats.saturated += 1;
             continue;
         }
@@ -214,6 +225,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn larger_windows_keep_the_same_deadline_and_volume() {
+        let normal = Schedule::new(60, 59_000).unwrap();
+        assert_eq!(normal.window, 4096);
+        let larger = normal.with_window(8192).unwrap();
+        assert_eq!(larger.window, 8192);
+        assert_eq!(larger.offset(999_999), normal.offset(999_999));
+        assert_eq!(larger.target, normal.target);
+        assert_eq!(larger.seconds, normal.seconds);
+        assert!(normal.with_window(0).is_err());
+        assert!(normal.with_window(16_385).is_err());
+    }
+
+    #[test]
     fn shorter_offer_interval_preserves_volume_and_cutoff() {
         let normal = Schedule::new(60, 60_000).unwrap();
         let early = Schedule::new(60, 59_000).unwrap();
@@ -247,6 +271,7 @@ mod tests {
                 seconds: 3,
                 offer_ms: 3000,
                 target: 2,
+                window: DEFAULT_WINDOW,
             },
             Duration::ZERO,
         );
