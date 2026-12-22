@@ -37,3 +37,80 @@ The client and local application server share one process without CPU pinning.
 Container resource usage is outside these process counters. This baseline does not
 reproduce the historical eight-server-core and four-generator-core arrangement or
 predict production capacity.
+
+## Open-loop capacity probes
+
+Run `make cp-load-test` for the offline example tests and `make cp-load-build` for
+the release binaries. The commands below run from the repository root. Use a
+dedicated machine with a local disk and run one scenario at a time. These
+examples create synthetic records and can saturate a small system.
+
+The default scenario offers one million items in 60 seconds. A batch of 100
+items is one HTTP request where the protocol supports it. The HTTP create,
+audit and object metadata cases issue one request per item. Record the offered
+count, successes by the deadline, later completions, errors, admission
+rejections and unsent work separately. Latency is measured from the scheduled
+arrival of successful work. Never use a low latency percentile to excuse drops.
+
+`CP_OFFER_MS=59000` schedules the whole volume in 59 seconds and leaves one
+second inside the same deadline for replies. Record this setting with every
+comparison. The RPC transport probe uses the full window. The Collector probe
+defaults to 59000. Build once before launching multiple processes. Align
+their start times and report the slowest process along with the total. Separate
+processes here run separate backends and use separate SQLite databases.
+
+| Make invocation | What runs |
+| --- | --- |
+| `make cp-load CP_LOAD=rpc_load` | Ten pools and four loopback tarpc peers, 32 orders per submission, synthetic ACK and STARTED |
+| `make cp-load CP_LOAD=edge_load CP_LOAD_ARGS=http` | Individual authenticated requests to Hyper, an in-memory create handler and response checks |
+| `make cp-load CP_LOAD=edge_load CP_LOAD_ARGS=runner` | One local SQLite WAL with full synchronization, zero simulated startup delay, capacity receipts and reopen checks |
+| `make cp-load CP_LOAD=mock_load CP_LOAD_ARGS='usage 5000 1 32'` | Short Commerce check with an in-process recorder. Other modes are `snapshot`, `pubsub`, `telemetry`, `clickhouse` and `http` |
+| `make cp-load CP_LOAD=object_load CP_LOAD_ARGS='storage 5000 1 64'` | Single-object metadata requests. Use `audit` for single-entry writes. Both use in-process recorders |
+| `make cp-demand-load` | One complete million-row backlog in memory with a fixed clock, no cloud provisioning |
+
+For `edge_load`, set `CP_HTTP_ITEMS` or `CP_RUNNER_ITEMS` per process. The
+supported counts are 1000000, 500000, 250000, 125000, 62500, 31250, 25000 and 15625.
+Use `TMPDIR` on a real disk when comparing Runner durability.
+`CP_RUNNER_INFLIGHT` limits concurrent batches per process. The default is
+eight batches. The product of this limit and batch size cannot exceed 512
+starts. Report both settings when comparing different process counts. In
+`mock_load` and `object_load`, the optional numbers are items, seconds and
+concurrency. The generic HTTP batch is a JSON array sent by the caller. It does
+not provide an API for bulk Box creation.
+
+### Dedicated services
+
+Never point a probe at shared infrastructure or an existing business database.
+The commands do not provision or remove cloud infrastructure. Supply secrets
+through the environment of the test process, keep them out of shell history
+and remove the disposable services after the test.
+
+- For `alloy_pool` and `alloy_load`, forward a private PostgreSQL 16 primary
+  to 127.0.0.1 port 15439. Set `CP_DATABASE_URL` with a user, a database named
+  `cp_probe_` followed by 8 to 32 lowercase hex characters, and only the
+  query `sslmode=require`. This requires encryption but does not verify server
+  identity. The pool test holds two connections and waits ten seconds for a
+  third. The load test creates and drops its own schema. Use
+  `ALLOY_SECONDS=3 make cp-load CP_LOAD=alloy_load` for 50000 requests.
+  The full run defaults to ten writers and up to 512 rows per transaction.
+  `ALLOY_WRITERS` accepts 10 or 15. Each writer has one SQLx connection.
+- For `cache_load`, set `CP_VALKEY_URL=redis://127.0.0.1:6379` to a dedicated
+  Envoy listener. Use `CACHE_SECONDS=3` for the short check. Select
+  `CACHE_MODE=pipeline` or `CACHE_MODE=lua`. The latter reserves and compensates
+  within the same slot. Each run checks its counters, ledger and cleanup.
+- For `otel_load`, supply `CP_CLICKHOUSE_PASSWORD` for the disposable
+  `cp_test` user. The Collector must listen on loopback port 4318 and write
+  to the dedicated `otel` database on port 8123. Run
+  `make cp-load CP_LOAD=otel_load CP_LOAD_ARGS=2` for two exporter workers.
+  Compare the changes in row counts for all three signals. No other process
+  may write during the measurement. The probe reads back one correlated
+  trace, and leaves all records for inspection until the service is removed.
+- The separate `cloud_roundtrip` smoke check accesses real endpoints only
+  with explicit opt-in and short-lived credentials. See
+  [its entry point](examples/cloud_roundtrip.rs) for the required fresh
+  resources. Run it once, then remove its object, bucket, subscription and
+  topic. The high-volume recorders never publish to those endpoints.
+
+A passing component probe establishes only that boundary. It cannot establish
+the rate of a combined control plane, a real VMM, managed failover or the
+minimum hardware for production.
