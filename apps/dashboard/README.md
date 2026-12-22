@@ -328,11 +328,14 @@ Server events use the same OIDC subject as their distinct ID, so they join that 
 
 For identity, `before_send` passes only `$identify`, `$create_alias` and `$groupidentify`. They keep route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
 
-Requests go through the first-party `/ingest` on the Console's own origin (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
+Identity requests start on the Console's first-party [`/ingest` proxy](../api/README.md#first-party-posthog-proxy). Ad blockers that drop the PostHog host then keep the link.
+The SDK sends the website alias immediately because queued requests retain their destination but use the headers active at dispatch.
+The Console enables batching only while using the authenticated relay.
 
 When upgrading posthog-js, check that both proxies preserve the SDK's `/flags/?v=4` requests.
 The [delivery test](src/lib/tests/posthog-delivery.test.tsx) intercepts real SDK requests for identity, redacted errors and opt-out.
-It checks that only the organization relay receives the member's bearer token.
+It checks that the initial identity and alias requests carry no bearer token.
+The proxy strips credentials before forwarding, including on retries after a host switch.
 
 The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
@@ -363,6 +366,12 @@ PostHog project settings control replay availability, sampling and minimum durat
 
 The Console loads the error reporter only after a fresh `reportsEnabled: true` decision.
 It submits pending [signup attribution](../api/README.md#signup-attribution) separately after a fresh `signupEnabled: true` decision.
+
+The Console disables PostHog’s beacon transport because `sendBeacon` cannot carry the [relay](../api/README.md#console-recordings-relay) headers on page exit.
+For example, a final error batch needs both the current bearer token and the redacted format marker.
+
+The SDK uses fetch with keepalive for small batches when available. Larger batches can exceed the browser’s shared keepalive budget and may be lost.
+The [delivery test](src/lib/tests/posthog-delivery.test.tsx) checks both headers after a token refresh while replay and error batches are queued.
 
 ```text
 Signed-in member → organization preference

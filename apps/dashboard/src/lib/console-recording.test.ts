@@ -140,6 +140,7 @@ describe('Console recording', () => {
       api_host: 'https://us.posthog.com',
       flags_api_host: 'https://us.posthog.com',
       request_headers: {},
+      request_batching: false,
       disable_session_recording: true,
       capture_exceptions: false,
     })
