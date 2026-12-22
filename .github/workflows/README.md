@@ -109,7 +109,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language and for the `apps/` workspace, plus the installer smoke test. `Lint (conclusion)` is the required check |
 | `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
-| [`coderabbit.yml`](coderabbit.yml) | PR, merge_group | — | Checks the CodeRabbit App result on ready PR heads. Merge groups skip the job |
+| [`coderabbit.yml`](coderabbit.yml) | PR (target), merge_group | — | Reads the CodeRabbit App result for ready PR heads using the workflow on main. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
 | `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
@@ -171,7 +171,7 @@ superseded lint, test and client-drift runs. Release and deployment jobs keep
 their existing sequencing.
 
 Joining a [native GitHub stack](https://docs.github.com/en/pull-requests/tutorials/roll-out-stacked-prs#5-update-your-programmatic-tooling)
-emits `pull_request.stacked`, which starts Test and CodeRabbit admission with their draft filters.
+emits `pull_request.stacked`, which starts Test with the existing suite and draft filters.
 GitHub evaluates native stack PRs against the stack's trunk, so `branches: [main]`
 covers upper layers when the trunk is `main`; every layer needs `Test (conclusion)`.
 Adding the trigger does not retroactively start missing runs for PRs already in a stack.
@@ -223,29 +223,52 @@ and reports total coverage.
 
 ### CodeRabbit admission
 
+**Keep the direct `CodeRabbit` requirement from App `347564` in the [main ruleset](https://github.com/boxlite-ai/boxlite/rules/11274315).**
+The `CodeRabbit (PR)` job is informational. The queue can still wait for the App.
+
 GitHub [shares required checks between PRs and merge groups](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#configuring-continuous-integration-ci-workflows-for-merge-queues).
 The [CodeRabbit App](https://docs.coderabbit.ai/pr-reviews/status-check#github) reviews the PR head.
 Its separate queue report can be missing even after the PR check passes.
 
 ```text
-Ready PR    ──▶ CodeRabbit (PR) ──▶ read the App result for the PR head SHA
-Merge group ──▶ CodeRabbit (PR) ──▶ skipped, no runner or API request
+Protected main ── coderabbit.yml ───┐
+Ready PR ─── pull_request_target ───┴──▶ CodeRabbit (PR) ──▶ read App result for PR head SHA
+Draft PR or merge group ───────────────▶ CodeRabbit (PR) ──▶ skipped without a runner or lookup
 ```
 
-The read-only job checks the latest `CodeRabbit` run from App `347564` every 30 seconds,
-up to 41 reads with a 22-minute job timeout. Only `success`, `neutral` and `skipped` pass.
-An API error, ambiguous result, failed review or timeout blocks admission when the job is required.
+[`pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
+loads the workflow from the default branch. The pinned script uses only `checks: read`
+and never checks out PR code. It queries `pull_request.head.sha` because the event's
+`github.sha` and `github.ref` describe the default branch.
 
-Each push gets a fresh check. If CodeRabbit finishes after a timeout or you request another review
-on the same SHA, rerun `CodeRabbit (PR)` after the review completes.
-The job records the result it observed and does not track later changes to that SHA.
+The job reads the latest `CodeRabbit` run from App `347564` every 30 seconds, up to
+41 reads with a 22-minute job timeout. Only completed `success`, `neutral` and `skipped`
+conclusions pass. An API error, ambiguous result, failed review or timeout fails the job.
 
-**Ruleset rollout.** Merging the workflow leaves the [main ruleset](https://github.com/boxlite-ai/boxlite/rules/11274315) unchanged.
-Verify a ready PR result and a named queue skip, and check that open PR heads have the new job.
-Require `CodeRabbit (PR)` from GitHub Actions before removing the direct `CodeRabbit` requirement.
+GitHub groups runs by workflow, event and PR number. A push or manual draft conversion
+requests cancellation of the previous wait for that PR. Cancellation is asynchronous.
 
-Keep the App installed for PR reviews. To roll back, restore the direct App requirement first,
-then remove the Actions requirement.
+```text
+PR 42 event      GitHub Actions               Wait A      Wait B      Draft job
+Push A       ──▶ start A                      polling
+Push B       ──▶ cancel A and schedule B      stopping    polling
+Manual draft ──▶ cancel B and evaluate job    stopped     stopping    skipped
+```
+
+Automatic draft conversion by the author-review bot can suppress the event.
+Other PRs and merge groups have separate groups. The job cannot cancel the App's review.
+
+Each run records the result it observed. If CodeRabbit finishes after a timeout or you
+request another review on the same SHA, rerun `CodeRabbit (PR)` after the review completes.
+
+**Before considering any rule change**, verify ready PRs, forks, stack entry, cancellation
+and the named merge-group skip after the workflow lands on main.
+[Required status checks](https://docs.github.com/en/rest/repos/rules#update-a-repository-ruleset)
+identify a name and App. Multiple workflows can publish that name through GitHub Actions.
+
+Keep the direct rule unless GitHub can enforce the trusted workflow source.
+Missing or failing CodeRabbit results must still block entry even if another job with
+the same name succeeds.
 
 ### CI sampling in the merge queue
 

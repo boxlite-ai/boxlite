@@ -1,7 +1,8 @@
 name: CodeRabbit admission
 
 on:
-  pull_request:
+  # Use the workflow from main. The PR supplies only metadata for the lookup.
+  pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, stacked]
   merge_group:
@@ -11,17 +12,22 @@ on:
 permissions:
   checks: read
 
+concurrency:
+  # Target events share the base ref. Use the PR number across pushes and draft transitions.
+  group: coderabbit-admission-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
 jobs:
   review:
     # GitHub needs the same named job on the queue SHA. Skipping the job
     # reports that name without allocating a runner or waiting for another review.
     name: CodeRabbit (PR)
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    if: github.event_name == 'pull_request_target' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 22
     steps:
       - name: Check the CodeRabbit App result on the PR head
-        uses: actions/github-script@v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
             const sha = context.payload.pull_request.head.sha

@@ -12,10 +12,16 @@ const source = new URL('../../../.github/workflows/coderabbit.yml', import.meta.
 const workflow: any = load(readFileSync(source, 'utf8'))
 const job = workflow.jobs.review
 
-test('CodeRabbit admission runs on ready PR heads and reports a named skip for merge groups', () => {
-  assert.deepEqual(Object.keys(workflow.on).sort(), ['merge_group', 'pull_request'])
+function evaluate(expression: string, github: object) {
+  const ast = new Parser(new Lexer(expression).lex().tokens, ['github'], []).parse()
+  const ctx = JSON.parse(JSON.stringify({ github }), data.reviver)
+  return new Evaluator(ast, ctx).evaluate().coerceString()
+}
+
+test('CodeRabbit uses the trusted target workflow and skips drafts and merge groups', () => {
+  assert.deepEqual(Object.keys(workflow.on).sort(), ['merge_group', 'pull_request_target'])
   assert.deepEqual(workflow.on.merge_group, { branches: ['main'], types: ['checks_requested'] })
-  const pr = workflow.on.pull_request
+  const pr = workflow.on.pull_request_target
   assert.deepEqual(pr.branches, ['main'])
   assert.equal(pr.paths, undefined)
   assert.equal(pr['paths-ignore'], undefined)
@@ -25,21 +31,47 @@ test('CodeRabbit admission runs on ready PR heads and reports a named skip for m
   assert.equal(job['timeout-minutes'], 22)
   assert.equal(job['continue-on-error'], undefined)
   assert.equal(job.steps.length, 1)
-  assert.equal(job.steps[0].uses, 'actions/github-script@v8')
+  assert.match(job.steps[0].uses, /^actions\/github-script@[0-9a-f]{40}$/)
+  assert.deepEqual(Object.keys(job.steps[0].with), ['script'])
+  assert.doesNotMatch(job.steps[0].with.script, /\$\{\{/)
   assert.equal(job.steps[0]['continue-on-error'], undefined)
   assert.equal(job.steps[0].if, undefined)
 
-  const ast = new Parser(new Lexer(job.if).lex().tokens, ['github'], []).parse()
-  const selected = (event_name: string, event: object) => {
-    const ctx = JSON.parse(JSON.stringify({ github: { event_name, event } }), data.reviver)
-    return new Evaluator(ast, ctx).evaluate().coerceString()
-  }
+  const selected = (event_name: string, event: object) => evaluate(job.if, { event_name, event })
   assert.equal(selected('merge_group', { action: 'checks_requested', merge_group: {} }), 'false')
-  assert.equal(selected('pull_request', { action: 'opened', pull_request: { draft: true } }), 'false')
+  assert.equal(selected('pull_request', { action: 'opened', pull_request: { draft: false } }), 'false')
+  for (const action of ['opened', 'converted_to_draft']) {
+    assert.ok(pr.types.includes(action), action)
+    assert.equal(selected('pull_request_target', { action, pull_request: { draft: true } }), 'false', action)
+  }
   for (const action of ['opened', 'synchronize', 'reopened', 'ready_for_review', 'stacked']) {
     assert.ok(pr.types.includes(action), action)
-    assert.equal(selected('pull_request', { action, pull_request: { draft: false } }), 'true', action)
+    assert.equal(selected('pull_request_target', { action, pull_request: { draft: false } }), 'true', action)
   }
+})
+
+test('a push or manual draft conversion cancels only the same PR wait', () => {
+  const { concurrency } = workflow
+  assert.ok(concurrency, 'a superseded CodeRabbit wait must be cancelled at workflow level')
+  const policy = (event_name: string, event: object) => {
+    const github = { event_name, event, ref: 'refs/heads/main' }
+    const render = (value: string) => value.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_, expr) => evaluate(expr, github))
+    return { group: render(concurrency.group), cancel: render(concurrency['cancel-in-progress']) }
+  }
+  const pr = (number: number, action: string, sha: string) =>
+    policy('pull_request_target', {
+      action,
+      pull_request: { number, draft: action === 'converted_to_draft', head: { sha } },
+    })
+  const queue = (head_sha: string) => policy('merge_group', { action: 'checks_requested', merge_group: { head_sha } })
+  const first = pr(42, 'opened', 'a')
+  assert.equal(first.cancel, 'true')
+  assert.deepEqual(pr(42, 'synchronize', 'b'), first)
+  assert.deepEqual(pr(42, 'converted_to_draft', 'b'), first)
+  assert.notEqual(pr(43, 'opened', 'a').group, first.group)
+  assert.equal(queue('a').cancel, 'false')
+  assert.notEqual(queue('a').group, first.group)
+  assert.notEqual(queue('b').group, queue('a').group)
 })
 
 function review(sha: string, listForRef: (request: any) => unknown, delays: number[] = []): Promise<void> {
@@ -91,6 +123,28 @@ test('waits for the exact App and head, including fork checks without a PR assoc
     assert.equal(responses.length, 0)
     assert.deepEqual(delays, [30_000, 30_000])
   }
+})
+
+test('a same-SHA rerun waits for the latest review and blocks its failure despite earlier success', async () => {
+  const sha = 'd'.repeat(40)
+  const run = { app: { id: 347564 }, name: 'CodeRabbit', head_sha: sha }
+  const results = [
+    { ...run, id: 1, status: 'completed', conclusion: 'success' },
+    { ...run, id: 2, status: 'in_progress', conclusion: null },
+    { ...run, id: 2, status: 'completed', conclusion: 'failure' },
+  ]
+  const listForRef = (request: { ref: string; filter: string }) => {
+    assert.equal(request.ref, sha)
+    assert.equal(request.filter, 'latest')
+    assert.ok(!('status' in request), 'filtering to completed checks can hide a pending rerun')
+    const latest = results.shift()
+    assert.ok(latest, 'unexpected lookup after the failed review')
+    return { data: { total_count: 1, check_runs: [latest] } }
+  }
+  await review(sha, listForRef)
+  const delays: number[] = []
+  await assert.rejects(review(sha, listForRef, delays), /CodeRabbit concluded failure/)
+  assert.deepEqual(delays, [30_000])
 })
 
 test('rejects wrong sources, ambiguous results and non-passing conclusions', async () => {
