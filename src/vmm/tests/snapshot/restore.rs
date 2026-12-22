@@ -1762,6 +1762,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
                 read_only: false,
             }],
             filesystem: None,
+            rebind_fs_roots: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -1849,6 +1850,7 @@ fn kvm_linux_virtio_console_pause_export_resume_and_import() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: None,
+            rebind_fs_roots: false,
             network: None,
             vsock: None,
         },
@@ -1950,6 +1952,7 @@ fn kvm_linux_virtio_net_pause_export_resume_and_import() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: None,
+            rebind_fs_roots: false,
             vsock: None,
             network: Some(crate::NetConfig {
                 path: restored_path,
@@ -2028,6 +2031,7 @@ fn kvm_linux_virtio_net_restore_refuses_the_source_gvproxy_path() {
             crate::RestoreConfig {
                 disks: vec![],
                 filesystem: None,
+                rebind_fs_roots: false,
                 vsock: None,
                 network: Some(network),
             },
@@ -2151,6 +2155,7 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
             crate::RestoreConfig {
                 disks: vec![],
                 filesystem: None,
+                rebind_fs_roots: false,
                 network: None,
                 vsock: Some(vsock.clone()),
             },
@@ -2198,6 +2203,7 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: None,
+            rebind_fs_roots: false,
             network: None,
             vsock: Some(vsock),
         },
@@ -2456,6 +2462,7 @@ fn run_fs_snapshot_e2e() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: Some(restored_filesystem),
+            rebind_fs_roots: false,
             network: None,
             vsock: None,
         },
@@ -2721,6 +2728,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
                 read_only: false,
             }],
             filesystem: None,
+            rebind_fs_roots: false,
         },
         Box::new(restored_log.clone()),
     )

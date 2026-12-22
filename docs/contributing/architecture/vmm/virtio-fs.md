@@ -456,6 +456,20 @@ share names and read-only policy. Share paths supply the saved export roots.
 The builder opens those roots with the boot flags and passes them to
 `Fs::restoring`, which starts without configured exports.
 
+`RestoreConfig.rebind_fs_roots` defaults to `false`. When `true`,
+`AggregateFs::restore` still validates export count, unique names, `read_only`
+flags, directory fds (`S_IFDIR`), and root node presence, while skipping
+`(dev, ino)` and file-handle verification on roots and live children. It skips
+pre-populating `saved.identities` so source-box `(dev, ino, mount_id)` entries
+cannot collide or linger, records each reopened live child's new
+`(dev, ino, mnt_id)` while preserving its guest `st_ino`, and syncs the saved
+`(dev, ino)` of any stale node sharing that live child's `(export_root,
+identity)` so a later save passes `check_nodes`. Missing, `Invalid`, or
+symlink-escape children degrade to `StaleNode` with stale handles. Serialized
+snapshots containing `.` or `..` path components are rejected during
+`state::decode`; `open_beneath` also rejects them as defense in depth when
+`AggregateFs::restore` is called directly, degrading that node to `StaleNode`.
+
 Exports added through `register_fd` are listed as shares with their
 directories; a session whose exports do not match the supplied directories is
 refused.
@@ -494,18 +508,26 @@ A new aggregate is then built beside the old one:
 
 1. Match the supplied directories to all saved exports by count, name and
    read-only flag. Each directory must be usable and its root node present.
-   Verify each root's device, inode and any saved file-system handle.
+   When `rebind_root` is `false`, verify each root's device, inode and any
+   saved file-system handle.
 2. Reopen each non-root node beneath its export in one `openat2` call with
    `O_PATH | O_NOFOLLOW` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, keeping
    the entire walk confined even across concurrent host directory renames.
-   Compare its device and inode. If the snapshot has a file-system handle,
+   `open_beneath` also rejects empty, `/`, NUL, `.` and `..` components as
+   defense in depth for direct callers (`state::decode` rejects `.` and `..` in
+   serialized snapshots before restore begins). When `rebind_root` is `false`,
+   compare its device and inode; if the snapshot has a file-system handle,
    obtain it again and compare it without the mount ID. Device and inode alone
-   cannot detect a reused inode number. An `Invalid` location, reopen failure,
-   identity mismatch, unavailable saved handle or backend registration failure
-   makes just this node stale. Keep its number, identity and lookup count, omit
-   it from `local_ids`, and log one warning naming the node and the reason.
-   For live nodes, record the reopened object's actual `(dev, ino, mnt_id)` in
-   both the backend and aggregate identity maps.
+   cannot detect a reused inode number. When `rebind_root` is `true`, skip
+   pre-populating `saved.identities`, accept the reopened object's new
+   `(dev, ino, mnt_id)` without comparing against the saved key or file handle,
+   and align the `(dev, ino)` of any stale node sharing that live node's
+   `(export_root, identity)` regardless of node order. An `Invalid` location,
+   reopen failure, identity mismatch, unavailable saved handle or backend
+   registration failure makes just this node stale. Keep its number, identity
+   and lookup count, omit it from `local_ids`, and log one warning naming the
+   node and the reason. For live nodes, record the reopened object's actual
+   `(dev, ino, mnt_id)` in both the backend and aggregate identity maps.
 3. Reopen handles with their saved access mode and `O_APPEND`, stripping
    `O_CREAT`, `O_EXCL` and `O_TRUNC`. A handle on a stale node, a writable
    handle on a read-only export, or one that cannot reopen on a live node stays
