@@ -35,6 +35,7 @@ native = ["dep:boxlite-vmm"]                                 # BoxLite's own VMM
 rest = ["dep:hyper-rustls", "dep:reqwest", "dep:rustls", "tokio-tungstenite/connect", "tokio-tungstenite/rustls-tls-webpki-roots"]  # REST API client backend
 embedded-runtime = []                                        # Embed runtime binaries via include_bytes!
 test-support = []                                            # Expose internal constructors for cross-crate tests
+runner-internal = []                                         # Private Runner bridge in boxlite-c
 
 [dependencies]
 boxlite-shared.workspace = true

@@ -778,7 +778,7 @@ impl RuntimeImpl {
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
         let (litebox, _created) = self
-            .create_inner(options, name, false, |_| std::future::ready(()))
+            .create_inner(options, name, false, None, |_| std::future::ready(()))
             .await?;
         Ok(litebox)
     }
@@ -795,7 +795,7 @@ impl RuntimeImpl {
         Fut: std::future::Future<Output = ()>,
     {
         let (litebox, _created) = self
-            .create_inner(options, name, false, post_persist)
+            .create_inner(options, name, false, None, post_persist)
             .await?;
         Ok(litebox)
     }
@@ -813,7 +813,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
-        self.create_inner(options, name, true, |_| std::future::ready(()))
+        self.create_inner(options, name, true, None, |_| std::future::ready(()))
             .await
     }
 
@@ -844,6 +844,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
         reuse_existing: bool,
+        restore_key: Option<String>,
         mut post_persist: F,
     ) -> BoxliteResult<(LiteBox, bool)>
     where
@@ -907,6 +908,7 @@ impl RuntimeImpl {
                     &mut state,
                     crate::volumes::VolumeReferenceMode::Selector,
                     None,
+                    restore_key.clone(),
                 )
                 .await
             {
@@ -2138,8 +2140,7 @@ impl RuntimeImpl {
     ///
     /// Caller provides `staging_dir` (already created with disks in place) and
     /// `options` for the box configuration. The staging directory is renamed to
-    /// the canonical `boxes_dir/<box_id>` path. The box is persisted with the
-    /// given `initial_status` (typically `Stopped` for clone/import operations).
+    /// the canonical `boxes_dir/<box_id>` path. Clones and imports start stopped.
     ///
     /// `resolved_image` is what the staged disk was built from, when the caller
     /// knows. It has to be passed in: the new box's first start reuses that
@@ -2151,7 +2152,7 @@ impl RuntimeImpl {
         staging_dir: std::path::PathBuf,
         name: Option<String>,
         options: BoxOptions,
-        initial_status: BoxStatus,
+        restore_key: Option<String>,
         resolved_image: Option<crate::images::ResolvedImage>,
         clone_dependency: Option<CloneDependency>,
     ) -> BoxliteResult<LiteBox> {
@@ -2185,7 +2186,7 @@ impl RuntimeImpl {
         };
 
         let mut state = BoxState::new();
-        state.set_status(initial_status);
+        state.set_status(BoxStatus::Stopped);
         state.resolved_image = resolved_image;
 
         if let Err(e) = self
@@ -2194,6 +2195,7 @@ impl RuntimeImpl {
                 &mut state,
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 clone_dependency,
+                restore_key,
             )
             .await
         {
@@ -2215,6 +2217,7 @@ impl RuntimeImpl {
         state: &mut BoxState,
         mode: crate::volumes::VolumeReferenceMode,
         clone_dependency: Option<CloneDependency>,
+        restore_key: Option<String>,
     ) -> BoxliteResult<()> {
         let id = self.lock_manager.allocate()?;
         if let Err(e) = self.disk_lock_manager.allocate_and_retrieve(id) {
@@ -2239,19 +2242,17 @@ impl RuntimeImpl {
         let persist_task = tokio::task::spawn_blocking(move || {
             let _runtime = runtime;
             let _source_admission = source_admission;
-            let result = match base_disk_id {
-                Some(ref id) => store.add_clone_box_with_resolved_volumes(
-                    &mut persisted_config,
-                    &state_for_persist,
-                    mode,
-                    id,
-                ),
-                None => store.add_box_with_resolved_volumes(
-                    &mut persisted_config,
-                    &state_for_persist,
-                    mode,
-                ),
-            };
+            use crate::db::BoxOrigin;
+            let origin = base_disk_id
+                .as_ref()
+                .map(BoxOrigin::Clone)
+                .or_else(|| restore_key.as_deref().map(BoxOrigin::Restore));
+            let result = store.add_box_with_resolved_volumes(
+                &mut persisted_config,
+                &state_for_persist,
+                mode,
+                origin,
+            );
             (persisted_config, result)
         });
         let (persisted_config, persist_result) = match persist_task.await {
@@ -2847,6 +2848,22 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         let options =
             sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
         self.0.create(options, name).await
+    }
+
+    #[cfg(feature = "runner-internal")]
+    async fn create_for_runner(
+        &self,
+        options: crate::CreateBoxOptions,
+        name: Option<String>,
+        key: String,
+    ) -> BoxliteResult<LiteBox> {
+        let options =
+            sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
+        let (bx, _) = self
+            .0
+            .create_inner(options, name, false, Some(key), |_| std::future::ready(()))
+            .await?;
+        Ok(bx)
     }
 
     async fn get_or_create(
@@ -4976,6 +4993,7 @@ mod tests {
                 },
                 Some("test-box".into()),
                 false,
+                None,
                 |_| std::future::ready(()),
             )
             .await;
@@ -5058,6 +5076,7 @@ mod tests {
                 &mut state_a,
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -5127,6 +5146,7 @@ mod tests {
                 &mut state,
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -5160,6 +5180,7 @@ mod tests {
                 &mut config_a,
                 &mut state_a,
                 crate::volumes::VolumeReferenceMode::CanonicalId,
+                None,
                 None,
             )
             .await

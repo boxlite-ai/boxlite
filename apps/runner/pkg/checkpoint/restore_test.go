@@ -17,6 +17,11 @@ import (
 	"github.com/google/uuid"
 )
 
+type recoveryCandidate struct {
+	*NativeBox
+	key string
+}
+
 type recoveryNative struct {
 	mu            sync.Mutex
 	current       *NativeBox
@@ -25,7 +30,7 @@ type recoveryNative struct {
 	importState   string
 	removes       int
 	imports       int
-	candidates    map[string]*NativeBox
+	candidates    map[string]*recoveryCandidate
 	operations    Operations
 	target        string
 	entered       chan struct{}
@@ -35,7 +40,7 @@ type recoveryNative struct {
 	env           map[string]string
 }
 
-func (n *recoveryNative) Lookup(_ context.Context, target string) (*NativeBox, error) {
+func (n *recoveryNative) Lookup(_ context.Context, target, key string) (*NativeBox, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	id, err := n.operations.Resolve(target)
@@ -44,7 +49,10 @@ func (n *recoveryNative) Lookup(_ context.Context, target string) (*NativeBox, e
 	}
 	for name, candidate := range n.candidates {
 		if id == name || id == candidate.ID {
-			copy := *candidate
+			if key != "" && (id != name || key != candidate.key) {
+				return nil, fmt.Errorf("cannot verify checkpoint candidate %s for this restore", candidate.ID)
+			}
+			copy := *candidate.NativeBox
 			return &copy, nil
 		}
 	}
@@ -71,7 +79,7 @@ func (n *recoveryNative) Remove(_ context.Context, id string) error {
 		if candidate.ID == id {
 			delete(n.candidates, name)
 		} else if candidate.ID == published {
-			n.current = candidate
+			n.current = candidate.NativeBox
 		}
 	}
 	return nil
@@ -105,7 +113,7 @@ func (n *recoveryNative) Import(ctx context.Context, source *DownloadedArchive, 
 		state = "stopped"
 	}
 	candidate := &NativeBox{ID: uuid.NewString(), State: state}
-	n.candidates[name] = candidate
+	n.candidates[name] = &recoveryCandidate{NativeBox: candidate, key: source.RestoreKey}
 	if n.current == nil {
 		n.current = candidate
 	}
@@ -115,7 +123,7 @@ func (n *recoveryNative) Import(ctx context.Context, source *DownloadedArchive, 
 func recoveryHarness(t *testing.T) (Restorer, RestoreRequest, *recoveryNative, *downloadStore) {
 	t.Helper()
 	artifacts, artifact, store := uploaded(t)
-	native := &recoveryNative{current: &NativeBox{ID: uuid.NewString(), State: "stopped"}, candidates: make(map[string]*NativeBox)}
+	native := &recoveryNative{current: &NativeBox{ID: uuid.NewString(), State: "stopped"}, candidates: make(map[string]*recoveryCandidate)}
 	target := uuid.NewString()
 	request := RestoreRequest{
 		OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover", Archive: artifact,
@@ -353,7 +361,7 @@ func TestCheckpointRestoreRetainsLateNativeSuccessAfterCallerCancellation(t *tes
 	if err != nil || record == nil || record.Stage != "accepted" {
 		t.Fatalf("late native completion was not recorded: %#v %v", record, err)
 	}
-	current, err := native.Lookup(context.Background(), request.Target)
+	current, err := native.Lookup(context.Background(), request.Target, "")
 	if err != nil || current == nil || current.ID != record.AcceptedID {
 		t.Fatalf("accepted child did not survive cancellation: %#v %v", current, err)
 	}
@@ -379,7 +387,7 @@ func TestCheckpointRestoreResumesPredecessorCleanupWithoutImportingAgain(t *test
 	if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil {
 		t.Fatal("cleanup failure was hidden")
 	}
-	published, err := native.Lookup(t.Context(), request.Target)
+	published, err := native.Lookup(t.Context(), request.Target, "")
 	if err != nil || published == nil || published.ID == predecessor || native.current.ID != predecessor {
 		t.Fatalf("candidate was not published before cleanup: %#v %v", published, err)
 	}
@@ -500,5 +508,40 @@ func TestCheckpointRestoreCreateAndInputBoundaries(t *testing.T) {
 				t.Fatalf("invalid replacement had an effect: %#v %v", result, err)
 			}
 		})
+	}
+}
+
+func TestCheckpointRejectsCandidateFromAnotherSequence(t *testing.T) {
+	r, request, native, store := recoveryHarness(t)
+	original := native.current
+	native.importErr, native.commitThenErr = errors.New("native reply lost"), true
+	if _, err := r.Restore(t.Context(), request, uuid.NewString()); !errors.Is(err, native.importErr) {
+		t.Fatalf("expected interrupted import: %v", err)
+	}
+	// The same native store is visible after the Runner loses its journal.
+	r.Operations = Operations{Root: filepath.Join(t.TempDir(), "operations")}
+	native.operations = r.Operations
+	request.Sequence++
+	if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil || !strings.Contains(err.Error(), "cannot verify checkpoint candidate") {
+		t.Fatalf("expected a restore key conflict, got %v", err)
+	}
+	if native.current != original || native.removes != 0 || native.imports != 1 || store.calls.Load() != 1 {
+		t.Fatal("retry changed the predecessor or repeated the transfer")
+	}
+}
+
+func TestCheckpointRejectsCandidateBeforeImport(t *testing.T) {
+	r, request, native, store := recoveryHarness(t)
+	original := native.current
+	native.candidates[request.CandidateName()] = &recoveryCandidate{
+		NativeBox: &NativeBox{ID: uuid.NewString(), State: "stopped"},
+		key:       request.RestoreKey(),
+	}
+	_, err := r.Restore(t.Context(), request, uuid.NewString())
+	if err == nil || !strings.Contains(err.Error(), "before import") {
+		t.Fatalf("accepted a candidate without a recorded import: %v", err)
+	}
+	if native.current != original || native.removes != 0 || native.imports != 0 || store.calls.Load() != 0 {
+		t.Fatal("unexpected transfer or replacement on candidate conflict")
 	}
 }

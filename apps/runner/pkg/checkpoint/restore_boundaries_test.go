@@ -21,11 +21,11 @@ type restoreBoundaryBackend struct {
 	afterImport func() error
 }
 
-func (n restoreBoundaryBackend) Lookup(ctx context.Context, target string) (*NativeBox, error) {
+func (n restoreBoundaryBackend) Lookup(ctx context.Context, target, key string) (*NativeBox, error) {
 	if n.lookupErr != nil {
 		return nil, n.lookupErr
 	}
-	return n.recoveryNative.Lookup(ctx, target)
+	return n.recoveryNative.Lookup(ctx, target, key)
 }
 
 func (n restoreBoundaryBackend) Remove(ctx context.Context, id string) error {
