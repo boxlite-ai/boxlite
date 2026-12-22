@@ -3,6 +3,7 @@
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
+import { useLayoutEffect, useRef } from 'react'
 import { generatePath } from 'react-router-dom'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { RoutePath } from '@/enums/RoutePath'
@@ -74,6 +75,7 @@ export function BoxTable({
   boxIsLoading,
   boxStateIsTransitioning,
   isPageFetching = false,
+  isPageLocked = isPageFetching,
   handleStart,
   handleStop,
   handleDelete,
@@ -97,10 +99,26 @@ export function BoxTable({
   const writePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const deletePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_BOXES)
 
+  // Chromium can blur a disabled control during the DOM update, before layout effects run.
+  const focusedControl = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    if (isPageLocked) {
+      if (!focusedControl.current) return
+      // Moving to search and then blurring it also leaves the body active.
+      const cancelRestore = (event: FocusEvent) => {
+        if (event.target !== document.body) focusedControl.current = null
+      }
+      document.addEventListener('focusin', cancelRestore, true)
+      return () => document.removeEventListener('focusin', cancelRestore, true)
+    }
+    const target = focusedControl.current
+    focusedControl.current = null
+    if (target?.isConnected && document.activeElement === document.body) target.focus({ preventScroll: true })
+  }, [isPageLocked])
+
   const hasFilter = Boolean(filters.idOrName || filters.states?.length)
   const pageIndex = pagination.pageIndex
   const pageSize = pagination.pageSize
-  const isPagingLocked = isPageFetching
   const shownFirstItem = totalItems === 0 || data.length === 0 ? 0 : Math.min(pageIndex * pageSize + 1, totalItems)
   const shownLastItem =
     totalItems === 0 || data.length === 0 ? 0 : Math.min(pageIndex * pageSize + data.length, totalItems)
@@ -188,7 +206,7 @@ export function BoxTable({
         )}
         {(canStop || canCheckpoint || deletePermitted) && (
           <DropdownMenu>
-            <DropdownMenuTrigger asChild>
+            <DropdownMenuTrigger asChild disabled={isPageLocked}>
               <AsciiButton
                 variant="quiet"
                 size="icon"
@@ -202,20 +220,20 @@ export function BoxTable({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-[12rem]">
               {canStop && (
-                <DropdownMenuItem onClick={() => handleStop(box.id)}>
+                <DropdownMenuItem disabled={isPageLocked} onSelect={() => handleStop(box.id)}>
                   <Square className="size-4" /> Stop
                 </DropdownMenuItem>
               )}
               {canCheckpoint && (
-                <DropdownMenuItem onClick={() => onCreateCheckpoint?.(box)}>
+                <DropdownMenuItem disabled={isPageLocked} onSelect={() => onCreateCheckpoint?.(box)}>
                   <Plus className="size-4" /> Checkpoint
                 </DropdownMenuItem>
               )}
               {deletePermitted && (
                 <DropdownMenuItem
                   className="cursor-pointer text-destructive focus:text-destructive"
-                  disabled={!!boxIsLoading[box.id]}
-                  onClick={() => handleDelete(box.id)}
+                  disabled={isPageLocked || !!boxIsLoading[box.id]}
+                  onSelect={() => handleDelete(box.id)}
                 >
                   <Trash2 className="size-4" />
                   Delete
@@ -257,13 +275,16 @@ export function BoxTable({
   const detailLink = (box: Box) =>
     generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
   return (
-    <div className="box-collection">
-      <div
-        className="box-scroll"
-        inert={isPageFetching || undefined}
-        hidden={view !== 'list'}
-        aria-busy={isPageFetching}
-      >
+    <div
+      className="box-collection"
+      onFocusCapture={({ target }) => {
+        if (!isPageLocked) focusedControl.current = target
+      }}
+      onBlurCapture={() => {
+        if (!isPageLocked) focusedControl.current = null
+      }}
+    >
+      <div className="box-scroll" inert={isPageLocked || undefined} hidden={view !== 'list'} aria-busy={isPageFetching}>
         {!data.length ? (
           emptyState
         ) : (
@@ -341,7 +362,7 @@ export function BoxTable({
         )}
       </div>
       <div
-        inert={isPageFetching || undefined}
+        inert={isPageLocked || undefined}
         hidden={view !== 'cards'}
         className="box-scroll box-grid"
         role="region"
@@ -398,7 +419,7 @@ export function BoxTable({
           pageSize={pageSize}
           pageCount={pageCount}
           totalItems={totalItems}
-          isPagingLocked={isPagingLocked}
+          isPagingLocked={isPageLocked}
           isPageFetching={isPageFetching}
           itemRangeLabel={itemRangeLabel}
           onPaginationChange={onPaginationChange}

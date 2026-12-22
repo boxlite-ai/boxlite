@@ -9,6 +9,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ConsoleNavigation } from './ConsoleNavigation'
+import { BoxFiltersControl } from './BoxTable/BoxFiltersControl'
 
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
 vi.mock('@/hooks/queries/billingQueries', () => ({
@@ -298,6 +299,51 @@ describe('ConsoleNavigation primary navigation', () => {
     })
     await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
     expect(document.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('respects the saved slash shortcut and lets the user turn it on and off', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    localStorage.setItem('boxlite-box-search-shortcut', 'false')
+    root = createRoot(host)
+    act(() => {
+      root?.render(
+        <MemoryRouter initialEntries={['/dashboard/boxes']}>
+          <ConsoleNavigation isBannerVisible={false}>
+            <BoxFiltersControl filters={{}} onChange={vi.fn()} count={0} />
+          </ConsoleNavigation>
+        </MemoryRouter>,
+      )
+    })
+    const input = required(document.querySelector<HTMLInputElement>('.box-tools input'))
+    Object.defineProperty(input, 'offsetWidth', { value: 120 })
+    const select = vi.spyOn(input, 'select')
+    function pressSlash(target: HTMLElement) {
+      const event = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true })
+      target.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    async function toggle() {
+      const trigger = required(document.querySelector('button[aria-label^="Open profile menu"]'))
+      await act(async () => {
+        trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      })
+      const shortcut = required(document.querySelector<HTMLElement>('[role="menuitemcheckbox"]'))
+      expect(shortcut.textContent).toContain('Use / to search Boxes')
+      await act(async () => shortcut.click())
+      expect(document.querySelector('[role="menu"]')).toBeNull()
+      await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
+    }
+    expect(pressSlash(document.body)).toBe(false)
+    expect(select).not.toHaveBeenCalled()
+    await toggle()
+    expect(localStorage.getItem('boxlite-box-search-shortcut')).toBe('true')
+    expect(pressSlash(input)).toBe(false)
+    expect(pressSlash(document.body)).toBe(true)
+    expect(select).toHaveBeenCalledOnce()
+    await toggle()
+    expect(pressSlash(document.body)).toBe(false)
+    expect(localStorage.getItem('boxlite-box-search-shortcut')).toBe('false')
   })
 
   it('omits the personal invitations entry from the profile menu', async () => {

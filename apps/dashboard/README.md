@@ -15,6 +15,7 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Goal | Action |
 | --- | --- |
 | Find a Box | Press `/` and enter a name prefix or an exact UUID |
+| Turn off the shortcut | Uncheck **Use / to search Boxes** in the profile menu. This browser remembers your choice |
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
 | Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
@@ -26,8 +27,31 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Open **Quickstart** in the profile menu |
 
-Changing layouts preserves the search, page and selected Box. Filters return to page one.
-The panel follows its Box through reordering and closes when the Box leaves the results.
+Copy the URL to share your view with a teammate in the same organization.
+The link includes the search text, statuses, sort, page, page size and layout.
+It opens the overview without starting a shell.
+
+The initial desktop selection stays local until you choose a Box or change the list.
+The `box` parameter identifies the shared selection.
+
+Back retraces selections and list changes. Typing updates the current history entry.
+
+Changing the filters returns to page one. Removing the last status keeps any active search.
+Clear both search and status to see new Boxes automatically on the first page with the default sort when a creation event arrives.
+
+The panel follows its Box through reordering.
+If a successful response omits the selected Box, the panel closes and lost keyboard focus returns to search.
+
+If Back restores a Box missing from a cached page, the dashboard checks the server once before clearing the selection.
+An offline retry keeps the selection until the request finishes.
+While results are pending or a request has failed, the list and panel actions stay disabled, including **Delete** in an open confirmation dialog.
+
+An open actions menu and the current terminal stay open during a refresh.
+If a refresh interrupts keyboard focus, it returns to the same control when available.
+Moving focus elsewhere cancels that return, even if you then leave the new control.
+
+If loading the list or looking up an exact UUID fails, choose **Retry** above the list and panel.
+A missing UUID still shows any Boxes whose names start with the search text.
 
 | Data | Availability |
 | --- | --- |
@@ -40,7 +64,7 @@ The panel follows its Box through reordering and closes when the Box leaves the 
 Leaving the terminal closes its shell session. Expanding and restoring the panel preserve it.
 Use the terminal link’s browser menu to open a dedicated terminal in a separate tab.
 
-A fresh organization count of zero opens Quickstart. A failed list request offers Retry and keeps search available.
+A fresh organization count of zero opens Quickstart.
 Paging appears for multiple pages and stays available when you choose a custom page size.
 
 Compare the [original inventory](review-assets/box-filters/before.png) with [cards](review-assets/box-filters/after.png), [list](review-assets/box-filters/list.png), [dark](review-assets/box-filters/dark.png) and [mobile](review-assets/box-filters/mobile.png) using synthetic data.
@@ -53,7 +77,7 @@ Run `make test:apps:dashboard:quality` from the repository root. Keep loopback p
 Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
 The production build uses a separate directory and excludes the mock worker.
 
-Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters and automated accessibility.
+Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters, reload, Back and automated accessibility.
 It also checks Box selection, audit history, terminal sizing and returning to the list.
 
 At 360px tall, Playwright checks scrolling, reopening after reload and resizing across 1024px.
@@ -1924,7 +1948,8 @@ having distinct memberships and resources before production rollout.
 ## Signing out and switching accounts
 
 During session restoration, the public frame shows the brand and the Boxes title on a direct inventory visit.
-Account details, organization names and page controls wait for access checks.
+On narrow screens, the static **Name or ID** and **Filter** labels occupy the same space as the search controls.
+Search terms, account details, organization names and interactive controls wait for access checks.
 
 Hosted sign-in, registration checks, sign-out and account switching use the same delayed status.
 After five seconds in an entry wait, **Contact support** becomes available. Returning through the browser's back/forward cache restores manual entry.

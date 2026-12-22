@@ -40,6 +40,15 @@ it('shows only the public Boxes frame before admission and defers help', () => {
   expect(document.querySelector('a')?.textContent).toBe('Contact support')
 })
 
+it('paints the mobile search and filter labels without exposing controls or private values', () => {
+  enter('/dashboard/boxes?q=private-name&box=private-id')
+  const toolbar = document.querySelector('.box-toolbar[aria-hidden="true"]')
+  expect(toolbar?.querySelector('.resource-filter')?.textContent).toBe('Name or ID')
+  expect(toolbar?.querySelector('.box-filter-toggle')?.textContent).toBe('Filter')
+  expect(document.body.textContent).not.toMatch(/private-name|private-id/)
+  expect(document.querySelector('input, button, a, [tabindex]')).toBeNull()
+})
+
 it.each(['/logout', '/dashboard/boxes?onboarding=1', '/dashboard/boxes/private-identifier'])(
   'does not guess a Boxes title or expose a resource name for %s',
   (path) => {
