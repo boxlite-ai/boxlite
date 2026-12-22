@@ -23,3 +23,16 @@ uuid.workspace = true
 url.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+cp-api.workspace = true
+cp-audit.workspace = true
+cp-common.workspace = true
+cp-http.workspace = true
+cp-pubsub.workspace = true
+cp-runner.workspace = true
+cp-storage.workspace = true
+bytes.workspace = true
+futures.workspace = true
+prost.workspace = true
+tempfile.workspace = true
