@@ -8,7 +8,8 @@ import { JwtStrategy } from '../auth/jwt.strategy'
 import { useApiBodyParsers } from '../mcp/mcp-body'
 import { TypedConfigService } from '../config/typed-config.service'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
-import { PostHogRelayController, posthogUpstream, relayBodyLimitBytes } from './posthog-relay.controller'
+import { PostHogRelayController, relayBodyLimitBytes } from './posthog-relay.controller'
+import { posthogUpstream } from './posthog-upstream'
 
 describe('PostHog relay', () => {
   const org = 'a98b01ab-0a84-4b06-955a-2cfacf733f09'
@@ -146,9 +147,11 @@ describe('PostHog relay', () => {
     )
     expect(res.status).toBe(200)
     await post(`${org}/posthog/flags/?v=2&only_evaluate_survey_feature_flags=true&compression=evil`, '{}')
+    await post(`${org}/posthog/flags/?v=4&ip=1`, '{}')
     expect(received.map((r) => r.url)).toEqual([
       '/e/?ip=0&compression=gzip-js',
       '/flags/?ip=0&v=2&only_evaluate_survey_feature_flags=true',
+      '/flags/?ip=0&v=4',
     ])
   })
 

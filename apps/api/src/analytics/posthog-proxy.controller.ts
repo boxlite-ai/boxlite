@@ -3,14 +3,8 @@ import { Controller, Get, NotFoundException, Param, Post, Req, Res } from '@nest
 import { ApiExcludeController } from '@nestjs/swagger'
 import type { Request, Response } from 'express'
 import { TypedConfigService } from '../config/typed-config.service'
-import {
-  forward,
-  passRetryAfter,
-  posthogUpstream,
-  query,
-  relayBodyLimitBytes,
-  relayTimeoutMs,
-} from './posthog-relay.controller'
+import { forward, passRetryAfter, query, relayBodyLimitBytes, relayTimeoutMs } from './posthog-relay.controller'
+import { posthogUpstream } from './posthog-upstream'
 
 const capturePaths = ['e', 'i/v0/e', 'batch'] as const
 

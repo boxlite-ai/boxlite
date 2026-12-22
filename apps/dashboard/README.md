@@ -297,6 +297,10 @@ For identity, `before_send` passes only `$identify`, `$create_alias` and `$group
 
 Requests go through the first-party `/ingest` on the Console's own origin (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
 
+When upgrading posthog-js, check that both proxies preserve the SDK's `/flags/?v=4` requests.
+The [delivery test](src/lib/tests/posthog-delivery.test.tsx) intercepts real SDK requests for identity, redacted errors and opt-out.
+It checks that only the organization relay receives the member's bearer token.
+
 The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
 Console analytics sends up to two requests at once and holds up to 16 additional events in memory during rapid interaction. Each queued event keeps its original page and occurrence time. A full queue drops new events. A consent change, an account or organization switch, or leaving the Console clears unsent events.

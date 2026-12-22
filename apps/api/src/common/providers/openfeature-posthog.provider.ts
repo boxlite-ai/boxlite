@@ -115,13 +115,13 @@ export class OpenFeaturePostHogProvider implements Provider {
 
     try {
       const flagContext = this.buildFlagContext(context)
-      const payload = await this.client.getFeatureFlagPayload(flagKey, targetingKey, undefined, {
+      const result = await this.client.getFeatureFlagResult(flagKey, targetingKey, {
         onlyEvaluateLocally: this.evaluateLocally,
         sendFeatureFlagEvents: false,
         ...flagContext,
       })
 
-      if (payload === undefined) {
+      if (result === undefined) {
         return {
           value: defaultValue,
           reason: StandardResolutionReasons.DEFAULT,
@@ -130,7 +130,7 @@ export class OpenFeaturePostHogProvider implements Provider {
       }
 
       return {
-        value: payload as T,
+        value: (result.payload ?? null) as T,
         reason: StandardResolutionReasons.TARGETING_MATCH,
       }
     } catch (error) {
@@ -171,13 +171,13 @@ export class OpenFeaturePostHogProvider implements Provider {
 
     try {
       const flagContext = this.buildFlagContext(context)
-      const flagValue = await this.client.getFeatureFlag(flagKey, targetingKey, {
+      const result = await this.client.getFeatureFlagResult(flagKey, targetingKey, {
         onlyEvaluateLocally: this.evaluateLocally,
         sendFeatureFlagEvents: false,
         ...flagContext,
       })
 
-      if (flagValue === undefined) {
+      if (result === undefined) {
         return {
           value: defaultValue,
           reason: StandardResolutionReasons.DEFAULT,
@@ -185,6 +185,7 @@ export class OpenFeaturePostHogProvider implements Provider {
         }
       }
 
+      const flagValue = result.enabled ? (result.variant ?? true) : false
       this.config.reportExposure?.(flagKey, flagValue, targetingKey, flagContext.groups?.organization)
       return {
         value: flagValue,
