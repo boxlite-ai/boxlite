@@ -29,12 +29,21 @@ pub(crate) fn drive(
         .and_then(|mut state| {
             state.vcpus.sort_unstable_by_key(|record| record.id);
             let count = state.vcpus.len() as u32;
-            state.encode().map(|machine| (count, machine))
+            state
+                .encode()
+                .map(|machine| (count, machine, state.hotplug))
         })
-        .and_then(|(count, machine)| {
+        .and_then(|(count, machine, hotplug)| {
             let mut state_file = image::create_new_file(&request.state_path)?;
             let mut memory_file = image::create_new_file(&request.memory_path)?;
-            image::write_to(&mut state_file, &mut memory_file, count, &machine, ram)
+            image::write_to(
+                &mut state_file,
+                &mut memory_file,
+                count,
+                &machine,
+                ram,
+                hotplug.as_ref(),
+            )
         });
     let _ = request.reply.send(lifecycle.finish_export(result));
 }
