@@ -57,14 +57,9 @@ async fn lock_files_live_in_memory_and_are_rebuilt_once_the_directory_is_cleared
     drop(bx);
     drop(runtime);
 
-    // Releasing the runtime removes its in-memory directory; a tmpfs is empty
-    // after a reboot in the same way. Recovery rebuilds both lock sets from
+    // A tmpfs is empty after a reboot. Recovery rebuilds both lock sets from
     // the database under the persisted IDs.
-    let _ = std::fs::remove_dir_all(&locks_dir);
-    assert!(
-        !locks_dir.exists(),
-        "released runtime leaves no lock directory"
-    );
+    std::fs::remove_dir_all(&locks_dir).unwrap();
     let recovered = RuntimeImpl::new_for_test(options(home.path())).unwrap();
     assert_eq!(lock_id_of(&recovered, &box_id), lock_id);
     assert_pair_on_disk(&recovered, lock_id);

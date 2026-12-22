@@ -3471,9 +3471,6 @@ impl Drop for RuntimeImpl {
         // PendingRollbackGuard.
         self.shutdown_sync_inner(false);
         self.watchers.runtime_dropped.cancel();
-        // Still holding the runtime lock, so no other runtime of this home is
-        // alive: the in-memory lock directory of this home can go with us.
-        TmpFileLockManager::remove_tmpfs_locks_dir(self.layout.home_dir());
     }
 }
 

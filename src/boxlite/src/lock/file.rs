@@ -474,18 +474,6 @@ impl TmpFileLockManager {
             .into_iter()
             .find_map(|root| locks_dir_under(home_dir, &root))
     }
-
-    /// Remove the in-memory directory of `home_dir` once no runtime uses it.
-    pub(crate) fn remove_tmpfs_locks_dir(home_dir: &Path) {
-        // `locks` is `<root>/boxlite-<uid>/<home digest>/locks`; the digest
-        // directory is this home's alone.
-        if let Some(locks) = Self::tmpfs_locks_dir(home_dir)
-            && let Some(home_dir) = locks.parent()
-            && let Err(e) = fs::remove_dir_all(home_dir)
-        {
-            tracing::debug!(dir = %home_dir.display(), error = %e, "tmpfs lock directory left behind");
-        }
-    }
 }
 
 /// Candidate tmpfs roots, most private first. Each is used only when `statfs`
