@@ -52,6 +52,46 @@ The C SDK and Runner workflows each load CI configuration and validate the build
 
 The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous pulls from hosts. First boot and in-place upgrade verify the OCI manifest against the release tag, source commit and archive digest before extracting the binary. Dev and prod receive those pins from the candidate. A version-only manual rollout reads the same pins from the published `release-candidate.json`.
 
+### Check release versions before merge
+
+Compare the PR title suffix with the [release fields](../../../docs/contributing/development/building.md#release-version-alignment).
+For example, `chore(release): bump version to 0.17.4` requires the following values.
+
+| File | Check | Example |
+| --- | --- | --- |
+| `Cargo.toml` | `workspace.package.version` and each local `workspace.dependencies` version | `0.17.4` |
+| `Cargo.lock` | Local packages inheriting the workspace version, selected by name | `0.17.4` |
+| `sdks/python/pyproject.toml` | `project.version` | `0.17.4` |
+| `sdks/node/package.json` | `version` of `@boxlite-ai/boxlite` | `0.17.4` |
+| `sdks/node/package-lock.json` | Top-level `version` and `packages[""].version` | `0.17.4` |
+| `package.json` | `dependencies["@boxlite-ai/boxlite"]`, keeping the caret | `^0.17.4` |
+
+Leave registry packages and the independently versioned `boxlite-test-utils` and `boxlite-e2e-rust` unchanged.
+
+### Preview an API-only production rollout on GCP
+
+The [full release](../../../.github/workflows/mbuild-release.yml) requests `api+runner`.
+For an API-only rollout, decline that production request and wait for the stage lock to clear.
+Use the [manual workflow](../../../.github/workflows/mdeploy-all.yml) once the stable release and its `release-candidate.json` are public.
+
+For example, after publication of `v0.17.4`, request this preview from the repository root.
+
+```sh
+gh workflow run mdeploy-all.yml --ref main -f stage=prod -f ref=v0.17.4 \
+  -f components=api -f apply=false -f confirm=true
+```
+
+1. Open `preview prod · v0.17.4 · api` on `main`. In **Review deployments**, check that the environment is `prod`.
+   Approval can write the [stage configuration](#prepare-the-environment-for-preview-or-apply) and import images.
+2. Verify the [plan](deployment.md#deploy-through-github-actions) targets only the API, App Worker and required secret access.
+   Stop if it includes Runner changes.
+3. Check the [Console analytics rollout prerequisites](../../api/README.md#rollout-and-rollback).
+   The API runs pending migrations at startup and [serves the Console from the same image](../../api/Dockerfile).
+   Hold the rollout until you can pause preference writes and error forwarding and verify the upgraded API before activating the Console.
+
+An apply requires a separate run with `apply=true` and a separate approval for `deploy prod · v0.17.4 · api`.
+Recheck the release digest, workflow commit and prepared configuration against the preview.
+
 ### Prepare the environment for preview or apply
 
 Both entry points prepare the selected GitHub Environment while holding the stage lock. A preview can write the approved mstage configuration. Confirm a protected stage before requesting preview or apply.
