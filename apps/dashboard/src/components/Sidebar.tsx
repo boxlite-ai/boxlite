@@ -54,7 +54,7 @@ import {
   AlertDialogCancel,
   AlertDialogAction,
 } from '@/components/ui/alert-dialog'
-import { Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, matchPath, useLocation } from 'react-router-dom'
 
@@ -178,6 +178,7 @@ function ThemeMenuItems({ theme, setTheme }: { theme: Theme; setTheme: (theme: T
 }
 
 const NAVIGATION_EXPANDED_KEY = 'boxlite-navigation-expanded'
+const NAVIGATION_WIDTH = { compact: 'w-[64px]', expanded: 'w-[224px]' }
 const CURRENT_NAV_ITEM_CLASS = 'bg-sidebar-accent font-medium text-sidebar-accent-foreground hover:bg-sidebar-accent'
 
 /** Storage may be unavailable; the navigation still defaults to a usable compact rail. */
@@ -389,7 +390,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       <span className="inline-flex size-[18px] shrink-0 items-center justify-center">
         <NavigationIcon name={item.icon} selected={isActive(item.path)} className="size-4" />
       </span>
-      <span className="truncate">{item.label}</span>
+      <span className="truncate" data-replay-label={item.label}>
+        {item.label}
+      </span>
     </Link>
   ))
   const managementButton = (
@@ -414,7 +417,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       <NavigationIcon name="management" selected={managementActive && !(showLabels && managementOpen)} />
       {showLabels && (
         <>
-          <span>Management</span>
+          <span data-replay-label="Management">Management</span>
           <ChevronDown
             className={cn('ml-auto size-3.5 shrink-0', !managementOpen && '-rotate-90')}
             aria-hidden="true"
@@ -493,15 +496,17 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
       </AlertDialog>
       <aside
         aria-label="Feature navigation"
-        style={{ '--navigation-width': expanded ? '224px' : '64px' } as CSSProperties}
-        className="sticky top-[var(--app-banner-height,0px)] z-[45] hidden h-[calc(100svh_-_var(--app-banner-height,0px))] w-[var(--navigation-width)] shrink-0 font-sans text-body md:block"
+        className={cn(
+          'sticky top-[var(--app-banner-height,0px)] z-[45] hidden h-[calc(100svh_-_var(--app-banner-height,0px))] shrink-0 font-sans text-body md:block',
+          expanded ? NAVIGATION_WIDTH.expanded : NAVIGATION_WIDTH.compact,
+        )}
       >
         <div
           ref={panelRef}
           data-state={expanded ? 'expanded' : peeking ? 'preview' : 'compact'}
-          style={{ width: showLabels ? '224px' : '64px' }}
           className={cn(
             'absolute inset-y-0 left-0 flex flex-col items-center border-r border-sidebar-border bg-sidebar pb-3',
+            showLabels ? NAVIGATION_WIDTH.expanded : NAVIGATION_WIDTH.compact,
             peeking && !expanded && 'shadow-[8px_0_24px_-12px_rgba(0,0,0,0.3)] bg-popover',
           )}
           onPointerEnter={() => {
@@ -652,7 +657,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                                     className="size-4"
                                   />
                                 </span>
-                                <span className="truncate">{child.label}</span>
+                                <span className="truncate" data-replay-label={child.label}>
+                                  {child.label}
+                                </span>
                               </Link>
                             ))}
                           </nav>
@@ -689,7 +696,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                               )}
                             >
                               <NavigationIcon name={item.icon} selected={selected} />
-                              <span className={showLabels ? 'truncate' : 'sr-only'}>{item.label}</span>
+                              <span className={showLabels ? 'truncate' : 'sr-only'} data-replay-label={item.label}>
+                                {item.label}
+                              </span>
                             </Link>
                           </TooltipTrigger>
                           {!showLabels && (
@@ -738,7 +747,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                                   className="size-4"
                                 />
                               </span>
-                              <span className="truncate">{child.label}</span>
+                              <span className="truncate" data-replay-label={child.label}>
+                                {child.label}
+                              </span>
                             </Link>
                           ))}
                         </div>
@@ -814,7 +825,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
             )}
           >
             <KeyRound className="size-[18px]" aria-hidden="true" />
-            <span className="hidden sm:inline">API Keys</span>
+            <span className="hidden sm:inline" data-replay-label="API Keys">
+              API Keys
+            </span>
           </Link>
 
           {/* Account actions and theme */}
@@ -895,7 +908,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                       {item.children && <DropdownMenuLabel>{item.label}</DropdownMenuLabel>}
                       {(item.children ?? [item]).map((child) => (
                         <DropdownMenuItem key={child.path} asChild className="cursor-pointer">
-                          <Link to={child.path}>{child.label}</Link>
+                          <Link to={child.path} data-replay-label={child.label}>
+                            {child.label}
+                          </Link>
                         </DropdownMenuItem>
                       ))}
                     </Fragment>

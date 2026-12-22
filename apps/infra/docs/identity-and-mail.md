@@ -25,12 +25,15 @@ Declaring a target does not create tenant resources or apply branding.
 Adding a target changes the catalog-wide source digest; create a fresh preview
 before applying, including when targeting an unchanged dev/prod entry.
 
-Invitation emails reuse the black BoxLite wordmark at
-`<DASHBOARD_URL>/auth0/boxlite-black-3f7875da.png`, served by the dashboard's public assets.
-It displays at 32 pixels high with proportional width, matching the Auth0 reset email.
-Keep the asset filename aligned with [Auth0 branding](../auth0/branding/README.md) when updating the logo.
-The invitation email tests check both the branding path and the referenced public file, so a
-branding migration cannot silently leave emails pointing to a deleted asset.
+Invitation emails use the deep cyan BoxLite wordmark from the dashboard at
+`<DASHBOARD_URL>/auth0/boxlite-black-c4762aa9.png`.
+The 206×64 px image displays at 103×32 CSS pixels, matching the height in the Auth0 reset email.
+
+Keep the filename aligned with [Auth0 branding](../auth0/branding/README.md).
+The invitation tests check the URL and confirm that the file exists in the dashboard’s public assets.
+
+Sent invitations retain their image URLs. Before a [dashboard rollback](../auth0/branding/README.md#dashboard-rollback),
+preserve those files and check the logo URLs in Auth0 and the account link Form.
 
 ## Auth0 Bot Detection
 
@@ -372,26 +375,16 @@ over; moving the data again is harmless.
 
 The Action depends on three things outside its code:
 
-- **The link Form**: defined in `bootstrap/auth0/account-link-form.json`, with
-  a Password field `password`, which the Action rather than the Form requires,
-  so Continue never stops for it, and two custom fields whose code sits in
-  `bootstrap/auth0/account-link-form/`. `account` is the greyed-out address
-  and dresses the page like the login page: its styles, and the font and logo
-  `bootstrap/account-link-form.ts` resolves for the tenant from
-  `auth0/targets.json` and `auth0/branding/theme.json` as Universal Login does;
-  a tenant no stage names keeps Auth0's defaults. In code mode it hides the
-  password field. `cancel` is the line under Continue. The Action renders the
-  Form with the vars `title`, `lead`, `error`, `mode` (`password` or `code`),
-  `address` and `render`, a fresh id per render. Forms gives a custom field no
-  prefilled value, so the two fields take `{{vars.address}}`, `{{vars.mode}}`
-  and `{{vars.render}}` as params, which Forms resolves and hands to their
-  `update()`. The cancel field answers `cancel` and moves the Form forward
-  through `context.form.goForward()`, as Continue does, when clicked, on a
-  reload, or when the browser's local storage shows its id loaded before; a
-  Jump button would skip the step without collecting any field, that answer
-  included. Forms runs custom fields only on a custom
-  domain and shows an error elsewhere; both stages log in on one, the
-  `publicOidcIssuer` of `auth0/targets.json`.
+- **The link Form** in `bootstrap/auth0/account-link-form.json` includes a Password field and two custom fields from `bootstrap/auth0/account-link-form/`.
+  The Action enforces the password requirement so the Form allows Continue.
+  - `account` displays the read-only address and hides the password field in code mode.
+    `bootstrap/account-link-form.ts` resolves the login font and [36 px flat lockup](../auth0/branding/README.md#runtime-contract) on the stage dashboard origin.
+    Unknown tenants keep Auth0's defaults.
+  - `cancel` appears under Continue and answers `cancel` on click, reload or a previously stored render id.
+    It calls `context.form.goForward()` to collect that answer. A Jump button would skip collection.
+  - The Action supplies `title`, `lead`, `error`, `mode` (`password` or `code`), `address` and a fresh `render` id.
+    Forms calls `update()` with resolved `{{vars.address}}`, `{{vars.mode}}` and `{{vars.render}}` parameters because custom fields receive no prefilled values.
+    They require the custom domain configured by `publicOidcIssuer` in `auth0/targets.json`.
 - **The link client**: a confidential client allowed the password-realm grant,
   with Trust Token Endpoint IP Header on so Auth0 honours
   `auth0-forwarded-for`, and granted `read:users` (the lookup) and
@@ -442,6 +435,8 @@ turns the link back on.
 A same-named Form whose contents differ, edited outside this tool or defined
 anew, is rewritten only under `--replace-link-form`, which journals the old
 contents for `--rollback`; that is how a changed definition reaches a tenant.
+Verify the Form's PNG on the stage dashboard before replacing the Form.
+Changing the Universal Login widget alone leaves the embedded Form URL intact.
 
 ### What the link moves
 

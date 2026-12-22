@@ -311,7 +311,11 @@ async fn build_config(
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
     // Assemble VMM instance spec
-    let instance_spec = InstanceSpec {
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(unused_mut)
+    )]
+    let mut instance_spec = InstanceSpec {
         engine: *engine_kind,
         // Box identification and security
         box_id: box_id.to_string(),
@@ -320,7 +324,7 @@ async fn build_config(
         // VM resources
         cpus: options.cpu_count()?.map(|cpu| cpu.vcpus()),
         memory_mib: options.memory_mib,
-        hotplug_mib: 0,
+        hotplug_mib: options.native_hotplug_mib(*engine_kind),
         kernel: prepared_kernel.clone(),
         // Filesystem and devices
         fs_shares: vmm_config.fs_shares,
@@ -341,6 +345,14 @@ async fn build_config(
         checkpoint_restore: None,
     };
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    maybe_disable_hotplug_for_cmdline_budget(box_id, &mut instance_spec, options, || {
+        Ok(runtime
+            .box_manager
+            .memory_resize_for_startup(box_id)?
+            .map(|state| state.completed_mib))
+    })?;
+
     Ok((
         instance_spec,
         volume_mgr,
@@ -349,6 +361,41 @@ async fn build_config(
         network_backend,
         confirmed,
     ))
+}
+
+/// Disables the default native memory hotplug window when prepending its
+/// kernel parameters and MMIO slot would push an otherwise valid command line
+/// to or past the 2048-byte Linux x86_64 limit, unless the box has a persisted
+/// memory resize target above `boot_mib` that must be restored.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+fn maybe_disable_hotplug_for_cmdline_budget(
+    box_id: &BoxID,
+    instance_spec: &mut InstanceSpec,
+    options: &BoxOptions,
+    persisted_completed_mib: impl FnOnce() -> BoxliteResult<Option<u32>>,
+) -> BoxliteResult<()> {
+    if instance_spec.engine != VmmKind::Native || instance_spec.hotplug_mib == 0 {
+        return Ok(());
+    }
+    if !crate::vmm::native_cmdline::hotplug_exceeds_cmdline_budget(instance_spec) {
+        return Ok(());
+    }
+    let boot_mib = options
+        .memory_mib
+        .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+    if persisted_completed_mib()?.is_some_and(|completed_mib| completed_mib != boot_mib) {
+        return Ok(());
+    }
+    tracing::warn!(
+        box_id = %box_id,
+        hotplug_mib = instance_spec.hotplug_mib,
+        "disabling default native memory hotplug window because the kernel command line would reach the 2048-byte limit"
+    );
+    instance_spec.hotplug_mib = 0;
+    Ok(())
 }
 
 fn needs_volume_preparation(declared: Option<&crate::db::Mounts>, options: &BoxOptions) -> bool {
@@ -837,5 +884,56 @@ mod tests {
             matches!(err, BoxliteError::InvalidState(_)),
             "expected InvalidState when declared source is a file, got {err:?}"
         );
+    }
+
+    #[test]
+    fn cmdline_budget_disables_default_hotplug_only_without_persisted_resize_target() {
+        use crate::experimental::custom_kernel::KernelFormat;
+        use crate::runtime::id::BoxIDMint;
+        use crate::vmm::native_cmdline::{MAX_CMDLINE_BYTES, announced_cmdline_len};
+
+        let box_id = BoxIDMint::mint();
+        let options = BoxOptions {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+
+        let make_near_limit_spec = || {
+            let mut spec = crate::vmm::tests::instance_spec();
+            spec.engine = VmmKind::Native;
+            spec.box_id = box_id.to_string();
+            spec.memory_mib = Some(512);
+            spec.hotplug_mib = 3584;
+            spec.kernel = Some(PreparedKernel {
+                path: PathBuf::from("/tmp/vmlinux"),
+                format: KernelFormat::Elf,
+                initramfs: None,
+                command_line: Some("console=hvc0 ".to_string()),
+            });
+            let base_len = announced_cmdline_len(&spec, false);
+            let pad = "a".repeat(MAX_CMDLINE_BYTES - 1 - base_len);
+            spec.kernel.as_mut().unwrap().command_line = Some(format!("console=hvc0 {pad}"));
+            assert_eq!(announced_cmdline_len(&spec, false), MAX_CMDLINE_BYTES - 1);
+            assert!(announced_cmdline_len(&spec, true) >= MAX_CMDLINE_BYTES);
+            spec
+        };
+
+        // 1. No persisted resize target -> hotplug_mib degrades to 0.
+        let mut spec = make_near_limit_spec();
+        maybe_disable_hotplug_for_cmdline_budget(&box_id, &mut spec, &options, || Ok(None))
+            .unwrap();
+        assert_eq!(spec.hotplug_mib, 0);
+
+        // 2. Persisted resize target equal to boot_mib (512) -> hotplug_mib still degrades to 0.
+        let mut spec = make_near_limit_spec();
+        maybe_disable_hotplug_for_cmdline_budget(&box_id, &mut spec, &options, || Ok(Some(512)))
+            .unwrap();
+        assert_eq!(spec.hotplug_mib, 0);
+
+        // 3. Persisted resize target above boot_mib (1024) -> keep hotplug_mib > 0 so boot rejects.
+        let mut spec = make_near_limit_spec();
+        maybe_disable_hotplug_for_cmdline_budget(&box_id, &mut spec, &options, || Ok(Some(1024)))
+            .unwrap();
+        assert_eq!(spec.hotplug_mib, 3584);
     }
 }

@@ -89,6 +89,14 @@ Run against an API/runner built from this branch with checkpoint storage enabled
 make test:e2e E2E_ARGS=cases/test_checkpoints.py
 ```
 
+The managed local stack provides this storage. `local.py` runs a `fake-gcs-server`
+Compose service (`gcs`, bound to `127.0.0.1:34444` and kept in the `gcs` volume),
+creates its `boxlite-e2e-checkpoints` bucket, and configures the API and runner as a
+deployed stage: `CHECKPOINTS_ENABLED=true`,
+`CHECKPOINT_ARCHIVE_PREFIX=gs://boxlite-e2e-checkpoints/checkpoints/`, and
+`STORAGE_EMULATOR_HOST` pointing at that service. The case then runs real guests
+against emulated object storage.
+
 Use the existing environment/profile authentication described below. The case
 requires `capabilities.checkpoints_enabled=true`; absence fails before creating
 a Box. It uses unique `e2e-` resource names, retains the suite's bounded Box
@@ -256,7 +264,7 @@ a newly available Podman socket never changes the selected engine automatically.
 
 The launcher script tests keep real `/proc` process checks Linux-only and mock process discovery in platform-independent lifecycle tests. Each simulated shim signals readiness before startup cleanup inspects its Linux process identity. Runtime process tests resolve `sleep` through `PATH`, preserving its executable name for multicall coreutils on NixOS; neither `/bin/sleep` nor a renamed sleep applet is required.
 
-Nix is optional: install the same tools with the distro and run the same commands. Host prerequisites remain Docker with Compose v2, `/dev/kvm`, and (for volumes) `/dev/fuse`, `mount-s3` and `user_allow_other` in `/etc/fuse.conf`. The devshell includes `docker-compose`; Ubuntu can use `docker-compose-v2`. The bootstrap instructions below are the legacy Ubuntu system-service path and are no longer used by `make test:e2e:setup`.
+Nix is optional: install the same tools with the distro and run the same commands. Host prerequisites remain Docker with Compose v2, `/dev/kvm`, and (for volumes) `/dev/fuse`, `mount-s3` and `user_allow_other` in `/etc/fuse.conf`. The devshell includes `docker-compose`; Ubuntu can use `docker-compose-v2`. On hosts whose default primary group is not GID 1000, such as NixOS `isNormalUser = true` accounts that use `users` (GID 100), run volume E2E tests with primary GID 1000 so unprivileged libkrun virtio-fs permits guest writes. The bootstrap instructions below are the legacy Ubuntu system-service path and are no longer used by `make test:e2e:setup`.
 
 ## Prereqs
 
@@ -463,6 +471,29 @@ moves to another target during the test is left intact and reported as a failure
 
 ## Filestore volume cases
 
+### Local NFS-Ganesha
+
+Start [standalone NFS](../infra-local/README.md#standalone-nfs) on the Linux
+runner host first. The runner must be able to mount as root. Leave
+`FILESTORE_INSTANCES` empty or unset, then run:
+
+```bash
+FILESTORE_LOCAL_MOCK=true make test:e2e E2E_ARGS='cases/test_filestore.py cases/test_volumes.py -k filestore'
+make test:e2e:down
+```
+
+`-k filestore` selects five lifecycle cases and twenty volume cases, including
+eleven shared with object storage. The mixed-backend case needs the local S3
+service too. Tests verify binary content and numeric ownership across Boxes,
+isolation of same-named files on distinct mounts, read-only mount flags,
+symlink rejection, stopped Box references, and retry after a second mount fails.
+The missing-subpath case first provisions the root with a writable mount, so a
+missing root cannot satisfy the same diagnostic. With the local mock enabled,
+missing Filestore configuration or a different instance fails the test.
+E2E does not stop Ganesha. Release all mounts before stopping it separately.
+
+### Instance selection and coverage
+
 `cases/test_filestore.py` covers **Filestore volumes** — Volume rows whose
 data directory lives on a Filestore NFS instance, created through
 `POST /volumes` with `storageBackend: "performance"` and an optional
@@ -477,14 +508,16 @@ is deployment env with no listing API, so one volume create attempt is the
 only honest probe). The gate's outcome decides the whole file:
 
 - **Configured instance** → the probe box and volume are deleted and
-  four cases run: the unknown-instance refusal is pinned, the happy path
+  five cases run: a reused name must get fresh storage, the unknown-instance refusal is pinned, the happy path
   (write → stop → start → read back) runs on the proven instance, two boxes
   prove data sharing (write in one, read in the other, read again after the
   first is destroyed), and the lifecycle rules are pinned (in-use refusal →
   409, free removal → 204, force re-delete → 204).
-- **No configured instance** → one warning —
-  `GCP FileStore instance=[auto-assignment] not available. Skip
-  test_filestore.py .` — and the entire module skips.
+- **No configured cloud instance**: the module skips with the API refusal.
+- **Filestore disabled in the cloud**: lifecycle and mount cases skip only for
+  the API's Filestore-specific `501 unsupported` response. Other 501 responses
+  and local 501 responses fail. The probe deletes a Box only if it attempted
+  creation, including when the API persisted a Box but returned an error.
 
 An explicitly exported `FILESTORE_E2E_INSTANCE` only pins which name the
 gate probes; a missing or unknown instance skips the module the same way —
@@ -498,7 +531,7 @@ the gate's skip conditions.
 
 All cases skip when the API key cannot attach volumes (403 without
 READ_VOLUMES + WRITE_VOLUMES), like the managed-volume cases. None is marked
-`smoke` because a real GCP instance and mount are deployment dependencies, not
+`smoke` because a working NFS instance and mount are deployment dependencies, not
 unit-test fixtures.
 
 The gate normally omits `instance` and lets the API hash-assign one of its
@@ -632,19 +665,25 @@ infra-local and browser setup, is in [network-coverage.md](network-coverage.md).
 A stage running an older server can fail this matrix; validate against the
 current infra-local source and record the deployed revision separately.
 
-`test_cli_run_foreground_streams_command_output` is marked the same conditional
-way for a different reason. `boxlite run
-<image> <cmd>` without `-d` is create → WS `/boxes/{id}/attach` → `POST
-/start`, and on a cloud stage that upgrade comes back a bare 503 whose body
-(`upstream connect error or disconnect/reset before headers`) is an envelope
-the API never writes — so it is the load balancing in front of the API that
-refuses, though which hop is not established. Every other CLI case detaches,
-so nothing else touched that socket and the failure was invisible to a green
-suite. A local stack has no load balancer in front of `boxlite-api` on `:3000`
-(its `:3001` proxy serves box previews, not API ingress), so the mark applies
-only when the stage host is remote; what a local stack does with the attached
-form has not been tested. The create lands before the 503, so the case names
-its box and removes it by name in `finally` — the id is never printed.
+`test_cli_run_foreground_streams_command_output` carries an unconditional
+`strict=True` `xfail` with stage-specific reasons. Foreground `boxlite run
+<image> <cmd>` (without `-d`) executes create → WS `/boxes/{id}/attach` →
+`POST /start`, whereas every other CLI case detaches. Unlike `boxlite serve`,
+which leaves created boxes `Configured` and prepares the container for
+pre-start main attach, the managed stack fails this sequence in both modes:
+
+- On a remote cloud stage, the load balancing in front of the API refuses the
+  WS `/boxes/{id}/attach` upgrade with a bare 503 (`upstream connect error or
+  disconnect/reset before headers`), an envelope the API never writes.
+- On the local managed stack (`boxlite-api` on `:3000`, with no API load
+  balancer), `POST /boxes` auto-starts the box before WS `/boxes/{id}/attach`
+  arrives; `apps/runner`'s `AttachMain` only attaches to a live main session
+  in guest inventory and returns 404 (`execution not found`) for a short
+  command that already exited.
+
+Because `POST /boxes` succeeds before attach fails in both environments, the
+case names its box and removes it by name in `finally` — the ID is never
+printed.
 
 ### Boxes must not outlive their run
 
@@ -820,3 +859,64 @@ The existing profile helper checks HTTPS, organization membership and key permis
 before writing the test profiles. Stage runs the main suite, identity lane and
 isolated catalog lane, without dev's automatic sweep or
 shared-subdomain fixture. Production still runs the single-profile smoke suite.
+
+### Cross-Runner checkpoint restore
+
+Use a Dev profile with checkpoint storage and at least two eligible Runners in
+the same region and class, both provisioned with Codex and OpenCode.
+
+```bash
+BOXLITE_E2E_CROSS_RUNNER=1 make test:rest:e2e FILTER=cross_runner_checkpoint
+```
+
+The case deletes the source Box and checks the restored disk marker, read-only
+Agent mount and executable paths. It compares API Runner IDs and retries only
+successful same-Runner restores. After five successful restores on the source
+Runner, pytest reports a skip with the Runner ID. Restore errors and failed
+disk or mount checks fail immediately. No model credentials are needed.
+
+### Restore a pre-upgrade Agent checkpoint
+
+On a bundle-based Dev Runner, create an ordinary Box with managed Agents, write
+`legacy-agent-checkpoint` to `/workspace/probe`, stop the Box and save a disk
+checkpoint. Keep its ID. Run against upgraded Runners that lack the source
+bundle to exercise recovery without the old host directory.
+
+```bash
+BOXLITE_E2E_LEGACY_AGENT_CHECKPOINT="$checkpoint_id" make test:rest:e2e FILTER=legacy_agent_checkpoint
+```
+
+The test checks the restored Box ID, disk marker, read-only mount and both
+executables on first start and after restart. It removes only its temporary
+copy and verifies the supplied checkpoint remains ready.
+
+### Agent lifecycle fixtures
+
+Use a disposable two-Runner environment with matching region and class.
+Set the following variables to IDs owned by the test organization. Each Box
+must be running and have the specified text in `/workspace/probe`. Keep
+original bundle directories until the pre-upgrade Box has restarted.
+
+| Variable | Fixture | Probe text |
+| --- | --- | --- |
+| `BOXLITE_E2E_LEGACY_AGENT_BOX` | Bundle-based Box without user volumes | `legacy-agent-checkpoint` |
+| `BOXLITE_E2E_NO_AGENT_CHECKPOINT` | Disk checkpoint captured without Agent mounts | `no-agent-checkpoint` |
+| `BOXLITE_E2E_MIGRATE_LEGACY_BOX` | Bundle-based Box for migration | `e2e-migrate-legacy` |
+| `BOXLITE_E2E_MIGRATE_DIRECT_BOX` | Current managed Box | `e2e-migrate-direct` |
+| `BOXLITE_E2E_MIGRATE_VOLUME_BOX` | Managed Box with a writable user volume at `/data` | `e2e-migrate-volume` |
+
+Run `make test:rest:e2e FILTER=test_checkpoints` with the fixture IDs and
+cross-Runner flag above. The two-transfer case restarts the original Box on
+its Runner, captures it, restores elsewhere, restarts the copy and repeats
+capture and restore to a different Runner. Both hops check actual placement.
+The original Box and the legacy migration fixture must have the old Codex
+service scripts and a free port 47098. The tests start Codex using
+`/workspace/.e2e-codex`, check the old token file before transfer, then check
+the runtime link and service readiness after transfer. No model call is made.
+
+Run migrations last on dedicated Runners. The test stops each marked Box.
+Arrange a source Runner drain when the test prints its Runner ID. The worker
+has ten minutes to move the stopped Box. The test starts the same Box on the
+destination, checks the Agent mount and marker, and verifies user volume
+identity, data and write access for the volume case. The suite leaves supplied
+Boxes and checkpoints in place. The environment owner handles drain and cleanup.

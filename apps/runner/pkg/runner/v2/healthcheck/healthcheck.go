@@ -9,6 +9,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"slices"
+	"sync"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -55,6 +58,11 @@ type Service struct {
 	// dataDiskRef is nil unless project, zone and disk name are all set, so a
 	// runner without the infra-injected env never sends a partial identity.
 	dataDiskRef *apiclient.RunnerDataDiskRef
+	// curatedRefs is the effective curated image list the API hands back with
+	// each healthcheck answer. Guarded by curatedMu; readers (startup prewarm)
+	// take the latest snapshot, and an empty slice means nothing learned yet.
+	curatedMu   sync.Mutex
+	curatedRefs []string
 }
 
 func NewService(cfg *HealthcheckServiceConfig) (*Service, error) {
@@ -186,11 +194,56 @@ func (s *Service) sendHealthcheck(ctx context.Context) error {
 	}
 
 	req := s.client.RunnersAPI.RunnerHealthcheck(reqCtx).RunnerHealthcheck(*healthcheck)
-	_, err = req.Execute()
-	if err != nil {
-		return err
+	payload, resp, err := req.Execute()
+	if hErr := s.handleHealthcheckOutcome(reqCtx, payload, resp, err); hErr != nil {
+		return hErr
 	}
 
 	s.log.DebugContext(reqCtx, "Healthcheck sent successfully")
 	return nil
+}
+
+// handleHealthcheckOutcome applies the response to runner-side learning: the
+// curated handback cache. A 2xx answer whose body does not decode (a
+// truncated or non-JSON body, such as a gateway error page) is tolerated —
+// the health was already recorded server-side, and failing every tick against
+// such a deployment would only add noise. An empty body decodes cleanly to no
+// payload and skips the tolerance branch entirely.
+func (s *Service) handleHealthcheckOutcome(ctx context.Context, payload *apiclient.RunnerHealthcheckResponse, resp *http.Response, err error) error {
+	if err != nil {
+		if resp != nil && resp.StatusCode < 300 {
+			s.log.DebugContext(ctx, "Healthcheck response carried no parseable curated image list", "status", resp.StatusCode)
+			return nil
+		}
+		return err
+	}
+
+	if payload != nil && len(payload.CuratedImageRefs) > 0 {
+		s.curatedMu.Lock()
+		changed := !slices.Equal(s.curatedRefs, payload.CuratedImageRefs)
+		if changed {
+			s.curatedRefs = payload.CuratedImageRefs
+		}
+		s.curatedMu.Unlock()
+		if changed {
+			// The list is what startup prewarm consumes, and a rotation that
+			// never surfaces is undiagnosable from the runner side; per-tick
+			// echoes of an unchanged list stay at Debug below.
+			s.log.InfoContext(ctx, "Curated image list updated", "refs", len(payload.CuratedImageRefs))
+		}
+		s.log.DebugContext(ctx, "Learned curated image list", "refs", len(payload.CuratedImageRefs))
+	}
+	return nil
+}
+
+// CuratedImageRefs returns the latest curated image list the API handed back,
+// or nil before the first healthcheck answer. Startup prewarm treats nil and
+// empty the same way: nothing to pull yet.
+func (s *Service) CuratedImageRefs() []string {
+	s.curatedMu.Lock()
+	defer s.curatedMu.Unlock()
+	if len(s.curatedRefs) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.curatedRefs...)
 }

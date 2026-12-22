@@ -12,8 +12,10 @@ describe('RunnerController privilege heartbeat', () => {
     'forwards reported privilege support %s to health persistence',
     async (supportsPrivileged) => {
       const updateRunnerHealth = jest.fn().mockResolvedValue(undefined)
-      const controller = Object.create(RunnerController.prototype) as RunnerController
-      Object.assign(controller, { runnerService: { updateRunnerHealth } })
+      // Built through the constructor so the class-field logger exists: the
+      // healthcheck handback's catch block logs through it on a malformed
+      // operator env, and an uninitialized field would crash the test there.
+      const controller = new RunnerController({ updateRunnerHealth } as any)
       const report = Object.assign(new RunnerHealthcheckDto(), { appVersion: 'dev', supportsPrivileged })
 
       await controller.runnerHealthcheck({ runnerId: 'runner-1' } as any, report)
@@ -35,8 +37,7 @@ describe('RunnerController privilege heartbeat', () => {
 
   it('forwards reported capabilities to health persistence', async () => {
     const updateRunnerHealth = jest.fn().mockResolvedValue(undefined)
-    const controller = Object.create(RunnerController.prototype) as RunnerController
-    Object.assign(controller, { runnerService: { updateRunnerHealth } })
+    const controller = new RunnerController({ updateRunnerHealth } as any)
     const report = Object.assign(new RunnerHealthcheckDto(), { appVersion: 'dev', capabilities: ['filestore'] })
 
     await controller.runnerHealthcheck({ runnerId: 'runner-1' } as any, report)
@@ -61,8 +62,7 @@ describe('RunnerController authenticated identity', () => {
 
   function identityHarness() {
     const findOneFullUncachedOrFail = jest.fn().mockResolvedValue(stored)
-    const controller = Object.create(RunnerController.prototype) as RunnerController
-    Object.assign(controller, { runnerService: { findOneFullUncachedOrFail } })
+    const controller = new RunnerController({ findOneFullUncachedOrFail } as any)
     return { controller, findOneFullUncachedOrFail }
   }
 

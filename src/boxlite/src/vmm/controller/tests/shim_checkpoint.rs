@@ -204,8 +204,13 @@ fn vm_contract_capabilities_describe_wired_operations() {
     assert!(
         krun.builtin_kernel && krun.shared_rootfs && krun.disk_rootfs && krun.online_disk_snapshot
     );
-    assert!(!krun.clock_sync && !krun.disk_resize && !krun.hot_mounts);
-    assert!(!native.builtin_kernel && !native.shared_rootfs && !native.online_disk_snapshot);
+    assert!(!krun.control_stop && !krun.clock_sync && !krun.disk_resize && !krun.hot_mounts);
+    assert!(
+        native.control_stop
+            && !native.builtin_kernel
+            && !native.shared_rootfs
+            && !native.online_disk_snapshot
+    );
     let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     assert_eq!(native.nested_virtualization, supported);
     assert_eq!(native.disk_rootfs, supported);
@@ -216,13 +221,10 @@ fn vm_contract_capabilities_describe_wired_operations() {
         supported || cfg!(all(target_os = "macos", target_arch = "aarch64"))
     );
     assert_eq!(native.hot_mounts, supported && cfg!(feature = "native"));
+    assert_eq!(native.dynamic_memory, supported);
+    assert!(!krun.dynamic_memory);
     for caps in [native, krun] {
-        assert!(
-            !caps.dynamic_memory
-                && !caps.dynamic_vcpus
-                && !caps.checkpoint_export
-                && !caps.checkpoint_restore
-        );
+        assert!(!caps.dynamic_vcpus && !caps.checkpoint_export && !caps.checkpoint_restore);
     }
     assert_eq!(
         VmHandle::engine_capabilities(VmmKind::Firecracker),
@@ -285,6 +287,12 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
     spec.nested_virtualization = false;
     spec.guest_rootfs.strategy = crate::rootfs::guest::Strategy::Direct;
     spec.kernel = None;
+    assert!(matches!(
+        spec.validate_capabilities(),
+        Err(VmmError::Unsupported(message))
+            if message.contains("advanced.kernel") && message.contains("virtio-fs root")
+    ));
+    spec.engine = VmmKind::Firecracker;
     assert!(matches!(
         spec.validate_capabilities(),
         Err(VmmError::Unsupported(message))

@@ -159,18 +159,27 @@ test('cleanup surrounds builds, follows diagnostics, and respects failed debug s
   const final = finalizers[0]
   assert.equal(final.run, preflight.run, 'one shared cleanup policy')
   assert.equal(final['timeout-minutes'], 5)
-  assert.ok(steps.indexOf(preflight) > steps.findIndex((step) => step.id === 'checkout'))
+  for (const id of ['checkout', 'checkout_pr']) {
+    const index = steps.findIndex((step) => step.id === id)
+    assert.ok(index >= 0 && index < steps.indexOf(preflight), `${id} must precede cleanup`)
+  }
   assert.ok(steps.indexOf(preflight) < steps.findIndex((step) => step.name.startsWith('Install build dependencies')))
   assert.ok(steps.indexOf(final) > steps.findIndex((step) => step.name === 'Debug via SSH on failure'))
   assert.ok(steps.indexOf(final) > steps.findIndex((step) => step.name === 'Upload test logs on failure or cancellation'))
   for (const outcome of ['success', 'failure', 'cancelled']) {
     for (const debug of [false, true]) {
-      for (const checkout of ['success', 'failure', 'skipped']) {
+      for (const [checkout, checkoutPr, checkedOut] of [
+        ['success', 'skipped', true],
+        ['skipped', 'success', true],
+        ['failure', 'skipped', false],
+        ['skipped', 'failure', false],
+        ['skipped', 'skipped', false],
+      ] as const) {
         const runs = runInNewContext(final.if, {
           always: () => true, failure: () => outcome === 'failure', inputs: { debug },
-          steps: { checkout: { outcome: checkout } },
+          steps: { checkout: { outcome: checkout }, checkout_pr: { outcome: checkoutPr } },
         })
-        assert.equal(runs, checkout === 'success' && !(outcome === 'failure' && debug))
+        assert.equal(runs, checkedOut && !(outcome === 'failure' && debug))
       }
     }
   }

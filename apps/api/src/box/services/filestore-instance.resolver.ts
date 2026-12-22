@@ -73,6 +73,9 @@ export class FilestoreInstanceResolver {
       throw source === 'request' ? new BadRequestError(reason) : new ServiceUnavailableException(reason)
     }
 
+    // Loopback is relative to the runner. Never take a mount target from a volume request.
+    if ('local' in configured) return { server: '127.0.0.1', export: '/boxlite' }
+
     const resourceName = `projects/${configured.projectId}/locations/${configured.zone}/instances/${instanceName}`
     const cached = this.cache.get(resourceName)
     if (cached && cached.expiresAt > Date.now()) {

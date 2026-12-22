@@ -3,25 +3,34 @@ import { Controller, Get, NotFoundException, Param, Post, Req, Res } from '@nest
 import { ApiExcludeController } from '@nestjs/swagger'
 import type { Request, Response } from 'express'
 import { TypedConfigService } from '../config/typed-config.service'
-import { forward, posthogUpstream, query, relayBodyLimitBytes, relayTimeoutMs } from './posthog-relay.controller'
+import {
+  forward,
+  passRetryAfter,
+  posthogUpstream,
+  query,
+  relayBodyLimitBytes,
+  relayTimeoutMs,
+} from './posthog-relay.controller'
 
 const capturePaths = ['e', 'i/v0/e', 'batch'] as const
 
 /** Routes served outside the `/api` prefix, on the Console's own origin. */
 export const POSTHOG_PROXY_ROUTES = [
-  ...capturePaths.map((path) => `ph-proxy/${path}`),
-  'ph-proxy/flags',
-  'ph-proxy/array/:token/config',
+  ...capturePaths.map((path) => `ingest/${path}`),
+  'ingest/flags',
+  'ingest/array/:token/config',
 ]
 
 /**
  * A first-party path for the Console's posthog-js, so ad blockers that drop the PostHog host
- * cannot drop `$identify`. Unauthenticated: the browser opts out for a saved "off" before
+ * cannot drop `$identify`. `ingest` is PostHog's documented example name; its proxy docs advise
+ * against names such as `ph` or `posthog`, which blockers match.
+ * Unauthenticated: the browser opts out for a saved "off" before
  * sending. Only the listed paths reach the configured host, with the body and content type
  * alone: no cookies, credentials or client address. Recordings keep the authenticated relay.
  */
 @ApiExcludeController()
-@Controller('ph-proxy')
+@Controller('ingest')
 export class PostHogProxyController {
   private readonly host?: string
   private readonly token?: string
@@ -38,8 +47,9 @@ export class PostHogProxyController {
       req.resume()
       return res.status(413).end()
     }
-    const path = req.path.replace(/^\/ph-proxy\//i, '').replace(/\/$/, '')
+    const path = req.path.replace(/^\/ingest\//i, '').replace(/\/$/, '')
     const upstream = await forward(req, `${posthogUpstream(host, 'api')}/${path}/${query(req)}`)
+    passRetryAfter(res, upstream)
     res.status(upstream.status).type(upstream.type).send(upstream.body)
   }
 

@@ -170,7 +170,10 @@ async fn fractional_cpus_named_reuse_preserves_saved_allocation() {
     for saved_cpus in [2.0, 0.5] {
         let existing = BOX_RESPONSE
             .replace("0.125", &saved_cpus.to_string())
-            .replace("\"status\":", "\"privileged\":false,\"status\":");
+            .replace(
+                "\"status\":",
+                "\"name\":\"named\",\"privileged\":false,\"status\":",
+            );
         for cpus in [Some(1.0), Some(2.0), Some(0.5), Some(1.5), None] {
             let (result, requests) =
                 create_response(201, BOX_RESPONSE, cpus, Some(&existing)).await;

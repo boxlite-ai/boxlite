@@ -29,7 +29,7 @@ export const PostHogProviderWrapper: FC<PostHogProviderWrapperProps> = ({ childr
     <PostHogProvider
       apiKey={config.posthog.apiKey}
       options={{
-        api_host: posthogProxy(config.apiUrl),
+        api_host: posthogProxy(),
         ui_host: config.posthog.host,
         // No cookie: tenant previews on other boxlite.ai subdomains could read a shared one.
         // The website's anonymous ID arrives through the `#bl_ph` hand-off instead.
@@ -47,8 +47,7 @@ export const PostHogProviderWrapper: FC<PostHogProviderWrapperProps> = ({ childr
         disable_web_experiments: true,
         save_referrer: false,
         store_google: false,
-        // Flags use this client. Console events use a separate HTTP sender; recordings and
-        // exceptions start only after a verified grant (useConsoleRecording).
+        // useConsoleRecording enables replay and error reports after checking scoped preferences.
         before_send: beforeSend,
       }}
     >

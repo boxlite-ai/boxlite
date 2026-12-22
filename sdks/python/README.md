@@ -261,15 +261,15 @@ await runtime.images.registries.remove(login.id)  # refused while a box pulls th
 
 See [the Python reference](../../docs/reference/python/README.md#boxliteregistryhandle).
 
-### Runtime directory mounts (release candidate)
+### Runtime directory mounts
 
-Directory mounts require a Linux x86_64 native Box and the `native-vmm` experimental feature.
+Directory mounts require a Linux x86_64 native Box.
 Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
 
 ```python
 from boxlite import Boxlite, MountOptions, Options
 
-runtime = Boxlite(Options(), experimental_features="native-vmm,custom-kernel")
+runtime = Boxlite(Options(), experimental_features="custom-kernel")
 box = await runtime.get("dev")
 if box is None:
     raise LookupError("native Box 'dev' was not found")
@@ -303,7 +303,7 @@ The four states are described in the [CLI reference](../../docs/reference/cli/RE
 `SyncBox.mount` provides the same calls without `await`; construct its runtime with
 `SyncBoxlite(Options(), experimental_features=...)`. `SimpleBox.mount` and `SyncSimpleBox.mount`
 forward to their existing Box and raise `RuntimeError` before that Box exists.
-For REST, enable the feature on the server; source paths and managed volumes refer to that server's filesystem and local volume store.
+For REST on a Linux x86_64 server, source paths and managed volumes refer to that server's filesystem and local volume store.
 Cancelling an await only stops waiting, so inspect with `get` or `list` before retrying.
 
 ### Remote BoxLite server (REST)
@@ -392,6 +392,7 @@ Configuration options for creating a box.
   multiple entries share the same secret value. Each template must contain exactly one `{value}`.
   `headers` is a required keyword argument; omission, `None`, empty maps and strings are rejected.
 - `advanced: AdvancedBoxOptions | None` - Expert-only container options
+  - `vmm: Literal["libkrun", "native"] | None` - Local-runtime VMM backend (`None` keeps the `libkrun` default; invalid values raise `InvalidArgumentError`; REST rejects it); persisted and exposed on `BoxInfo.vmm` (`None` over REST)
   - `capabilities.add: List[str]` - Capabilities added to BoxLite's baseline
   - `capabilities.drop: List[str]` - Capabilities removed from the resulting set
 - `auto_delete: int | None` - `0` keeps the box after stop; above `0`, a REST runtime deletes it that many seconds after stop and a local runtime at stop. Default `None` keeps the runtime's default (`auto_remove` locally)

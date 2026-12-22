@@ -107,15 +107,14 @@ decode this field as an integer and reject them.
 ## Managed OpenCode
 
 On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp),
-creation reserves `/opt/boxlite/agents` for one read-only bind. The Runner
-hard-links the approved files of each available release into a private staging
-directory on the same filesystem, then publishes it by atomic rename under
-`/opt/boxlite/agents/.bundles` on the host. Only the selected snapshot is
-exported. Each Box sees the CLIs and scripts under `opencode/` and `codex/`.
-A concurrent creator verifies the published file identities before reuse.
-Replace release files atomically. In-place writes also change hard links.
-Overlapping user volumes and unsafe published OpenCode paths fail creation. A missing selector during initial installation leaves that agent unavailable. A host without
-the installation directory keeps the SDK's image CLI behavior.
+creation reserves `/opt/boxlite/agents` for a single read-only mount of the
+Runner's installation directory. The Runner checks ownership and permissions
+on the export root, its ancestors and each top-level package directory. It
+rejects loose files, symlinks and hidden entries at the export root except
+for the `.bundles` directory. That directory must pass the same ownership
+and permission checks. New Boxes can read its snapshots through the bind.
+Deployment verifies package contents. User volumes cannot overlap the reserved path.
+Boxes created without managed agents retain that choice after transfer.
 
 The hosted routes call SDK Create and Get directly for OpenCode. Its Rust
 adapter checks the service and starts it as needed.
@@ -124,37 +123,36 @@ adapter checks the service and starts it as needed.
 
 Runner deployments in every GCP stage prepare the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
-archive, package tree, executable, scripts and notices before publishing the release. The Runner allows only the paths in `pkg/boxlite/codex-package.txt` and its launch files and notices. Regenerate the package list from regular members of the verified archive on upgrades.
-The shared mount exposes Codex at `/opt/boxlite/agents/codex`
-read-only for ordinary and privileged Boxes. It records the native Box ID
-outside the bind only on fresh creation. Adopting an existing Box cannot
-add this receipt. If the Runner cannot save a required receipt, it fails
-creation and attempts to remove the new Box before starting it. On a
-provisioned Runner, a creation retry can reuse a Box only if its native ID
-has a valid receipt. This prevents a failed cleanup from leaving a Box
-that a retry could start without a verified bind. Missing provisioning
-permits ordinary Box creation but fails Codex requests before any guest
-script runs.
+archive, package tree, executable, scripts and notices before installation.
+Package upgrades can change the file list without a Runner rebuild.
 
-Before deleting the original Box, recovery checks the shared mount
-destination against user volumes and probes the Codex receipt directory
-with a temporary write. The replacement uses the releases selected during
-that check. Destroy resolves the native ID before removing a named Box so
-it can delete the matching receipt.
+The Runner adds a normal read-only directory bind with the same source and
+target path. The saved volume configuration supplies that path on restart and
+disk import. Both ordinary and privileged Boxes use the standard mount
+lifecycle. A privileged process can change its own mount view after startup.
 
-Keep each original bind source while any Box references it, including
-individual releases for Boxes created with separate mounts. Snapshot paths
-depend on host file identities. Reinstalling the same version on a different
-host does not recreate an existing snapshot path. An imported
-Box can fail at boot if its original bind source is missing. Migration and
-checkpoint restore assign a new native ID without a Codex receipt, so
-managed Codex access after import is unsupported. See
-[#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
+For disk checkpoint restore and migration, the Runner recognizes the old
+read-only local bind from `/opt/boxlite/agents/.bundles/<64 lowercase hex digits>`
+to `/opt/boxlite/agents`. It validates the destination installation and rewrites
+the host path in the import copy. Other volumes keep their original settings.
+A local restart still needs the directory recorded when the Box was created.
+
+A disk restore or migration can assign a new Box ID. Provision the same
+Agent directories on the destination Runner. Authorize the caller against
+the destination Box, then look up the saved thread there by its original
+agent ID. Disk copies include conversation history and other home directory
+data, including any stored provider credentials.
+
+The SDK reads `$CODEX_HOME/boxlite.token` through a symlink to
+`/dev/shm/boxlite-codex/boxlite.token`. The disk copy preserves the link.
+On first use after boot, setup generates a fresh service token in memory.
+If the SDK path already holds a regular file or a link to another target,
+setup stops without overwriting it. This check leaves thread history intact.
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 
 ```text
-SDK → API → Runner (authorized Box lookup and bind receipt)
+SDK → API → Runner (authorized Box lookup)
              ├─ Box.Exec → setup.sh → start.sh only if stopped
              └─ Rust adapter → authenticated Box tunnel → Codex thread/start
 SDK ← API ← Runner ← thread ID exposed as codex_<uuid>
@@ -164,7 +162,7 @@ After Box lookup, Create with `codex` and lookups of `codex_<uuid>` share
 in-flight preparation by Box and implementation. The Runner uses Box.Exec
 for setup and conditional startup. The SDK authenticates over the internal
 tunnel to port 47098. Never publish this port. Keep `CODEX_HOME` private
-to the Box, including the service token and conversation history.
+to the Box, including conversation history and provider credentials.
 See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
 
 ## Nested virtualization capability
@@ -547,7 +545,7 @@ success-path logs or per-output-frame telemetry:
 | `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
 | `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
 | `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
-| `box.plan_agent_mounts` | Child of `box.create_prepare` covering release checks and shared directory publication or reuse. Recovery reuses its preflight plan and skips this step. | `box_id` |
+| `box.plan_agent_mounts` | Child of `box.create_prepare` covering installation and volume conflict checks. Recovery reuses its preflight plan and skips this step. | `box_id` |
 | `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
 | `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
 | `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
@@ -688,7 +686,7 @@ counts are logged — never headers, the request URL, stdin or output.
 
 | Line | Level | When |
 | --- | --- | --- |
-| `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
+| `boxlite exec attach session ended` | INFO for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
 | `boxlite exec attach refused` | WARN | Invalid query, failed Box or execution lookup, or refused slot claim |
 | `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
 
@@ -723,6 +721,59 @@ A client Close that ends a running exec still includes its close details.
 The `/metrics` endpoint exposes these events under `exec_attach_sessions_total{reason}`
 and `exec_attach_refusals_total{reason}`. Slot refusal reasons are `slot_occupied`,
 `reaping`, and `transport_lost`.
+
+#### Exec lifecycle logs
+
+Every async exec started through `POST /exec` leaves one line when the runner
+accepts it and one when it ends. A start the handler refuses leaves one line
+saying why. With the attach lines above, a query can count per `execId` how
+many execs reached a terminal state.
+
+A request with `sync: true` bypasses `ExecManager` and leaves neither line.
+It leaves a refusal line only when its body fails to decode, which is checked
+before the sync and async paths split.
+
+| Line | Level | When |
+| --- | --- | --- |
+| `boxlite exec accepted` | INFO | The SDK returns the execution ID |
+| `boxlite exec finished` | INFO | The process has exited and its output is drained |
+| `boxlite exec start refused` | WARN | The handler refuses a start |
+
+`accepted` carries `boxId`, `execId`, `tty` and `timeoutMs` (`0` is
+unbounded). `finished` carries `boxId`, `execId`, `exitCode` and
+`durationMs`, plus what applies:
+
+- `termination`: who ended the exec when the runner did. `client_kill` is
+  `DELETE /executions/{id}`; `reaper` is a signal or kill from the cleanup
+  loop. It is absent when the process exited on its own and when a client
+  signal sent through `POST /signal` ended it. `client_kill` outranks
+  `reaper` whichever came first: a client kill that the cleanup loop
+  finishes stays a `client_kill`.
+  A reattach drops a pending `reaper` signal with the escalation clock it
+  resets, so a signal the process ignored is not held against it.
+- `error`: `Wait` failed, for example because the box stopped. That exit is
+  not confirmed: count as an exit only a line without `error`.
+- `recovered=true`: the runner process did not start the exec; the manager
+  found it on the box, so it has no `durationMs`.
+
+`boxlite exec start refused` carries `boxId`, `stage`, `status` and a fixed
+`reason` per the table below. From `box_lookup` on they are the status and
+error code of the response the client gets, so any other SDK error class
+appears as the client sees it. It carries no error text at any status: a
+start failure reports what the guest said, which can quote an environment
+value or container init output.
+
+| `stage` | `status` | `reason` |
+| --- | --- | --- |
+| `runner` | 500 | `internal` |
+| `decode` | 400 | `invalid_request` |
+| `box_lookup` | 502 | `upstream_unavailable` |
+| `start` | 409 | `stopped`, `invalid_state` |
+| `start` | 400 | `invalid_argument` |
+| `start` | 500 | `internal` |
+
+Nothing from the request is logged: no command, arguments, environment,
+user or working directory, and no stdin or output.
 
 #### Reaping policy
 
@@ -960,6 +1011,13 @@ to historical boxes.
 
 ### Instance configuration (API side)
 
+For local testing, start [standalone NFS](../infra-local/README.md#standalone-nfs)
+on the Linux runner host. Start the API with `NODE_ENV=development FILESTORE_LOCAL_MOCK=true`
+and create a volume with `{"name":"scratch","storageBackend":"performance"}`.
+The API selects `local-ganesha` and sends `127.0.0.1:/boxlite` to the runner
+without calling GCP. The switch requires development or test mode and empty
+or unset `FILESTORE_INSTANCES`. It does not emulate cloud IAM or provisioning.
+
 `FILESTORE_INSTANCES` is an environment variable of the **API** deployment —
 a JSON object list declaring which GCP Filestore instances a create may
 auto-assign to or a mount dispatch may resolve to:
@@ -970,17 +1028,16 @@ FILESTORE_INSTANCES='[{"instance":"boxlite-filestore-stage","project_id":"boxlit
 
 Validation runs when the API starts: invalid JSON, a duplicate instance, a name
 outside `^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$`, or invalid project/zone values refuse to
-start the API. Until removed, an unset variable temporarily defaults to
-`boxlite-dev-shared` in `boxlite-dev-project`, zone `us-east5-a`; stage deployments
-instead default to `boxlite-filestore-stage`, zone `us-east4-a`. An explicit
-empty value disables Filestore. A volume create naming an instance outside the
+start the API. Without the local mock, an unset or empty value disables
+Filestore. A volume create naming an instance outside the
 list fails loudly; the runner configures no instances of its own and mounts the
 resolved target the dispatch carries.
 
 `instance` is the logical mount identity, while `server` and `export` identify
 the NFS target. The runner validates all three on every reference before
 per-call mount deduplication, requires one target per instance within a request,
-and rejects Filestore `subpath` instead of silently ignoring it.
+and passes `subpath` and `readOnly` through for each Box mount. A first
+read-only mount cannot create the volume directory.
 
 ### How it mounts
 

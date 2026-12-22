@@ -16,6 +16,8 @@ import { AuthGuard } from '@nestjs/passport'
 import { IsBoolean, IsIn, IsISO8601, IsOptional, IsString, Matches, MaxLength, ValidateIf } from 'class-validator'
 import {
   analyticsNoticeVersion,
+  analyticsSettings,
+  type AnalyticsSetting,
   billingTabs,
   consoleActions,
   consoleControls,
@@ -40,8 +42,14 @@ import { AnalyticsConsentService } from './services/analytics-consent.service'
 import { logSignupAttribution, logSignupAttributionSkip, signupAttributionEvent } from './signup-attribution-log'
 
 class ConsentChoice {
-  /** `null` clears the saved choice, so the default applies again. */
+  /** Older Consoles send null for usage without recording. */
   @ValidateIf((_input, value) => value !== null) @IsBoolean() allowed: boolean | null
+  @IsIn([analyticsNoticeVersion]) version: number
+}
+
+class PreferenceChange {
+  @IsIn(analyticsSettings) setting: AnalyticsSetting
+  @IsBoolean() enabled: boolean
   @IsIn([analyticsNoticeVersion]) version: number
 }
 
@@ -92,6 +100,11 @@ export class ConsoleAnalyticsController {
     return this.consent.decide(actor.userId, choice.allowed)
   }
 
+  @Put('preferences')
+  setPreference(@AuthContext() actor: Principal, @Body() choice: PreferenceChange) {
+    return this.consent.setPreference(actor.userId, choice.setting, choice.enabled)
+  }
+
   @Post('signup-source')
   @HttpCode(204)
   async attributeSignup(@AuthContext() actor: Principal, @Body() input: SignupSourceInput) {
@@ -99,13 +112,6 @@ export class ConsoleAnalyticsController {
       logSignupAttributionSkip('invalid_source')
       throw new BadRequestException('Invalid signup source')
     }
-    const sourceFields = {
-      'signup.source': input.source.toLowerCase(),
-      'signup.source_type': input.kind,
-      ...(input.medium && { 'signup.medium': input.medium }),
-      ...(input.campaign && { 'signup.campaign': input.campaign }),
-    }
-    logSignupAttribution({ outcome: 'received', ...sourceFields })
     const enteredAt = new Date(input.enteredAt)
     const age = Date.now() - enteredAt.getTime()
     if (!Number.isFinite(age) || age < 0) return logSignupAttributionSkip('invalid_entry_time')
@@ -113,6 +119,13 @@ export class ConsoleAnalyticsController {
     if (!this.analytics.enabled) return logSignupAttributionSkip('analytics_disabled')
     const organizationId = await this.consent.claimSignupOrganization(actor.userId, enteredAt)
     if (!organizationId) return logSignupAttributionSkip('claim_not_accepted')
+    const sourceFields = {
+      'signup.source': input.source.toLowerCase(),
+      'signup.source_type': input.kind,
+      ...(input.medium && { 'signup.medium': input.medium }),
+      ...(input.campaign && { 'signup.campaign': input.campaign }),
+    }
+    logSignupAttribution({ outcome: 'received', ...sourceFields })
     this.analytics.capture(
       {
         event: signupAttributionEvent,

@@ -15,6 +15,8 @@ mod executions;
 mod init;
 pub(crate) mod local_snapshot;
 mod manager;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod memory_resize;
 pub(crate) mod mounts;
 mod network;
 pub(crate) mod ports;
@@ -22,7 +24,7 @@ mod resize;
 mod snapshot;
 pub(crate) mod snapshot_mgr;
 mod ssh;
-mod state;
+pub(crate) mod state;
 mod watcher;
 
 pub use attach::AttachOptions;
@@ -144,10 +146,13 @@ impl LiteBox {
         Ok(())
     }
 
-    /// Grow a running native Linux box's root disk, or query its allocation.
+    /// Resize a running native Linux x86_64 Box or query its resources.
     ///
-    /// Explicit targets are 1–1024 GiB and cannot shrink the disk. The runtime
-    /// saves the target in box state after device and guest filesystem growth succeed.
+    /// Explicit disk targets are 1–1024 GiB and cannot shrink the disk. The runtime
+    /// saves a disk target after device and filesystem growth succeed. Local Linux
+    /// x86_64 native Boxes adjust memory in 128 MiB increments within the default
+    /// internal ceiling and complete when the VMM, guest, and container cgroup limit
+    /// converge.
     ///
     /// Retry the same target after a partial or uncertain result. The operation
     /// continues if the caller cancels its wait.

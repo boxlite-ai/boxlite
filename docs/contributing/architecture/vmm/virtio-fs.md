@@ -271,12 +271,13 @@ fallback.
 flowchart TD
     A["Guest initialization failure"] --> B["MountedVolumes drops"]
     B --> C["Unmount bindings in reverse order, then aggregate root"]
-    D["Transport Status=0"] --> E["WorkerControl::stop waits for current callback"]
-    E --> F["Fs::reset → Server::reset"]
-    F --> G["Release handles and lookup references; invalidate old IDs"]
+    D["Transport Status=0"] --> E["Stop active worker (WorkerControl::stop waits for current callback)"]
+    E --> F["Fs::reset → Server::reset → FileSystem::destroy"]
+    F --> G["Release handles, lookups and freeze; keep export registry alive"]
     H["VM exit or stop"] --> I["Join vCPUs → shut down virtio workers"]
     I --> J["Vm::drop unregisters guest RAM while devices still exist"]
-    J --> K["Drop device/backend File ownership, then release backing RAM"]
+    J --> K["Drop Fs unpublishes tag and calls AggregateFs::close"]
+    K --> L["VM teardown releases backing RAM"]
 ```
 
 ```mermaid
@@ -312,6 +313,18 @@ sequenceDiagram
         V-->>H: Return an error and retain potentially accessed RAM
     end
 ```
+
+`Fs::reset` calls `Server::reset`, which clears negotiated FUSE state and
+invokes `FileSystem::destroy`. `AggregateFs::destroy` is a repeatable session
+cleanup: it clears session handles, nodes, lookup/identity maps, session
+descriptors (while keeping export roots and auxiliary fds), and any freeze
+flag while leaving `registry.alive` unchanged so host-side `register_fd` and
+`remove` continue to work across a guest probe reset before `FUSE_INIT` or a
+`FUSE_DESTROY` opcode. `Drop for Fs` unpublishes the device tag and calls
+`AggregateFs::close`, which latches `registry.alive` to `false` (one-way)
+before clearing any freeze flag and releasing the session, so cached
+`Arc<AggregateFs>` references reject later mutations with `ENODEV` even if
+`init` runs again.
 
 A native worker shutdown failure retains potentially accessed RAM according to
 the common VMM lifecycle. Aggregate rollback applies only to explicitly selected
@@ -377,10 +390,10 @@ matching the device module and whole-VM snapshot support.
 touches nothing else. The handshake, every node and every handle stay, and the
 device remains published under its tag. While the device is frozen,
 `register_fd` and `remove` fail with `EBUSY`, so the export
-table is read-only. `Fs::resume` clears the flag. Reset and drop still close
-the session: reset keeps the export configuration, and drop unpublishes the tag
-first so a control operation that still holds an `Arc<AggregateFs>` cannot
-reach a dead device.
+table is read-only. `Fs::resume` clears the flag. Reset and drop both clear
+the session and its freeze flag; see [Ownership and cleanup](#ownership-and-cleanup)
+for how `FileSystem::destroy` keeps `registry.alive` unchanged while
+`Drop for Fs` unpublishes the tag and calls `AggregateFs::close`.
 
 Boot exports and exports added through `register_fd` are saved with the FUSE
 session. Cold restore reopens each export from the directory supplied by the caller.

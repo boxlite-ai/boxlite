@@ -43,6 +43,9 @@ elif name == "curl":
         destination.write_bytes(b"incorrect tarball")
     else:
         shutil.copyfile(fixture / "source.tar.xz", destination)
+elif name == "x86_64-linux-gnu-strip":
+    target = pathlib.Path(args[-1])
+    target.write_bytes(target.read_bytes() + b" stripped")
 elif name == "make":
     options = dict(arg.split("=", 1) for arg in args if "=" in arg)
     build = pathlib.Path(options["O"])
@@ -152,6 +155,28 @@ class BootBuildContract(unittest.TestCase):
                 self.assertEqual(list(self.tmp.iterdir()), [])
                 self.assertEqual(self.cache.exists(), mode not in ("macos", "bad-download"))
         self.assertIn("positive integer", self.run_build("--jobs", "0", expected=1).stderr)
+
+    def test_strip_vmlinux_uses_strip_debug_and_warns_when_unavailable(self):
+        unstripped = self.run_build()
+        self.assertIn("no x86_64-capable strip tool found", unstripped.stderr)
+        self.assertEqual(self.outputs()["vmlinux"], b"fixture kernel")
+        self.assertEqual(len(self.calls("readelf")), 1)
+
+        strip_stub = self.bin / "x86_64-linux-gnu-strip"
+        strip_stub.write_text(TOOL)
+        strip_stub.chmod(0o755)
+        stripped = self.run_build()
+        self.assertNotIn("no x86_64-capable strip tool found", stripped.stderr)
+        strip_calls = self.calls("x86_64-linux-gnu-strip")
+        self.assertEqual(len(strip_calls), 1)
+        self.assertEqual(strip_calls[0][0], "--strip-debug")
+        self.assertTrue(strip_calls[0][1].endswith("/vmlinux"))
+        # Second build verifies ELF both after compilation and after stripping.
+        self.assertEqual(len(self.calls("readelf")), 3)
+        artifacts = self.outputs()
+        self.assertEqual(artifacts["vmlinux"], b"fixture kernel stripped")
+        checksums = dict(line.split()[::-1] for line in artifacts["SHA256SUMS"].decode().splitlines())
+        self.assertEqual(checksums["vmlinux"], hashlib.sha256(artifacts["vmlinux"]).hexdigest())
 
 
 if __name__ == "__main__":

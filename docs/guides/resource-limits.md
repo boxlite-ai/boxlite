@@ -239,11 +239,11 @@ The guest writes the box size to the container's cgroup, so these files show it:
 | File | Value | Example: `cpus=2, memory_mib=3072` |
 | --- | --- | --- |
 | `/sys/fs/cgroup/cpu.max` | `cpus` × 100000 over a 100000 µs period, lowered by a tighter `max_cpu_time` | `200000 100000` |
-| `/sys/fs/cgroup/memory.max` | `memory_mib` in bytes | `3221225472` |
+| `/sys/fs/cgroup/memory.max` | Active VM memory in bytes (`memory_mib` at boot, updated when online memory resize completes or restores on restart) | `3221225472` |
 | `/sys/fs/cgroup/pids.max` | No limit | `max` |
 
 Unset `cpus` and `memory_mib` show the VM defaults of 1 CPU and 1024 MiB.
-The VM size already enforces these limits. `memory.max` equals the VM memory, so the guest
+The VM size already enforces these limits. `memory.max` matches the active VM memory total (`memory_mib` at boot, updated automatically after an online resize converges or when a completed resize target is restored on restart), so the guest
 kernel's OOM killer normally acts first.
 
 | Container | Cgroup view |

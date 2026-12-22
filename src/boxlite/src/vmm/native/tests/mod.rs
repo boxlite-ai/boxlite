@@ -6,7 +6,8 @@ use std::{fs, io, path::PathBuf, time::Duration};
 use boxlite_shared::{BoxTransport, errors::BoxliteError};
 
 use super::engine::{
-    build_cmdline, build_config, map_vmm_error, needs_vsock_bridge, unsupported_requests,
+    build_cmdline, build_config, map_control_error, map_vm_status, map_vmm_error,
+    needs_vsock_bridge, unsupported_requests,
 };
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::jailer::SecurityOptions;
@@ -182,6 +183,83 @@ fn fake_kernel() -> Vec<u8> {
     b"\x7fELF-stand-in".to_vec()
 }
 
+/// Minimal x86_64 ELF64 image with one `PT_LOAD` segment holding `jmp .` (`eb fe`).
+fn spin_elf_kernel() -> Vec<u8> {
+    const ENTRY: u64 = 0x10_0000;
+    let mut image = vec![0u8; 0x102];
+    image[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    image[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    image[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    image[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    image[24..32].copy_from_slice(&ENTRY.to_le_bytes());
+    image[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    image[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    image[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    image[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    // Program header 0 at offset 64: PT_LOAD, RX, offset 0x100 -> paddr ENTRY.
+    image[64..68].copy_from_slice(&1u32.to_le_bytes());
+    image[68..72].copy_from_slice(&5u32.to_le_bytes());
+    image[72..80].copy_from_slice(&0x100u64.to_le_bytes());
+    image[80..88].copy_from_slice(&(ENTRY + 0xffff_8000_0000_0000).to_le_bytes());
+    image[88..96].copy_from_slice(&ENTRY.to_le_bytes());
+    image[96..104].copy_from_slice(&2u64.to_le_bytes());
+    image[104..112].copy_from_slice(&2u64.to_le_bytes());
+    image[112..120].copy_from_slice(&1u64.to_le_bytes());
+    image[0x100..0x102].copy_from_slice(&[0xeb, 0xfe]);
+    image
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 with /dev/kvm"]
+fn native_control_pauses_resumes_and_reports_status_on_kvm() {
+    use std::sync::{Arc, mpsc};
+
+    use super::engine::NativeVmmInstance;
+    use crate::vmm::{RunContext, VmControl, VmExitReason, VmInstance, VmStatus, VmmError};
+
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&spin_elf_kernel(), None);
+    let spec = test_box.spec(Some(kernel));
+    let instance = Box::new(NativeVmmInstance::create(spec).unwrap());
+
+    let (tx, rx) = mpsc::channel::<Arc<dyn VmControl>>();
+    let runner = std::thread::spawn(move || {
+        instance.run(RunContext::new(move |control| {
+            tx.send(control).unwrap();
+            Ok(())
+        }))
+    });
+
+    let control = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while control.status().unwrap() != VmStatus::Running {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "VM did not reach Running: {:?}",
+            control.status()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(matches!(
+        control.resume(),
+        Err(VmmError::Runtime(BoxliteError::InvalidState(_)))
+    ));
+    control.pause(Duration::from_secs(5)).unwrap();
+    assert_eq!(control.status().unwrap(), VmStatus::Paused);
+    assert!(matches!(
+        control.pause(Duration::from_secs(5)),
+        Err(VmmError::Runtime(BoxliteError::InvalidState(_)))
+    ));
+
+    control.resume().unwrap();
+    assert_eq!(control.status().unwrap(), VmStatus::Running);
+
+    control.stop().unwrap();
+    assert_eq!(runner.join().unwrap().unwrap(), VmExitReason::StopRequested);
+    assert_eq!(control.status().unwrap(), VmStatus::Exited);
+}
+
 #[test]
 fn a_missing_kernel_and_a_virtiofs_root_are_unsupported() {
     let test_box = TestBox::new();
@@ -299,6 +377,10 @@ fn shares_network_and_the_agent_bridge_reach_the_vm_config() {
     assert_eq!(network.mac, [0x02, 0, 0, 0, 0, 1]);
     assert_eq!(network.path, PathBuf::from("/sockets/net.sock"));
     assert!(config.virtio_console);
+    assert_eq!(config.hotplug_mib, 0);
+
+    spec.hotplug_mib = 512;
+    assert_eq!(build_config(&spec).unwrap().hotplug_mib, 512);
 
     spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
         path: PathBuf::from("/sockets/net.sock"),
@@ -342,7 +424,8 @@ fn the_command_line_names_the_root_disk_the_agent_and_its_vsock_ports() {
 
     assert_eq!(
         build_cmdline(&spec, None),
-        "console=hvc0 panic=-1 reboot=k root=/dev/vdb rootfstype=ext4 ro \
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         root=/dev/vdb rootfstype=ext4 ro \
          init=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -373,7 +456,8 @@ fn each_environment_entry_stays_one_kernel_parameter() {
     assert!(!cmdline.contains("BAD="), "{cmdline}");
     assert_eq!(
         cmdline,
-        "console=hvc0 panic=-1 reboot=k root=/dev/vdb rootfstype=ext4 ro \
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         root=/dev/vdb rootfstype=ext4 ro \
          init=/boxlite/bin/boxlite-guest \"FOO=hello root=/dev/vda\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -442,6 +526,7 @@ fn the_vm_config_keeps_disk_ids_and_attach_order() {
 
     assert_eq!(config.vcpu_count, 1);
     assert_eq!(config.memory_mib, 256);
+    assert_eq!(config.hotplug_mib, 0);
     assert_eq!(config.kernel, kernel.path);
     assert_eq!(config.initramfs, kernel.initramfs);
     let disks: Vec<_> = config
@@ -474,6 +559,52 @@ fn the_vm_config_keeps_disk_ids_and_attach_order() {
         ]
     );
     assert!(config.cmdline.starts_with(CONSOLE_CMDLINE));
+}
+
+#[test]
+fn announced_cmdline_matches_build_config_slots_and_hotplug_prefix() {
+    use crate::vmm::native_cmdline::{HOTPLUG_CMDLINE, announced_cmdline, announced_cmdline_len};
+
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let mut spec = runtime_like_spec(&test_box, Some(kernel));
+    spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+        path: PathBuf::from("/sockets/net.sock"),
+        connection_type: crate::net::ConnectionType::UnixStream,
+        mac_address: [0x02, 0, 0, 0, 0, 1],
+    });
+
+    for (hotplug_mib, include_hotplug) in [(0, false), (512, true)] {
+        spec.hotplug_mib = hotplug_mib;
+        let config = build_config(&spec).unwrap();
+        let slot_count = config.disks.len()
+            + 1 // balloon
+            + usize::from(config.filesystem.is_some())
+            + usize::from(config.vsock.is_some())
+            + usize::from(config.network.is_some())
+            + usize::from(config.virtio_console)
+            + usize::from(config.hotplug_mib > 0);
+        let mmio_prefix = (0..slot_count)
+            .map(|index| {
+                let index = index as u32;
+                let base = 0xd000_0000_u64 + u64::from(index) * 0x1000;
+                let gsi = 5 + index + u32::from(5 + index >= 8);
+                format!("virtio_mmio.device=4K@{base:#x}:{gsi}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = if include_hotplug {
+            format!("{HOTPLUG_CMDLINE} {}", config.cmdline)
+        } else {
+            config.cmdline
+        };
+        let expected = format!("{mmio_prefix} {body}");
+        assert_eq!(announced_cmdline(&spec, include_hotplug), expected);
+        assert_eq!(
+            announced_cmdline_len(&spec, include_hotplug),
+            expected.len()
+        );
+    }
 }
 
 #[test]
@@ -528,6 +659,49 @@ fn host_causes_and_configuration_bounds_map_to_typed_errors() {
         matches!(&error, BoxliteError::Engine(message) if message.contains(": ")),
         "the cause chain is kept: {error:?}"
     );
+}
+
+#[test]
+fn native_control_maps_vm_status_and_control_errors() {
+    use crate::vmm::{VmStatus, VmmError};
+    use boxlite_vmm::{ControlReason, Error, VmStatus as NativeStatus};
+
+    assert_eq!(map_vm_status(NativeStatus::Created), VmStatus::Created);
+    assert_eq!(map_vm_status(NativeStatus::Running), VmStatus::Running);
+    assert_eq!(map_vm_status(NativeStatus::Pausing), VmStatus::Pausing);
+    assert_eq!(map_vm_status(NativeStatus::Paused), VmStatus::Paused);
+    assert_eq!(map_vm_status(NativeStatus::Stopping), VmStatus::Stopping);
+    assert_eq!(map_vm_status(NativeStatus::Exited), VmStatus::Exited);
+
+    for reason in [ControlReason::Unsupported, ControlReason::UnsupportedDevice] {
+        assert!(matches!(
+            map_control_error(Error::Control {
+                operation: "request_pause",
+                reason,
+            }),
+            VmmError::Unsupported("request_pause")
+        ));
+    }
+    assert!(matches!(
+        map_control_error(Error::Control {
+            operation: "wait_paused",
+            reason: ControlReason::DeadlineTimeout,
+        }),
+        VmmError::Io(error) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    for reason in [ControlReason::InvalidState, ControlReason::TerminalOutcome] {
+        assert!(matches!(
+            map_control_error(Error::Control {
+                operation: "resume",
+                reason,
+            }),
+            VmmError::Runtime(BoxliteError::InvalidState(_))
+        ));
+    }
+    assert!(matches!(
+        map_control_error(Error::InvalidVcpuCount(0)),
+        VmmError::Runtime(BoxliteError::InvalidArgument(_))
+    ));
 }
 
 #[tokio::test]
@@ -661,4 +835,247 @@ async fn grows_a_disk_through_the_shim_control_socket() {
     assert_eq!(exit, ProcessExit::Code(0), "console:\n{console}");
     assert!(console.contains("GROW_AFTER 4096"), "console:\n{console}");
     assert_eq!(fs::metadata(&disk).unwrap().len(), 2 << 20);
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL, VMM_DISK_GROW_INIT and a boxlite-shim built with native"]
+async fn pauses_and_resumes_through_the_shim_control_socket() {
+    use crate::vmm::vmm_socket::{
+        ControlError, ControlOp, ControlReply, VmCommand, VmReply, exchange,
+    };
+
+    let test_box = TestBox::new();
+    let kernel = fs::read(std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL")).unwrap();
+    let init =
+        fs::read(std::env::var_os("VMM_DISK_GROW_INIT").expect("set VMM_DISK_GROW_INIT")).unwrap();
+    let archive = m1_initramfs::newc_archive("init", &init);
+    let prepared = test_box.stage_kernel(&kernel, Some(&archive));
+    fs::create_dir_all(test_box.layout.disks_dir()).unwrap();
+    let disk = test_box.layout.disk_path();
+    fs::File::create(&disk).unwrap().set_len(1 << 20).unwrap();
+    let mut spec = test_box.spec(Some(prepared));
+    spec.block_devices.add(BlockDevice {
+        block_id: "vda".to_string(),
+        disk_path: disk,
+        read_only: false,
+        format: DiskFormat::Raw,
+    });
+
+    let mut controller = ShimController::new(
+        find_binary("boxlite-shim").unwrap(),
+        VmmKind::Native,
+        test_box.box_id.clone(),
+        BoxOptions::default(),
+        test_box.layout.clone(),
+    )
+    .unwrap();
+    let handler = controller.start(&spec).await.unwrap();
+    let started = std::time::Instant::now();
+    while !test_box.console().contains("GROW_BEFORE") {
+        assert!(
+            started.elapsed() < SHIM_TIMEOUT && handler.is_running(),
+            "console:\n{}\nexit: {:?}",
+            test_box.console(),
+            fs::read_to_string(test_box.layout.exit_file_path())
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let path = test_box.layout.sockets().vmm_sock();
+    let send = |op| {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            exchange(&path, op, None, Duration::from_secs(15)).unwrap()
+        })
+    };
+    assert_eq!(
+        send(ControlOp::Vm {
+            command: VmCommand::Pause,
+        })
+        .await
+        .unwrap(),
+        Ok(ControlReply::Vm(VmReply::Paused))
+    );
+    assert!(matches!(
+        send(ControlOp::Vm {
+            command: VmCommand::Pause,
+        })
+        .await
+        .unwrap(),
+        Err(ControlError::Failed(_))
+    ));
+    assert_eq!(
+        send(ControlOp::Vm {
+            command: VmCommand::Resume,
+        })
+        .await
+        .unwrap(),
+        Ok(ControlReply::Vm(VmReply::Resumed))
+    );
+    assert_eq!(
+        send(ControlOp::Vm {
+            command: VmCommand::Stop,
+        })
+        .await
+        .unwrap(),
+        Ok(ControlReply::Vm(VmReply::StopRequested))
+    );
+    let exit = tokio::time::timeout(
+        SHIM_TIMEOUT,
+        ProcessMonitor::new(handler.pid()).wait_for_exit(),
+    )
+    .await
+    .expect("the shim exits within the timeout");
+    assert_eq!(
+        exit,
+        ProcessExit::Code(0),
+        "console:\n{}",
+        test_box.console()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL, VMM_HOTPLUG_INIT and the native shim"]
+async fn changes_a_memory_target_through_the_shim_control_socket() {
+    use futures::FutureExt;
+
+    use crate::vmm::vmm_socket::{
+        ControlError, ControlOp, ControlReply, MemoryObservation, exchange,
+    };
+
+    let test_box = TestBox::new();
+    let kernel = fs::read(std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL")).unwrap();
+    let init =
+        fs::read(std::env::var_os("VMM_HOTPLUG_INIT").expect("set VMM_HOTPLUG_INIT")).unwrap();
+    let archive = m1_initramfs::newc_archive("init", &init);
+    let prepared = test_box.stage_kernel(&kernel, Some(&archive));
+    let mut spec = test_box.spec(Some(prepared));
+    spec.guest_entrypoint.args.push("--hotplug-test".into());
+    spec.memory_mib = Some(512);
+    spec.hotplug_mib = 1024;
+
+    let mut controller = ShimController::new(
+        find_binary("boxlite-shim").unwrap(),
+        VmmKind::Native,
+        test_box.box_id.clone(),
+        BoxOptions::default(),
+        test_box.layout.clone(),
+    )
+    .unwrap();
+    let mut handler = controller.start(&spec).await.unwrap();
+    let scenario = std::panic::AssertUnwindSafe(async {
+        let wait_for_marker = async |marker: &str| {
+            tokio::time::timeout(SHIM_TIMEOUT, async {
+                while !test_box.console().contains(marker) {
+                    assert!(handler.is_running(), "shim exited: {}", test_box.console());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing {marker}: {}", test_box.console()));
+        };
+        let path = test_box.layout.sockets().vmm_sock();
+        let request = async |target_mib| {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                exchange(
+                    &path,
+                    ControlOp::Memory { target_mib },
+                    None,
+                    Duration::from_secs(15),
+                )
+                .unwrap()
+            })
+            .await
+            .unwrap()
+        };
+
+        wait_for_marker("HOTPLUG_BASE").await;
+        assert!(matches!(
+            request(Some(1152)).await,
+            Err(ControlError::InvalidInput(_))
+        ));
+        assert_eq!(
+            request(None).await,
+            Ok(ControlReply::Memory(MemoryObservation {
+                requested_mib: 0,
+                plugged_mib: 0,
+                mapped_mib: 0,
+                retained_empty_mib: 0,
+            }))
+        );
+        assert_eq!(
+            request(Some(1024)).await,
+            Ok(ControlReply::MemoryTargetPublished)
+        );
+        wait_for_marker("HOTPLUG_USED").await;
+        assert_eq!(
+            request(None).await,
+            Ok(ControlReply::Memory(MemoryObservation {
+                requested_mib: 1024,
+                plugged_mib: 1024,
+                mapped_mib: 1024,
+                retained_empty_mib: 0,
+            }))
+        );
+        assert_eq!(
+            request(Some(256)).await,
+            Ok(ControlReply::MemoryTargetPublished)
+        );
+        wait_for_marker("HOTPLUG_GUEST_OK").await;
+        let shrunk = tokio::time::timeout(SHIM_TIMEOUT, async {
+            loop {
+                let reply = request(None).await;
+                let Ok(ControlReply::Memory(observed)) = reply else {
+                    panic!("missing shrink status: {reply:?}");
+                };
+                if observed.plugged_mib == 256 {
+                    break observed;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("guest unplugs memory to 256 MiB");
+        assert_eq!(shrunk.requested_mib, 256);
+        assert_eq!(shrunk.plugged_mib, 256);
+        assert_eq!(shrunk.retained_empty_mib, 0);
+        // The remaining blocks may occupy more than two slots.
+        assert!((256..=1024).contains(&shrunk.mapped_mib));
+        assert!(shrunk.mapped_mib.is_multiple_of(128));
+
+        assert_eq!(
+            request(Some(0)).await,
+            Ok(ControlReply::MemoryTargetPublished)
+        );
+        let released = tokio::time::timeout(SHIM_TIMEOUT, async {
+            loop {
+                let reply = request(None).await;
+                let Ok(ControlReply::Memory(observed)) = reply else {
+                    panic!("missing hotplug status: {reply:?}");
+                };
+                if observed.plugged_mib == 0 {
+                    break observed;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("guest unplugs the remaining memory");
+        assert_eq!(
+            released,
+            MemoryObservation {
+                requested_mib: 0,
+                plugged_mib: 0,
+                mapped_mib: 0,
+                retained_empty_mib: 0,
+            }
+        );
+    })
+    .catch_unwind()
+    .await;
+    handler.stop().unwrap();
+    if let Err(panic) = scenario {
+        std::panic::resume_unwind(panic);
+    }
 }

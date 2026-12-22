@@ -102,38 +102,54 @@ def test_cli_run_exec_chain(cli):
 
 # `run` without `-d` is a different code path, not a nicer spelling of the
 # same one: it is create → WS `/boxes/{id}/attach` → `POST /start`
-# (src/boxlite/src/rest/litebox.rs:209-235), so the box's main process is
-# streamed over a socket the detached form never opens. On a cloud stage that
-# upgrade is answered with a bare 503, every time:
+# (`src/cli/src/commands/run.rs`, `RestBox::attach` in
+# `src/boxlite/src/rest/litebox.rs`), so the box's main process is streamed
+# over a socket the detached form never opens.
 #
-#   network error: upstream returned HTTP 503 Service Unavailable ...
-#   upstream connect error or disconnect/reset before headers
+# Both remote stages and the local managed stack fail this path, for different
+# reasons:
 #
-# The body is an envelope the API never produces, so the refusal comes from the
-# load balancing in front of it — a global LB plus a regional internal one on
-# GCP (apps/infra/mdeploy/stack/providers/gcp/api.ts:2), an ALB on AWS
-# (apps/infra/docs/networking.md:40). Which of those hops drops the upgrade is
-# not established; only that the API is not what answered.
+# - Remote cloud stages answer the WS upgrade with a bare 503:
+#     network error: upstream returned HTTP 503 Service Unavailable ...
+#     upstream connect error or disconnect/reset before headers
+#   The body is an envelope the API never produces, so the refusal comes from
+#   the load balancing in front of it — a global LB plus a regional internal
+#   one on GCP (apps/infra/mdeploy/stack/providers/gcp/api.ts:2), an ALB on
+#   AWS (apps/infra/docs/networking.md:40).
+# - The local managed stack reaches `boxlite-api` directly on :3000 with no
+#   API load balancer (its :3001 proxy serves box previews), but `POST /boxes`
+#   auto-starts the box (`apps/runner/pkg/boxlite/client.go`) before WS
+#   `/boxes/{id}/attach` arrives. `ExecManager.AttachMain`
+#   (`apps/runner/pkg/boxlite/exec_manager.go`) only attaches to a live
+#   `IsMainSession` in guest inventory and returns 404 (`execution not found`)
+#   for an already-exited short command; pre-start main attach is only
+#   supported by `boxlite serve`.
 #
-# The create lands first, so a failed run still leaves a box behind — which is
-# why this case names its box and removes it by name afterwards.
-#
-# Hence the condition: a local stack reaches boxlite-api on :3000 with no load
-# balancer in front of it, so nothing there plays that role — its own proxy on
-# :3001 (apps/e2e/bootstrap.sh:166-169) serves box previews, not API ingress.
-# An unconditional strict xfail would turn a local pass into an XPASS failure
-# and take `make test:e2e` red with it. What a local stack actually does with
-# the attached form is untested, and this mark claims nothing about it.
+# The create lands first in both environments, so a failed run leaves a box
+# behind — which is why this case names its box and removes it by name
+# afterwards.
 FOREGROUND_RUN_ATTACH_503 = (
     "attached `boxlite run` cannot reach a cloud stage: the WS upgrade to "
-    "/boxes/{id}/attach (src/boxlite/src/rest/litebox.rs:235) is refused with "
-    "a bare 503 by the load balancing in front of the API, after the box has "
-    "already been created"
+    "/boxes/{id}/attach (RestBox::attach in src/boxlite/src/rest/litebox.rs) "
+    "is refused with a bare 503 by the load balancing in front of the API, "
+    "after the box has already been created"
+)
+FOREGROUND_RUN_ATTACH_LOCAL_404 = (
+    "attached `boxlite run` fails on the local managed stack: POST /boxes "
+    "auto-starts the box (apps/runner/pkg/boxlite/client.go) and runner "
+    "AttachMain (apps/runner/pkg/boxlite/exec_manager.go) returns 404 "
+    "`execution not found` for an already-exited short command (pre-start "
+    "main attach is unsupported on the managed stack)"
 )
 
 
 @pytest.mark.xfail(
-    condition=STAGE_IS_REMOTE, strict=True, reason=FOREGROUND_RUN_ATTACH_503
+    strict=True,
+    reason=(
+        FOREGROUND_RUN_ATTACH_503
+        if STAGE_IS_REMOTE
+        else FOREGROUND_RUN_ATTACH_LOCAL_404
+    ),
 )
 def test_cli_run_foreground_streams_command_output(cli):
     """`boxlite run <image> <cmd>` must stream the command's stdout and

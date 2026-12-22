@@ -165,12 +165,28 @@ func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) e
 	return nil
 }
 
+func (c *Client) checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[string]string) (string, error) {
+	return prepareImportArchive(source.Path, func(data []byte) ([]byte, error) {
+		if err := validateCheckpointImportMemory(data, source.Artifact); err != nil {
+			return nil, err
+		}
+		if source.Artifact.NormalizedKind() == checkpoint.KindDisk {
+			var err error
+			data, err = c.rebindAgentBundle(data)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return checkpointImportManifest(data, source.Artifact.PinnedImage, env)
+	})
+}
+
 // Native export writes manifest.json first. Replace only that member, then copy
 // the raw tar tail unchanged: decoding/re-encoding disk members with Go's tar
 // writer would lose GNU sparse metadata. Native import owns all disk validation.
-// The plain tar stays beside the download until the restore worker releases it.
-func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[string]string) (_ string, err error) {
-	file, err := os.Open(source.Path)
+// Return the original path when a migration needs no manifest change.
+func prepareImportArchive(path string, rewrite func([]byte) ([]byte, error)) (_ string, err error) {
+	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
@@ -184,13 +200,14 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 	if err != nil {
 		return "", err
 	}
-	if err := validateCheckpointImportMemory(manifest, source.Artifact); err != nil {
-		return "", err
-	}
-	manifest, err = checkpointImportManifest(manifest, source.Artifact.PinnedImage, env)
+	updated, err := rewrite(manifest)
 	if err != nil {
 		return "", err
 	}
+	if bytes.Equal(updated, manifest) {
+		return path, nil
+	}
+	manifest = updated
 	var prefix bytes.Buffer
 	writer := tar.NewWriter(&prefix)
 	header.Size = int64(len(manifest))
@@ -203,7 +220,7 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 	if err := writer.Close(); err != nil {
 		return "", err
 	}
-	output, err := os.CreateTemp(filepath.Dir(source.Path), "import-*.tar")
+	output, err := os.CreateTemp(filepath.Dir(path), "import-*.tar")
 	if err != nil {
 		return "", err
 	}

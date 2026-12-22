@@ -109,6 +109,10 @@ let runtime = BoxliteRuntime::default_runtime();
 | `images` | `fn images(&self) -> BoxliteResult<ImageHandle>` | The images this runtime can boot from; never fails |
 | `checkpoints` | `fn checkpoints(&self) -> CheckpointHandle` | Get the handle for managed checkpoints |
 
+Box names match exactly. If a box ID starts with `c4`, you can still create or
+clone a box named `c4`. `get_or_create` reuses only the box named `c4`.
+Local `get` accepts an unambiguous ID prefix when no exact ID or name matches.
+
 Local `remove()` returns `InvalidState` while a disk operation is busy or the disk
 lock file is missing. Retry busy removal after the operation finishes. For a
 missing lock, restore it or restart the runtime for recovery before retrying.
@@ -455,7 +459,7 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 | `ssh` | `fn ssh(&self) -> SshHandle` | Control SSH (local or REST-backed); only configure may implicitly start or resume the box |
 | `network` | `fn network(&self) -> NetworkHandle` | Get box-scoped policy and tunnel operations |
 | `start` | `async fn start(&self) -> BoxliteResult<()>` | Start the box |
-| `resize` | `async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources>` | Query or grow a running native Linux box's root disk |
+| `resize` | `async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources>` | Query resources, grow the root disk, or adjust VM memory |
 | `run` | `async fn run(&self, command: BoxCommand) -> BoxliteResult<Execution>` | Run command |
 | `metrics` | `async fn metrics(&self) -> BoxliteResult<BoxMetrics>` | Get box metrics |
 | `stop` | `async fn stop(&self) -> BoxliteResult<()>` | Stop the box |
@@ -497,7 +501,7 @@ use boxlite::ResizeOptions;
 
 # async fn example(bx: &boxlite::LiteBox) -> boxlite::BoxliteResult<()> {
 let current = bx.resize(ResizeOptions::default()).await?;
-let grown = bx.resize(ResizeOptions { disk_size_gb: Some(20) }).await?;
+let grown = bx.resize(ResizeOptions { disk_size_gb: Some(20), ..Default::default() }).await?;
 assert_eq!(grown.disk_size_gb, 20);
 # Ok(())
 # }
@@ -510,6 +514,7 @@ The guest reaps the resize command alongside other executions, so their exit res
 The runtime saves the target in box state after both steps succeed. The creation option keeps its original value.
 
 The operation continues in the runtime if the caller drops its waiting future.
+
 Resize serializes with stop and disk-copy operations; a handle from an earlier VM run is rejected.
 
 If the device reply is lost or times out, the result is unknown and the previously saved target is retained. Retry the same absolute target or query the current image capacity.
@@ -557,6 +562,60 @@ as invalid format); disk-only archives are supported through v7. See
 Rust source migration: replace `ExportOptions {}` with `ExportOptions::default()`
 for disk-only export.
 
+#### Online memory resize
+
+Local Linux x86_64 native Boxes enable online memory resize automatically with an internal default ceiling of `min(boot_mib * 8, 32768)` MiB, rounded down to 128 MiB increments from boot RAM (for example, 512 MiB → 4096 MiB, 1024 MiB → 8192 MiB).
+When `memory_mib` is already at or above 32768 MiB, or leaves less than 128 MiB of headroom below 32768 MiB, the internal hotplug window is 0 (virtio-mem is not attached automatically, and explicit memory resize requests return `InvalidArgument`).
+Use the [qualified BoxLite ELF kernel](../../../src/vmm/boot/README.md) and a guest agent with memory observation and container cgroup limit update support.
+
+A custom kernel without automatic memory onlining can still boot normally when there is no prior completed resize target to restore; calling `resize` with a `memory_mib` target returns `Unsupported`.
+
+The largest target is the default ceiling, and boot RAM is the smallest target.
+Targets are absolute VM totals in 128 MiB increments from boot RAM; targets above the ceiling or not aligned to 128 MiB increments return `InvalidArgument`.
+
+This example uses a Box that boots with 512 MiB (default ceiling 4096 MiB).
+
+```rust,no_run
+use boxlite::ResizeOptions;
+
+# async fn example(bx: &boxlite::LiteBox) -> boxlite::BoxliteResult<()> {
+let resources = bx.resize(ResizeOptions {
+    memory_mib: Some(1024),
+    ..Default::default()
+}).await?;
+assert_eq!(resources.memory_mib, Some(1024));
+assert_eq!(resources.plugged_hotplug_memory_mib, Some(512));
+# Ok(())
+# }
+```
+
+The container's cgroup `memory.max` starts at `memory_mib`, updates automatically when an online grow or shrink converges, and is set to the restored target on restart.
+Usable guest memory also depends on current VM capacity and kernel overhead.
+
+Host address-space limits apply as the VMM maps memory for each grow.
+If a mapping fails, the grow can remain incomplete and the last completed target is retained.
+Host cgroup limits also apply when guest workloads touch the newly mapped memory.
+
+An empty request reports the current disk capacity (`disk_size_gb`), and when online memory resize is enabled, the last completed memory total (`memory_mib`), requested target (`requested_memory_mib`), plugged hotplug memory (`plugged_hotplug_memory_mib`), and pending target (`pending_memory_mib`).
+A shrink can remain incomplete while the guest uses too much memory or KVM retains an empty mapping.
+
+If the 60-second operation times out, query progress and retry the same target.
+The guest may wait longer than one API deadline between unplug attempts.
+A different target is rejected while an earlier target remains incomplete.
+
+A fresh VM restores only the last completed target before starting the workload.
+Directories added through [MountHandle](#mounthandle) are also restored at startup.
+
+| Event | Durable state | Next action |
+|---|---|---|
+| Target accepted | The runtime saves the pending target before sending it to the VMM. | Wait for the VMM and guest to agree. |
+| Deadline expires | The pending target and last completed target are retained. | Query progress or retry the same target. |
+| Memory converges | After the VMM, guest, and container cgroup `memory.max` all converge, the runtime saves the completed target and clears pending (a cgroup limit failure retains `pending_memory_mib` for idempotent retry of the same target). | Request another target if needed. |
+| Fresh VM starts | The runtime reads the last completed target from the prior run. | Restore it before starting the workload. |
+
+Use `..Default::default()` in `BoxOptions` and `ResizeOptions` literals that omit optional fields.
+Use `..` when destructuring only part of a resource result.
+
 #### ExecutionsHandle
 
 `LiteBox::executions()` returns an owned, cloneable `ExecutionsHandle` without
@@ -589,9 +648,8 @@ conflict rather than silently returning no output.
 #### MountHandle
 
 `LiteBox::mount()` returns an owned, cloneable `MountHandle`. Mounts of host
-directories and of the local runtime's managed volumes require the
-`native-vmm` experimental feature and the local Linux x86_64 native engine.
-Changes require a container configured without `CAP_SYS_ADMIN`.
+directories and of the local runtime's managed volumes require the local Linux
+x86_64 native engine and a container configured without `CAP_SYS_ADMIN`.
 
 REST runtimes expose the same four methods against a local `boxlite serve`
 with `runtime_mounts_enabled`: `source` names a directory on the server host,
@@ -808,6 +866,9 @@ pub struct BoxInfo {
 
     /// Allocated memory in MiB
     pub memory_mib: u32,
+
+    /// VMM running this box (`Some(...)` locally; `None` over REST)
+    pub vmm: Option<VmmKind>,
 
     /// Current network configuration and resolved local publications
     pub network: Option<NetworkInfo>,
@@ -1138,7 +1199,7 @@ pub struct BoxOptions {
     /// CPU allocation (default: 1); fractions require a Linux execution host
     pub cpus: Option<f64>,
 
-    /// Memory in MiB (default: 512)
+    /// Memory in MiB (default: 1024)
     pub memory_mib: Option<u32>,
 
     /// Requested virtual root disk capacity in GiB at creation.
@@ -1250,6 +1311,8 @@ pub struct AdvancedBoxOptions {
     pub isolate_mounts: bool,
     pub health_check: Option<HealthCheckOptions>,
     pub network_rate_limit: NetworkRateLimit,
+    pub vmm: Option<VmmKind>,
+    pub privileged: bool,
 }
 ```
 
@@ -1260,6 +1323,26 @@ pub struct AdvancedBoxOptions {
 | `isolate_mounts` | `bool` | `false` | Enable bind mount isolation (requires CAP_SYS_ADMIN on Linux) |
 | `health_check` | `Option<HealthCheckOptions>` | `None` | Optional guest-agent health monitoring |
 | `network_rate_limit` | `NetworkRateLimit` | Unlimited | Per-direction rate limit for the box's interface, in kilobits/sec. Local runtime only; see [NetworkRateLimit](#networkratelimit) |
+| `vmm` | `Option<VmmKind>` | `None` (`VmmKind::Libkrun`) | Select the VMM (`VmmKind::Libkrun` or `VmmKind::Native`). Local runtime only (`RestRuntime` rejects it with `Unsupported`). Persisted with the box; `get_or_create` refuses cross-VMM reuse. Serializes lowercase (`"libkrun"`, `"native"`), accepts legacy `"engine"` JSON key on deserialize, and is omitted when `None` |
+| `privileged` | `bool` | `false` | Full guest capabilities and writable guest kernel mounts; host sandbox policy is unchanged |
+
+#### VmmKind
+
+Re-exported at crate root as `boxlite::VmmKind`.
+
+```rust
+use boxlite::{AdvancedBoxOptions, BoxOptions, VmmKind};
+
+let options = BoxOptions {
+    advanced: AdvancedBoxOptions {
+        vmm: Some(VmmKind::Libkrun),
+        ..Default::default()
+    },
+    ..Default::default()
+};
+```
+
+`VmmKind::as_str()` and `Display` emit lowercase `"libkrun"`, `"native"`, or `"firecracker"`. Deserialization accepts lowercase values and legacy PascalCase spellings (`"Libkrun"`, `"Native"`, `"Firecracker"`). `VmmKind::Firecracker` is unimplemented and rejected at box creation with `BoxliteError::Unsupported`. Passing a custom kernel in `advanced.kernel` requires `ExperimentalFeature::CustomKernel`.
 
 ### RootfsSpec
 

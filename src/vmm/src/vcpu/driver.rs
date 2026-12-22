@@ -21,7 +21,7 @@ use crate::{
     Error, Result,
     config::cpu_mask,
     events::{Event, RECHECK},
-    lifecycle::{DriveAction, VmStatus},
+    lifecycle::{DriveAction, StartupPhase, VmStatus},
 };
 
 const KICK_RETRY: Duration = Duration::from_millis(10);
@@ -69,14 +69,14 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
     pub(crate) fn new(vcpus: &'env Workers<'env, H>) -> Self {
         Self {
             vcpus,
-            slots: (0..vcpus.boot_count).map(|_| Slot::Unavailable).collect(),
+            slots: (0..vcpus.max_vcpus).map(|_| Slot::Unavailable).collect(),
             current: vcpus.boot_count,
             pending_pause_kicks: 0,
         }
     }
 
     pub(crate) fn spawn_boot(&mut self, scope: &'scope Scope<'scope, 'env>) -> Result<()> {
-        for id in 0..self.vcpus.boot_count {
+        for id in 0..self.vcpus.max_vcpus {
             let vcpus = self.vcpus;
             let retire = Arc::new(AtomicBool::new(false));
             let worker_retire = Arc::clone(&retire);
@@ -93,7 +93,9 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
     }
 
     pub(crate) fn interval(&self) -> Duration {
-        if !self.vcpus.lifecycle.startup_complete() || self.pending_pause_kicks != 0 {
+        if self.vcpus.lifecycle.startup_phase() != StartupPhase::Checkpoint
+            || self.pending_pause_kicks != 0
+        {
             KICK_RETRY
         } else {
             RECHECK
@@ -108,7 +110,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         if self.vcpus.sender.is_stopping() {
             return DriveAction::Idle;
         }
-        let starting = !self.vcpus.lifecycle.startup_complete();
+        let starting = self.vcpus.lifecycle.startup_phase() != StartupPhase::Checkpoint;
         let participants = if starting {
             for slot in &mut self.slots {
                 if let Slot::Attached(worker) = slot {
@@ -145,7 +147,35 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
     }
 
     fn drive_startup(&mut self, before_entry: impl FnOnce() -> Result<()>) -> Result<()> {
-        if self.attached_mask() == cpu_mask(self.vcpus.boot_count) {
+        if self.vcpus.lifecycle.startup_phase() == StartupPhase::Configuring {
+            if self.attached_mask() != cpu_mask(self.vcpus.max_vcpus) {
+                return Ok(());
+            }
+            self.vcpus.lifecycle.release_surplus();
+        }
+
+        for id in self.vcpus.boot_count..self.vcpus.max_vcpus {
+            let slot = &mut self.slots[usize::from(id)];
+            if matches!(slot, Slot::Attached(worker) if worker.thread.is_finished()) {
+                let Slot::Attached(worker) = mem::replace(slot, Slot::Unavailable) else {
+                    unreachable!("the finished worker is attached");
+                };
+                match worker.join(id)? {
+                    WorkerOutput::Detached(detached, result) => {
+                        *slot = Slot::Detached(detached);
+                        result?;
+                    }
+                    WorkerOutput::Failed(error) => return Err(error),
+                    WorkerOutput::Stopped if self.vcpus.sender.is_stopping() => return Ok(()),
+                    WorkerOutput::Stopped => return Err(Error::VcpuNotParked { vcpu: id.into() }),
+                }
+            }
+        }
+
+        if self.slots[usize::from(self.vcpus.boot_count)..]
+            .iter()
+            .all(|slot| matches!(slot, Slot::Detached(_)))
+        {
             before_entry()?;
             self.vcpus.lifecycle.finish_startup();
         }

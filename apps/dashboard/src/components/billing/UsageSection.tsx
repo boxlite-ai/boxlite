@@ -8,6 +8,7 @@ import { ResourceEmptyState } from '@/components/ResourceLayout'
 import { Panel, SectionTitle } from '@/components/ascii'
 import { CostOverTime } from '@/components/billing/CostOverTime'
 import { ThisCycleCard } from '@/components/billing/ThisCycleCard'
+import { UsageCostCard } from '@/components/billing/UsageCostCard'
 import { ConcurrencyTimeline } from '@/components/billing/ConcurrencyTimeline'
 import { AggregatedUsageChart, ResourceUsageBreakdown, UsageSummary } from '@/components/spending/AggregatedUsageChart'
 import { BoxUsageTable } from '@/components/spending/BoxUsageTable'
@@ -32,8 +33,9 @@ const analyticsQuickRanges: QuickRangesConfig = {
 
 /**
  * The Usage tab, on the billing service's own numbers (Subscription.md v2):
- * the current cycle's quota meter and cost split by who funded it — then the
- * analytics-backed resource sections when an analytics deployment exists.
+ * the current cycle's quota meter, list-price usage per Box from archived
+ * usage periods, and cost split by who funded it — then the analytics-backed
+ * resource sections when an analytics deployment exists.
  * Everything shown is served state; sections whose data has no API stay absent
  * rather than invented.
  */
@@ -81,6 +83,7 @@ export function UsageSection() {
   return (
     <div className="flex flex-col gap-8">
       <ThisCycleCard />
+      <UsageCostCard />
       <CostOverTime />
       <ConcurrencyTimeline />
 

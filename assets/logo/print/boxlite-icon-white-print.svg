@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="84" height="96" viewBox="-47.301 -54 94.603 108" role="img" aria-label="BoxLite">
+<path class="rear" d="M0 -50V-31M-43.301 25L-26.84662 15.5M43.301 25L26.84662 15.5" fill="none" stroke="#FFFFFF" stroke-width="0.732047" stroke-dasharray="4.5049048 2.2524524" stroke-dashoffset="3.097122"/>
+  <path class="frame" d="M0 -50L43.301 -25V25L0 50 -43.301 25V-25ZM-43.301 -25L-24.64718 -14.2305M43.301 -25L24.64718 -14.2305M0 50V28.461" fill="none" stroke="#FFFFFF" stroke-width="1.1262262"/>
+  <g id="scout">
+    <path class="left" d="M-18.585 -10.73L0 0V21.461L-18.585 10.73Z" fill="none"/>
+    <path class="right" d="M18.585 -10.73L0 0V21.461L18.585 10.73Z" fill="none"/>
+    <path class="top" d="M0 -21.461L18.585 -10.73 0 0 -18.585 -10.73Z" fill="#FFFFFF"/>
+    <path class="rim" d="M0 -21.461L18.585 -10.73V10.73L0 21.461 -18.585 10.73V-10.73ZM-18.585 -10.73L0 0L18.585 -10.73" fill="none" stroke="#FFFFFF" stroke-width="1.6893393" stroke-linejoin="round"/>
+    <g class="eyes" id="scout-eyes" fill="#FFFFFF">
+      <rect x="-10.6" y="2" width="6.7" height="9" rx="3.35"/>
+      <rect x="3.9" y="2" width="6.7" height="9" rx="3.35"/>
+    </g>
+  </g>
+</svg>

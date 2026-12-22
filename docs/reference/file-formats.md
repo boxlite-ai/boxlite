@@ -132,6 +132,9 @@ BoxLite keeps box configuration and state (`box_config`, `box_state`), the image
 (`image_index`), base disks (`base_disk`), and snapshots in one SQLite database. There are no
 per-box configuration files.
 
+`box_config` indexes `id` (primary key) and `name` (`UNIQUE`), so box lookups by exact ID,
+exact name, and non-empty ID prefix run as indexed queries rather than full-table scans.
+
 **Location:** `~/.boxlite/db/boxlite.db`
 
 **Tools:**

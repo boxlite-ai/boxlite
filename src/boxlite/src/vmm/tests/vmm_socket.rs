@@ -925,7 +925,7 @@ mod mounts {
             ControlOp::RemoveMount { export } => registry
                 .remove(tag, &export)
                 .map(|_| ControlReply::MountUpdated),
-            ControlOp::ResizeDisk { .. } | ControlOp::Vm { .. } => {
+            ControlOp::ResizeDisk { .. } | ControlOp::Memory { .. } | ControlOp::Vm { .. } => {
                 Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             }
         };
@@ -1151,7 +1151,7 @@ mod mounts {
     }
 
     #[test]
-    fn another_uid_is_refused_mount_control() {
+    fn another_uid_is_refused_mount_and_memory_control() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1167,7 +1167,7 @@ mod mounts {
         std::thread::spawn(move || {
             serve_connections(
                 &runtime(),
-                listener.incoming().take(2),
+                listener.incoming().take(4),
                 owner,
                 move |op, directory| {
                     seen.fetch_add(1, Ordering::SeqCst);
@@ -1177,6 +1177,13 @@ mod mounts {
             )
         });
         for (op, directory) in [
+            (ControlOp::Memory { target_mib: None }, None),
+            (
+                ControlOp::Memory {
+                    target_mib: Some(128),
+                },
+                None,
+            ),
             (ControlOp::ListMounts, None),
             (
                 registration("/data", REQUEST_ID),
@@ -1207,5 +1214,60 @@ mod mounts {
             Duration::from_millis(100),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn http_memory_reaches_the_handler_and_rejects_invalid_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| match op {
+        ControlOp::Memory {
+            target_mib: Some(512),
+        } => Ok(ControlReply::MemoryTargetPublished),
+        ControlOp::Memory { target_mib: None } => Ok(ControlReply::Memory(MemoryObservation {
+            requested_mib: 512,
+            plugged_mib: 256,
+            mapped_mib: 256,
+            retained_empty_mib: 128,
+        })),
+        _ => Err(ControlError::InvalidInput("unexpected op".into())),
+    })
+    .unwrap();
+
+    let set_reply = raw_http(&path, "POST", MEMORY_PATH, br#"{"target_mib":512}"#);
+    assert!(set_reply.starts_with("HTTP/1.1 200 "), "{set_reply}");
+    assert!(
+        set_reply.ends_with(r#"{"Ok":"memory_target_published"}"#),
+        "{set_reply}"
+    );
+
+    let status_reply = raw_http(&path, "POST", MEMORY_PATH, br#"{"target_mib":null}"#);
+    assert!(status_reply.starts_with("HTTP/1.1 200 "), "{status_reply}");
+    assert!(
+        status_reply.contains(r#""requested_mib":512"#)
+            && status_reply.contains(r#""retained_empty_mib":128"#),
+        "{status_reply}"
+    );
+
+    let bad_field = raw_http(
+        &path,
+        "POST",
+        MEMORY_PATH,
+        br#"{"target_mib":512,"extra":1}"#,
+    );
+    assert!(bad_field.contains("invalid_input"), "{bad_field}");
+
+    #[cfg(feature = "native")]
+    {
+        let wrong_route_body = serde_json::to_vec(&ControlOp::Memory {
+            target_mib: Some(128),
+        })
+        .unwrap();
+        let wrong_route = raw_http(&path, "POST", MOUNT_PATH, &wrong_route_body);
+        assert!(
+            wrong_route.contains("expected a mount operation"),
+            "{wrong_route}"
+        );
     }
 }

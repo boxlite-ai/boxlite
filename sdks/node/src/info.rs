@@ -260,6 +260,9 @@ pub struct JsBoxInfo {
     /// Guest privilege recorded at creation, when the producer reported it.
     pub privileged: Option<bool>,
 
+    /// VMM backend recorded at creation (`"libkrun"` or `"native"`), when reported.
+    pub vmm: Option<String>,
+
     /// Network configuration and resolved local publications, when available.
     pub network: Either<JsNetworkInfo, Null>,
 
@@ -299,6 +302,7 @@ impl From<BoxInfo> for JsBoxInfo {
             cpus: info.cpus,
             memory_mib: info.memory_mib,
             privileged: info.privileged,
+            vmm: info.vmm.map(|v| v.as_str().to_string()),
             network: match info.network {
                 Some(network) => Either::A(JsNetworkInfo::from(network)),
                 None => Either::B(Null),
@@ -338,6 +342,7 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
+            vmm: None,
             network,
             labels: HashMap::new(),
             auto_stop: 0,
@@ -468,5 +473,20 @@ mod tests {
             Some("1970-01-01T00:00:02+00:00")
         );
         assert!(JsBoxInfo::from(core_info(None)).last_activity_at.is_none());
+    }
+
+    #[test]
+    fn box_info_conversion_exposes_vmm() {
+        use boxlite::VmmKind;
+
+        for (vmm, expected) in [
+            (Some(VmmKind::Libkrun), Some("libkrun")),
+            (Some(VmmKind::Native), Some("native")),
+            (None, None),
+        ] {
+            let mut info = core_info(None);
+            info.vmm = vmm;
+            assert_eq!(JsBoxInfo::from(info).vmm.as_deref(), expected);
+        }
     }
 }

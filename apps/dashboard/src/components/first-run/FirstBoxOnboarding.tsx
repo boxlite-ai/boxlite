@@ -53,7 +53,9 @@ export function FirstBoxQuickstart() {
           >
             <Icon aria-hidden className="size-5 shrink-0 text-foreground/75" />
             <span className="min-w-0 flex-1">
-              <span className="block font-display text-body font-semibold">{title}</span>
+              <span className="block font-display text-body font-semibold" data-replay-label={title}>
+                {title}
+              </span>
               <span className="mt-1 block font-display text-label leading-relaxed text-muted-foreground">
                 {description}
               </span>

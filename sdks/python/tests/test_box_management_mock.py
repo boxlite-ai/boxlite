@@ -134,6 +134,9 @@ class TestBoxInfoStructure:
     def test_has_memory_mib(self, box_info_cls):
         assert "memory_mib" in dir(box_info_cls)
 
+    def test_has_vmm(self, box_info_cls):
+        assert "vmm" in dir(box_info_cls)
+
     def test_has_network(self, box_info_cls):
         assert "network" in dir(box_info_cls)
 

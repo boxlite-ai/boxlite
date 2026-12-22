@@ -1,7 +1,10 @@
+use boxlite::VmmKind;
 use boxlite::runtime::advanced_options::{
     ContainerCapabilities, HealthCheckOptions, ResourceLimits, SecurityOptions,
 };
 use pyo3::prelude::*;
+
+use crate::util::map_err;
 
 // ============================================================================
 // Health Check Options
@@ -320,23 +323,109 @@ pub struct PyAdvancedBoxOptions {
     /// capability override.
     #[pyo3(get, set)]
     pub capabilities: Option<PyContainerCapabilities>,
+
+    /// VMM backend (`"libkrun"` or `"native"`). `None` uses the runtime default.
+    pub vmm: Option<String>,
+}
+
+fn validate_vmm(vmm: Option<String>) -> boxlite::BoxliteResult<Option<String>> {
+    match vmm {
+        Some(value) => {
+            let kind = VmmKind::parse_selectable(&value)?;
+            Ok(Some(kind.as_str().to_string()))
+        }
+        None => Ok(None),
+    }
 }
 
 #[pymethods]
 impl PyAdvancedBoxOptions {
     #[new]
-    #[pyo3(signature = (security=None, health_check=None, capabilities=None, privileged=false))]
+    #[pyo3(signature = (security=None, health_check=None, capabilities=None, privileged=false, vmm=None))]
     fn new(
         security: Option<PySecurityOptions>,
         health_check: Option<PyHealthCheckOptions>,
         capabilities: Option<PyContainerCapabilities>,
         privileged: bool,
-    ) -> Self {
-        Self {
+        vmm: Option<String>,
+    ) -> PyResult<Self> {
+        let vmm = validate_vmm(vmm).map_err(map_err)?;
+        Ok(Self {
             security,
             health_check,
             capabilities,
             privileged,
+            vmm,
+        })
+    }
+
+    #[getter]
+    fn vmm(&self) -> Option<String> {
+        self.vmm.clone()
+    }
+
+    #[setter]
+    fn set_vmm(&mut self, vmm: Option<String>) -> PyResult<()> {
+        self.vmm = validate_vmm(vmm).map_err(map_err)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_package_on_import_path(py: Python<'_>) {
+        let path = py.import("sys").unwrap().getattr("path").unwrap();
+        let package_root = env!("CARGO_MANIFEST_DIR");
+        if !path.contains(package_root).unwrap() {
+            path.call_method1("insert", (0, package_root)).unwrap();
         }
+    }
+
+    #[test]
+    fn vmm_defaults_to_none_and_accepts_selectable_values() {
+        let default_opts = PyAdvancedBoxOptions::new(None, None, None, false, None).unwrap();
+        assert_eq!(default_opts.vmm(), None);
+
+        for vmm in ["libkrun", "native"] {
+            let opts =
+                PyAdvancedBoxOptions::new(None, None, None, false, Some(vmm.into())).unwrap();
+            assert_eq!(opts.vmm().as_deref(), Some(vmm));
+        }
+    }
+
+    #[test]
+    fn vmm_setter_updates_and_resets_to_none() {
+        let mut opts =
+            PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into())).unwrap();
+        assert_eq!(opts.vmm().as_deref(), Some("libkrun"));
+
+        opts.set_vmm(Some("native".into())).unwrap();
+        assert_eq!(opts.vmm().as_deref(), Some("native"));
+
+        opts.set_vmm(None).unwrap();
+        assert_eq!(opts.vmm(), None);
+    }
+
+    #[test]
+    fn vmm_rejects_invalid_values_with_invalid_argument_error() {
+        Python::attach(|py| {
+            put_package_on_import_path(py);
+            for invalid in ["", "firecracker", "NATIVE", "Libkrun", "bogus"] {
+                let err = PyAdvancedBoxOptions::new(None, None, None, false, Some(invalid.into()))
+                    .expect_err("invalid vmm must fail constructor");
+                assert_eq!(err.get_type(py).name().unwrap(), "InvalidArgumentError");
+
+                let mut opts =
+                    PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into()))
+                        .unwrap();
+                let err = opts
+                    .set_vmm(Some(invalid.into()))
+                    .expect_err("invalid vmm must fail setter");
+                assert_eq!(err.get_type(py).name().unwrap(), "InvalidArgumentError");
+                assert_eq!(opts.vmm().as_deref(), Some("libkrun"));
+            }
+        });
     }
 }

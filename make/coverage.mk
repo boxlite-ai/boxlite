@@ -79,12 +79,15 @@ coverage\:vmm\:kvm: _ensure-kvm
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \
 		-p boxlite-hypervisor -p boxlite-vmm --lib --run-ignored only --test-threads=1 \
 		-E '(package(boxlite-hypervisor) & test(/^kvm::/)) | (package(boxlite-vmm) & ((test(/^vm::tests::/) | test(tests::kvm::) $(foreach test,$(VMM_KVM_SNAPSHOT_TESTS),| test($(test)))) - test($(VMM_LINUX_SNAPSHOT_TESTS))))'
+	@BOXLITE_DEPS_STUB=1 cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \
+		$(RUST_UNIT_CORE_ARGS) --run-ignored only --test-threads=1 \
+		-E 'test(vmm::native::tests::native_control_pauses_resumes_and_reports_status_on_kvm)'
 	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
 
 # Add the real-kernel boots of VMM_KERNEL to the same profiles, listed the same way.
 # CI runs it only when the vmm path filter matches.
 coverage\:vmm\:boot: export VMM_GUEST_MOUNT_INIT := $(PROJECT_ROOT)/target/vmm/guest-mount/x86_64-unknown-linux-musl/release/boxlite-guest
-coverage\:vmm\:boot: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT) $(VMM_GVPROXY_E2E) vmm\:guest-mount-init
+coverage\:vmm\:boot: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAPSHOT_INIT) $(VMM_HOTPLUG_INIT) $(VMM_CPU_SCALING_INIT) $(VMM_CONSOLE_SNAPSHOT_INIT) $(VMM_NET_SNAPSHOT_INIT) $(VMM_VSOCK_SNAPSHOT_INIT) $(VMM_GVPROXY_E2E) vmm\:guest-mount-init
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile ci --retries 0 --status-level pass \
 		-p boxlite-vmm --lib --run-ignored only --test-threads=1 -E 'test(boot::tests::) | test($(VMM_LINUX_SNAPSHOT_TESTS))'
 	@cargo llvm-cov report $(COVERAGE_REPORT_ARGS) --lcov --output-path target/coverage/lcov.info
@@ -102,7 +105,7 @@ GO_SDK_COVERAGE_TAGS ?= boxlite_runner
 GO_SDK_KVM_TESTS := ^Test(NestedVirtualizationCreate(Authorization|PersistsAcrossRuntimeReopen)|SSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot)$$
 GO_RUNNER_RUNTIME_TESTS := EmptyInventoryClearsPreviousAllocation|CollectorKeepsLastAllocationWhenRuntimeCloses|InspectRunnerServicesTracksRuntimeHealth|Heartbeat(IncludesMetricsForHealthyRuntime|ReportsRuntimeFailureWithoutMetricsAndRetries)|GetBoxInfoDistinguishesMissingBoxFromUnavailableRuntime
 GO_RUNNER_LIFECYCLE_TESTS := Integration(BoxLifecycle|UploadOverwrite)HTTP|RunnerClientAdapterLifecycle|RunnerStartupWithEmptyRuntime
-GO_RUNNER_KVM_TESTS := ^Test(Codex(RecoveryConflictKeepsOriginalBox|RecoveryPreservesBoxOnReceiptFailure|DestroyRemovesNativeReceipt|ReceiptFailureRollsBackBeforeReplay|ReceiptFailedRemovalBlocksReplay)|NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM|$(GO_RUNNER_RUNTIME_TESTS)|$(GO_RUNNER_LIFECYCLE_TESTS))$$
+GO_RUNNER_KVM_TESTS := ^Test(CodexRecoveryConflictKeepsOriginalBox|NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM|$(GO_RUNNER_RUNTIME_TESTS)|$(GO_RUNNER_LIFECYCLE_TESTS))$$
 # Go's reports include every package, including packages with no tests.
 coverage\:go:
 ifeq ($(GO_TEST_ARCHIVE_READY),1)

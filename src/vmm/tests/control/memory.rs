@@ -149,3 +149,77 @@ fn doorbell_drain_retries_interruptions_until_empty() {
     drain(Scripted(&mut reads)).unwrap();
     assert!(reads.next().is_none());
 }
+
+#[test]
+fn pause_blocks_new_requests_and_resume_rewakes_pending() {
+    let (sender, device) = channel();
+    let mut source = device.prepare().unwrap();
+    source.worker_started();
+    let mut poll = mio::Poll::new().unwrap();
+    poll.registry()
+        .register(source.as_source(), mio::Token(1), mio::Interest::READABLE)
+        .unwrap();
+    let mut events = mio::Events::with_capacity(4);
+    let pending = queue(&sender).unwrap();
+
+    device.pause();
+    assert_eq!(
+        queue(&sender).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        sender
+            .request(Duration::ZERO, MemoryRequest::Status)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Drain the initial doorbell before resuming so resume() must re-ring the socket.
+    assert_eq!(device.batch_len().unwrap(), 1);
+    poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
+    assert!(events.is_empty());
+
+    device.resume();
+    poll.poll(&mut events, Some(Duration::from_millis(200)))
+        .unwrap();
+    assert!(!events.is_empty());
+    assert_eq!(device.batch_len().unwrap(), 1);
+    let claimed = device.claim();
+    assert!(matches!(
+        claimed,
+        Some(MemoryRequest::SetTarget { added_mib: 128, .. })
+    ));
+    assert_eq!(pending.try_recv().unwrap_err(), TryRecvError::Empty);
+
+    // Resuming with an empty pending queue does not ring the doorbell.
+    device.pause();
+    device.resume();
+    poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
+    assert!(events.is_empty());
+
+    // Resuming when the write end is broken clears activation cleanly.
+    let broken_pending = queue(&sender).unwrap();
+    device.pause();
+    lock(&device.0)
+        .activation
+        .as_ref()
+        .unwrap()
+        .write
+        .shutdown(Shutdown::Write)
+        .unwrap();
+    device.resume();
+    assert_eq!(
+        broken_pending.try_recv().unwrap_err(),
+        TryRecvError::Disconnected
+    );
+    assert!(lock(&device.0).activation.is_none());
+
+    // Closed takes precedence over paused.
+    device.pause();
+    sender.close();
+    assert_eq!(
+        queue(&sender).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}

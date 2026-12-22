@@ -187,16 +187,31 @@ async fn run_cli(mut cli: Cli) -> i32 {
         }
     };
 
-    match result {
-        Ok(code) => {
-            if code == 0
-                && let Some(key) = cli.usage_key.as_deref()
-                && !matches!(key, "cli.serve" | "cli.network.tunnel")
-            {
-                usage::record(&global, key);
-            }
-            code
-        }
+    let code = finalize_cli_exit(result, None).await;
+    if code == 0
+        && let Some(key) = cli.usage_key.as_deref()
+        && !matches!(key, "cli.serve" | "cli.network.tunnel")
+    {
+        usage::record(&global, key);
+    }
+    code
+}
+
+async fn finalize_cli_exit(result: anyhow::Result<i32>, timeout: Option<i32>) -> i32 {
+    finalize_cli_exit_with(result, async {
+        boxlite::BoxliteRuntime::drain_pending_rollbacks(timeout)
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await
+}
+
+async fn finalize_cli_exit_with<F>(result: anyhow::Result<i32>, shutdown: F) -> i32
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let mut exit_code = match result {
+        Ok(code) => code,
         Err(error) => {
             // `{:#}` prints the anyhow chain (outer context: inner cause: ...),
             // not just the outer message. Without this, `.with_context()` calls
@@ -205,7 +220,16 @@ async fn run_cli(mut cli: Cli) -> i32 {
             eprintln!("Error: {:#}", error);
             1
         }
+    };
+
+    if let Err(error) = shutdown.await {
+        eprintln!("Error: {error:#}");
+        if exit_code == 0 {
+            exit_code = 1;
+        }
     }
+
+    exit_code
 }
 
 /// Build a tracing filter with docker-style precedence:
@@ -409,6 +433,62 @@ mod tests {
             prepare_serve_log_dir(tmp.path()).expect("mkdir on writable tempdir should succeed");
         assert_eq!(logs_dir, tmp.path().join("logs"));
         assert!(logs_dir.is_dir(), "logs dir should exist after mkdir");
+    }
+
+    #[tokio::test]
+    async fn finalize_cli_exit_drains_dropped_local_runtime_and_releases_lock() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let rt = boxlite::experimental::RuntimeBuilder::new(boxlite::BoxliteOptions {
+            home_dir: home.path().to_path_buf(),
+            ..Default::default()
+        })
+        .build_for_test()
+        .unwrap();
+        drop(rt);
+
+        let code = finalize_cli_exit(Ok(0), Some(5)).await;
+        assert_eq!(code, 0);
+
+        let reopened = boxlite::experimental::RuntimeBuilder::new(boxlite::BoxliteOptions {
+            home_dir: home.path().to_path_buf(),
+            ..Default::default()
+        })
+        .build_for_test();
+        assert!(
+            reopened.is_ok(),
+            "home_dir lock must be released after finalize_cli_exit: {:?}",
+            reopened.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_cli_exit_with_returns_nonzero_on_drain_timeout() {
+        let code_from_ok = finalize_cli_exit_with(Ok(0), async {
+            anyhow::bail!("Pending rollbacks timed out")
+        })
+        .await;
+        assert_eq!(code_from_ok, 1);
+
+        let code_from_nonzero = finalize_cli_exit_with(Ok(23), async {
+            anyhow::bail!("Pending rollbacks timed out")
+        })
+        .await;
+        assert_eq!(code_from_nonzero, 23);
+    }
+
+    #[tokio::test]
+    async fn finalize_cli_exit_preserves_exit_code_when_no_local_runtime_or_remote_mode() {
+        assert_eq!(finalize_cli_exit(Ok(0), None).await, 0);
+        assert_eq!(
+            finalize_cli_exit(Err(anyhow::anyhow!("command failed")), None).await,
+            1
+        );
+
+        let _remote_rt = boxlite::BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(
+            "http://127.0.0.1:8080",
+        ))
+        .unwrap();
+        assert_eq!(finalize_cli_exit(Ok(7), None).await, 7);
     }
 }
 

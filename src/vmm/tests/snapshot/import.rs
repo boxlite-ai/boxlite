@@ -16,7 +16,7 @@ use crate::{
     memory::{GuestRam, MMIO_HOLE_START, X86_LAYOUT},
     mock_vm::{Call, MockVm},
     snapshot::{
-        restore::{check_gpa_limit, from_readers},
+        restore::{check_gpa_limit, from_paths_with, from_readers},
         state::{MachineState, VcpuRecord},
     },
 };
@@ -62,6 +62,7 @@ fn machine(count: u8) -> MachineState {
             clock: Default::default(),
         },
         devices: vec![],
+        hotplug: None,
     }
 }
 
@@ -69,7 +70,7 @@ fn snapshot(count: u32, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let ram = GuestRam::new(&[(GuestAddress(0), PAGE)]).unwrap();
     let mut state = Vec::new();
     let mut memory = Vec::new();
-    image::write_to(&mut state, &mut memory, count, payload, &ram).unwrap();
+    image::write_to(&mut state, &mut memory, count, payload, &ram, None).unwrap();
     (state, memory)
 }
 
@@ -182,7 +183,7 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
     for (offset, value) in [
         (0, 0),   // magic
         (8, 1),   // legacy v1 version rejected
-        (8, 3),   // unknown future version
+        (8, 4),   // unknown future version
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -358,15 +359,16 @@ fn machine_import_rejects_invalid_device_snapshots() {
     // bound decodes; the reader no longer rejects what the device accepts.
     let mut large = machine(1);
     large.devices = vec![dev("virtio-fs", 64 * 1024 + 1)];
-    let bytes = postcard::to_allocvec(&large).unwrap();
-    let decoded = state::MachineState::decode(&bytes, 1).unwrap();
+    let bytes = large.encode().unwrap();
+    let decoded = state::MachineState::decode(&bytes, 1, image::VERSION_V2).unwrap();
     assert_eq!(decoded.devices[0].state.payload.len(), 64 * 1024 + 1);
 
     // A record above the shared bound is refused before any device restores.
     let mut oversized = machine(1);
     oversized.devices = vec![dev("virtio-fs", state::MAX_DEVICE_PAYLOAD_BYTES + 1)];
-    let bytes = postcard::to_allocvec(&oversized).unwrap();
-    let error = state::MachineState::decode(&bytes, 1).unwrap_err();
+    let bytes = postcard::to_allocvec(&(&oversized.vcpus, &oversized.platform, &oversized.devices))
+        .unwrap();
+    let error = state::MachineState::decode(&bytes, 1, image::VERSION_V2).unwrap_err();
     assert!(
         matches!(&error, Error::Snapshot(io_err) if io_err.kind() == io::ErrorKind::InvalidData),
         "{error}"
@@ -530,4 +532,194 @@ fn nested_virtualization_rejects_saved_extensions() {
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(err.to_string().contains("cold boot"));
     }
+}
+
+#[test]
+fn file_import_rejects_non_regular_memory_file_before_host_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let (state, _) = snapshot(1, &machine(1).encode().unwrap());
+    fs::write(&state_path, &state).unwrap();
+
+    for non_regular in [dir.path(), std::path::Path::new("/dev/null")] {
+        assert!(matches!(
+            Vm::from_state_device_less(&state_path, non_regular),
+            Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+}
+
+#[test]
+fn file_import_maps_memory_with_private_file_backing() {
+    use vm_memory::GuestMemoryBackend as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
+    let (state, mut memory) = snapshot(1, &machine(1).encode().unwrap());
+    memory[0] = 0x5a;
+    memory[PAGE - 1] = 0xa5;
+    fs::write(&state_path, &state).unwrap();
+    fs::write(&memory_path, &memory).unwrap();
+
+    let vm = from_paths_with(&state_path, &memory_path, |_| Ok(|| Ok(MockVm::new()))).unwrap();
+    let regions: Vec<_> = vm.ram().boot_memory().iter().collect();
+    assert_eq!(regions.len(), 1);
+    let region = regions[0];
+    assert!(region.file_offset().is_some());
+    assert_ne!(region.flags() & libc::MAP_PRIVATE, 0);
+    assert_eq!(region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress(0))
+            .unwrap(),
+        0x5a
+    );
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xa5
+    );
+}
+
+#[test]
+fn hotplug_cross_validation_and_v3_header_rules_fail_before_prepare() {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        hotplug::HotplugSnapshot,
+    };
+
+    let valid_hp = HotplugSnapshot {
+        base: 1 << 32,
+        requested: 0,
+        slot_bitmaps: vec![0b1],
+    };
+    let dummy_mem_dev = NamedDeviceSnapshot {
+        name: "virtio-mem".into(),
+        state: DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload: vec![],
+        },
+    };
+
+    // v3 without hotplug is rejected directly by v3 metadata validation.
+    let (mut s_v3, _) = snapshot(1, &postcard::to_allocvec(&machine(1)).unwrap());
+    s_v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+    let err = reject_before_host_prepare(s_v3.as_slice());
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("v3 snapshot missing hotplug state")
+    );
+
+    // v2 with virtio-mem device (missing hotplug metadata) is rejected.
+    let mut m_v2_mem = machine(1);
+    m_v2_mem.devices.push(dummy_mem_dev.clone());
+    let (s_v2_mem, _) = snapshot(1, &m_v2_mem.encode().unwrap());
+    let err = reject_before_host_prepare(s_v2_mem.as_slice());
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("hotplug snapshot does not match virtio-mem device presence")
+    );
+
+    // v3 with hotplug but without virtio-mem device is rejected by Header::read_machine.
+    let mut m_orphan_hp = machine(1);
+    m_orphan_hp.hotplug = Some(valid_hp.clone());
+    let (mut s_orphan, _) = snapshot(1, &m_orphan_hp.encode().unwrap());
+    s_orphan[8..12].copy_from_slice(&3u32.to_le_bytes());
+    let orphan_header = image::Header::read(&mut s_orphan.as_slice()).unwrap();
+    let err = orphan_header
+        .read_machine(&mut &s_orphan[image::HEADER_LEN..])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Snapshot(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                && e.to_string()
+                    .contains("hotplug snapshot does not match virtio-mem device presence")
+    ));
+
+    // v2 with trailing hotplug bytes in memory is rejected before host_vm creation.
+    let (s_v2, m_v2) = snapshot(1, &machine(1).encode().unwrap());
+    let mut m_trailing = m_v2.clone();
+    m_trailing.extend_from_slice(&[0u8; 64]);
+    let err = from_readers::<MockVm, _>(&mut s_v2.as_slice(), &mut m_trailing.as_slice(), |_| {
+        Ok(|| Ok(MockVm::new()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+
+    // MachineState::decode accepts v3 and rejects unknown snapshot versions explicitly.
+    let mut m_valid_v3 = machine(1);
+    m_valid_v3.devices.push(dummy_mem_dev);
+    m_valid_v3.hotplug = Some(valid_hp);
+    let encoded_v3 = m_valid_v3.encode().unwrap();
+    assert!(state::MachineState::decode(&encoded_v3, 1, image::VERSION_V3).is_ok());
+    let err = state::MachineState::decode(&encoded_v3, 1, 4).unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+}
+
+#[test]
+fn from_file_with_len_maps_boot_prefix_private_and_enforces_exact_length() {
+    use vm_memory::{GuestMemoryBackend as _, GuestMemoryRegion as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tail_len = 2 * MIB;
+    let total_len = (PAGE + tail_len) as u64;
+    let path = dir.path().join("memory_v3");
+    let mut content = vec![0u8; total_len as usize];
+    content[0] = 0x3c;
+    content[PAGE - 1] = 0xc3;
+    content[PAGE] = 0x77;
+    fs::write(&path, &content).unwrap();
+
+    // Expected length smaller than boot RAM is rejected even when the file matches expected_len.
+    let short_path = dir.path().join("memory_short");
+    fs::write(&short_path, &content[..PAGE - 1]).unwrap();
+    let file = fs::File::open(&short_path).unwrap();
+    assert!(matches!(
+        GuestRam::from_file_with_len(&[(GuestAddress(0), PAGE)], file, (PAGE - 1) as u64),
+        Err(Error::AllocateMemory { source, .. })
+            if source.kind() == io::ErrorKind::InvalidData
+                && source.to_string().contains("is smaller than RAM size")
+    ));
+
+    // Mismatched expected length (shorter or longer than the file) is rejected.
+    for expected in [total_len - 1, total_len + 1] {
+        let file = fs::File::open(&path).unwrap();
+        assert!(matches!(
+            GuestRam::from_file_with_len(&[(GuestAddress(0), PAGE)], file, expected),
+            Err(Error::AllocateMemory { source, .. })
+                if source.kind() == io::ErrorKind::InvalidData
+                    && source.to_string().contains("does not match expected size")
+        ));
+    }
+
+    // Exact expected length maps only the boot prefix [0..PAGE) with MAP_PRIVATE.
+    let file = fs::File::open(&path).unwrap();
+    let ram = GuestRam::from_file_with_len(&[(GuestAddress(0), PAGE)], file, total_len).unwrap();
+    let regions: Vec<_> = ram.boot_memory().iter().collect();
+    assert_eq!(regions.len(), 1);
+    let region = regions[0];
+    assert_eq!(region.len(), PAGE as u64);
+    assert!(region.file_offset().is_some());
+    assert_ne!(region.flags() & libc::MAP_PRIVATE, 0);
+    assert_eq!(region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        ram.boot_memory().read_obj::<u8>(GuestAddress(0)).unwrap(),
+        0x3c
+    );
+    assert_eq!(
+        ram.boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xc3
+    );
 }

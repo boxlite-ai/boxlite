@@ -418,11 +418,13 @@ fn build_path_access(
     Ok(paths)
 }
 
-fn system_ca_paths() -> [PathBuf; 5] {
+fn system_ca_paths() -> [PathBuf; 6] {
     // Directory mounts already expose their bundles. Binding those files again
     // fails with bwrap 0.12+ when the directory supplied a symlink destination.
     [
         PathBuf::from("/etc/ssl/certs"),
+        // NixOS links the bundle outside /etc/ssl/certs via /etc/static.
+        PathBuf::from("/etc/static/ssl/certs/ca-certificates.crt"),
         PathBuf::from("/etc/pki/tls/certs"),
         PathBuf::from("/etc/ca-certificates"),
         PathBuf::from("/etc/ssl/cert.pem"),
@@ -829,7 +831,7 @@ impl<S: Sandbox> Jailer<S> {
                     .map(|name| sockets.real_dir().join(name));
                 std::iter::once(binding).chain(real)
             };
-            let mut bind = vec![sockets.box_sock()];
+            let mut bind = vec![sockets.box_sock(), sockets.vmm_sock()];
             let mut connect = vec![sockets.ready_sock()];
             if self.network_backend_enabled {
                 bind.extend([
@@ -1132,7 +1134,7 @@ mod tests {
         // Arch uses a relative link; RHEL uses an absolute link to the extracted
         // bundle. Also cover regular files and a symlinked source directory.
         let mut failures = Vec::new();
-        for layout in ["regular", "arch", "rhel", "directory-link"] {
+        for layout in ["regular", "arch", "rhel", "nixos", "directory-link"] {
             let dir = tempdir().unwrap();
             let certs = dir.path().join(if layout == "rhel" {
                 "etc/pki/tls/certs"
@@ -1153,6 +1155,7 @@ mod tests {
                 "ca-certificates.crt"
             });
             let target = match layout {
+                "nixos" => dir.path().join("etc/static/ssl/certs/ca-certificates.crt"),
                 "arch" => dir
                     .path()
                     .join("etc/ca-certificates/extracted/tls-ca-bundle.pem"),
@@ -1173,7 +1176,7 @@ mod tests {
                     &bundle,
                 )
                 .unwrap();
-            } else if layout == "rhel" {
+            } else if matches!(layout, "rhel" | "nixos") {
                 std::os::unix::fs::symlink(&target, &bundle).unwrap();
             }
 
@@ -1771,6 +1774,8 @@ mod tests {
                 "net.sock",
                 "net.sock-krun.sock",
                 "net.sock-krun.sock",
+                "vmm.sock",
+                "vmm.sock",
             ]
         );
         assert_eq!(
@@ -1850,7 +1855,7 @@ mod tests {
 
         assert_eq!(
             socket_names(&ctx.unix_sockets.bind),
-            ["box.sock", "box.sock"]
+            ["box.sock", "box.sock", "vmm.sock", "vmm.sock"]
         );
         assert_eq!(
             socket_names(&ctx.unix_sockets.connect),
@@ -2033,5 +2038,78 @@ mod tests {
             !marker.exists(),
             "fail-closed command must not execute the target binary"
         );
+    }
+
+    #[test]
+    fn x86_64_seccomp_vmm_profiles_allow_checkpoint_and_socket_syscalls() {
+        let profiles = [
+            (
+                "x86_64-unknown-linux-gnu.json",
+                include_str!("../../resources/seccomp/x86_64-unknown-linux-gnu.json"),
+            ),
+            (
+                "x86_64-unknown-linux-musl.json",
+                include_str!("../../resources/seccomp/x86_64-unknown-linux-musl.json"),
+            ),
+        ];
+        let required = [
+            "fchmodat",
+            "renameat2",
+            "rmdir",
+            "ftruncate",
+            "lseek",
+            "pread64",
+            "pwrite64",
+            "fsync",
+            "bind",
+            "listen",
+            "accept4",
+            "mmap",
+            "madvise",
+            "unlinkat",
+        ];
+
+        for (name, raw) in profiles {
+            let doc: serde_json::Value =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name}: invalid json: {e}"));
+            let filter = doc["vmm"]["filter"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}: missing vmm.filter array"));
+
+            for syscall in required {
+                assert!(
+                    filter.iter().any(|entry| entry["syscall"] == syscall),
+                    "{name}: vmm.filter missing required syscall {syscall}"
+                );
+            }
+
+            assert!(
+                !filter.iter().any(|entry| entry["syscall"] == "faccessat"),
+                "{name}: vmm.filter must not allow unconstrained faccessat"
+            );
+
+            let faccessat2_rules: Vec<_> = filter
+                .iter()
+                .filter(|entry| entry["syscall"] == "faccessat2")
+                .collect();
+            assert!(
+                !faccessat2_rules.is_empty(),
+                "{name}: vmm.filter missing AT_EACCESS-bounded faccessat2 rule"
+            );
+            for rule in faccessat2_rules {
+                let args = rule["args"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{name}: faccessat2 rule must retain args bounds"));
+                for condition in [
+                    serde_json::json!({"index": 3, "type": "dword", "op": "eq", "val": 512}),
+                    serde_json::json!({"index": 2, "type": "dword", "op": "le", "val": 7}),
+                ] {
+                    assert!(
+                        args.contains(&condition),
+                        "{name}: faccessat2 rule missing bound {condition}: {rule}"
+                    );
+                }
+            }
+        }
     }
 }

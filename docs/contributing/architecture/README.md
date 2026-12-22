@@ -109,10 +109,10 @@ Use `tokio::task::spawn_blocking` for blocking work in async guest paths,
 including synchronous storage I/O, process waits, and PTY handshakes. Do not
 use `block_in_place`, which requires the multithreaded runtime.
 
-The guest binds its listener and schedules the host notification before finishing
-boot preparation. The notification means the listener is bound, not that RPCs
-are already being served. The server processes RPCs only after preparation
-succeeds.
+The guest completes boot preparation (sysctl hardening, loopback configuration,
+and guest layout preparation) before binding its RPC listener. After bind,
+`serve_after_bind` initiates the host notification and immediately enters
+`serve.await` so RPCs can be accepted without delay.
 
 ### Reader/writer locks
 
@@ -186,19 +186,53 @@ Fresh boot registers its health probe when it publishes Running. The probe opens
 and reuses its own gRPC channel on the watcher thread. Dropping the boot caller's
 Tokio runtime leaves both the shim observer and the health connection running.
 
-The startup guard (`CleanupGuard`) keeps the VM controller until registration
-succeeds, so a registration error or failed/cancelled initialization stops the VM,
-persists `Failed` (preserving any `resolved_image` recorded when a fresh rootfs
-disk was created), and syncs the in-memory `BoxImpl.state`. Retrying a `Failed`
+The startup guard (`CleanupGuard`) owns the VM controller, mount handles
+(`BindMountHandle` on Linux), and the caller's `OwnedLockGuard` until
+registration succeeds (`disarm()`), so a registration error or
+failed/cancelled initialization rolls back cleanly without blocking Tokio worker
+threads. Async rollback (`cleanup()` / `cleanup_with_resources()`) uses a
+two-phase non-blocking stop:
+`request_graceful_stop()` sends `SIGTERM`, an async loop polls `poll_stopped()`
+without blocking a worker, and a single `spawn_blocking` call runs
+`finish_stop()` (or `stop()` when two-phase stop is unsupported), and persists
+`Failed` (preserving any `resolved_image` recorded when a fresh rootfs disk was
+created) while syncing the in-memory `BoxImpl.state`. Explicit rollback via
+`cleanup_with_resources()` on an armed
+guard attaches remaining pipeline or `BuiltBox` resources to `CleanupPayload`
+and drops them (alongside guard-owned mount handles) inside the blocking tail
+after VM stop and `Failed` persistence before releasing `OwnedLockGuard`,
+preventing cancellation after `spawn_blocking` finishes from releasing
+`OwnedLockGuard` early. When `cleanup_with_resources()` is called on an
+already-disarmed Running-adoption guard (which still holds `OwnedLockGuard`),
+it leaves the adopted VM running and synchronously drops any remaining
+resources before releasing `OwnedLockGuard`. When
+`CleanupGuard` is dropped armed (such as on task cancellation), `Drop` spawns
+async rollback on a multi-thread Tokio runtime, offloads directly to
+`spawn_blocking` on a `CurrentThread` runtime, or runs synchronously outside
+Tokio; if runtime shutdown drops an uncompleted cleanup future,
+`CleanupPayload::drop` hands remaining resources (including any attached
+`post_stop_drop` resources) off to a dedicated `"boxlite-cleanup"` OS thread so
+stop, `Failed` persistence, resource teardown, and
+`OwnedLockGuard` release still complete in order. Retrying a `Failed`
 box reuses its existing rootfs disk and pinned image provenance when the disk
 already exists (still resizing on the first successful boot if `started_at` is
 unset), and clears `error_reason` when transitioning back to `Running`. Under
 `runtime.shutdown()`, non-detached `Guest.Bootstrap(auto_start=true)` boots are
-cancelled and rolled back by `CleanupGuard`, whereas detached boots finish
+cancelled and rolled back by `CleanupGuard` — and `runtime.shutdown()` waits for any
+in-flight async/background `CleanupGuard` rollbacks to finish within `timeout`
+(returning an error if they time out) — whereas detached boots finish
 publishing `Running` so, after dropping the old runtime and its handles (to
 release the home directory lock), a new `BoxliteRuntime` on the same home
 directory can recover them via `runtime.get()` while follow-up handle operations
-(such as `ssh.configure()` or `exec()`) return `Stopped`.
+(such as `ssh.configure()` or `exec()`) return `Stopped`. Each `RuntimeImpl`
+registers a weak reference to its `RollbackTracker` in a process-wide registry
+(pruning dead weak references on registration and drain). Before exiting, the
+CLI calls `BoxliteRuntime::drain_pending_rollbacks(None)` to wait within a
+bounded timeout for all in-flight async rollbacks across default and non-default
+runtimes (even after a `BoxliteRuntime` handle is dropped, `PendingRollbackGuard`
+keeps its `RollbackTracker` alive until rollback completes), while the first
+`CleanupGuard` rollback still registers a process-wide bounded `atexit` waiter
+(`10s`, best-effort) as a fallback.
 
 An explicit stop cancels handle operations immediately and, after persisting the
 stop, synchronously notifies the watcher via `begin_cancel()`, performs any
@@ -437,13 +471,37 @@ appears within a few milliseconds of guest-ready.
 
 Other connection errors return immediately. A socket that never becomes
 connectable reaches the timeout; the retry covers connection establishment and
-does not replay RPCs. `GuestSession::reset` clears the shared `Connection`
-channel cache so the next service interface lookup lazily establishes a fresh
-transport connection (for example, after a VM restore invalidates the previous
-channel). Existing interface handles keep their channel and in-flight RPCs are
-not replayed; when no channel is cached and no connect is in flight, `reset` is
-an immediate no-op. Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection`
-for delayed-listener, timeout, channel-reset, and permanent-error regressions.
+does not replay RPCs. `Connection::preconnect` (exposed via
+`GuestSession::preconnect`) warms the gRPC channel in a background task so
+transport setup overlaps with subsequent initialization work; concurrent calls
+while a preconnect is in flight or after a channel is cached are no-ops. The
+first `channel()` call reuses the in-flight preconnect result (including failure,
+so connection timeouts do not stack), and subsequent calls retry normally.
+`GuestSession::reset` or dropping the last `Connection` handle aborts any
+in-flight `preconnect` task, and `reset` clears the shared `Connection` channel
+cache so the next service interface lookup lazily establishes a fresh transport
+connection (for example, after a VM restore invalidates the previous channel).
+Existing interface handles keep their channel and in-flight RPCs are not
+replayed; when no channel is cached and no connect or preconnect is in flight,
+`reset` is an immediate no-op.
+
+The guest connection, the gvproxy control client, and the VMM resize socket client
+(`request_resize` in `src/boxlite/src/vmm/vmm_socket.rs`) write through
+`NoSigpipeUnixStream` (`src/boxlite/src/util/unix_stream.rs`). The Box tunnel
+(`BoxInternalTunnel` in `src/boxlite/src/net/mod.rs`) keeps its `UnixStream`,
+because an SDK receives that socket's fd, and sends through the same helper.
+A vectored write on a Unix socket is a `writev`, which raises `SIGPIPE` once the
+peer has closed, and a host that embeds `libboxlite` behind a Go or CGO runtime
+keeps that signal lethal on threads it does not own: the process ends with no
+panic. On Linux each write is instead a `sendmsg` with `MSG_NOSIGNAL`; on macOS
+the socket carries `SO_NOSIGPIPE`. A closed peer is therefore an `EPIPE` error on
+the writing task.
+
+Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=closed_peer` for the
+closed-peer regressions of the guest connection and the Box tunnel, and
+`BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=portal::connection` for
+delayed-listener, timeout, preconnect, channel-reset, and permanent-error
+regressions.
 
 ### Guest agent
 
@@ -476,7 +534,7 @@ Runs inside the Box, receives commands from host via gRPC.
 **Guest-side modules:**
 
 - `container/`: Builds launch plans and connects process I/O and exit status to guest services.
-- `container/runner/`: Runs inside the single-threaded zygote. Each init or exec takes one successful `clone3` on supported kernels, without an intermediate process. The runner tracks init handles, namespaces, and lifecycle state in memory and manages cgroup v2 placement, resource limits, and teardown. Exec joins init's existing mount namespace without rebuilding its mounts. The guest reaper collects exit status.
+- `container/runner/`: Runs inside the single-threaded zygote. Each init or exec takes one successful `clone3` on supported kernels, without an intermediate process. The runner tracks init handles, namespaces, and lifecycle state in memory and manages cgroup v2 placement, resource limits, and teardown. Exec joins init's existing mount namespace without rebuilding its mounts. When `HOME` is missing or empty, `Command::prepare` populates `HOME` for both init and exec from the container's `/etc/passwd` for the target UID after entering the container rootfs, falling back to `/`. The guest reaper collects exit status.
 - `storage/`: Filesystem mounts and overlayfs management. Writable container
   rootfs COW ext4 disks mount with `commit=60,data=writeback` and fall
   back to default options on `EINVAL`; user block device volumes keep default
@@ -738,15 +796,21 @@ Host                              Guest (Box)
 ```
 
 `Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. On the
-guest, `serve_after_bind` initiates the host ready notification synchronously
-via `futures::poll!` and spawns it only if `Pending`, before boot hardening and
-layout preparation. On the host, `GuestInitTask` uses `tokio::try_join!` to
-start the lazy gRPC channel handshake concurrently with assembling the bootstrap
-configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
+guest, boot hardening, loopback configuration, and layout preparation finish
+before binding the RPC listener; `serve_after_bind` then initiates the host
+ready notification synchronously via `futures::poll!`, spawns it only if
+`Pending`, and immediately enters `serve.await`. On the host, for non-reattach
+boots, `GuestConnectTask` calls `GuestSession::preconnect()` upon receiving the
+ready notification to warm the gRPC channel early (reattach skips preconnect).
+`GuestInitTask` then uses `tokio::try_join!` to consume that preconnected
+channel concurrently with `prepare_bootstrap` before issuing `Guest.Bootstrap`,
+calling `GuestSession::reset()` to abort any in-flight preconnect immediately
+if startup is cancelled early or bootstrap preparation fails. `Guest.Bootstrap` can also start
 init for a fresh boot with no user main command or published ports
 (`auto_start=true`). Under `runtime.shutdown()`, non-detached auto-started boots
 are cancelled and rolled back by `CleanupGuard` (persisting `Failed` and syncing
-`BoxImpl.state`), whereas detached boots finish publishing `Running` so, after
+`BoxImpl.state`), and `runtime.shutdown()` waits for any in-flight async/background
+`CleanupGuard` rollbacks to finish within `timeout` before returning; detached boots finish publishing `Running` so, after
 dropping the old runtime and its handles (to release the home directory lock), a
 new `BoxliteRuntime` on the same home directory can recover them via
 `runtime.get()` while follow-up handle operations (such as `ssh.configure()` or

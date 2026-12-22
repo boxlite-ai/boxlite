@@ -57,8 +57,12 @@ use {
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 use super::controller::mount_control::{ControlMount, MountRequestId};
+#[cfg(target_os = "macos")]
+use crate::util::suppress_sigpipe;
 mod transport;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const MEMORY_PATH: &str = "/v1/memory";
 const RESIZE_PATH: &str = "/v1/resize-disk";
 const CHECKPOINT_PATH: &str = "/v1/vm-control";
 const MAX_CHECKPOINT_BODY: usize = 64 * 1024;
@@ -106,6 +110,21 @@ const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(50);
 struct ResizeDiskRequest {
     block_id: String,
     bytes: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryRequest {
+    target_mib: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MemoryObservation {
+    pub requested_mib: u32,
+    pub plugged_mib: u32,
+    pub mapped_mib: u32,
+    pub retained_empty_mib: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +230,10 @@ pub(crate) enum ControlOp {
         block_id: String,
         bytes: u64,
     },
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Memory {
+        target_mib: Option<u32>,
+    },
     Vm {
         command: VmCommand,
     },
@@ -238,6 +261,8 @@ impl ControlOp {
         match self {
             Self::Vm { .. } => true,
             Self::ResizeDisk { .. } => caps.disk_resize,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Memory { .. } => caps.dynamic_memory,
             #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
             Self::RegisterMount { .. }
             | Self::ListMounts
@@ -256,6 +281,8 @@ pub(crate) type ControlResponse = Result<ControlReply, ControlError>;
 pub(crate) enum ControlReply {
     /// The disk's size in bytes after the operation.
     DiskSize(u64),
+    MemoryTargetPublished,
+    Memory(MemoryObservation),
     Vm(VmReply),
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     MountRegistered(ControlMount),
@@ -313,8 +340,9 @@ fn serve_until(
         std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
+    // Configure the listener before accept.
     #[cfg(target_os = "macos")]
-    transport::suppress_sigpipe(&listener)?;
+    suppress_sigpipe(&listener)?;
     restrict_to_owner(path)?;
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -498,6 +526,15 @@ fn check_request(
             let _ = same_user;
             Ok(())
         }
+        #[cfg(all(not(feature = "native"), target_os = "linux", target_arch = "x86_64"))]
+        ControlOp::Memory { .. } if has_fd => Err(ControlError::InvalidInput(
+            "unexpected file descriptor in memory request".into(),
+        )),
+        #[cfg(all(not(feature = "native"), target_os = "linux", target_arch = "x86_64"))]
+        ControlOp::Memory { .. } => {
+            let _ = same_user;
+            Ok(())
+        }
         ControlOp::Vm { .. } => {
             if has_fd {
                 return Err(ControlError::InvalidInput(
@@ -544,6 +581,8 @@ async fn handle_http(
     type ParseControlOp = fn(&[u8]) -> Result<ControlOp, ControlError>;
     let (parse, max_body): (ParseControlOp, _) = match request.uri().path() {
         RESIZE_PATH => (parse_resize, MAX_BODY),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        MEMORY_PATH => (parse_memory, MAX_BODY),
         CHECKPOINT_PATH => (parse_checkpoint, MAX_CHECKPOINT_BODY),
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         MOUNT_PATH => (parse_mount, MAX_MOUNT_BODY),
@@ -586,6 +625,19 @@ fn parse_resize(body: &[u8]) -> Result<ControlOp, ControlError> {
     })
 }
 
+#[cfg(all(
+    any(test, feature = "krun", feature = "native"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn parse_memory(body: &[u8]) -> Result<ControlOp, ControlError> {
+    serde_json::from_slice::<MemoryRequest>(body)
+        .map(|request| ControlOp::Memory {
+            target_mib: request.target_mib,
+        })
+        .map_err(|error| ControlError::InvalidInput(error.to_string()))
+}
+
 #[cfg(any(
     test,
     feature = "krun",
@@ -601,7 +653,10 @@ fn parse_checkpoint(body: &[u8]) -> Result<ControlOp, ControlError> {
 fn parse_mount(body: &[u8]) -> Result<ControlOp, ControlError> {
     let op = serde_json::from_slice(body)
         .map_err(|error| ControlError::InvalidInput(error.to_string()))?;
-    if matches!(op, ControlOp::ResizeDisk { .. } | ControlOp::Vm { .. }) {
+    if matches!(
+        op,
+        ControlOp::ResizeDisk { .. } | ControlOp::Memory { .. } | ControlOp::Vm { .. }
+    ) {
         return Err(ControlError::InvalidInput(
             "expected a mount operation".into(),
         ));
@@ -689,7 +744,11 @@ async fn request_resize(path: &Path, block_id: &str, bytes: u64) -> io::Result<C
         block_id: block_id.into(),
         bytes,
     })?;
-    let stream = tokio::net::UnixStream::connect(path).await?;
+    // The shim closes the socket once it has replied; a write that races that
+    // close must fail instead of raising `SIGPIPE`.
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .and_then(crate::util::NoSigpipeUnixStream::new)?;
     exchange_http(TokioIo::new(stream), RESIZE_PATH, body, MAX_BODY).await
 }
 
@@ -782,6 +841,12 @@ fn exchange_checked(
             serde_json::to_vec(&ResizeDiskRequest { block_id, bytes })?,
             MAX_BODY,
         ),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        ControlOp::Memory { target_mib } => (
+            MEMORY_PATH,
+            serde_json::to_vec(&MemoryRequest { target_mib })?,
+            MAX_BODY,
+        ),
         ControlOp::Vm { command } => (
             CHECKPOINT_PATH,
             serde_json::to_vec(&command)?,
@@ -820,7 +885,7 @@ fn exchange_blocking_http(
                 identity.verify().map_err(io::Error::other)?;
             }
             #[cfg(target_os = "macos")]
-            transport::suppress_sigpipe(&stream)?;
+            suppress_sigpipe(&stream)?;
             transport::prepare_stream(&stream)?;
             let stream = tokio::net::UnixStream::from_std(stream)?;
             let (stream, received) = transport::AncillaryIo::new(stream, directory);

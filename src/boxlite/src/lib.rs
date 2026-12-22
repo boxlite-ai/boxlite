@@ -90,6 +90,7 @@ pub use runtime::types::{
     BoxInfo, BoxLifecyclePolicy, BoxState, BoxStateInfo, BoxStatus, InboundNetworkInfo,
     NetworkInfo, OutboundNetworkInfo, PublishedPort,
 };
+pub use vmm::VmmKind;
 
 #[cfg(feature = "rest")]
 pub use rest::credential::{AccessToken, ApiKeyCredential, Credential};

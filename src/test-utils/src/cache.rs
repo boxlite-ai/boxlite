@@ -10,7 +10,7 @@
 //! ├── .ready          ← cache version marker
 //! ├── images/         ← pulled OCI images (shared read-only)
 //! ├── rootfs/         ← built guest rootfs (shared read-only)
-//! ├── bases/          ← shared guest base disks (shared read-only)
+//! ├── bases/          ← clone bases (per-test subdirs)
 //! ├── tmp/            ← transient files (per-test subdirs)
 //! ├── registry/       ← manifests and blobs the local registry recorded
 //! └── db/boxlite.db   ← DB snapshot (copied per-test)
@@ -27,13 +27,15 @@ use tempfile::TempDir;
 use crate::{TEST_IMAGES, TEST_SHUTDOWN_TIMEOUT, test_registries};
 
 const READY_MARKER_FILE: &str = ".ready";
-const WARM_CACHE_VERSION: &str = "v3-python-alpine-bases";
+const WARM_CACHE_VERSION: &str = "v4-python-alpine-per-test-bases";
 
 /// Cleanup handle for per-test resources linked into a home directory.
 ///
-/// Owns the per-test tmp directory under `target/boxlite-test/tmp/`.
-/// Dropping this removes it automatically via [`TempDir`]'s RAII cleanup.
+/// Owns the per-test bases and tmp directories under `target/boxlite-test/bases/`
+/// and `target/boxlite-test/tmp/`. Dropping this removes them automatically via
+/// [`TempDir`]'s RAII cleanup.
 pub struct LinkedCache {
+    _per_test_bases: TempDir,
     _per_test_tmp: TempDir,
 }
 
@@ -67,6 +69,11 @@ impl SharedResources {
         self.dir.join("rootfs")
     }
 
+    /// Path to the shared bases directory.
+    pub fn bases_dir(&self) -> PathBuf {
+        self.dir.join("bases")
+    }
+
     /// Path to the shared tmp directory.
     pub fn tmp_dir(&self) -> PathBuf {
         self.dir.join("tmp")
@@ -87,12 +94,15 @@ impl SharedResources {
     /// Creates:
     /// - `home/images → target/boxlite-test/images/` (symlink, read-only)
     /// - `home/rootfs → target/boxlite-test/rootfs/` (symlink, read-only)
-    /// - `home/bases → target/boxlite-test/bases/` (symlink, read-only)
+    /// - `home/bases → target/boxlite-test/bases/<unique>/` (symlink, per-test)
     /// - `home/tmp → target/boxlite-test/tmp/<unique>/` (symlink, per-test)
     /// - `home/db/boxlite.db` (copy, per-test writable)
     pub fn link_into(&self, home_dir: &Path) -> LinkedCache {
-        // Symlink images, rootfs, bases → cache dir (shared, read-only)
-        for name in ["images", "rootfs", "bases"] {
+        // Symlink images and rootfs → cache dir (shared, read-only). Bases
+        // get a unique subdir on the cache filesystem: a base records its
+        // backing file by absolute path, so it must not live under /tmp when
+        // tests span filesystems.
+        for name in ["images", "rootfs"] {
             let link = home_dir.join(name);
             if !link.exists() {
                 let target = self.dir.join(name);
@@ -109,6 +119,13 @@ impl SharedResources {
         let per_test_tmp = tempfile::tempdir_in(&cache_tmp).expect("create per-test tmp dir");
         symlink_or_exists(per_test_tmp.path(), &home_dir.join("tmp"), "tmp");
 
+        // Per-test bases: unique subdir on the cache filesystem, same lifetime
+        // as the linked home.
+        let cache_bases = self.bases_dir();
+        std::fs::create_dir_all(&cache_bases).unwrap_or_default();
+        let per_test_bases = tempfile::tempdir_in(&cache_bases).expect("create per-test bases dir");
+        symlink_or_exists(per_test_bases.path(), &home_dir.join("bases"), "bases");
+
         // Copy DB from cache — each test gets its own writable copy.
         let cached_db = self.db_snapshot();
         if cached_db.exists() {
@@ -120,6 +137,7 @@ impl SharedResources {
         }
 
         LinkedCache {
+            _per_test_bases: per_test_bases,
             _per_test_tmp: per_test_tmp,
         }
     }
@@ -157,11 +175,23 @@ impl SharedResources {
         resources.clear_ready_marker();
 
         // Ephemeral short-path home for warm-up runtime (macOS 104-char socket limit).
-        // Symlinks {images,rootfs,bases,tmp} → target/boxlite-test/ so data persists.
+        // Symlinks {images,rootfs,tmp} → target/boxlite-test/ so data persists.
+        // Bases live in a per-warm-up subdir, like any per-test home.
+        let warm_bases_dir = dir.join("bases");
+        if let Ok(entries) = std::fs::read_dir(&warm_bases_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
         let warm_home = TempDir::new_in("/tmp").expect("create warm home");
-        for name in ["images", "rootfs", "bases", "tmp"] {
+        for name in ["images", "rootfs", "tmp"] {
             symlink_or_exists(&dir.join(name), &warm_home.path().join(name), name);
         }
+        let _warm_bases = tempfile::tempdir_in(&warm_bases_dir).expect("create warm bases dir");
+        symlink_or_exists(_warm_bases.path(), &warm_home.path().join("bases"), "bases");
 
         // Pull images and warm rootfs on a dedicated thread.
         // #[tokio::test] already has a Tokio runtime; creating another inside
@@ -390,31 +420,36 @@ mod tests {
     }
 
     #[test]
-    fn link_into_creates_bases_symlink() {
+    fn link_into_isolates_bases_on_cache_filesystem() {
         let base = tempfile::tempdir().expect("create base temp dir");
         let cache_dir = base.path().join("cache");
         for sub in ["images", "rootfs", "bases", "tmp"] {
             std::fs::create_dir_all(cache_dir.join(sub)).unwrap();
         }
+        let resources = SharedResources {
+            dir: cache_dir.clone(),
+        };
 
-        let resources = SharedResources { dir: cache_dir };
+        let home1 = tempfile::tempdir().expect("create home 1");
+        let home2 = tempfile::tempdir().expect("create home 2");
+        let linked1 = resources.link_into(home1.path());
+        let _linked2 = resources.link_into(home2.path());
 
-        let home = tempfile::tempdir().expect("create home temp dir");
-        let _linked = resources.link_into(home.path());
+        let bases1 = home1.path().join("bases");
+        let bases2 = home2.path().join("bases");
+        for link in [&bases1, &bases2] {
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        }
+        let real1 = bases1.canonicalize().unwrap();
+        let real2 = bases2.canonicalize().unwrap();
+        assert_ne!(real1, real2, "each home gets its own bases subdir");
+        for real in [&real1, &real2] {
+            assert!(real.starts_with(resources.bases_dir()), "{real:?}");
+        }
 
-        let bases_link = home.path().join("bases");
-        assert!(
-            bases_link
-                .symlink_metadata()
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "home/bases should be a symlink"
-        );
-        assert!(
-            bases_link.exists(),
-            "bases symlink target should exist while LinkedCache is alive"
-        );
+        drop(linked1);
+        assert!(!real1.exists(), "first bases subdir removed on drop");
+        assert!(real2.exists(), "second bases subdir stays alive");
     }
 
     #[test]

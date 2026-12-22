@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { AnalyticsConsentService } from '../analytics/services/analytics-consent.service'
 import { ProductAnalyticsConsent1795420800000 } from '../migrations/pre-deploy/1795420800000-product-analytics-consent-migration'
+import { AddRecordingPreference1797800000000 } from '../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
+import { RestrictLegacyGrants1797868800000 } from '../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
 import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { ConfigService } from '@nestjs/config'
@@ -177,12 +179,15 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     try {
       await client.connect()
       await migration.up(runner)
+      await new AddRecordingPreference1797800000000().up(runner)
+      await new RestrictLegacyGrants1797868800000().up(runner)
       const consent = new AnalyticsConsentService(
         dataSource,
         client,
         new TypedConfigService(new ConfigService(configuration)),
       )
       await consent.decide(SOCIAL, true)
+      await consent.decide(PRIMARY, false)
       await delay(3)
       const subjects = { users: [], organizations: [org] }
       const send = jest.fn(async () => {})

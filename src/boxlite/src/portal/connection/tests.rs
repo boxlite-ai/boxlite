@@ -1,12 +1,14 @@
 use super::super::GuestSession;
-use super::{Connection, connect_unix};
+use super::{Connection, connect_unix, connect_with_retry};
 use boxlite_shared::{
     BoxTransport, Ssh, SshClient, SshControlRequest, SshControlResponse, SshServer,
 };
+use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -244,7 +246,7 @@ async fn connection_reset_clears_cached_channel_and_reconnects() {
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
     conn.reset().await;
-    assert!(conn.channel.lock().await.is_none());
+    assert!(conn.inner.state.lock().await.channel.is_none());
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
     let ch2 = conn.channel().await.unwrap();
@@ -357,4 +359,154 @@ async fn unix_connect_cancellation_stops_waiting() {
             .is_err(),
         "a cancelled connection must not retry when the socket appears"
     );
+}
+
+/// Every slice of a vectored write through the guest connection reaches the
+/// peer in order.
+#[tokio::test]
+async fn vectored_writes_reach_the_peer_in_slice_order() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("box.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (client, accepted) = tokio::join!(connect_with_retry(&path), listener.accept());
+    let mut client = client.unwrap();
+    let mut peer = accepted.unwrap().0;
+
+    let sent = client
+        .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+        .await
+        .unwrap();
+    let mut received = vec![0u8; sent];
+    peer.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, b"hello world");
+}
+
+/// A guest agent that closes its socket must fail the host's next vectored
+/// write with `EPIPE`. The plain `writev` underneath raises `SIGPIPE`, which a
+/// Go or CGO host keeps lethal on a thread it does not own, so the process ends
+/// with no panic. The check therefore runs in a child of this test binary.
+#[cfg(target_os = "linux")]
+mod closed_peer {
+    use super::connect_with_retry;
+    use crate::util::sigpipe_child;
+    use std::io::IoSlice;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    const VECTORED_WRITE_TEST: &str =
+        "portal::connection::tests::closed_peer::vectored_write_to_closed_peer_returns_epipe";
+
+    #[tokio::test]
+    async fn vectored_write_to_closed_peer_returns_epipe() {
+        if !sigpipe_child::is_child() {
+            let status = sigpipe_child::exit_status(VECTORED_WRITE_TEST);
+            assert_eq!(
+                status.code(),
+                Some(sigpipe_child::PASSED),
+                "child ended: {status}"
+            );
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("box.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (client, accepted) = tokio::join!(connect_with_retry(&path), listener.accept());
+        let mut client = client.unwrap();
+
+        // The guest agent closes its end. EOF shows the close has completed.
+        drop(accepted.unwrap().0);
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+
+        sigpipe_child::arm_sigpipe();
+
+        let error = client
+            .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
+            .await
+            .expect_err("a closed peer rejects the write");
+        assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
+        std::process::exit(sigpipe_child::PASSED);
+    }
+}
+
+async fn assert_rpc(conn: &Connection) {
+    let mut client = SshClient::new(conn.channel().await.unwrap());
+    client.control(SshControlRequest::default()).await.unwrap();
+}
+
+#[tokio::test]
+async fn preconnect_warms_and_reuses_single_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("guest.sock");
+    let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+    let conn = Connection::new(BoxTransport::unix(sock));
+    conn.preconnect();
+    conn.preconnect();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while accepts.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "preconnect did not accept");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert_rpc(&conn).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    conn.preconnect();
+    assert_rpc(&conn).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    let _ = stop.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_aborts_inflight_preconnect_without_waiting_for_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    for mode in ["reset", "cancel-reset", "drop"] {
+        let sock = dir.path().join(format!("{mode}.sock"));
+        let conn = Connection::new(BoxTransport::unix(sock.clone()));
+        conn.preconnect();
+        tokio::task::yield_now().await;
+        let started = Instant::now();
+        if mode == "reset" {
+            conn.reset().await;
+        } else if mode == "cancel-reset" {
+            let guard = conn.inner.state.lock().await;
+            let mut reset = Box::pin(conn.reset());
+            assert!(futures::FutureExt::now_or_never(&mut reset).is_none());
+            drop((reset, guard));
+        }
+        let conn = (mode != "drop").then_some(conn);
+        if conn.is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+        if let Some(conn) = conn {
+            tokio::time::resume();
+            assert_rpc(&conn).await;
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+            tokio::time::pause();
+        }
+        let _ = stop.send(());
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn preconnect_failure_does_not_stack_timeout_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("delayed.sock");
+    let conn = Connection::new(BoxTransport::unix(sock.clone()));
+    let started = Instant::now();
+    conn.preconnect();
+    tokio::task::yield_now().await;
+    assert!(conn.channel().await.is_err());
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(35));
+    let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+    assert_rpc(&conn).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    let _ = stop.send(());
+    server.await.unwrap();
 }

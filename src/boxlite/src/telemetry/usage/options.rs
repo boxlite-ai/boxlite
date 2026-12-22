@@ -102,7 +102,7 @@ pub(crate) fn create(o: &CreateBoxOptions, named: bool, local: bool) -> Keys {
             ),
             (a.kernel.is_some(), "opt.create.kernel"),
             (a.nested_virtualization, "opt.create.nested_virt"),
-            (a.engine.is_some(), "opt.create.engine"),
+            (a.vmm.is_some(), "opt.create.engine"),
             (a.isolate_mounts, "opt.create.isolate_mounts"),
             (
                 a.security != Default::default(),
@@ -171,5 +171,8 @@ mod tests {
         assert!(!keys.contains(&"opt.create.volume"));
         assert!(!keys.join(",").contains("private"));
         assert!(!keys.join(",").contains("secret-value"));
+        assert!(!keys.contains(&"opt.create.engine"));
+        options.advanced.vmm = Some(crate::vmm::VmmKind::Native);
+        assert!(create(&options, false, true).contains(&"opt.create.engine"));
     }
 }
