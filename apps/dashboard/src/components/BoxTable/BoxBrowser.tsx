@@ -125,8 +125,9 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
           index={index}
           total={inspectorRows.length}
           expanded={expanded}
-          busy={!!(isPageLocked || props.boxIsLoading[box.id] || props.boxStateIsTransitioning[box.id])}
-          onMove={isPageLocked ? undefined : move}
+          isPageLocked={!!isPageLocked}
+          busy={!!(props.boxIsLoading[box.id] || props.boxStateIsTransitioning[box.id])}
+          onMove={move}
           onExpand={() => setExpanded(!expanded)}
           onClose={close}
           tab={tab}
