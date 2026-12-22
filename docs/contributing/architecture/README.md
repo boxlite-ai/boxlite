@@ -125,6 +125,15 @@ pending waiter releases only its own admission, not the current owner's lock.
 Dropping an acquired guard releases its lock; process exit also releases file
 locks when the last owning descriptor closes.
 
+Each lock file is only a flock carrier: it is empty, the kernel keeps the lock
+state, and startup recovery deletes every lock file and rebuilds both sets from
+the database. The runtime's two managers therefore use `TmpFileLockManager`,
+which keeps the files in memory under `/dev/shm/boxlite-<uid>/<home>/locks` on
+Linux and falls back to `<home>/locks` elsewhere. That takes each lock-file
+creation off the data disk, where a checkpoint import or a box removal would
+otherwise hold the allocation lock for hundreds of milliseconds and queue every
+concurrent create behind it.
+
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the
 waiter cannot acquire until release. Cancellation checks probe read and write

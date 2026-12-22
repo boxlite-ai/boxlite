@@ -100,7 +100,8 @@ impl FsLayoutConfig {
 /// Filesystem layout for the BoxLite home directory.
 ///
 /// All runtime data lives under a single home directory (`~/.boxlite/` by default,
-/// overridable via `BOXLITE_HOME`). This layout manages the top-level structure
+/// overridable via `BOXLITE_HOME`), except the lock files, which live in memory
+/// where the host has a tmpfs. This layout manages the top-level structure
 /// and delegates per-box and per-image layouts to their respective types.
 ///
 /// # Directory Structure
@@ -124,7 +125,7 @@ impl FsLayoutConfig {
 /// │   └── {nanoid}.ext4                        # Guest rootfs cache
 /// ├── volumes/                             # Managed local volumes and legacy anonymous binds
 /// │   └── {volume_id}/                         # .metadata.json + _data/
-/// ├── locks/                               # Per-entity lock files
+/// ├── locks/                               # Per-entity lock files (in memory on Linux; see locks_dir)
 /// ├── logs/                                # Home-level logs
 /// └── tmp/                                 # Transient temp files (same-fs for rename)
 /// ```
@@ -206,12 +207,16 @@ impl FilesystemLayout {
         self.home_dir.join("bases")
     }
 
-    /// Per-entity locks directory: ~/.boxlite/locks
+    /// Per-entity locks directory: in memory where the host has a tmpfs
+    /// (Linux: `/dev/shm/boxlite-<uid>/<home>/locks`), else `~/.boxlite/locks`.
     ///
-    /// Contains lock files managed by FileLockManager for multiprocess-safe
-    /// locking of individual entities (boxes, volumes, etc.).
+    /// Contains lock files managed by TmpFileLockManager for multiprocess-safe
+    /// locking of individual entities (boxes, volumes, etc.). The files are
+    /// only flock carriers, rebuilt from the database at startup, so they need
+    /// no disk.
     pub fn locks_dir(&self) -> PathBuf {
-        self.home_dir.join(dirs::LOCKS_DIR)
+        crate::lock::TmpFileLockManager::tmpfs_locks_dir(&self.home_dir)
+            .unwrap_or_else(|| self.home_dir.join(dirs::LOCKS_DIR))
     }
 
     /// Disk-operation locks, separate from lifecycle admission.

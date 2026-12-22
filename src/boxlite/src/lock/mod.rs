@@ -15,7 +15,7 @@ mod memory;
 #[path = "tests/process.rs"]
 mod process_tests;
 
-pub use file::FileLockManager;
+pub use file::{FileLockManager, TmpFileLockManager};
 pub use memory::InMemoryLockManager;
 
 use std::collections::HashMap;
@@ -600,6 +600,36 @@ mod tests {
     async fn test_file_local_gate_contract() {
         let temp = tempfile::tempdir().unwrap();
         test_local_gate_contract(&FileLockManager::new(temp.path()).unwrap()).await;
+    }
+
+    fn tmp_file_manager() -> (TmpFileLockManager, tempfile::TempDir) {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = TmpFileLockManager::new(temp.path().join("locks")).unwrap();
+        (manager, temp)
+    }
+
+    #[tokio::test]
+    async fn test_tmp_file_local_gate_contract() {
+        let (manager, _temp) = tmp_file_manager();
+        test_local_gate_contract(&manager).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_tmp_file_local_async_lock_queue() {
+        let (manager, _temp) = tmp_file_manager();
+        test_local_async_lock_queue(&manager).await;
+    }
+
+    #[tokio::test]
+    async fn test_tmp_file_async_lock_guards() {
+        let (manager, _temp) = tmp_file_manager();
+        test_async_lock_guards(&manager).await;
+    }
+
+    #[test]
+    fn test_tmp_file_read_write_lock() {
+        let (manager, _temp) = tmp_file_manager();
+        test_read_write_lock(&manager);
     }
 
     async fn test_local_async_lock_queue(manager: &dyn LockManager) {

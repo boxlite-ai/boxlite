@@ -4,7 +4,7 @@ use crate::images::{ImageDiskManager, ImageManager};
 use crate::litebox::box_impl::{BoxEvent, BoxRun};
 use crate::litebox::config::BoxConfig;
 use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
-use crate::lock::{FileLockManager, LockGuard, LockManager, Locker};
+use crate::lock::{LockGuard, LockManager, Locker, TmpFileLockManager};
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsStorage};
 use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
 use crate::runtime::id::{BoxID, BoxIDMint};
@@ -706,9 +706,14 @@ impl RuntimeImpl {
             BoxliteError::Storage(format!("Failed to recover local volume store: {error}"))
         })?;
 
-        // Initialize lock manager for per-entity multiprocess-safe locking
+        // Both namespaces keep their lock files in memory (TmpFileLockManager).
+        // The files are only flock carriers, and recover_boxes clears them all
+        // at startup before rebuilding both sets from the database, so they
+        // never need to outlive the process. Off the data disk, the lock-file
+        // create_new inside the allocation lock no longer waits behind a
+        // checkpoint import or a box removal and queues no concurrent create.
         let lock_manager: Arc<dyn LockManager> =
-            Arc::new(FileLockManager::new(layout.locks_dir()).map_err(|e| {
+            Arc::new(TmpFileLockManager::new(layout.locks_dir()).map_err(|e| {
                 BoxliteError::Storage(format!(
                     "Failed to initialize lock manager at {}: {}",
                     layout.locks_dir().display(),
@@ -717,7 +722,7 @@ impl RuntimeImpl {
             })?);
 
         let disk_lock_manager: Arc<dyn LockManager> =
-            Arc::new(FileLockManager::new(layout.disk_locks_dir())?);
+            Arc::new(TmpFileLockManager::new(layout.disk_locks_dir())?);
 
         tracing::debug!(
             lock_dir = %layout.locks_dir().display(),
@@ -5919,6 +5924,10 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/disk_lock.rs"]
 mod disk_lock_tests;
+
+#[cfg(test)]
+#[path = "tests/locks_dir.rs"]
+mod locks_dir_tests;
 
 #[cfg(test)]
 #[path = "tests/force_remove_exec_wait.rs"]

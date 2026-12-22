@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -365,6 +366,128 @@ impl Locker for FileLock {
 unsafe impl Send for FileLock {}
 unsafe impl Sync for FileLock {}
 
+/// [`FileLockManager`] for lock files that live in memory rather than on disk.
+///
+/// A lock file is only a flock carrier: it is empty, the kernel keeps the lock
+/// state, and nothing is read back from it. The runtime's lifecycle and disk
+/// locks need not survive the process either, because startup recovery clears
+/// every lock file and rebuilds both sets from the database. Their files can
+/// therefore sit on a tmpfs instead of the home's disk, where a checkpoint
+/// import or a box removal would otherwise turn each `create_new` inside the
+/// allocation lock into hundreds of milliseconds and queue every concurrent
+/// create behind it.
+///
+/// [`Self::tmpfs_locks_dir`] names the in-memory directory for a home:
+/// `/dev/shm/boxlite-<uid>/<home>/locks` on Linux, where `/dev/shm` is a tmpfs
+/// every user can write. The locking itself is [`FileLockManager`]'s.
+pub struct TmpFileLockManager {
+    inner: FileLockManager,
+}
+
+impl TmpFileLockManager {
+    /// Open the lock directory `lock_dir`, creating it private to this user.
+    pub fn new<P: AsRef<Path>>(lock_dir: P) -> BoxliteResult<Self> {
+        let lock_dir = lock_dir.as_ref().to_path_buf();
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        // The tmpfs is shared by every user on the host; keep lock files private.
+        builder.mode(0o700);
+        builder.create(&lock_dir).map_err(|e| {
+            BoxliteError::Storage(format!(
+                "failed to create lock directory {}: {}",
+                lock_dir.display(),
+                e
+            ))
+        })?;
+        Ok(Self {
+            inner: FileLockManager::new(&lock_dir)?,
+        })
+    }
+
+    /// The in-memory lock directory for `home_dir`, when the host has a tmpfs
+    /// for it. Callers without one keep `<home_dir>/locks`.
+    pub(crate) fn tmpfs_locks_dir(home_dir: &Path) -> Option<PathBuf> {
+        Self::resolve_locks_dir(home_dir, tmpfs_root().as_deref(), effective_uid())
+    }
+
+    fn resolve_locks_dir(home_dir: &Path, tmpfs_root: Option<&Path>, uid: u32) -> Option<PathBuf> {
+        let key: String = home_dir
+            .to_string_lossy()
+            .trim_start_matches('/')
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let key = if key.is_empty() { "_".to_string() } else { key };
+        Some(
+            tmpfs_root?
+                .join(format!("boxlite-{uid}"))
+                .join(key)
+                .join("locks"),
+        )
+    }
+}
+
+impl LockManager for TmpFileLockManager {
+    fn allocate(&self) -> BoxliteResult<LockId> {
+        self.inner.allocate()
+    }
+
+    fn retrieve(&self, id: LockId) -> BoxliteResult<Arc<dyn Locker>> {
+        self.inner.retrieve(id)
+    }
+
+    fn allocate_and_retrieve(&self, id: LockId) -> BoxliteResult<Arc<dyn Locker>> {
+        self.inner.allocate_and_retrieve(id)
+    }
+
+    fn clear_all_locks(&self) -> BoxliteResult<()> {
+        self.inner.clear_all_locks()
+    }
+
+    fn free(&self, id: LockId) -> BoxliteResult<()> {
+        self.inner.free(id)
+    }
+
+    fn free_all(&self) -> BoxliteResult<()> {
+        self.inner.free_all()
+    }
+
+    fn available(&self) -> BoxliteResult<Option<u32>> {
+        self.inner.available()
+    }
+
+    fn allocated_count(&self) -> BoxliteResult<u32> {
+        self.inner.allocated_count()
+    }
+}
+
+/// `/dev/shm` when it is a tmpfs, which every user on the host can write.
+fn tmpfs_root() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if is_tmpfs(Path::new("/dev/shm")) {
+        return Some(PathBuf::from("/dev/shm"));
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_tmpfs(path: &Path) -> bool {
+    // `f_type` is `c_ulong` on musl and a signed `__fsword_t` on glibc.
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: `statfs` is a plain C struct for which all-zero bytes are valid.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid C string and `stat` is writable for the call.
+    unsafe { libc::statfs(path.as_ptr(), &mut stat) == 0 && stat.f_type as u64 == TMPFS_MAGIC }
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +664,56 @@ mod tests {
         manager.free_all().unwrap();
 
         assert_eq!(manager.allocated_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn tmpfs_locks_dir_is_per_user_and_per_home() {
+        let home = Path::new("/var/lib/boxlite");
+        assert_eq!(
+            TmpFileLockManager::resolve_locks_dir(home, Some(Path::new("/dev/shm")), 0),
+            Some(PathBuf::from("/dev/shm/boxlite-0/var_lib_boxlite/locks"))
+        );
+        // Two homes of one user, such as parallel test runtimes, never share a
+        // directory: `clear_all_locks` of one would wipe the other's files.
+        assert_eq!(
+            TmpFileLockManager::resolve_locks_dir(
+                Path::new("/home/alïce x/.boxlite"),
+                Some(Path::new("/dev/shm")),
+                1000
+            ),
+            Some(PathBuf::from(
+                "/dev/shm/boxlite-1000/home_al_ce_x__boxlite/locks"
+            ))
+        );
+        assert_eq!(TmpFileLockManager::resolve_locks_dir(home, None, 0), None);
+    }
+
+    #[test]
+    fn tmp_file_manager_creates_a_private_lock_dir_and_allocates() {
+        let temp = TempDir::new().unwrap();
+        let lock_dir = temp.path().join("boxlite-0/home/locks");
+        let manager = TmpFileLockManager::new(&lock_dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&lock_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "the shared tmpfs must not expose lock files to other users"
+        );
+
+        let id = manager.allocate().unwrap();
+        assert!(lock_dir.join(id.to_string()).is_file());
+        assert_eq!(manager.allocated_count().unwrap(), 1);
+        assert_eq!(manager.retrieve(id).unwrap().id(), id);
+        manager.free(id).unwrap();
+        assert!(!lock_dir.join(id.to_string()).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dev_shm_is_the_tmpfs_root_only_because_it_is_a_tmpfs() {
+        assert_eq!(tmpfs_root(), Some(PathBuf::from("/dev/shm")));
+        assert!(is_tmpfs(Path::new("/dev/shm")));
+        assert!(!is_tmpfs(Path::new("/nonexistent-boxlite-probe")));
     }
 }
 

@@ -45,7 +45,7 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 │       └── _data/             # Payload exposed to boxes over virtio-fs
 ├── db/
 │   └── boxlite.db             # SQLite: boxes, images, base disks, snapshots
-├── locks/                     # Per-box lifecycle lock files
+├── locks/                     # Per-box lifecycle lock files (in memory on Linux: /dev/shm/boxlite-<uid>/<home>/locks)
 │   ├── <id>                   # Persisted box lock ID
 │   └── disk/
 │       └── <id>               # Disk operations, same ID in a separate namespace
