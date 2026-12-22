@@ -880,17 +880,19 @@ mod tests {
     fn extra_ro_paths_grants_read_only_access_without_duplicates() {
         let layout = test_layout();
         let options = BoxOptions::default();
-        let vmstate = PathBuf::from("/home/test/checkpoints/c1/vmstate.krun");
+        let state = PathBuf::from("/home/test/checkpoints/c1/state");
+        let memory = PathBuf::from("/home/test/checkpoints/c1/memory");
         let rootfs = PathBuf::from("/home/test/checkpoints/c1/guest-rootfs.ext4");
         let spawner = ShimSpawner::new(Path::new("/bin/true"), &layout, "box", &options)
             .with_volume_access(vec![PathAccess {
                 path: rootfs.clone(),
                 writable: false,
             }])
-            .with_extra_ro_paths(vec![vmstate.clone(), rootfs.clone()]);
+            .with_extra_ro_paths(vec![state.clone(), memory.clone(), rootfs.clone()]);
 
         let paths = spawner.additional_path_access();
-        assert!(paths.iter().any(|p| p.path == vmstate && !p.writable));
+        assert!(paths.iter().any(|p| p.path == state && !p.writable));
+        assert!(paths.iter().any(|p| p.path == memory && !p.writable));
         assert_eq!(paths.iter().filter(|p| p.path == rootfs).count(), 1);
     }
 

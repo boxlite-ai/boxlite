@@ -17,4 +17,4 @@ pub(crate) use container::{move_file, sha256_file, sparse_sha256_file};
 pub use disk::ArchiveManifest;
 pub use full::{FullCheckpointManifest, MemoryCheckpointMetadata};
 #[allow(unused_imports, reason = "used by checkpoint import/export PRs")]
-pub(crate) use full::{GUEST_ROOTFS_FILENAME, VMSTATE_FILENAME, build_full_archive};
+pub(crate) use full::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME, build_full_archive};

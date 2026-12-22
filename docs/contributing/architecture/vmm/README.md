@@ -1158,21 +1158,46 @@ and the shim controller:
   rather than silently proceeding.
 - **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
   and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
-  per-box `checkpoint/` staging directory. `vmm::checkpoint::resolve_vmm_paths()`
-  derives `VmmRuntimePaths` (`vmm_socket_path`, `box_tmp_dir`,
-  `container_disk_path` from `vda`, and `guest_rootfs_path` from `vdb` with
-  fallback to `Strategy::Disk`) from an `InstanceSpec`.
+  per-box `checkpoint/` staging directory, while `BoxFilesystemLayout::prepare()`
+  enforces `0o700` permissions on `box/tmp` via an `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`
+  descriptor. `vmm::checkpoint::resolve_vmm_paths()` derives the control socket
+  and per-box tmp directory, `vmm::checkpoint::checkpoint_capture_dir()`
+  resolves the fixed single-slot capture directory `{box_tmp_dir}/checkpoint`,
+  and `vmm::checkpoint::checkpoint_capture_files()` resolves the dual-file pair
+  (`{box_tmp_dir}/checkpoint/state` and `{box_tmp_dir}/checkpoint/memory`).
+  The Runtime owns box-level lifecycle orchestration, the launch disk set, and
+  the [archive transaction](../../../concepts/storage.md).
+- **Capability-gated dual-file contract and seccomp-safe atomic capture:**
+  `VmmKind::validate_memory_checkpoint()` checks
+  `EngineCapabilities::{checkpoint_export, checkpoint_restore}` (currently
+  `false` for all engines, returning `Unsupported` naming the engine ID),
+  while `memory_checkpoint_platform()` remains `None` (fail-closed) until
+  Native engine checkpoint wiring is enabled. `CheckpointTarget` and
+  `CheckpointFiles`
+  both carry `{ state_path, memory_path }` pairs. Each Native backend owns its
+  pause/save/resume state machine, concurrency exclusion, and terminal shutdown
+  signaling. `vmm::checkpoint::capture_checkpoint()` provides a stateless atomic
+  directory-slot capture helper that validates `box/tmp` via
+  `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` (owned by the current effective UID, no
+  `0o022` write bits), rejects symlinked slot, temporary, or backup paths, sets
+  `SIGXFSZ` to `SIG_IGN` so file-size limits surface as write errors, creates a
+  private `0o700` `{box_tmp_dir}/.checkpoint.tmp/` directory, verifies both
+  `state` and `memory` outputs are regular non-symlink files, and publishes
+  `{box_tmp_dir}/checkpoint/` atomically (swapping through `.checkpoint.old` on
+  directory replacement and preserving the existing slot on failure). On Linux
+  it uses `SYS_renameat2`, `mkdirat`, and `unlinkat(..., AT_REMOVEDIR)` so it
+  stays within the shim's seccomp allowlist.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
-  `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
-  carries an optional saved vmstate file path from the host launcher into
-  `boxlite-shim` via `build_serializable_config()`. `ShimController::start()`
+  `InstanceSpec.checkpoint_restore: Option<CheckpointFiles>` (`#[serde(default)]`)
+  carries optional saved `state` and `memory` file paths from the host launcher
+  into `boxlite-shim` via `build_serializable_config()`. `ShimController::start()`
   enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
   before spawning the shim so unsupported/unenabled engines fail closed with
-  `BoxliteError::Unsupported`, and engines that do not support checkpoint
-  restore (such as `Native`) also reject `checkpoint_restore.is_some()` in
-  `unsupported_requests()`. When `checkpoint_restore` is enabled and set,
-  `ShimController` collects the vmstate path and any read-only `BlockDevice`
-  paths via `collect_extra_ro_paths()` and passes them to
+  `BoxliteError::Unsupported`, and engines without checkpoint restore reject
+  `checkpoint_restore.is_some()` in `unsupported_requests()`. When
+  `checkpoint_restore` is enabled and set, `ShimController` collects both
+  `state_path` and `memory_path` plus any read-only `BlockDevice` paths via
+  `collect_extra_ro_paths()` and passes them to
   `ShimSpawner::with_extra_ro_paths()`, which grants deduplicated read-only
   `PathAccess` entries in the shim sandbox without widening cold-boot boxes.
 

@@ -1,59 +1,19 @@
 use super::*;
-use crate::rootfs::guest::{GuestRootfs, Strategy};
 use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig, dirs};
-use crate::vmm::{BlockDevice, BlockDevices, DiskFormat, Entrypoint, VmmKind};
-
-fn make_spec(
-    box_dir: &std::path::Path,
-    block_devices: BlockDevices,
-    guest_rootfs: GuestRootfs,
-) -> InstanceSpec {
-    InstanceSpec {
-        engine: VmmKind::Libkrun,
-        box_id: "box-123".into(),
-        security: Default::default(),
-        nested_virtualization: false,
-        cpus: None,
-        memory_mib: None,
-        hotplug_mib: 0,
-        kernel: None,
-        fs_shares: Default::default(),
-        volume_access: Vec::new(),
-        block_devices,
-        guest_entrypoint: Entrypoint {
-            executable: "/bin/sh".into(),
-            args: Vec::new(),
-            env: Vec::new(),
-        },
-        transport: boxlite_shared::BoxTransport::Unix {
-            socket_path: box_dir.join("sockets/box.sock"),
-        },
-        ready_transport: boxlite_shared::BoxTransport::Unix {
-            socket_path: box_dir.join("sockets/ready.sock"),
-        },
-        guest_rootfs,
-        network_backend_spec: None,
-        network_backend_endpoint: None,
-        disable_network: false,
-        home_dir: PathBuf::from("/tmp/boxlite"),
-        console_output: None,
-        exit_file: box_dir.join("exit"),
-        detach: false,
-        checkpoint_restore: None,
-    }
-}
+use crate::vmm::VmmKind;
+use crate::vmm::vmm_socket::ControlError;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn vmm_kind_memory_checkpoint_fail_closed_and_engine_id() {
-    assert_eq!(VmmKind::Libkrun.as_checkpoint_engine_id(), "libkrun");
-    assert_eq!(
-        VmmKind::Firecracker.as_checkpoint_engine_id(),
-        "firecracker"
-    );
-    assert_eq!(VmmKind::Native.as_checkpoint_engine_id(), "native");
-
-    // Fail-closed: all engines including Libkrun must return None until enabled in a later PR.
-    for kind in [VmmKind::Libkrun, VmmKind::Firecracker, VmmKind::Native] {
+    for (kind, name) in [
+        (VmmKind::Libkrun, "libkrun"),
+        (VmmKind::Firecracker, "firecracker"),
+        (VmmKind::Native, "native"),
+    ] {
+        assert_eq!(kind.as_checkpoint_engine_id(), name);
         assert_eq!(kind.memory_checkpoint_platform(), None);
         for action in ["export", "restore", "unknown"] {
             for nested in [false, true] {
@@ -71,72 +31,30 @@ fn vmm_kind_memory_checkpoint_fail_closed_and_engine_id() {
 }
 
 #[test]
-fn resolve_vmm_paths_derives_socket_tmp_and_disks() {
-    let box_dir = PathBuf::from("/tmp/boxlite/boxes/box-123");
-    let mut block_devices = BlockDevices::new();
-    block_devices.add(BlockDevice {
-        block_id: "vda".into(),
-        disk_path: box_dir.join("disks/disk.qcow2"),
-        read_only: false,
-        format: DiskFormat::Qcow2,
-    });
-    let strategy_rootfs = box_dir.join("checkpoint/guest-rootfs.ext4");
-    let guest_rootfs = GuestRootfs::new(
-        strategy_rootfs.clone(),
-        Strategy::Disk {
-            disk_path: strategy_rootfs.clone(),
-            device_path: Some("/dev/vdb".into()),
-        },
-        None,
-        None,
-        Vec::new(),
-    )
-    .unwrap();
-    let spec = make_spec(&box_dir, block_devices, guest_rootfs);
-
+fn runtime_paths_and_restore_default() {
+    let mut value = serde_json::to_value(crate::vmm::tests::instance_spec()).unwrap();
+    value.as_object_mut().unwrap().remove("checkpoint_restore");
+    let mut spec: InstanceSpec = serde_json::from_value(value).unwrap();
+    assert_eq!(spec.checkpoint_restore, None);
+    let home = PathBuf::from("/tmp/boxlite/boxes").join(&spec.box_id);
+    spec.exit_file = home.join("exit");
+    let layout =
+        BoxFilesystemLayout::new(home.clone(), FsLayoutConfig::without_bind_mount(), false);
     let paths = resolve_vmm_paths(&spec).unwrap();
+    assert_eq!(paths.vmm_socket_path, layout.sockets().vmm_sock());
+    assert_eq!(paths.box_tmp_dir, layout.tmp_dir());
+    assert_eq!(CHECKPOINT_CAPTURE_DIRNAME, "checkpoint");
+    let capture_dir = checkpoint_capture_dir(&paths.box_tmp_dir);
+    assert_eq!(capture_dir, layout.tmp_dir().join("checkpoint"));
+    let capture_files = checkpoint_capture_files(&paths.box_tmp_dir);
+    assert_eq!(capture_files.state_path, capture_dir.join(STATE_FILENAME));
+    assert_eq!(capture_files.memory_path, capture_dir.join(MEMORY_FILENAME));
+    assert_eq!(dirs::CHECKPOINT_DIR, "checkpoint");
+    assert_eq!(layout.checkpoint_dir(), home.join("checkpoint"));
     assert_eq!(
-        paths.vmm_socket_path,
-        crate::net::socket_path::BoxSockets::new("box-123", box_dir.join(layout_dirs::SOCKETS_DIR))
-            .vmm_sock()
+        BoxFilesystemLayout::checkpoint_dir_for(&home),
+        home.join("checkpoint")
     );
-    assert_eq!(paths.box_tmp_dir, box_dir.join("tmp"));
-    assert_eq!(
-        paths.container_disk_path,
-        Some(box_dir.join("disks/disk.qcow2"))
-    );
-    assert_eq!(paths.guest_rootfs_path, Some(strategy_rootfs));
-}
-
-#[test]
-fn resolve_vmm_paths_prefers_vdb_and_errors_without_exit_parent() {
-    let box_dir = PathBuf::from("/tmp/boxlite/boxes/box-456");
-    let vdb_path = box_dir.join("disks/vdb-override.ext4");
-    let strategy_rootfs = box_dir.join("checkpoint/guest-rootfs.ext4");
-    let mut block_devices = BlockDevices::new();
-    block_devices.add(BlockDevice {
-        block_id: "vdb".into(),
-        disk_path: vdb_path.clone(),
-        read_only: true,
-        format: DiskFormat::Raw,
-    });
-    let guest_rootfs = GuestRootfs::new(
-        strategy_rootfs.clone(),
-        Strategy::Disk {
-            disk_path: strategy_rootfs,
-            device_path: Some("/dev/vdb".into()),
-        },
-        None,
-        None,
-        Vec::new(),
-    )
-    .unwrap();
-    let mut spec = make_spec(&box_dir, block_devices, guest_rootfs);
-
-    let paths = resolve_vmm_paths(&spec).unwrap();
-    assert_eq!(paths.container_disk_path, None);
-    assert_eq!(paths.guest_rootfs_path, Some(vdb_path));
-
     spec.exit_file = PathBuf::new();
     assert!(matches!(
         resolve_vmm_paths(&spec),
@@ -144,35 +62,314 @@ fn resolve_vmm_paths_prefers_vdb_and_errors_without_exit_parent() {
     ));
 }
 
+fn private(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
-fn layout_checkpoint_dir_matches_box_home() {
-    let box_dir = PathBuf::from("/tmp/boxlite/boxes/box-789");
-    let layout =
-        BoxFilesystemLayout::new(box_dir.clone(), FsLayoutConfig::without_bind_mount(), false);
-    assert_eq!(dirs::CHECKPOINT_DIR, "checkpoint");
-    assert_eq!(layout.checkpoint_dir(), box_dir.join("checkpoint"));
+fn capture_checkpoint_atomic_publish_and_overwrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+    let slot_dir = checkpoint_capture_dir(tmp.path());
+    let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
+    let old_dir = tmp.path().join(OLD_CAPTURE_DIRNAME);
+
+    for cycle in 1..=2 {
+        capture_checkpoint(tmp.path(), |target| {
+            assert_eq!(target.state_path, temp_dir.join(STATE_FILENAME));
+            assert_eq!(target.memory_path, temp_dir.join(MEMORY_FILENAME));
+            File::create_new(&target.state_path)
+                .unwrap()
+                .write_all(format!("state-{cycle}").as_bytes())
+                .unwrap();
+            File::create_new(&target.memory_path)
+                .unwrap()
+                .write_all(format!("memory-{cycle}").as_bytes())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(slot_dir.join(STATE_FILENAME)).unwrap(),
+            format!("state-{cycle}").as_bytes()
+        );
+        assert_eq!(
+            fs::read(slot_dir.join(MEMORY_FILENAME)).unwrap(),
+            format!("memory-{cycle}").as_bytes()
+        );
+        assert!(!temp_dir.exists());
+        assert!(!old_dir.exists());
+    }
+}
+
+#[test]
+fn capture_checkpoint_cleans_stale_temp_and_old_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+    let slot_dir = checkpoint_capture_dir(tmp.path());
+    let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
+    let old_dir = tmp.path().join(OLD_CAPTURE_DIRNAME);
+    let outside = tmp.path().join("outside");
+    fs::write(&outside, b"keep-me").unwrap();
+
+    fs::create_dir_all(temp_dir.join("nested")).unwrap();
+    fs::write(temp_dir.join(STATE_FILENAME), b"stale-state").unwrap();
+    fs::write(temp_dir.join("nested/junk"), b"stale-junk").unwrap();
+    std::os::unix::fs::symlink(&outside, temp_dir.join("link")).unwrap();
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::write(old_dir.join(MEMORY_FILENAME), b"stale-old-memory").unwrap();
+
+    capture_checkpoint(tmp.path(), |target| {
+        // create_new succeeds only if stale temp directory was removed beforehand.
+        File::create_new(&target.state_path)
+            .unwrap()
+            .write_all(b"fresh-state")
+            .unwrap();
+        File::create_new(&target.memory_path)
+            .unwrap()
+            .write_all(b"fresh-memory")
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+
     assert_eq!(
-        BoxFilesystemLayout::checkpoint_dir_for(&box_dir),
-        box_dir.join("checkpoint")
+        fs::read(slot_dir.join(STATE_FILENAME)).unwrap(),
+        b"fresh-state"
+    );
+    assert_eq!(
+        fs::read(slot_dir.join(MEMORY_FILENAME)).unwrap(),
+        b"fresh-memory"
+    );
+    assert!(!temp_dir.exists());
+    assert!(!old_dir.exists());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep-me");
+}
+
+#[test]
+fn capture_checkpoint_rejects_unsafe_tmp_dir() {
+    for mode in [0o775, 0o702, 0o777] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
+        let mut called = false;
+        let err = capture_checkpoint(tmp.path(), |_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, ControlError::Failed(_)),
+            "mode {mode:#o}: {err:?}"
+        );
+        assert!(!called, "writer must not run for unsafe mode {mode:#o}");
+    }
+
+    let parent = tempfile::tempdir().unwrap();
+    let real_dir = parent.path().join("real");
+    fs::create_dir(&real_dir).unwrap();
+    private(&real_dir);
+    let link_dir = parent.path().join("link");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let mut called = false;
+    let err = capture_checkpoint(&link_dir, |_| {
+        called = true;
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, ControlError::Failed(_)),
+        "symlink tmp_dir: {err:?}"
+    );
+    assert!(!called, "writer must not run for symlink tmp_dir");
+}
+
+#[test]
+fn capture_checkpoint_rejects_symlink_slot_temp_or_old_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+    let outside = tmp.path().join("outside");
+    let slot_dir = checkpoint_capture_dir(tmp.path());
+    let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
+    let old_dir = tmp.path().join(OLD_CAPTURE_DIRNAME);
+
+    for path in [&slot_dir, &temp_dir, &old_dir] {
+        std::os::unix::fs::symlink(&outside, path).unwrap();
+        let mut called = false;
+        let err = capture_checkpoint(tmp.path(), |target| {
+            called = true;
+            fs::write(&target.state_path, b"should-not-write").unwrap();
+            fs::write(&target.memory_path, b"should-not-write").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, ControlError::InvalidInput(_)), "{err:?}");
+        assert!(!called);
+        assert!(!outside.exists());
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn capture_checkpoint_rejects_missing_or_invalid_outputs_and_preserves_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+    let slot_dir = checkpoint_capture_dir(tmp.path());
+    let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
+    let outside = tmp.path().join("outside");
+    fs::write(&outside, b"outside").unwrap();
+
+    capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.state_path, b"good-state").unwrap();
+        fs::write(&target.memory_path, b"good-memory").unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    // Missing state
+    let err = capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.memory_path, b"only-memory").unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
+    assert!(!temp_dir.exists());
+
+    // Missing memory
+    let err = capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.state_path, b"only-state").unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
+    assert!(!temp_dir.exists());
+
+    // Symlink state
+    let err = capture_checkpoint(tmp.path(), |target| {
+        std::os::unix::fs::symlink(&outside, &target.state_path).unwrap();
+        fs::write(&target.memory_path, b"new-memory").unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(err, ControlError::InvalidInput(_)), "{err:?}");
+    assert!(!temp_dir.exists());
+
+    // Symlink memory
+    let err = capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.state_path, b"new-state").unwrap();
+        std::os::unix::fs::symlink(&outside, &target.memory_path).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(err, ControlError::InvalidInput(_)), "{err:?}");
+    assert!(!temp_dir.exists());
+
+    // Directory instead of regular file
+    let err = capture_checkpoint(tmp.path(), |target| {
+        fs::create_dir(&target.state_path).unwrap();
+        fs::write(&target.memory_path, b"new-memory").unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
+    assert!(!temp_dir.exists());
+
+    assert_eq!(
+        fs::read(slot_dir.join(STATE_FILENAME)).unwrap(),
+        b"good-state"
+    );
+    assert_eq!(
+        fs::read(slot_dir.join(MEMORY_FILENAME)).unwrap(),
+        b"good-memory"
     );
 }
 
 #[test]
-fn instance_spec_checkpoint_restore_defaults_to_none_on_deserialize() {
-    let box_dir = PathBuf::from("/tmp/boxlite/boxes/box-serde");
-    let guest_rootfs = GuestRootfs {
-        path: box_dir.join("rootfs"),
-        strategy: Strategy::Direct,
-        kernel: None,
-        initrd: None,
-        env: Vec::new(),
-    };
-    let spec = make_spec(&box_dir, BlockDevices::new(), guest_rootfs);
-    let paths = resolve_vmm_paths(&spec).unwrap();
-    assert_eq!(paths.guest_rootfs_path, None);
+fn capture_checkpoint_writer_error_cleans_temp_and_preserves_existing_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+    let slot_dir = checkpoint_capture_dir(tmp.path());
+    let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
 
-    let mut value = serde_json::to_value(&spec).unwrap();
-    value.as_object_mut().unwrap().remove("checkpoint_restore");
-    let decoded: InstanceSpec = serde_json::from_value(value).unwrap();
-    assert_eq!(decoded.checkpoint_restore, None);
+    capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.state_path, b"good-state").unwrap();
+        fs::write(&target.memory_path, b"good-memory").unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    let err = capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.state_path, b"partial-state").unwrap();
+        Err(ControlError::Failed("disk full".into()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, ControlError::Failed(ref msg) if msg == "disk full"));
+    assert!(!temp_dir.exists());
+    assert_eq!(
+        fs::read(slot_dir.join(STATE_FILENAME)).unwrap(),
+        b"good-state"
+    );
+    assert_eq!(
+        fs::read(slot_dir.join(MEMORY_FILENAME)).unwrap(),
+        b"good-memory"
+    );
+
+    let err = capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.memory_path, b"partial-memory").unwrap();
+        Err(ControlError::ShimShutdown("save ambiguous".into()))
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ControlError::ShimShutdown(ref msg) if msg == "save ambiguous"
+    ));
+    assert!(!temp_dir.exists());
+    assert_eq!(
+        fs::read(slot_dir.join(STATE_FILENAME)).unwrap(),
+        b"good-state"
+    );
+    assert_eq!(
+        fs::read(slot_dir.join(MEMORY_FILENAME)).unwrap(),
+        b"good-memory"
+    );
+}
+
+#[test]
+fn capture_checkpoint_non_dir_target_cleans_temp_and_preserves_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+    let slot_dir = checkpoint_capture_dir(tmp.path());
+    let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
+    fs::write(&slot_dir, b"not-a-directory").unwrap();
+
+    let err = capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.state_path, b"new-state").unwrap();
+        fs::write(&target.memory_path, b"new-memory").unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+
+    assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
+    assert!(!temp_dir.exists());
+    assert!(slot_dir.is_file());
+    assert_eq!(fs::read(&slot_dir).unwrap(), b"not-a-directory");
+}
+
+#[test]
+fn capture_checkpoint_ignores_sigxfsz() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+
+    capture_checkpoint(tmp.path(), |target| {
+        fs::write(&target.state_path, b"state").unwrap();
+        fs::write(&target.memory_path, b"memory").unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: querying SIGXFSZ with null new-action pointer is read-only.
+    let rc = unsafe { libc::sigaction(libc::SIGXFSZ, std::ptr::null(), &mut act) };
+    assert_eq!(rc, 0);
+    assert_eq!(act.sa_sigaction, libc::SIG_IGN);
 }

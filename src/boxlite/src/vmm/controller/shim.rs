@@ -664,8 +664,12 @@ fn build_serializable_config(
 
 fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(ref checkpoint_path) = config.checkpoint_restore {
-        paths.push(checkpoint_path.clone());
+    if let Some(ref files) = config.checkpoint_restore {
+        for path in [&files.state_path, &files.memory_path] {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
         for device in config.block_devices.devices() {
             if device.read_only && !paths.contains(&device.disk_path) {
                 paths.push(device.disk_path.clone());
