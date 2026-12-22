@@ -5,7 +5,7 @@
     "Apply with npm run auth0:universal-login -- apply --stage <name>.",
     "Keys beginning with _ are stripped before the Management API call.",
     "Asset paths are resolved only from the selected target's stackOrigin.",
-    "This is the complete Auth0 Free-plan contract: page-template geometry is paid-only."
+    "The production page template places the brand and the widget independently."
   ],
 
   "displayName": "boxlite-console",
@@ -38,7 +38,7 @@
     "inputs_style": "rounded",
     "button_border_weight": 1,
     "input_border_weight": 1,
-    "widget_border_weight": 1,
+    "widget_border_weight": 0,
     "show_widget_shadow": false
   },
 
@@ -59,10 +59,10 @@
   },
 
   "widget": {
-    "header_text_alignment": "center",
-    "logo_position": "center",
+    "header_text_alignment": "left",
+    "logo_position": "left",
     "logo_height": 48,
     "logo_url": "/auth0/scout-774b20cf.png",
-    "social_buttons_layout": "top"
+    "social_buttons_layout": "bottom"
   }
 }

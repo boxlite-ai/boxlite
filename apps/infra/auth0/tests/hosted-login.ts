@@ -2,8 +2,10 @@
 // Copyright (c) 2026 BoxLite AI
 
 import { resolve } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { chromium, type Page } from 'playwright-core'
+import { pageTemplate } from '../page-template.js'
 import { readRelease } from '../release-branding.js'
 import targets from '../targets.json' with { type: 'json' }
 import { parseTarget, prepareTheme, type JsonObject } from '../universal-login.js'
@@ -20,9 +22,14 @@ async function checkPrompt(page: Page, title: string, action: string, theme: Jso
   }
   const matches = await button.evaluate(
     async (element, expected) => {
-      const logo = [...document.images].find((image) => image.currentSrc === expected.logo)
-      if (!logo) return false
-      await logo.decode()
+      if (expected.custom) {
+        const mark = document.querySelector('#bl-brand svg')
+        if (!mark?.getBoundingClientRect().height || !element.closest('#bl-prompt')) return false
+      } else {
+        const logo = [...document.images].find((image) => image.currentSrc === expected.logo)
+        if (!logo || logo.getBoundingClientRect().height !== expected.height) return false
+        await logo.decode()
+      }
       await document.fonts.ready
       const style = getComputedStyle(element)
       let card = element.parentElement
@@ -33,7 +40,6 @@ async function checkPrompt(page: Page, title: string, action: string, theme: Jso
         style.backgroundColor === expected.primary &&
         style.color === expected.label &&
         style.borderRadius === expected.radius &&
-        logo.getBoundingClientRect().height === expected.height &&
         performance.getEntriesByName(expected.font).length > 0
       )
     },
@@ -44,11 +50,24 @@ async function checkPrompt(page: Page, title: string, action: string, theme: Jso
       label: rgb(colors.primary_button_label),
       radius: `${(theme.borders as JsonObject).button_border_radius}px`,
       logo: String(widget.logo_url),
+      custom: widget.logo_position === 'none',
       height: Number(widget.logo_height),
       font: String((theme.fonts as JsonObject).font_url),
     },
   )
   if (!matches) throw new Error('Unexpected hosted theme')
+  if (widget.logo_position !== 'none') return
+
+  const desktop = page.viewportSize()
+  const scene = page.locator('#bl-scene')
+  if (!desktop || !(await scene.isVisible())) throw new Error('Missing desktop illustration')
+  await page.setViewportSize({ width: 320, height: 640 })
+  const fits = await button.evaluate((element) => {
+    const { left, right } = element.getBoundingClientRect()
+    return document.documentElement.scrollWidth <= innerWidth && left >= 0 && right <= innerWidth
+  })
+  if (!fits || (await scene.isVisible())) throw new Error('Unexpected mobile layout')
+  await page.setViewportSize(desktop)
 }
 
 // Pin the controls to the checked document. A locator could resolve again after navigation.
@@ -77,7 +96,29 @@ async function credential(page: Page, endpoint: string, selector: string, action
   await button.click()
 }
 
-export async function verifyHostedLogin(page: Page, env: NodeJS.ProcessEnv, read: (path: string) => string) {
+// The public custom domain can serve a previous template after Management API readback.
+async function waitForTemplate(page: Page, theme: JsonObject, pause: (ms: number) => Promise<void>) {
+  const template = pageTemplate(theme)
+  const stamp = template.slice(template.lastIndexOf('<!-- BoxLite '))
+  const url = page.url()
+  for (const delay of [0, 5000, 15000, 30000, 45000]) {
+    if (delay) {
+      await pause(delay)
+      if (page.url() !== url) throw new Error('Unexpected navigation')
+      await page.reload({ waitUntil: 'domcontentloaded' })
+    }
+    if (page.url() !== url) throw new Error('Unexpected navigation')
+    if (await page.evaluate((mark) => new XMLSerializer().serializeToString(document).includes(mark), stamp)) return
+  }
+  throw new Error('Stale production template')
+}
+
+export async function verifyHostedLogin(
+  page: Page,
+  env: NodeJS.ProcessEnv,
+  read: (path: string) => string,
+  pause: (ms: number) => Promise<void> = wait,
+) {
   let step = 'configuration'
   try {
     const { STAGE: stage, AUTH0_BRANDING_TEST_EMAIL: email = '', AUTH0_BRANDING_TEST_PASSWORD: password = '' } = env
@@ -122,11 +163,13 @@ export async function verifyHostedLogin(page: Page, env: NodeJS.ProcessEnv, read
     step = 'hosted sign-in'
     await page.waitForURL((url) => url.origin + url.pathname === login)
     if (!state || authorizations !== 1) throw new Error()
+    if (stage === 'prod') await waitForTemplate(page, theme, pause)
     await checkPrompt(page, 'Sign in to BoxLite', 'Continue with email', theme)
     await page.locator('input[name=username]').waitFor()
     step = 'hosted signup'
     await page.getByRole('link', { name: 'Create an account', exact: true }).click()
     await page.waitForURL((url) => url.origin === issuer && url.pathname === '/u/signup/identifier')
+    if (stage === 'prod') await waitForTemplate(page, theme, pause)
     await checkPrompt(page, 'Create your BoxLite account', 'Continue with email', theme)
     if (stage === 'prod') return
 

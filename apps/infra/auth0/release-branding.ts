@@ -11,6 +11,7 @@ import { isDeepStrictEqual as equal } from 'node:util'
 
 import type { BrandingArchive } from './branding-archive.js'
 import { formStyles, managedCss } from './form-styles.js'
+import { ownedPage, pageRevision, pageTemplate } from './page-template.js'
 import targets from './targets.json' with { type: 'json' }
 import {
   ACCOUNT_LINK_LOGO,
@@ -21,6 +22,7 @@ import {
   type JsonObject,
 } from './universal-login.js'
 
+const pagePath = '/api/v2/branding/templates/universal-login'
 const prompts = [
   'consent',
   'device-flow',
@@ -82,7 +84,8 @@ interface Change {
 }
 
 function releaseInputs(target: ReturnType<typeof parseTarget>, read: (path: string) => string) {
-  const hash = createHash('sha256')
+  // Bind the trusted markup to the same digest in dev and prod.
+  const hash = createHash('sha256').update('page-template\0').update(pageRevision).update('\0')
   const input = (path: string) => {
     const data = read(path)
     hash.update(path).update('\0').update(data).update('\0')
@@ -134,7 +137,12 @@ async function managementApi(origin: string, client: string, secret: string, htt
   return {
     get: (path: string) => request(path, 'GET', undefined, access),
     update: (item: Change, value: JsonObject) =>
-      request(item.write, item.path.startsWith('/api/v2/prompts/') ? 'PUT' : 'PATCH', value, access),
+      request(
+        item.write,
+        item.path === pagePath || item.path.startsWith('/api/v2/prompts/') ? 'PUT' : 'PATCH',
+        value,
+        access,
+      ),
   }
 }
 
@@ -175,6 +183,10 @@ export async function syncBranding(
 
   // Project only writable values. Never archive Form graphs or post them back.
   function state(path: string, raw: JsonObject): JsonObject {
+    if (path === pagePath) {
+      if (!ownedPage(raw.body)) throw new Error('unmanaged Auth0 page template')
+      return { template: raw.body }
+    }
     if (path === themePath) {
       if (raw.themeId !== id || raw.displayName !== 'boxlite-console' || theme.displayName !== raw.displayName)
         throw new Error('unexpected default Auth0 theme')
@@ -214,6 +226,14 @@ export async function syncBranding(
   for (const { path, text } of copy) {
     const before = restoring ? {} : await get(path)
     resources.push({ path, write: path, before, after: mergeText(before, text) })
+  }
+  if (target.stage === 'prod') {
+    resources.push({
+      path: pagePath,
+      write: pagePath,
+      before: restoring ? {} : state(pagePath, await get(pagePath)),
+      after: { template: pageTemplate(theme) },
+    })
   }
   const pending = resources.filter(({ before, after }) => !equal(before, after))
   if (mode === '--preview' || mode === '--preflight') {
@@ -271,7 +291,12 @@ export async function syncBranding(
       !equal(saved.release, release) ||
       !Array.isArray(saved.resources) ||
       saved.resources.length !== resources.length ||
-      resources.some(({ path, write }, i) => saved.resources[i]?.path !== path || saved.resources[i]?.write !== write)
+      resources.some(({ path, write }, i) => {
+        const entry = saved.resources[i]
+        return (
+          entry?.path !== path || entry.write !== write || (path === pagePath && !ownedPage(entry.before?.template))
+        )
+      })
     )
       throw new Error('wrong branding snapshot')
     if (mode === '--restore') {

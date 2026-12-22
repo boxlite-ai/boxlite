@@ -219,6 +219,7 @@ for (const [path, suites] of [
   ['src/cli/web/logo.svg', ['rust', 'dashboard']],
   ['apps/infra/auth0/branding/tenant.json', ['api', 'infra']],
   ['apps/infra/auth0/branding/forms.css', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/page.html', ['dashboard', 'infra']],
   ['apps/infra/auth0/branding/prompts/en/login.json', ['dashboard', 'infra']],
   ['apps/infra/bootstrap/auth0/account-link-form/link-form.css', ['dashboard', 'infra']],
   ['apps/dashboard/src/index.css', ['dashboard', 'infra']],

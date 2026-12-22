@@ -2,18 +2,21 @@
 // Copyright (c) 2026 BoxLite AI
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
 import { syncBranding } from '../release-branding.js'
 import { formStyles } from '../form-styles.js'
+import { pageTemplate } from '../page-template.js'
 import { FileBrandingSource, prepareTheme, type JsonObject } from '../universal-login.js'
 import targets from '../targets.json' with { type: 'json' }
 
 const root = join(import.meta.dirname, '../../../..')
 const read = (path: string) => readFileSync(join(root, path), 'utf8')
 const themePath = '/api/v2/branding/themes/default'
+const pagePath = '/api/v2/branding/templates/universal-login'
 const verifyPath = '/api/v2/forms/ap_verify'
 const linkPath = '/api/v2/forms/ap_link'
 
@@ -42,6 +45,7 @@ function tenant(stage: 'dev' | 'prod' = 'dev') {
     [verifyPath]: { id: 'ap_verify', name: 'BoxLite email verification', nodes: [{ id: 'verify' }] },
     [linkPath]: { id: 'ap_link', name: 'BoxLite account link' },
   }
+  if (stage === 'prod') resources[pagePath] = { body: pageTemplate(previous), extra: true }
   const documents = new Map<string, string>()
   const archive = {
     async read(key: string) {
@@ -84,13 +88,21 @@ function tenant(stage: 'dev' | 'prod' = 'dev') {
       return Response.json({ access_token: 'access' })
     }
     assert.equal(authorization, 'Bearer access')
+    if (url.pathname === pagePath) {
+      assert.equal(stage, 'prod')
+      assert.ok(init.method === 'GET' || init.method === 'PUT')
+    }
     if (init.method === 'PATCH' || init.method === 'PUT') {
       const patch = JSON.parse(String(init.body))
       writes.push({ path: url.pathname, patch })
       const key = url.pathname === '/api/v2/branding/themes/thm_1' ? themePath : url.pathname
       if (key === faults.fail) return new Response('untrusted body', { status: 403 })
       if (key !== faults.ignore) {
-        if (init.method === 'PUT') resources[key] = patch
+        if (key === pagePath) {
+          assert.equal(init.method, 'PUT')
+          assert.deepEqual(Object.keys(patch), ['template'])
+          resources[key] = { body: patch.template }
+        } else if (init.method === 'PUT') resources[key] = patch
         else Object.assign(resources[key], patch)
       }
       if (key === faults.lost) {
@@ -118,7 +130,19 @@ function tenant(stage: 'dev' | 'prod' = 'dev') {
 
 const login = '/api/v2/prompts/login-id/custom-text/en'
 
-test('the live theme, both Forms and every English prompt follow one release revision', async () => {
+test('production requires an existing owned page before any branding changes', async () => {
+  const { run, resources, documents, writes } = tenant('prod')
+  resources[pagePath].body = String(resources[pagePath].body).replace('BoxLite', 'edited')
+  await assert.rejects(run('--preflight'), /unmanaged Auth0 page/)
+  await assert.rejects(run(), /unmanaged Auth0 page/)
+  delete resources[pagePath]
+  await assert.rejects(run('--preflight'), /HTTP 404/)
+  await assert.rejects(run(), /HTTP 404/)
+  assert.deepEqual(writes, [])
+  assert.equal(documents.size, 0)
+})
+
+test('the theme, Forms, English prompts and production page follow one release revision', async () => {
   for (const stage of ['dev', 'prod'] as const) {
     const { env, run, writes, resources, documents } = tenant(stage)
     resources[login] = {
@@ -143,7 +167,7 @@ test('the live theme, both Forms and every English prompt follow one release rev
     for (const { patch } of writes.slice(1, 3)) assert.deepEqual(patch, { style: { css } })
     assert.deepEqual(
       writes
-        .slice(3)
+        .slice(3, 3 + prompts.length)
         .map((w) => w.path)
         .sort(),
       prompts.map((p) => '/api/v2/prompts/' + p.prompt + '/custom-text/en').sort(),
@@ -160,21 +184,45 @@ test('the live theme, both Forms and every English prompt follow one release rev
     const verified = documents.get('auth0-branding/' + stage + '/187-1/verified.json')
     assert.ok(verified)
     assert.equal(JSON.parse(verified).release.sha, env.RELEASE_SHA)
+    if (stage === 'prod') {
+      const patch = { template: pageTemplate(theme) }
+      assert.deepEqual(writes.at(-1), { path: pagePath, patch })
+      assert.deepEqual(JSON.parse(verified).resources.at(-1), {
+        path: pagePath,
+        write: pagePath,
+        before: patch,
+        after: patch,
+      })
+    }
     for (const value of documents.values()) assert.doesNotMatch(value, /test-secret|nodes|test-client|Bearer/)
     await assert.rejects(run(), /immutable archive/)
     env.GITHUB_RUN_ATTEMPT = '2'
     await run()
     await run('--verify')
-    assert.equal(writes.length, 3 + prompts.length)
+    assert.equal(writes.length, 3 + prompts.length + Number(stage === 'prod'))
     assert.equal(documents.size, 4)
   }
 })
 
-test('branding proof identifies the data independently of stage and rejects a changed release', async () => {
+test('both stages bind trusted markup and release data to the same digest', async () => {
   const dev = tenant(),
     prod = tenant('prod')
-  prod.env.EXPECTED_DIGEST = await dev.run('--preflight')
-  assert.equal(await prod.run('--preflight'), prod.env.EXPECTED_DIGEST)
+  const markup = read('apps/infra/auth0/branding/page.html')
+  const fields = ['page-template', createHash('sha256').update(markup).digest('hex')]
+  const release = (path: string) => {
+    assert.doesNotMatch(path, /\.html$/)
+    return read(path)
+  }
+  prod.env.EXPECTED_DIGEST = await dev.run('--preflight', (path) => {
+    const contents = release(path)
+    fields.push(path, contents)
+    return contents
+  })
+  const expected = createHash('sha256')
+    .update(fields.join('\0') + '\0')
+    .digest('hex')
+  assert.equal(prod.env.EXPECTED_DIGEST, 'sha256:' + expected)
+  assert.equal(await prod.run('--preflight', release), prod.env.EXPECTED_DIGEST)
   await assert.rejects(
     prod.run('--apply', (path) => read(path) + '\n'),
     /digest mismatch/,
@@ -192,7 +240,7 @@ test('unsupported dashboard colors and oversized Form CSS fail before deployment
   assert.throws(() => formStyles(theme, 'var(--bl-unknown)'), /invalid Form color/)
 })
 
-test('preflight failures across all three resources make no changes', async () => {
+test('preflight failures make no changes', async () => {
   for (const change of [
     (t: ReturnType<typeof tenant>) => (t.faults.badAsset = true),
     (t: ReturnType<typeof tenant>) => (t.faults.wrongIssuer = true),
@@ -210,30 +258,61 @@ test('preflight failures across all three resources make no changes', async () =
   }
 })
 
-test('partial writes, rejected writes and lost responses restore the previous state', async () => {
-  for (const failure of ['ignore', 'fail', 'lost'] as const) {
-    const { run, resources, documents, faults } = tenant()
+for (const stage of ['dev', 'prod'] as const) {
+  test(`${stage} recovers from partial writes, rejected writes and lost responses`, async () => {
+    for (const failure of ['ignore', 'fail', 'lost'] as const) {
+      const { run, resources, documents, faults } = tenant(stage)
+      const original = structuredClone(resources[themePath])
+      const page = resources[pagePath]?.body
+      faults[failure] = stage === 'prod' ? pagePath : login
+      await assert.rejects(run(), /readback mismatch|HTTP 403|connection lost/)
+      assert.deepEqual(resources[themePath], original)
+      assert.deepEqual(resources[linkPath].style, { css: '' })
+      assert.deepEqual(resources[verifyPath].nodes, [{ id: 'verify' }])
+      assert.deepEqual(resources[login] ?? {}, {})
+      assert.equal(resources[pagePath]?.body, page)
+      assert.equal(documents.size, 1)
+    }
+  })
+
+  test(`${stage} restores the exact old revision after a failed hosted check and retries safely`, async () => {
+    const { run, resources, writes, documents } = tenant(stage)
     const original = structuredClone(resources[themePath])
-    faults[failure] = login
-    await assert.rejects(run(), /readback mismatch|HTTP 403|connection lost/)
+    const page = resources[pagePath]?.body
+    await run()
+    await run('--restore')
     assert.deepEqual(resources[themePath], original)
-    assert.deepEqual(resources[linkPath].style, { css: '' })
-    assert.deepEqual(resources[verifyPath].nodes, [{ id: 'verify' }])
-    assert.deepEqual(resources[login] ?? {}, {})
+    assert.deepEqual(resources[login], {})
+    assert.equal(resources[pagePath]?.body, page)
+    const count = writes.length
+    await run('--restore')
+    assert.equal(writes.length, count)
     assert.equal(documents.size, 1)
-  }
+  })
+}
+
+test('an unowned archived page blocks verification and recovery before any writes', async () => {
+  const { run, documents, writes } = tenant('prod')
+  await run()
+  const [key, data] = [...documents.entries()][0]
+  const revision = JSON.parse(data)
+  revision.resources.at(-1).before.template = '<html>third party</html>'
+  documents.set(key, JSON.stringify(revision))
+  const count = writes.length
+  await assert.rejects(run('--verify'), /wrong branding snapshot/)
+  await assert.rejects(run('--restore'), /wrong branding snapshot/)
+  assert.equal(writes.length, count)
+  assert.equal(documents.size, 1)
 })
 
-test('a failed hosted check can restore the exact old revision and retry recovery safely', async () => {
-  const { run, resources, writes, documents } = tenant()
-  const original = structuredClone(resources[themePath])
+test('recovery preserves external template edits and restores other resources', async () => {
+  const { run, resources, documents } = tenant('prod')
   await run()
-  await run('--restore')
-  assert.deepEqual(resources[themePath], original)
-  assert.deepEqual(resources[login], {})
-  const count = writes.length
-  await run('--restore')
-  assert.equal(writes.length, count)
+  resources[pagePath].body = '<html>external change</html>'
+  await assert.rejects(run('--verify'), /unmanaged Auth0 page/)
+  await assert.rejects(run('--restore'), /recovery for .*templates\/universal-login/)
+  assert.equal(resources[pagePath].body, '<html>external change</html>')
+  assert.deepEqual(resources[linkPath].style, { css: '' })
   assert.equal(documents.size, 1)
 })
 

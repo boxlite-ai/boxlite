@@ -327,7 +327,7 @@ jobs:
               - 'apps/dashboard/**/!(*.md)'
               - 'apps/infra/auth0/*.ts'
               - 'apps/infra/auth0/tests/hosted-login*.ts'
-              - 'apps/infra/auth0/branding/{theme.json,forms.css,prompts/**/*.json}'
+              - 'apps/infra/auth0/branding/{theme.json,forms.css,page.html,prompts/**/*.json}'
               - 'apps/infra/bootstrap/account-link-form.ts'
               - 'apps/infra/bootstrap/auth0/{account-link-form.json,account-link-form/*,email-verification-form.json}'
               - 'assets/logo/**/!(*.md)'

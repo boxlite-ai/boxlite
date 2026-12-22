@@ -38,12 +38,35 @@ Auth0's built-in SVG has a fixed near-black fill. Manage the icon through the co
 `options.icon_url` separately from theme updates.
 
 The [logo exporter](../../../../assets/logo/README.md#updating-exports) renders each lockup at 2×.
-The dark login widget displays the 4× Scout symbol at 48 px.
+The dev widget displays the 4× Scout symbol at 48 px.
 The 36 px account link Form uses a dedicated flat lockup with cyan lettering.
 
 Keep the deep cyan fallback for light consent, MFA and email surfaces in `branding/tenant.json`
 (`picture_url`, `PATCH tenants/settings`). The `black` filename prefix identifies
 the light-background asset. Invitations display it at 32 px.
+
+## Production page layout
+
+The [BoxLite page](page.html) places Auth0's widget between the Scout header
+and legal links. The [Liquid template](https://auth0.com/docs/customize/login-pages/universal-login/customize-templates)
+uses Auth0's head and widget tags without the automatic layout class. Auth0
+still renders the credential controls, validation messages and challenges.
+
+Keep custom scripts, credential inputs and generated Auth0 class names out of the template.
+At 900 px the illustration disappears and the form fills one column.
+Tall prompts scroll vertically.
+
+Check at 320 px when changing the spacing around the widget. Verify that a keyboard
+user can reach the last link and that right-to-left prompts keep their direction.
+
+The [renderer](../page-template.ts) accepts hex colors from the resolved
+theme and stamps the result. It uses system sans for the prompt when the
+published font is Plex Mono.
+
+Production hides the duplicate widget logo.
+Dev uses the native layout and the same email-first theme. Follow the
+[enrollment procedure](../../docs/identity-and-mail.md#enroll-the-production-page-template)
+before the first production release.
 
 ## Screen coverage
 
@@ -53,8 +76,10 @@ The dark CAPTCHA preference applies where supported. A new native prompt
 inherits the theme without a new CSS selector.
 
 The [Auth0 text catalog](https://auth0.com/docs/customize/login-pages/universal-login/customize-text-elements#prompt-values)
-lists 81 screens in 36 families at review time. Use this checklist to review a
-tenant. Availability depends on enabled features.
+lists 81 screens in 36 families at review time. The separate
+[rendering API](https://auth0.com/docs/api/management/v2/prompts/patch-rendering)
+lists 92 screen names across 37 prompt values. Use the text checklist below
+alongside the enabled screens in the tenant.
 
 | Journey | Native prompt families | Screens |
 | --- | --- | ---: |
@@ -82,7 +107,7 @@ unless a [managed English field](prompts/en) replaces them.
 | [Tenant error](../../../dashboard/auth-error.html) | Script-free recovery document with no query reflection. Set its URL during [setup](../../docs/identity-and-mail.md#set-up-each-environment-once) |
 | [CLI callback](../../../../src/cli/web/auth-return.html) | Offline terminal guidance for both outcomes, packaged in the CLI |
 
-Review signup, recovery, OTP delivery, MFA enrollment and account linking
+Verify signup, recovery, OTP delivery, MFA enrollment and account linking
 with disposable identities on dev. `make test:apps:dashboard:auth0` renders
 the Form graphs locally and exercises an intercepted browser flow. The release
 browser checks the actual sign-in and signup prompts and a returning dev session.

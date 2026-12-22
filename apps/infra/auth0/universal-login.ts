@@ -311,6 +311,7 @@ export function prepareTheme(
   const { control, surface, body, section } = consolePixels(metrics)
   borders.button_border_radius = borders.input_border_radius = control
   borders.widget_corner_radius = surface
+  if (target.stage === 'prod') widget.logo_position = 'none'
   widget.logo_url = requireRelativeAsset('widget.logo_url', widget.logo_url, target.stackOrigin)
   fonts.font_url = requireRelativeAsset('fonts.font_url', consoleFont(css), target.stackOrigin)
   // Auth0 expresses sizes relative to one reference, with a maximum of 150%.

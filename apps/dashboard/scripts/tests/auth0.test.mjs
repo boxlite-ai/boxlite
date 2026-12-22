@@ -9,6 +9,7 @@ import postcss from 'postcss'
 import tailwind from 'tailwindcss'
 import config from '../../tailwind.config.js'
 import { formStyles } from '../../../infra/auth0/form-styles.ts'
+import { ownedPage, pageTemplate } from '../../../infra/auth0/page-template.ts'
 import { FileBrandingSource } from '../../../infra/auth0/universal-login.ts'
 import { loadAccountLinkForm } from '../../../infra/bootstrap/account-link-form.ts'
 
@@ -146,6 +147,46 @@ async function action(locator) {
   const radius = await locator.evaluate((el) => getComputedStyle(el).borderRadius)
   return { geometry: { radius, width: box.width, height: box.height }, pixels }
 }
+
+test('the production layout keeps tall prompts readable on phones, desktop and RTL pages', async (t) => {
+  const browser = await chromium.launch({ executablePath: chromium.executablePath() })
+  t.after(() => browser.close())
+  const { theme: prod } = await new FileBrandingSource().load('prod')
+  assert.equal(prod.widget.logo_position, 'none')
+  assert.equal(prod.widget.social_buttons_layout, 'bottom')
+  const source = pageTemplate(prod)
+  assert.ok(ownedPage(source))
+  assert.ok(!ownedPage(source.replace('Privacy', 'Changed')))
+  assert.doesNotMatch(source, /_widget-auto-layout|<script|@@/)
+  assert.throws(
+    () => pageTemplate({ ...prod, colors: { ...prod.colors, body_text: '</style>' } }),
+    /invalid page color/,
+  )
+  for (const width of [320, 900, 1024, 1440]) {
+    const page = await browser.newPage({ viewport: { width, height: 600 } })
+    const html = source
+      .replace('{{locale}}', 'en')
+      .replace("{{dir | default: 'auto'}}", width === 1024 ? 'rtl' : 'ltr')
+      .replace('{%- auth0:head -%}', '<title>BoxLite</title>')
+      .replace(
+        '{%- auth0:widget -%}',
+        '<main style="height:1200px"><section style="width:400px"><div style="width:400px"><h1>Sign in</h1><button>Continue</button></div></section></main>',
+      )
+    await page.setContent(html)
+    assert.equal(await page.locator('#bl-scene').isVisible(), width > 900)
+    assert.equal(await page.locator('#bl-prompt main').count(), 1)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await page.keyboard.press('Tab')
+    assert.ok(await page.getByRole('button').evaluate((el) => el === document.activeElement))
+    await page.keyboard.press('Tab')
+    assert.ok(
+      await page
+        .getByRole('link', { name: 'Terms' })
+        .evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight),
+    )
+    await page.close()
+  }
+})
 
 test('Forms match the rendered Console at phone and desktop widths', async (t) => {
   const html = read('dashboard/auth-error.html')

@@ -66,7 +66,8 @@ At 320px, it checks both Audit views, Applet details, provider sign-in, billing 
 It checks the signed-out card, account-switch error and static sign-in error page at this width too.
 The error page must ignore query text, load without scripts and expose a keyboard-accessible return link.
 
-Run `make test:apps:dashboard:auth0` for a focused check of the styled Forms and the hosted login flow with intercepted browser traffic.
+Run `make test:apps:dashboard:auth0` to check the [production layout](../infra/auth0/branding/README.md#production-page-layout)
+with tall, narrow and right-to-left prompts, the styled Forms and a login flow with intercepted browser traffic.
 The [release checks](../infra/docs/identity-and-mail.md#release-branding) exercise the deployed identity provider.
 
 Check the public frame before access, then verify the selected tabs, keyboard scrolling and action names against the rendered page.
