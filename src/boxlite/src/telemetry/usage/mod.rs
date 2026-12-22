@@ -11,6 +11,7 @@ mod rotation;
 mod schedule;
 mod state;
 mod upload;
+pub use state::directory;
 pub use upload::send;
 
 impl std::fmt::Debug for Usage {
@@ -143,5 +144,3 @@ mod origin_tests {
         );
     }
 }
-
-pub use state::directory;

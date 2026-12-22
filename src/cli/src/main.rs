@@ -349,6 +349,30 @@ where
     )
 }
 
+fn show_usage_notice(cli: &Cli) {
+    use std::io::IsTerminal;
+    if matches!(
+        cli.command,
+        cli::Commands::Telemetry(_) | cli::Commands::Completion(_)
+    ) || !std::io::stderr().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || std::env::var_os("CI").is_some()
+        || std::env::args_os().any(|s| {
+            matches!(
+                s.to_str(),
+                Some("--quiet" | "-q" | "--json" | "--format" | "--format=json")
+            )
+        })
+    {
+        return;
+    }
+    if let Ok(opts) = cli.global.resolve_runtime_options()
+        && boxlite::telemetry::usage::claim_notice(&opts.home_dir).unwrap_or(false)
+    {
+        eprintln!("{}", commands::telemetry::NOTICE);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,29 +514,5 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(finalize_cli_exit(Ok(7), None).await, 7);
-    }
-}
-
-fn show_usage_notice(cli: &Cli) {
-    use std::io::IsTerminal;
-    if matches!(
-        cli.command,
-        cli::Commands::Telemetry(_) | cli::Commands::Completion(_)
-    ) || !std::io::stderr().is_terminal()
-        || !std::io::stdout().is_terminal()
-        || std::env::var_os("CI").is_some()
-        || std::env::args_os().any(|s| {
-            matches!(
-                s.to_str(),
-                Some("--quiet" | "-q" | "--json" | "--format" | "--format=json")
-            )
-        })
-    {
-        return;
-    }
-    if let Ok(opts) = cli.global.resolve_runtime_options()
-        && boxlite::telemetry::usage::claim_notice(&opts.home_dir).unwrap_or(false)
-    {
-        eprintln!("{}", commands::telemetry::NOTICE);
     }
 }
