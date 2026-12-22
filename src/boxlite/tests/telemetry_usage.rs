@@ -51,6 +51,17 @@ fn receive(listener: &TcpListener, status: &str) -> Value {
     .unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["v"], 1);
+    assert_eq!(
+        body.as_object().unwrap().len(),
+        3,
+        "expected one payload per POST"
+    );
+    assert!(
+        body.get("active_today").is_some()
+            || ["pending_days", "events"]
+                .iter()
+                .any(|key| body[*key].as_array().is_some_and(|rows| !rows.is_empty()))
+    );
     body
 }
 
@@ -159,7 +170,6 @@ fn detached_upload() {
     until(|| state.join("schedule.json").is_file().then_some(()));
     let first = receive(&listener, "503 Unavailable");
     assert_eq!(first["active_today"]["backend"], "cloud");
-    assert_eq!(first["pending_days"], serde_json::json!([]));
     // Simulate a concurrent fsync under the user lock and a burst of writers.
     let lock = fs::File::open(state.join("state.lock")).unwrap();
     lock.lock().unwrap();
@@ -218,16 +228,86 @@ fn detached_upload() {
     let old = Utc::now().date_naive() - chrono::Duration::days(4);
     let old_dir = dest.join(old.to_string());
     fs::rename(&today, &old_dir).unwrap();
+    // A bulk upload can still own the journal when a different pair activates.
+    let busy = fs::File::open(state.join("sender.lock")).unwrap();
+    busy.lock().unwrap();
     assert!(launch("go").status().unwrap().success());
-    let backfill = receive(&listener, "204 No Content");
+    let backfill = receive(&listener, "503 Unavailable");
+    busy.unlock().unwrap();
     assert_eq!(backfill["active_today"]["sdk"], "go");
     assert_eq!(backfill["active_today"]["backend"], "self_hosted");
     assert_eq!(backfill["installation_id"], first["installation_id"]);
-    let rows = backfill["pending_days"].as_array().unwrap();
+    let history = receive(&listener, "204 No Content");
+    assert_eq!(history["installation_id"], first["installation_id"]);
+    let rows = history["pending_days"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["day"], old.to_string());
     assert_eq!(rows[0]["counts"]["execution.start"], 102);
     until(|| (!old_dir.exists()).then_some(()));
+}
+
+#[test]
+fn failed_component_retries_without_resending_the_acknowledged_component() {
+    for fail_counts in [true, false] {
+        let (_tmp, root, listener, state) = package_client();
+        assert!(
+            child(&root, &listener, "detached_upload")
+                .env("BOXLITE_TEST_USAGE_CHILD", "python")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let marker = receive(&listener, "204 No Content");
+        drain(&state);
+        let dest = fs::read_dir(state.join("pending"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let dir = dest.join(Utc::now().date_naive().to_string());
+        let preview: Value = serde_json::from_str(&boxlite::telemetry::preview().unwrap()).unwrap();
+        let trace = &preview[2]["events"][0];
+        fs::write(dir.join("active.jsonl"), format!("{trace}\n")).unwrap();
+        let upload = || {
+            advance_deadline(&state);
+            Command::new(root.join("boxlite-telemetry-upload"))
+                .arg(root.join("python"))
+                .env_clear()
+                .env("HOME", &root)
+                .env("XDG_STATE_HOME", &root)
+                .env(
+                    "BOXLITE_TELEMETRY_URL",
+                    format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
+                )
+                .spawn()
+                .unwrap()
+        };
+        let mut sender = upload();
+        let status = |failed| {
+            if failed {
+                "503 Unavailable"
+            } else {
+                "204 No Content"
+            }
+        };
+        let counts = receive(&listener, status(fail_counts));
+        let events = receive(&listener, status(!fail_counts));
+        assert!(!sender.wait().unwrap().success());
+        assert_eq!(counts["installation_id"], marker["installation_id"]);
+        assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 1);
+        assert_eq!(events["events"][0]["event_id"], trace["event_id"]);
+        assert_eq!(dir.join("sealed.jsonl").exists(), !fail_counts);
+        let mut sender = upload();
+        assert_eq!(
+            receive(&listener, "204 No Content"),
+            if fail_counts { counts } else { events }
+        );
+        assert!(sender.wait().unwrap().success());
+        assert!(!dir.join("sealed.jsonl").exists());
+        assert!(upload().wait().unwrap().success());
+        assert!(listener.accept().is_err());
+    }
 }
 
 // The URLs select telemetry dimensions. No box API requests leave this test.
@@ -286,7 +366,6 @@ fn client_backend_matrix() {
                 if let Ok(zone) = iana_time_zone::get_timezone() {
                     assert_eq!(marker["timezone"], zone);
                 }
-                assert_eq!(body["pending_days"], serde_json::json!([]));
             }
         }
 
@@ -445,8 +524,9 @@ fn latency_budget() {
     let next = receive(&listener, "204 No Content");
     assert_eq!(next["installation_id"], first["installation_id"]);
     assert_eq!(next["active_today"]["sdk"], "rust");
+    let history = receive(&listener, "204 No Content");
     assert_eq!(
-        next["pending_days"][0]["counts"]["execution.start"],
+        history["pending_days"][0]["counts"]["execution.start"],
         WORKERS
     );
     until(|| (!dest.join(old.to_string()).exists()).then_some(()));

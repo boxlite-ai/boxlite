@@ -8,7 +8,7 @@ pub const NOTICE: &str = concat!(
     "Daily activity includes client OS, architecture, available time zone and detected WSL2. ",
     "The service stores full exit IP, country, subdivision, city and city coordinates without a fixed expiry. ",
     "Guest command text, arguments and output stay local. Use BOXLITE_TELEMETRY=off, DO_NOT_TRACK=1 or ",
-    "'boxlite telemetry disable' to opt out. See 'boxlite telemetry preview' for an example."
+    "'boxlite telemetry disable' to opt out. See 'boxlite telemetry preview' for examples."
 );
 
 #[derive(Debug, clap::Subcommand)]
@@ -19,7 +19,7 @@ pub enum Action {
     Disable,
     /// Show the home preference, effective endpoint and their sources
     Status,
-    /// Print an example payload offline, using only sample values
+    /// Print offline examples of the activity, counts and trace requests
     Preview,
 }
 
