@@ -52,6 +52,7 @@ on:
       - 'apps/libs/ci-listener/**'
       - 'apps/github-ci-runner/**'
       - 'apps/image-service/**'
+      - 'apps/otel-collector/**'
       - 'apps/secret-server/**'
       - 'apps/dashboard/**'
       - 'assets/logo/**'

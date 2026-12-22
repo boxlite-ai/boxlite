@@ -24,7 +24,7 @@ import { apiEnvironmentFrom } from '../src/api-environment.ts'
 import { publicHostsFor } from '../stack/api.ts'
 import { alertPolicyFilter } from '../stack/providers/gcp/alarms.ts'
 import { certificateNameFor, internalAuthorizationNameFor } from '../stack/providers/gcp/certificate-name.ts'
-import { renderClickHouseSchema } from '../stack/clickhouse-host.ts'
+import { renderBaseClickHouseSchema } from '../stack/clickhouse-host.ts'
 import {
   DISK_TYPE as CLICKHOUSE_DISK,
   MACHINE as CLICKHOUSE_MACHINE,
@@ -851,10 +851,11 @@ test('the host creates the tables, because the exporter creates none', () => {
   const embedded = /printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)
   assert.ok(embedded, 'the startup script carries no schema at all')
   const schema = Buffer.from(embedded[1], 'base64').toString('utf8')
-  assert.ok(schema.startsWith(renderClickHouseSchema()))
-  const internal = schema.slice(renderClickHouseSchema().length).trim()
+  const baseSchema = renderBaseClickHouseSchema()
+  assert.ok(schema.startsWith(baseSchema))
+  const internal = schema.slice(baseSchema.length).trim()
   assert.match(internal, /^CREATE TABLE IF NOT EXISTS `otel`\.`otel_internal_logs`/)
-  assert.ok(renderClickHouseSchema().includes(internal.replace('`otel_internal_logs`', '`otel_logs`')))
+  assert.ok(baseSchema.includes(internal.replace('`otel_internal_logs`', '`otel_logs`')))
   assert.ok(
     script.indexOf('otel-schema.sql') < script.indexOf('GRANT SELECT, INSERT'),
     'the grants name tables the host has not created yet',

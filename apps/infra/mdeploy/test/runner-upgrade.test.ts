@@ -986,3 +986,57 @@ test('an unknown host fails validate as an execution error, before any complianc
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test('disabling box metrics accepts an absent endpoint without restarting and clears stale endpoints', () => {
+  const { validate, enforce } = renderUnitEnvironmentPolicyScripts({
+    apiUrl: 'https://api.dev.boxlite.ai',
+    otlpUrl: 'http://collector.internal:4318',
+    boxMetricsEnabled: false,
+  })
+  const directory = mkdtempSync('boxlite-unit-env-')
+  try {
+    writeFileSync(`${directory}/systemctl`, `#!/bin/bash\nprintf '%s\\n' "$@" >> ${directory}/systemctl.log\n`)
+    chmodSync(`${directory}/systemctl`, 0o755)
+    writeFileSync(`${directory}/validate.sh`, validate)
+    writeFileSync(`${directory}/enforce.sh`, enforce)
+
+    // Boot with ClickHouse disabled never writes BOX_METRICS_ENDPOINT; validate must settle.
+    writeFileSync(
+      `${directory}/runner.env`,
+      'BOXLITE_API_URL=https://api.dev.boxlite.ai/api\nOTEL_EXPORTER_OTLP_ENDPOINT=http://collector.internal:4318\n',
+    )
+    const clean = spawnSync('bash', ['-c', `PATH=${directory}:$PATH; bash ${directory}/validate.sh; echo EXIT=$?`], {
+      env: { ...process.env, BOXLITE_RUNNER_ENV_FILE: `${directory}/runner.env` },
+      encoding: 'utf8',
+    })
+    assert.match(clean.stdout, /EXIT=100/, `absent BOX_METRICS_ENDPOINT must be settled:\n${clean.stdout}${clean.stderr}`)
+
+    // A host previously enabled must drift (101), clear the endpoint, restart, and then settle (100).
+    writeFileSync(
+      `${directory}/runner.env`,
+      'BOXLITE_API_URL=https://api.dev.boxlite.ai/api\nOTEL_EXPORTER_OTLP_ENDPOINT=http://collector.internal:4318\nBOX_METRICS_ENDPOINT=http://collector.internal:4318\n',
+    )
+    const drifted = spawnSync('bash', ['-c', `PATH=${directory}:$PATH; bash ${directory}/validate.sh; echo EXIT=$?`], {
+      env: { ...process.env, BOXLITE_RUNNER_ENV_FILE: `${directory}/runner.env` },
+      encoding: 'utf8',
+    })
+    assert.match(drifted.stdout, /EXIT=101/, `non-empty BOX_METRICS_ENDPOINT must drift when disabled:\n${drifted.stdout}${drifted.stderr}`)
+
+    const cleared = spawnSync('bash', ['-c', `PATH=${directory}:$PATH; bash ${directory}/enforce.sh; echo EXIT=$?`], {
+      env: { ...process.env, BOXLITE_RUNNER_ENV_FILE: `${directory}/runner.env` },
+      encoding: 'utf8',
+    })
+    assert.match(cleared.stdout, /EXIT=100/, `enforce must clear stale BOX_METRICS_ENDPOINT:\n${cleared.stdout}${cleared.stderr}`)
+    const env = readFileSync(`${directory}/runner.env`, 'utf8')
+    assert.doesNotMatch(env, /^BOX_METRICS_ENDPOINT=/m)
+    assert.match(readFileSync(`${directory}/systemctl.log`, 'utf8'), /restart\nboxlite-runner/)
+
+    const resettled = spawnSync('bash', ['-c', `PATH=${directory}:$PATH; bash ${directory}/validate.sh; echo EXIT=$?`], {
+      env: { ...process.env, BOXLITE_RUNNER_ENV_FILE: `${directory}/runner.env` },
+      encoding: 'utf8',
+    })
+    assert.match(resettled.stdout, /EXIT=100/, `cleared host must stay settled:\n${resettled.stdout}${resettled.stderr}`)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

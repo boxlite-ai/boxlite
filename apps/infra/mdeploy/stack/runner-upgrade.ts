@@ -715,12 +715,14 @@ export const unitEnvironmentBlock = ({
   const expected = [
     `'BOXLITE_API_URL=${runnerApiUrl(apiUrl)}'`,
     ...(otlpUrl ? [`'OTEL_EXPORTER_OTLP_ENDPOINT=${otlpUrl}'`] : []),
-    ...(boxMetricsEnabled !== undefined ? [`'BOX_METRICS_ENDPOINT=${boxMetricsEnabled && otlpUrl ? otlpUrl : ''}'`] : []),
+    ...(boxMetricsEnabled && otlpUrl ? [`'BOX_METRICS_ENDPOINT=${otlpUrl}'`] : []),
     ...(secretServerUrl && !enrollment ? [`'SECRET_SERVER_URL=${secretServerUrl}'`] : []),
     ...(volumeBackend ? [`'VOLUME_STORAGE_BACKEND=${volumeBackend}'`] : []),
     ...(registryProxyHost ? [`'REGISTRY_PROXY_HOST=${registryProxyHost}'`] : []),
     ...(dataDiskIdentity ? [`'GCP_PROJECT_ID=${dataDiskIdentity.project}'`, `'GCP_ZONE=${dataDiskIdentity.zone}'`] : []),
   ].join(' ')
+  const absent =
+    boxMetricsEnabled === false || (boxMetricsEnabled && !otlpUrl) ? ["'BOX_METRICS_ENDPOINT'"] : []
   /*
    * Prefixed names, because this block is concatenated after the binary half,
    * whose own `EXPECTED` holds the manifest digest — two meanings under one
@@ -763,6 +765,7 @@ UNIT_ENV_EXPECTED+=("RUNNER_DATA_DISK_NAME=$runner_data_disk")
     : ''
   return `UNIT_ENV_FILE="\${BOXLITE_RUNNER_ENV_FILE:-${RUNNER_ENV_FILE}}"
 UNIT_ENV_EXPECTED=(${expected})
+UNIT_ENV_ABSENT=(${absent.join(' ')})
 ${enrollment}
 ${dataDisk}
 UNIT_ENV_CUSTOM="$(printf '%s' '${Buffer.from(custom.block).toString('base64')}' | base64 -d)"
@@ -786,9 +789,12 @@ custom_unit_environment() {
 }
 
 unit_environment_matches() {
-  local line current
+  local line key current
   for line in "\${UNIT_ENV_EXPECTED[@]}"; do
     grep -qxF "$line" "$UNIT_ENV_FILE" || return 1
+  done
+  for key in \${UNIT_ENV_ABSENT[@]+"\${UNIT_ENV_ABSENT[@]}"}; do
+    grep -qE "^\${key}=.+" "$UNIT_ENV_FILE" && return 1
   done
   current="$(custom_unit_environment block)" || return 1
   [ "$current" = "$UNIT_ENV_CUSTOM" ]
@@ -844,6 +850,20 @@ rewrite_unit_environment() {
     # rename would put the umask's mode on it instead — 644 under the default,
     # which is the token readable by every account on the host. Truncating the
     # original keeps its mode, its owner and its inode.
+    if ! cat "$next" > "$UNIT_ENV_FILE"; then
+      rm -f "$next"
+      return 1
+    fi
+    rm -f "$next"
+  done
+  for key in \${UNIT_ENV_ABSENT[@]+"\${UNIT_ENV_ABSENT[@]}"}; do
+    if ! (umask 077; awk -v key="$key" '
+      $0 ~ "^" key "=" { next }
+      { print }
+    ' "$UNIT_ENV_FILE" > "$next"); then
+      rm -f "$next"
+      return 1
+    fi
     if ! cat "$next" > "$UNIT_ENV_FILE"; then
       rm -f "$next"
       return 1
