@@ -1,5 +1,54 @@
 # BoxLite application API catalog
 
+## Native VMM rollout by organization
+
+System administrators can choose BoxLite's Native virtual machine monitor for
+new Cloud Boxes. For this rollout, keep `BOXLITE_VMM` unset or set to `libkrun`
+on each Runner so other organizations and warm pool refills use libkrun.
+The public Box creation request has no engine selector.
+
+Read the setting with `GET /api/admin/organizations/{organizationId}/native-vmm`.
+Send `{"enabled":true}` with PUT to the same URL to enable it, or
+`{"enabled":false}` to stop new dispatches from requesting Native.
+
+Both operations accept a system administrator JWT or Admin API key. PUT accepts
+only a boolean `enabled`, records the organization, actor and value in the audit
+log, and leaves nested virtualization unchanged. Unknown organizations return 404.
+
+| Event | Engine choice |
+| --- | --- |
+| Shared warm pool refill | Allocate libkrun Boxes regardless of the placeholder organization's Native setting. |
+| Create admission | Read both flags together. Either flag bypasses the shared warm pool. |
+| V0 HTTP or V2 job dispatch | Read both flags again, including for UNKNOWN reconciliation. Send `nativeVmm: true` only when enabled. |
+| Delivery of an already queued job | Use its original payload for a new allocation. |
+| Repeated create for an existing Box | Use the saved VMM, even if the organization setting changed. |
+| Stop and start | Keep the saved configuration. |
+
+Each stage reads PostgreSQL directly. A failed policy read aborts that stage.
+
+An admission that started reading before a policy update can finish under its
+earlier decision. A fresh admission after the update sees the new value on every replica.
+
+### Deployment and rollback
+
+Apply the organization migration first. Upgrade and qualify every eligible
+Linux x86_64 Runner on KVM before enabling the switch. Verify a Native Box
+starts, executes commands and restarts using the embedded kernel and initramfs
+with the ordinary Cloud kernel path configured.
+
+Upgrade the API and workers before selecting an internal organization.
+Older Runners can ignore the optional field, and placement does not probe
+for Native support.
+
+Compare cold starts and failure rates for similar workloads. Use the
+[Runner engine observation](../../../../apps/runner/README.md#native-vmm-selection)
+to confirm successful starts. A Native failure is returned without a libkrun
+retry.
+
+Disable the setting to end the rollout and keep compatible Runners for
+in-flight jobs and existing Native Boxes. This switch provides no additional
+checkpoint restore, live snapshot or cross-Runner recovery guarantees.
+
 ## Organization nested virtualization allowlist (RC)
 
 System administrators control this Cloud creation rollout through the organization
@@ -9,9 +58,9 @@ retain main's contract.
 
 | Current organization policy | Current Runner capability | New Box |
 | --- | --- | --- |
-| Disabled | Any | Ordinary; no capability request |
+| Disabled | Any | Nesting off, no nesting capability request |
 | Enabled | Confirmed true | Configure nested virtualization at creation |
-| Enabled | False, missing, stale, invalid, failed or timed out | Ordinary |
+| Enabled | False, missing, stale, invalid, failed or timed out | Nesting off |
 
 `GET` and `PUT /api/admin/organizations/{organizationId}/nested-virtualization`
 read or replace `{ "enabled": true }`. Both require a system administrator JWT
@@ -23,7 +72,7 @@ and administrator. Other organization writers update only their owned fields.
 At actual create dispatch, including UNKNOWN-state creation replay, the API reads
 current uncached organization policy and checks the selected Runner under the
 health deadline. Failed organization reads remain errors; capability discovery
-failures choose an ordinary creation. Allowlisted creates bypass ordinary warm VMs.
+failures leave nesting off without affecting the VMM. Allowlisted creates bypass ordinary warm VMs.
 
 V0 reads live `/info`; V2 reads the uncached authenticated heartbeat and requires
 READY state with a report at most 60 seconds old. Runner rechecks authorization

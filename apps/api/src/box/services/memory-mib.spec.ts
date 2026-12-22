@@ -35,7 +35,9 @@ describe('Cloud MiB allocation regression', () => {
       getValidatedOrDefaultClass: jest.fn().mockReturnValue('small'),
       organizationService: {
         assertOrganizationIsNotSuspended: jest.fn(),
-        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+        readBoxCreationPolicy: jest
+          .fn()
+          .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
       },
       organizationBoxLimits: {
         resolve: jest.fn().mockResolvedValue({ maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 }),

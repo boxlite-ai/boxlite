@@ -4045,6 +4045,59 @@ paths:
       summary: Set organization nesting allowlist
       tags:
       - admin
+  /admin/organizations/{organizationId}/native-vmm:
+    get:
+      operationId: adminGetOrganizationNativeVmm
+      parameters:
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          format: uuid
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOrganizationNativeVmm"
+          description: ""
+      security:
+      - bearer: []
+      summary: Read the Native VMM setting for new Boxes
+      tags:
+      - admin
+    put:
+      operationId: adminSetOrganizationNativeVmm
+      parameters:
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          format: uuid
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminSetOrganizationNativeVmmRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOrganizationNativeVmm"
+          description: ""
+      security:
+      - bearer: []
+      summary: Set the Native VMM policy for new Boxes
+      tags:
+      - admin
   /admin/organizations/{organizationId}/app-hosting-permissions:
     get:
       operationId: adminGetOrganizationAppHostingPermissions
@@ -9723,6 +9776,16 @@ components:
       required:
       - enabled
       type: object
+    AdminOrganizationNativeVmm:
+      example:
+        enabled: true
+      properties:
+        enabled:
+          description: Use the Native VMM for new Boxes in this organization.
+          type: boolean
+      required:
+      - enabled
+      type: object
     OrganizationAppHostingPermissionsDto:
       example:
         appHostingPermissions:
@@ -9926,6 +9989,18 @@ components:
           type: boolean
       required:
       - enabled
+      type: object
+    AdminSetOrganizationNativeVmmRequest:
+      additionalProperties: false
+      example:
+        enabled: true
+      properties:
+        enabled:
+          description: Use the Native VMM for new Boxes in this organization.
+          type: boolean
+      required:
+      - enabled
+      title: AdminSetOrganizationNativeVmmRequest
       type: object
     WebhookController_getStatus_200_response:
       example:

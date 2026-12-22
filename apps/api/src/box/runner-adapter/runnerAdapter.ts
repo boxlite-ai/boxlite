@@ -13,6 +13,12 @@ import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 
+export interface RunnerCreateOptions {
+  nestedVirtualization?: boolean
+  nativeVmm?: boolean
+  fenceCommittedSnapshot?: boolean
+}
+
 export interface RunnerBoxInfo {
   awaitingOutboundJob?: true
   state: BoxState
@@ -60,8 +66,7 @@ export interface RunnerAdapter {
     box: Box,
     image: string,
     metadata?: { [key: string]: string },
-    nestedVirtualization?: boolean,
-    fenceCommittedSnapshot?: boolean,
+    options?: RunnerCreateOptions,
   ): Promise<StartBoxResponse | undefined>
   startBox(
     boxId: string,

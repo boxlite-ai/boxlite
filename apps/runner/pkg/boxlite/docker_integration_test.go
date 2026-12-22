@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
 
@@ -22,6 +23,18 @@ func TestIntegrationRunnerDocker(t *testing.T) {
 	if kernel == "" {
 		t.Skip("set BOXLITE_TEST_KERNEL to the pinned DinD ELF")
 	}
+	checkRunnerDocker(t, sdk.VmmLibkrun, kernel)
+}
+
+func TestIntegrationRunnerNativeDocker(t *testing.T) {
+	if os.Getenv("BOXLITE_TEST_NATIVE_DOCKER") != "1" {
+		t.Skip("set BOXLITE_TEST_NATIVE_DOCKER=1 for Native Docker and Compose qualification")
+	}
+	checkRunnerDocker(t, sdk.VmmNative, "")
+}
+
+func checkRunnerDocker(t *testing.T, engine sdk.Vmm, kernel string) {
+	t.Helper()
 	home := os.Getenv("BOXLITE_TEST_KERNEL_HOME")
 	if home == "" {
 		var err error
@@ -59,7 +72,7 @@ func TestIntegrationRunnerDocker(t *testing.T) {
 	t.Logf("Runner Client.Create name=%s image=docker:27.5.1-dind privileged=true kernel=%s home=%s", marker, kernel, home)
 	id, _, err := client.Create(ctx, dto.CreateBoxDTO{
 		Id: marker, Image: "docker:27.5.1-dind", CpuQuota: cpuQuota(2), MemoryQuota: 2, StorageQuota: 5,
-		Privileged: true, OutboundEnabled: boolPtr(true), Env: env,
+		NativeVmm: engine == sdk.VmmNative, Privileged: true, OutboundEnabled: boolPtr(true), Env: env,
 		Entrypoint: []string{"sh", "-c"}, Cmd: []string{"exec sleep infinity"},
 	})
 	defer func() {
@@ -95,21 +108,27 @@ func TestIntegrationRunnerDocker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest, err := os.ReadFile(filepath.Join(home, "boxes", id, "boot", "current.json"))
-	if err != nil {
-		t.Fatal(err)
+	info, err := box.Info(ctx)
+	if err != nil || info.Vmm != engine {
+		t.Fatalf("expected %s, got %+v: %v", engine, info, err)
 	}
-	var boot struct {
-		KernelSHA256 string `json:"kernel_sha256"`
+	if engine == sdk.VmmLibkrun {
+		manifest, err := os.ReadFile(filepath.Join(home, "boxes", id, "boot", "current.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var boot struct {
+			KernelSHA256 string `json:"kernel_sha256"`
+		}
+		if err := json.Unmarshal(manifest, &boot); err != nil {
+			t.Fatal(err)
+		}
+		const pinned = "sha256:3c6cfc8015a1ba05cebabecd37967d665f2a0f81424b69f8d43d6e87feaceb92"
+		if boot.KernelSHA256 != pinned {
+			t.Fatalf("boot manifest: %s", manifest)
+		}
+		t.Logf("box=%s boot=%s", id, manifest)
 	}
-	if err := json.Unmarshal(manifest, &boot); err != nil {
-		t.Fatal(err)
-	}
-	const pinned = "sha256:3c6cfc8015a1ba05cebabecd37967d665f2a0f81424b69f8d43d6e87feaceb92"
-	if boot.KernelSHA256 != pinned {
-		t.Fatalf("boot manifest: %s", manifest)
-	}
-	t.Logf("box=%s boot=%s", id, manifest)
 	run := func(command string) string {
 		t.Helper()
 		t.Logf("box=%s command=%s", id, command)

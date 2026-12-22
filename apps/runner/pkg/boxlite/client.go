@@ -641,40 +641,6 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		opts = append(opts, boxlite.WithUser(boxDto.RunAsUser))
 	}
 
-	nested := boxDto.NestedVirtualization && c.NestedVirtualizationEnabled()
-	if nested {
-		// Replay must adopt the saved choice rather than request an upgrade.
-		if _, lookupErr := c.runtime.GetInfo(ctx, boxDto.Id); lookupErr == nil {
-			nested = false
-		} else if !boxlite.IsNotFound(lookupErr) {
-			return "", "", lookupErr
-		}
-	}
-	if nested || boxDto.Privileged || c.kernelPath != "" || c.vmm == boxlite.VmmNative {
-		advanced, advancedErr := boxlite.NewAdvancedBoxOptions()
-		if advancedErr != nil {
-			return "", "", advancedErr
-		}
-		defer advanced.Close()
-		if advancedErr = advanced.SetNestedVirtualization(nested); advancedErr != nil {
-			return "", "", advancedErr
-		}
-		if advancedErr = advanced.SetPrivileged(boxDto.Privileged); advancedErr != nil {
-			return "", "", advancedErr
-		}
-		if c.vmm == boxlite.VmmNative {
-			if advancedErr = advanced.SetVmm(c.vmm); advancedErr != nil {
-				return "", "", advancedErr
-			}
-		}
-		if c.kernelPath != "" {
-			if advancedErr = advanced.SetKernelPath(c.kernelPath); advancedErr != nil {
-				return "", "", advancedErr
-			}
-		}
-		opts = append(opts, boxlite.WithAdvancedOptions(advanced))
-	}
-
 	var priorVolumeRecord *boxVolumeMountRecord
 	if hasFilestoreRef(boxDto.Volumes) {
 		priorVolumeRecord, err = c.readBoxVolumeMountRecord(boxDto.Id)
@@ -770,12 +736,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		var created bool
-		if replacementKey == "" {
-			bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
-		} else {
-			bx, err = c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, opts...)
-			created = err == nil
-		}
+		bx, created, err = c.getOrCreateBox(ctx, boxDto, replacementKey, opts)
 		if err == nil && created {
 			if recordErr := operation.PublishReplacement(bx.ID()); recordErr != nil {
 				err = fmt.Errorf("record created Box %s: %w", bx.ID(), recordErr)
@@ -844,6 +805,67 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	return bx.ID(), "boxlite", nil
 }
 
+// The caller holds the target lease and has resolved any checkpoint binding.
+// GetOrCreate checks privileges and treats an omitted VMM as libkrun, so a
+// replay must pass the saved engine even if organization policy has changed.
+func (c *Client) getOrCreateBox(ctx context.Context, boxDto dto.CreateBoxDTO, replacementKey string, opts []boxlite.BoxOption) (*boxlite.Box, bool, error) {
+	vmm, kernelPath := c.vmm, c.kernelPath
+	if boxDto.NativeVmm {
+		// Organization-selected Native Boxes use the shim's embedded kernel.
+		vmm, kernelPath = boxlite.VmmNative, ""
+	}
+	nested := boxDto.NestedVirtualization
+	if replacementKey == "" {
+		info, err := c.runtime.GetInfo(ctx, boxDto.Id)
+		switch {
+		case err == nil:
+			// GetInfo also matches IDs and prefixes. GetOrCreate only reuses an exact name.
+			if info.Name != boxDto.Id {
+				return nil, false, fmt.Errorf("box name %s resolves to a different Box", boxDto.Id)
+			}
+			if info.Vmm != boxlite.VmmNative && info.Vmm != boxlite.VmmLibkrun {
+				return nil, false, fmt.Errorf("unknown saved VMM %q for box %s", info.Vmm, boxDto.Id)
+			}
+			vmm, kernelPath = info.Vmm, ""
+			nested = false
+		case !boxlite.IsNotFound(err):
+			return nil, false, fmt.Errorf("lookup saved VMM for box %s: %w", boxDto.Id, err)
+		}
+	}
+
+	nested = nested && c.NestedVirtualizationEnabled()
+	if vmm == boxlite.VmmNative || nested || boxDto.Privileged || kernelPath != "" {
+		advanced, err := boxlite.NewAdvancedBoxOptions()
+		if err != nil {
+			return nil, false, err
+		}
+		defer advanced.Close()
+		if err := advanced.SetNestedVirtualization(nested); err != nil {
+			return nil, false, err
+		}
+		if err := advanced.SetPrivileged(boxDto.Privileged); err != nil {
+			return nil, false, err
+		}
+		if vmm == boxlite.VmmNative {
+			if err := advanced.SetVmm(vmm); err != nil {
+				return nil, false, err
+			}
+		}
+		if kernelPath != "" {
+			if err := advanced.SetKernelPath(kernelPath); err != nil {
+				return nil, false, err
+			}
+		}
+		opts = append(opts, boxlite.WithAdvancedOptions(advanced))
+	}
+	if replacementKey == "" {
+		return c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+	}
+	// A keyed checkpoint replacement always allocates a new Box.
+	bx, err := c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, opts...)
+	return bx, err == nil, err
+}
+
 // boxInfoReader is the one thing recordPulledImage needs from a box. A
 // *boxlite.Box satisfies it; a test stubs it, since a real box's Info crosses
 // the FFI.
@@ -870,6 +892,7 @@ func (c *Client) recordPulledImage(ctx context.Context, boxId string, bx boxInfo
 			"box", boxId, "error", err)
 		return
 	}
+	c.logger.InfoContext(ctx, "started box", "boxId", boxId, "vmm", info.Vmm)
 	if info.ResolvedImage == nil {
 		return
 	}

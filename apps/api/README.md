@@ -230,19 +230,13 @@ rejects a key that no longer matches, so a key rotated in place never reaches th
 previous key's holder through that window. `ENABLE_RUNNER_AUTH_CACHE=false` bypasses that LRU
 without a redeploy.
 
-`isNestedVirtualizationEnabled` keeps the policy in a 1,000-entry in-process LRU for
-60 seconds and coalesces concurrent misses through the same singleflight. That cache
-serves create admission only. Create dispatch reads the current row through
-`readNestedVirtualizationPolicy`, never the cache, so an administrator's disable takes
-effect on the next dispatch on every instance; a nested Box is never downgraded after
-the fact, so this is the one read that must not be stale. `ENABLE_API_MODULE_CACHE`
-defaults to true; set it to false to read the policy from PostgreSQL on every call.
-`setNestedVirtualizationEnabled` drops the local entry, so an administrator change
-reaches the instance that made it immediately. Warm-pool eligibility is part of admission,
-so for up to 60 seconds after enabling, another instance may still claim a plain warm
-Box; disabling is immediate on every instance. Both `ENABLE_API_MODULE_CACHE` and
-`ENABLE_RUNNER_AUTH_CACHE` are read when configuration loads; changing either requires
-a restart.
+Box creation reads the [organization VMM and nesting policies](../../docs/contributing/architecture/platform/api.md#native-vmm-rollout-by-organization)
+together before checking warm-pool eligibility and again at dispatch. Reads
+queued for the same organization and stage can share a query until SQL starts.
+An earlier query cannot supply stale flags to a later admission.
+
+Policy reads bypass the module cache, including when `ENABLE_API_MODULE_CACHE`
+enables caching for region lookups.
 
 ## Registration configuration
 
@@ -3825,7 +3819,7 @@ Timing boundaries matter:
 - `filestore_lookup_duration` covers the actual Filestore lookup, rather than a cache hit.
 - `secret_credential_issue_duration` records one issuance once, including when the public method opens its own transaction.
 
-Create entry tracing also covers `auth.api_key_validate`, `auth.organization_access`, `audit.request_prepare`, warm-pool work, `box.repository_insert`, Region lookup, organization nested-virtualization lookup, and Commerce resource-limit resolution. `DatabaseTelemetry` exposes PostgreSQL pool counts as `db_pool_connections_total`, `db_pool_connections_idle`, and `db_pool_requests_waiting`, plus `db_pool_connection_wait_duration` for pool acquisition. TypeORM query-cache reads use `typeorm.query_cache_read` and report `hit`, `miss`, or `stale`; these metrics observe the existing main-branch storage behavior without changing transaction or insert boundaries.
+Create entry tracing also covers `auth.api_key_validate`, `auth.organization_access`, `audit.request_prepare`, warm-pool work, `box.repository_insert`, Region lookup, organization Box creation policy lookup, and Commerce resource-limit resolution. `DatabaseTelemetry` exposes PostgreSQL pool counts as `db_pool_connections_total`, `db_pool_connections_idle`, and `db_pool_requests_waiting`, plus `db_pool_connection_wait_duration` for pool acquisition. TypeORM query-cache reads use `typeorm.query_cache_read` and report `hit`, `miss`, or `stale`; these metrics observe the existing main-branch storage behavior without changing transaction or insert boundaries.
 
 With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creates one HTTP `SERVER` root before body parsing. It extracts Cloud Trace and W3C context, suppresses duplicate automatic incoming/framework spans, and records the standard `http.server.request.duration` histogram in seconds. Pre-header disconnects omit the response status, 4xx responses leave the server span status unset, and 5xx responses record `error.type`. `db.transaction` spans include TypeORM commit or rollback. Redis spans retain only the command name in `db.statement` and classify cache, state-notification, quota/admission, cleanup, and other operations without exporting keys, arguments, or values. Outbound HTTP instrumentation suppresses only ticketed attach upgrades, so single-use MCP attach tickets are not exported; other outbound requests remain traced. WebSocket attach upgrades start a separate `SERVER` root because they bypass HTTP middleware. A prepend Node HTTP `request` listener captures the earliest application ingress before Express. Each request exports an `http.request_pre_route` span, a `http.request.pre_route.duration_ms` route-span attribute, and the `http.server.pre_route.duration` histogram with the same low-cardinality method/route/status attributes. Joining this span with the Cloud Run request log separates Cloud Run-to-Node waiting, Node-to-route dispatch, and route execution for both create and exec.
 
