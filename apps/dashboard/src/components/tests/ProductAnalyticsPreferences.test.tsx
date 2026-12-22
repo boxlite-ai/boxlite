@@ -16,6 +16,8 @@ import { RoutePath } from '@/enums/RoutePath'
 import { analyticsNoticeVersion } from '../../../../shared/console-analytics'
 
 const http = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
+const record = vi.hoisted(() => vi.fn())
+vi.mock('@/hooks/useConsoleRecording', () => ({ useConsoleRecording: record }))
 vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ axiosInstance: http }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({ selectedOrganization: { id: organizationId } }),
@@ -32,11 +34,21 @@ let host: HTMLDivElement
 let client: QueryClient
 let organizationId: string
 let allowed: boolean | null
+let recording: boolean
+let shareReports: boolean
+let signup: boolean
 let creatorOff: boolean
 const pause = () => new Promise<void>((r) => setTimeout(r, 5))
 const usageSwitch = () => getByRole(host, 'switch', { name: 'Usage analytics' })
-const recordingSwitch = () => getByRole(host, 'switch', { name: 'Session recordings and error reports' })
-const saved = (choice: boolean | null) => ['/analytics/consent', { allowed: choice, version: analyticsNoticeVersion }]
+const recordingSwitch = () => getByRole(host, 'switch', { name: 'Session recordings' })
+const reports = 'Error reports'
+const attribution = 'Signup attribution'
+const signupSwitch = () => getByRole(host, 'switch', { name: attribution })
+const claims = () => http.post.mock.calls.filter(([route]) => route === '/analytics/signup-source')
+const saved = (setting: string, enabled: boolean) => [
+  '/analytics/preferences',
+  { setting, enabled, version: analyticsNoticeVersion },
+]
 
 async function mount(path = '/dashboard/boxes?secret=raw-query') {
   await act(async () => {
@@ -76,17 +88,38 @@ beforeEach(() => {
   vi.resetAllMocks()
   organizationId = 'organization'
   allowed = null
+  recording = true
+  shareReports = true
+  signup = true
   creatorOff = false
   http.get.mockImplementation(async () => ({
     data: {
       allowed,
+      recording,
+      reports: shareReports,
+      signup,
+      signupEnabled: signup && allowed !== false && !creatorOff,
+      reportsEnabled: shareReports && allowed !== false && !creatorOff,
+      recordingEnabled: recording && allowed !== false && !creatorOff,
       usage: allowed !== false && !creatorOff,
       enabledFrom: allowed && !creatorOff ? new Date(0).toISOString() : null,
     },
   }))
   http.put.mockImplementation(async (_path, choice) => {
-    allowed = choice.allowed
-    return { data: { allowed, version: analyticsNoticeVersion, decidedAt: new Date().toISOString() } }
+    if (choice.setting === 'usage') allowed = choice.enabled ? null : false
+    if (choice.setting === 'signup') signup = choice.enabled
+    if (choice.setting === 'reports') shareReports = choice.enabled
+    if (choice.setting === 'recording') recording = choice.enabled
+    return {
+      data: {
+        allowed,
+        recording,
+        reports: shareReports,
+        signup,
+        version: analyticsNoticeVersion,
+        decidedAt: new Date().toISOString(),
+      },
+    }
   })
   http.post.mockResolvedValue({})
   host = document.createElement('div')
@@ -101,11 +134,17 @@ afterEach(async () => {
   localStorage.clear()
   clearSignupSource()
 })
-it('is on by default, ignores the old browser choice, and sends only sanitized activity', async () => {
+it('shows all four switches on by default, ignores the old browser choice, and sends sanitized activity', async () => {
   localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: false }))
   await mount()
   expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
-  expect(recordingSwitch().getAttribute('aria-checked')).toBe('false')
+  expect(recordingSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(getByRole(host, 'switch', { name: reports }).getAttribute('aria-checked')).toBe('true')
+  expect(signupSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, true)
+  for (const name of ['Session recordings', reports, attribution]) {
+    getByRole(host, 'switch', { name, description: /^On by default with usage analytics\./ })
+  }
   await click('terminal content')
   await click('Private project name')
   await act(async () => recordConsoleTabSelection('view_billing_wallet'))
@@ -128,6 +167,23 @@ it('is on by default, ignores the old browser choice, and sends only sanitized a
     /raw-query|private-box-id|private-referrer|Private project name|terminal content/,
   )
 })
+it('requires an affirmative organization decision before recording, reporting or attributing a signup', async () => {
+  window.history.replaceState(null, '', '/?utm_source=docs')
+  captureSignupEntry()
+  const pending = Promise.withResolvers<unknown>()
+  http.get.mockReturnValueOnce(pending.promise)
+  await mount()
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, false)
+  expect(claims()).toHaveLength(0)
+  await act(async () => {
+    pending.resolve({ data: { allowed: null, recording: true, reports: true, signup: true, usage: true } })
+    await pause()
+  })
+  expect(recordingSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(record).not.toHaveBeenCalledWith(organizationId, true, expect.anything())
+  expect(record).not.toHaveBeenCalledWith(organizationId, expect.anything(), true)
+  expect(claims()).toHaveLength(0)
+})
 it('sends nothing when the organization creator turned analytics off', async () => {
   creatorOff = true
   await mount()
@@ -135,14 +191,16 @@ it('sends nothing when the organization creator turned analytics off', async () 
   await click('Open private box', 'link')
   expect(http.post).not.toHaveBeenCalled()
   expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(record).not.toHaveBeenCalledWith(organizationId, true, expect.anything())
 })
 it('keeps the creator off when the member saves a choice of their own', async () => {
   creatorOff = true
   allowed = false
   await mount()
   await click('Usage analytics', 'switch')
-  await click('Session recordings and error reports', 'switch')
-  expect(http.put.mock.calls.map(([, choice]) => choice.allowed)).toEqual([null, true])
+  await click(reports, 'switch')
+  expect(http.put.mock.calls).toEqual([saved('usage', true), saved('reports', false)])
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, false)
   await click('Private project name')
   await click('Open private box', 'link')
   expect(http.post.mock.calls.filter(([route]) => String(route).includes('console-events'))).toEqual([])
@@ -151,30 +209,55 @@ it('saves a refusal when usage is turned off and clears it when turned back on',
   await mount()
   http.post.mockClear()
   await click('Usage analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith(...saved(false))
+  expect(http.put).toHaveBeenLastCalledWith(...saved('usage', false))
   expect(usageSwitch().getAttribute('aria-checked')).toBe('false')
   await click('Private project name')
   expect(http.post).not.toHaveBeenCalled()
   await click('Usage analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith(...saved(null))
+  expect(http.put).toHaveBeenLastCalledWith(...saved('usage', true))
   expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, true)
+  expect(signupSwitch().getAttribute('aria-checked')).toBe('true')
   await click('Private project name')
   expect(http.post.mock.calls.map(([, e]) => e.event)).toEqual(['console_control_click'])
 })
-it('grants recordings, clears them back to the default, and turns them off with usage', async () => {
+it('keeps each choice independent and restores saved choices after usage withdrawal', async () => {
   await mount()
-  await click('Session recordings and error reports', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith(...saved(true))
-  expect(recordingSwitch().getAttribute('aria-checked')).toBe('true')
-  await click('Session recordings and error reports', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith(...saved(null))
+  await click('Session recordings', 'switch')
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, true)
+  await click('Session recordings', 'switch')
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, true)
+  await click(attribution, 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved('signup', false))
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, true)
+  await click(reports, 'switch')
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, false)
+  await click('Session recordings', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved('recording', false))
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, false)
+  expect(getByRole(host, 'switch', { name: reports }).hasAttribute('disabled')).toBe(false)
   expect(recordingSwitch().getAttribute('aria-checked')).toBe('false')
   expect(usageSwitch().getAttribute('aria-checked')).toBe('true')
-  await click('Session recordings and error reports', 'switch')
+  await click('Session recordings', 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved('recording', true))
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, false)
   await click('Usage analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith(...saved(false))
+  expect(http.put).toHaveBeenLastCalledWith(...saved('usage', false))
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, false)
+  expect(recordingSwitch().hasAttribute('disabled')).toBe(true)
+  expect(signupSwitch().hasAttribute('disabled')).toBe(true)
+  expect(getByRole(host, 'switch', { name: reports }).hasAttribute('disabled')).toBe(true)
   expect(recordingSwitch().getAttribute('aria-checked')).toBe('false')
   expect(usageSwitch().getAttribute('aria-checked')).toBe('false')
+  await click('Usage analytics', 'switch')
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, false)
+  expect(signupSwitch().getAttribute('aria-checked')).toBe('false')
+  await click(attribution, 'switch')
+  expect(http.put).toHaveBeenLastCalledWith(...saved('signup', true))
+  expect(signupSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, false)
+  await click(reports, 'switch')
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, true)
 })
 it('keeps reporting off when a fresh denial arrives during a failed withdrawal', async () => {
   await mount()
@@ -184,7 +267,7 @@ it('keeps reporting off when a fresh denial arrives during a failed withdrawal',
   const withdrawal = Promise.withResolvers<never>()
   http.put.mockReturnValueOnce(withdrawal.promise)
   await click('Usage analytics', 'switch')
-  expect(http.put).toHaveBeenLastCalledWith(...saved(false))
+  expect(http.put).toHaveBeenLastCalledWith(...saved('usage', false))
   http.get.mockResolvedValueOnce({ data: { allowed: false, usage: false, enabledFrom: null } })
   await act(async () => {
     await client.invalidateQueries()
@@ -205,6 +288,101 @@ it('skips failed preference reads', async () => {
   })
   await click('Private project name')
   expect(http.post).toHaveBeenCalledTimes(1)
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, false)
+})
+
+it('waits for a fresh read when returning to a previously allowed organization', async () => {
+  await mount()
+  expect(record).toHaveBeenLastCalledWith('organization', true, true)
+  organizationId = 'another'
+  await mount()
+  record.mockClear()
+  const current = Promise.withResolvers<unknown>()
+  http.get.mockReturnValueOnce(current.promise)
+  organizationId = 'organization'
+  await mount()
+  expect(record).toHaveBeenLastCalledWith('organization', false, false)
+  await act(async () => {
+    current.resolve({
+      data: { allowed: null, recording: true, usage: true, recordingEnabled: false, enabledFrom: null },
+    })
+    await pause()
+  })
+  expect(record).not.toHaveBeenCalledWith('organization', true, expect.anything())
+})
+
+it('cannot authorize recording from a late account save while the new organization is pending', async () => {
+  await mount()
+  expect(record).toHaveBeenLastCalledWith('organization', true, true)
+  organizationId = 'another'
+  await mount()
+  const save = Promise.withResolvers<unknown>()
+  http.put.mockReturnValueOnce(save.promise)
+  await click(reports, 'switch')
+  expect(http.put).toHaveBeenCalledWith(...saved('reports', false))
+
+  record.mockClear()
+  organizationId = 'organization'
+  window.history.replaceState(null, '', '/?utm_source=docs')
+  captureSignupEntry()
+  const scopedRead = Promise.withResolvers<unknown>()
+  http.get.mockReturnValue(scopedRead.promise)
+  await mount()
+  await act(async () => {
+    save.resolve({
+      data: {
+        allowed: null,
+        recording: true,
+        reports: false,
+        signup: true,
+        version: analyticsNoticeVersion,
+        decidedAt: null,
+      },
+    })
+    await pause()
+  })
+  expect(http.get).toHaveBeenCalledTimes(4)
+  expect(claims()).toHaveLength(0)
+  expect(record).not.toHaveBeenCalledWith('organization', true, expect.anything())
+  await act(async () => {
+    scopedRead.resolve({
+      data: {
+        allowed: null,
+        recording: true,
+        usage: true,
+        recordingEnabled: false,
+        signup: true,
+        signupEnabled: true,
+        enabledFrom: null,
+      },
+    })
+    await pause()
+  })
+  expect(record).not.toHaveBeenCalledWith('organization', true, expect.anything())
+  expect(claims()).toHaveLength(1)
+})
+
+it('cannot restart from a stale recording decision after withdrawal and an A → B → A switch', async () => {
+  await mount()
+  const stale = Promise.withResolvers<unknown>()
+  http.get.mockReturnValueOnce(stale.promise)
+  await act(async () => {
+    void client.invalidateQueries()
+    await pause()
+  })
+  await click('Session recordings', 'switch')
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, true)
+  record.mockClear()
+  organizationId = 'another'
+  await mount()
+  organizationId = 'organization'
+  await mount()
+  await act(async () => {
+    stale.resolve({ data: { allowed: null, recording: true, usage: true, recordingEnabled: true, enabledFrom: null } })
+    await pause()
+  })
+  expect(record).not.toHaveBeenCalledWith(expect.anything(), true, expect.anything())
+  expect(recordingSwitch().getAttribute('aria-checked')).toBe('false')
 })
 
 it('keeps the confirmed choice when a withdrawal fails and allows a retry', async () => {
@@ -331,19 +509,61 @@ it.each(['withdrawal', 'organization switch'])('discards queued interactions on 
   expect(http.post).toHaveBeenCalledTimes(beforeDrain)
 })
 
-it('sends a pending signup source only after the Settings grant is saved', async () => {
+it('sends a pending signup source once after a fresh signup decision with replay and reports off', async () => {
+  recording = false
+  shareReports = false
   window.history.replaceState(null, '', '/#bl_referrer=t.co')
   captureSignupEntry()
+  const pending = Promise.withResolvers<unknown>()
+  http.get.mockReturnValueOnce(pending.promise)
   await mount()
-  const claims = () => http.post.mock.calls.filter(([route]) => route === '/analytics/signup-source')
   expect(claims()).toHaveLength(0)
-  http.put.mockRejectedValueOnce(new Error('offline'))
-  await click('Session recordings and error reports', 'switch')
-  expect(claims()).toHaveLength(0)
-  await click('Refresh')
-  await click('Session recordings and error reports', 'switch')
+  await act(async () => {
+    pending.resolve({
+      data: {
+        allowed: null,
+        recording: false,
+        reports: false,
+        signup: true,
+        usage: true,
+        recordingEnabled: false,
+        reportsEnabled: false,
+        signupEnabled: true,
+        enabledFrom: null,
+      },
+    })
+    await pause()
+  })
+  expect(http.put).not.toHaveBeenCalled()
+  expect(record).toHaveBeenLastCalledWith(organizationId, false, false)
+  expect(claims()).toHaveLength(1)
+  await click(reports, 'switch')
+  await click(reports, 'switch')
   expect(claims()).toHaveLength(1)
   expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
+})
+
+it.each(['member', 'creator', 'missing decision'])('keeps signup attribution off for %s denial', async (reason) => {
+  window.history.replaceState(null, '', '/?utm_source=docs')
+  captureSignupEntry()
+  signup = reason !== 'member'
+  if (reason !== 'member')
+    http.get.mockResolvedValueOnce({
+      data: {
+        allowed: true,
+        recording: true,
+        reports: true,
+        usage: true,
+        recordingEnabled: true,
+        enabledFrom: new Date().toISOString(),
+        reportsEnabled: true,
+        signup: true,
+        ...(reason === 'creator' && { signupEnabled: false }),
+      },
+    })
+  await mount()
+  expect(record).toHaveBeenLastCalledWith(organizationId, true, true)
+  expect(claims()).toHaveLength(0)
 })
 
 it('sends one onboarding event per tagged Quickstart interaction', async () => {

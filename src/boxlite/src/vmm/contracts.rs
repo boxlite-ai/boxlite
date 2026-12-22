@@ -19,7 +19,7 @@ impl InstanceSpec {
             .into());
         }
         let caps = EngineCapabilities::for_engine(self.engine);
-        if self.hotplug_mib != 0 {
+        if self.hotplug_mib != 0 && !caps.dynamic_memory {
             return Err(VmmError::Unsupported("memory hotplug reserve"));
         }
         if self.checkpoint_restore.is_some() && !caps.checkpoint_restore {
@@ -92,6 +92,7 @@ impl EngineCapabilities {
                 persisted_mounts: linux_x86,
                 nested_virtualization: linux_x86,
                 disk_resize: linux_x86,
+                dynamic_memory: linux_x86,
                 hot_mounts: linux_x86 && cfg!(feature = "native"),
                 ..Self::default()
             },
@@ -154,13 +155,13 @@ pub struct ControlMount {
     pub read_only: bool,
 }
 
-/// Absolute whole-VM totals. Missing observations are unknown.
+/// Hotplug-window memory state relative to boot RAM, in MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStatus {
-    pub boot_mib: u32,
-    pub max_mib: u32,
-    pub target_mib: u32,
-    pub plugged_mib: Option<u32>,
-    pub mapped_mib: Option<u32>,
+    pub requested_mib: u32,
+    pub plugged_mib: u32,
+    pub mapped_mib: u32,
+    pub retained_empty_mib: u32,
 }
 
 pub struct VcpuStatus {
@@ -218,10 +219,12 @@ pub trait VmControl: Send + Sync {
         Err(VmmError::Unsupported("remove_mount"))
     }
 
-    fn set_memory_target_mib(&self, _total_mib: u32, _timeout: Duration) -> VmmResult<()> {
+    /// Publish a hotplug memory target relative to boot RAM, in MiB.
+    fn set_memory_target_mib(&self, _added_mib: u32, _timeout: Duration) -> VmmResult<()> {
         Err(VmmError::Unsupported("set_memory_target_mib"))
     }
 
+    /// Query hotplug-window memory state relative to boot RAM, in MiB.
     fn memory_status(&self, _timeout: Duration) -> VmmResult<MemoryStatus> {
         Err(VmmError::Unsupported("memory_status"))
     }

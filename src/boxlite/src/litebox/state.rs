@@ -202,19 +202,50 @@ impl std::fmt::Display for BoxStatus {
     }
 }
 
-/// Virtual disk capacity in binary GiB.
+/// Current resources of a running native Box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxResources {
+    /// Current virtual root disk capacity in binary GiB.
     pub disk_size_gb: u64,
+    /// Last completed VM memory total in MiB when online memory resize is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    /// Target VM memory total in MiB currently requested from the VMM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_memory_mib: Option<u32>,
+    /// Hotplug memory currently plugged in MiB above boot RAM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugged_hotplug_memory_mib: Option<u32>,
+    /// Target VM memory total in MiB recorded before sending to the VMM while completion is still pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_memory_mib: Option<u32>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct MemoryResizeState {
+    pub(crate) shim: crate::util::PidRecord,
+    pub(crate) baseline_bytes: u64,
+    pub(crate) completed_mib: u32,
+    pub(crate) pending_mib: Option<u32>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 impl BoxResources {
+    pub(crate) fn disk_only(disk_size_gb: u64) -> Self {
+        Self {
+            disk_size_gb,
+            memory_mib: None,
+            requested_memory_mib: None,
+            plugged_hotplug_memory_mib: None,
+            pending_memory_mib: None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn from_disk(path: &std::path::Path) -> boxlite_shared::BoxliteResult<Self> {
         let bytes = crate::disk::Qcow2Helper::qcow2_virtual_size(path)?;
-        Ok(Self {
-            disk_size_gb: bytes.div_ceil(1 << 30),
-        })
+        Ok(Self::disk_only(bytes.div_ceil(1 << 30)))
     }
 }
 

@@ -9,6 +9,8 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { UsageCostCard } from './UsageCostCard'
+
 const mocks = vi.hoisted(() => ({
   boxUsageQuery: vi.fn(),
   usagePricesQuery: vi.fn(),
@@ -32,8 +34,6 @@ vi.mock('@/components/ui/date-range-picker', () => ({
   DateRangePicker: ({ onChange }: { onChange: (range: { from: Date; to: Date }) => void }) =>
     createElement('button', { 'data-testid': 'pick-range', onClick: () => onChange(mocks.pickedRange) }),
 }))
-
-import { UsageCostCard } from './UsageCostCard'
 
 const now = new Date('2026-12-08T12:00:00.000Z')
 const prices = {

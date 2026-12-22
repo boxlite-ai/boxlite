@@ -432,10 +432,9 @@ impl<S> crate::CreateBoxOptions<S> {
             ));
         }
 
-        if self.advanced.engine.is_some() {
+        if self.advanced.vmm.is_some() {
             return Err(BoxliteError::Unsupported(
-                "engine selection (advanced.engine) is only supported by the local runtime"
-                    .to_string(),
+                "vmm selection (advanced.vmm) is only supported by the local runtime".to_string(),
             ));
         }
 
@@ -1741,23 +1740,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_rejects_engine_selection_in_rest_mode() {
+    async fn create_and_get_or_create_reject_vmm_selection_in_rest_mode() {
         let options = BoxliteRestOptions::new("http://localhost:1");
         let runtime = RestRuntime::new(&options).expect("failed to create REST runtime");
-        let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
-        advanced.engine = Some(crate::vmm::VmmKind::Native);
-        let box_options = BoxOptions {
-            advanced,
-            ..Default::default()
-        };
 
-        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
+        for vmm in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
+            let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
+            advanced.vmm = Some(vmm);
+            let box_options = BoxOptions {
+                advanced,
+                ..Default::default()
+            };
+
+            let create_err =
+                RuntimeBackend::create(&runtime, box_options.clone().into_entries(), None)
+                    .await
+                    .err()
+                    .expect("REST create must reject advanced.vmm before network I/O");
+            assert!(matches!(create_err, BoxliteError::Unsupported(_)));
+            assert!(create_err.to_string().contains("local runtime"));
+
+            let get_or_create_err = RuntimeBackend::get_or_create(
+                &runtime,
+                box_options.into_entries(),
+                Some("named".into()),
+            )
             .await
             .err()
-            .expect("REST engine selection must be rejected before network I/O");
-
-        assert!(matches!(error, BoxliteError::Unsupported(_)));
-        assert!(error.to_string().contains("local runtime"));
+            .expect("REST get_or_create must reject advanced.vmm before network I/O");
+            assert!(matches!(get_or_create_err, BoxliteError::Unsupported(_)));
+            assert!(get_or_create_err.to_string().contains("local runtime"));
+        }
     }
 
     /// A host path has no meaning against a REST runtime — the server's
@@ -2627,6 +2640,21 @@ mod tests {
             assert_eq!(metadata["privileged"].as_bool(), reported);
             assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
         }
+    }
+
+    #[tokio::test]
+    async fn rest_get_info_reports_unknown_vmm() {
+        let (port, server) = json_server(vec![BOX_RESPONSE]).await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+        let info = RuntimeBackend::get_info(&runtime, "named")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.vmm, None);
+        let metadata = serde_json::to_value(info).unwrap();
+        assert!(metadata.get("vmm").is_none());
+        assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
     }
 
     #[tokio::test]

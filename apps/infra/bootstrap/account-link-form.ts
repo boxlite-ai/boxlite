@@ -11,23 +11,23 @@ const bootstrapRoot = dirname(fileURLToPath(import.meta.url))
 const auth0Root = join(bootstrapRoot, '..', 'auth0')
 
 /**
- * The login page's font and logo for `tenant`, as Universal Login resolves them
- * for the stage that names it (auth0/targets.json, auth0/branding/theme.json):
- * absolute URLs on that stage's origin, the font only when the theme sets one.
- * A tenant no stage names gets neither, and the Form keeps Auth0's defaults.
+ * The Form shares the login font but displays a compact logo at 36 px.
+ * Both assets come from the dashboard for the tenant's stage.
+ * Unknown tenants keep Auth0's defaults.
  */
 function loginPageAssets(tenant: string) {
   const targets = JSON.parse(readFileSync(join(auth0Root, 'targets.json'), 'utf8')) as JsonObject
   const stage = Object.keys(targets).find((name) => (targets[name] as JsonObject)?.auth0TenantDomain === tenant)
   if (!stage) return { fontUrl: null, logoUrl: null }
+  const target = parseTarget(targets, stage)
   const theme = prepareTheme(
     JSON.parse(readFileSync(join(auth0Root, 'branding', 'theme.json'), 'utf8')) as JsonObject,
-    parseTarget(targets, stage),
+    target,
   )
   const fontUrl = (theme.fonts as JsonObject).font_url
   return {
     fontUrl: typeof fontUrl === 'string' ? fontUrl : null,
-    logoUrl: (theme.widget as JsonObject).logo_url as string,
+    logoUrl: new URL('/auth0/boxlite-link-9100f302.png', target.stackOrigin).href,
   }
 }
 

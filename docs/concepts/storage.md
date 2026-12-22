@@ -125,14 +125,13 @@ two independent formats and version namespaces:
      | `6` | Fractional CPUs |
      | `7` | Managed/typed mounts |
 
-   - Future disk-only versions (`>= 8`, such as planned `max_memory_mib`
-     support) use `"format": "disk"` and `"format_version": <n>` without
-     top-level `"version"` or `"memory_checkpoint"`, so older importers fail
-     closed due to the missing required `"version"` field and disk-only
-     evolution stays decoupled from full memory checkpoints. Any
-     `"memory_checkpoint"` field on a `"format": "disk"` manifest (including
-     `null`) is rejected as a format error. The current build supports
-     disk-only archives through version `7`.
+   - Future disk-only versions (`>= 8`) use `"format": "disk"` and
+     `"format_version": <n>` without top-level `"version"` or
+     `"memory_checkpoint"`, so older importers fail closed due to the missing
+     required `"version"` field and disk-only evolution stays decoupled from full
+     memory checkpoints. Any `"memory_checkpoint"` field on a `"format": "disk"`
+     manifest (including `null`) is rejected as a format error. The current
+     build supports disk-only archives through version `7`.
 
 2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
    - Use `"format": "full"` and `"format_version": 1`
@@ -196,12 +195,13 @@ late metadata update onto its own replacement; uploads keep earlier writes after
 a conflict. Request paths follow image directory symlinks such as
 `/lib -> /usr/lib`.
 
-REST runtimes negotiate chunked upload sessions via `/v1/config`
-(`file_upload_chunks_enabled`). When supported, host-to-box uploads stream in
-server-sized chunks and forward `overwrite=false`; when the capability is
-absent or the server returns `501`, `overwrite=true` falls back to
-`PUT /files` while `overwrite=false` is refused as unsupported so older runners
-never silently replace files.
+Before a host-to-box upload, REST runtimes probe `GET /v1/config` for
+`file_upload_chunks_enabled` and cache the response per client. When supported,
+host-to-box uploads stream in server-sized chunks and forward `overwrite=false`;
+when `/v1/config` returns `404`, the capability is absent or `false`, or the
+server returns `501`, `overwrite=true` falls back to `PUT /files` while
+`overwrite=false` is refused as unsupported so older runners never silently
+replace files.
 REST copy-out currently extracts with overwrite enabled and does not enforce
 `CopyOptions::no_overwrite()`.
 

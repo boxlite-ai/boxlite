@@ -445,13 +445,13 @@ for the just-inserted Box, and per-command socket writes). Four coordinated
 changes bring that to ~21 without changing any invalidation target or read
 semantics:
 
-- `BoxLookupCacheInvalidationService.remove` issues one multi-key DEL naming
-  every variant key (same key set as before, one server-side command instead
-  of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
-  the first such rejection latches the instance back onto the per-key pipeline
-  for the process lifetime. Other failures also fall back to per-key DELs while
-  time remains. If the multi-key DEL uses the entire 1s budget, the API
-  logs the failure without sending another batch.
+- `BoxLookupCacheInvalidationService.remove` sends a single DEL for all lookup
+  keys. A Redis error permits per-key deletes within the same one-second budget.
+  After a CROSSSLOT rejection, the instance uses per-key deletes for the rest
+  of its lifetime.
+  - A local timeout ends the attempt even if the wall clock shows time left.
+    The API logs the timeout and sends no second batch.
+  - Redis can still finish the original delete after the API stops waiting.
 - For a newly inserted Box marked `freshFromInsert`, the waiter skips the
   immediate cached read if Redis has already acknowledged the subscription.
   A pending subscription still needs this read after acknowledgement to
@@ -1840,16 +1840,18 @@ Product analytics is on by default; a saved "off" withdraws it.
 An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
 
 Events keep their user distinct IDs, so they join the person the Console identifies with the same OIDC subject, including that person's earlier boxlite.ai visits.
-Session recordings, error reports (the Console relay) and signup attribution still need current grants from every subject.
+
+Masked [Console recordings](#console-recordings-relay) and redacted errors default to on unless the member or creator disables usage or the corresponding feature.
+Signup attribution defaults to on unless either person disables usage or attribution.
 An unknown subject or an unavailable decision produces no PostHog event.
 
 Operational logging, metering and functional flag evaluation run independently.
 
-Each event gets an asynchronous consent check and, if eligible, one HTTP attempt. An API instance shares concurrent reads for the same subject.
+Each event gets an asynchronous consent check and, if eligible, one HTTP attempt. Only ordinary usage events share concurrent reads for the same subject.
 Only messages needing a SQL lookup count towards the per-process backlog. Set `POSTHOG_CONSENT_BACKLOG_LIMIT` in the mstage API group to override the default of 1,000. Each excess message increments `posthog_consent_backlog_dropped_total`.
 Up to two SQL consent reads run concurrently on a pool of at least three connections, one on a pool of two, and none on a pool of one.
 The SQL slot is released after the query. HTTP deliveries have no application-level concurrency limit.
-Redis caches each organization creator and each user's grant time, `off` or no choice for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
+For usage events, Redis caches organization creators and user preferences for 30 seconds. A cache miss reads PostgreSQL before the PostHog transfer.
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 
@@ -1908,12 +1910,9 @@ The Console's welcome dialog records no analytics. Welcome actions such as `org_
 `use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
 still accepts and queries still return.
 
-The organization ID is the `organization` group. Selecting **Product analytics** starts Console submission
-for new clicks and pageviews in the current scope. Pageviews from before the selection are excluded.
-
-Saving the selection updates the personal preference without an additional GET.
-A fresh scoped consent response takes precedence once the opt-in write has settled.
-The API checks the saved user and creator grants against each event's original timestamp before delivery.
+**Usage analytics** controls Console clicks and pageviews grouped by organization ID in the `organization` group.
+After a successful preference write the Console reads the effective decision for the current organization again.
+The API checks member and creator preferences before delivery.
 
 ### First-party PostHog proxy
 
@@ -1933,9 +1932,83 @@ It forwards only the body and content type, with an 8 MB cap. It never forwards 
 
 ### Console recordings relay
 
-The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT. The relay calls `AnalyticsConsentService.dispatch` with the member and organization, so the member and creator grants must both predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
+The Console sends batches under `/api/analytics/organizations/<id>/posthog/` with the member's JWT.
+The relay checks membership and drops ineligible batches with HTTP 204 so posthog-js does not retry them.
 
-While recording, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
+| Endpoint | Data | Required decision |
+| --- | --- | --- |
+| `POST s/` | Masked snapshots | Neither the member nor creator has disabled recording |
+| `POST e/` | Redacted browser errors | Neither has disabled reports and the Console declares the redacted format |
+
+Each batch needs a fresh database check, a known creator and usage enabled for both people.
+`GET /api/analytics/organizations/<id>/consent` returns the member's own `recording`, `reports` and `signup` choices.
+Use `usage`, `recordingEnabled`, `reportsEnabled` and `signupEnabled` for effective organization decisions.
+
+All four features default to on for new and existing accounts without saved refusals. Earlier recording-only withdrawals that deleted the row receive the same defaults.
+The table shows effective choices after combining both accounts.
+
+| Usage | Recording allowed | Errors allowed | Signup allowed | Features eligible alongside usage |
+| --- | --- | --- | --- | --- |
+| Off | Any | Any | Any | None |
+| On | No | No | No | None |
+| On | No | No | Yes | Signup |
+| On | No | Yes | No | Errors |
+| On | No | Yes | Yes | Errors, signup |
+| On | Yes | No | No | Recording |
+| On | Yes | No | Yes | Recording, signup |
+| On | Yes | Yes | No | Recording, errors |
+| On | Yes | Yes | Yes | Recording, errors, signup |
+
+`PUT /api/analytics/preferences` changes one account switch per request.
+For example, `{"setting":"signup","enabled":false,"version":2}` stops signup attribution alone.
+
+| Action | Effect |
+| --- | --- |
+| Enable `recording` or `reports` with usage on | Enables just that feature. Only an explicit reports grant records a grant time. |
+| Repeat an enable or change another switch | Preserves an active error grant's start time |
+| Disable `reports` and enable it again | Starts a new error grant at the later decision time |
+| Disable `usage` | Stops all four features, preserves individual switches and clears the explicit grant |
+| Restore `usage` | Applies each saved switch or its default |
+
+Older Consoles receive `enabledFrom` only when both people explicitly granted reports at the current version and both browser features are eligible. Its value is the later error grant time.
+Otherwise the API returns null.
+
+Older Consoles use `PUT /api/analytics/consent` to combine choices. Existing rows do not identify which Console wrote them, so the upgrade protects all of them.
+For new rows, the first independent save through `PUT /api/analytics/preferences` turns on the same protection.
+
+| Combined choice | New rows before an independent save | Protected rows |
+| --- | --- | --- |
+| `false` | Disable usage | Disable usage |
+| `null` | Enable usage alone | Keep usage off if disabled. Otherwise disable recording, reports and signup. |
+| `true` | Enable usage, recording and reports. Preserve signup. | Keep all saved choices. |
+
+For example, a delayed combined grant cannot undo a creator's independent recording refusal. Use the updated Console to re-enable a protected feature.
+
+#### Rollout and rollback
+
+Use only synthetic accounts and a local collector. Keep these drafts out of real-user releases pending review of consent requirements, notices and eligibility controls.
+Keep the [preference schema](../../docs/contributing/architecture/platform/schema.md#console-analytics-preferences) during rollback.
+
+Before enabling collection for real users, review the [proposed notice](../dashboard/console-privacy-notice.md), retention and any required consent controls.
+Notify affected users by email or in the Console before the change takes effect, as [section 11](https://boxlite.ai/legal/privacy) requires.
+Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy before the first upgraded instance accepts traffic.
+
+[Registration consent](#registration-consent) covers new accounts. Updating the version does not prompt existing users again or collect separate permission for replay.
+
+1. **Migration** — Pause both preference write routes and error forwarding. Apply the [grant restriction](src/migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration.ts) after the recording migration, including on databases that already have the recording columns. Neither migration starts collection.
+2. **First activation** — The first API instance with the new defaults can accept eligible snapshots, errors and signup claims. Resume writes and error forwarding only on instances enforcing both the grant restriction and the error format.
+3. **Mixed versions** — Route scoped reads, both preference routes, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
+4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
+5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
+
+#### Relay traffic
+
+The authenticated `e/` route requires `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing that route in older tabs.
+The marker identifies Consoles that redact errors before sending them.
+
+The relay streams the body without inspecting its fields and strips the marker before forwarding. A client that falsely declares the format can still send arbitrary fields.
+
+While recording or reporting, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
 
 Forwarding rules:
 
@@ -1951,15 +2024,24 @@ The Console keeps the first eligible source in the current tab for up to 24 hour
 
 Use public campaign labels for `utm_source`, `ref`, `utm_medium`, `utm_campaign` and `utm_content`. Each label may contain 1–64 ASCII letters, digits, underscores or hyphens and must start with a letter or digit. For example, `spring_26` is valid.
 
-An identifier that fits the same format can also pass, so keep personal identifiers and secrets out of campaign links. For browser referrers, the Console keeps only the external hostname and skips login callbacks.
+The Console and API reject labels with BoxLite API key or tunnel token prefixes. Other identifiers can fit the same format, so keep personal identifiers and secrets out of campaign links. For browser referrers, the Console keeps only the external hostname and skips login callbacks.
 
-Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
+Signup attribution has its own switch. After a fresh organization read returns `signupEnabled: true`, the updated Console submits the pending source to `POST /analytics/signup-source`. Older Consoles wait for a combined grant.
 
-The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It marks the claim in the existing consent row and submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
+The API checks the account's preferences, creation window and creator-owned default organization.
+
+The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It inserts or updates a preference row atomically, preserving saved decisions, then submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
+
+Before sending, the API reads each subject from PostgreSQL without reusing cached or pending reads.
+This check respects committed withdrawals even when Redis invalidation fails.
+
+```text
+Withdrawal first    API saves refusal → dispatch reads refusal → drop signup event
+Authorization first Dispatch reads permission → send starts → API saves refusal → transfer can finish
+```
 
 Filter the API's info logs by `event.name = signup.attribution`. The `received` outcome lists the
-validated source and source type, plus medium and campaign when present. It is emitted before eligibility
-checks, so a receipt can be followed by a skip or no PostHog delivery.
+validated source and source type, plus medium and campaign when present. The API emits it after a successful claim and before delivery.
 
 The `skipped` outcome includes a `reason`, `sending` marks the HTTP request start, and `delivered`
 includes the observed PostHog 2xx `http_status`. Visibility in PostHog queries depends on subsequent ingestion.

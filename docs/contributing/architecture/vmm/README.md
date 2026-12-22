@@ -848,13 +848,15 @@ exercise the same restore paths under coverage.
 
 ### Where the engine plugs in (M2)
 
-- **Engine choice.** The `native-vmm` experimental token gates
-  `AdvancedBoxOptions.engine` (`src/boxlite/src/runtime/advanced_options.rs`),
-  which `init_box_variables` and `provision_box` persist as
-  `BoxConfig.engine_kind` (`src/boxlite/src/litebox/config.rs:44`);
-  `vmm_spawn.rs` reads it into the `InstanceSpec` and the `ShimController`.
-  `get_or_create` refuses a box on another engine, and the REST runtime and
-  untrusted imports reject the option like `nested_virtualization`.
+- **VMM choice.** `AdvancedBoxOptions.vmm` (`Option<VmmKind>` in
+  `src/boxlite/src/runtime/advanced_options.rs`, with serde alias `"engine"` for
+  legacy persisted records) selects `libkrun` (default) or `native` on the local
+  runtime across Rust, CLI (`--vmm`), and local SDKs. `init_box_variables` and
+  `provision_box` persist it as `BoxConfig.engine_kind`
+  (`src/boxlite/src/litebox/config.rs:44`), and `vmm_spawn.rs` reads it into
+  the `InstanceSpec` and `ShimController`. `get_or_create` refuses cross-VMM
+  reuse, `BoxInfo.vmm` reports the persisted VMM locally (`None` over REST), and
+  both `RestRuntime` and untrusted REST archive imports reject `advanced.vmm`.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
   a request it cannot serve fails `create` with `Unsupported` (no kernel, a
@@ -967,7 +969,7 @@ from the new VMM.
 | Kernel | libkrunfw: Linux 6.12 with 32 patches, loaded as a shared library | a pinned LTS kernel file with BoxLite's config: `Image` on arm64; `bzImage` or ELF `vmlinux` on x86_64; the native engine takes it from `advanced.kernel` until the runtime bundles it | M1 |
 | PID 1 | `init.krun`, which starts the agent as its child | `boxlite-guest` | M2 |
 | Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | the kernel mounts `/dev/vdb` (ext4) read-only, and the disk reports itself read-only | M2 |
-| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 root=/dev/vdb ro panic=-1 reboot=k init=/boxlite/bin/boxlite-guest`, then the agent's environment as quoted `"KEY=value"` parameters (an entry holding `"` is skipped), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
+| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock root=/dev/vdb rootfstype=ext4 ro init=/boxlite/bin/boxlite-guest`, then the agent's environment as quoted `"KEY=value"` parameters (an entry holding `"` is skipped), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
 | Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | unchanged | M2 |
 | virtio-fs | one device per share: `BoxLiteShared` (read-write) and one per volume | one device, with each share as an export under it | M2 (SHARED), M3 (volumes) |
 | vsock | guest CID 3; host `box.sock` to guest port 2695 for gRPC, guest to host port 2696 as the ready signal (`src/shared/src/constants.rs:20-26`) | unchanged | M2 |

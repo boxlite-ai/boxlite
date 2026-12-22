@@ -10,10 +10,11 @@ use crate::experimental::custom_kernel::KernelFormat;
 use crate::rootfs::guest::Strategy;
 use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::vmm::controller::mount_control::Registry;
+pub(crate) use crate::vmm::native_cmdline::{build_cmdline, needs_vsock_bridge};
 use crate::vmm::{
-    ControlMount, DiskFormat, InstanceSpec, MountRegistration, MountRequestId, RunContext,
-    VmControl, VmExitReason, VmInstance, VmStatus, Vmm, VmmConfig, VmmError, VmmInstance, VmmKind,
-    VmmResult, guest_args,
+    ControlMount, DiskFormat, InstanceSpec, MemoryStatus, MountRegistration, MountRequestId,
+    RunContext, VmControl, VmExitReason, VmInstance, VmStatus, Vmm, VmmConfig, VmmError,
+    VmmInstance, VmmKind, VmmResult,
     lifecycle::{VmRegistration, VmRun},
     registry::EngineFactoryRegistration,
 };
@@ -23,10 +24,6 @@ use boxlite_vmm::{
     DiskConfig, FsConfig, FsShareConfig, NetConfig, Vm, VmConfig, VmExit, VsockConfig,
 };
 use parking_lot::{Mutex, MutexGuard};
-
-/// The command line when the box brings no custom one: the virtio console, a
-/// reset on panic and on `reboot`, as the VMM's own boot tests use.
-const DEFAULT_CMDLINE: &str = "console=hvc0 panic=-1 reboot=k";
 
 /// The native engine. Stateless: everything lives in the instance.
 #[derive(Debug)]
@@ -128,6 +125,22 @@ impl VmControl for NativeControl {
             .map_err(Into::into)
     }
 
+    fn set_memory_target_mib(&self, added_mib: u32, timeout: Duration) -> VmmResult<()> {
+        self.vm
+            .set_memory_target_mib(added_mib, timeout)
+            .map_err(Into::into)
+    }
+
+    fn memory_status(&self, timeout: Duration) -> VmmResult<MemoryStatus> {
+        let (status, retained_empty_mib) = self.vm.memory_status_with_retained_mappings(timeout)?;
+        Ok(MemoryStatus {
+            requested_mib: status.requested_mib,
+            plugged_mib: status.plugged_mib,
+            mapped_mib: status.mapped_mib,
+            retained_empty_mib,
+        })
+    }
+
     fn register_mount(
         &self,
         request: MountRegistration,
@@ -185,19 +198,6 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
         requests.push("checkpoint restore");
     }
     requests
-}
-
-/// Whether `guest_args` still names a Unix socket for `--listen` or `--notify`,
-/// as a separate argument or inside a shell command string.
-pub(crate) fn needs_vsock_bridge(guest_args: &[String]) -> bool {
-    ["listen", "notify"].iter().any(|arg_name| {
-        let flag = format!("--{arg_name}");
-        let pattern = format!("--{arg_name} unix://");
-        guest_args
-            .windows(2)
-            .any(|pair| pair[0] == flag && pair[1].starts_with("unix://"))
-            || guest_args.iter().any(|arg| arg.contains(&pattern))
-    })
 }
 
 /// The VM the spec asks for: resources, disks in attach order, the staged
@@ -270,79 +270,8 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
             }
         }),
         virtio_console: true,
-        hotplug_mib: 0,
+        hotplug_mib: spec.hotplug_mib,
     })
-}
-
-/// Extracts environment variable keys already declared before `--` in a custom
-/// kernel command line, respecting double-quoted tokens containing spaces.
-fn custom_env_keys(custom: &str) -> std::collections::HashSet<&str> {
-    let mut keys = std::collections::HashSet::new();
-    let mut chars = custom.char_indices().peekable();
-    while let Some(&(start, ch)) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        let mut in_quotes = false;
-        let mut end = custom.len();
-        for (idx, c) in chars.by_ref() {
-            if c == '"' {
-                in_quotes = !in_quotes;
-            } else if c.is_whitespace() && !in_quotes {
-                end = idx;
-                break;
-            }
-        }
-        let token = &custom[start..end];
-        if token == "--" {
-            break;
-        }
-        let unquoted = token.strip_prefix('"').unwrap_or(token);
-        if let Some((key, _)) = unquoted.split_once('=').filter(|(k, _)| !k.is_empty()) {
-            keys.insert(key);
-        }
-    }
-    keys
-}
-
-/// The kernel command line: the custom or default base, the root disk, the
-/// agent as `init`, its environment as quoted `"KEY=value"` parameters, and
-/// its arguments after `--` with the Unix socket URIs rewritten to the guest's
-/// vsock ports.
-pub(crate) fn build_cmdline(spec: &InstanceSpec, custom: Option<&str>) -> String {
-    let overridden_keys = custom.map(custom_env_keys).unwrap_or_default();
-    let mut parts = vec![custom.unwrap_or(DEFAULT_CMDLINE).to_string()];
-    if let Strategy::Disk {
-        device_path: Some(device),
-        ..
-    } = &spec.guest_rootfs.strategy
-    {
-        parts.push(format!("root={device} rootfstype=ext4 ro"));
-    }
-    parts.push(format!("init={}", spec.guest_entrypoint.executable));
-    // Each entry is one quoted parameter, as libkrun writes it, so a space in
-    // a value cannot split off a kernel parameter such as `root=`. The kernel
-    // has no escape for `"`, so an entry holding one is dropped.
-    parts.extend(spec.guest_entrypoint.env.iter().filter_map(|(key, value)| {
-        if overridden_keys.contains(key.as_str()) {
-            return None;
-        }
-        if key.contains('"') || value.contains('"') {
-            tracing::warn!(
-                env_key = %key,
-                "Skipping env var: the kernel command line cannot quote '\"'"
-            );
-            return None;
-        }
-        Some(format!("\"{key}={value}\""))
-    }));
-    let args = guest_args::transform_guest_args(spec.guest_entrypoint.args.clone());
-    if !args.is_empty() {
-        parts.push("--".to_string());
-        parts.extend(args);
-    }
-    parts.join(" ")
 }
 
 pub(crate) fn map_vm_status(status: boxlite_vmm::VmStatus) -> VmStatus {

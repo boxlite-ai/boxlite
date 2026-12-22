@@ -20,8 +20,14 @@ use boxlite::{
 fn rest_runtime() -> BoxliteRuntime {
     let url = std::env::var("BOXLITE_REST_URL").unwrap_or_else(|_| "http://localhost:8080".into());
     let api_key = std::env::var("BOXLITE_API_KEY").unwrap_or_else(|_| "test-key".into());
-    BoxliteRuntime::rest(BoxliteRestOptions::new(&url).with_api_key(api_key))
-        .expect("failed to create REST runtime")
+    let path_prefix =
+        std::env::var("BOXLITE_REST_PATH_PREFIX").unwrap_or_else(|_| "default".into());
+    BoxliteRuntime::rest(
+        BoxliteRestOptions::new(&url)
+            .with_api_key(api_key)
+            .with_path_prefix(path_prefix),
+    )
+    .expect("failed to create REST runtime")
 }
 
 // ── Auth ────────────────────────────────────────────────────────────────
@@ -148,12 +154,15 @@ async fn test_rest_start_stop_box() {
     rt.remove(&id_str, true).await.ok();
 }
 
-// ── Command Execution & SSE Streaming ───────────────────────────────────
+// ── Command Execution & WebSocket Streaming ─────────────────────────────
 
 #[tokio::test]
 async fn test_rest_run_command_and_stream() {
     let rt = rest_runtime();
-    let opts = BoxOptions::default();
+    let opts = BoxOptions {
+        auto_delete: Some(0),
+        ..Default::default()
+    };
 
     let litebox = rt
         .create(opts, Some("test-cmd".into()))
@@ -263,20 +272,29 @@ async fn test_rest_snapshot_lifecycle() {
         .expect("snapshot create failed");
     assert_eq!(snapshot.name, "snap1");
 
+    let snapshot2 = litebox
+        .snapshots()
+        .create(Default::default(), "snap2")
+        .await
+        .expect("snapshot2 create failed");
+    assert_eq!(snapshot2.name, "snap2");
+
     let snapshots = litebox
         .snapshots()
         .list()
         .await
         .expect("snapshot list failed");
     assert!(snapshots.iter().any(|s| s.name == "snap1"));
+    assert!(snapshots.iter().any(|s| s.name == "snap2"));
 
     let got = litebox
         .snapshots()
-        .get("snap1")
+        .get("snap2")
         .await
         .expect("snapshot get failed");
     assert!(got.is_some(), "snapshot should exist");
 
+    // Restore snap1 so the live disk backs onto snap1 and snap2 has no dependents.
     litebox
         .snapshots()
         .restore("snap1")
@@ -284,13 +302,13 @@ async fn test_rest_snapshot_lifecycle() {
         .expect("snapshot restore failed");
     litebox
         .snapshots()
-        .remove("snap1")
+        .remove("snap2")
         .await
         .expect("snapshot remove failed");
 
     let after_remove = litebox
         .snapshots()
-        .get("snap1")
+        .get("snap2")
         .await
         .expect("snapshot get after remove failed");
     assert!(after_remove.is_none(), "snapshot should be removed");
@@ -299,7 +317,7 @@ async fn test_rest_snapshot_lifecycle() {
 }
 
 #[tokio::test]
-async fn test_rest_clone_from_snapshot() {
+async fn test_rest_clone_box() {
     let rt = rest_runtime();
     let opts = BoxOptions {
         auto_delete: Some(0),
@@ -314,11 +332,6 @@ async fn test_rest_clone_from_snapshot() {
 
     source.start().await.expect("start failed");
     source.stop().await.expect("stop failed");
-    source
-        .snapshots()
-        .create(Default::default(), "snap-clone")
-        .await
-        .expect("snapshot create failed");
 
     let clone_opts = CloneOptions::default();
     let cloned = source

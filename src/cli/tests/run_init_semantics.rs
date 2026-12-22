@@ -518,13 +518,14 @@ fn test_init_semantics_failed_init_build_reports_and_recovers() {
     let ctx = common::boxlite();
     ctx.cleanup_boxes(&["init-sem-badwd", "init-sem-goodwd"]);
 
-    // A workdir that cannot be entered fails libcontainer's init build inside
-    // the zygote; the box-start error is built from that build failure.
+    // A regular file cannot be entered as a working directory (`chdir` fails
+    // with `ENOTDIR`), so init setup fails inside the guest and surfaces as a
+    // container creation error.
     ctx.new_cmd()
         .args([
             "run",
             "--workdir",
-            "/nonexistent/deep",
+            "/etc/hosts",
             "--name",
             "init-sem-badwd",
             "alpine:latest",

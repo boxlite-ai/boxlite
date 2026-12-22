@@ -10,29 +10,36 @@ import {
 } from '@/lib/console-recording'
 import { useConfig } from './useConfig'
 
-const loadExtensions = () =>
-  Promise.all([import('posthog-js/dist/posthog-recorder'), import('posthog-js/dist/exception-autocapture')])
+const loadExtensions = (recording: boolean, reports: boolean) =>
+  Promise.all([
+    recording && import('posthog-js/dist/posthog-recorder'),
+    reports && import('posthog-js/dist/exception-autocapture'),
+  ])
 
-/** Records masked sessions and unhandled errors while `enabledFrom` reports a current grant. */
-export function useConsoleRecording(organizationId: string, enabledFrom: string | null | undefined) {
+/** Both decisions come from the same organization preference read. */
+export function useConsoleRecording(organizationId: string, recording: boolean, reports: boolean) {
   const posthog = usePostHog()
   const { apiUrl, posthog: settings } = useConfig()
   const token = useAuth().user?.access_token
   const latestToken = useRef(token)
-  latestToken.current = token
-  // When recording stops, posthog-js returns to the first-party proxy.
+  // When both features stop, posthog-js returns to the first-party proxy.
   const host = settings?.host && posthogProxy()
-  const active = !!(posthog && host && enabledFrom)
+  const active = (recording || reports) && !!token
+
+  useEffect(() => {
+    latestToken.current = token
+    if (posthog && token) refreshRecordingToken(posthog, token)
+  }, [posthog, token])
 
   useEffect(() => {
     if (!active || !posthog || !host) return
     let live = true
     let started = false
     const relay = `${apiUrl}/analytics/organizations/${encodeURIComponent(organizationId)}/posthog`
-    void loadExtensions()
+    void loadExtensions(recording, reports)
       .then(() => {
         if (!live || !latestToken.current) return
-        startConsoleRecording(posthog, relay, latestToken.current)
+        startConsoleRecording(posthog, relay, latestToken.current, { recording, reports })
         started = true
       })
       .catch(() => {})
@@ -40,9 +47,5 @@ export function useConsoleRecording(organizationId: string, enabledFrom: string 
       live = false
       if (started) stopConsoleRecording(posthog, host)
     }
-  }, [active, posthog, host, apiUrl, organizationId])
-
-  useEffect(() => {
-    if (posthog && token) refreshRecordingToken(posthog, token)
-  }, [posthog, token])
+  }, [active, recording, reports, posthog, host, apiUrl, organizationId])
 }

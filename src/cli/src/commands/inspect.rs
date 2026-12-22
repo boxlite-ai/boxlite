@@ -2,7 +2,7 @@
 
 use crate::cli::GlobalFlags;
 use crate::formatter::{self, GtmplWithJson, OutputFormat, value_from_serde_json};
-use boxlite::{BoxInfo, BoxStateInfo, NetworkInfo, NetworkMode};
+use boxlite::{BoxInfo, BoxStateInfo, NetworkInfo, NetworkMode, VmmKind};
 use clap::Args;
 use serde::Serialize;
 
@@ -47,6 +47,9 @@ struct InspectPresenter {
     cpus: f64,
     #[serde(rename = "Memory")]
     memory: u64,
+    /// Persisted VMM; `null` when a remote server does not report it.
+    #[serde(rename = "Vmm")]
+    vmm: Option<VmmKind>,
     /// Both directions of the network policy; `null` when the runtime does
     /// not know it, such as a REST server that predates the field.
     #[serde(rename = "Network")]
@@ -122,6 +125,7 @@ impl From<&BoxInfo> for InspectPresenter {
             },
             cpus: info.cpus,
             memory: info.memory_mib as u64 * 1024 * 1024,
+            vmm: info.vmm,
             network: info.network.as_ref().map(InspectNetworkPresenter::from),
         }
     }
@@ -294,6 +298,7 @@ mod tests {
             cpus: 1.0,
             memory_mib: 512,
             privileged: None,
+            vmm: None,
             network: None,
             labels: HashMap::new(),
             auto_stop: 0,
@@ -386,5 +391,19 @@ mod tests {
 
         let value = serde_json::to_value(InspectPresenter::from(&inspect_info(None))).unwrap();
         assert!(value["State"]["LastActivityAt"].is_null());
+    }
+
+    #[test]
+    fn inspect_exposes_vmm() {
+        for (vmm, expected) in [
+            (Some(VmmKind::Libkrun), serde_json::json!("libkrun")),
+            (Some(VmmKind::Native), serde_json::json!("native")),
+            (None, serde_json::Value::Null),
+        ] {
+            let mut info = inspect_info(None);
+            info.vmm = vmm;
+            let value = serde_json::to_value(InspectPresenter::from(&info)).unwrap();
+            assert_eq!(value["Vmm"], expected);
+        }
     }
 }

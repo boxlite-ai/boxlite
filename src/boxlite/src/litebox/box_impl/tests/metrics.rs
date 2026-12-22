@@ -92,6 +92,18 @@ impl Guest for MockMetricsGuest {
     ) -> Result<Response<boxlite_shared::SetOnlineCpusResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn memory_observation(
+        &self,
+        _: Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<Response<boxlite_shared::MemoryObservationResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn set_container_memory_limit(
+        &self,
+        _: Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+    ) -> Result<Response<boxlite_shared::SetContainerMemoryLimitResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn get_metrics(
         &self,
         _: Request<GetMetricsRequest>,

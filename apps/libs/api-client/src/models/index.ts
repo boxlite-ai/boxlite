@@ -112,6 +112,7 @@ export * from './runner-data-disk-ref';
 export * from './runner-full';
 export * from './runner-health-metrics';
 export * from './runner-healthcheck';
+export * from './runner-healthcheck-response';
 export * from './runner-memory-incident';
 export * from './runner-service-health';
 export * from './runner-state';

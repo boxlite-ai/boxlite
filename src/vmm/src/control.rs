@@ -178,7 +178,9 @@ impl VmControl {
 
     /// Sets the hotplug target above boot RAM, in MiB. Success means the
     /// effective target was published; the guest plugs or unplugs afterward.
-    /// An inactive device or full queue returns `WouldBlock`. A timeout
+    /// Returns `WouldBlock` immediately while the VM is `Paused`, while a
+    /// cold-restored VM is in `Created` or reserved-pause before resume, or
+    /// when the device is inactive or the control queue is full. A timeout
     /// does not cancel an admitted command.
     pub fn set_memory_target_mib(&self, added_mib: u32, timeout: Duration) -> io::Result<()> {
         self.memory()?
@@ -189,7 +191,23 @@ impl VmControl {
     }
 
     /// Reads hotplug capacity, target, and actual sizes from the active device.
+    /// Returns `WouldBlock` immediately while the VM is `Paused`, while a
+    /// cold-restored VM is in `Created` or reserved-pause before resume, or
+    /// when the device is inactive or the control queue is full.
     pub fn memory_status(&self, timeout: Duration) -> io::Result<MemoryStatus> {
+        self.memory_status_with_retained_mappings(timeout)
+            .map(|(status, _)| status)
+    }
+
+    /// Reads memory status and the MiB in empty slots still registered with KVM.
+    /// Both values are sampled in the same device control operation.
+    /// Returns `WouldBlock` immediately while the VM is `Paused`, while a
+    /// cold-restored VM is in `Created` or reserved-pause before resume, or
+    /// when the device is inactive or the control queue is full.
+    pub fn memory_status_with_retained_mappings(
+        &self,
+        timeout: Duration,
+    ) -> io::Result<(MemoryStatus, u32)> {
         self.memory()?.request(timeout, MemoryRequest::Status)
     }
 

@@ -572,6 +572,7 @@ impl BoxResponse {
             cpus: self.cpus,
             memory_mib: self.memory_mib,
             privileged: self.privileged,
+            vmm: None,
             // Local host bindings never travel over REST, so a published
             // policy arrives with `published_ports: None`; a server that
             // predates the field leaves the whole thing unknown.

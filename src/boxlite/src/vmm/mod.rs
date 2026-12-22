@@ -24,9 +24,12 @@ pub mod factory;
     not(any(
         test,
         feature = "krun",
-        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+        all(target_os = "linux", target_arch = "x86_64")
     )),
-    expect(dead_code, reason = "only the engines rewrite the guest arguments")
+    expect(
+        dead_code,
+        reason = "only the engines and native command-line budgeting rewrite the guest arguments"
+    )
 )]
 pub(crate) mod guest_args;
 pub(crate) mod guest_artifacts;
@@ -42,6 +45,11 @@ pub mod krun;
 pub(crate) mod lifecycle;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod native;
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+pub(crate) mod native_cmdline;
 pub mod registry;
 #[cfg(unix)]
 pub(crate) mod vmm_socket;
@@ -100,23 +108,52 @@ impl PreparedKernel {
 #[derive(
     Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(rename_all = "lowercase")]
 pub enum VmmKind {
     #[default]
+    #[serde(alias = "Libkrun")]
     Libkrun,
+    #[serde(alias = "Firecracker")]
     Firecracker,
-    /// BoxLite's own VMM (`boxlite-vmm`), behind the `native` feature and the
-    /// `native-vmm` experimental opt-in.
+    /// BoxLite's own VMM (`boxlite-vmm`), Linux x86_64.
+    #[serde(alias = "Native")]
     Native,
 }
 
 impl VmmKind {
-    /// Stable lowercase identifier for checkpoint metadata and diagnostics.
-    pub(crate) fn as_checkpoint_engine_id(self) -> &'static str {
+    /// Stable lowercase identifier for wire formats, metadata, and diagnostics.
+    pub const fn as_str(self) -> &'static str {
         match self {
             VmmKind::Libkrun => "libkrun",
             VmmKind::Firecracker => "firecracker",
             VmmKind::Native => "native",
         }
+    }
+
+    /// Parse a user-selectable VMM name (`"libkrun"` or `"native"`).
+    pub fn parse_selectable(value: &str) -> BoxliteResult<Self> {
+        match value {
+            "libkrun" => Ok(Self::Libkrun),
+            "native" => Ok(Self::Native),
+            _ => Err(BoxliteError::InvalidArgument(format!(
+                "invalid vmm {value:?}; expected \"libkrun\" or \"native\""
+            ))),
+        }
+    }
+
+    /// Verify that this VMM kind is user-selectable for box creation.
+    pub fn validate_selectable(self) -> BoxliteResult<()> {
+        match self {
+            Self::Libkrun | Self::Native => Ok(()),
+            Self::Firecracker => Err(BoxliteError::Unsupported(
+                "vmm \"firecracker\" is not supported; expected \"libkrun\" or \"native\"".into(),
+            )),
+        }
+    }
+
+    /// Stable lowercase identifier for checkpoint metadata and diagnostics.
+    pub(crate) fn as_checkpoint_engine_id(self) -> &'static str {
+        self.as_str()
     }
 
     /// Host checkpoint platform identifier when this engine supports full
@@ -158,6 +195,12 @@ impl VmmKind {
             )));
         }
         Ok(platform)
+    }
+}
+
+impl std::fmt::Display for VmmKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -351,10 +394,10 @@ pub struct Entrypoint {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) fn instance_spec() -> InstanceSpec {
+    pub(crate) fn instance_spec() -> InstanceSpec {
         let box_id = crate::BoxIDMint::mint().to_string();
         let home_dir = std::env::temp_dir().join(&box_id);
         InstanceSpec {
@@ -461,6 +504,70 @@ mod tests {
         let json = serde_json::to_string(&qcow2).unwrap();
         let deserialized: DiskFormat = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized, DiskFormat::Qcow2);
+    }
+
+    #[test]
+    fn test_vmm_kind_serde_lowercase_and_pascal_aliases() {
+        assert_eq!(
+            serde_json::to_string(&VmmKind::Libkrun).unwrap(),
+            "\"libkrun\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VmmKind::Native).unwrap(),
+            "\"native\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VmmKind::Firecracker).unwrap(),
+            "\"firecracker\""
+        );
+
+        assert_eq!(
+            serde_json::from_str::<VmmKind>("\"libkrun\"").unwrap(),
+            VmmKind::Libkrun
+        );
+        assert_eq!(
+            serde_json::from_str::<VmmKind>("\"native\"").unwrap(),
+            VmmKind::Native
+        );
+        assert_eq!(
+            serde_json::from_str::<VmmKind>("\"Libkrun\"").unwrap(),
+            VmmKind::Libkrun
+        );
+        assert_eq!(
+            serde_json::from_str::<VmmKind>("\"Native\"").unwrap(),
+            VmmKind::Native
+        );
+        assert_eq!(
+            serde_json::from_str::<VmmKind>("\"Firecracker\"").unwrap(),
+            VmmKind::Firecracker
+        );
+        assert_eq!(VmmKind::Libkrun.to_string(), "libkrun");
+        assert_eq!(VmmKind::Native.to_string(), "native");
+        assert_eq!(
+            VmmKind::parse_selectable("libkrun").unwrap(),
+            VmmKind::Libkrun
+        );
+        assert_eq!(
+            VmmKind::parse_selectable("native").unwrap(),
+            VmmKind::Native
+        );
+        for invalid in ["", "Native", "firecracker", "qemu"] {
+            let err = VmmKind::parse_selectable(invalid).unwrap_err();
+            assert!(
+                matches!(err, BoxliteError::InvalidArgument(_)),
+                "{invalid}: {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("expected \"libkrun\" or \"native\"")
+            );
+        }
+        assert!(VmmKind::Libkrun.validate_selectable().is_ok());
+        assert!(VmmKind::Native.validate_selectable().is_ok());
+        assert!(matches!(
+            VmmKind::Firecracker.validate_selectable(),
+            Err(BoxliteError::Unsupported(_))
+        ));
     }
 
     #[test]

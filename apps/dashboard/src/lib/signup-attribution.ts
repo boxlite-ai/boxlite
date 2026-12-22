@@ -98,7 +98,7 @@ export function captureSignupEntry() {
   }
 }
 
-// Bind a pending tab to its first authenticated account. Consume once, only after a saved grant.
+// Bind a pending tab to its first authenticated account until the organization decision arrives.
 export function takeSignupSource(subject: string, allowed: boolean | null | undefined): SignupSource | undefined {
   try {
     const entry = readEntry()
@@ -112,7 +112,9 @@ export function takeSignupSource(subject: string, allowed: boolean | null | unde
       return
     }
     clearSignupSource()
-    return entry.value
+    const { source, kind, enteredAt, medium, campaign, content } = entry.value
+    const label = (s?: string) => (typeof s === 'string' && campaignLabel.test(s) ? s : undefined)
+    return { source, kind, enteredAt, medium: label(medium), campaign: label(campaign), content: label(content) }
   } catch {
     clearSignupSource()
   }

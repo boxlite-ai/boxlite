@@ -24,11 +24,40 @@ import (
 	"unsafe"
 )
 
+// Vmm selects the VMM backend used to run a box.
+type Vmm string
+
+const (
+	// VmmLibkrun selects the default libkrun VMM backend.
+	VmmLibkrun Vmm = "libkrun"
+	// VmmNative selects the native BoxLite VMM backend.
+	VmmNative Vmm = "native"
+)
+
 // ContainerCapabilities is the requested Linux capability policy.
 // Capability names may be written with or without the CAP_ prefix.
 type ContainerCapabilities struct {
 	Add  []string
 	Drop []string
+}
+
+// SetVmm selects the VMM backend for subsequently created boxes.
+// An empty vmm ("") resets the selection to the runtime default (VmmLibkrun).
+// Invalid VMM names fail without modifying the previous selection.
+func (a *AdvancedBoxOptions) SetVmm(vmm Vmm) error {
+	if a == nil || a.handle == nil {
+		return fmt.Errorf("boxlite: advanced options handle is closed")
+	}
+	if strings.IndexByte(string(vmm), 0) >= 0 {
+		return &Error{Code: ErrInvalidArgument, Message: "vmm cannot contain NUL"}
+	}
+	cVmm := toCString(string(vmm))
+	defer C.free(unsafe.Pointer(cVmm))
+	var cerr C.CBoxliteError
+	if C.boxlite_advanced_options_set_vmm(a.handle, cVmm, &cerr) != C.Ok {
+		return freeError(&cerr)
+	}
+	return nil
 }
 
 // SetNestedVirtualization selects nesting when creating a box. The runtime

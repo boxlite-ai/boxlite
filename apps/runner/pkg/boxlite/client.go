@@ -8,6 +8,7 @@ package boxlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1079,8 +1080,36 @@ func (c *Client) ListImages(ctx context.Context) ([]boxlite.ImageInfo, error) {
 	return images.List(ctx)
 }
 
+// PullImage pulls ref into the local image cache and returns the digest of the
+// pulled build. Startup prewarm uses it; the runtime dedupes a ref it already
+// holds, so re-pulling a cached image is a cheap metadata check rather than a
+// re-download.
+// errRuntimeUnavailable is returned when the client has no runtime handle —
+// a zero-value or otherwise uninitialized Client — where a cgo call would
+// dereference the nil handle and crash the process.
+var errRuntimeUnavailable = errors.New("boxlite runtime is not available")
+
+func (c *Client) PullImage(ctx context.Context, ref string) (string, error) {
+	if c == nil || c.runtime == nil {
+		return "", errRuntimeUnavailable
+	}
+	images, err := c.runtime.Images()
+	if err != nil {
+		return "", err
+	}
+	defer images.Close()
+	result, err := images.Pull(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	return result.ConfigDigest, nil
+}
+
 // Ping checks if the BoxLite runtime is healthy.
 func (c *Client) Ping(ctx context.Context) error {
+	if c == nil || c.runtime == nil {
+		return errRuntimeUnavailable
+	}
 	_, err := c.runtime.Metrics(ctx)
 	return err
 }

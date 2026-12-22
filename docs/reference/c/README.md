@@ -128,6 +128,13 @@ int main() {
         boxlite_options_free(opts);
         return 1;
     }
+    if (boxlite_advanced_options_set_vmm(advanced, "libkrun", &error) != Ok) {
+        fprintf(stderr, "Invalid VMM: %s\n", error.message);
+        boxlite_error_free(&error);
+        boxlite_advanced_options_free(advanced);
+        boxlite_options_free(opts);
+        return 1;
+    }
     const char* cap_add[] = {"NET_ADMIN"};
     const char* cap_drop[] = {"NET_RAW"};
     if (boxlite_advanced_options_set_capabilities_add(advanced, cap_add, 1) != Ok ||
@@ -587,6 +594,13 @@ boxlite_options_set_memory(opts, 512);
 boxlite_options_set_network_enabled(opts);
 CAdvancedBoxOptions* advanced = NULL;
 if (boxlite_advanced_options_new(&advanced, &error) != Ok) {
+    boxlite_options_free(opts);
+    return 1;
+}
+if (boxlite_advanced_options_set_vmm(advanced, "libkrun", &error) != Ok) {
+    fprintf(stderr, "Invalid VMM: %s\n", error.message);
+    boxlite_error_free(&error);
+    boxlite_advanced_options_free(advanced);
     boxlite_options_free(opts);
     return 1;
 }
@@ -1187,6 +1201,11 @@ if (boxlite_list_info(runtime, on_box_list, &list_request, &error) == Ok) {
     boxlite_error_free(&error);
 }
 ```
+
+`info->vmm` is an owned lowercase C string (`"libkrun"` or `"native"`) for local
+boxes, or `NULL` over REST; it is freed with the rest of `CBoxInfo` by
+`boxlite_free_box_info()`. `boxlite_advanced_options_set_vmm()` is supported by
+the local runtime only.
 
 `info->network` is an owned `CNetworkInfo*` freed with the rest of `CBoxInfo`.
 It is `NULL` when network information is unavailable. Otherwise it contains a

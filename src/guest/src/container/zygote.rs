@@ -66,6 +66,7 @@ enum Request {
     Start(String),
     Status(String),
     Signal { id: String, force: bool },
+    SetMemoryMax { id: String, bytes: u64 },
     Remove(String),
 }
 
@@ -76,6 +77,7 @@ enum Response {
     Start(Result<(), BuildResult>),
     Status(Status),
     Signal(Result<(), String>),
+    SetMemoryMax(Result<(), String>),
     Remove(Result<(), String>),
 }
 
@@ -172,6 +174,23 @@ impl Zygote {
         }
     }
 
+    pub(super) fn set_memory_max(&self, id: &str, bytes: u64) -> BoxliteResult<()> {
+        match self
+            .exchange(
+                Request::SetMemoryMax {
+                    id: id.into(),
+                    bytes,
+                },
+                &[],
+                0,
+            )?
+            .0
+        {
+            Response::SetMemoryMax(result) => result.map_err(BoxliteError::Internal),
+            other => Err(protocol(other)),
+        }
+    }
+
     pub(super) fn remove(&self, id: &str) -> BoxliteResult<()> {
         match self.exchange(Request::Remove(id.into()), &[], 0)?.0 {
             Response::Remove(result) => result.map_err(BoxliteError::Internal),
@@ -254,6 +273,14 @@ fn serve(sock: OwnedFd, mut registry: RunnerRegistry) {
             Request::Status(id) => Response::Status(registry.status(&id)),
             Request::Signal { id, force } => {
                 Response::Signal(registry.signal(&id, force).map_err(|e| e.to_string()))
+            }
+            Request::SetMemoryMax { id, bytes } => {
+                Response::SetMemoryMax(registry.set_memory_max(&id, bytes).map_err(|error| {
+                    match error {
+                        super::runner::RunError::Failed(message) => message,
+                        super::runner::RunError::Rejected(rejection) => rejection.message,
+                    }
+                }))
             }
             Request::Remove(id) => {
                 Response::Remove(registry.remove(&id).map_err(|e| e.to_string()))

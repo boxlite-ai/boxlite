@@ -1013,7 +1013,7 @@ impl RuntimeImpl {
         // The engine is fixed at creation: a box on one VMM cannot serve a
         // request for another, so compare against the persisted kind. An
         // unset engine is the default one, as at creation.
-        let engine = requested.advanced.engine.unwrap_or_default();
+        let engine = requested.advanced.vmm.unwrap_or_default();
         if engine != actual.engine_kind {
             return Err(BoxliteError::Unsupported(format!(
                 "box '{box_name}' runs on the {:?} engine and cannot satisfy a request for the {engine:?} engine; use a different name or recreate the box",
@@ -2124,7 +2124,7 @@ impl RuntimeImpl {
             created_at: now,
             container,
             options: options.clone(),
-            engine_kind: options.advanced.engine.unwrap_or_default(),
+            engine_kind: options.advanced.vmm.unwrap_or_default(),
             box_home,
         };
 
@@ -2173,7 +2173,7 @@ impl RuntimeImpl {
             ))
         })?;
 
-        let engine_kind = options.advanced.engine.unwrap_or_default();
+        let engine_kind = options.advanced.vmm.unwrap_or_default();
         let mut config = BoxConfig {
             id: box_id.clone(),
             name,
@@ -4836,7 +4836,7 @@ mod tests {
         assert!(created);
 
         let mut native_advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
-        native_advanced.engine = Some(crate::vmm::VmmKind::Native);
+        native_advanced.vmm = Some(crate::vmm::VmmKind::Native);
         let result = runtime
             .get_or_create(
                 BoxOptions {

@@ -377,6 +377,10 @@ fn shares_network_and_the_agent_bridge_reach_the_vm_config() {
     assert_eq!(network.mac, [0x02, 0, 0, 0, 0, 1]);
     assert_eq!(network.path, PathBuf::from("/sockets/net.sock"));
     assert!(config.virtio_console);
+    assert_eq!(config.hotplug_mib, 0);
+
+    spec.hotplug_mib = 512;
+    assert_eq!(build_config(&spec).unwrap().hotplug_mib, 512);
 
     spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
         path: PathBuf::from("/sockets/net.sock"),
@@ -420,7 +424,8 @@ fn the_command_line_names_the_root_disk_the_agent_and_its_vsock_ports() {
 
     assert_eq!(
         build_cmdline(&spec, None),
-        "console=hvc0 panic=-1 reboot=k root=/dev/vdb rootfstype=ext4 ro \
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         root=/dev/vdb rootfstype=ext4 ro \
          init=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -451,7 +456,8 @@ fn each_environment_entry_stays_one_kernel_parameter() {
     assert!(!cmdline.contains("BAD="), "{cmdline}");
     assert_eq!(
         cmdline,
-        "console=hvc0 panic=-1 reboot=k root=/dev/vdb rootfstype=ext4 ro \
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         root=/dev/vdb rootfstype=ext4 ro \
          init=/boxlite/bin/boxlite-guest \"FOO=hello root=/dev/vda\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -520,6 +526,7 @@ fn the_vm_config_keeps_disk_ids_and_attach_order() {
 
     assert_eq!(config.vcpu_count, 1);
     assert_eq!(config.memory_mib, 256);
+    assert_eq!(config.hotplug_mib, 0);
     assert_eq!(config.kernel, kernel.path);
     assert_eq!(config.initramfs, kernel.initramfs);
     let disks: Vec<_> = config
@@ -552,6 +559,52 @@ fn the_vm_config_keeps_disk_ids_and_attach_order() {
         ]
     );
     assert!(config.cmdline.starts_with(CONSOLE_CMDLINE));
+}
+
+#[test]
+fn announced_cmdline_matches_build_config_slots_and_hotplug_prefix() {
+    use crate::vmm::native_cmdline::{HOTPLUG_CMDLINE, announced_cmdline, announced_cmdline_len};
+
+    let test_box = TestBox::new();
+    let kernel = test_box.stage_kernel(&fake_kernel(), None);
+    let mut spec = runtime_like_spec(&test_box, Some(kernel));
+    spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+        path: PathBuf::from("/sockets/net.sock"),
+        connection_type: crate::net::ConnectionType::UnixStream,
+        mac_address: [0x02, 0, 0, 0, 0, 1],
+    });
+
+    for (hotplug_mib, include_hotplug) in [(0, false), (512, true)] {
+        spec.hotplug_mib = hotplug_mib;
+        let config = build_config(&spec).unwrap();
+        let slot_count = config.disks.len()
+            + 1 // balloon
+            + usize::from(config.filesystem.is_some())
+            + usize::from(config.vsock.is_some())
+            + usize::from(config.network.is_some())
+            + usize::from(config.virtio_console)
+            + usize::from(config.hotplug_mib > 0);
+        let mmio_prefix = (0..slot_count)
+            .map(|index| {
+                let index = index as u32;
+                let base = 0xd000_0000_u64 + u64::from(index) * 0x1000;
+                let gsi = 5 + index + u32::from(5 + index >= 8);
+                format!("virtio_mmio.device=4K@{base:#x}:{gsi}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = if include_hotplug {
+            format!("{HOTPLUG_CMDLINE} {}", config.cmdline)
+        } else {
+            config.cmdline
+        };
+        let expected = format!("{mmio_prefix} {body}");
+        assert_eq!(announced_cmdline(&spec, include_hotplug), expected);
+        assert_eq!(
+            announced_cmdline_len(&spec, include_hotplug),
+            expected.len()
+        );
+    }
 }
 
 #[test]
@@ -879,4 +932,150 @@ async fn pauses_and_resumes_through_the_shim_control_socket() {
         "console:\n{}",
         test_box.console()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL, VMM_HOTPLUG_INIT and the native shim"]
+async fn changes_a_memory_target_through_the_shim_control_socket() {
+    use futures::FutureExt;
+
+    use crate::vmm::vmm_socket::{
+        ControlError, ControlOp, ControlReply, MemoryObservation, exchange,
+    };
+
+    let test_box = TestBox::new();
+    let kernel = fs::read(std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL")).unwrap();
+    let init =
+        fs::read(std::env::var_os("VMM_HOTPLUG_INIT").expect("set VMM_HOTPLUG_INIT")).unwrap();
+    let archive = m1_initramfs::newc_archive("init", &init);
+    let prepared = test_box.stage_kernel(&kernel, Some(&archive));
+    let mut spec = test_box.spec(Some(prepared));
+    spec.guest_entrypoint.args.push("--hotplug-test".into());
+    spec.memory_mib = Some(512);
+    spec.hotplug_mib = 1024;
+
+    let mut controller = ShimController::new(
+        find_binary("boxlite-shim").unwrap(),
+        VmmKind::Native,
+        test_box.box_id.clone(),
+        BoxOptions::default(),
+        test_box.layout.clone(),
+    )
+    .unwrap();
+    let mut handler = controller.start(&spec).await.unwrap();
+    let scenario = std::panic::AssertUnwindSafe(async {
+        let wait_for_marker = async |marker: &str| {
+            tokio::time::timeout(SHIM_TIMEOUT, async {
+                while !test_box.console().contains(marker) {
+                    assert!(handler.is_running(), "shim exited: {}", test_box.console());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing {marker}: {}", test_box.console()));
+        };
+        let path = test_box.layout.sockets().vmm_sock();
+        let request = async |target_mib| {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                exchange(
+                    &path,
+                    ControlOp::Memory { target_mib },
+                    None,
+                    Duration::from_secs(15),
+                )
+                .unwrap()
+            })
+            .await
+            .unwrap()
+        };
+
+        wait_for_marker("HOTPLUG_BASE").await;
+        assert!(matches!(
+            request(Some(1152)).await,
+            Err(ControlError::InvalidInput(_))
+        ));
+        assert_eq!(
+            request(None).await,
+            Ok(ControlReply::Memory(MemoryObservation {
+                requested_mib: 0,
+                plugged_mib: 0,
+                mapped_mib: 0,
+                retained_empty_mib: 0,
+            }))
+        );
+        assert_eq!(
+            request(Some(1024)).await,
+            Ok(ControlReply::MemoryTargetPublished)
+        );
+        wait_for_marker("HOTPLUG_USED").await;
+        assert_eq!(
+            request(None).await,
+            Ok(ControlReply::Memory(MemoryObservation {
+                requested_mib: 1024,
+                plugged_mib: 1024,
+                mapped_mib: 1024,
+                retained_empty_mib: 0,
+            }))
+        );
+        assert_eq!(
+            request(Some(256)).await,
+            Ok(ControlReply::MemoryTargetPublished)
+        );
+        wait_for_marker("HOTPLUG_GUEST_OK").await;
+        let shrunk = tokio::time::timeout(SHIM_TIMEOUT, async {
+            loop {
+                let reply = request(None).await;
+                let Ok(ControlReply::Memory(observed)) = reply else {
+                    panic!("missing shrink status: {reply:?}");
+                };
+                if observed.plugged_mib == 256 {
+                    break observed;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("guest unplugs memory to 256 MiB");
+        assert_eq!(shrunk.requested_mib, 256);
+        assert_eq!(shrunk.plugged_mib, 256);
+        assert_eq!(shrunk.retained_empty_mib, 0);
+        // The remaining blocks may occupy more than two slots.
+        assert!((256..=1024).contains(&shrunk.mapped_mib));
+        assert!(shrunk.mapped_mib.is_multiple_of(128));
+
+        assert_eq!(
+            request(Some(0)).await,
+            Ok(ControlReply::MemoryTargetPublished)
+        );
+        let released = tokio::time::timeout(SHIM_TIMEOUT, async {
+            loop {
+                let reply = request(None).await;
+                let Ok(ControlReply::Memory(observed)) = reply else {
+                    panic!("missing hotplug status: {reply:?}");
+                };
+                if observed.plugged_mib == 0 {
+                    break observed;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("guest unplugs the remaining memory");
+        assert_eq!(
+            released,
+            MemoryObservation {
+                requested_mib: 0,
+                plugged_mib: 0,
+                mapped_mib: 0,
+                retained_empty_mib: 0,
+            }
+        );
+    })
+    .catch_unwind()
+    .await;
+    handler.stop().unwrap();
+    if let Err(panic) = scenario {
+        std::panic::resume_unwind(panic);
+    }
 }

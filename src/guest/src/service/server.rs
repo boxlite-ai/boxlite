@@ -55,8 +55,8 @@ pub(crate) struct GuestServer {
     /// Serializes guest CPU writes even when their RPC has timed out.
     pub(super) cpu_resize: Arc<tokio::sync::Semaphore>,
 
-    /// The listener verifies that clock-sync requests come from the host.
-    pub(super) allow_clock_sync: bool,
+    /// The listener restricts the guest service to the host vsock peer.
+    pub(super) host_vsock: bool,
 
     /// Set when a host-driven Shutdown RPC is in progress. The reaper's
     /// init-exit action checks this to avoid powering the VM off underneath a
@@ -90,7 +90,7 @@ impl GuestServer {
             ssh_manager: Arc::new(crate::service::ssh::SshManager::default()),
             frozen_mounts: Mutex::new(Vec::new()),
             cpu_resize: Arc::new(tokio::sync::Semaphore::new(1)),
-            allow_clock_sync: false,
+            host_vsock: false,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_exits: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -135,7 +135,7 @@ impl GuestServer {
         debug!("Parsed transport from URI: {:?}", transport);
 
         // Only the vsock listener verifies the host CID before serving RPCs.
-        self.allow_clock_sync = matches!(&transport, BoxTransport::Vsock { .. });
+        self.host_vsock = matches!(&transport, BoxTransport::Vsock { .. });
 
         // Complete boot preparation before binding and notifying the host so
         // the current_thread runtime enters serve.await immediately after bind.

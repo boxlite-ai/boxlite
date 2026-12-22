@@ -557,7 +557,12 @@ paths:
         required: true
       responses:
         "200":
-          description: Healthcheck received
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerHealthcheckResponse"
+          description: "Healthcheck received, with the deployment context a startup\
+            \ may consume"
       security:
       - bearer: []
       - oauth2:
@@ -5196,6 +5201,24 @@ components:
           type: string
       required:
       - appVersion
+      type: object
+    RunnerHealthcheckResponse:
+      example:
+        curatedImageRefs:
+        - ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0
+      properties:
+        curatedImageRefs:
+          description: The OCI refs of the curated images this deployment currently
+            serves (env-overridable). A runner consumes this once for its startup
+            image prewarm — pulling the refs into its local cache before the first
+            boxes arrive; a curated rotation reaches an already-running runner only
+            after its next restart. Omitted (control planes predating the field) or
+            empty means nothing to prewarm.
+          example:
+          - ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0
+          items:
+            type: string
+          type: array
       type: object
     VolumeState:
       description: Volume state

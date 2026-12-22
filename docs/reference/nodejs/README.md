@@ -213,7 +213,7 @@ Configuration options for creating a box.
 | `network` | `NetworkSpec` | `{ mode: "enabled" }` | Structured network configuration |
 | `ports` | `JsPortSpec[]` | `[]` | Local TCP port mappings; omit `hostPort` for automatic allocation |
 | `secrets` | `Secret[]` | `[]` | Secrets rendered into configured headers of outbound HTTPS requests |
-| `advanced` | `AdvancedBoxOptions` | `{}` | Expert-only options, including `capabilities.add` and `capabilities.drop` |
+| `advanced` | `AdvancedBoxOptions` | `{}` | Expert-only options, including `vmm` (`BoxVmm`: `"libkrun" \| "native"`, local runtime only), `privileged`, and `capabilities` |
 | `autoDelete` | `number` | - | `0` keeps the box after stop; above `0`, a remote runtime deletes it that many seconds after stop and a local runtime at stop. Unset keeps the runtime's default: `autoRemove` locally, the server's policy on a remote runtime |
 | `autoRemove` | `boolean` | `false` | Deprecated: use `autoDelete`. Auto cleanup when stopped |
 | `detach` | `boolean` | `false` | Survive parent process exit |
@@ -224,6 +224,7 @@ Capability policy is intentionally nested with the other expert-only options:
 const options = {
   image: "alpine:latest",
   advanced: {
+    vmm: "libkrun" as const, // BoxVmm: "libkrun" | "native"
     capabilities: {
       add: ["NET_BIND_SERVICE"],
       drop: ["NET_RAW"],
@@ -380,6 +381,7 @@ Metadata about a box.
 | `image` | `string` | OCI image reference or rootfs path |
 | `cpus` | `number` | Allocated CPU count |
 | `memoryMib` | `number` | Allocated memory in MiB |
+| `vmm` | `string \| undefined` | VMM running this box (`"libkrun"` or `"native"`) locally, or `undefined` over REST |
 | `network` | `JsNetworkInfo \| null` | Current network configuration and resolved local publications |
 
 ```typescript

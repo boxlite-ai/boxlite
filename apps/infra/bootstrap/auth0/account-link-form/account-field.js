@@ -4,9 +4,8 @@
 // Auth0 Forms custom field for the account link Form: the address being
 // linked, greyed out and not editable, the way the login page shows an
 // identifier it will not let you change. It also dresses the page like the
-// login page, adding its font, logo and styles as page elements, which reach
-// every component on the page; the custom field's own CSS setting is not
-// documented to.
+// login page. Page elements share the login font, compact logo and styles
+// across the Form's components.
 function linkAccountField(context) {
   const input = document.createElement('input')
   input.type = 'email'
