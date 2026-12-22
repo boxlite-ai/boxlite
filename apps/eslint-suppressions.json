@@ -1339,11 +1339,6 @@
       "count": 1
     }
   },
-  "dashboard/src/hooks/useBoxes.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "dashboard/src/hooks/usePromptDraft.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1

@@ -116,6 +116,8 @@ const Boxes: React.FC = () => {
     isFetching: boxesFetching,
     refetch: refetchBoxes,
   } = useBoxes(queryKey, queryParams)
+  // A cached destination can be missing the Box restored by Back until the refetch settles.
+  const pageUnconfirmed = !boxesData || boxesDataIsPlaceholderData || boxesFetching || !!boxesDataError
   const hasBoxes = (boxesData?.items.length ?? 0) > 0 || (boxesData?.total ?? 0) > 0
 
   const updateBoxInCache = useCallback(
@@ -173,16 +175,15 @@ const Boxes: React.FC = () => {
     [queryClient],
   )
 
-  // An empty placeholder belongs to the previous request, not the destination page.
   useEffect(() => {
-    if (!boxesData || boxesDataIsPlaceholderData || boxesDataError || boxesFetching) return
+    if (pageUnconfirmed) return
     if (!boxesData.items.length && page > 1) {
       void setParams({ page: Math.max(1, Math.min(page - 1, boxesData.totalPages)) })
     }
     if (capacitySort && (page > 1 || boxesData.totalPages > 1 || boxesData.items.length !== boxesData.total)) {
       void setParams({ capacity: null, capacityOrder: null })
     }
-  }, [boxesData, boxesDataIsPlaceholderData, boxesDataError, boxesFetching, capacitySort, page, setParams])
+  }, [boxesData, pageUnconfirmed, capacitySort, page, setParams])
 
   // Ephemeral Box States
 
@@ -685,6 +686,7 @@ const Boxes: React.FC = () => {
           handleBulkStop={handleBulkStop}
           data={boxesData?.items ?? []}
           isPageFetching={!boxesData || boxesDataIsPlaceholderData}
+          isPageLocked={pageUnconfirmed}
           pageCount={boxesData?.totalPages ?? 0}
           totalItems={boxesData?.total ?? 0}
           handleRecover={handleRecover}

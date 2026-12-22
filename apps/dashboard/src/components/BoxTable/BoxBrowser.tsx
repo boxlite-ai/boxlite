@@ -18,7 +18,7 @@ type Tab = 'Overview' | 'Audit' | 'Terminal'
 
 /** Selection belongs to one organization. Only the initial desktop visit selects automatically. */
 export function BoxBrowser({ listFallback, onSelectionChange, ...props }: BrowserProps) {
-  const { data: rows, view, isPageFetching, capacitySort, selectedId } = props
+  const { data: rows, view, isPageLocked, capacitySort, selectedId } = props
   // The service only sorts identity, state and timestamps. Never sort a partial page by capacity.
   const complete = rows.length === props.totalItems && props.pageCount <= 1 && props.pagination.pageIndex === 0
   const data = useMemo(() => {
@@ -30,9 +30,9 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
   // Keep only the inspector on the last confirmed page during an unknown result.
   const [confirmed, setConfirmed] = useState<Box[]>([])
   useEffect(() => {
-    if (!isPageFetching) setConfirmed(data)
-  }, [data, isPageFetching])
-  const inspectorRows = isPageFetching ? confirmed : data
+    if (!isPageLocked) setConfirmed(data)
+  }, [data, isPageLocked])
+  const inspectorRows = isPageLocked ? confirmed : data
   const selection = selectedId ?? (window.innerWidth >= 665 ? inspectorRows[0]?.id : undefined)
   const index = inspectorRows.findIndex((box) => box.id === selection)
   const box = inspectorRows[index]
@@ -48,7 +48,7 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
   }
   function move(delta: number) {
     const next = data[index + delta]
-    if (!next || isPageFetching) return
+    if (!next || isPageLocked) return
     onSelectionChange(next.id)
   }
   function close() {
@@ -60,14 +60,14 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
     })
   }
   useEffect(() => {
-    if (isPageFetching) return
+    if (isPageLocked) return
     if (selectedId === undefined || (selectedId !== 'none' && !box)) {
       onSelectionChange(box?.id, true)
     }
     if (!box && confirmed.some((row) => row.id === selectedId) && document.activeElement === document.body) {
       root.current?.closest('main')?.querySelector<HTMLInputElement>('.box-tools input')?.focus({ preventScroll: true })
     }
-  }, [selectedId, box, confirmed, isPageFetching, onSelectionChange])
+  }, [selectedId, box, confirmed, isPageLocked, onSelectionChange])
   useEffect(() => {
     if (!box) setExpanded(false)
     if (detail.tab === 'Terminal' && (detail.id !== box?.id || box?.state !== 'started')) {
@@ -125,8 +125,8 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
           index={index}
           total={inspectorRows.length}
           expanded={expanded}
-          busy={!!(isPageFetching || props.boxIsLoading[box.id] || props.boxStateIsTransitioning[box.id])}
-          onMove={move}
+          busy={!!(isPageLocked || props.boxIsLoading[box.id] || props.boxStateIsTransitioning[box.id])}
+          onMove={isPageLocked ? undefined : move}
           onExpand={() => setExpanded(!expanded)}
           onClose={close}
           tab={tab}

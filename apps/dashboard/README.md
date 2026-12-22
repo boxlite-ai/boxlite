@@ -42,8 +42,12 @@ Clear both search and status to see new Boxes automatically on the first page wi
 The panel follows its Box through reordering.
 If a successful response omits the selected Box, the panel closes and lost keyboard focus returns to search.
 
-A failed list request shows **Retry** above the list and panel, even when the panel fills the screen.
-Retry keeps the current terminal open.
+Back waits for fresh results before clearing a selection missing from a cached page.
+While results are pending or a request has failed, the list and panel actions are disabled.
+The current terminal stays open.
+
+If loading the list or looking up an exact UUID fails, choose **Retry** above the list and panel.
+A missing UUID still shows any Boxes whose names start with the search text.
 
 | Data | Availability |
 | --- | --- |

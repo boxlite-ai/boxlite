@@ -5,6 +5,7 @@
  */
 
 import { QueryKey, useQuery } from '@tanstack/react-query'
+import { BoxliteError } from '@/api/errors'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { isTransitioning } from '@/lib/utils/box'
@@ -101,30 +102,23 @@ export function useBoxes(queryKey: QueryKey, params: BoxQueryParams) {
         sorting.direction,
       )
 
-      let paginatedData = listResponse.data
-
-      // TODO: this will be obsolete once we introduce the search API
-      if (filters.idOrName && isValidUUID(filters.idOrName) && page === 1) {
-        // Attempt to fetch box by ID if the search value is a valid UUID
-        try {
-          const box = (await boxApi.getBox(filters.idOrName, selectedOrganization.id)).data
-          const existsInPaginatedData = paginatedData.items.some((item) => item.id === box.id)
-
-          const matchesState = !filters.states?.length || filters.states.some((state) => state === box.state)
-          if (matchesState && !existsInPaginatedData) {
-            paginatedData = {
-              ...paginatedData,
-              // This is an exact UUID match, ignore sorting
-              items: [box, ...paginatedData.items],
-              total: paginatedData.total + 1,
-            }
-          }
-        } catch (error) {
-          // TODO: rethrow if not 4xx
-        }
+      const list = listResponse.data
+      const id = filters.idOrName
+      if (page !== 1 || !id || !isValidUUID(id) || list.items.some((item) => item.id === id.toLowerCase())) {
+        return list
       }
 
-      return paginatedData
+      // The list matches name prefixes. Only a 404 confirms the exact ID is absent.
+      try {
+        const { data: box } = await boxApi.getBox(id, selectedOrganization.id)
+        // The detail endpoint can also resolve a UUID-shaped name.
+        if (list.items.some((item) => item.id === box.id)) return list
+        if (filters.states?.length && !filters.states.some((state) => state === box.state)) return list
+        return { ...list, items: [box, ...list.items], total: list.total + 1 }
+      } catch (error) {
+        if (error instanceof BoxliteError && error.statusCode === 404) return list
+        throw error
+      }
     },
     // Keep the list mounted during a filter change, but never carry rows across organizations.
     placeholderData: (previous, query) => (query?.queryKey[1] === selectedOrganization?.id ? previous : undefined),

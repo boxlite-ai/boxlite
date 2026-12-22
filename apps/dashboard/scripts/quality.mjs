@@ -322,6 +322,7 @@ async function checkView(browser, width, theme) {
     await page.waitForURL((url) => url.searchParams.get('box') === 'mock-fleet-1')
     await page.reload()
     await panel.getByRole('heading', { name: 'worker-1' }).waitFor()
+    assert.equal(await terminal.count(), 0, name + ' reload must open the overview without a shell')
     assert.equal(await search.inputValue(), 'work')
     assert.equal(await page.locator('.boxes-table tbody tr').count(), 4)
     await panel.getByRole('button', { name: 'Next Box' }).click()

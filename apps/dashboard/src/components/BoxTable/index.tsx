@@ -74,6 +74,7 @@ export function BoxTable({
   boxIsLoading,
   boxStateIsTransitioning,
   isPageFetching = false,
+  isPageLocked = isPageFetching,
   handleStart,
   handleStop,
   handleDelete,
@@ -100,7 +101,6 @@ export function BoxTable({
   const hasFilter = Boolean(filters.idOrName || filters.states?.length)
   const pageIndex = pagination.pageIndex
   const pageSize = pagination.pageSize
-  const isPagingLocked = isPageFetching
   const shownFirstItem = totalItems === 0 || data.length === 0 ? 0 : Math.min(pageIndex * pageSize + 1, totalItems)
   const shownLastItem =
     totalItems === 0 || data.length === 0 ? 0 : Math.min(pageIndex * pageSize + data.length, totalItems)
@@ -187,7 +187,7 @@ export function BoxTable({
           </AsciiButton>
         )}
         {(canStop || canCheckpoint || deletePermitted) && (
-          <DropdownMenu>
+          <DropdownMenu key={isPageLocked ? 'locked' : 'ready'}>
             <DropdownMenuTrigger asChild>
               <AsciiButton
                 variant="quiet"
@@ -258,12 +258,7 @@ export function BoxTable({
     generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
   return (
     <div className="box-collection">
-      <div
-        className="box-scroll"
-        inert={isPageFetching || undefined}
-        hidden={view !== 'list'}
-        aria-busy={isPageFetching}
-      >
+      <div className="box-scroll" inert={isPageLocked || undefined} hidden={view !== 'list'} aria-busy={isPageFetching}>
         {!data.length ? (
           emptyState
         ) : (
@@ -341,7 +336,7 @@ export function BoxTable({
         )}
       </div>
       <div
-        inert={isPageFetching || undefined}
+        inert={isPageLocked || undefined}
         hidden={view !== 'cards'}
         className="box-scroll box-grid"
         role="region"
@@ -398,7 +393,7 @@ export function BoxTable({
           pageSize={pageSize}
           pageCount={pageCount}
           totalItems={totalItems}
-          isPagingLocked={isPagingLocked}
+          isPagingLocked={isPageLocked}
           isPageFetching={isPageFetching}
           itemRangeLabel={itemRangeLabel}
           onPaginationChange={onPaginationChange}

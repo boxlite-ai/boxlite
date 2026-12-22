@@ -46,7 +46,7 @@ interface InspectorProps extends Pick<BoxTableProps, 'handleStart' | 'handleStop
   setTab: (tab: Tab) => void
   busy: boolean
   expanded: boolean
-  onMove: (delta: number) => void
+  onMove?: (delta: number) => void
   onExpand: () => void
   onClose: () => void
 }
@@ -177,8 +177,8 @@ export function BoxInspector({
           type="button"
           aria-label="Previous Box"
           title="Previous Box"
-          disabled={index === 0}
-          onClick={() => onMove(-1)}
+          disabled={!onMove || index === 0}
+          onClick={() => onMove?.(-1)}
         >
           <ChevronUp />
         </button>
@@ -186,8 +186,8 @@ export function BoxInspector({
           type="button"
           aria-label="Next Box"
           title="Next Box"
-          disabled={index + 1 === total}
-          onClick={() => onMove(1)}
+          disabled={!onMove || index + 1 === total}
+          onClick={() => onMove?.(1)}
         >
           <ChevronDown />
         </button>
