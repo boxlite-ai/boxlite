@@ -1,0 +1,50 @@
+name: CodeRabbit admission
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, stacked]
+  merge_group:
+    branches: [main]
+    types: [checks_requested]
+
+permissions:
+  checks: read
+
+jobs:
+  review:
+    # GitHub needs the same named job on the queue SHA. Skipping the job
+    # reports that name without allocating a runner or waiting for another review.
+    name: CodeRabbit (PR)
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - name: Check the CodeRabbit App result on the PR head
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const sha = context.payload.pull_request.head.sha
+            if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('Invalid PR head SHA')
+            const query = { ...context.repo, ref: sha, app_id: 347564, check_name: 'CodeRabbit', filter: 'latest' }
+
+            // A review may start after this job. Include unfinished runs in every lookup.
+            const maxReads = 41
+            console.log(`Waiting for CodeRabbit on PR head ${sha}`)
+            for (let read = 1; read <= maxReads; read++) {
+              const { data } = await github.rest.checks.listForRef(query)
+              if (data.total_count !== data.check_runs.length || data.total_count > 1) {
+                throw new Error(`Ambiguous CodeRabbit results for ${sha}`)
+              }
+              const [run] = data.check_runs
+              if (run && (run.app?.id !== query.app_id || run.name !== query.check_name || run.head_sha !== sha)) {
+                throw new Error(`Unexpected CodeRabbit check identity for ${sha}`)
+              }
+              if (run?.status === 'completed') {
+                console.log(`CodeRabbit run ${run.id} concluded ${run.conclusion}`)
+                if (['success', 'neutral', 'skipped'].includes(run.conclusion)) return
+                throw new Error(`CodeRabbit concluded ${run.conclusion} for ${sha}`)
+              }
+              if (read < maxReads) await new Promise(resolve => setTimeout(resolve, 30_000))
+            }
+            throw new Error(`Timed out waiting for CodeRabbit on ${sha}. Re-run this job once the review finishes.`)

@@ -25,7 +25,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
-| GitHub-hosted Ubuntu | API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
+| GitHub-hosted Ubuntu | CodeRabbit admission, API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 In `mbuild-release`, release planning, E2E waiver reviews and failure reporting use `boxlite`. The two draft transfer jobs each use `boxlite-2vcpu-4gbmem-30gbdisk`.
 Runtime, wheel and Node builds and Runtime packaging always load the shared platform matrix on `boxlite`, including scheduled Runtime builds.
@@ -109,6 +109,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language and for the `apps/` workspace, plus the installer smoke test. `Lint (conclusion)` is the required check |
 | `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
+| [`coderabbit.yml`](coderabbit.yml) | PR, merge_group | — | Checks the CodeRabbit App result on ready PR heads. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
 | `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
@@ -170,7 +171,7 @@ superseded lint, test and client-drift runs. Release and deployment jobs keep
 their existing sequencing.
 
 Joining a [native GitHub stack](https://docs.github.com/en/pull-requests/tutorials/roll-out-stacked-prs#5-update-your-programmatic-tooling)
-emits `pull_request.stacked`, which starts Test with the existing suite and draft filters.
+emits `pull_request.stacked`, which starts Test and CodeRabbit admission with their draft filters.
 GitHub evaluates native stack PRs against the stack's trunk, so `branches: [main]`
 covers upper layers when the trunk is `main`; every layer needs `Test (conclusion)`.
 Adding the trigger does not retroactively start missing runs for PRs already in a stack.
@@ -219,6 +220,32 @@ On ready PRs and main pushes, Python runs all four supported versions on Linux x
 and bypass change filters. Combined Rust and CLI coverage includes non-VM integration tests and Linux guest tests. Linux CI also runs the volume REST lifecycle
 against a real `boxlite serve` process. Codecov requires 90% coverage of changed lines
 and reports total coverage.
+
+### CodeRabbit admission
+
+GitHub [shares required checks between PRs and merge groups](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#configuring-continuous-integration-ci-workflows-for-merge-queues).
+The [CodeRabbit App](https://docs.coderabbit.ai/pr-reviews/status-check#github) reviews the PR head.
+Its separate queue report can be missing even after the PR check passes.
+
+```text
+Ready PR    ──▶ CodeRabbit (PR) ──▶ read the App result for the PR head SHA
+Merge group ──▶ CodeRabbit (PR) ──▶ skipped, no runner or API request
+```
+
+The read-only job checks the latest `CodeRabbit` run from App `347564` every 30 seconds,
+up to 41 reads with a 22-minute job timeout. Only `success`, `neutral` and `skipped` pass.
+An API error, ambiguous result, failed review or timeout blocks admission when the job is required.
+
+Each push gets a fresh check. If CodeRabbit finishes after a timeout or you request another review
+on the same SHA, rerun `CodeRabbit (PR)` after the review completes.
+The job records the result it observed and does not track later changes to that SHA.
+
+**Ruleset rollout.** Merging the workflow leaves the [main ruleset](https://github.com/boxlite-ai/boxlite/rules/11274315) unchanged.
+Verify a ready PR result and a named queue skip, and check that open PR heads have the new job.
+Require `CodeRabbit (PR)` from GitHub Actions before removing the direct `CodeRabbit` requirement.
+
+Keep the App installed for PR reviews. To roll back, restore the direct App requirement first,
+then remove the Actions requirement.
 
 ### CI sampling in the merge queue
 
