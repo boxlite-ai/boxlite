@@ -65,6 +65,9 @@ At 320px, it checks both Audit views, Applet details, provider sign-in, billing 
 Check the public frame before access, then verify the selected tabs, keyboard scrolling and action names against the rendered page.
 [Dashboard Tests](../../.github/workflows/README.md#dashboard-browser-checks) also enforces Lighthouse budgets.
 
+The Linux runner provides 64 MiB of shared memory at `/dev/shm`.
+Lighthouse launches Chrome with `--disable-dev-shm-usage` to use temporary files for shared memory on Linux.
+
 Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
 
 These lab checks use a returning mock user. They cannot establish live authentication, API latency or complete accessibility.

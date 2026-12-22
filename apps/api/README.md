@@ -1935,6 +1935,10 @@ The proxy needs no credentials. Browsers whose account saved "off" opt out befor
 Both this proxy and the recordings relay forward `v=4` for typed flag values and `v=2` for older clients.
 They discard unknown flag versions.
 
+Before deploying the Console, verify that every serving API forwards both versions on `/ingest/flags/` and `/api/analytics/organizations/<id>/posthog/flags/`.
+Rolling back the Console leaves the loaded SDK running in open tabs.
+Keep both flag routes on APIs that forward v4 until those tabs reload the reverted Console or close.
+
 It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation. It returns PostHog's status and `Retry-After`, so posthog-js backs off when rate-limited.
 
 ### Console recordings relay
@@ -2007,6 +2011,8 @@ Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy 
 3. **Mixed versions** — Route scoped reads, both preference routes, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
 4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
 5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
+
+During rollback, keep [both flag routes](#first-party-posthog-proxy) compatible with open Console tabs.
 
 #### Relay traffic
 
