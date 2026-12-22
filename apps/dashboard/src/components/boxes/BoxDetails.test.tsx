@@ -383,6 +383,9 @@ describe('BoxDetails overview', () => {
     await renderBoxDetails()
 
     const text = document.body.textContent ?? ''
+    const links = document.querySelectorAll('[aria-label="Box volumes"] a[href="/dashboard/volumes"]')
+    expect(links).toHaveLength(1)
+    expect(links[0].textContent).toBe('All volumes')
     expect(text).toContain('subtitle-models')
     expect(text).toContain('/models')
     // Unresolvable handle degrades to the handle itself, not a blank label.

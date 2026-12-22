@@ -51,7 +51,7 @@ import { DatabaseTab } from './tabs/DatabaseTab'
 import { AuthTab } from './tabs/AuthTab'
 import { DeploymentsTab } from './tabs/DeploymentsTab'
 import { DomainsTab } from './tabs/DomainsTab'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { LogsTab } from './tabs/LogsTab'
 import { OverviewTab } from './tabs/OverviewTab'
 import { VariablesTab } from './tabs/VariablesTab'
@@ -59,7 +59,6 @@ import { VolumesTab } from './tabs/VolumesTab'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { useQueryClient } from '@tanstack/react-query'
 
-// Each tab carries the console's pixel glyph for what it holds, so the strip can be scanned by shape.
 const TABS: { id: AppTab; label: string; icon: LucideIcon }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'deployments', label: 'Deployments', icon: CloudUpload },
@@ -74,6 +73,25 @@ const TABS: { id: AppTab; label: string; icon: LucideIcon }[] = [
 
 function isTab(value: string | null): value is AppTab {
   return TABS.some((tab) => tab.id === value)
+}
+
+/** Keep the selected tab in view on deep links and when the sidebar changes the available width. */
+function revealActiveTab(tab: HTMLButtonElement | null) {
+  const list = tab?.parentElement
+  if (!tab || !list) return
+  const reveal = () => {
+    const bounds = tab.getBoundingClientRect()
+    const viewport = list.getBoundingClientRect()
+    if (bounds.left < viewport.left || bounds.right > viewport.right) {
+      list.scrollLeft += bounds.left - viewport.left - (viewport.width - bounds.width) / 2
+    }
+  }
+  reveal()
+  if (typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(reveal)
+  observer.observe(list)
+  observer.observe(tab)
+  return () => observer.disconnect()
 }
 
 function AppDetails() {
@@ -259,7 +277,7 @@ function AppDetails() {
           Applet
         </button>
         <span className="text-border">/</span>
-        <span className="text-foreground">{app?.name ?? appId}</span>
+        <span className="truncate text-foreground">{app?.name ?? appId}</span>
       </div>
 
       {isNotFound ? (
@@ -327,12 +345,13 @@ function AppDetails() {
           />
 
           {/* Content tabs share the Console underline navigation. */}
-          <Tabs value={tab} onValueChange={(next) => goTo(next as AppTab)} className="gap-0">
+          <Tabs value={tab} onValueChange={(next) => goTo(next as AppTab)} className="min-w-0 gap-4">
             <TabsList variant="underline" className="max-w-full overflow-x-auto overflow-y-hidden">
               {TABS.map((candidate) => (
                 <TabsTrigger
                   key={candidate.id}
                   value={candidate.id}
+                  ref={candidate.id === tab ? revealActiveTab : undefined}
                   className="font-sans"
                   // The tab already open goes back to its top level (from a deployment, to the list).
                   onClick={() => candidate.id === tab && goTo(tab)}
@@ -342,56 +361,63 @@ function AppDetails() {
                 </TabsTrigger>
               ))}
             </TabsList>
+
+            <TabsContent value="overview" className="min-w-0">
+              <OverviewTab
+                app={app}
+                onGoTo={goTo}
+                onRollback={rollback}
+                onOpenDeployment={(n) => goTo('deployments', undefined, { deployment: String(n) })}
+                onSwitchEnv={switchEnv}
+              />
+            </TabsContent>
+            <TabsContent value="deployments" className="min-w-0">
+              <DeploymentsTab
+                app={app}
+                section={sectionParam}
+                onSection={(next) => goTo('deployments', next === 'history' ? undefined : next)}
+                restarting={restarting}
+                onRestartService={restartService}
+                onRollback={rollback}
+                rollingBack={rollingBack}
+                selected={Number(searchParams.get('deployment')) || null}
+                onSelect={(n) => goTo('deployments', undefined, n ? { deployment: String(n) } : {})}
+                onOpenLogs={(n) => goTo('logs', 'runtime', { deployment: String(n) })}
+              />
+            </TabsContent>
+            <TabsContent value="logs" className="min-w-0">
+              <LogsTab
+                app={app}
+                section={section}
+                source={searchParams.get('source') ?? undefined}
+                deployment={Number(searchParams.get('deployment')) || null}
+                onSection={(next) => goTo('logs', next)}
+                onDeployment={(n) => goTo('logs', 'runtime', n ? { deployment: String(n) } : {})}
+                onOpenDeployment={(n) => goTo('deployments', undefined, { deployment: String(n) })}
+                onGoTo={goTo}
+              />
+            </TabsContent>
+            <TabsContent value="auth" className="min-w-0">
+              <AuthTab app={app} />
+            </TabsContent>
+            <TabsContent value="database" className="min-w-0">
+              <DatabaseTab
+                app={app}
+                section={section}
+                onSection={(next) => goTo('database', next)}
+                onOpenDeployment={(n) => goTo('deployments', undefined, { deployment: String(n) })}
+              />
+            </TabsContent>
+            <TabsContent value="domains" className="min-w-0">
+              <DomainsTab app={app} />
+            </TabsContent>
+            <TabsContent value="volumes" className="min-w-0">
+              <VolumesTab app={app} />
+            </TabsContent>
+            <TabsContent value="variables" className="min-w-0">
+              <VariablesTab app={app} />
+            </TabsContent>
           </Tabs>
-
-          {tab === 'overview' && (
-            <OverviewTab
-              app={app}
-              onGoTo={goTo}
-              onRollback={rollback}
-              onOpenDeployment={(n) => goTo('deployments', undefined, { deployment: String(n) })}
-              onSwitchEnv={switchEnv}
-            />
-          )}
-          {tab === 'deployments' && (
-            <DeploymentsTab
-              app={app}
-              section={sectionParam}
-              onSection={(next) => goTo('deployments', next === 'history' ? undefined : next)}
-              restarting={restarting}
-              onRestartService={restartService}
-              onRollback={rollback}
-              rollingBack={rollingBack}
-              selected={Number(searchParams.get('deployment')) || null}
-              onSelect={(n) => goTo('deployments', undefined, n ? { deployment: String(n) } : {})}
-              onOpenLogs={(n) => goTo('logs', 'runtime', { deployment: String(n) })}
-            />
-          )}
-          {tab === 'logs' && (
-            <LogsTab
-              app={app}
-              section={section}
-              source={searchParams.get('source') ?? undefined}
-              deployment={Number(searchParams.get('deployment')) || null}
-              onSection={(next) => goTo('logs', next)}
-              onDeployment={(n) => goTo('logs', 'runtime', n ? { deployment: String(n) } : {})}
-              onOpenDeployment={(n) => goTo('deployments', undefined, { deployment: String(n) })}
-              onGoTo={goTo}
-            />
-          )}
-          {tab === 'auth' && <AuthTab app={app} />}
-          {tab === 'database' && (
-            <DatabaseTab
-              app={app}
-              section={section}
-              onSection={(next) => goTo('database', next)}
-              onOpenDeployment={(n) => goTo('deployments', undefined, { deployment: String(n) })}
-            />
-          )}
-          {tab === 'domains' && <DomainsTab app={app} />}
-          {tab === 'volumes' && <VolumesTab app={app} />}
-          {tab === 'variables' && <VariablesTab app={app} />}
-
           {confirmElement}
         </>
       )}
@@ -451,7 +477,7 @@ function Header({
         {failedNewer && !app.deploying && <Tag tone="bad">{failedNewer.id} failed</Tag>}
       </div>
 
-      <div className="ml-auto flex items-center gap-2">
+      <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
         <AccessMenu app={app} busy={busy} onPublish={onPublish} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -534,11 +560,12 @@ function AccessMenu({
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button type="button" variant="outline" disabled={busy || !canWrite}>
-          Access: <span className="text-foreground">{capitalize(VISIBILITY_LABEL[app.visibility])}</span>
+          <span className="max-sm:sr-only">Access:</span>{' '}
+          <span className="text-foreground">{capitalize(VISIBILITY_LABEL[app.visibility])}</span>
           <ChevronDown className="size-3.5" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-[20rem] font-sans">
+      <DropdownMenuContent align="end" className="w-[min(20rem,calc(100vw_-_1rem))] font-sans">
         <div className="px-2 py-1.5 text-meta text-muted-foreground">
           Who can open {app.environment}
           {app.accessSource === 'online' ? ' · set here' : ' · as your agent set it'}

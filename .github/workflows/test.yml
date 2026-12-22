@@ -1346,6 +1346,21 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
+      - name: Install Chromium for the dashboard
+        run: yarn playwright-core install --with-deps --no-shell chromium
+      - name: Check the rendered dashboard and Lighthouse budgets
+        working-directory: .
+        timeout-minutes: 15
+        run: make test:apps:dashboard:quality
+      - name: Save dashboard quality reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-quality
+          path: target/dashboard-quality/
+          retention-days: 7
+          if-no-files-found: warn
+
   plugins:
     name: Plugin package coverage
     needs: changes

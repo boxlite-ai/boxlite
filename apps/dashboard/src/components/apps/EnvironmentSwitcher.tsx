@@ -52,7 +52,7 @@ export function EnvironmentSwitcher({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button type="button" variant="outline" aria-label="Switch environment">
+          <Button type="button" variant="outline" aria-label={`Switch environment, current ${current}`}>
             <GitBranch className="size-3.5 shrink-0" />
             {current}
             <ChevronDown className="size-4" />

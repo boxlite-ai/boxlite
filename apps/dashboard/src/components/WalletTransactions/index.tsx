@@ -10,7 +10,7 @@ import type { WalletTransaction } from '@/billing-api'
 import type { WalletTransactionsTableProps } from './types'
 import { walletTransactionLabel } from './columns'
 
-const ROW = 'grid grid-cols-[100px_110px_1fr_90px_80px] items-center gap-x-4'
+const ROW = 'grid min-w-[620px] grid-cols-[100px_110px_1fr_90px_80px] items-center gap-x-4'
 
 // Keyed loosely on purpose: `status` is a hand-copied union, so a value
 // Commerce adds later arrives here before this map knows the key.
@@ -80,7 +80,12 @@ export function WalletTransactionsTable({ data, loading }: WalletTransactionsTab
     // page holds 25 rows, and an unbounded one pushes whatever follows it off
     // the screen. Header inside the scroller and stuck to its top, so it cannot
     // drift out of alignment by the scrollbar's width.
-    <div className="scrollbar-elevated max-h-[420px] overflow-y-auto">
+    <div
+      role="region"
+      aria-label="Credit activity"
+      tabIndex={0}
+      className="scrollbar-elevated max-h-[420px] overflow-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    >
       <div className={`${ROW} sticky top-0 z-10 resource-list-head bg-background`}>
         <span data-transaction-header>Date</span>
         <span data-transaction-header>Type</span>

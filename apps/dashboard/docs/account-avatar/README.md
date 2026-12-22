@@ -1,9 +1,8 @@
 # Account avatar fallback
 
-The global profile menu renders `AccountAvatar` inside its existing fixed 23px
-brand-colored container. Name initials, then email initials, provide the fallback;
-an identity without either uses the shared `UserRound` icon. Whitespace-only values
-are treated as missing.
+The global profile menu renders `AccountAvatar` in a 28px circle.
+The fallback uses name initials, then email initials, then the shared `UserRound` icon.
+Whitespace-only values count as missing.
 
 ## Loading and identity
 
@@ -12,7 +11,7 @@ and retains the fallback, without retrying on unrelated renders. The menu keeps
 working while the image loads or fails. Avatar content is decorative; the menu
 button supplies its accessible name.
 
-Sidebar keys the avatar by OIDC issuer, subject and normalized picture URL.
+`ConsoleNavigation` keys the avatar by OIDC issuer, subject and normalized picture URL.
 Changing any of these mounts fresh state, including when another account uses the
 same picture URL. Events from an old image cannot update the new avatar.
 
@@ -21,6 +20,10 @@ An error-only handler would leave the loading state unprotected; a new avatar
 dependency adds no necessary capability for this single entry point.
 
 ## Verification
+
+Run `make test:apps:dashboard FILTER=avatar` to check fallback and identity changes in the profile menu.
+
+### Original regression evidence
 
 - Before production edits, `make test:apps:dashboard FILTER=avatar` ran against
   the original Sidebar: seven regression cases failed on the missing loading

@@ -96,13 +96,14 @@ keeps absolute screen-reader labels inside its clipping boundary, so the page
 ends after the documentation link even when the table scrolls internally.
 Keep the hidden caption and unspecified-value text; removing them loses semantics.
 
-With the mock catalogue and expanded sidebar, use CSS viewports 1450×643,
+Check both themes with the mock catalogue at CSS viewports 1450×643,
 1160×514 and 966×429 (100%, 125% and 150% equivalents for that initial viewport).
-At 1160×514, scroll outside the table to the page end: the documentation link must
-remain visible rather than scrolling into an empty screen. Focus the table and
-use arrow keys, then scroll to the last row and rightmost column; the feature
-column and plan header remain pinned and Custom remains reachable. Repeat with
-collapsed navigation and both themes.
+
+With default preferences, expect a sidebar at 1450px and 1160px. At 966px, **Show sidebar** opens a drawer.
+
+At 1160×514, scroll outside the table to the page end and verify that the documentation link stays visible.
+Focus the table and use arrow keys to reach the last row and rightmost column.
+The feature column and plan header stay pinned and Custom remains reachable.
 
 Browser regression: compare document scrollHeight against the documentation
 link's bottom in document coordinates plus 48px of allowed page padding, or the

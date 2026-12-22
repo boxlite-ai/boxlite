@@ -163,6 +163,21 @@ describe('cloud App URL availability', () => {
     vi.unstubAllEnvs()
   })
 
+  it('keeps the Applet filter mounted while the first count is unknown', async () => {
+    render()
+    const filter = host.querySelector<HTMLInputElement>('input[placeholder="Filter apps…"]')
+    expect(filter?.parentElement?.textContent).toBe('—')
+    await settled()
+    expect(host.querySelector('header input[aria-label="Filter apps"]')).toBe(filter)
+    expect(filter?.parentElement?.textContent).toBe('1')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(filter, 'other')
+      filter?.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(filter?.parentElement?.textContent).toBe('0')
+    expect(host.textContent).toContain('No app matches')
+  })
+
   it.each([
     { mocking: 'false', url: null },
     { mocking: 'true', url: APP_URL },
@@ -177,7 +192,7 @@ describe('cloud App URL availability', () => {
     expect(host.textContent).toContain('New app')
     const link = host.querySelector<HTMLAnchorElement>('a[aria-label="Open demo"]')!
     expect(link.getAttribute('href')).toBe('/dashboard/apps/demo')
-    expect(host.querySelector('[aria-label="Open demo in a new tab"]') !== null).toBe(!!url)
+    expect(host.querySelector('[aria-label="Open app demo in a new tab"]') !== null).toBe(!!url)
     expect(link.closest('article')?.textContent).toContain(url ? 'demo.apps.example.test' : 'URL unavailable')
     await act(async () => link.click())
     await settled()
@@ -229,7 +244,8 @@ describe('cloud App URL availability', () => {
   it('shows an environment without a URL in the switcher', async () => {
     render('/dashboard/apps/demo?tab=auth&section=methods')
     await settled()
-    const switcher = host.querySelector<HTMLButtonElement>('button[aria-label="Switch environment"]')!
+    const switcher = host.querySelector<HTMLButtonElement>('button[aria-label^="Switch environment"]')!
+    expect(switcher.getAttribute('aria-label')).toContain('main')
     await act(async () => switcher.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })))
     const environment = [...document.querySelectorAll('[role="menuitem"]')].find((item) =>
       item.textContent?.includes('main'),

@@ -368,6 +368,48 @@ before the next case, so leftover invalid state cannot mask a later failure.
 queue entries publish no coverage upload for that run, so the queue cannot
 require a separate `codecov/patch` status for every entry.
 
+### Dashboard browser checks
+
+When selected, `Dashboard Tests` runs the browser phase on the same worker after coverage.
+The quality step has a 15-minute timeout. A failure blocks `Test (conclusion)`.
+
+```text
+Dashboard Tests
+  |-- Unit tests --> Codecov
+  +-- Optimized preview on loopback --> mock worker --> fixture data
+        |-- Playwright + axe --> screenshots and violations
+        +-- Lighthouse CI    --> desktop and mobile reports
+                                 |
+                                 +-- dashboard-quality artifact (7 days)
+```
+
+Playwright checks both themes across the Boxes list, cards and details. It exercises status filters, search, audit events and terminal sizing.
+
+Mobile axe checks cover resource lists, Audit, Applet details, billing, membership and account controls.
+The sidebar check exercises short windows, reloads, drawer accessibility and resizing across the 1024px breakpoint.
+It checks for a single API Keys link and a single Billing link with the owner's remaining amount on the same row.
+
+Playwright pauses the desktop transition halfway through and checks the heading, toggle and Image column positions.
+Closing links leave the tab order immediately. The reduced-motion check expects an instant layout change.
+
+Each device gets five fresh Lighthouse navigations to the populated Boxes page.
+Every report must match the route and device, include the rendered worker Box marker and supply all five metrics.
+Lighthouse CI checks each metric's median separately per device.
+
+| Metric | Pass | Failure |
+| --- | --- | --- |
+| Accessibility | 100 | Block |
+| Largest Contentful Paint | ≤ 4 seconds | Block |
+| Cumulative Layout Shift | ≤ 0.1 | Block |
+| Transferred bytes | ≤ 800 KiB | Block |
+| Performance | ≥ 90 | Warn |
+
+The optimized mock page measured about 653 KiB in Lighthouse, leaving 147 KiB for variation and growth.
+Service worker responses can record zero transferred bytes. This limit covers the reported transfers only.
+
+Use the [local reproduction steps](../../apps/dashboard/README.md#dashboard-quality-checks) to inspect failures.
+Review the reports and screenshots before adjusting a budget.
+
 ### Shared test builds
 
 PRs and merge groups build the inputs for the selected suites once per workflow run.

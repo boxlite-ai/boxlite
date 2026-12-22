@@ -39,3 +39,13 @@ export function LogoText({ className = 'h-9 w-auto' }: LogoTextProps = {}) {
     </span>
   )
 }
+
+/** The public frame and signed-in navigation reserve the same space for the wordmark. */
+export function ConsoleBrand() {
+  return (
+    <span className="console-brand">
+      <Logo decorative className="size-full" />
+      <span>BoxLite</span>
+    </span>
+  )
+}

@@ -26,11 +26,11 @@ type TabsVariant = 'default' | 'underline' | 'segmented'
  * (underline's taller padding) just restates that class and wins.
  */
 const TRIGGER_BASE =
-  'inline-flex items-center justify-center whitespace-nowrap py-1 font-medium ring-offset-background transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50'
+  'inline-flex items-center justify-center whitespace-nowrap py-1 font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50'
 
 /** Content navigation marks the current panel with a line, leaving action fills to buttons. */
 const UNDERLINE_LIST =
-  'inline-flex h-10 w-full shrink-0 items-end justify-start gap-6 rounded-none border-b border-border bg-transparent p-0'
+  'inline-flex h-10 w-full shrink-0 items-end justify-start gap-5 rounded-none border-b border-border bg-transparent p-0'
 
 const UNDERLINE_TRIGGER = [
   TRIGGER_BASE,
@@ -46,7 +46,7 @@ const SEGMENTED_LIST = 'inline-flex h-9 w-fit items-center justify-start gap-0 r
 const SEGMENTED_TRIGGER = [
   TRIGGER_BASE,
   // Overlap neutral edges; only keyboard focus needs to paint above neighboring segments.
-  'choice-trigger [--tab-icon-surface:hsl(var(--selection))] relative -ml-px h-full shrink-0 gap-1.5 rounded-none border border-border bg-transparent px-5 text-meta first:ml-0 focus-visible:z-20',
+  'choice-trigger [--tab-icon-surface:hsl(var(--selection))] relative -ml-px h-full shrink-0 gap-1.5 rounded-none border border-border bg-transparent px-3.5 text-meta first:ml-0 focus-visible:z-20',
   'text-muted-foreground hover:bg-control-hover hover:text-foreground',
   'data-[state=active]:bg-selection data-[state=active]:text-selection-foreground data-[state=active]:font-semibold data-[state=active]:hover:bg-selection data-[state=active]:hover:text-selection-foreground',
 ].join(' ')
@@ -71,7 +71,7 @@ function TabsList({
             ? UNDERLINE_LIST
             : variant === 'segmented'
               ? SEGMENTED_LIST
-              : 'inline-flex h-9 items-center justify-center bg-muted p-1 text-muted-foreground',
+              : 'inline-flex h-9 items-center justify-center rounded-control bg-muted p-1 text-muted-foreground',
           className,
         )}
         {...props}
@@ -90,7 +90,7 @@ function TabsTrigger({ className, ...props }: React.ComponentProps<typeof TabsPr
           ? UNDERLINE_TRIGGER
           : variant === 'segmented'
             ? SEGMENTED_TRIGGER
-            : `${TRIGGER_BASE} px-3 text-body data-[state=active]:bg-card data-[state=active]:text-foreground`,
+            : `${TRIGGER_BASE} rounded-inset px-3 text-body data-[state=active]:bg-card data-[state=active]:text-foreground`,
         className,
       )}
       {...props}
@@ -99,7 +99,13 @@ function TabsTrigger({ className, ...props }: React.ComponentProps<typeof TabsPr
 }
 
 function TabsContent({ className, ...props }: React.ComponentProps<typeof TabsPrimitive.Content>) {
-  return <TabsPrimitive.Content data-slot="tabs-content" className={cn('flex-1 outline-none', className)} {...props} />
+  return (
+    <TabsPrimitive.Content
+      data-slot="tabs-content"
+      className={cn('flex-1 focus-visible:outline-offset-[-2px]', className)}
+      {...props}
+    />
+  )
 }
 
 /** Route destinations share content navigation styling without tab/panel keyboard semantics. */

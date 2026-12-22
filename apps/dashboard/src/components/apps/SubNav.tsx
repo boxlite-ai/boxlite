@@ -68,13 +68,13 @@ export function Screen({
   title,
   actions,
   children,
-  padded = true,
+  wide = false,
   showHeading = false,
 }: {
   title: string
   actions?: ReactNode
   children: ReactNode
-  padded?: boolean
+  wide?: boolean
   showHeading?: boolean
 }) {
   return (
@@ -84,14 +84,10 @@ export function Screen({
       ) : actions ? (
         <div className="mb-4 flex flex-wrap items-center justify-end gap-2">{actions}</div>
       ) : null}
-      {padded ? (
-        <div className="min-w-0 flex-1 pt-1 font-sans text-body">{children}</div>
-      ) : (
-        // Tables keep their columns on a narrow pane and scroll sideways instead of overlapping.
-        <div className="min-w-0 flex-1 overflow-x-auto font-sans text-body">
-          <div className="min-w-[720px]">{children}</div>
-        </div>
-      )}
+      <div className={cn('min-w-0 flex-1 font-sans text-body', wide ? 'overflow-x-auto' : 'pt-1')}>
+        {/* Keep the same subtree when a search hides the last row so the input retains focus. */}
+        <div className={wide ? 'min-w-[720px]' : undefined}>{children}</div>
+      </div>
     </section>
   )
 }

@@ -93,17 +93,9 @@ const Keys: React.FC = () => {
   )
 
   return (
-    <div className="page-container flex h-[var(--app-content-height,calc(100svh_-_60px))] min-h-0 flex-col pt-[26px]">
-      {/* header — same hierarchy as the Boxes page */}
-      <div className="resource-page-header">
-        <div>
-          <h1 className="font-display text-page font-semibold text-foreground">API Keys</h1>
-          <p className="mt-2 text-body leading-relaxed text-muted-foreground">
-            Connect your apps, scripts, and SDKs to BoxLite.
-          </p>
-        </div>
-      </div>
-      <div className="resource-toolbar mb-[14px]">
+    <div className="page-container resource-inventory">
+      <header className="resource-page-header">
+        <h1 className="resource-title">API Keys</h1>
         <ResourceFilter
           label="Filter API keys"
           value={filter}
@@ -111,8 +103,8 @@ const Keys: React.FC = () => {
           count={apiKeysQuery.data ? filteredKeys.length : '—'}
           disabled={!apiKeysQuery.data}
         />
-        <div className="flex-1" />
         <CreateApiKeyDialog
+          className="h-11 md:h-[38px]"
           key={`${selectedOrganization?.id}:${user?.profile.sub}`}
           organizationName={selectedOrganization?.name}
           permissionsStatus={organizationMembersStatus ?? (authenticatedUserOrganizationMember ? 'ready' : 'loading')}
@@ -123,7 +115,7 @@ const Keys: React.FC = () => {
           apiUrl={apiUrl}
           organizationId={selectedOrganization?.id}
         />
-      </div>
+      </header>
 
       <div className="resource-content">
         {apiKeysQuery.data === undefined ? (
@@ -149,7 +141,6 @@ const Keys: React.FC = () => {
               appHostingPermissions={selectedOrganization?.appHostingPermissions ?? []}
               data={filteredKeys}
               onClearFilter={needle ? () => setFilter('') : undefined}
-              loading={false}
               isLoadingKey={isLoadingKey}
               onRevoke={handleRevoke}
             />

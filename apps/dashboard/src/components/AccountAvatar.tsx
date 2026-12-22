@@ -3,10 +3,8 @@ import { useState } from 'react'
 import { UserRound } from '@/components/ui/icon'
 import { cn } from '@/lib/utils'
 
-/** Key by account and URL at the caller so old image events cannot cross identities. */
-export function AccountAvatar({ src, name }: { src?: string; name: string }) {
-  const [status, setStatus] = useState<'loading' | 'loaded' | 'failed'>('loading')
-  const initials = name
+export function accountInitials(name: string) {
+  return name
     .trim()
     .split(/\s+/)
     .filter(Boolean)
@@ -14,11 +12,16 @@ export function AccountAvatar({ src, name }: { src?: string; name: string }) {
     .map((word) => Array.from(word)[0])
     .join('')
     .toUpperCase()
+}
+
+/** Key by account and URL at the caller so old image events cannot cross identities. */
+export function AccountAvatar({ src, initials }: { src?: string; initials: string }) {
+  const [status, setStatus] = useState<'loading' | 'loaded' | 'failed'>('loading')
 
   return (
     <span
       aria-hidden="true"
-      className="relative flex size-[23px] shrink-0 items-center justify-center overflow-hidden bg-brand text-meta font-bold text-brand-foreground"
+      className="relative flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-full bg-sidebar-accent text-meta font-semibold text-sidebar-accent-foreground"
     >
       {status !== 'loaded' && (initials || <UserRound className="size-4" />)}
       {src && status !== 'failed' && (

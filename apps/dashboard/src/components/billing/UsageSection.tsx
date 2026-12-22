@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ResourceEmptyState } from '@/components/ResourceLayout'
+import { ResourceEmptyState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Panel, SectionTitle } from '@/components/ascii'
 import { CostOverTime } from '@/components/billing/CostOverTime'
 import { ThisCycleCard } from '@/components/billing/ThisCycleCard'
@@ -124,7 +124,9 @@ export function UsageSection() {
                     </Button>
                   </EmptyContent>
                 </Empty>
-              ) : !aggregatedLoading && !aggregatedUsage?.boxCount ? (
+              ) : aggregatedLoading ? (
+                <ResourceLoadingState title="Loading resource usage…" />
+              ) : !aggregatedUsage?.boxCount ? (
                 <Empty className="py-12">
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
@@ -138,9 +140,9 @@ export function UsageSection() {
                 </Empty>
               ) : (
                 <>
-                  <UsageSummary data={aggregatedUsage} isLoading={aggregatedLoading} />
+                  <UsageSummary data={aggregatedUsage} />
                   <Separator />
-                  <AggregatedUsageChart data={aggregatedUsage} isLoading={aggregatedLoading} />
+                  <AggregatedUsageChart data={aggregatedUsage} />
                   <Separator />
                   <ResourceUsageBreakdown data={aggregatedUsage} />
                 </>

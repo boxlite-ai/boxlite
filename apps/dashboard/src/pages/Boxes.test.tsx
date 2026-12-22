@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
   items: [] as Array<Record<string, unknown>> | undefined,
   total: 0,
   role: 'owner',
+  canManage: true,
   // The first render, before the list query has answered.
   pending: false,
   // The two account-state queries do not resolve together.
@@ -80,11 +81,12 @@ vi.mock('@/components/ui/dropdown-menu', () => {
   }
 })
 
+vi.mock('@/hooks/useRegions', () => ({ useRegions: () => ({ getRegionName: () => 'US West' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: 'org-1' },
     authenticatedUserOrganizationMember: { role: state.role },
-    authenticatedUserHasPermission: () => true,
+    authenticatedUserHasPermission: () => state.canManage,
   }),
 }))
 vi.mock('@/hooks/useBoxes', async (importOriginal) => ({
@@ -196,6 +198,7 @@ describe('Boxes page, empty account', () => {
     state.items = []
     state.total = 0
     state.role = OrganizationUserRoleEnum.OWNER
+    state.canManage = true
     state.requestError = undefined
     state.pending = false
     state.boxCountPending = false
@@ -223,12 +226,9 @@ describe('Boxes page, empty account', () => {
     state.pending = true
     state.requestError = new Error('unavailable')
     render()
-    const input = document.querySelector<HTMLInputElement>('[aria-label="Filter boxes"]')!
+    const input = required(document.querySelector<HTMLInputElement>('[aria-label="Search by name or ID"]'), 'search')
     expect(input.disabled).toBe(false)
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'web')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-    })
+    search('web')
     expect(mocks.useBoxes.mock.lastCall?.[1].filters.idOrName).toBe('web')
   })
 
@@ -252,12 +252,56 @@ describe('Boxes page, empty account', () => {
     })
   }
 
-  it.each([9, 10])('shows the overview only at ten organization Boxes (count=%i)', (count) => {
-    state.fleetTotal = count
-    // A filtered or empty page does not determine whether the overview is shown.
-    state.total = 0
+  function search(value: string) {
+    const input = required(document.querySelector<HTMLInputElement>('[aria-label="Search by name or ID"]'), 'search')
+    act(() => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+      if (!setValue) throw new Error('Missing input setter')
+      setValue.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+
+  it('only refetches the default list on box creation before the first search', () => {
+    state.socketEnabled = true
     render()
-    expect(document.querySelector('[aria-label="Boxes overview"]') !== null).toBe(count >= 10)
+    const expectCreation = (refetchType: 'active' | 'none') => {
+      mocks.invalidateQueries.mockClear()
+      act(() => mocks.handlers.get('box.created')?.({}))
+      expect(mocks.invalidateQueries).toHaveBeenCalledWith({ queryKey: ['boxes', 'org-1'], refetchType })
+    }
+    expectCreation('active')
+    search('web')
+    expectCreation('none')
+    search('')
+    expectCreation('none')
+  })
+
+  it.each([1, 9, 10, 100])('loads only the onboarding count for %i Boxes and keeps idle search clear', (count) => {
+    state.fleetTotal = count
+    state.total = count
+    render()
+    expect(document.querySelector('input[type="radio"]')).toBeNull()
+    expect(
+      new Set(
+        mocks.queryOptions.filter(({ queryKey }) => queryKey[0] === 'boxesCount').map((option) => option.queryKey[2]),
+      ),
+    ).toEqual(new Set(['all']))
+    expect(document.querySelector('.resource-filter')?.textContent).toBe('')
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('switches between cards and list without losing the active filter', () => {
+    render()
+    const layout = (name: string) =>
+      required(document.querySelector<HTMLButtonElement>('[aria-label="' + name + ' view"]'), name)
+    expect(layout('List').getAttribute('aria-pressed')).toBe('true')
+    search('web')
+    act(() => layout('Card').click())
+    expect(layout('Card').getAttribute('aria-pressed')).toBe('true')
+    expect(mocks.useBoxes.mock.lastCall?.[1].filters).toEqual({ idOrName: 'web' })
+    act(() => layout('List').click())
+    expect(layout('Card').getAttribute('aria-pressed')).toBe('false')
   })
 
   it('shows the filtered total rather than the current page size', () => {
@@ -265,16 +309,14 @@ describe('Boxes page, empty account', () => {
     state.total = 100
     state.filteredTotal = 42
     render()
-    const input = document.querySelector<HTMLInputElement>('[aria-label="Filter boxes"]')!
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'web')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-    })
+    search('web')
     expect(mocks.useBoxes).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({ page: 1, filters: { idOrName: 'web' } }),
     )
     expect(document.querySelector('.resource-filter')?.textContent).toBe('42')
+    search('')
+    expect(document.querySelector('.resource-filter')?.textContent).toBe('')
   })
 
   it.each(['box.state.updated', 'box.desired-state.updated'])(
@@ -289,14 +331,16 @@ describe('Boxes page, empty account', () => {
       })
       render()
       const emit = (id: string) =>
-        act(() =>
-          mocks.handlers.get(eventName)!({
+        act(() => {
+          const handler = mocks.handlers.get(eventName)
+          if (!handler) throw new Error('Missing Box event handler')
+          handler({
             box: { id, state: 'error', desiredState: 'destroyed' },
             oldState: 'destroying',
             newState: 'destroyed',
             newDesiredState: 'destroyed',
-          }),
-        )
+          })
+        })
       emit('outside-filter')
       expect(cached.total).toBe(42)
       emit('visible')
@@ -312,10 +356,11 @@ describe('Boxes page, empty account', () => {
     state.total = 42
     state.placeholder = true
     render()
+    search('web')
     expect(document.querySelector('.resource-filter')?.textContent).toBe('—')
     state.placeholder = false
     state.total = 3
-    act(() => root!.render(<Boxes />))
+    act(() => root?.render(<Boxes />))
     expect(document.querySelector('.resource-filter')?.textContent).toBe('3')
   })
 
@@ -354,7 +399,7 @@ describe('Boxes page, empty account', () => {
     expect(document.querySelector('h1')?.textContent).toBe('Boxes')
   })
 
-  it('navigates to a box when its row is clicked, and arms delete from the row menu', () => {
+  it('inspects a Box in place and arms delete from the row menu', () => {
     state.items = [
       {
         id: 'box-1',
@@ -369,9 +414,13 @@ describe('Boxes page, empty account', () => {
     state.total = 1
     render()
 
-    const row = required(document.querySelector<HTMLElement>('div.cursor-pointer'), 'box row')
+    const row = required(document.querySelector<HTMLElement>('tr.cursor-pointer'), 'box row')
+    expect(document.querySelector('aside h2')?.textContent).toBe('web-api')
     act(() => row.click())
-    expect(navigate).toHaveBeenCalled()
+    expect(document.querySelector('aside')).toBeNull()
+    act(() => row.click())
+    expect(document.querySelector('aside h2')?.textContent).toBe('web-api')
+    expect(navigate).not.toHaveBeenCalled()
 
     const deleteItem = required(buttonWith('Delete'), 'row menu Delete')
     act(() => deleteItem.click())
@@ -381,12 +430,69 @@ describe('Boxes page, empty account', () => {
     expect(document.body.textContent).toContain('Delete “')
   })
 
-  it('renders an empty table rather than guessing while the list is still loading', () => {
+  it('follows the selected ID through reordering and drops it when filtered out', () => {
+    const a = { id: 'first', name: 'one', state: 'stopped' }
+    const b = { id: 'second', name: 'two', state: 'started' }
+    state.items = [a, b]
+    state.total = 2
+    render()
+    const next = required(document.querySelector<HTMLButtonElement>('[aria-label="Next Box"]'), 'next')
+    act(() => next.click())
+    expect(next.disabled).toBe(true)
+    expect(document.querySelector('aside h2')?.textContent).toBe('two')
+    state.items = [{ ...b, state: 'error', errorReason: 'Disk full' }, a]
+    act(() => root?.render(<Boxes />))
+    expect(document.querySelector('aside')?.textContent).toContain('Disk full')
+    state.items = [a]
+    act(() => root?.render(<Boxes />))
+    expect(document.querySelector('aside')).toBeNull()
+    state.items = [a, b]
+    act(() => root?.render(<Boxes />))
+    expect(document.querySelector('aside')).toBeNull()
+  })
+
+  it('keeps restricted actions and audit events out of the inspector for a read-only viewer', () => {
+    state.items = [{ id: 'viewer-box', name: 'read-test', state: 'started', cpu: 2, memory: 4, autoDelete: 3600 }]
+    state.total = 1
+    state.canManage = false
+    render()
+    const panel = required(document.querySelector('aside'), 'details')
+    expect(panel.textContent).toContain('Allocated resources')
+    expect(panel.textContent).toContain('After 1 h idle if stopped')
+    expect([...panel.querySelectorAll('button')].map((button) => button.textContent).filter(Boolean)).toEqual([
+      'Terminal',
+      'Overview',
+    ])
+  })
+
+  it('sorts complete results by resources and keeps the selected Box in the inspector', () => {
+    state.items = [
+      { id: 'one', name: 'large', cpu: 8, memory: 16 },
+      { id: 'two', name: 'small', cpu: 2, memory: 4 },
+    ]
+    state.total = 2
+    render()
+    act(() => required(buttonWith('CPU'), 'sort CPU').click())
+    expect(document.querySelector('tbody a')?.textContent).toBe('small')
+    expect(document.querySelector('aside h2')?.textContent).toBe('large')
+    act(() => required(buttonWith('CPU'), 'reverse CPU').click())
+    expect(document.querySelector('tbody a')?.textContent).toBe('large')
+    state.total = 80
+    act(() => root?.render(<Boxes />))
+    expect(buttonWith('CPU')).toBeUndefined()
+  })
+
+  it('keeps the header usable while waiting for the first page', () => {
     state.pending = true
     render()
 
-    // Nothing is known yet, so every count falls back rather than reading as a
-    // real zero from the server, and the page still stands up.
+    const search = required(
+      document.querySelector<HTMLInputElement>('header input[aria-label="Search by name or ID"]'),
+      'search',
+    )
+    expect(search.disabled).toBe(false)
+    expect(document.querySelector('[role="status"]')?.textContent).toBe('Loading Boxes…')
+    expect(document.querySelector('table, .box-card, .resource-empty')).toBeNull()
     expect(document.querySelector('h1')?.textContent).toBe('Boxes')
     expect(onboardingIsOpen()).toBeUndefined()
     expect(navigate).not.toHaveBeenCalled()

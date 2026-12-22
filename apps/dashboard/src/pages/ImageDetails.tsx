@@ -4,6 +4,7 @@
  */
 
 import { TechnicalText, FormattedBytes } from '@/components/TechnicalText'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { AsciiButton, PanelNote } from '@/components/ascii'
 import { UseImageSheet } from '@/components/images/UseImageSheet'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
@@ -154,31 +155,26 @@ const ImageDetails: React.FC = () => {
   const tagTaken = image?.aliases.includes(pinForm.alias) ?? false
 
   return (
-    <div className="page-container flex min-w-0 flex-col pb-8 pt-5 lg:pt-[26px]">
+    <div className="page-container flex flex-col pb-8 pt-4 md:pt-[23px]">
       <button
         type="button"
         onClick={() => navigate(RoutePath.IMAGES)}
-        className="mb-[14px] inline-flex w-fit items-center gap-2 font-sans text-meta text-muted-foreground transition-colors hover:text-foreground"
+        className="mb-3 inline-flex min-h-6 w-fit items-center gap-2 text-meta text-muted-foreground transition-colors hover:text-foreground"
       >
         <ArrowLeft className="size-4" />
         Images
       </button>
 
-      {isLoading && <p className="font-sans text-body text-muted-foreground">Loading…</p>}
+      {isLoading && <ResourceLoadingState title="Loading image…" />}
 
       {image && (
         <>
-          <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
-            <h1
-              className="min-w-0 flex-1 truncate font-mono text-page font-semibold text-foreground"
-              title={image.name}
-            >
+          <header className="resource-page-header">
+            <h1 className="resource-title min-w-0 flex-auto truncate" title={image.name}>
               <TechnicalText value={image.name} />
             </h1>
-            <div className="flex items-center gap-2">
-              <AsciiButton onClick={() => setCodeRef(imageStartRef(image))}>View SDK example</AsciiButton>
-            </div>
-          </div>
+            <AsciiButton onClick={() => setCodeRef(imageStartRef(image))}>View SDK example</AsciiButton>
+          </header>
 
           <div className="pb-5">
             <div className="flex flex-wrap items-center gap-x-8 gap-y-3">
@@ -211,7 +207,7 @@ const ImageDetails: React.FC = () => {
             )}
 
             <DetailSection title="Versions" />
-            <div className="min-w-0 overflow-x-auto">
+            <div className="min-w-0 overflow-x-auto" tabIndex={0} role="region" aria-label="Image versions">
               <HeaderRow grid={VERSION_GRID}>
                 <span>Digest</span>
                 <span>Tags</span>

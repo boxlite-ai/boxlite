@@ -25,15 +25,14 @@ const Toaster = ({ ...props }: ToasterProps) => {
       }}
       toastOptions={{
         classNames: {
-          // Square corners + mono font + bordered popover surface — matches the ASCII/terminal shell.
           toast:
-            'group toast font-sans rounded-none group-[.toaster]:rounded-none group-[.toaster]:bg-popover group-[.toaster]:text-foreground group-[.toaster]:border group-[.toaster]:border-border group-[.toaster]:shadow-lg',
+            'group toast font-sans rounded-surface group-[.toaster]:rounded-surface group-[.toaster]:bg-popover group-[.toaster]:text-foreground group-[.toaster]:border group-[.toaster]:border-border group-[.toaster]:shadow-lg',
           description: '!text-muted-foreground',
           actionButton:
-            'rounded-none group-[.toast]:rounded-none group-[.toast]:bg-primary group-[.toast]:text-primary-foreground',
+            'rounded-control group-[.toast]:rounded-control group-[.toast]:bg-primary group-[.toast]:text-primary-foreground',
           cancelButton:
-            'rounded-none group-[.toast]:rounded-none group-[.toast]:bg-muted group-[.toast]:text-muted-foreground',
-          closeButton: 'rounded-none group-[.toast]:rounded-none group-[.toast]:border',
+            'rounded-control group-[.toast]:rounded-control group-[.toast]:bg-muted group-[.toast]:text-muted-foreground',
+          closeButton: 'rounded-control group-[.toast]:rounded-control group-[.toast]:border',
         },
       }}
       closeButton

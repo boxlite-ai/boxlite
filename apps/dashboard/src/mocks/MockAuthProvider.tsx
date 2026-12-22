@@ -86,7 +86,10 @@ export function MockAuthProvider({ children }: { children: ReactNode }) {
   return (
     <AuthContext.Provider value={mockAuth}>
       {children}
-      <aside aria-label="Preview environment" className="fixed bottom-4 left-4 z-50 text-meta text-muted-foreground">
+      <aside
+        aria-label="Preview environment"
+        className={debugEnabled ? 'fixed bottom-0 left-2 z-50' : 'workspace-preview-label'}
+      >
         {debugEnabled ? (
           <div className="border border-border bg-background p-3">
             <AsciiButton variant="quiet" size="sm" aria-expanded={debugOpen} onClick={() => setDebugOpen(!debugOpen)}>

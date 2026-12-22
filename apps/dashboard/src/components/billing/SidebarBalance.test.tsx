@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,6 +17,10 @@ const state = vi.hoisted(() => ({
   balance: 1000,
   quota: 18750 as number | null,
 }))
+vi.mock('@/components/ui/tooltip', () => {
+  const Render = ({ children }: { children: ReactNode }) => <div>{children}</div>
+  return { Tooltip: Render, TooltipTrigger: Render, TooltipContent: Render }
+})
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: state.configured ? '/billing' : '' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
@@ -42,10 +47,10 @@ vi.mock('@/hooks/queries/billingQueries', () => ({
       : null,
   }),
 }))
-function render(expanded = true) {
+function render() {
   return renderToStaticMarkup(
     <MemoryRouter>
-      <SidebarBalance expanded={expanded} />
+      <SidebarBalance />
     </MemoryRouter>,
   )
 }
@@ -91,9 +96,9 @@ describe('SidebarBalance', () => {
   })
   it.each([0, 1000])('keeps compact billing reachable with wallet balance %s', (balance) => {
     Object.assign(state, { hasPlan: false, balance })
-    const html = render(false)
+    const html = render()
     expect(html).toContain('href="/dashboard/billing"')
-    expect(html).toContain('aria-label="View billing and balance"')
+    expect(html).toContain(`aria-label="Billing, $${(balance / 100).toFixed(2)} left"`)
     expect(html.includes('bg-warning')).toBe(balance === 0)
     expect(html).not.toContain('role="meter"')
   })
@@ -144,19 +149,31 @@ describe('SidebarBalance', () => {
   })
   it('hides billing data from non-owners even when query data is cached', () => {
     state.role = 'member'
-    expect(render()).toBe('')
+    const html = render()
+    expect(html).toContain('href="/dashboard/billing"')
+    expect(html).toContain('Billing')
+    expect(html).not.toContain('$')
+    expect(html).not.toContain('Pro')
   })
   it('hides the summary when billing is not configured', () => {
     state.configured = false
-    expect(render()).toBe('')
+    const html = render()
+    expect(html).toContain('href="/dashboard/billing"')
+    expect(html).toContain('Billing')
+    expect(html).not.toContain('$')
+    expect(html).not.toContain('Pro')
   })
   it('shows loading and failure without presenting stale monetary data', () => {
     state.ready = false
     expect(render()).toContain('Loading billing')
     expect(render()).not.toContain('$10.00')
+    expect(render()).not.toContain('$187.50')
+    expect(render()).not.toContain('% used')
     state.failed = true
     expect(render()).toContain('Balance unavailable')
     expect(render()).not.toContain('$10.00')
+    expect(render()).not.toContain('$187.50')
+    expect(render()).not.toContain('% used')
   })
   it('warns only when both wallet and allowance are empty', () => {
     state.balance = 0
@@ -168,6 +185,6 @@ describe('SidebarBalance', () => {
     state.quota = null
     expect(render()).toContain('Unlimited')
     expect(render()).not.toContain('role="meter"')
-    expect(render(false)).toContain('View billing and balance')
+    expect(render()).toContain('Billing, Unlimited')
   })
 })

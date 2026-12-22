@@ -3,26 +3,39 @@
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
-import { TechnicalText } from '@/components/TechnicalText'
-import { BoxResourceIcon } from '@/components/ResourceStateIcon'
+import { generatePath } from 'react-router-dom'
+import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
+import { RoutePath } from '@/enums/RoutePath'
+import { Button } from '@/components/ui/button'
+import { ListBoxesPaginatedSortEnum as Field } from '@boxlite-ai/api-client'
 
-import { ResourceFilterEmptyState, ResourceIdentity } from '@/components/ResourceLayout'
+import { ResourceFilterEmptyState } from '@/components/ResourceLayout'
 import { isCheckpointBoxIdle } from '@/lib/checkpoints'
 import { AsciiButton } from '@/components/ascii'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { getBoxDisplayName, getBoxPublicIdLabel, getBoxRouteId } from '@/lib/box-identity'
+import { getBoxDisplayName, getBoxRouteId } from '@/lib/box-identity'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { cn, getRelativeTimeString } from '@/lib/utils'
 import { isRecoverable, isStartable, isStoppable, isTransitioning } from '@/lib/utils/box'
 import { OrganizationRolePermissionsEnum, Box } from '@boxlite-ai/api-client'
-import { Check, Copy, Loader2, MoreHorizontal, Square, Plus, Play, RotateCcw, Trash2 } from '@/components/ui/icon'
+import {
+  Check,
+  Copy,
+  ArrowUp,
+  ArrowDown,
+  Loader2,
+  MoreHorizontal,
+  Square,
+  Plus,
+  Play,
+  RotateCcw,
+  SquareTerminal,
+  Trash2,
+} from '@/components/ui/icon'
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
 import { BoxTableProps } from './types'
 import { ResourcePagination } from '@/components/ResourcePagination'
-
-// Data stays in separate columns; status and actions keep a fixed footprint.
-const GRID = 'min-w-[760px] grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1.5fr)_56px_64px_112px_72px] gap-x-4'
 
 // Releasing a drag-selection (e.g. selecting a box name to copy it) fires a
 // click on the row; navigating away then would discard the selection mid-copy.
@@ -51,31 +64,27 @@ function CopyNameButton({ name, className }: { name: string; className?: string 
   )
 }
 
-function Quota({ label, value, unit }: { label: string; value: number; unit: string }) {
-  return (
-    <span className="inline-flex items-baseline gap-[5px] font-mono text-meta">
-      <span className="text-meta tracking-[0.5px] text-muted-foreground">{label}</span>
-      <span>{value}</span>
-      <span className="text-meta text-muted-foreground">{unit}</span>
-    </span>
-  )
-}
-
 /**
- * Renders desktop rows and mobile cards with the same permission- and state-gated actions.
+ * Renders comparison rows and responsive cards with the same permission- and state-gated actions.
  * Callers own mutations and pagination; action clicks stay separate from row navigation.
  */
 export function BoxTable({
+  view = 'cards',
   data,
   boxIsLoading,
   boxStateIsTransitioning,
-  loading,
   isPageFetching = false,
   handleStart,
   handleStop,
   handleDelete,
   onCreateCheckpoint,
   onRowClick,
+  onTerminal,
+  selectedId,
+  sorting,
+  onSortingChange,
+  capacitySort,
+  onCapacitySort,
   pagination,
   pageCount,
   totalItems,
@@ -88,10 +97,10 @@ export function BoxTable({
   const writePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const deletePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_BOXES)
 
-  const hasFilter = Boolean(filters.idOrName?.trim())
+  const hasFilter = Boolean(filters.idOrName || filters.states?.length)
   const pageIndex = pagination.pageIndex
   const pageSize = pagination.pageSize
-  const isPagingLocked = loading || isPageFetching
+  const isPagingLocked = isPageFetching
   const shownFirstItem = totalItems === 0 || data.length === 0 ? 0 : Math.min(pageIndex * pageSize + 1, totalItems)
   const shownLastItem =
     totalItems === 0 || data.length === 0 ? 0 : Math.min(pageIndex * pageSize + data.length, totalItems)
@@ -101,11 +110,12 @@ export function BoxTable({
       ? 'Showing 0 boxes'
       : `Showing ${shownFirstItem.toLocaleString('en-US')}-${shownLastItem.toLocaleString('en-US')} of ${totalItems.toLocaleString('en-US')} boxes`
 
-  const renderActions = (box: Box, buttonClassName?: string, iconClassName = 'size-4') => {
+  const renderActions = (box: Box, buttonClassName?: string, iconClassName = 'size-4', showLabels = false) => {
     const startable = isStartable(box)
     const stoppable = isStoppable(box)
     const recoverable = isRecoverable(box)
     const transitioning = isTransitioning(box)
+    const canStop = writePermitted && stoppable && !boxIsLoading[box.id] && !boxStateIsTransitioning[box.id]
     const canCheckpoint =
       writePermitted &&
       onCreateCheckpoint &&
@@ -115,16 +125,38 @@ export function BoxTable({
 
     return (
       <>
+        {stoppable && !boxIsLoading[box.id] && !boxStateIsTransitioning[box.id] && (
+          <Button asChild variant="quiet" size="icon-sm" className={cn('bg-muted text-foreground', buttonClassName)}>
+            <a
+              href={generatePath(RoutePath.BOX_TERMINAL, { boxId: encodeURIComponent(getBoxRouteId(box)) })}
+              aria-label={`Open terminal for ${getBoxDisplayName(box)}${onTerminal ? '' : ' in a new tab'}`}
+              title={onTerminal ? 'Terminal' : 'Open terminal in a new tab'}
+              onClick={(event) => {
+                if (onTerminal && !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) {
+                  event.preventDefault()
+                  onTerminal(box)
+                }
+              }}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <SquareTerminal className={iconClassName} strokeWidth={1.8} />
+              {showLabels && 'Terminal'}
+            </a>
+          </Button>
+        )}
         {writePermitted && recoverable && (
           <AsciiButton
             variant="quiet"
             size="icon"
             title="Recover"
+            disabled={!!boxIsLoading[box.id] || !!boxStateIsTransitioning[box.id]}
             aria-label="Recover"
             onClick={() => handleRecover(box.id)}
             className={buttonClassName}
           >
             <RotateCcw className={iconClassName} strokeWidth={1.3} />
+            {showLabels && 'Recover'}
           </AsciiButton>
         )}
         {writePermitted && startable && (
@@ -132,23 +164,13 @@ export function BoxTable({
             variant="quiet"
             size="icon"
             title="Start"
+            disabled={!!boxIsLoading[box.id] || !!boxStateIsTransitioning[box.id]}
             aria-label="Start"
             onClick={() => handleStart(box.id)}
             className={buttonClassName}
           >
             <Play className={iconClassName} strokeWidth={1.3} />
-          </AsciiButton>
-        )}
-        {writePermitted && stoppable && (
-          <AsciiButton
-            variant="quiet"
-            size="icon"
-            title="Stop"
-            aria-label="Stop"
-            onClick={() => handleStop(box.id)}
-            className={buttonClassName}
-          >
-            <Square className={iconClassName} strokeWidth={1.3} />
+            {showLabels && 'Start'}
           </AsciiButton>
         )}
         {writePermitted && transitioning && !startable && !stoppable && !recoverable && (
@@ -164,13 +186,13 @@ export function BoxTable({
             <Loader2 className={`${iconClassName} animate-spin`} strokeWidth={1.3} />
           </AsciiButton>
         )}
-        {(deletePermitted || canCheckpoint) && (
+        {(canStop || canCheckpoint || deletePermitted) && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <AsciiButton
                 variant="quiet"
                 size="icon"
-                aria-label="More"
+                aria-label={`Actions for ${getBoxDisplayName(box)}`}
                 className={buttonClassName}
                 type="button"
                 title="More"
@@ -179,6 +201,11 @@ export function BoxTable({
               </AsciiButton>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-[12rem]">
+              {canStop && (
+                <DropdownMenuItem onClick={() => handleStop(box.id)}>
+                  <Square className="size-4" /> Stop
+                </DropdownMenuItem>
+              )}
               {canCheckpoint && (
                 <DropdownMenuItem onClick={() => onCreateCheckpoint?.(box)}>
                   <Plus className="size-4" /> Checkpoint
@@ -187,6 +214,7 @@ export function BoxTable({
               {deletePermitted && (
                 <DropdownMenuItem
                   className="cursor-pointer text-destructive focus:text-destructive"
+                  disabled={!!boxIsLoading[box.id]}
                   onClick={() => handleDelete(box.id)}
                 >
                   <Trash2 className="size-4" />
@@ -202,193 +230,204 @@ export function BoxTable({
 
   // An organization with no Boxes is sent to Quickstart, so only a filter can empty the table.
   const emptyState = hasFilter ? (
-    <ResourceFilterEmptyState
-      title="No matching Boxes"
-      onClear={() => onFiltersChange({ ...filters, idOrName: undefined })}
-    />
+    <ResourceFilterEmptyState title="No matching Boxes" onClear={() => onFiltersChange({})} />
   ) : null
 
+  function column(label: string, field: Field | 'cpu' | 'memory') {
+    const capacity = field === 'cpu' || field === 'memory'
+    if (capacity && !onCapacitySort) return <th scope="col">{label}</th>
+    const sort = capacitySort ?? sorting
+    const active = sort.field === field
+    const ascending = sort.direction === 'asc'
+    const direction = active && ascending ? 'desc' : 'asc'
+    const Arrow = ascending ? ArrowUp : ArrowDown
+    return (
+      <th scope="col" aria-sort={active ? (ascending ? 'ascending' : 'descending') : undefined}>
+        <button
+          type="button"
+          onClick={() => (capacity ? onCapacitySort?.({ field, direction }) : onSortingChange({ field, direction }))}
+        >
+          {label}
+          {active && <Arrow className="size-3" />}
+        </button>
+      </th>
+    )
+  }
+
+  const detailLink = (box: Box) =>
+    generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="scroll-edge hidden min-h-0 flex-1 overflow-auto md:block" aria-busy={loading || isPageFetching}>
-        {/* header */}
-        <div
-          className={cn(
-            `hidden ${GRID} resource-list-head sticky top-0 z-10 flex-none items-center bg-background`,
-            (loading || data.length > 0) && 'md:grid',
-          )}
-        >
-          <span>Name</span>
-          <span>Box ID</span>
-          <span>Image</span>
-          <span>CPU</span>
-          <span>Memory</span>
-          <span>Status</span>
-          <span className="text-right">Actions</span>
-        </div>
-
-        {/* rows */}
-        <div
-          className={cn('flex flex-col', isPageFetching && 'opacity-60 transition-opacity')}
-          aria-busy={loading || isPageFetching}
-        >
-          {loading
-            ? Array.from({ length: 5 }).map((_, i) => (
-                <div key={i} className={`grid ${GRID} items-center border-b border-border px-[18px] py-3`}>
-                  <div className="h-4 w-40 animate-pulse bg-card" />
-                </div>
-              ))
-            : data.length === 0
-              ? emptyState
-              : data.map((box) => {
-                  const name = getBoxDisplayName(box)
-                  const image = box.image ?? '—'
-                  const busy = boxIsLoading[box.id]
-
-                  return (
-                    <div
-                      key={box.id}
-                      onClick={() => {
-                        if (isSelectingText()) return
-                        onRowClick?.(box)
-                      }}
-                      className={`group grid ${GRID} resource-list-row items-center ${
-                        onRowClick ? 'cursor-pointer' : ''
-                      } ${busy ? 'pointer-events-none' : ''}`}
-                    >
-                      <ResourceIdentity icon={<BoxResourceIcon box={box} />}>
-                        <a
-                          className="resource-link"
-                          title={name}
-                          href={`/dashboard/boxes/${encodeURIComponent(getBoxRouteId(box))}`}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-                            if (onRowClick) {
+    <div className="box-collection">
+      <div
+        className="box-scroll"
+        inert={isPageFetching || undefined}
+        hidden={view !== 'list'}
+        aria-busy={isPageFetching}
+      >
+        {!data.length ? (
+          emptyState
+        ) : (
+          <table aria-label="Boxes" className="boxes-table">
+            <thead>
+              <tr>
+                {column('Box', Field.NAME)}
+                {column('Status', Field.STATE)}
+                <th scope="col">Image</th>
+                {column('CPU', 'cpu')}
+                {column('Memory', 'memory')}
+                {column('Last event', Field.UPDATED_AT)}
+                <th scope="col">
+                  <span className="sr-only">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.map((box) => {
+                const name = getBoxDisplayName(box)
+                const selected = box.id === selectedId
+                return (
+                  <tr
+                    key={box.id}
+                    onClick={() => {
+                      if (!isSelectingText()) onRowClick?.(box)
+                    }}
+                    className={cn('group', onRowClick && 'cursor-pointer', selected && 'is-selected')}
+                  >
+                    <td>
+                      <div className="box-identity">
+                        <Cube />
+                        <div className="min-w-0">
+                          <a
+                            className="box-name"
+                            title={name}
+                            href={detailLink(box)}
+                            aria-current={(selected && view === 'list') || undefined}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              if (!onRowClick || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+                                return
                               event.preventDefault()
                               if (!isSelectingText()) onRowClick(box)
-                            }
-                          }}
-                        >
-                          {name}
-                        </a>
-                        <CopyNameButton
-                          name={name}
-                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
-                        />
-                      </ResourceIdentity>
-
-                      <span
-                        className="truncate font-mono text-meta text-muted-foreground"
-                        title={getBoxPublicIdLabel(box)}
-                      >
-                        {getBoxPublicIdLabel(box)}
-                      </span>
-                      <span className="truncate font-mono text-meta" title={box.image ?? undefined}>
-                        <TechnicalText value={image} />
-                      </span>
-                      <span className="whitespace-nowrap font-mono text-meta text-muted-foreground">
-                        {box.cpu ?? '—'} vCPU
-                      </span>
-                      <span className="whitespace-nowrap font-mono text-meta text-muted-foreground">
-                        {box.memory ?? '—'} GiB
-                      </span>
-
-                      {/* status */}
-                      <BoxStatusIndicator box={box} />
-
-                      {/* actions */}
-                      <div className="flex justify-end gap-[6px]" onClick={(e) => e.stopPropagation()}>
-                        {renderActions(box)}
+                            }}
+                          >
+                            {name}
+                          </a>
+                          <span className="box-sub truncate" title={box.image}>
+                            {box.image ?? '—'}
+                          </span>
+                        </div>
+                        <CopyNameButton name={name} className="box-copy" />
                       </div>
-                    </div>
-                  )
-                })}
-        </div>
-      </div>
-
-      <div
-        className={cn(
-          'min-h-0 flex-1 space-y-3 overflow-y-auto md:hidden',
-          isPageFetching && 'opacity-60 transition-opacity',
-        )}
-        role="region"
-        aria-label="Box cards"
-        aria-busy={loading || isPageFetching}
-      >
-        {loading
-          ? Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="border border-border bg-card p-4">
-                <div className="h-4 w-36 animate-pulse bg-background" />
-                <div className="mt-4 h-3 w-52 animate-pulse bg-background" />
-              </div>
-            ))
-          : data.length === 0
-            ? emptyState
-            : data.map((box) => {
-                const name = getBoxDisplayName(box)
-                const created = getRelativeTimeString(box.createdAt).relativeTimeString
-                const busy = boxIsLoading[box.id]
-
-                return (
-                  <div
-                    key={box.id}
-                    role={onRowClick ? 'button' : undefined}
-                    tabIndex={onRowClick ? 0 : undefined}
-                    onClick={() => {
-                      if (isSelectingText()) return
-                      onRowClick?.(box)
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget || !onRowClick || (e.key !== 'Enter' && e.key !== ' ')) return
-                      e.preventDefault()
-                      onRowClick(box)
-                    }}
-                    className={`w-full border border-border bg-background p-4 text-left transition-colors hover:bg-card focus-visible:border-brand focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:ring-2 focus-visible:ring-brand/35 ${
-                      onRowClick ? 'cursor-pointer' : ''
-                    } ${busy ? 'pointer-events-none' : ''}`}
-                  >
-                    <div className="flex min-w-0 items-start justify-between gap-3">
-                      <span className="min-w-0">
-                        <span className="flex min-w-0 items-center gap-2 font-semibold">
-                          <BoxResourceIcon box={box} />
-                          <span className="truncate font-mono">{name}</span>
-                          <CopyNameButton name={name} />
-                        </span>
-                        <span className="mt-1 block truncate font-mono text-meta text-muted-foreground">
-                          {getBoxPublicIdLabel(box)}
-                        </span>
-                      </span>
+                    </td>
+                    <td>
                       <BoxStatusIndicator box={box} />
-                    </div>
-
-                    <div className="mt-4 grid grid-cols-3 gap-2 border-y border-dashed border-border py-3">
-                      <Quota label="CPU" value={box.cpu} unit="vCPU" />
-                      <Quota label="RAM" value={box.memory} unit="GiB" />
-                      <Quota label="DISK" value={box.disk} unit="GiB" />
-                    </div>
-
-                    <div className="mt-3 flex items-center justify-between gap-3">
-                      <span className="font-mono text-meta text-muted-foreground">Created {created}</span>
-                      <span className="flex gap-2" onClick={(e) => e.stopPropagation()}>
-                        {renderActions(box, 'size-10', 'size-4')}
+                    </td>
+                    <td>
+                      <span className="block truncate" title={box.image}>
+                        {box.image ?? '—'}
                       </span>
-                    </div>
-                  </div>
+                    </td>
+                    <td>{box.cpu ?? '—'} vCPU</td>
+                    <td>{box.memory ?? '—'} GiB</td>
+                    <td title={box.updatedAt}>{getRelativeTimeString(box.updatedAt, '—').relativeTimeString}</td>
+                    <td onClick={(event) => event.stopPropagation()}>
+                      <div className="box-actions">{renderActions(box)}</div>
+                    </td>
+                  </tr>
                 )
               })}
+            </tbody>
+          </table>
+        )}
       </div>
-
-      <ResourcePagination
-        pageIndex={pageIndex}
-        pageSize={pageSize}
-        pageCount={pageCount}
-        totalItems={totalItems}
-        isPagingLocked={isPagingLocked}
-        isPageFetching={isPageFetching}
-        itemRangeLabel={itemRangeLabel}
-        onPaginationChange={onPaginationChange}
-      />
+      <div
+        inert={isPageFetching || undefined}
+        hidden={view !== 'cards'}
+        className="box-scroll box-grid"
+        role="region"
+        aria-label="Box cards"
+        aria-busy={isPageFetching}
+      >
+        {!data.length
+          ? emptyState
+          : data.map((box) => {
+              const name = getBoxDisplayName(box)
+              const selected = box.id === selectedId
+              return (
+                <div
+                  key={box.id}
+                  role="group"
+                  aria-label={name}
+                  onClick={() => {
+                    if (!isSelectingText()) onRowClick?.(box)
+                  }}
+                  className={cn('box-card group', onRowClick && 'cursor-pointer', selected && 'is-selected')}
+                >
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <div className="box-identity">
+                      <Cube />
+                      <button
+                        className="box-name"
+                        type="button"
+                        title={name}
+                        disabled={!onRowClick}
+                        aria-current={(selected && view === 'cards') || undefined}
+                      >
+                        {name}
+                      </button>
+                      <CopyNameButton name={name} className="box-copy" />
+                    </div>
+                    <BoxStatusIndicator box={box} />
+                  </div>
+                  <span className="truncate font-mono text-meta text-muted-foreground" title={box.image}>
+                    {box.image ?? '—'}
+                  </span>
+                  <div className="flex items-center justify-between gap-1 border-t pt-2 text-meta text-muted-foreground">
+                    <span title={box.updatedAt}>{getRelativeTimeString(box.updatedAt, '—').relativeTimeString}</span>
+                    <div className="box-actions" onClick={(e) => e.stopPropagation()}>
+                      {renderActions(box, undefined, 'size-4', true)}
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+      </div>
+      {pageCount > 1 || pageIndex > 0 || pageSize !== DEFAULT_PAGE_SIZE ? (
+        <ResourcePagination
+          pageIndex={pageIndex}
+          pageSize={pageSize}
+          pageCount={pageCount}
+          totalItems={totalItems}
+          isPagingLocked={isPagingLocked}
+          isPageFetching={isPageFetching}
+          itemRangeLabel={itemRangeLabel}
+          onPaginationChange={onPaginationChange}
+        />
+      ) : (
+        <div className="box-count" role="status">
+          {isPageFetching
+            ? 'Loading Boxes…'
+            : totalItems.toLocaleString('en-US') + (totalItems === 1 ? ' Box' : ' Boxes')}
+        </div>
+      )}
     </div>
+  )
+}
+
+function Cube() {
+  return (
+    <svg
+      className="box-cube"
+      viewBox="0 0 26 28"
+      fill="none"
+      stroke="currentColor"
+      strokeLinejoin="round"
+      strokeWidth="1.1"
+      aria-hidden="true"
+    >
+      <path d="M13 1 24 7.3v13L13 27 2 20.3v-13Z" fill="hsl(var(--background))" />
+      <path d="m2 7.3 11 6.5 11-6.5v13L13 27 2 20.3Z" fill="currentColor" fillOpacity=".08" />
+      <path d="M13 13.8v13L24 20.3v-13Z" fill="currentColor" fillOpacity=".13" />
+    </svg>
   )
 }

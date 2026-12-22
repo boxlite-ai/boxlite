@@ -6,7 +6,7 @@
 import type { Box } from '@boxlite-ai/api-client'
 import { BoxDetailField } from './BoxDetailFields'
 
-function duration(seconds: number): string {
+export function duration(seconds: number): string {
   const parts: string[] = []
   for (const [unit, size] of [
     ['d', 86400],

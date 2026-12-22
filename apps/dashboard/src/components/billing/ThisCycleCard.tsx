@@ -6,7 +6,7 @@
 import { OrganizationPlan, Plan } from '@/billing-api'
 import { Metric, Panel, PanelNote, SectionTitle, SegmentedBar } from '@/components/ascii'
 import { queuedChange } from '@/components/billing/planChange'
-import { Skeleton } from '@/components/ui/skeleton'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { useOwnerPlanQuery } from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useRunningBoxCountQuery } from '@/hooks/queries/useRunningBoxCountQuery'
@@ -83,7 +83,7 @@ export function ThisCycleCard() {
       <section>
         <SectionTitle title="This Cycle" />
         <Panel className="px-[22px] py-6">
-          <Skeleton className="h-[72px] w-full" />
+          <ResourceLoadingState title="Loading billing cycle…" />
         </Panel>
       </section>
     )
@@ -119,13 +119,9 @@ export function ThisCycleCard() {
 
         {!unlimited && (
           <div className="border-t border-border px-[22px] py-4">
-            <div className="flex items-center gap-4 font-mono text-meta">
-              <span className="w-[100px] shrink-0 font-sans uppercase tracking-[0.5px] text-muted-foreground">
-                Quota used
-              </span>
-              <span className="w-[140px] shrink-0 tabular-nums text-foreground">
-                {formatAmount(plan.quotaConsumedCents)} used
-              </span>
+            <div className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-2 font-mono text-meta max-sm:[&>:last-child]:col-span-2 sm:grid-cols-[100px_140px_1fr]">
+              <span className="font-sans uppercase tracking-[0.5px] text-muted-foreground">Quota used</span>
+              <span className="tabular-nums text-foreground">{formatAmount(plan.quotaConsumedCents)} used</span>
               <SegmentedBar used={plan.quotaConsumedCents} limit={plan.includedQuotaCents ?? 0} />
             </div>
             <PanelNote>Included in plan · resets each cycle · unused quota does not carry over</PanelNote>
@@ -134,11 +130,9 @@ export function ThisCycleCard() {
 
         {concurrencyLimit != null && runningBoxes != null && (
           <div className="border-t border-border px-[22px] py-4">
-            <div className="flex items-center gap-4 font-mono text-meta">
-              <span className="w-[100px] shrink-0 font-sans uppercase tracking-[0.5px] text-muted-foreground">
-                Concurrent boxes
-              </span>
-              <span className="w-[140px] shrink-0 tabular-nums text-foreground">
+            <div className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-2 font-mono text-meta max-sm:[&>:last-child]:col-span-2 sm:grid-cols-[100px_140px_1fr]">
+              <span className="font-sans uppercase tracking-[0.5px] text-muted-foreground">Concurrent boxes</span>
+              <span className="tabular-nums text-foreground">
                 {runningBoxes} / {concurrencyLimit}
               </span>
               <SegmentedBar used={runningBoxes} limit={concurrencyLimit} />

@@ -11,7 +11,7 @@ import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-p
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { AlertCircle, RefreshCw } from '@/components/ui/icon'
 import { Separator } from '@/components/ui/separator'
-import { Spinner } from '@/components/ui/spinner'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useOwnerBoxUsageQuery } from '@/hooks/queries/billingQueries'
 import { useUsagePricesQuery } from '@/hooks/queries/useUsagePricesQuery'
@@ -140,7 +140,7 @@ export function UsageCostCard() {
           </Empty>
         ) : !total ? (
           <div className="flex h-[180px] items-center justify-center">
-            <Spinner className="size-6" />
+            <ResourceLoadingState title="Loading usage and cost…" />
           </div>
         ) : (
           <>

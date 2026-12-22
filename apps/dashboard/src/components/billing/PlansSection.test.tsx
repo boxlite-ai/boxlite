@@ -115,10 +115,12 @@ describe('Plans section states', () => {
       else expect(state.eligibility.refetch).toHaveBeenCalledOnce()
     }
   })
-  it('shows a loading surface instead of an empty comparison during catalogue loading', () => {
+  it('announces catalogue loading once without drawing placeholder plans', () => {
     state.catalog.isLoading = true
     const host = render()
+    expect(host.querySelectorAll('[role="status"]')).toHaveLength(1)
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Loading plans')
+    expect(host.querySelector('[class*="skeleton-shimmer"]')).toBeNull()
     expect(host.querySelector('table')).toBeNull()
   })
   it('retries both owner queries after an error', () => {

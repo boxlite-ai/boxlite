@@ -1,22 +1,19 @@
-import {
-  ResourceFilter,
-  ResourceLoadingState,
-  ResourceErrorState,
-  ResourceErrorNotice,
-} from '@/components/ResourceLayout'
 /*
  * Copyright 2025 Daytona Platforms Inc.
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ResourceErrorState, ResourceErrorNotice } from '@/components/ResourceLayout'
+import { LoadingStatus } from '@/components/LoadingStatus'
 import { CheckpointCreateDialog } from '@/components/CheckpointCreateDialog'
 import { useCheckpointCapabilities } from '@/hooks/queries/useCheckpointCapabilities'
 import { OrganizationSuspendedError } from '@/api/errors'
 import { AsciiButton } from '@/components/ascii'
 import { CreateBoxDialog } from '@/components/Box/CreateBoxDialog'
-import { BoxTable } from '@/components/BoxTable'
-import { Activity, Container, Plus, Square } from '@/components/ui/icon'
+import { BoxBrowser } from '@/components/BoxTable/BoxBrowser'
+import { BoxFiltersControl } from '@/components/BoxTable/BoxFiltersControl'
+import { LayoutGrid, List, Plus } from '@/components/ui/icon'
 
 import {
   AlertDialog,
@@ -52,7 +49,6 @@ import {
   readOnboardingProgress,
   type OnboardingProgress,
 } from '@/lib/onboarding-progress'
-import { getBoxRouteId } from '@/lib/box-identity'
 import { pluralize } from '@/lib/utils'
 import {
   OrganizationRolePermissionsEnum,
@@ -60,20 +56,16 @@ import {
   Box,
   BoxDesiredState,
   BoxState,
-  ListBoxesPaginatedStatesEnum,
 } from '@boxlite-ai/api-client'
 import { QueryKey, useQuery, useQueryClient } from '@tanstack/react-query'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
-import { generatePath, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { getBoxDisplayName } from '@/lib/box-identity'
 import { toast } from 'sonner'
 
-// Below this many boxes the table already provides the fleet summary.
-const FLEET_THRESHOLD = 10
-
-/** Lists and filters paginated Boxes, with organization-wide fleet counts and permission-gated lifecycle actions. */
+/** Lists and filters paginated Boxes, with permission-gated lifecycle actions. */
 const Boxes: React.FC = () => {
   usePageTitle('Boxes')
   const api = useApi()
@@ -126,6 +118,7 @@ const Boxes: React.FC = () => {
 
   // Filters
 
+  const [view, setView] = useState<'cards' | 'list'>('list')
   const [filters, setFilters] = useState<BoxFilters>({})
 
   const handleFiltersChange = useCallback((filters: BoxFilters) => {
@@ -163,15 +156,12 @@ const Boxes: React.FC = () => {
 
   const {
     data: boxesData,
-    isLoading: boxesDataIsLoading,
     isPlaceholderData: boxesDataIsPlaceholderData,
     error: boxesDataError,
     isFetching: boxesFetching,
     refetch: refetchBoxes,
   } = useBoxes(queryKey, queryParams)
   const hasBoxes = (boxesData?.items.length ?? 0) > 0 || (boxesData?.total ?? 0) > 0
-  // Zero boxes and no filter narrowing the view: nothing to list, so the page
-  // leads with how boxes get made.
 
   const updateBoxInCache = useCallback(
     (boxId: string, updates: Partial<Box>) => {
@@ -203,25 +193,15 @@ const Boxes: React.FC = () => {
     [queryClient, queryKey],
   )
 
-  /**
-   * Marks all box queries for this organization as stale.
-   *
-   * Useful when box event occurs and we don't have a good way of knowing for which combination of query parameters the box would be shown.
-   *
-   * @param shouldRefetchActiveQueries If true, only active queries will be refetched. Otherwise, no queries will be refetched.
-   */
   const markAllBoxQueriesAsStale = useCallback(
-    async (shouldRefetchActiveQueries = false) => {
+    async (shouldRefetchActiveQueries = Boolean(filters.states?.length)) => {
       queryClient.invalidateQueries({
         queryKey: baseQueryKey,
         refetchType: shouldRefetchActiveQueries ? 'active' : 'none',
       })
-      // The stat-card counts live under a separate query key, so the list
-      // invalidation above misses them. Refetch them on every box change
-      // (action or socket push) so the cards stay in sync with the list.
       queryClient.invalidateQueries({ queryKey: ['boxesCount'], refetchType: 'active' })
     },
-    [queryClient, baseQueryKey],
+    [queryClient, baseQueryKey, filters.states],
   )
 
   /**
@@ -292,7 +272,8 @@ const Boxes: React.FC = () => {
       const isDefaultSorting =
         sorting.field === DEFAULT_BOX_SORTING.field && sorting.direction === DEFAULT_BOX_SORTING.direction
 
-      const shouldRefetchActiveQueries = isFirstPage && isDefaultFilters && isDefaultSorting
+      const shouldRefetchActiveQueries =
+        Boolean(filters.states?.length) || (isFirstPage && isDefaultFilters && isDefaultSorting)
 
       markAllBoxQueriesAsStale(shouldRefetchActiveQueries)
     }
@@ -317,7 +298,7 @@ const Boxes: React.FC = () => {
         performBoxStateOptimisticUpdate(data.box.id, updatedState)
       }
 
-      markAllBoxQueriesAsStale(updatedState === BoxState.DESTROYED)
+      markAllBoxQueriesAsStale(updatedState === BoxState.DESTROYED || Boolean(filters.states?.length))
     }
 
     const handleBoxDesiredStateUpdatedEvent = (data: {
@@ -638,10 +619,9 @@ const Boxes: React.FC = () => {
     result.successfulIds.forEach(removeBoxFromCache)
   }
 
-  // Fleet overview — real data, independent of the table's current filter/page.
+  // Only the fresh, unfiltered organization total can route an empty workspace to Quickstart.
   const orgId = selectedOrganization?.id
 
-  // Counts come straight from the paginated endpoint's `total` (limit=1, no full fetch).
   const totalBoxesQuery = useQuery({
     queryKey: ['boxesCount', orgId, 'all'],
     queryFn: async () => (await boxApi.listBoxesPaginated(orgId, 1, 1)).data.total,
@@ -650,29 +630,6 @@ const Boxes: React.FC = () => {
     // Boxes made through the SDK or Quickstart leave no trace in this cache, so recount on every visit.
     refetchOnMount: 'always',
   })
-  const runningBoxesQuery = useQuery({
-    queryKey: ['boxesCount', orgId, 'running'],
-    queryFn: async () =>
-      (
-        await boxApi.listBoxesPaginated(orgId, 1, 1, undefined, undefined, undefined, undefined, [
-          ListBoxesPaginatedStatesEnum.STARTED,
-        ])
-      ).data.total,
-    enabled: !!orgId,
-    staleTime: 10_000,
-  })
-  const stoppedBoxesQuery = useQuery({
-    queryKey: ['boxesCount', orgId, 'stopped'],
-    queryFn: async () =>
-      (
-        await boxApi.listBoxesPaginated(orgId, 1, 1, undefined, undefined, undefined, undefined, [
-          ListBoxesPaginatedStatesEnum.STOPPED,
-        ])
-      ).data.total,
-    enabled: !!orgId,
-    staleTime: 10_000,
-  })
-
   // An organization with no Boxes, running or stopped, gets Quickstart instead of an empty table.
   // Only a count fetched successfully during this visit decides; a cached zero may predate the first Box.
   const noBoxes =
@@ -684,68 +641,37 @@ const Boxes: React.FC = () => {
     if (noBoxes) navigate(RoutePath.QUICKSTART, { replace: true })
   }, [noBoxes, navigate])
 
-  const totalBoxesDisplay = totalBoxesQuery.data != null ? totalBoxesQuery.data.toLocaleString('en-US') : '…'
-  const runningBoxesDisplay = runningBoxesQuery.data != null ? runningBoxesQuery.data.toLocaleString('en-US') : '…'
-  const stoppedBoxesDisplay = stoppedBoxesQuery.data != null ? stoppedBoxesQuery.data.toLocaleString('en-US') : '…'
-
   if (noBoxes) return null
 
   return (
-    <div className="page-container flex h-[var(--app-content-height,calc(100svh_-_60px))] min-h-0 flex-col pt-5 lg:pt-[26px]">
-      {/* header */}
-      <div className="resource-page-header flex items-end justify-between">
-        <div>
-          <h1 className="font-display text-page font-semibold text-foreground">Boxes</h1>
-          {/* A wrapping flex row: when the link drops to its own line it starts at the text edge. */}
-          <p className="mt-2 flex flex-wrap items-center gap-x-3 text-body leading-relaxed text-muted-foreground">
-            <span>Create Boxes to run agentic workloads and apps in isolated environments.</span>
-            <button
-              type="button"
-              onClick={() => navigate(RoutePath.QUICKSTART)}
-              className="resource-guide-link inline-flex min-h-6 items-center"
-            >
-              First time here? Follow Quickstart →
-            </button>
-          </p>
-        </div>
-      </div>
-
-      {(totalBoxesQuery.data ?? 0) >= FLEET_THRESHOLD && (
-        <dl
-          className="mb-4 grid shrink-0 grid-cols-3 border-y border-border bg-gradient-to-r from-card/80 to-card/20 py-3"
-          aria-label="Boxes overview"
-        >
-          {[
-            { label: 'Total boxes', value: totalBoxesDisplay, icon: Container, color: 'text-brand' },
-            { label: 'Running', value: runningBoxesDisplay, icon: Activity, color: 'text-success' },
-            { label: 'Stopped', value: stoppedBoxesDisplay, icon: Square, color: 'text-muted-foreground' },
-          ].map(({ label, value, icon: Icon, color }) => (
-            <div key={label} className="relative min-w-0 border-border px-3 sm:px-5 [&:not(:first-child)]:border-l">
-              <dt className="font-sans text-meta leading-4 tracking-[0.06em] text-muted-foreground">
-                {label}
-                <Icon
-                  aria-hidden="true"
-                  className={`absolute right-5 top-1/2 hidden size-[18px] -translate-y-1/2 sm:block ${color}`}
-                />
-              </dt>
-              <dd className="break-all font-mono text-section font-medium leading-6 tracking-tight tabular-nums sm:pr-7">
-                {value}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
-
-      {/* toolbar */}
-      <div className="resource-toolbar">
-        <ResourceFilter
-          label="Filter boxes"
-          disabled={boxesDataIsLoading}
-          value={filters.idOrName ?? ''}
-          onChange={(value) => handleFiltersChange({ ...filters, idOrName: value || undefined })}
+    <main className="box-workspace flex h-[var(--app-content-height)] min-h-0 flex-col">
+      <header className="box-toolbar">
+        <h1 className="resource-title mr-auto">Boxes</h1>
+        <BoxFiltersControl
+          filters={filters}
+          onChange={handleFiltersChange}
           count={boxesDataIsPlaceholderData ? '—' : (boxesData?.total ?? '—')}
         />
-        <div className="flex-1" />
+        <div className="box-layout-switch" role="group" aria-label="Box layout">
+          {(
+            [
+              ['cards', LayoutGrid],
+              ['list', List],
+            ] as const
+          ).map(([layout, Icon]) => (
+            <button
+              key={layout}
+              type="button"
+              aria-label={layout === 'cards' ? 'Card view' : 'List view'}
+              title={layout === 'cards' ? 'Card view' : 'List view'}
+              aria-pressed={layout === view}
+              onClick={() => setView(layout)}
+              className="flex h-[30px] w-[34px] items-center justify-center rounded-inset text-muted-foreground hover:text-primary aria-pressed:bg-muted aria-pressed:text-primary"
+            >
+              <Icon className="size-4" strokeWidth={1.8} />
+            </button>
+          ))}
+        </div>
         {authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES) && (
           <CreateBoxDialog
             open={createBoxOpen}
@@ -756,7 +682,7 @@ const Boxes: React.FC = () => {
           >
             <AsciiButton
               variant="primary"
-              className="h-11 sm:h-9"
+              className="box-create"
               type="button"
               title="New Box"
               data-console-action="new_box"
@@ -766,9 +692,9 @@ const Boxes: React.FC = () => {
             </AsciiButton>
           </CreateBoxDialog>
         )}
-      </div>
+      </header>
 
-      <div className="resource-content mt-[14px]">
+      <div className="resource-content">
         {boxesData === undefined ? (
           boxesDataError ? (
             <ResourceErrorState
@@ -777,7 +703,7 @@ const Boxes: React.FC = () => {
               onRetry={() => void refetchBoxes()}
             />
           ) : (
-            <ResourceLoadingState title="Loading Boxes…" />
+            <LoadingStatus title="Loading Boxes…" offerHelp />
           )
         ) : (
           <>
@@ -788,7 +714,9 @@ const Boxes: React.FC = () => {
                 onRetry={() => void refetchBoxes()}
               />
             )}
-            <BoxTable
+            <BoxBrowser
+              key={orgId}
+              view={view}
               onCreateCheckpoint={
                 checkpointCapabilities.data?.checkpoints_enabled && selectedOrganization
                   ? (box) => setCheckpointSource({ box, organizationId: selectedOrganization.id })
@@ -805,14 +733,10 @@ const Boxes: React.FC = () => {
               handleBulkDelete={handleBulkDelete}
               handleBulkStart={handleBulkStart}
               handleBulkStop={handleBulkStop}
-              data={boxesData?.items || []}
-              loading={boxesDataIsLoading}
+              data={boxesData.items}
               isPageFetching={boxesDataIsPlaceholderData}
-              onRowClick={(box: Box) => {
-                navigate(generatePath(RoutePath.BOX_DETAILS, { boxId: getBoxRouteId(box) }))
-              }}
-              pageCount={boxesData?.totalPages || 0}
-              totalItems={boxesData?.total || 0}
+              pageCount={boxesData.totalPages || 0}
+              totalItems={boxesData.total || 0}
               onPaginationChange={handlePaginationChange}
               pagination={{
                 pageIndex: paginationParams.pageIndex,
@@ -865,7 +789,7 @@ const Boxes: React.FC = () => {
           </AlertDialogContent>
         </AlertDialog>
       )}
-    </div>
+    </main>
   )
 }
 

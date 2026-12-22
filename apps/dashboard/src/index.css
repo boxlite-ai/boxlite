@@ -3,6 +3,13 @@
 @tailwind utilities;
 
 @font-face {
+  font-family: 'Manrope';
+  src: url('/fonts/Manrope.woff2') format('woff2');
+  font-weight: 300 800;
+  font-display: swap;
+}
+
+@font-face {
   font-family: 'Inter';
   src: url('/fonts/InterVariable-4.001.woff2') format('woff2');
   font-style: normal;
@@ -32,7 +39,7 @@ html {
 
 @layer components {
   .page-container {
-    @apply w-full min-w-0 px-4 sm:px-6 lg:px-10;
+    @apply w-full min-w-0 px-4 md:px-6 min-[1160px]:px-8;
   }
 }
 
@@ -44,40 +51,36 @@ body {
 }
 
 @layer base {
-  /* Token mapping: design palette (#13161B / #00B0F0 / #5ad67d …) expressed as the
-     HSL triples the shadcn primitives already consume, so re-skinning is a token swap.
-     Verified exact: hsl(196 100% 47%) === #00B0F0 (the accent/brand blue). */
+  /* Website colors expressed as HSL channels for the shared control primitives. */
   :root {
-    --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-sans:
+      'Manrope', 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --font-mono: 'Commit Mono', ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Consolas, monospace;
 
-    /* light theme — bg #FFFFFF, card #F3F4F6, fg #13161B, dim #6B7079, border #E2E5EA */
     --background: 0 0% 100%;
-    --foreground: 218 17% 9%;
-    --card: 220 14% 96%;
-    --card-foreground: 218 17% 9%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 218 17% 9%;
-    --primary: 218 17% 9%;
+    --foreground: 200.377 67.089% 15.49%;
+    --card: 0 0% 100%;
+    --card-foreground: var(--foreground);
+    --popover: var(--card);
+    --popover-foreground: var(--foreground);
+    --primary: 194.622 100% 23.333%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 220 14% 96%;
-    --secondary-foreground: 218 17% 9%;
-    --muted: 220 14% 96%;
-    --muted-foreground: 219 6% 42%;
-    --accent: 220 14% 93%;
-    --accent-foreground: 218 17% 9%;
+    --secondary: 196.364 52.381% 95.882%;
+    --secondary-foreground: var(--foreground);
+    --muted: var(--secondary);
+    --muted-foreground: 200.488 21.244% 37.843%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--foreground);
 
-    /* brand accent (the design's --accent blue) — kept distinct from shadcn's neutral
-       hover "accent" so hovers stay neutral and the blue stays intentional. */
-    --brand: 196 100% 47%;
-    --link: #0077a3;
-    --brand-foreground: 218 17% 9%;
+    --brand: var(--primary);
+    --link: #005f83;
+    --brand-foreground: var(--primary-foreground);
 
-    --border: 218 16% 90%;
-    --border-hover: 218 10% 75%;
-    --border-selected: 218 8% 55%;
-    --input: 218 16% 90%;
-    --ring: 196 100% 47%;
+    --border: 200 31.579% 85.098%;
+    --border-hover: 198.14 18.143% 46.471%;
+    --border-selected: var(--primary);
+    --input: var(--border);
+    --ring: var(--primary);
 
     --chart-1: 196 100% 47%;
     --chart-2: 137 60% 45%;
@@ -87,7 +90,6 @@ body {
     --chart-6: 196 60% 35%;
     --chart-7: 5 71% 52%;
 
-    --radius: 0rem;
     --spacing: 0.25rem;
 
     /* Flat, bordered surfaces; shadow reserved for floating overlays only. */
@@ -115,53 +117,52 @@ body {
     --destructive-foreground: 5 66% 46%;
     --destructive-separator: 5 48% 85%;
 
-    --sidebar-background: var(--background);
-    --sidebar-foreground: 0 0% 35%;
-    --sidebar-primary: 218 17% 9%;
-    --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 0 0% 94%;
-    --sidebar-accent-foreground: var(--selection-foreground);
-    --sidebar-border: 218 16% 90%;
-    --sidebar-ring: 196 100% 47%;
+    --sidebar-background: var(--card);
+    --sidebar-foreground: 199.245 33.333% 31.176%;
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-accent: var(--selection);
+    --sidebar-accent-foreground: var(--primary);
+    --sidebar-border: var(--border);
+    --sidebar-ring: var(--ring);
 
-    --code-background: 216 33% 97%;
+    --code-background: var(--secondary);
 
-    --scrollbar-track: 220 14% 96%;
-    --scrollbar-thumb: 218 16% 74%;
-    --scrollbar-thumb-hover: 196 100% 47%;
-    --control-hover: 0 0% 96%;
-    --selection: 0 0% 84%;
+    --scrollbar-track: var(--background);
+    --scrollbar-thumb: var(--border-hover);
+    --scrollbar-thumb-hover: var(--primary);
+    --control-hover: var(--secondary);
+    --selection: 196.364 68.75% 93.725%;
     --selection-foreground: var(--foreground);
-    --sidebar-muted-foreground: 0 0% 42%;
-    --sidebar-hover: var(--control-hover);
+    --sidebar-muted-foreground: var(--muted-foreground);
+    --sidebar-hover: var(--secondary);
   }
 
   .dark {
-    /* Neutral near-black surfaces; semantic state and brand colors retain their hues. */
-    --background: 0 0% 4%;
-    --foreground: 0 0% 100%;
-    --card: 0 0% 7%;
-    --card-foreground: 0 0% 100%;
-    --popover: 0 0% 9%;
-    --popover-foreground: 0 0% 100%;
-    --primary: 0 0% 100%;
-    --primary-foreground: 0 0% 4%;
-    --secondary: 0 0% 7%;
-    --secondary-foreground: 0 0% 100%;
-    --muted: 0 0% 7%;
-    --muted-foreground: 0 0% 62%;
-    --accent: 0 0% 12%;
-    --accent-foreground: 0 0% 100%;
+    --background: 208.966 64.444% 8.824%;
+    --foreground: 204 50% 96.078%;
+    --card: 207 54.054% 14.51%;
+    --card-foreground: var(--foreground);
+    --popover: var(--card);
+    --popover-foreground: var(--foreground);
+    --primary: 195.6 94.34% 79.216%;
+    --primary-foreground: 205.333 78.947% 11.176%;
+    --secondary: 206.667 48.387% 18.235%;
+    --secondary-foreground: var(--foreground);
+    --muted: var(--secondary);
+    --muted-foreground: 205.116 27.044% 68.824%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--foreground);
 
-    --brand: 196 100% 47%;
-    --link: #49bde8;
-    --brand-foreground: 218 17% 9%;
+    --brand: var(--primary);
+    --link: #89dafa;
+    --brand-foreground: var(--primary-foreground);
 
-    --border: 0 0% 16%;
-    --border-hover: 0 0% 23%;
-    --border-selected: 0 0% 30%;
-    --input: 0 0% 16%;
-    --ring: 196 100% 47%;
+    --border: 206.512 32.824% 25.686%;
+    --border-hover: 204.49 26.203% 63.333%;
+    --border-selected: var(--primary);
+    --input: var(--border);
+    --ring: var(--primary);
 
     --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 28px -8px rgba(0, 0, 0, 0.55);
     --shadow-card-hover: 0 2px 4px rgba(0, 0, 0, 0.5), 0 16px 36px -10px rgba(0, 0, 0, 0.65);
@@ -195,25 +196,25 @@ body {
     --destructive-foreground: 5 85% 72%;
     --destructive-separator: 5 29% 18%;
 
-    --sidebar-background: var(--background);
-    --sidebar-foreground: 0 0% 68%;
-    --sidebar-primary: 0 0% 100%;
-    --sidebar-primary-foreground: 0 0% 4%;
-    --sidebar-accent: 0 0% 13%;
-    --sidebar-accent-foreground: var(--selection-foreground);
-    --sidebar-border: 0 0% 16%;
-    --sidebar-ring: 196 100% 47%;
+    --sidebar-background: var(--card);
+    --sidebar-foreground: 202.5 29.63% 78.824%;
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-accent: var(--selection);
+    --sidebar-accent-foreground: var(--primary);
+    --sidebar-border: var(--border);
+    --sidebar-ring: var(--ring);
 
-    --code-background: 0 0% 3%;
+    --code-background: var(--secondary);
 
-    --scrollbar-track: 0 0% 3%;
-    --scrollbar-thumb: 0 0% 24%;
-    --scrollbar-thumb-hover: 196 100% 47%;
-    --control-hover: 0 0% 10%;
-    --selection: 0 0% 24%;
+    --scrollbar-track: var(--background);
+    --scrollbar-thumb: var(--border-hover);
+    --scrollbar-thumb-hover: var(--primary);
+    --control-hover: var(--secondary);
+    --selection: 204.444 50.943% 20.784%;
     --selection-foreground: var(--foreground);
-    --sidebar-muted-foreground: 0 0% 68%;
-    --sidebar-hover: var(--control-hover);
+    --sidebar-muted-foreground: var(--muted-foreground);
+    --sidebar-hover: var(--secondary);
   }
 
   html {
@@ -331,36 +332,6 @@ body {
   @keyframes spin {
     to {
       transform: rotate(360deg);
-    }
-  }
-
-  /* A box assembling: one face's outline draws in, holds while its siblings
-     arrive, then all three clear together for the next pass. */
-  @keyframes box-draw {
-    0% {
-      stroke-dashoffset: 140;
-    }
-    28%,
-    82% {
-      stroke-dashoffset: 0;
-    }
-    100% {
-      stroke-dashoffset: 140;
-    }
-  }
-
-  /* The top face catches the light once the three faces have met. */
-  @keyframes box-lit {
-    0%,
-    22% {
-      fill-opacity: 0;
-    }
-    42% {
-      fill-opacity: 0.18;
-    }
-    70%,
-    100% {
-      fill-opacity: 0;
     }
   }
 
@@ -549,25 +520,252 @@ body {
   tab-size: 4;
 }
 
+@property --sidebar-progress {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 1;
+}
+
 /* Shared desktop resource contracts. Consumers opt in; business layouts remain local. */
 @layer components {
+  .workspace {
+    --app-header-height: 64px;
+    --app-content-height: calc(100svh - var(--app-header-height) - var(--app-banner-height, 0px));
+    --nav-line: color-mix(in srgb, hsl(var(--border)) 60%, hsl(var(--background)));
+    --nav-ink: color-mix(in srgb, hsl(var(--foreground)) 50%, hsl(var(--muted-foreground)));
+    --nav-surface: color-mix(in srgb, hsl(var(--secondary)) 54%, hsl(var(--background)));
+    @apply flex min-h-0 min-w-0 flex-1 flex-col;
+  }
+  .dark .workspace {
+    --nav-surface: color-mix(in srgb, hsl(var(--secondary)) 26%, hsl(var(--background)));
+  }
+  .workspace-navigation {
+    @apply sticky z-40 flex shrink-0 items-center border-b bg-background pl-3.5 pr-2 md:pl-[18px] md:pr-4;
+    height: var(--app-header-height);
+    border-color: var(--nav-line);
+  }
+  .workspace-identity {
+    --mark: 32px;
+    @apply relative mr-auto flex h-full min-w-0 items-center;
+    width: min(280px, 60%);
+  }
+  .console-brand {
+    @apply inline-flex items-center gap-2.5 text-foreground;
+    font: 800 16px/1.25 var(--font-sans);
+    letter-spacing: -0.04em;
+  }
+  .console-brand > :first-child {
+    width: var(--mark);
+    height: var(--mark);
+  }
+  .console-brand > :last-child {
+    margin-top: -18px;
+  }
+  .workspace-organization {
+    @apply absolute top-1/2 min-w-0 text-muted-foreground;
+    left: calc(var(--mark) + 10px);
+    right: 0;
+  }
+  .workspace-collapse,
+  .workspace-menu,
+  .workspace-profile {
+    @apply inline-flex size-11 shrink-0 items-center justify-center rounded-control text-foreground transition-colors hover:bg-control-hover data-[state=open]:bg-selection;
+  }
+  .workspace-profile {
+    @apply gap-2 md:w-auto md:px-2;
+  }
+  .workspace-links,
+  .workspace-profile > .truncate {
+    display: none;
+  }
+  .workspace-profile > svg {
+    @apply hidden md:inline;
+  }
+  .console-nav {
+    @apply inline-flex h-10 shrink-0 items-center gap-2 rounded-control px-3 text-body font-medium hover:bg-muted hover:text-primary;
+    color: var(--nav-ink, hsl(var(--foreground)));
+  }
+  .console-nav[aria-current='page'] {
+    @apply bg-muted font-bold text-primary;
+  }
+  .workspace-menu {
+    @apply -ml-2 mr-1;
+  }
+  .workspace-drawer {
+    @apply min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4;
+  }
+  .workspace-drawer .console-nav {
+    @apply h-11 gap-3;
+  }
+  .console-nav.billing-link {
+    @apply h-auto min-h-11 flex-wrap gap-y-0;
+  }
+  .workspace-preview-label {
+    @apply pointer-events-none fixed right-[60px] top-6 z-50 text-label leading-4 text-muted-foreground md:right-[100px];
+  }
+  @media (min-width: 1024px) {
+    .workspace {
+      --nav-width: clamp(188px, 18.8vw, 218px);
+      --sidebar-progress: 1;
+      overflow-x: clip;
+      /* Make room for the top bar before the page title reaches the fixed toggle. */
+      --app-header-height: calc(64px * (1 - var(--sidebar-progress) * var(--sidebar-progress)));
+      flex-direction: row;
+    }
+    .workspace[data-sidebar='closed'] {
+      --sidebar-progress: 0;
+    }
+    /* Keep the controls full size. Only the space reserved beside the page changes. */
+    .workspace-navigation {
+      @apply pointer-events-none flex-col items-stretch border-0 bg-transparent p-0;
+      width: var(--nav-width);
+      height: calc(100svh - var(--app-banner-height, 0px));
+      margin-right: calc(var(--nav-width) * (var(--sidebar-progress) - 1));
+    }
+    .workspace-content {
+      padding-top: var(--app-header-height);
+    }
+    .workspace-navigation::before,
+    .workspace-navigation::after {
+      content: '';
+      @apply absolute left-0 top-0 -z-10;
+      border-color: var(--nav-line);
+    }
+    .workspace-navigation::before {
+      @apply h-16 w-screen border-b bg-background;
+      transform: translateY(calc(var(--app-header-height) - 64px));
+    }
+    .workspace-navigation::after {
+      @apply size-full border-r;
+      background: var(--nav-surface);
+      transform: translateX(calc(100% * (var(--sidebar-progress) - 1)));
+    }
+    .workspace-collapse {
+      @apply size-9 text-muted-foreground;
+    }
+    .workspace-identity {
+      @apply pointer-events-auto h-[68px] shrink-0 pl-3.5 pr-[13px];
+      width: var(--nav-width);
+    }
+    .workspace-organization {
+      left: 56px;
+      right: 53px;
+    }
+    .workspace-links {
+      @apply pointer-events-auto block min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3 pt-1.5;
+      width: calc(var(--nav-width) - 1px);
+      scrollbar-width: thin;
+      transform: translateX(calc(var(--nav-width) * (var(--sidebar-progress) - 1)));
+      opacity: min(1, var(--sidebar-progress) * 1.25);
+    }
+    .workspace-links[inert] {
+      @apply pointer-events-none invisible;
+    }
+    .workspace-links .console-nav {
+      @apply h-[33px] justify-start gap-[11px] px-[11px] text-body font-semibold tracking-[-0.01em];
+      color: hsl(var(--foreground));
+    }
+    .workspace-links > [role='group'] {
+      margin-top: 14px;
+    }
+    .workspace-links > [role='group'] > div:first-child {
+      font-size: 11px;
+      margin-bottom: 4px;
+    }
+    .workspace-links .navigation-icon {
+      @apply size-[17px];
+    }
+    .workspace-navigation .console-nav[aria-current='page'] {
+      @apply font-bold text-primary;
+      background: hsl(var(--selection));
+    }
+    .workspace-links .billing-link {
+      @apply h-auto min-h-[33px] gap-y-0;
+    }
+    .workspace-profile {
+      @apply pointer-events-auto;
+    }
+    .workspace[data-sidebar='open'] .workspace-profile > .truncate {
+      display: inline;
+    }
+    .workspace[data-sidebar='open'] .workspace-profile {
+      @apply relative mb-3.5 ml-3 mt-[5px] justify-start gap-2.5 px-2 font-semibold;
+      width: calc(var(--nav-width) - 25px);
+      outline-offset: -2px;
+      opacity: calc(2 * var(--sidebar-progress) - 1);
+    }
+    .workspace[data-sidebar='open'] .workspace-profile::before {
+      content: '';
+      @apply absolute inset-x-0 -top-[5px] border-t;
+      border-color: var(--nav-line);
+    }
+    .workspace[data-sidebar='closed'] .workspace-profile {
+      @apply fixed right-4;
+      top: calc(var(--app-banner-height, 0px) + 10px);
+      opacity: calc(1 - 2 * var(--sidebar-progress));
+    }
+    .workspace-profile > svg {
+      margin-left: auto;
+    }
+    .workspace-preview-label {
+      @apply left-[70px] right-auto top-0;
+    }
+  }
+  @media (min-width: 1024px) and (prefers-reduced-motion: no-preference) {
+    .workspace {
+      --sidebar-duration: 190ms;
+      transition: --sidebar-progress var(--sidebar-duration) cubic-bezier(0.28, 0.06, 0.19, 1);
+    }
+    .workspace-links[inert] {
+      transition: visibility 0s linear var(--sidebar-duration);
+    }
+  }
+  .workspace-progress {
+    @apply inline-flex min-h-8 flex-wrap items-center gap-2 text-body font-medium text-muted-foreground;
+  }
   .resource-page {
-    @apply flex min-h-0 flex-col gap-6 px-4 py-7 sm:px-6 lg:px-10;
+    @apply page-container flex min-h-0 flex-col gap-4 pb-6 pt-4 md:pt-[23px];
+  }
+  .resource-inventory {
+    @apply flex h-[var(--app-content-height)] min-h-0 flex-col pt-4 md:pt-[23px];
   }
   .resource-header {
-    @apply flex flex-col gap-5;
+    @apply flex flex-col gap-4;
   }
   .resource-title {
-    @apply font-display text-page font-semibold text-foreground;
+    @apply font-sans text-page text-foreground;
+    font-weight: 760;
   }
   .resource-page-header {
-    @apply mb-6 shrink-0;
+    @apply mb-4 flex min-h-[38px] shrink-0 flex-wrap items-center gap-3;
+  }
+  .resource-page-header > .resource-title {
+    @apply mr-auto;
   }
   .resource-toolbar {
     @apply flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-3;
   }
   .resource-filter {
-    @apply flex h-9 w-full min-w-0 items-center gap-3 border border-border bg-card px-3 transition-colors focus-within:border-foreground sm:w-[380px] sm:flex-none;
+    @apply flex h-11 w-full min-w-0 items-center gap-2 rounded-control border bg-card px-3 transition-colors focus-within:border-primary focus-within:ring-1 focus-within:ring-primary md:h-[38px] md:w-[290px];
+  }
+  @media (max-width: 767px) {
+    body:has(.workspace-preview-label) .workspace-identity {
+      max-width: calc(100% - 140px);
+    }
+    .resource-page-header > .resource-filter {
+      @apply order-last w-full;
+    }
+    .resource-filter input {
+      font-size: 16px;
+    }
+  }
+  @media (max-height: 580px) {
+    .resource-inventory {
+      @apply h-auto min-h-[var(--app-content-height)];
+    }
+    .resource-content {
+      overflow: visible;
+    }
   }
   .resource-empty {
     @apply flex min-h-[280px] flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center;
@@ -576,19 +774,26 @@ body {
     @apply flex min-h-0 flex-1 flex-col overflow-auto;
   }
   .resource-empty-icon {
-    @apply mb-2 flex size-12 items-center justify-center text-muted-foreground [&>svg]:size-9 [&>svg]:stroke-1;
+    @apply mb-1 flex size-12 items-center justify-center rounded-surface bg-muted text-primary [&>svg]:size-6 [&>svg]:stroke-[1.5];
   }
   .resource-list-head {
-    @apply min-h-11 border-b border-border px-4 py-3 font-sans text-meta font-medium normal-case tracking-normal text-muted-foreground;
+    @apply min-h-10 border-y border-border bg-muted px-4 py-2 font-sans text-meta font-medium normal-case tracking-normal text-muted-foreground;
   }
   .resource-list-row {
     @apply min-h-12 border-b border-border/60 px-4 py-2 text-body transition-colors hover:bg-accent/40 focus-within:bg-accent/40;
+  }
+  .workspace [role='tabpanel'],
+  .workspace .app-icon-action {
+    scroll-margin-top: calc(var(--app-header-height) + var(--app-banner-height, 0px) + 4px);
+  }
+  .app-icon-action {
+    @apply inline-flex size-8 shrink-0 items-center justify-center rounded-control text-muted-foreground transition-colors hover:bg-control-hover hover:text-foreground;
   }
   .resource-object-icon {
     @apply flex size-5 shrink-0 items-center justify-center text-muted-foreground [&>svg]:size-5;
   }
   .resource-table th {
-    @apply h-11 whitespace-nowrap px-4 text-meta font-medium text-muted-foreground;
+    @apply h-10 whitespace-nowrap bg-muted px-4 text-meta font-semibold text-muted-foreground;
   }
   .resource-table tbody tr {
     @apply h-12 border-border/60;
@@ -612,7 +817,10 @@ body {
     @apply resource-name outline-none underline-offset-4 hover:underline focus-visible:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-foreground;
   }
   .resource-status {
-    @apply inline-flex items-center gap-2 whitespace-nowrap font-sans text-meta font-normal normal-case tracking-normal text-foreground;
+    @apply inline-flex w-fit items-center gap-2 whitespace-nowrap font-sans text-meta font-medium normal-case tracking-normal text-foreground;
+  }
+  .resource-status > [aria-hidden] {
+    @apply size-2 rounded-full;
   }
   .resource-footer {
     @apply flex flex-wrap items-center justify-between gap-3 px-4 py-4 font-sans text-meta normal-case tracking-normal text-muted-foreground;
@@ -627,7 +835,7 @@ body {
     @apply mb-2 block font-sans text-meta font-medium normal-case tracking-normal text-foreground;
   }
   .form-field-input {
-    @apply h-10 w-full border border-border bg-background px-3 text-body text-foreground outline-none transition-colors focus:border-foreground/50 focus:ring-2 focus:ring-foreground/10 aria-[invalid=true]:border-destructive;
+    @apply h-10 rounded-control w-full border border-border bg-background px-3 text-body text-foreground outline-none transition-colors focus:border-foreground/50 focus:ring-2 focus:ring-foreground/10 aria-[invalid=true]:border-destructive;
   }
 }
 
@@ -661,14 +869,14 @@ body {
 
 /* Surface roles stay neutral; input shadows compose with Tailwind's focus rings. */
 :root {
-  --field-surface: 0 0% 99%;
+  --field-surface: var(--card);
   --field-inset: inset 0 1px 2px rgb(16 24 40 / 0.035);
   --shadow-floating: 0 2px 4px rgb(16 24 40 / 0.04), 0 8px 24px -8px rgb(16 24 40 / 0.14);
   --shadow-dialog: 0 4px 8px rgb(16 24 40 / 0.05), 0 24px 64px -20px rgb(16 24 40 / 0.25);
   --scroll-edge-color: 0 0% 0% / 0.09;
 }
 .dark {
-  --field-surface: 0 0% 5%;
+  --field-surface: var(--card);
   --field-inset: inset 0 1px 2px rgb(0 0 0 / 0.24);
   --shadow-floating: 0 2px 4px rgb(0 0 0 / 0.2), 0 8px 24px -8px rgb(0 0 0 / 0.5);
   --shadow-dialog: 0 4px 8px rgb(0 0 0 / 0.24), 0 24px 64px -20px rgb(0 0 0 / 0.65);
@@ -745,13 +953,9 @@ body {
 .resource-state-trace {
   stroke: var(--resource-state-color);
 }
-.resource-state-face,
 .resource-state-light {
   fill: var(--resource-state-color);
   stroke: none;
-}
-.resource-state-face {
-  opacity: 0.07;
 }
 .resource-state-trace {
   stroke-dasharray: 8 44;
@@ -781,5 +985,13 @@ body {
   }
   .resource-state-trace {
     stroke-dashoffset: -7;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin,
+  .animate-pulse,
+  .animate-bounce {
+    animation: none;
   }
 }

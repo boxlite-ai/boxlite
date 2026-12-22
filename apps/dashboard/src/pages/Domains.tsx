@@ -92,20 +92,17 @@ function OrganizationDomains({
   }
 
   return (
-    <div className="page-container flex h-[var(--app-content-height,calc(100svh_-_60px))] min-h-0 flex-col pt-5 lg:pt-[26px]">
-      <div className="resource-page-header">
-        <h1 className="font-display text-page font-semibold text-foreground">Domains</h1>
-        <p className="mt-2 text-body leading-relaxed text-muted-foreground">
-          Manage the domains used to reach your Boxes and Apps.
-        </p>
-      </div>
+    <div className="page-container resource-inventory">
+      <header className="resource-page-header">
+        <h1 className="resource-title">Domains</h1>
+      </header>
 
       <Tabs
         defaultValue="managed"
         onValueChange={(tab) =>
           recordConsoleTabSelection(tab === 'custom' ? 'view_custom_domains' : 'view_managed_domains')
         }
-        className="min-h-0 flex-1 gap-5"
+        className="min-h-0 flex-1 gap-4"
       >
         <TabsList variant="underline" aria-label="Domain views" data-console-tab-selections>
           <TabsTrigger value="managed">Managed domain</TabsTrigger>
@@ -119,13 +116,13 @@ function OrganizationDomains({
             <ResourceFilter
               label="Filter domains"
               value={filter}
-              onChange={(value) => setFilter(value)}
+              onChange={setFilter}
               count={data ? rows.length : '—'}
               disabled={!canRead || data === undefined}
             />
             <AsciiButton
               variant="primary"
-              className="h-11 shrink-0 justify-self-start sm:h-9 sm:justify-self-end"
+              className="h-11 shrink-0 justify-self-start sm:justify-self-end md:h-[38px]"
               disabled={!canClaim}
               data-console-action="new_managed_domain"
               onClick={openForm}

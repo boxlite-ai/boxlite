@@ -16,7 +16,10 @@ function Command({ className, ...props }: React.ComponentProps<typeof CommandPri
   return (
     <CommandPrimitive
       data-slot="command"
-      className={cn('bg-popover text-popover-foreground flex h-full w-full flex-col overflow-hidden', className)}
+      className={cn(
+        'bg-popover text-popover-foreground rounded-[inherit] flex h-full w-full flex-col overflow-hidden',
+        className,
+      )}
       {...props}
     />
   )
@@ -65,7 +68,7 @@ const CommandInput = React.forwardRef<
   React.ComponentProps<typeof CommandPrimitive.Input> & { icon?: React.ReactNode }
 >(({ className, children, icon, ...props }, ref) => {
   return (
-    <div data-slot="command-input-wrapper" className="flex items-center gap-2 border-b px-3">
+    <div data-slot="command-input-wrapper" className="flex items-center gap-2 border-b px-3 focus-within:border-ring">
       {icon !== null ? icon || <SearchIcon className="size-4 shrink-0 opacity-50" /> : null}
       <CommandPrimitive.Input
         ref={ref}
@@ -133,7 +136,7 @@ function CommandItem({ className, ...props }: React.ComponentProps<typeof Comman
     <CommandPrimitive.Item
       data-slot="command-item"
       className={cn(
-        "data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground [&_svg:not([class*='text-'])]:text-muted-foreground relative flex cursor-default items-center gap-2 px-2 py-1.5 text-body outline-hidden select-none data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        "data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground [&_svg:not([class*='text-'])]:text-muted-foreground relative flex rounded-control cursor-default items-center gap-2 px-2 py-1.5 text-body outline-hidden select-none data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
         className,
       )}
       {...props}
@@ -161,7 +164,7 @@ function CommandCheckboxItem({
     <CommandItem {...props}>
       <div className="flex items-center">
         <div
-          className={cn('mr-2 flex h-4 w-4 items-center justify-center border border-primary', {
+          className={cn('mr-2 flex h-4 w-4 rounded-inset items-center justify-center border border-primary', {
             'bg-primary text-primary-foreground': checked,
             'opacity-50 [&_svg]:invisible': !checked,
           })}
