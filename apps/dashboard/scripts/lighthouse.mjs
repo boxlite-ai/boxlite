@@ -46,7 +46,8 @@ export function verifyReports(reports, device) {
 export async function auditDevice(output, device, chromePath) {
   const cwd = join(output, device)
   await mkdir(cwd, { recursive: true })
-  const settings = { onlyCategories: ['performance', 'accessibility'] }
+  // The Linux runner mounts a 64 MiB /dev/shm. Use Chrome's disk-backed fallback.
+  const settings = { onlyCategories: ['performance', 'accessibility'], chromeFlags: '--disable-dev-shm-usage' }
   if (device === 'desktop') settings.preset = 'desktop'
   const ci = {
     collect: { url: [fleetUrl], chromePath, numberOfRuns: runs, settings },

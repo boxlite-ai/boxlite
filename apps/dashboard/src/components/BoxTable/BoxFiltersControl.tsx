@@ -3,22 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { useEffect, useRef } from 'react'
-import { ListBoxesPaginatedStatesEnum as State } from '@boxlite-ai/api-client'
+import { useContext, useEffect, useRef } from 'react'
+import { BoxSearchShortcut } from '@/contexts/BoxSearchShortcut'
+import { statuses } from './statuses'
+import { boxFilterLabel, boxSearchPlaceholder } from './filterLabels'
 import { ListFilter, X, Check } from '@/components/ui/icon'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ResourceFilter, StatusIndicator } from '@/components/ResourceLayout'
 import type { BoxFilters } from '@/hooks/useBoxes'
-
-const statuses = [
-  { label: 'Running', states: [State.STARTED], color: 'success' },
-  { label: 'Stopped', states: [State.STOPPED], color: 'muted-foreground' },
-  { label: 'Error', states: [State.ERROR], color: 'destructive' },
-  { label: 'Starting', states: [State.CREATING, State.STARTING, State.RESTORING], color: 'warning' },
-  { label: 'Stopping', states: [State.STOPPING], color: 'warning' },
-  { label: 'Resizing', states: [State.RESIZING], color: 'warning' },
-  { label: 'Deleting', states: [State.DESTROYING], color: 'warning' },
-]
 
 export function BoxFiltersControl({
   filters,
@@ -30,12 +22,14 @@ export function BoxFiltersControl({
   count: string | number
 }) {
   const tools = useRef<HTMLDivElement>(null)
+  const shortcutEnabled = useContext(BoxSearchShortcut)
   const selected = statuses.filter((option) => filters.states?.includes(option.states[0]))
   function toggle(option: (typeof statuses)[number]) {
     const next = selected.includes(option) ? selected.filter((item) => item !== option) : [...selected, option]
-    onChange({ ...filters, states: next.length ? next.flatMap((item) => item.states) : undefined })
+    onChange({ ...filters, states: next.flatMap((item) => item.states) })
   }
   useEffect(() => {
+    if (!shortcutEnabled) return
     const focusSearch = (event: KeyboardEvent) => {
       if (
         event.key !== '/' ||
@@ -55,13 +49,13 @@ export function BoxFiltersControl({
     }
     document.addEventListener('keydown', focusSearch)
     return () => document.removeEventListener('keydown', focusSearch)
-  }, [])
+  }, [shortcutEnabled])
   return (
     <>
       <div className="box-tools" ref={tools}>
         <ResourceFilter
           label="Search by name or ID"
-          placeholder="Name or ID"
+          placeholder={boxSearchPlaceholder}
           value={filters.idOrName ?? ''}
           onChange={(value) => onChange({ ...filters, idOrName: value || undefined })}
           count={
@@ -86,7 +80,7 @@ export function BoxFiltersControl({
           <PopoverTrigger asChild>
             <button type="button" className="box-filter-toggle" aria-label="Filter by status">
               <ListFilter className="size-4" />
-              Filter
+              {boxFilterLabel}
             </button>
           </PopoverTrigger>
           <PopoverContent aria-label="Filter by status" align="end" className="w-[190px] p-1.5">

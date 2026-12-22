@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ResourceErrorState, ResourceErrorNotice } from '@/components/ResourceLayout'
+import { ResourceErrorNotice } from '@/components/ResourceLayout'
 import { LoadingStatus } from '@/components/LoadingStatus'
 import { CheckpointCreateDialog } from '@/components/CheckpointCreateDialog'
 import { useCheckpointCapabilities } from '@/hooks/queries/useCheckpointCapabilities'
@@ -12,6 +12,7 @@ import { OrganizationSuspendedError } from '@/api/errors'
 import { AsciiButton } from '@/components/ascii'
 import { CreateBoxDialog } from '@/components/Box/CreateBoxDialog'
 import { BoxBrowser } from '@/components/BoxTable/BoxBrowser'
+import { useBoxListState } from '@/components/BoxTable/useBoxListState'
 import { BoxFiltersControl } from '@/components/BoxTable/BoxFiltersControl'
 import { LayoutGrid, List, Plus } from '@/components/ui/icon'
 
@@ -26,20 +27,12 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
-import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { RoutePath } from '@/enums/RoutePath'
 import { useApi } from '@/hooks/useApi'
 import { deleteBoxViaBoxApi, formatLifecycleSeconds, startBoxViaBoxApi, stopBoxViaBoxApi } from '@/lib/cloudBox'
 import { useConfig } from '@/hooks/useConfig'
 import { useNotificationSocket } from '@/hooks/useNotificationSocket'
-import {
-  DEFAULT_BOX_SORTING,
-  getBoxesQueryKey,
-  BoxFilters,
-  BoxQueryParams,
-  BoxSorting,
-  useBoxes,
-} from '@/hooks/useBoxes'
+import { DEFAULT_BOX_SORTING, getBoxesQueryKey, useBoxes } from '@/hooks/useBoxes'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { createBulkActionToast } from '@/lib/bulk-action-toast'
 import { handleApiError } from '@/lib/error-handling'
@@ -64,6 +57,39 @@ import { useNavigate } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { getBoxDisplayName } from '@/lib/box-identity'
 import { toast } from 'sonner'
+
+// Back can restore just the selection without changing the query or starting a request.
+function useVerifySelection(key: QueryKey, selectedId: string | undefined, result: ReturnType<typeof useBoxes>) {
+  const { data, isPlaceholderData, error, isFetching, isPaused, refetch } = result
+  const visit = JSON.stringify([key, selectedId])
+  const [checked, setChecked] = useState<string>()
+  const needsCheck = !!(
+    checked !== visit &&
+    selectedId &&
+    selectedId !== 'none' &&
+    data &&
+    !isPlaceholderData &&
+    !error &&
+    !isFetching &&
+    !isPaused &&
+    !data.items.some((box) => box.id === selectedId)
+  )
+  useEffect(() => {
+    if (checked === visit) return
+    if (!needsCheck) {
+      setChecked(visit)
+      return
+    }
+    let current = true
+    void refetch({ cancelRefetch: false }).then(() => {
+      if (current) setChecked(visit)
+    })
+    return () => {
+      current = false
+    }
+  }, [visit, checked, needsCheck, refetch])
+  return needsCheck
+}
 
 /** Lists and filters paginated Boxes, with permission-gated lifecycle actions. */
 const Boxes: React.FC = () => {
@@ -105,47 +131,9 @@ const Boxes: React.FC = () => {
     return () => window.removeEventListener(ONBOARDING_PROGRESS_EVENT, handleOnboardingProgress)
   }, [userId])
 
-  // Pagination
-
-  const [paginationParams, setPaginationParams] = useState({
-    pageIndex: 0,
-    pageSize: DEFAULT_PAGE_SIZE,
-  })
-
-  const handlePaginationChange = useCallback(({ pageIndex, pageSize }: { pageIndex: number; pageSize: number }) => {
-    setPaginationParams({ pageIndex, pageSize })
-  }, [])
-
-  // Filters
-
-  const [view, setView] = useState<'cards' | 'list'>('list')
-  const [filters, setFilters] = useState<BoxFilters>({})
-
-  const handleFiltersChange = useCallback((filters: BoxFilters) => {
-    setFilters(filters)
-    setPaginationParams((prev) => ({ ...prev, pageIndex: 0 }))
-  }, [])
-
-  // Sorting
-
-  const [sorting, setSorting] = useState<BoxSorting>(DEFAULT_BOX_SORTING)
-
-  const handleSortingChange = useCallback((sorting: BoxSorting) => {
-    setSorting(sorting)
-    setPaginationParams((prev) => ({ ...prev, pageIndex: 0 }))
-  }, [])
-
-  // Boxes Data
-
-  const queryParams = useMemo<BoxQueryParams>(
-    () => ({
-      page: paginationParams.pageIndex + 1, // 1-indexed
-      pageSize: paginationParams.pageSize,
-      filters: filters,
-      sorting: sorting,
-    }),
-    [paginationParams, filters, sorting],
-  )
+  const { query: queryParams, table, setView, setParams } = useBoxListState(selectedOrganization?.id)
+  const { filters, sorting, page } = queryParams
+  const { view, capacitySort } = table
 
   const baseQueryKey = useMemo<QueryKey>(() => getBoxesQueryKey(selectedOrganization?.id), [selectedOrganization?.id])
 
@@ -154,13 +142,19 @@ const Boxes: React.FC = () => {
     [selectedOrganization?.id, queryParams],
   )
 
+  const result = useBoxes(queryKey, queryParams)
+  const verifyingSelection = useVerifySelection(queryKey, table.selectedId, result)
   const {
     data: boxesData,
     isPlaceholderData: boxesDataIsPlaceholderData,
     error: boxesDataError,
     isFetching: boxesFetching,
+    isPaused: boxesPaused,
     refetch: refetchBoxes,
-  } = useBoxes(queryKey, queryParams)
+  } = result
+  // An offline retry can retain cached rows with neither an active fetch nor a final error.
+  const pageUnconfirmed =
+    !boxesData || boxesDataIsPlaceholderData || boxesFetching || boxesPaused || !!boxesDataError || verifyingSelection
   const hasBoxes = (boxesData?.items.length ?? 0) > 0 || (boxesData?.total ?? 0) > 0
 
   const updateBoxInCache = useCallback(
@@ -218,16 +212,15 @@ const Boxes: React.FC = () => {
     [queryClient],
   )
 
-  // Go to previous page if there are no items on the current page
-
   useEffect(() => {
-    if (boxesData?.items.length === 0 && paginationParams.pageIndex > 0) {
-      setPaginationParams((prev) => ({
-        ...prev,
-        pageIndex: prev.pageIndex - 1,
-      }))
+    if (pageUnconfirmed) return
+    if (!boxesData.items.length && page > 1) {
+      void setParams({ page: Math.max(1, Math.min(page - 1, boxesData.totalPages)) })
     }
-  }, [boxesData?.items.length, paginationParams.pageIndex])
+    if (capacitySort && (page > 1 || boxesData.totalPages > 1 || boxesData.items.length !== boxesData.total)) {
+      void setParams({ capacity: null, capacityOrder: null })
+    }
+  }, [boxesData, pageUnconfirmed, capacitySort, page, setParams])
 
   // Ephemeral Box States
 
@@ -267,8 +260,8 @@ const Boxes: React.FC = () => {
     const handleBoxCreatedEvent = () => {
       updateOnboardingProgress({ boxCreated: true })
 
-      const isFirstPage = paginationParams.pageIndex === 0
-      const isDefaultFilters = Object.keys(filters).length === 0
+      const isFirstPage = page === 1
+      const isDefaultFilters = !filters.idOrName && !filters.states?.length
       const isDefaultSorting =
         sorting.field === DEFAULT_BOX_SORTING.field && sorting.direction === DEFAULT_BOX_SORTING.direction
 
@@ -338,7 +331,7 @@ const Boxes: React.FC = () => {
     filters,
     markAllBoxQueriesAsStale,
     notificationSocket,
-    paginationParams.pageIndex,
+    page,
     performBoxStateOptimisticUpdate,
     removeBoxFromCache,
     sorting.direction,
@@ -448,6 +441,7 @@ const Boxes: React.FC = () => {
   }
 
   const handleDelete = async (id: string) => {
+    if (pageUnconfirmed) return
     setBoxIsLoading((prev) => ({ ...prev, [id]: true }))
     setBoxStateIsTransitioning((prev) => ({ ...prev, [id]: true }))
 
@@ -649,7 +643,7 @@ const Boxes: React.FC = () => {
         <h1 className="resource-title mr-auto">Boxes</h1>
         <BoxFiltersControl
           filters={filters}
-          onChange={handleFiltersChange}
+          onChange={table.onFiltersChange}
           count={boxesDataIsPlaceholderData ? '—' : (boxesData?.total ?? '—')}
         />
         <div className="box-layout-switch" role="group" aria-label="Box layout">
@@ -695,61 +689,46 @@ const Boxes: React.FC = () => {
       </header>
 
       <div className="resource-content">
-        {boxesData === undefined ? (
-          boxesDataError ? (
-            <ResourceErrorState
-              title="Could not load Boxes"
-              retrying={boxesFetching}
-              onRetry={() => void refetchBoxes()}
-            />
-          ) : (
-            <LoadingStatus title="Loading Boxes…" offerHelp />
-          )
-        ) : (
-          <>
-            {boxesDataError && (
-              <ResourceErrorNotice
-                title="Could not refresh Boxes. Showing previously loaded data."
-                retrying={boxesFetching}
-                onRetry={() => void refetchBoxes()}
-              />
-            )}
-            <BoxBrowser
-              key={orgId}
-              view={view}
-              onCreateCheckpoint={
-                checkpointCapabilities.data?.checkpoints_enabled && selectedOrganization
-                  ? (box) => setCheckpointSource({ box, organizationId: selectedOrganization.id })
-                  : undefined
-              }
-              boxIsLoading={boxIsLoading}
-              boxStateIsTransitioning={boxStateIsTransitioning}
-              handleStart={handleStart}
-              handleStop={handleStop}
-              handleDelete={(id: string) => {
-                setBoxToDelete(id)
-                setShowDeleteDialog(true)
-              }}
-              handleBulkDelete={handleBulkDelete}
-              handleBulkStart={handleBulkStart}
-              handleBulkStop={handleBulkStop}
-              data={boxesData.items}
-              isPageFetching={boxesDataIsPlaceholderData}
-              pageCount={boxesData.totalPages || 0}
-              totalItems={boxesData.total || 0}
-              onPaginationChange={handlePaginationChange}
-              pagination={{
-                pageIndex: paginationParams.pageIndex,
-                pageSize: paginationParams.pageSize,
-              }}
-              sorting={sorting}
-              onSortingChange={handleSortingChange}
-              filters={filters}
-              onFiltersChange={handleFiltersChange}
-              handleRecover={handleRecover}
-            />
-          </>
+        {boxesDataError && (
+          <ResourceErrorNotice
+            title={boxesData ? 'Could not refresh Boxes. Showing previously loaded data.' : 'Could not load Boxes'}
+            retrying={boxesFetching}
+            onRetry={() => void refetchBoxes()}
+          />
         )}
+        <BoxBrowser
+          key={orgId}
+          {...table}
+          listFallback={
+            !boxesData && (
+              <div className="box-collection">
+                {!boxesDataError && <LoadingStatus title="Loading Boxes…" offerHelp />}
+              </div>
+            )
+          }
+          onCreateCheckpoint={
+            checkpointCapabilities.data?.checkpoints_enabled && selectedOrganization
+              ? (box) => setCheckpointSource({ box, organizationId: selectedOrganization.id })
+              : undefined
+          }
+          boxIsLoading={boxIsLoading}
+          boxStateIsTransitioning={boxStateIsTransitioning}
+          handleStart={handleStart}
+          handleStop={handleStop}
+          handleDelete={(id: string) => {
+            setBoxToDelete(id)
+            setShowDeleteDialog(true)
+          }}
+          handleBulkDelete={handleBulkDelete}
+          handleBulkStart={handleBulkStart}
+          handleBulkStop={handleBulkStop}
+          data={boxesData?.items ?? []}
+          isPageFetching={!boxesData || boxesDataIsPlaceholderData}
+          isPageLocked={pageUnconfirmed}
+          pageCount={boxesData?.totalPages ?? 0}
+          totalItems={boxesData?.total ?? 0}
+          handleRecover={handleRecover}
+        />
       </div>
 
       {checkpointSource && checkpointSource.organizationId === selectedOrganization?.id && (
@@ -781,7 +760,7 @@ const Boxes: React.FC = () => {
               <AlertDialogAction
                 variant="destructive"
                 onClick={() => handleDelete(boxToDelete)}
-                disabled={boxIsLoading[boxToDelete]}
+                disabled={pageUnconfirmed || boxIsLoading[boxToDelete]}
               >
                 {boxIsLoading[boxToDelete] ? 'Deleting…' : 'Delete'}
               </AlertDialogAction>

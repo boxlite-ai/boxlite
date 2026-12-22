@@ -3,44 +3,53 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { useEffect, useRef, useState, useMemo } from 'react'
+import { useEffect, useRef, useState, useMemo, type ReactNode } from 'react'
 import type { Box } from '@boxlite-ai/api-client'
 import { BoxTable } from './index'
 import { BoxInspector } from './BoxInspector'
-import type { BoxTableProps, CapacitySort } from './types'
+import type { BoxTableProps } from './types'
+
+interface BrowserProps extends BoxTableProps {
+  listFallback: ReactNode
+  onSelectionChange: (id?: string, replace?: boolean) => void
+}
+
+type Tab = 'Overview' | 'Audit' | 'Terminal'
 
 /** Selection belongs to one organization. Only the initial desktop visit selects automatically. */
-export function BoxBrowser(props: BoxTableProps) {
-  const { data: rows, view, isPageFetching } = props
+export function BoxBrowser({ listFallback, onSelectionChange, ...props }: BrowserProps) {
+  const { data: rows, view, isPageLocked, capacitySort, selectedId } = props
   // The service only sorts identity, state and timestamps. Never sort a partial page by capacity.
   const complete = rows.length === props.totalItems && props.pageCount <= 1 && props.pagination.pageIndex === 0
-  const [capacitySort, setCapacitySort] = useState<CapacitySort>()
   const data = useMemo(() => {
     if (!complete || !capacitySort) return rows
     const { field, direction } = capacitySort
     return [...rows].sort((a, b) => (a[field] - b[field]) * (direction === 'asc' ? 1 : -1))
   }, [capacitySort, complete, rows])
-  useEffect(() => {
-    if (!complete) setCapacitySort(undefined)
-  }, [complete])
   const root = useRef<HTMLDivElement>(null)
-  const [selection, setSelection] = useState(() => (window.innerWidth >= 665 ? data[0]?.id : undefined))
+  // Keep only the inspector on the last confirmed page during an unknown result.
+  const [confirmed, setConfirmed] = useState<Box[]>([])
+  useEffect(() => {
+    if (!isPageLocked) setConfirmed(data)
+  }, [data, isPageLocked])
+  const inspectorRows = isPageLocked ? confirmed : data
+  const selection = selectedId ?? (window.innerWidth >= 665 ? inspectorRows[0]?.id : undefined)
+  const index = inspectorRows.findIndex((box) => box.id === selection)
+  const box = inspectorRows[index]
   const [expanded, setExpanded] = useState(false)
-  const [tab, setTab] = useState<'Overview' | 'Audit' | 'Terminal'>('Overview')
-  const index = data.findIndex((box) => box.id === selection)
-  const box = data[index]
+  const [detail, setDetail] = useState<{ tab: Tab; id?: string }>({ tab: 'Overview' })
+  // History navigation must never start a shell on a different Box.
+  const tab = detail.tab === 'Terminal' && detail.id !== box?.id ? 'Overview' : detail.tab
 
   function select(next?: Box, terminal = false) {
-    setSelection(next?.id)
-    setTab(terminal ? 'Terminal' : 'Overview')
+    onSelectionChange(next?.id)
+    setDetail({ id: next?.id, tab: terminal ? 'Terminal' : 'Overview' })
     if (!next) setExpanded(false)
   }
   function move(delta: number) {
     const next = data[index + delta]
-    if (!next || isPageFetching) return
-    setSelection(next.id)
-    // An open shell belongs to exactly one Box. Switching rows never starts a new one.
-    if (tab === 'Terminal') setTab('Overview')
+    if (!next || isPageLocked) return
+    onSelectionChange(next.id)
   }
   function close() {
     const trigger = root.current?.querySelector<HTMLElement>('[aria-current="true"]')
@@ -51,21 +60,28 @@ export function BoxBrowser(props: BoxTableProps) {
     })
   }
   useEffect(() => {
-    if (!isPageFetching && selection && !box) {
-      setSelection(undefined)
-      setExpanded(false)
-      setTab('Overview')
+    if (isPageLocked) return
+    if (selectedId === undefined || (selectedId !== 'none' && !box)) {
+      onSelectionChange(box?.id, true)
     }
-    if (tab === 'Terminal' && box?.state !== 'started') setTab('Overview')
-  }, [selection, box, isPageFetching, tab])
+    if (!box && confirmed.some((row) => row.id === selectedId) && document.activeElement === document.body) {
+      root.current?.closest('main')?.querySelector<HTMLInputElement>('.box-tools input')?.focus({ preventScroll: true })
+    }
+  }, [selectedId, box, confirmed, isPageLocked, onSelectionChange])
   useEffect(() => {
-    if (!selection) return
+    if (!box) setExpanded(false)
+    if (detail.tab === 'Terminal' && (detail.id !== box?.id || box?.state !== 'started')) {
+      setDetail({ tab: 'Overview' })
+    }
+  }, [detail, box])
+  useEffect(() => {
+    if (!box?.id) return
     const trigger = root.current?.querySelector<HTMLElement>('[aria-current="true"]')
     if (trigger?.offsetWidth) {
       trigger.scrollIntoView({ block: 'nearest' })
       if (document.activeElement?.matches('.box-name')) trigger.focus({ preventScroll: true })
     } else if (window.innerWidth < 665) root.current?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true })
-  }, [selection, view, expanded])
+  }, [box?.id, view, expanded])
   useEffect(() => {
     if (!box) return
     function onKey(event: KeyboardEvent) {
@@ -92,31 +108,29 @@ export function BoxBrowser(props: BoxTableProps) {
   })
   return (
     <div ref={root} className="box-split" data-expanded={expanded && !!box}>
-      <BoxTable
-        {...props}
-        data={data}
-        capacitySort={complete ? capacitySort : undefined}
-        onCapacitySort={complete ? setCapacitySort : undefined}
-        onSortingChange={(sort) => {
-          setCapacitySort(undefined)
-          props.onSortingChange(sort)
-        }}
-        selectedId={box?.id}
-        onRowClick={(next) => (next.id === selection ? close() : select(next))}
-        onTerminal={(next) => select(next, true)}
-      />
+      {listFallback || (
+        <BoxTable
+          {...props}
+          data={data}
+          capacitySort={complete ? capacitySort : undefined}
+          onCapacitySort={complete ? props.onCapacitySort : undefined}
+          selectedId={box?.id}
+          onRowClick={(next) => (next.id === selection ? close() : select(next))}
+          onTerminal={(next) => select(next, true)}
+        />
+      )}
       {box && (
         <BoxInspector
           box={box}
           index={index}
-          total={data.length}
+          total={inspectorRows.length}
           expanded={expanded}
-          busy={!!(isPageFetching || props.boxIsLoading[box.id] || props.boxStateIsTransitioning[box.id])}
-          onMove={move}
+          busy={!!(isPageLocked || props.boxIsLoading[box.id] || props.boxStateIsTransitioning[box.id])}
+          onMove={isPageLocked ? undefined : move}
           onExpand={() => setExpanded(!expanded)}
           onClose={close}
           tab={tab}
-          setTab={setTab}
+          setTab={(tab) => setDetail({ tab, id: box.id })}
           handleStart={props.handleStart}
           handleStop={props.handleStop}
           handleRecover={props.handleRecover}
