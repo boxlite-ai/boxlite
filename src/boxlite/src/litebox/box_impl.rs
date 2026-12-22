@@ -1948,9 +1948,6 @@ impl BoxImpl {
                 ));
             }
             let mut next_state = state.clone();
-            if !adopting_running && built.is_restoring_checkpoint() {
-                next_state.pending_memory_restore = false;
-            }
             next_state.set_pid(Some(pid));
             next_state.set_status(BoxStatus::Running);
             next_state.error_reason = None;
@@ -3124,7 +3121,30 @@ mod tests {
             ctx.guard.disarm();
         }
         if restoring_checkpoint {
+            std::fs::create_dir_all(box_impl.layout.disks_dir()).expect("create disks dir");
+            std::fs::create_dir_all(box_impl.layout.checkpoint_dir())
+                .expect("create checkpoint dir");
+            std::fs::create_dir_all(box_impl.runtime.layout.bases_dir()).expect("create bases dir");
+            crate::disk::Qcow2Helper::create_disk(&box_impl.layout.disk_path(), true)
+                .expect("create container disk")
+                .leak();
+            let guest = box_impl
+                .layout
+                .checkpoint_dir()
+                .join(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
+            std::fs::write(&guest, b"guest").expect("create guest rootfs");
+            let disks = crate::litebox::checkpoint::LaunchDisks::open(
+                &box_impl.layout,
+                &box_impl.runtime.layout.bases_dir(),
+                &guest,
+            )
+            .expect("open restore disks");
+            let running = disks
+                .bind(&box_impl.layout, shim.id())
+                .expect("bind restore disks");
+            ctx.guard.set_layout(box_impl.layout.clone());
             ctx.guard.mark_checkpoint_restore_spawned();
+            ctx.guard.checkpoint_disks = Some(running);
         }
         ctx.guard.set_box_state(Arc::clone(&box_impl.state));
         ctx.guard.set_vm(vm);

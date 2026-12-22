@@ -111,6 +111,25 @@ pub(crate) fn reap_box(_box_id: &crate::runtime::id::BoxID) -> bool {
     false
 }
 
+/// Reap any OS processes still belonging to a box's sandbox, propagating
+/// unexpected `cgroup.kill` write failures.
+///
+/// Returns `Ok(true)` when the kill file was written, `Ok(false)` when no
+/// cgroup exists, `cgroup.kill` is unsupported on this host, or the platform
+/// has no host-side sandbox process tree to reap, and `Err(e)` when writing
+/// `cgroup.kill` fails for any other reason (for example `EACCES`, `EPERM`,
+/// `EIO`, `EROFS`, or `EISDIR`).
+#[cfg(target_os = "linux")]
+pub(crate) fn try_reap_box(box_id: &crate::runtime::id::BoxID) -> std::io::Result<bool> {
+    cgroup::try_kill_cgroup(box_id)
+}
+
+/// See the Linux variant. No host-side sandbox process tree to reap here.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn try_reap_box(_box_id: &crate::runtime::id::BoxID) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 // Volume specification (convenience re-export)
 pub use crate::runtime::options::VolumeSpec;
 use crate::runtime::options::{MountSpec, MountType};
@@ -2111,5 +2130,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_try_reap_box_absent_returns_ok_false() {
+        let box_id =
+            crate::runtime::id::BoxID::parse("nonexistentbox000000000000").expect("valid box id");
+        assert!(
+            !try_reap_box(&box_id).expect("absent box must return Ok(false)"),
+            "try_reap_box must return Ok(false) when no box cgroup exists"
+        );
     }
 }

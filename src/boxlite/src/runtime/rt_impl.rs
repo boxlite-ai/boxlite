@@ -1929,7 +1929,12 @@ impl RuntimeImpl {
             if paused_exited {
                 // Reap any surviving detached sandbox process tree by box ID
                 // without signalling a potentially reused bare PID.
-                crate::jailer::reap_box(id);
+                crate::jailer::try_reap_box(id).map_err(|e| {
+                    BoxliteError::InvalidState(format!(
+                        "cannot remove paused box {}: failed to reap sandbox cgroup: {}",
+                        id, e
+                    ))
+                })?;
             } else if let Some(vm) = paused_vm {
                 tracing::info!(
                     box_id = %id,
@@ -2147,7 +2152,12 @@ impl RuntimeImpl {
                 } else if paused_exited {
                     // Reap any surviving detached sandbox process tree by box ID
                     // without signalling a potentially reused bare PID.
-                    crate::jailer::reap_box(id);
+                    crate::jailer::try_reap_box(id).map_err(|e| {
+                        BoxliteError::InvalidState(format!(
+                            "cannot remove paused box {}: failed to reap sandbox cgroup: {}",
+                            id, e
+                        ))
+                    })?;
                     true
                 } else if let Some(vm) = verified {
                     tracing::info!(box_id = %id, pid = vm.pid(), "Force stopping box process tree");
