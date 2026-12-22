@@ -1,15 +1,17 @@
 name: Control plane
 on:
   push:
-    branches: [milion-boxes]
+    branches: [milion-boxes, main]
     paths: &affected
-      - 'apps/control-plane/**'
-      - 'apps/autoscaler/**'
+      - 'src/apps/**'
       - 'apps/otel-collector/**'
       - 'apps/infra/clickhouse/**'
       - 'openapi/**'
       - 'sdks/**'
-      - 'src/**'
+      - 'src/boxlite/**'
+      - 'src/shared/**'
+      - 'src/guest/**'
+      - 'src/deps/**'
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -53,7 +55,8 @@ jobs:
         run: |
           make cp-fmt CP_FMT_ARGS=--check
           make cp-build cp-lint cp-test
-          git diff --exit-code -- Cargo.lock
+          make cp-load-test
+          git diff --exit-code -- Cargo.lock src/apps/Cargo.lock
       - name: CI-2 Check dependency boundaries and isolated library builds
         run: make cp-deps
       - name: CI-3 Check contract compatibility and historical fixtures

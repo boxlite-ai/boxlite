@@ -63,6 +63,7 @@ on:
       - 'apps/yarn.lock'
       - 'apps/nx.json'
       - '**/Cargo.toml'
+      - '!src/apps/**'
       - 'Cargo.lock'
       - '.github/workflows/test.yml'
       - '.github/workflows/lint.yml'
@@ -161,8 +162,8 @@ jobs:
           # the jobs read: manifests, toolchain, cargo, nextest, Codecov and CI
           # config, and the local composite actions they use. rust also matches
           # the Make recipes it runs, the OpenAPI reference server whose tests it
-          # runs, and src/**/*.rs: a core unit test scans every Rust source
-          # under src/ (no_config_json_in_tracing_sigil_workspace_wide).
+          # runs, and Runtime sources covered by the config_json patrol.
+          # Cloud runs its own patrol in cp-deps. Keep mixed PRs in both suites.
           filters: |
             rust:
               - 'src/boxlite/**/!(*.md)'
@@ -188,7 +189,8 @@ jobs:
               - 'src/deps/bubblewrap-sys/**/!(*.md)'
               - 'src/deps/e2fsprogs-sys/**/!(*.md)'
               - 'src/deps/libkrun-sys/**/!(*.md)'
-              - 'src/**/*.rs'
+              - 'src/*.rs'
+              - 'src/!(apps)/**/*.rs'
               - '.gitmodules'
               - 'Makefile'
               - 'make/vars.mk'
@@ -198,7 +200,10 @@ jobs:
               - 'make/build.mk'
               - 'scripts/build/build-vmm-boot.sh'
               - 'openapi/**/!(*.md)'
-              - '**/Cargo.toml'
+              - 'Cargo.toml'
+              - '!(src)/**/Cargo.toml'
+              - 'src/Cargo.toml'
+              - 'src/!(apps)/**/Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - '.cargo/**/!(*.md)'
@@ -222,8 +227,14 @@ jobs:
               - 'scripts/*.sh'
               - 'scripts/build/**'
               - 'scripts/setup/**'
-              - '**/build.rs'
-              - '**/Cargo.toml'
+              - 'build.rs'
+              - '!(src)/**/build.rs'
+              - 'src/build.rs'
+              - 'src/!(apps)/**/build.rs'
+              - 'Cargo.toml'
+              - '!(src)/**/Cargo.toml'
+              - 'src/Cargo.toml'
+              - 'src/!(apps)/**/Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - '.cargo/**/!(*.md)'

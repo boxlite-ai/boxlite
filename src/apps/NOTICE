@@ -1,0 +1,14 @@
+BoxLite Cloud workspace
+
+The Cloud workspace declares AGPL-3.0-only. See LICENSE.
+
+The control-plane prototype moved from apps/control-plane and
+apps/autoscaler/next in boxlite-ai/boxlite at
+b955ea5d971561180d78227ad1e131c65012d7ef. The original source was
+distributed under Apache-2.0. This reorganization changes the workspace
+layout, service boundaries, test packages and build tooling. The original
+license text is in ../../LICENSE. Keep its attribution and any file-level
+notices when redistributing that code.
+
+The Runtime and legacy apps retain their own licensing and notices.
+See ../../apps/NOTICE for the provenance of legacy Cloud components.

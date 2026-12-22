@@ -150,6 +150,7 @@ CLAUDE.local.md
 AGENTS.local.md
 AGENTS.override.md
 Cargo.lock
+!/src/apps/Cargo.lock
 *.dylib.dSYM/
 
 # Apps workspace

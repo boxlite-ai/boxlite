@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "api",
+    "runner",
+    "autoscaler",
+    "consumers/audit",
+    "crates/contracts",
+    "crates/common",
+    "crates/rpc",
+    "crates/clients/*",
+    "tests",
+    "bench",
+]
+
+[workspace.package]
+version = "0.17.3"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+cp-contracts = { path = "crates/contracts" }
+cp-common = { path = "crates/common" }
+cp-rpc = { path = "crates/rpc" }
+cp-database = { path = "crates/clients/database" }
+cp-valkey = { path = "crates/clients/valkey" }
+cp-pubsub = { path = "crates/clients/pubsub" }
+cp-storage = { path = "crates/clients/storage" }
+cp-http = { path = "crates/clients/http" }
+cp-commerce = { path = "crates/clients/commerce" }
+cp-clickhouse = { path = "crates/clients/clickhouse" }
+cp-api = { path = "api" }
+cp-audit = { path = "consumers/audit" }
+cp-runner = { path = "runner" }
+boxlite-rest = { package = "boxlite", path = "../boxlite", default-features = false, features = ["rest"] }
+base64 = "0.22"
+bytes = "1"
+futures = "0.3"
+futures-util = "0.3"
+http-body-util = "0.1"
+http = "1"
+chrono = "0.4"
+libc = "0.2"
+crc32c = "0.6"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+prost = "0.13.5"
+redis = { version = "0.27.6", default-features = false, features = ["tokio-comp", "connection-manager", "disable-client-setinfo"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
+tarpc = { version = "0.38", features = ["tokio1"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+tokio-tungstenite = "0.24"
+tower = { version = "0.5", features = ["util", "limit", "timeout"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+# Cargo's recommended dev profile: keep file:line backtraces, drop full
+# DWARF (and all dependency debuginfo). Full debugger symbols: --profile debugging.
+# https://doc.rust-lang.org/cargo/guide/build-performance.html
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
