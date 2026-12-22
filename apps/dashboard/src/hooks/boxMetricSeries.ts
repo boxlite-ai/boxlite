@@ -13,7 +13,9 @@ function percent(used: number | null, total: number | null) {
 export function boxMetricSeries(rows: HistoryRow[]): MetricsResponse {
   const metrics: Record<string, (r: HistoryRow) => number | null> = {
     'cpu.utilization': (r) => number(r.cpu_percent),
+    'cpu.peak': (r) => number(r.peak_cpu_percent),
     'memory.usage': (r) => number(r.memory_bytes),
+    'memory.peak': (r) => number(r.peak_memory_bytes),
     'memory.limit': (r) => number(r.memory_total_bytes),
     'memory.utilization': (r) => percent(number(r.memory_bytes), number(r.memory_total_bytes)),
     'filesystem.usage': (r) => number(r.disk_used_bytes),
