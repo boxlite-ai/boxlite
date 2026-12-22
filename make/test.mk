@@ -1110,3 +1110,19 @@ test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE
 	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image target/x86_64-unknown-linux-gnu/debug/examples/nested_linux "$(VMM_KERNEL)"
 	@cargo test -p boxlite --features native --test native_nested --no-run
 	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" timeout 180s cargo test -p boxlite --features native --test native_nested -- --ignored --test-threads=1 --nocapture
+
+PHONY_TARGETS += test\:telemetry
+test\:telemetry: test\:telemetry\:client test\:telemetry\:cli
+
+PHONY_TARGETS += test\:telemetry\:cli
+test\:telemetry\:cli:
+	@cargo test -p boxlite-cli --bin boxlite telemetry_command_keys
+	@cargo test -p boxlite-cli --test telemetry
+
+PHONY_TARGETS += test\:telemetry\:client
+test\:telemetry\:client:
+	@cargo test -p boxlite --no-default-features --features rest --test telemetry_usage
+
+PHONY_TARGETS += test\:telemetry\:latency
+test\:telemetry\:latency:
+	@BOXLITE_DEPS_STUB=1 cargo test --release -p boxlite --no-default-features --features rest --test telemetry_usage -- --ignored --exact latency_budget --nocapture
