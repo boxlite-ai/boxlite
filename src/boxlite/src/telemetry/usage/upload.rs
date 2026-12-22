@@ -58,31 +58,19 @@ impl<'a> Marker<'a> {
 }
 
 #[derive(Serialize)]
-struct Batch<'a> {
-    v: u8,
-    installation_id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active_today: Option<Marker<'a>>,
-    pending_days: &'a [Snapshot],
-    events: &'a [Trace],
+#[serde(rename_all = "snake_case")]
+enum Payload<'a> {
+    ActiveToday(Marker<'a>),
+    PendingDays(&'a [Snapshot]),
+    Events(&'a [Trace]),
 }
 
-fn batch(id: Uuid, due: &Due, pending: &Pending) -> io::Result<Option<Vec<u8>>> {
-    let active_today = match due {
-        Due::First(marker) => Some(Marker::new(marker)),
-        Due::Periodic => None,
-    };
-    let traces = events::sample(&pending.journals, events::LIMIT)?;
-    if active_today.is_none() && pending.series.is_empty() && traces.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::to_vec(&Batch {
-        v: USAGE_VERSION,
-        installation_id: id,
-        active_today,
-        pending_days: &pending.series,
-        events: &traces,
-    })?))
+#[derive(Serialize)]
+struct Request<'a> {
+    v: u8,
+    installation_id: Uuid,
+    #[serde(flatten)]
+    payload: Payload<'a>,
 }
 
 pub(crate) fn allowed(home: &Path) -> io::Result<Option<config::Settings>> {
@@ -96,6 +84,96 @@ pub(crate) fn allowed(home: &Path) -> io::Result<Option<config::Settings>> {
     Ok(Some(settings))
 }
 
+async fn sender_lock(path: &Path) -> io::Result<std::fs::File> {
+    let sender = state::open_private(path)?;
+    let start = std::time::Instant::now();
+    loop {
+        match sender.try_lock() {
+            Ok(()) => return Ok(sender),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_secs() < 5 => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+struct Sender<'a> {
+    home: &'a Path,
+    root: &'a Path,
+    endpoint: &'a str,
+    id: Uuid,
+    client: reqwest::Client,
+}
+
+impl Sender<'_> {
+    fn checked_state(&self) -> io::Result<State> {
+        let state = State::acquire(self.root)?;
+        if allowed(self.home)?.is_none_or(|s| s.endpoint.as_str() != self.endpoint)
+            || state.identity()? != self.id
+        {
+            return Err(io::Error::other("telemetry settings changed"));
+        }
+        Ok(state)
+    }
+
+    async fn post(&self, payload: Payload<'_>) -> io::Result<()> {
+        let body = serde_json::to_vec(&Request {
+            v: USAGE_VERSION,
+            installation_id: self.id,
+            payload,
+        })?;
+        drop(self.checked_state()?);
+        let response = self
+            .client
+            .post(self.endpoint)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| io::Error::other("usage upload failed"))?;
+        if response.status() != reqwest::StatusCode::NO_CONTENT {
+            return Err(io::Error::other("usage was not acknowledged"));
+        }
+        Ok(())
+    }
+
+    async fn counts(&self, pending: &Pending) -> io::Result<()> {
+        if !pending.series.is_empty() {
+            self.post(Payload::PendingDays(&pending.series)).await?;
+            self.checked_state()?
+                .confirm(self.endpoint, pending, Utc::now().date_naive())?;
+        }
+        Ok(())
+    }
+
+    async fn traces(&self, pending: &Pending) -> io::Result<()> {
+        if pending.journals.is_empty() {
+            return Ok(());
+        }
+        let traces = events::sample(&pending.journals, events::LIMIT)?;
+        if !traces.is_empty() {
+            self.post(Payload::Events(&traces)).await?;
+        }
+        // A sealed segment with no eligible samples can be discarded locally.
+        self.checked_state()?
+            .confirm(self.endpoint, pending, Utc::now().date_naive())
+    }
+
+    async fn flush(&self, through: chrono::NaiveDate) -> io::Result<()> {
+        let _lock = sender_lock(&self.root.join("sender.lock")).await?;
+        let mut counts = self.checked_state()?.pending(self.endpoint, through)?;
+        let traces = Pending {
+            series: vec![],
+            journals: std::mem::take(&mut counts.journals),
+        };
+        // A failure in either request must leave only its own data pending.
+        let count_result = self.counts(&counts).await;
+        let trace_result = self.traces(&traces).await;
+        count_result.and(trace_result)
+    }
+}
+
 pub async fn send(home: &Path) -> io::Result<()> {
     let Some(settings) = allowed(home)? else {
         return Ok(());
@@ -105,77 +183,44 @@ pub async fn send(home: &Path) -> io::Result<()> {
         return Ok(());
     }
     let endpoint = settings.endpoint.as_str();
-    let sender = state::open_private(&root.join("sender.lock"))?;
-    let start = std::time::Instant::now();
-    loop {
-        match sender.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_secs() < 5 => {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let now = Utc::now();
-    let (id, due, pending) = {
-        let state = State::acquire(&root)?;
-        let schedule = state.schedule(now, settings.interval_hours)?;
-        let Some(due) = schedule.due(now, endpoint) else {
-            return Ok(());
-        };
-        let through = match due {
-            Due::First(_) => now.date_naive() - chrono::Duration::days(1),
-            Due::Periodic => now.date_naive(),
-        };
-        (state.identity()?, due, state.pending(endpoint, through)?)
-    };
-    let body = batch(id, &due, &pending)?;
     let client = http::client_builder().build().map_err(io::Error::other)?;
-    {
+    // Markers can proceed while another uploader is sending a large journal.
+    let marker_lock = sender_lock(&root.join("marker.lock")).await?;
+    let (id, due, day) = {
         let state = State::acquire(&root)?;
-        let now2 = Utc::now();
-        if now2.date_naive() != now.date_naive()
-            || allowed(home)?.is_none_or(|s| s.endpoint != settings.endpoint)
-            || state.identity()? != id
-        {
+        if allowed(home)?.is_none_or(|s| s.endpoint != settings.endpoint) {
             return Ok(());
         }
         let guard = state.lock_schedule()?;
-        let mut schedule = state.schedule(now2, settings.interval_hours)?;
-        if !matches!(
-            (&due, schedule.due(now2, endpoint)),
-            (Due::First(_), Some(Due::First(_))) | (Due::Periodic, Some(Due::Periodic))
-        ) {
+        let now = Utc::now();
+        let mut schedule = state.schedule(now, settings.interval_hours)?;
+        let Some(due) = schedule.claim(&state, now, endpoint)? else {
             return Ok(());
-        }
-        schedule.claim(&state, now2, endpoint)?;
+        };
         drop(guard);
-        // Keep durability work off the registration path.
         std::fs::File::open(root.join("schedule.json"))?.sync_all()?;
         std::fs::File::open(&root)?.sync_all()?;
-        if body.is_none() {
-            // No uploadable groups survived sampling. This is a local discard.
-            return state.confirm(endpoint, &pending, now2.date_naive());
-        }
-    }
-    let Some(body) = body else {
-        return Ok(());
+        (state.identity()?, due, now.date_naive())
     };
-    let response = client
-        .post(settings.endpoint.clone())
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| io::Error::other("usage upload failed"))?;
-    if response.status() != reqwest::StatusCode::NO_CONTENT {
-        return Err(io::Error::other("usage was not acknowledged"));
-    }
-    let state = State::acquire(&root)?;
-    if state.identity()? == id {
-        state.confirm(endpoint, &pending, Utc::now().date_naive())?;
-    }
-    Ok(())
+    let sender = Sender {
+        home,
+        root: &root,
+        endpoint,
+        id,
+        client,
+    };
+    let (marker, through) = match due {
+        Due::First(active) => {
+            let result = sender
+                .post(Payload::ActiveToday(Marker::new(&active)))
+                .await;
+            (result, day - chrono::Duration::days(1))
+        }
+        Due::Periodic => (Ok(()), day),
+    };
+    drop(marker_lock);
+    let history = sender.flush(through).await;
+    marker.and(history)
 }
 
 #[cfg(test)]
@@ -204,27 +249,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_period_is_silent_and_first_has_no_credentials() {
+    fn existing_daily_slots_without_target_still_emit_pure_markers() {
         let id = Uuid::new_v4();
-        let pending = Pending {
-            series: vec![],
-            journals: vec![],
-        };
-        assert!(batch(id, &Due::Periodic, &pending).unwrap().is_none());
-        let due = Due::First(Active {
+        let active = Active {
             day: Utc::now().date_naive(),
             context: Context::new(Sdk::Cli, Backend::Cloud).unwrap(),
             target: None,
-        });
-        let json: serde_json::Value =
-            serde_json::from_slice(&batch(id, &due, &pending).unwrap().unwrap()).unwrap();
+        };
+        let json = serde_json::to_value(Request {
+            v: USAGE_VERSION,
+            installation_id: id,
+            payload: Payload::ActiveToday(Marker::new(&active)),
+        })
+        .unwrap();
         assert_eq!(json["installation_id"], id.to_string());
         assert_eq!(json["active_today"]["source"], "cli");
         assert_eq!(json["active_today"]["backend"], "cloud");
-        for key in ["os", "arch", "timezone", "wsl2"] {
+        for key in ["os", "arch", "timezone", "wsl2", "sdk"] {
             assert!(json["active_today"].get(key).is_none());
         }
-        assert!(json["active_today"].get("sdk").is_none());
-        assert_eq!(json.as_object().unwrap().len(), 5);
+        assert_eq!(json.as_object().unwrap().len(), 3);
     }
 }
