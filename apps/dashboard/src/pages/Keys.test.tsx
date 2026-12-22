@@ -23,8 +23,8 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
 }))
 vi.mock('@/components/CreateApiKeyDialog', () => ({ CreateApiKeyDialog: () => null }))
 vi.mock('@/components/ApiKeyTable', () => ({
-  ApiKeyTable: ({ data, loading }: { data: { name: string }[]; loading: boolean }) => (
-    <div data-testid="inventory">{loading ? 'Table loading' : data.map((key) => key.name).join(', ')}</div>
+  ApiKeyTable: ({ data }: { data: { name: string }[] }) => (
+    <div data-testid="inventory">{data.map((key) => key.name).join(', ')}</div>
   ),
 }))
 let root: Root

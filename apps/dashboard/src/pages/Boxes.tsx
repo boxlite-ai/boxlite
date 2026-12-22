@@ -1,22 +1,19 @@
-import {
-  ResourceFilter,
-  ResourceLoadingState,
-  ResourceErrorState,
-  ResourceErrorNotice,
-} from '@/components/ResourceLayout'
 /*
  * Copyright 2025 Daytona Platforms Inc.
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ResourceErrorState, ResourceErrorNotice } from '@/components/ResourceLayout'
+import { LoadingStatus } from '@/components/LoadingStatus'
 import { CheckpointCreateDialog } from '@/components/CheckpointCreateDialog'
 import { useCheckpointCapabilities } from '@/hooks/queries/useCheckpointCapabilities'
 import { OrganizationSuspendedError } from '@/api/errors'
 import { AsciiButton } from '@/components/ascii'
 import { CreateBoxDialog } from '@/components/Box/CreateBoxDialog'
-import { BoxTable } from '@/components/BoxTable'
-import { LayoutDashboard, List, Plus } from '@/components/ui/icon'
+import { BoxBrowser } from '@/components/BoxTable/BoxBrowser'
+import { BoxFiltersControl } from '@/components/BoxTable/BoxFiltersControl'
+import { LayoutGrid, List, Plus } from '@/components/ui/icon'
 
 import {
   AlertDialog,
@@ -52,7 +49,6 @@ import {
   readOnboardingProgress,
   type OnboardingProgress,
 } from '@/lib/onboarding-progress'
-import { getBoxRouteId } from '@/lib/box-identity'
 import { pluralize } from '@/lib/utils'
 import {
   OrganizationRolePermissionsEnum,
@@ -64,7 +60,7 @@ import {
 import { QueryKey, useQuery, useQueryClient } from '@tanstack/react-query'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
-import { generatePath, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { getBoxDisplayName } from '@/lib/box-identity'
 import { toast } from 'sonner'
@@ -122,7 +118,7 @@ const Boxes: React.FC = () => {
 
   // Filters
 
-  const [view, setView] = useState<'cards' | 'list'>('cards')
+  const [view, setView] = useState<'cards' | 'list'>('list')
   const [filters, setFilters] = useState<BoxFilters>({})
 
   const handleFiltersChange = useCallback((filters: BoxFilters) => {
@@ -160,7 +156,6 @@ const Boxes: React.FC = () => {
 
   const {
     data: boxesData,
-    isLoading: boxesDataIsLoading,
     isPlaceholderData: boxesDataIsPlaceholderData,
     error: boxesDataError,
     isFetching: boxesFetching,
@@ -199,14 +194,14 @@ const Boxes: React.FC = () => {
   )
 
   const markAllBoxQueriesAsStale = useCallback(
-    async (shouldRefetchActiveQueries = false) => {
+    async (shouldRefetchActiveQueries = Boolean(filters.states?.length)) => {
       queryClient.invalidateQueries({
         queryKey: baseQueryKey,
         refetchType: shouldRefetchActiveQueries ? 'active' : 'none',
       })
       queryClient.invalidateQueries({ queryKey: ['boxesCount'], refetchType: 'active' })
     },
-    [queryClient, baseQueryKey],
+    [queryClient, baseQueryKey, filters.states],
   )
 
   /**
@@ -277,7 +272,8 @@ const Boxes: React.FC = () => {
       const isDefaultSorting =
         sorting.field === DEFAULT_BOX_SORTING.field && sorting.direction === DEFAULT_BOX_SORTING.direction
 
-      const shouldRefetchActiveQueries = isFirstPage && isDefaultFilters && isDefaultSorting
+      const shouldRefetchActiveQueries =
+        Boolean(filters.states?.length) || (isFirstPage && isDefaultFilters && isDefaultSorting)
 
       markAllBoxQueriesAsStale(shouldRefetchActiveQueries)
     }
@@ -302,7 +298,7 @@ const Boxes: React.FC = () => {
         performBoxStateOptimisticUpdate(data.box.id, updatedState)
       }
 
-      markAllBoxQueriesAsStale(updatedState === BoxState.DESTROYED)
+      markAllBoxQueriesAsStale(updatedState === BoxState.DESTROYED || Boolean(filters.states?.length))
     }
 
     const handleBoxDesiredStateUpdatedEvent = (data: {
@@ -649,8 +645,33 @@ const Boxes: React.FC = () => {
 
   return (
     <main className="box-workspace flex h-[var(--app-content-height)] min-h-0 flex-col">
-      <div className="box-masthead">
-        <h1>Boxes</h1>
+      <header className="box-toolbar">
+        <h1 className="resource-title mr-auto">Boxes</h1>
+        <BoxFiltersControl
+          filters={filters}
+          onChange={handleFiltersChange}
+          count={boxesDataIsPlaceholderData ? '—' : (boxesData?.total ?? '—')}
+        />
+        <div className="box-layout-switch" role="group" aria-label="Box layout">
+          {(
+            [
+              ['cards', LayoutGrid],
+              ['list', List],
+            ] as const
+          ).map(([layout, Icon]) => (
+            <button
+              key={layout}
+              type="button"
+              aria-label={layout === 'cards' ? 'Card view' : 'List view'}
+              title={layout === 'cards' ? 'Card view' : 'List view'}
+              aria-pressed={layout === view}
+              onClick={() => setView(layout)}
+              className="flex h-[30px] w-[34px] items-center justify-center rounded-inset text-muted-foreground hover:text-primary aria-pressed:bg-muted aria-pressed:text-primary"
+            >
+              <Icon className="size-4" strokeWidth={1.8} />
+            </button>
+          ))}
+        </div>
         {authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES) && (
           <CreateBoxDialog
             open={createBoxOpen}
@@ -671,41 +692,7 @@ const Boxes: React.FC = () => {
             </AsciiButton>
           </CreateBoxDialog>
         )}
-      </div>
-
-      <div className="box-toolbar">
-        <ResourceFilter
-          label="Search by name or ID"
-          placeholder="Search by name or ID"
-          value={filters.idOrName ?? ''}
-          onChange={(value) => handleFiltersChange({ ...filters, idOrName: value || undefined })}
-          count={filters.idOrName ? (boxesDataIsPlaceholderData ? '—' : (boxesData?.total ?? '—')) : null}
-        />
-        <div
-          className="hidden shrink-0 gap-0.5 rounded-[10px] border p-0.5 md:flex"
-          role="group"
-          aria-label="Box layout"
-        >
-          {(
-            [
-              ['cards', LayoutDashboard],
-              ['list', List],
-            ] as const
-          ).map(([layout, Icon]) => (
-            <button
-              key={layout}
-              type="button"
-              aria-label={layout === 'cards' ? 'Card view' : 'List view'}
-              title={layout === 'cards' ? 'Card view' : 'List view'}
-              aria-pressed={layout === view}
-              onClick={() => setView(layout)}
-              className="flex h-9 w-10 items-center justify-center rounded-[7px] text-muted-foreground hover:text-primary aria-pressed:bg-muted aria-pressed:text-primary"
-            >
-              <Icon className="size-[18px]" />
-            </button>
-          ))}
-        </div>
-      </div>
+      </header>
 
       <div className="resource-content">
         {boxesData === undefined ? (
@@ -716,7 +703,7 @@ const Boxes: React.FC = () => {
               onRetry={() => void refetchBoxes()}
             />
           ) : (
-            <ResourceLoadingState title="Loading Boxes…" />
+            <LoadingStatus title="Loading Boxes…" offerHelp />
           )
         ) : (
           <>
@@ -727,7 +714,8 @@ const Boxes: React.FC = () => {
                 onRetry={() => void refetchBoxes()}
               />
             )}
-            <BoxTable
+            <BoxBrowser
+              key={orgId}
               view={view}
               onCreateCheckpoint={
                 checkpointCapabilities.data?.checkpoints_enabled && selectedOrganization
@@ -745,14 +733,10 @@ const Boxes: React.FC = () => {
               handleBulkDelete={handleBulkDelete}
               handleBulkStart={handleBulkStart}
               handleBulkStop={handleBulkStop}
-              data={boxesData?.items || []}
-              loading={boxesDataIsLoading}
+              data={boxesData.items}
               isPageFetching={boxesDataIsPlaceholderData}
-              onRowClick={(box: Box) => {
-                navigate(generatePath(RoutePath.BOX_DETAILS, { boxId: getBoxRouteId(box) }))
-              }}
-              pageCount={boxesData?.totalPages || 0}
-              totalItems={boxesData?.total || 0}
+              pageCount={boxesData.totalPages || 0}
+              totalItems={boxesData.total || 0}
               onPaginationChange={handlePaginationChange}
               pagination={{
                 pageIndex: paginationParams.pageIndex,

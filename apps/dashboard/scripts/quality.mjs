@@ -17,7 +17,7 @@ const executablePath = chromium.executablePath()
 function prepareFleet() {
   localStorage.setItem('boxlite:welcome:mock-user-00000000:mock-org-00000000', JSON.stringify({ completedAt: 1 }))
   const observer = new MutationObserver(() => {
-    const worker = document.querySelector('.box-card button[title="worker-4"]')
+    const worker = document.querySelector('.boxes-table .box-name[title="worker-4"]')
     if (
       worker?.getClientRects().length &&
       worker.textContent.trim() === 'worker-4' &&
@@ -30,46 +30,292 @@ function prepareFleet() {
   observer.observe(document.documentElement, { childList: true, subtree: true })
 }
 
+async function checkAccessibility(page, name) {
+  await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') })
+  const violations = await page.evaluate(async () => {
+    const runOnly = { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] }
+    return (await window.axe.run(document, { runOnly })).violations
+  })
+  await writeFile(join(output, name + '.json'), JSON.stringify(violations, null, 2))
+  assert.deepEqual(
+    violations.map((v) => v.id),
+    [],
+    name + ' accessibility',
+  )
+}
+
+// Wait for fixture content so empty navigation frames cannot pass an accessibility check.
+const mobileRoutes = [
+  ['checkpoints', 'python-base'],
+  ['images', 'docker.io/library/python'],
+  ['images/registries', 'ghcr.io'],
+  ['images/python', 'Versions'],
+  ['quickstart', 'pip install'],
+  ['apps', 'demo-shop'],
+  ['settings?tab=member', 'jordan@'],
+  ['user/invitations', 'jordan@'],
+  ['audit', 'Succeeded', 320],
+  ['boxes/mock-box-running/audit', 'Succeeded', 320],
+  ['apps/demo-shop', 'Deploy the storefront', 320],
+  ['apps/demo-shop?tab=deployments', 'Live', 320],
+  ['apps/demo-shop?tab=auth', 'BoxLite-managed', 320],
+  ['apps/demo-shop?tab=database', 'No tables yet', 320],
+  ['apps/demo-shop?tab=domains', 'Bound platform domains', 320],
+  ['billing?tab=usage', 'Concurrent boxes', 320],
+  ['billing?tab=wallet', 'Paid', 320],
+]
+
+// Seek the browser's transition so a busy CI worker cannot skip the intermediate frame.
+async function checkSidebarMotion(page) {
+  await page.setViewportSize({ width: 1336, height: 830 })
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const toggle = page.getByRole('button', { name: 'Hide sidebar' })
+  await toggle.focus()
+  const frames = await toggle.evaluate(async (button) => {
+    const workspace = button.closest('.workspace')
+    const links = workspace.querySelector('nav')
+    const heading = workspace.querySelector('h1')
+    const image = workspace.querySelector('.boxes-table th:nth-child(3)')
+    const frame = () => {
+      const title = heading.getBoundingClientRect()
+      const control = button.getBoundingClientRect()
+      return {
+        left: title.left,
+        top: title.top,
+        image: image.getBoundingClientRect().width,
+        button: [control.left, control.top],
+        inert: links.inert,
+      }
+    }
+    const open = frame()
+    button.click()
+    await Promise.resolve()
+    const [transition] = workspace.getAnimations()
+    if (transition) {
+      transition.pause()
+      transition.currentTime = 95
+    }
+    const middle = frame()
+    transition?.finish()
+    const closed = frame()
+    button.click()
+    await Promise.resolve()
+    for (const animation of workspace.getAnimations()) animation.finish()
+    return { open, middle, closed, restored: frame(), duration: transition?.effect.getTiming().duration }
+  })
+  const { open, middle, closed, restored } = frames
+  assert.ok(closed.left < middle.left && middle.left < open.left, 'Boxes must move with the sidebar instead of jumping')
+  assert.ok(open.top < middle.top && middle.top < closed.top, 'The top bar must move with the sidebar')
+  assert.ok(open.image < middle.image && middle.image < closed.image, 'The Image column must open progressively')
+  assert.equal(frames.duration, 190)
+  assert.deepEqual(middle.button, open.button)
+  assert.deepEqual(closed.button, open.button)
+  assert.equal(middle.inert, true, 'Closing links must leave the tab order immediately')
+  assert.deepEqual(restored, open)
+  assert.ok(await toggle.evaluate((button) => document.activeElement === button))
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await toggle.click()
+  assert.equal(await page.locator('.workspace').evaluate((el) => el.getAnimations().length), 0)
+  await page.getByRole('button', { name: 'Show sidebar' }).click()
+}
+
+async function checkSidebar(browser) {
+  const page = await browser.newPage({ viewport: { width: 1024, height: 360 }, reducedMotion: 'reduce' })
+  page.setDefaultTimeout(10000)
+  try {
+    await page.goto(fleetUrl)
+    await page.locator('.boxes-table tbody tr').first().waitFor()
+    const navigation = page.getByRole('navigation', { name: 'Primary' })
+    const checkManagement = async () => {
+      const management = navigation.getByRole('group', { name: 'Management' })
+      const billing = management.getByRole('link', { name: /^Billing,/ })
+      await billing.getByText('$187.50 left', { exact: true }).waitFor()
+      assert.ok(await management.getByRole('link', { name: 'API Keys' }).isVisible())
+      for (const path of ['keys', 'billing']) {
+        assert.equal(await page.locator(`a[href="/dashboard/${path}"]`).count(), 1, `Duplicate ${path} link`)
+      }
+      const bounds = await billing.boundingBox()
+      assert.ok(bounds && bounds.height <= 44, 'The fleet balance should fit on the Billing row')
+    }
+    const show = page.getByRole('button', { name: 'Show sidebar' })
+    const hide = page.getByRole('button', { name: 'Hide sidebar' })
+    assert.ok(await navigation.isVisible(), 'Short desktop windows must keep the sidebar')
+    await checkManagement()
+    await page.getByRole('button', { name: /Open profile menu/ }).scrollIntoViewIfNeeded()
+    assert.ok(await hide.evaluate((button) => button.getBoundingClientRect().top >= 0), 'Sidebar button scrolled away')
+    await hide.click()
+    await page.reload()
+    await show.click()
+    await navigation.waitFor()
+    const drawer = page.getByRole('dialog', { name: 'Navigation' })
+    for (const width of [1023, 375]) {
+      await page.setViewportSize({ width, height: 360 })
+      await show.click()
+      await checkManagement()
+      await drawer.getByRole('link', { name: /^Billing,/ }).scrollIntoViewIfNeeded()
+      await checkAccessibility(page, 'sidebar-' + width)
+      await page.keyboard.press('Escape')
+      await drawer.waitFor({ state: 'hidden' })
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Show sidebar')
+    }
+    await show.click()
+    await drawer.waitFor()
+    await page.setViewportSize({ width: 1024, height: 360 })
+    await drawer.waitFor({ state: 'hidden' })
+    await hide.click()
+    await show.click()
+    await navigation.waitFor()
+    await checkSidebarMotion(page)
+  } finally {
+    await page.close()
+  }
+}
+
+async function checkMobileRoutes(browser) {
+  const page = await browser.newPage({ reducedMotion: 'reduce' })
+  await page.addInitScript(() => localStorage.setItem('boxlite-theme', 'light'))
+  const failures = []
+  page.setDefaultTimeout(15000)
+  try {
+    for (const [route, content, width = 375] of mobileRoutes) {
+      await page.setViewportSize({ width, height: 900 })
+      const url = new URL(route, fleetUrl)
+      url.searchParams.set('preview', 'fleet')
+      await page.goto(url.href)
+      await page.getByText(content).first().waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth))
+        failures.push(route + ' overflow')
+      await checkAccessibility(page, route.replace(/[^a-z-]/g, '-')).catch((error) => failures.push(error.message))
+      if (route === 'apps/demo-shop?tab=database') {
+        const bounds = await page.getByRole('heading', { name: 'No tables yet' }).boundingBox()
+        if (!bounds || bounds.x < 0 || bounds.x + bounds.width > width)
+          failures.push('Database empty state outside the viewport')
+      }
+      if (route === 'apps/demo-shop?tab=auth') {
+        const tab = page.getByRole('tab', { name: 'Auth', exact: true })
+        const visible = await tab.evaluate((el) => {
+          const bounds = el.getBoundingClientRect()
+          const list = el.closest('[role="tablist"]').getBoundingClientRect()
+          return bounds.left >= list.left && bounds.right <= list.right
+        })
+        if (!visible) failures.push('App sign-in tab outside the visible tab list')
+        await page
+          .getByRole('button', { name: /GitHub/ })
+          .first()
+          .click()
+        await page.getByRole('switch').first().waitFor()
+        await checkAccessibility(page, 'app-sign-in').catch((error) => failures.push(error.message))
+      }
+      if (route === 'billing?tab=wallet') {
+        await page.getByRole('tab', { name: /Credit activity/ }).click()
+        await page.locator('[data-transaction-header]').first().waitFor()
+        await checkAccessibility(page, 'credit-activity').catch((error) => failures.push(error.message))
+      }
+    }
+    await page.getByRole('button', { name: /Open profile menu/ }).click()
+    await page.getByRole('menu').waitFor()
+    await checkAccessibility(page, 'profile').catch((error) => failures.push(error.message))
+    assert.deepEqual(failures, [], 'Mobile layout and accessibility')
+  } finally {
+    await page.close()
+  }
+}
+
 async function checkView(browser, width, theme) {
   const name = theme + '-' + width
   const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(15000)
   await page.addInitScript((theme) => localStorage.setItem('boxlite-theme', theme), theme)
   try {
-    await page.goto(fleetUrl)
+    // The public frame must occupy the same position before the main bundle arrives.
+    let resume
+    const ready = new Promise((resolve) => {
+      resume = resolve
+    })
+    await page.route('**/assets/main-*', async (route) => {
+      await ready
+      await route.continue()
+    })
+    let frame
+    try {
+      await page.goto(fleetUrl, { waitUntil: 'domcontentloaded' })
+      const title = page.locator('.box-toolbar span.resource-title')
+      await title.waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      frame = await title.boundingBox()
+    } finally {
+      resume()
+    }
     const cards = page.locator('.box-card:visible')
     const search = page.getByLabel('Search by name or ID')
-    await cards.getByRole('button', { name: 'web-api', exact: true }).waitFor()
+    const table = page.getByRole('table', { name: 'Boxes' })
+    const panel = page.getByRole('complementary', { name: 'Box details' })
+    await table.getByRole('link', { name: 'web-api', exact: true }).waitFor()
     await page.evaluate(() => document.fonts.ready)
     assert.ok(await page.locator('html.' + theme).count())
+    assert.deepEqual(
+      await page.getByRole('heading', { name: 'Boxes', exact: true }).boundingBox(),
+      frame,
+      name + ' title moved after admission',
+    )
     const fits = () =>
       page.evaluate(() => {
         const { scrollWidth, scrollHeight } = document.documentElement
         return scrollWidth <= innerWidth && scrollHeight <= innerHeight
       })
+    assert.ok(await fits(), name + ' list overflow')
+    if (width < 665) {
+      assert.equal(await panel.count(), 0)
+      await table.getByRole('link', { name: 'web-api', exact: true }).click()
+      await table.waitFor({ state: 'hidden' })
+    }
+    await panel.getByText('Usage', { exact: true }).waitFor()
+    assert.equal(await panel.locator('.box-metric svg').count(), 2)
+    await checkAccessibility(page, name + '-details')
+    await page.screenshot({ path: join(output, name + '-details.png') })
+    if (width >= 665) {
+      await panel.getByRole('button', { name: 'Expand details' }).click()
+      await table.waitFor({ state: 'hidden' })
+      await panel.getByRole('button', { name: 'Restore panel' }).click()
+      await table.waitFor()
+    }
+    await panel.getByRole('button', { name: 'Audit', exact: true }).click()
+    await panel
+      .getByText(/alice@acme.dev/)
+      .first()
+      .waitFor()
+    await panel.getByRole('button', { name: 'Terminal', exact: true }).click()
+    const terminal = panel.getByRole('region', { name: 'Box terminal' })
+    await terminal.getByRole('button', { name: 'Maximize terminal' }).click()
+    assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, width, height: 900 })
+    await terminal.getByRole('button', { name: 'Restore terminal' }).click()
+    await panel.getByRole('button', { name: 'Overview' }).click()
+    await panel.getByRole('button', { name: 'Next Box' }).click()
+    await panel.getByRole('button', { name: 'Previous Box' }).click()
+    await panel.getByRole('heading', { name: 'web-api' }).waitFor()
+    await panel.getByRole('button', { name: 'Close details' }).click()
+    await table.waitFor()
+    await checkAccessibility(page, name + '-list')
+    await page.getByRole('button', { name: 'Filter by status' }).click()
+    await page.getByRole('button', { name: 'Stopped', exact: true }).click()
+    await page.keyboard.press('Escape')
+    await table.getByText('Running', { exact: true }).first().waitFor({ state: 'hidden' })
+    assert.ok(await table.getByText('Stopped', { exact: true }).count())
+    await page.getByRole('button', { name: 'Remove Stopped filter' }).click()
+    await page.getByRole('button', { name: 'Card view' }).click()
+    await cards.getByRole('button', { name: 'web-api', exact: true }).waitFor()
     assert.ok(await fits(), name + ' card overflow')
-    await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') })
-    const violations = await page.evaluate(async () => {
-      const runOnly = { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] }
-      return (await window.axe.run(document, { runOnly })).violations
-    })
-    await writeFile(join(output, name + '.json'), JSON.stringify(violations, null, 2))
-    assert.deepEqual(
-      violations.map((v) => v.id),
-      [],
-      name + ' accessibility',
-    )
+    await checkAccessibility(page, name)
     await page.screenshot({ path: join(output, name + '.png') })
     await search.fill('work')
     await cards.getByRole('button', { name: 'worker-4', exact: true }).waitFor()
     await cards.getByRole('button', { name: 'web-api', exact: true }).waitFor({ state: 'hidden' })
     assert.equal(await cards.count(), 4)
-    if (width >= 768) {
-      await page.getByRole('button', { name: 'List view' }).click()
-      const table = page.getByRole('table', { name: 'Boxes' })
-      await table.waitFor()
-      assert.equal(await table.locator('tbody tr').count(), 4)
-    }
+    await page.getByRole('button', { name: 'List view' }).click()
+    await table.waitFor()
+    assert.equal(await table.locator('tbody tr').count(), 4)
+    assert.equal(await panel.count(), 0)
     assert.ok(await fits(), name + ' filtered results overflow')
     await search.fill('absent-box')
     await page.getByRole('heading', { name: 'No matching Boxes' }).waitFor()
@@ -97,6 +343,8 @@ const server = await preview({
 try {
   const browser = await chromium.launch({ executablePath })
   try {
+    await checkSidebar(browser)
+    await checkMobileRoutes(browser)
     for (const width of [1280, 375]) {
       for (const theme of ['light', 'dark']) await checkView(browser, width, theme)
     }

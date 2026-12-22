@@ -61,6 +61,7 @@ import { BoxPageNavigation, type BoxView } from './BoxPageNavigation'
 import { AuditLogsView } from '@/pages/AuditLogs'
 import { BoxSshTab } from './BoxSshTab'
 import { BoxStatusIndicator } from './box-presentation'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 
 const PAGE_TITLE_SUFFIX: Record<BoxView, string> = { overview: '', terminal: ' · Terminal', audit: ' · Audit' }
@@ -265,9 +266,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
               <RefreshCw className="size-4" /> Retry
             </button>
           ) : (
-            <>
-              <RefreshCw className="size-4 animate-spin" /> Loading box…
-            </>
+            <ResourceLoadingState title="Loading box…" />
           )}
         </div>
       ) : (

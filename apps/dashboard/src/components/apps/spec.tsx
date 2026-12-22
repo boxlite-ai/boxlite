@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Check, ChevronRight, Copy, MoreHorizontal, Search } from '@/components/ui/icon'
+import { Check, ChevronRight, Copy, MoreHorizontal } from '@/components/ui/icon'
 import { Button } from '@/components/ui/button'
-import { ResourceSectionHeading } from '@/components/ResourceLayout'
+import { ResourceFilter, ResourceSectionHeading } from '@/components/ResourceLayout'
 import { Spinner } from '@/components/ui/spinner'
 import { BOXLITE_APPLET_AGENT_GUIDE_URL } from '@/constants/ExternalLinks'
 import { cn } from '@/lib/utils'
@@ -16,7 +16,12 @@ export { Panel } from '@/components/ascii'
 
 export function AppletAgentGuideLink() {
   return (
-    <a href={BOXLITE_APPLET_AGENT_GUIDE_URL} target="_blank" rel="noreferrer" className="resource-guide-link">
+    <a
+      href={BOXLITE_APPLET_AGENT_GUIDE_URL}
+      target="_blank"
+      rel="noreferrer"
+      className="resource-guide-link min-h-6 text-body"
+    >
       Applet agent guide
     </a>
   )
@@ -27,10 +32,7 @@ export function SectionTitle({ title, count, right }: { title: string; count?: R
   return <ResourceSectionHeading title={title} count={count} right={right} />
 }
 
-/**
- * The console's status mark: a square swatch and a word. `caps` is the table
- * form (Boxes, Volumes): an uppercase, tracked label coloured by the state.
- */
+/** Color the status swatch and keep the label readable on both surfaces. */
 export function StatusBadge({
   label,
   color,
@@ -45,9 +47,7 @@ export function StatusBadge({
   return (
     <span className={cn('inline-flex items-center gap-1.5 font-sans', 'text-meta', className)}>
       <span className="inline-block size-[9px] shrink-0" style={{ background: color }} />
-      <span className={caps ? 'uppercase tracking-[0.5px]' : 'text-foreground'} style={caps ? { color } : undefined}>
-        {label}
-      </span>
+      <span className={cn('text-foreground', caps && 'uppercase tracking-[0.5px]')}>{label}</span>
     </span>
   )
 }
@@ -120,13 +120,14 @@ export function CopyIconButton({
     <button
       type="button"
       title={title}
+      aria-label={title}
       onClick={(e) => {
         e.stopPropagation()
         copyText(text)
         setCopied(true)
         setTimeout(() => setCopied(false), 1300)
       }}
-      className={cn('shrink-0 text-muted-foreground transition-colors hover:text-foreground', className)}
+      className={cn('app-icon-action', className)}
     >
       {copied ? <Check className="size-[13px] text-success" /> : <Copy className="size-[13px]" />}
     </button>
@@ -153,16 +154,16 @@ export function PromptBlock({
           <span className="text-brand">▸</span> {label}
         </div>
       )}
-      <div className="flex items-start gap-3 px-4 py-3">
+      <div className="flex flex-col items-start gap-3 px-4 py-3 sm:flex-row">
         <pre
           className={cn(
-            'min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-foreground',
+            'min-w-0 max-w-full whitespace-pre-wrap break-words font-mono text-foreground sm:flex-1',
             compact ? 'text-meta leading-[1.65]' : 'text-body leading-[1.7]',
           )}
         >
           {text}
         </pre>
-        <div className="flex shrink-0 flex-col items-end gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-col sm:items-end">
           <Button
             type="button"
             onClick={() => {
@@ -289,7 +290,7 @@ export const MoreButton = forwardRef<HTMLButtonElement, ComponentPropsWithoutRef
         type="button"
         aria-label="More"
         {...props}
-        className="inline-flex size-[28px] items-center justify-center border border-border text-muted-foreground outline-none transition-colors hover:border-brand hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/35 data-[state=open]:border-brand data-[state=open]:text-foreground"
+        className="inline-flex size-[28px] items-center justify-center rounded-control border border-border text-muted-foreground outline-none transition-colors hover:border-brand hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand/35 data-[state=open]:border-brand data-[state=open]:text-foreground"
       >
         <MoreHorizontal className="size-4" />
       </button>
@@ -297,41 +298,18 @@ export const MoreButton = forwardRef<HTMLButtonElement, ComponentPropsWithoutRef
   },
 )
 
-/** The console's filter box (Boxes, Volumes, Images): dashed frame, brand search icon, optional count. */
-export function SearchField({
-  value,
-  onChange,
-  placeholder,
-  className,
-  count,
-}: {
+export function SearchField(props: {
   value: string
   onChange: (next: string) => void
   placeholder: string
   className?: string
-  count?: number
 }) {
-  return (
-    <label className={cn('resource-filter', className)}>
-      <Search className="size-[15px] shrink-0" aria-hidden="true" />
-      <input
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        className="w-full border-0 bg-transparent p-0 font-sans text-body text-foreground outline-none placeholder:text-muted-foreground"
-      />
-      {count !== undefined && (
-        <span className="whitespace-nowrap font-sans text-label uppercase tracking-[1px] text-muted-foreground">
-          {count}
-        </span>
-      )}
-    </label>
-  )
+  return <ResourceFilter label={props.placeholder} {...props} />
 }
 
 /** The console's text input (Volumes "New volume"): bordered card surface, brand focus. */
 export const TEXT_INPUT =
-  'h-9 border border-border bg-card px-[13px] font-sans text-body text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-brand'
+  'h-9 rounded-control border border-border bg-card px-[13px] font-sans text-body text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-brand'
 
 /**
  * The console's dialog frame (Volumes "New volume"): a ruled header and footer

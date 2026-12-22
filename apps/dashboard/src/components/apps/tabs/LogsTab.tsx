@@ -242,7 +242,7 @@ function RuntimeLogs({
           <span className="text-muted-foreground">· {live ? 'Pause' : 'Resume'}</span>
         </ToolButton>
       }
-      padded={false}
+      wide={!error && !isLoading && visible.length > 0}
     >
       <div className="flex flex-wrap items-center gap-3 border-b border-border/60 pb-3">
         <SearchField value={search} onChange={setSearch} placeholder="Search messages…" className="w-[220px]" />
@@ -443,7 +443,7 @@ const changes = (activity: AppActivity[]) => activity.filter((entry) => !/^read\
 function Activity({ app, onGoTo }: { app: AppDetail; onGoTo: (link: ActivityLink) => void }) {
   const entries = changes(app.activity)
   return (
-    <Screen title="Activity · who changed what" padded={false}>
+    <Screen title="Activity · who changed what" wide={entries.length > 0}>
       {entries.length === 0 ? (
         <EmptyNote title="Nothing has happened yet">
           Every change by your agent, this console or an admin is listed here.

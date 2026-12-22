@@ -9,22 +9,36 @@ empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
 
 ## Finding and opening Boxes
 
-Cards show each Box’s name, state, image name and tag, age and available actions.
-Hover over the image or open List view to see the registry and namespace.
-
-From 768px, **List view** adds IDs, CPU and memory for comparison. Changing layouts keeps your search and page.
-
-Search by name prefix or paste an exact UUID. Typing `web` finds `web-api` and `web-worker` across pages.
-Search returns to page one and shows the matching total or a dash while the count is unavailable.
+Boxes opens in List view with the first Box selected at widths of 665px or more.
+On phones, select a Box to fill the workspace and close it to return to the same results.
 
 | Goal | Action |
 | --- | --- |
-| Inspect a Box | Select its name to open the overview |
-| Work in a running Box | Choose **Terminal** to open a new tab |
+| Find a Box | Press `/` and enter a name prefix or an exact UUID |
+| Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
+| Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
+| Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
+| Give the panel more room | Select **Expand details**. **Restore panel** brings the list back |
+| Return to the list | Close details, press Escape outside the terminal or select the same row again |
+| Open the full page | Follow the Box name in the panel for SSH, network settings and mounted volumes |
+| Work in a running Box | Choose **Terminal** in the panel or use the shortcut in the list |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
-| Recover from zero matches | Choose **Clear filter** |
 | Get setup help | Open **Quickstart** in the profile menu |
+
+Changing layouts preserves the search, page and selected Box. Filters return to page one.
+The panel follows its Box through reordering and closes when the Box leaves the results.
+
+| Data | Availability |
+| --- | --- |
+| Name, status and last event | Sort across all matching pages |
+| Allocated CPU and memory | Sort when all matches fit on one page |
+| Usage | The last hour of CPU and memory utilization when both measurements are available |
+| Allocated resources | Shown in place of charts when measurements are missing |
+| Audit | Recent events and full history for members with audit access |
+
+Leaving the terminal closes its shell session. Expanding and restoring the panel preserve it.
+Use the terminal link’s browser menu to open a dedicated terminal in a separate tab.
 
 A fresh organization count of zero opens Quickstart. A failed list request offers Retry and keeps search available.
 Paging appears for multiple pages and stays available when you choose a custom page size.
@@ -39,7 +53,16 @@ Run `make test:apps:dashboard:quality` from the repository root. Keep loopback p
 Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
 The production build uses a separate directory and excludes the mock worker.
 
-Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching on desktop and automated accessibility.
+Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters and automated accessibility.
+It also checks Box selection, audit history, terminal sizing and returning to the list.
+
+At 360px tall, Playwright checks scrolling, reopening after reload and resizing across 1024px.
+It also checks Escape, focus return and accessibility in the open drawer at 375px and 1023px wide.
+
+At 375px, it waits for populated Checkpoints, Images, registries, image details, Quickstart, Applet, members and invitations before running axe.
+At 320px, it checks both Audit views, Applet details, provider sign-in, billing usage and history, and the profile menu.
+
+Check the public frame before access, then verify the selected tabs, keyboard scrolling and action names against the rendered page.
 [Dashboard Tests](../../.github/workflows/README.md#dashboard-browser-checks) also enforces Lighthouse budgets.
 
 Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
@@ -444,9 +467,10 @@ shell page; `/audit` lists the Box's events, described in [Audit](#audit).
 The current destination is marked for assistive technology.
 
 Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
-CPU, memory and disk appear inside Overview and describe provisioned capacity.
-Configuration, optional mounted Volumes and Network use compact aligned fields.
-Long technical values wrap within their fields. Terminal does not fetch Overview catalogs.
+Overview shows provisioned CPU, memory and disk capacity. Terminal skips the Overview catalog requests.
+
+The Volumes table lists each mount by name or ID and path. Long values wrap inside their fields.
+Select **All volumes** in the heading to open the organization’s volume list.
 
 Terminal uses the available content height. Its toolbar includes the themed text-size
 selector, Clear terminal, Scroll to bottom, Maximize and Restore controls.
@@ -539,9 +563,9 @@ Choose variants and sizes instead of copying hover, padding, or border classes.
 ## Page width and alignment
 
 Normal dashboard pages use the `page-container` class from `src/index.css`.
-It follows the Images page's full-width layout, with no maximum page width:
-16px side padding on phones, 24px from `sm`, and 40px from `lg`. Large screens
-keep the same side padding as the content expands to fill the available width.
+Side padding grows from 16px on phones to 24px at 768px and 32px at 1160px.
+The Boxes grid and toolbar share a 1520px maximum width.
+
 The root reserves scrollbar space so short and long pages share both content edges.
 When stable gutters are supported, modal scroll locks do not add another body
 margin for that same space. Browsers without support retain the lock's fallback.
@@ -630,7 +654,7 @@ Run these from `apps/`:
 in `src/mocks`, with no backend and no login. Its `VITE_BASE_API_URL` must end in
 `/api`: `ConfigProvider` appends routes to that base directly, while the
 handlers are mounted under `VITE_API_URL`. When the two disagree, `/config`
-goes unanswered and the console never leaves its loading screen.
+goes unanswered and the Console waits for configuration.
 
 The Apps preview includes a live `demo-shop` and a draft `starter`. Create an App
 or open its detail tabs to explore it. Deleting an App moves it to **Recently
@@ -691,7 +715,7 @@ handoff; older APIs do not include the structured identity.
 
 ## Finding your way around
 
-Choose a resource from the sidebar or navigation menu, then search and act on the collection. Boxes offers a card grid and a comparison table.
+Choose a resource from the sidebar, then search and act on the collection. Boxes offers a card grid and a comparison table.
 
 Search and actions belong to their resource collections. The console has no command
 palette duplicating those controls.
@@ -699,6 +723,8 @@ palette duplicating those controls.
 ## Wallet history
 
 Invoices and credit activity use separate, paginated tabs.
+Tab into either history and use the arrow keys to scroll through its rows and columns.
+On narrow screens the history scrolls within the page, keeping the payment controls in view.
 
 ## Card setup and promo redemption share one billing flow
 
@@ -1023,7 +1049,7 @@ Resend. Resending creates a new invitation with the same permissions and the cur
 default lifetime, then removes the expired record. Creation failure preserves the
 old row; cleanup failure reports that the new invitation exists and refreshes both
 rows, so the owner can remove the expired one. The old link remains unusable.
-The page shows the current organization's name; use the header switcher to change organizations.
+Use the organization switcher below the BoxLite name to change organizations.
 The Member tab can be bookmarked at
 `/dashboard/settings?tab=member`; older `/dashboard/members` links redirect there.
 
@@ -1042,14 +1068,16 @@ an invitation ID redirects to the current organization's Member tab without acce
 
 The new selection is saved only after membership validation succeeds. If switching
 fails, acceptance still succeeds. The page explains that joining succeeded and
-asks the user to switch through the header organization switcher. The console keeps the previous
+asks the user to switch through the organization switcher. The console keeps the previous
 organization both on screen and for the next reload.
 
 ## Organization selection persists for the session
 
-Users switch organizations from the header switcher. The selection is kept in
+The organization switcher saves the selection in
 `sessionStorage` for the authenticated user. Reload and token renewal restore it,
-and explicit logout clears it. A new login does not treat the legacy `localStorage`
+and explicit logout clears it.
+
+A new login does not treat the legacy `localStorage`
 ID as a confirmed selection. See [Organization context](#organization-context).
 
 ## New-user onboarding
@@ -1098,7 +1126,7 @@ and load-error states are distinct.
 
 Associated with links Box targets to their details page and displays the App and
 environment for App targets. Unbound targets show —.
-The page and request dialog use the shared console buttons and square surfaces.
+The page and request dialog use the shared Console buttons and surfaces.
 
 Use **Request domain** to enter a short name and reserve the full hostname shown
 in the dialog. For an App, open the
@@ -1177,22 +1205,22 @@ See the [customer-domain guide](../../docs/concepts/networking.md#bring-your-own
 Run `make test:apps:dashboard` for page/client tests and
 `make build:apps:dashboard` for the production build and type check.
 
-## Header billing summary
+## Sidebar billing summary
 
-On desktop, the billing shortcut opens Billing and shows funding details on focus or hover.
-From 1380px it also displays the remaining amount beside the icon.
+Open **Management → Billing** in the sidebar or the narrow-screen drawer.
+Owners see the remaining amount on that same row. Focus or hover over the row to inspect the funding source.
 
 - Owners see plan allowance while funded. A null allowance displays Unlimited.
 - An exhausted or canceled plan falls back to the wallet. Overdrawn wallets take priority.
 - The tooltip includes the percentage used for a finite active allowance. Warnings distinguish depleted and overdrawn balances.
-- Missing billing configuration and non-owner membership hide the shortcut. Pending or failed requests never display a fabricated zero.
+- Members and organizations without billing configuration see the Billing link alone. The amount stays hidden during loading or after a failed request.
 
 The summary reads `GET /organization/:id/wallet` (`ongoingBalanceCents`,
 `automaticTopUp`) and `GET /organization/:id/plan` (`planName`, `status`,
 `includedQuotaCents`, `quotaRemainingCents`). An empty plan response indicates no subscription.
 
 Both queries require owner membership and use the selected organization.
-The shortcut hides placeholder balances until both current reads finish.
+When you switch organizations, the row hides the previous balance until both reads finish.
 
 Use `/dashboard/boxes?preview=new-user` for an unsubscribed new account with no wallet
 balance, card or Boxes, and an eligible plan trial. `?preview=new-user-unfunded` is the
@@ -1219,7 +1247,7 @@ In the local mock preview, use `?preview=balance-subscription` for subscription-
 `?preview=balance-wallet` for wallet-only, or `?preview=balance-wallet-fallback`
 for an exhausted plan with wallet funding. Use `?preview=balance-empty` for exhausted wallet and
 plan allowance, or `?preview=balance-error` for a failed wallet read. These fixtures
-and the header use the existing endpoints.
+and the Billing row use the existing endpoints.
 
 Run `make test:apps:dashboard FILTER=UsageCostCard` from the repository root to
 check pricing, missing rates, the date limit and owner access. Keep the component
@@ -1228,8 +1256,7 @@ so the mock factories can share the same query spies and role.
 
 ## Console surfaces
 
-The [BoxLite homepage](https://boxlite.ai/) supplies the palette and the [day](https://boxlite.ai/home/range-light-1440.webp) and [night](https://boxlite.ai/home/range-dark-1440.webp) landscape assets.
-The console serves both images locally. Keep the light and dark HSL channels in `src/index.css` aligned with these colors.
+The [BoxLite homepage](https://boxlite.ai/) supplies the palette. Keep both themes in `src/index.css` aligned with these colors.
 
 | Role | Light | Dark |
 | --- | --- | --- |
@@ -1284,12 +1311,11 @@ Box inbound state means the proxy tunnel gate, not organization scope: disabled 
 
 Desktop visual comparisons and reproduction steps: [screenshot gallery](../../docs/contributing/investigations/assets/desktop-dashboard-review/README.md).
 
-Most resource headers leave 24px before the next section. Standard desktop filters use a solid border, an accessible name and 13px text in a 36px field.
+Most resource headers leave 16px before the next section. Shared filters have a visible border and an accessible name.
 
-Boxes uses a 42px search field with 20px of vertical padding on each side of the toolbar contents.
-From 768px, the field shares the row with layout buttons and grows to 360px wide.
+On phones, filters fill the row and use 16px input text in a 44px field. From 768px, they use a 290px by 38px field.
 
-Other resource toolbars generally leave 14px. Usage on Images and Domains wraps as needed. Private registries supports local filtering by host, prefix and username, with a clear action.
+Usage on Images and Domains wraps as needed. Private registries supports local filtering by host, prefix and username, with a clear action.
 
 Billing pagers retain Previous on a failed later page with unknown totals. Cached Images refresh failures identify the retained rows as previously loaded data. Unknown invoice statuses preserve the upstream text. Create Box pricing and validation scroll inside the body while header and action footer remain visible.
 
@@ -1303,34 +1329,52 @@ cancellation or failure leaves the same retryable entry screen.
 
 ## Console navigation
 
-The header stays mounted during route changes. At 1160px and above, a labeled sidebar groups the primary destinations.
-Smaller windows group them under **Open navigation menu**.
+At 1024px wide and above, the sidebar opens by default at any window height.
+In short windows, the links scroll independently while the sidebar toggle and profile stay visible.
 
 Choose **Hide sidebar** to make room for a table or editor. **Show sidebar** restores the same links.
+The browser remembers your desktop choice across reloads when local storage is available.
+
+The toggle stays in place while the sidebar, top bar and page move together over 190 ms.
+Select it again during the transition to reverse direction. With reduced motion enabled the layout changes immediately.
+
+When the Boxes panel is open, available space determines which columns fit.
+The CPU, Memory and Image columns share the sidebar transition as they enter or leave the table.
+
+Below 1024px, **Show sidebar** opens a left drawer over the page.
+Choosing a destination or widening the window to desktop size closes it.
+Opening the drawer preserves your desktop preference.
 
 | Destination | Contents |
 | --- | --- |
 | Boxes | Inventory and Quickstart for an empty organization |
 | Resources | Checkpoints, Images, Private registries, Volumes, Domains and Secrets |
 | Applications | CI and Applet |
-| Management | Billing, Organization when selected, and Audit with read permission |
+| Management | API Keys, Billing, Organization when selected, and Audit with read permission |
 
-Choose a menu and use arrow keys to move between links. Escape closes the menu and returns focus to its trigger.
+Use Tab and Shift+Tab to move between links. Escape closes the drawer and returns focus to **Show sidebar**.
 The current destination keeps its route highlight, including on nested pages.
 
-API Keys has a header shortcut from 768px. Smaller screens include it in the compact menu.
+Use **Boxes** to return to the list. When the sidebar is closed, the BoxLite logo opens the list.
+
 Open the profile menu for theme options, Quickstart, Docs, Discord, account switching and sign out.
+Use the arrow keys to move through the menu, then press Enter to choose System, Light or Dark.
+
+The lock identifies Secrets and the key identifies API Keys.
+An empty first page with no next page means the organization has no secrets. An empty later page describes only that page.
 
 The decorative 28px avatar displays initials while loading and after failure. Missing name and email use a fallback icon.
 Issuer, subject and URL identify each image to keep late events isolated.
 
-Dashboard sets `--app-header-height`, `--app-banner-height` and `--app-content-height`.
-The 64px header sits beneath any announcement. Preserve `min-w-0` on route content so tables scroll within their own space.
+Dashboard sets `--app-banner-height` for announcements. The workspace calculates `--app-content-height` after subtracting the announcement and `--app-header-height`.
+The expanded sidebar consumes zero header height.
+
+Preserve `min-w-0` on route content so tables scroll within their own space.
 
 ## Resource screen visual rules
 
-The compact Box list exposes a named “Box cards” region; its filter-recovery
-checks locate that accessible region independently of responsive CSS classes.
+List view exposes the Boxes table. Card view exposes the Box cards region.
+Checks locate the visible collection and the Box details panel by accessible name.
 
 Empty lists hide headers and paging unless a filter or later page explains the absence.
 Boxes and TanStack tables share ResourcePagination, with totals and fetching controlled by the caller.
@@ -1356,7 +1400,7 @@ These rules came out of a full crawl of the console. Each has a check that keeps
 
 **Type scale.** Text uses `text-label`, `text-meta`, `text-body`, `text-em`, `text-section` or
 `text-page`. Tailwind's stock sizes (`text-sm`, `text-xs`, …) and arbitrary `text-[Npx]` sizes are
-not allowed; the ratchet test counts both. Display numerals and the Boxes masthead have dedicated styles. Line heights in the scale are whole pixels (page 32px,
+not allowed; the ratchet test counts both. Display numerals have dedicated styles. Line heights in the scale are whole pixels (page 32px,
 body 20px, meta 18px): a ratio such as 1.15 made the title 32.2px tall and blurred every 1px rule
 below it.
 
@@ -1402,7 +1446,7 @@ local Chrome and the mock preview, so it is a manual check and not part of `make
 
 ## GitHub CI dashboard and browser connect
 
-Choose **CI** under **Applications** in the sidebar or compact menu. CI keeps its route tabs on desktop and mobile.
+Choose **CI** under **Applications** in the sidebar. CI keeps its route tabs on desktop and mobile.
 
 **Runners** (`/dashboard/ci`) lists JIT Boxes using the same organization access as Box reads.
 Each row shows status, vCPU, memory, disk capacity, image and a link to the Box.
@@ -1592,7 +1636,7 @@ later page retains Previous. CI URLs and OAuth callback routes remain unchanged.
 ## Interface typography
 
 Use the shared sans role for interface text and Commit Mono for identifiers and commands.
-Manrope is the primary interface face, with Inter as fallback. The Boxes title uses Newsreader.
+Headings and controls use Manrope with Inter as fallback.
 
 See [font provenance and licenses](./public/fonts/README.md) for the self-hosted assets.
 The terminal loads its own typeface.
@@ -1636,7 +1680,15 @@ Image rows use full curated references with quieter registry/version context, sh
 
 ### Resource request feedback
 
-ResourceLayout owns the shared placement of loading, empty, and failed inventories. Initial requests use an assembling Box with a static reduced-motion fallback. Image and registry inventories distinguish missing data from an empty successful response: initial failures offer Retry, while refresh failures retain cached rows with an inline recovery notice. Transport details stay out of user-facing messages. Filters remain disabled until an inventory exists.
+`LoadingStatus` announces the pending operation immediately and shows progress after 900 ms. Reduced motion keeps the indicator still.
+Each waiting region cancels its timers on completion or unmount.
+
+Keep real controls and eligible cached rows visible during refreshes.
+
+Images and Private registries offer Retry on an initial failure. A failed refresh leaves the last successful rows and an inline recovery notice.
+
+Keep transport details out of messages and disable local filters until data arrives.
+
 Resource tables retain a minimum readable width in narrow desktop containers. Boxes keep the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns. Member tables use a wider minimum for owner-only invitation columns.
 
 Boxes, Volumes, Domains, and API Keys use the same request-state distinction. First-request failures offer Retry instead of an empty inventory. Background refresh errors retain loaded records, and an active retry disables its recovery button. Domain permission messages remain separate from request failures.
@@ -1753,8 +1805,10 @@ connections can survive revocation; new requests are blocked after cache expiry.
 ### Shared control surfaces
 
 Text fields, selectors and resource filters share a neutral inset surface. Floating
-menus and tooltips use the same shallow elevation; dialogs and sheets use a deeper
-shadow. Hard corners, structural borders, and existing keyboard-focus rings remain.
+menus and tooltips use a shallower shadow than dialogs and sheets.
+
+Shared controls use 8px corners and panels use 12px corners. Joined controls share an outline and keep visible keyboard focus.
+
 Form bodies show subtle scroll edges only when more content is available. Resource
 names use the technical-value font while preset labels remain interface text.
 
@@ -1784,10 +1838,10 @@ Interface labels use the sans-serif role. Currency, quota and plan-comparison va
 
 With mock mode enabled, add `?preview=resource-empty`, `?preview=resource-error`, or `?preview=resource-loading` to a resource page. These opt-in handlers produce empty collections, failed reads, or pending reads across the resource families. Remove the parameter and reload to return to normal fixtures. Empty CI responses retain zero-used capacity and valid account/CI limits, so the summary and Edit limit remain available.
 
-`/dashboard/boxes?preview=fleet` adds seven Boxes on initial load. Search for `work` to see four matches in the mock fleet.
+`/dashboard/boxes?preview=fleet` adds seven Boxes and synthetic usage samples on initial load. Search for `work` to see four matches in the mock fleet.
 The `web-api` fixture includes outbound allow rules for Network inspection.
 
-A filtered Box list with no matches uses the same clear-filter state as other resources. Clear filter resets the search. An empty organization opens Quickstart.
+A filtered Box list with no matches uses the same clear-filter state as other resources. Clear filter resets the search and selected statuses. An empty organization opens Quickstart.
 
 ### Recovery regression coverage
 
@@ -1804,10 +1858,11 @@ organization business providers mount. One organization enters directly; zero
 organizations offers refresh and another-account recovery. Invitation and email
 verification URLs complete their existing scoped flow before this gate applies.
 
-The 64px Console header displays the active organization. Multiple memberships
+The active organization appears below the BoxLite name. Multiple memberships
 open a compact switcher showing names and complete IDs; search appears above five
-memberships. The profile menu contains account actions, not another organization list. On mobile,
-API Keys remains available in the navigation menu while its header shortcut is hidden.
+memberships.
+
+The profile menu contains account actions. Open **Management → API Keys** for the selected organization’s credentials.
 
 Selection is stored in tab-local sessionStorage with the authenticated user ID.
 Reload and token renewal restore a valid confirmation; explicit logout clears it.
@@ -1857,16 +1912,15 @@ having distinct memberships and resources before production rollout.
 
 ## Signing out and switching accounts
 
-Automatic account transitions share the Console's BoxCube loading surface: session
-restoration, hosted sign-in navigation, registration checks, default-entry checks,
-sign-out and account switching. Pending surfaces contain no account-setup headings
-or account actions. A successful redirect keeps loading visible until navigation;
-returning through the browser's back/forward cache restores manual entry.
+During session restoration, the public frame shows the brand and the Boxes title on a direct inventory visit.
+Account details, organization names and page controls wait for access checks.
+
+Hosted sign-in, registration checks, sign-out and account switching use the same delayed status.
+After five seconds in an entry wait, **Contact support** becomes available. Returning through the browser's back/forward cache restores manual entry.
 
 Verification, organization selection and failure recovery remain interactive pages.
 Account checks retain their request timeouts, and admitted Console sessions stay
-mounted during background refreshes. The existing LoadingFallback is reused without changing its animation, wording,
-layout or long-wait feedback timing.
+mounted during background refreshes.
 
 The profile menu separates **Switch account** from **Sign out**. Switching warns
 that unsaved edits and Console terminal connections will close; running Boxes
@@ -1935,9 +1989,9 @@ stopped; it is not a delay measured from the stop time. Auto-resume reports only
 the stored configuration, without promising which access channels wake a Box.
 
 A failed detail refresh retains the last known values with a retry message;
-initial failures continue to offer Retry. The mock preview's `web-api` demonstrates
+initial failures continue to offer Retry. The default mock account's `web-api` demonstrates
 15-minute auto-stop and a 75-minute auto-delete threshold; `batch-worker` has all
-three options disabled, and other existing fixtures exercise missing fields.
+three options disabled, and other fixtures exercise missing fields. The fleet preview uses a one-hour auto-delete threshold for `web-api`.
 
 ### Box detail workspace sizing
 
@@ -1958,7 +2012,7 @@ Read-only members receive permission guidance. Overview keeps its header Start.
 
 For mock layout review, open `/dashboard/boxes/mock-box-stopped` and its
 `/terminal` route. Compare desktop, ultrawide, narrow and zoom-equivalent CSS
-viewports with full and compact menus.
+viewports with the sidebar and drawer.
 
 Mock fixtures verify layout and action wiring. Guest connectivity requires a running backend.
 

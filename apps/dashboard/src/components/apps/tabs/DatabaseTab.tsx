@@ -202,7 +202,7 @@ function Tables({ app, db, onQuery }: { app: AppDetail; db: AppDatabaseDetail; o
   const [browsing, setBrowsing] = useState<AppTable | null>(null)
   const tables = db.tables ?? []
   return (
-    <Screen title="Tables" padded={false}>
+    <Screen title="Tables" wide={tables.length > 0}>
       {db.tables === null ? (
         <EmptyNote title="Tables could not be read">{db.errors?.join(' · ')}</EmptyNote>
       ) : tables.length === 0 ? (
@@ -355,7 +355,7 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
           </ToolButton>
         </>
       }
-      padded={false}
+      wide
     >
       <div className="flex flex-wrap items-center gap-1 pb-3">
         <span className="mr-2 text-label uppercase tracking-[1px] text-muted-foreground">Snippets</span>
@@ -488,7 +488,7 @@ function Migrations({ db, onOpenDeployment }: { db: AppDatabaseDetail; onOpenDep
   const GRID = 'grid-cols-[minmax(0,1fr)_110px_120px_120px] gap-x-3'
   const migrations = db.migrations ?? []
   return (
-    <Screen title="Migrations" padded={false}>
+    <Screen title="Migrations" wide={migrations.length > 0}>
       {db.migrations === null ? (
         <EmptyNote title="Migrations could not be read">{db.errors?.join(' · ')}</EmptyNote>
       ) : migrations.length === 0 ? (
@@ -588,7 +588,7 @@ function Backups({ app, db }: { app: AppDetail; db: AppDatabaseDetail }) {
           Back up now
         </ToolButton>
       }
-      padded={false}
+      wide={backups.length > 0}
     >
       <p className="pb-3 text-meta text-muted-foreground" data-testid="restore-window">
         A backup names a point in the database&apos;s history; restoring rewinds {app.environment}&apos;s database to

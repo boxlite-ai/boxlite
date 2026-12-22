@@ -57,7 +57,7 @@ export function DomainTable({ children, hidden }: { children: ReactNode; hidden?
         <col className="w-[16%]" />
       </colgroup>
       <thead className="border-b border-border text-meta text-muted-foreground">
-        <tr className="max-sm:flex max-sm:justify-between">
+        <tr className="max-sm:flex max-sm:justify-between max-sm:bg-muted">
           {['Domain', 'Target type', 'Associated with', 'Port', 'Actions'].map((column) => (
             <th
               key={column}

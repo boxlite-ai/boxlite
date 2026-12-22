@@ -13,7 +13,7 @@ export function AgentEmptyState({
   prompt: string
 }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-6 px-6 py-12 text-center font-sans">
+    <div className="flex flex-col items-center justify-center gap-5 py-5 text-center font-sans sm:gap-6 sm:px-6 sm:py-12">
       <div className="space-y-2">
         <h3 className="text-body font-semibold text-foreground">{title}</h3>
         <p className="text-body text-muted-foreground">{description}</p>

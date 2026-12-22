@@ -121,8 +121,9 @@ const CodeBlock: React.FC<CodeBlockProps> = ({
       >
         {({ style, tokens, getLineProps, getTokenProps }: HighlightProps) => (
           <pre
+            tabIndex={0}
             className={cn(
-              'scroll-edge code-scroll-edge scrollbar-elevated overflow-x-auto rounded-none p-4 text-body leading-6',
+              'scroll-edge code-scroll-edge focus-visible:outline-offset-[-2px] scrollbar-elevated overflow-x-auto rounded-none p-4 text-body leading-6',
               // The copy button sits in this gutter, outside the scroller, so a long line never runs under it.
               showCopy && 'mr-11',
               codeAreaClassName,

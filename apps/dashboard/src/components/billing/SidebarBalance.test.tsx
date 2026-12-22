@@ -98,7 +98,7 @@ describe('SidebarBalance', () => {
     Object.assign(state, { hasPlan: false, balance })
     const html = render()
     expect(html).toContain('href="/dashboard/billing"')
-    expect(html).toContain(`aria-label="View billing and balance, $${(balance / 100).toFixed(2)} left"`)
+    expect(html).toContain(`aria-label="Billing, $${(balance / 100).toFixed(2)} left"`)
     expect(html.includes('bg-warning')).toBe(balance === 0)
     expect(html).not.toContain('role="meter"')
   })
@@ -149,11 +149,19 @@ describe('SidebarBalance', () => {
   })
   it('hides billing data from non-owners even when query data is cached', () => {
     state.role = 'member'
-    expect(render()).toBe('')
+    const html = render()
+    expect(html).toContain('href="/dashboard/billing"')
+    expect(html).toContain('Billing')
+    expect(html).not.toContain('$')
+    expect(html).not.toContain('Pro')
   })
   it('hides the summary when billing is not configured', () => {
     state.configured = false
-    expect(render()).toBe('')
+    const html = render()
+    expect(html).toContain('href="/dashboard/billing"')
+    expect(html).toContain('Billing')
+    expect(html).not.toContain('$')
+    expect(html).not.toContain('Pro')
   })
   it('shows loading and failure without presenting stale monetary data', () => {
     state.ready = false
@@ -177,6 +185,6 @@ describe('SidebarBalance', () => {
     state.quota = null
     expect(render()).toContain('Unlimited')
     expect(render()).not.toContain('role="meter"')
-    expect(render()).toContain('View billing and balance, Unlimited')
+    expect(render()).toContain('Billing, Unlimited')
   })
 })

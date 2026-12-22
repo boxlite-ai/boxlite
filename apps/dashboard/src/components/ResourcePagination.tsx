@@ -3,7 +3,6 @@
 import { type ReactNode } from 'react'
 import { AsciiButton } from '@/components/ascii'
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from '@/components/ui/icon'
-import { BoxCube } from '@/components/BoxCube'
 import { PAGE_SIZE_OPTIONS } from '@/constants/Pagination'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 
@@ -78,10 +77,7 @@ export function ResourcePagination({
       >
         <span className="inline-flex items-center gap-1 normal-case tracking-normal sm:min-w-[92px] sm:justify-end">
           {isPageFetching ? (
-            <>
-              <BoxCube state="building" size={18} />
-              Loading page {pageIndex + 1}
-            </>
+            <span role="status">Loading page {pageIndex + 1}</span>
           ) : (
             `Page ${pageIndex + 1}${pageCount > 0 ? ` of ${pageCount}` : ''}`
           )}

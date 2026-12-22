@@ -212,7 +212,9 @@ describe('the image list', () => {
     await renderCatalog()
 
     expect(document.body.textContent).not.toContain('Built-in')
-    expect(buttonWithTitle('docker.io/library/python:3.12-slim')?.getAttribute('aria-label')).toBe('python')
+    expect(buttonWithTitle('docker.io/library/python:3.12-slim')?.getAttribute('aria-label')).toBe(
+      'docker.io/library/python:3.12-slim',
+    )
     expect(buttonWithTitle('docker.io/library/python:3.12-slim')?.textContent).toContain(
       'docker.io/library/python:3.12-slim',
     )

@@ -228,9 +228,29 @@ export const handlers = [
   ),
   // Latest-main Members also loads outgoing invitations; keep desktop preview offline.
   http.get(`${API_URL}/organizations/:organizationId/invitations`, () => HttpResponse.json([])),
+  http.get('*/api/analytics/organization/:organizationId/box/:boxId/telemetry/metrics', ({ request }) => {
+    const end = Date.parse(new URL(request.url).searchParams.get('to') ?? '')
+    if (!Number.isFinite(end)) return HttpResponse.json([], { status: 400 })
+    const samples = (metricName: string, values: number[]) =>
+      values.map((value, i) => ({
+        metricName,
+        value,
+        timestamp: new Date(end - ((values.length - 1 - i) * 3600000) / (values.length - 1)).toISOString(),
+      }))
+    return HttpResponse.json([
+      ...samples(
+        'boxlite.box.cpu.utilization',
+        [22, 30, 27, 31, 63, 35, 33, 29, 38, 74, 51, 53, 36, 26, 27, 46, 37, 87, 54, 58, 33, 32, 34],
+      ),
+      ...samples(
+        'boxlite.box.memory.utilization',
+        [28, 31, 33, 44, 45, 42, 47, 48, 50, 51, 56, 54, 58, 59, 60, 63, 57, 56],
+      ),
+    ])
+  }),
   http.get(`${API_URL}/box/paginated`, ({ request }) => {
     const searchParams = new URL(request.url).searchParams
-    const states = searchParams.getAll('states').flatMap((s) => s.split(','))
+    const states = [...searchParams.getAll('states'), ...searchParams.getAll('states[]')].flatMap((s) => s.split(','))
     const prefix = searchParams.get('name')?.toLowerCase()
     // A brand-new account has no boxes, which static fixtures cannot show;
     // `localStorage['qs-empty-demo'] = '1'` empties the list for that screen.
@@ -244,9 +264,14 @@ export const handlers = [
     const boxes = agentBox ? [agentBox, ...MOCK_BOXES] : MOCK_BOXES
     const items = boxes.filter(
       (box) =>
-        (!prefix || box.name?.toLowerCase().startsWith(prefix)) &&
+        (!prefix || box.name?.toLowerCase().startsWith(prefix) || box.id === prefix) &&
         (!states.length || (box.state != null && states.includes(box.state))),
     )
+    const field = searchParams.get('sort')
+    const order = searchParams.get('order') === 'asc' ? 1 : -1
+    if (field === 'name' || field === 'state' || field === 'updatedAt') {
+      items.sort((a, b) => order * (a[field] ?? '').localeCompare(b[field] ?? ''))
+    }
     return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items, total: items.length })
   }),
   // The Box API's create, which the New Box dialog calls on the page's own
@@ -572,7 +597,13 @@ export const handlers = [
     return new HttpResponse(null, { status: 204 })
   }),
 
-  http.get(`${API_URL}/shared-regions`, () => HttpResponse.json([])),
+  http.get(`${API_URL}/shared-regions`, () =>
+    HttpResponse.json(
+      new URLSearchParams(globalThis.location?.search).get('preview') === 'fleet'
+        ? [{ id: 'mock', name: 'US West' }]
+        : [],
+    ),
+  ),
   ...apiKeyHandlers,
   http.get(`${BILLING_API_URL}/organization/:organizationId/portal-url`, async () => {
     return HttpResponse.json<string>(`${BILLING_API_URL}/portal`)

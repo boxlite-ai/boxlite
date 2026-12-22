@@ -131,7 +131,7 @@ export function CheckpointTable({
                   <Button
                     size="sm"
                     variant="quiet"
-                    aria-label={`Create Box from ${checkpoint.name}`}
+                    aria-label={`New Box from ${checkpoint.name}`}
                     disabled={!canWrite || !ready || !createBoxEnabled}
                     onClick={() => onCreateBox(checkpoint)}
                   >

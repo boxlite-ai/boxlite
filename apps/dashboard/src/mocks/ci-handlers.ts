@@ -23,6 +23,9 @@ export function ciHandlers(emptyAccount = false) {
       memory: 2,
     }),
   ]
+  if (new URLSearchParams(globalThis.location?.search).get('preview') === 'fleet') {
+    for (const runner of runners) runner.updatedAt = new Date(Date.now() - 7200000).toISOString()
+  }
   MOCK_BOXES.push(...runners)
   MOCK_PAGINATED_BOXES.total = MOCK_BOXES.length
   const settings: CiSettings = {

@@ -19,13 +19,13 @@ const NEUTRAL_FEEDBACK = [
 ].join(' ')
 
 const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-none border border-transparent font-sans text-meta font-medium leading-none shadow-none transition-colors disabled:cursor-not-allowed disabled:opacity-40 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 [&_svg]:shrink-0 outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring aria-invalid:border-destructive",
+  "inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-control border border-transparent font-sans text-body font-semibold leading-none shadow-none transition-colors disabled:cursor-not-allowed disabled:opacity-40 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 [&_svg]:shrink-0 outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring aria-invalid:border-destructive",
   {
     variants: {
       variant: {
         default:
-          'bg-primary font-semibold text-primary-foreground hover:[&:not(:disabled)]:bg-primary/90 active:[&:not(:disabled)]:bg-primary/80',
-        destructive: 'bg-destructive-solid font-semibold text-white hover:[&:not(:disabled)]:opacity-85',
+          'bg-primary text-primary-foreground hover:[&:not(:disabled)]:bg-primary/90 active:[&:not(:disabled)]:bg-primary/80',
+        destructive: 'bg-destructive-solid text-white hover:[&:not(:disabled)]:opacity-85',
         outline: ['border-border bg-transparent text-foreground', NEUTRAL_FEEDBACK],
         secondary: [
           NEUTRAL_FEEDBACK,
@@ -40,8 +40,8 @@ const buttonVariants = cva(
         link: 'text-primary underline-offset-4 hover:[&:not(:disabled)]:underline',
       },
       size: {
-        default: 'h-9 px-4',
-        sm: 'h-7 gap-1.5 px-2.5 text-meta',
+        default: 'h-9 px-3.5',
+        sm: 'h-7 px-2.5 text-meta',
         lg: 'h-10 px-6',
         icon: 'size-9',
         'icon-xs': 'size-6 text-meta',

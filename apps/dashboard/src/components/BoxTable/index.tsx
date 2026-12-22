@@ -7,14 +7,13 @@ import { generatePath } from 'react-router-dom'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { RoutePath } from '@/enums/RoutePath'
 import { Button } from '@/components/ui/button'
-import { TechnicalText } from '@/components/TechnicalText'
-import { BoxResourceIcon } from '@/components/ResourceStateIcon'
+import { ListBoxesPaginatedSortEnum as Field } from '@boxlite-ai/api-client'
 
 import { ResourceFilterEmptyState } from '@/components/ResourceLayout'
 import { isCheckpointBoxIdle } from '@/lib/checkpoints'
 import { AsciiButton } from '@/components/ascii'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { getBoxDisplayName, getBoxPublicIdLabel, getBoxRouteId } from '@/lib/box-identity'
+import { getBoxDisplayName, getBoxRouteId } from '@/lib/box-identity'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { cn, getRelativeTimeString } from '@/lib/utils'
 import { isRecoverable, isStartable, isStoppable, isTransitioning } from '@/lib/utils/box'
@@ -22,14 +21,15 @@ import { OrganizationRolePermissionsEnum, Box } from '@boxlite-ai/api-client'
 import {
   Check,
   Copy,
-  Layers,
+  ArrowUp,
+  ArrowDown,
   Loader2,
   MoreHorizontal,
   Square,
   Plus,
   Play,
   RotateCcw,
-  Terminal,
+  SquareTerminal,
   Trash2,
 } from '@/components/ui/icon'
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
@@ -73,13 +73,18 @@ export function BoxTable({
   data,
   boxIsLoading,
   boxStateIsTransitioning,
-  loading,
   isPageFetching = false,
   handleStart,
   handleStop,
   handleDelete,
   onCreateCheckpoint,
   onRowClick,
+  onTerminal,
+  selectedId,
+  sorting,
+  onSortingChange,
+  capacitySort,
+  onCapacitySort,
   pagination,
   pageCount,
   totalItems,
@@ -92,10 +97,10 @@ export function BoxTable({
   const writePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const deletePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_BOXES)
 
-  const hasFilter = Boolean(filters.idOrName)
+  const hasFilter = Boolean(filters.idOrName || filters.states?.length)
   const pageIndex = pagination.pageIndex
   const pageSize = pagination.pageSize
-  const isPagingLocked = loading || isPageFetching
+  const isPagingLocked = isPageFetching
   const shownFirstItem = totalItems === 0 || data.length === 0 ? 0 : Math.min(pageIndex * pageSize + 1, totalItems)
   const shownLastItem =
     totalItems === 0 || data.length === 0 ? 0 : Math.min(pageIndex * pageSize + data.length, totalItems)
@@ -124,12 +129,18 @@ export function BoxTable({
           <Button asChild variant="quiet" size="icon-sm" className={cn('bg-muted text-foreground', buttonClassName)}>
             <a
               href={generatePath(RoutePath.BOX_TERMINAL, { boxId: encodeURIComponent(getBoxRouteId(box)) })}
-              aria-label={`Open terminal for ${getBoxDisplayName(box)} in a new tab`}
-              title="Open terminal in a new tab"
+              aria-label={`Open terminal for ${getBoxDisplayName(box)}${onTerminal ? '' : ' in a new tab'}`}
+              title={onTerminal ? 'Terminal' : 'Open terminal in a new tab'}
+              onClick={(event) => {
+                if (onTerminal && !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) {
+                  event.preventDefault()
+                  onTerminal(box)
+                }
+              }}
               target="_blank"
               rel="noreferrer"
             >
-              <Terminal className={iconClassName} strokeWidth={1.8} />
+              <SquareTerminal className={iconClassName} strokeWidth={1.8} />
               {showLabels && 'Terminal'}
             </a>
           </Button>
@@ -139,6 +150,7 @@ export function BoxTable({
             variant="quiet"
             size="icon"
             title="Recover"
+            disabled={!!boxIsLoading[box.id] || !!boxStateIsTransitioning[box.id]}
             aria-label="Recover"
             onClick={() => handleRecover(box.id)}
             className={buttonClassName}
@@ -152,6 +164,7 @@ export function BoxTable({
             variant="quiet"
             size="icon"
             title="Start"
+            disabled={!!boxIsLoading[box.id] || !!boxStateIsTransitioning[box.id]}
             aria-label="Start"
             onClick={() => handleStart(box.id)}
             className={buttonClassName}
@@ -201,6 +214,7 @@ export function BoxTable({
               {deletePermitted && (
                 <DropdownMenuItem
                   className="cursor-pointer text-destructive focus:text-destructive"
+                  disabled={!!boxIsLoading[box.id]}
                   onClick={() => handleDelete(box.id)}
                 >
                   <Trash2 className="size-4" />
@@ -219,181 +233,166 @@ export function BoxTable({
     <ResourceFilterEmptyState title="No matching Boxes" onClear={() => onFiltersChange({})} />
   ) : null
 
+  function column(label: string, field: Field | 'cpu' | 'memory') {
+    const capacity = field === 'cpu' || field === 'memory'
+    if (capacity && !onCapacitySort) return <th scope="col">{label}</th>
+    const sort = capacitySort ?? sorting
+    const active = sort.field === field
+    const ascending = sort.direction === 'asc'
+    const direction = active && ascending ? 'desc' : 'asc'
+    const Arrow = ascending ? ArrowUp : ArrowDown
+    return (
+      <th scope="col" aria-sort={active ? (ascending ? 'ascending' : 'descending') : undefined}>
+        <button
+          type="button"
+          onClick={() => (capacity ? onCapacitySort?.({ field, direction }) : onSortingChange({ field, direction }))}
+        >
+          {label}
+          {active && <Arrow className="size-3" />}
+        </button>
+      </th>
+    )
+  }
+
+  const detailLink = (box: Box) =>
+    generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="box-collection">
       <div
-        className={cn('scroll-edge hidden min-h-0 flex-1 scroll-pt-12 overflow-auto', view === 'list' && 'md:block')}
-        aria-busy={loading || isPageFetching}
+        className="box-scroll"
+        inert={isPageFetching || undefined}
+        hidden={view !== 'list'}
+        aria-busy={isPageFetching}
       >
-        {!loading && !data.length ? (
+        {!data.length ? (
           emptyState
         ) : (
-          <table
-            aria-label="Boxes"
-            className="resource-table w-full min-w-[648px] table-fixed text-left max-lg:[&_td]:px-2 max-lg:[&_th]:px-2"
-          >
-            <thead className="sticky top-0 z-10 border-y border-border">
+          <table aria-label="Boxes" className="boxes-table">
+            <thead>
               <tr>
-                <th className="w-[27%]">Box</th>
-                <th className="w-28 lg:w-32">Status</th>
-                <th>Image</th>
-                <th className="w-[76px] lg:w-24">CPU</th>
-                <th className="w-[76px] lg:w-24">Memory</th>
-                <th className="w-28 text-right lg:w-32">Actions</th>
+                {column('Box', Field.NAME)}
+                {column('Status', Field.STATE)}
+                <th scope="col">Image</th>
+                {column('CPU', 'cpu')}
+                {column('Memory', 'memory')}
+                {column('Last event', Field.UPDATED_AT)}
+                <th scope="col">
+                  <span className="sr-only">Actions</span>
+                </th>
               </tr>
             </thead>
-            <tbody className={cn(isPageFetching && 'opacity-60 transition-opacity')}>
-              {loading
-                ? Array.from({ length: 5 }, (_, i) => (
-                    <tr key={i}>
-                      <td colSpan={6}>
-                        <div className="h-4 w-40 motion-safe:animate-pulse bg-card" />
-                      </td>
-                    </tr>
-                  ))
-                : data.map((box) => {
-                    const name = getBoxDisplayName(box)
-                    const id = getBoxPublicIdLabel(box)
-                    return (
-                      <tr
-                        key={box.id}
-                        onClick={() => {
-                          if (!isSelectingText()) onRowClick?.(box)
-                        }}
-                        className={cn(
-                          'group border-b transition-colors hover:bg-control-hover focus-within:bg-control-hover',
-                          onRowClick && 'cursor-pointer',
-                          boxIsLoading[box.id] && 'pointer-events-none',
-                        )}
-                      >
-                        <td>
-                          <div className="flex h-11 items-center gap-3">
-                            <BoxResourceIcon box={box} className="size-7" />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1">
-                                <a
-                                  className="resource-link font-sans"
-                                  title={name}
-                                  href={`/dashboard/boxes/${encodeURIComponent(getBoxRouteId(box))}`}
-                                  onClick={(event) => {
-                                    event.stopPropagation()
-                                    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-                                    if (onRowClick) {
-                                      event.preventDefault()
-                                      if (!isSelectingText()) onRowClick(box)
-                                    }
-                                  }}
-                                >
-                                  {name}
-                                </a>
-                                <CopyNameButton
-                                  name={name}
-                                  className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
-                                />
-                              </div>
-                              {name !== id && (
-                                <div className="truncate font-mono text-muted-foreground" title={id}>
-                                  {id}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-                        <td>
-                          <BoxStatusIndicator box={box} />
-                        </td>
-                        <td>
-                          <TechnicalText
-                            className="block truncate [&>[data-part=prefix]]:block [&>[data-part=prefix]]:truncate"
-                            value={box.image ?? '—'}
-                          />
-                        </td>
-                        <td className="whitespace-nowrap font-mono">{box.cpu ?? '—'} vCPU</td>
-                        <td className="whitespace-nowrap font-mono">{box.memory ?? '—'} GiB</td>
-                        <td onClick={(event) => event.stopPropagation()}>
-                          <div className="flex justify-end gap-1">{renderActions(box)}</div>
-                        </td>
-                      </tr>
-                    )
-                  })}
+            <tbody>
+              {data.map((box) => {
+                const name = getBoxDisplayName(box)
+                const selected = box.id === selectedId
+                return (
+                  <tr
+                    key={box.id}
+                    onClick={() => {
+                      if (!isSelectingText()) onRowClick?.(box)
+                    }}
+                    className={cn('group', onRowClick && 'cursor-pointer', selected && 'is-selected')}
+                  >
+                    <td>
+                      <div className="box-identity">
+                        <Cube />
+                        <div className="min-w-0">
+                          <a
+                            className="box-name"
+                            title={name}
+                            href={detailLink(box)}
+                            aria-current={(selected && view === 'list') || undefined}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              if (!onRowClick || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+                                return
+                              event.preventDefault()
+                              if (!isSelectingText()) onRowClick(box)
+                            }}
+                          >
+                            {name}
+                          </a>
+                          <span className="box-sub truncate" title={box.image}>
+                            {box.image ?? '—'}
+                          </span>
+                        </div>
+                        <CopyNameButton name={name} className="box-copy" />
+                      </div>
+                    </td>
+                    <td>
+                      <BoxStatusIndicator box={box} />
+                    </td>
+                    <td>
+                      <span className="block truncate" title={box.image}>
+                        {box.image ?? '—'}
+                      </span>
+                    </td>
+                    <td>{box.cpu ?? '—'} vCPU</td>
+                    <td>{box.memory ?? '—'} GiB</td>
+                    <td title={box.updatedAt}>{getRelativeTimeString(box.updatedAt, '—').relativeTimeString}</td>
+                    <td onClick={(event) => event.stopPropagation()}>
+                      <div className="box-actions">{renderActions(box)}</div>
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         )}
       </div>
-
       <div
-        className={cn(
-          'box-grid min-h-0 flex-1 overflow-y-auto',
-          view === 'list' && 'md:hidden',
-          isPageFetching && 'opacity-60 transition-opacity',
-        )}
+        inert={isPageFetching || undefined}
+        hidden={view !== 'cards'}
+        className="box-scroll box-grid"
         role="region"
         aria-label="Box cards"
-        aria-busy={loading || isPageFetching}
+        aria-busy={isPageFetching}
       >
-        {loading
-          ? Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="border border-border bg-card p-4">
-                <div className="h-4 w-36 animate-pulse bg-background" />
-                <div className="mt-4 h-3 w-52 animate-pulse bg-background" />
-              </div>
-            ))
-          : data.length === 0
-            ? emptyState
-            : data.map((box) => {
-                const name = getBoxDisplayName(box)
-                const created = getRelativeTimeString(box.createdAt).relativeTimeString
-                const busy = boxIsLoading[box.id]
-
-                return (
-                  <div
-                    key={box.id}
-                    role="group"
-                    aria-label={name}
-                    onClick={() => {
-                      if (isSelectingText()) return
-                      onRowClick?.(box)
-                    }}
-                    className={`box-card group ${
-                      onRowClick ? 'cursor-pointer' : ''
-                    } ${busy ? 'pointer-events-none' : ''}`}
-                  >
-                    <div className="flex min-w-0 items-center gap-3">
-                      <BoxResourceIcon box={box} className="size-9" />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex min-w-0 items-center gap-1">
-                          <button
-                            type="button"
-                            className="min-h-6 truncate text-em font-bold hover:underline"
-                            title={name}
-                            disabled={busy || !onRowClick}
-                          >
-                            {name}
-                          </button>
-                          <CopyNameButton name={name} className="opacity-70 hover:opacity-100" />
-                        </div>
-                      </div>
-                      <BoxStatusIndicator box={box} className="shrink-0 text-muted-foreground" />
+        {!data.length
+          ? emptyState
+          : data.map((box) => {
+              const name = getBoxDisplayName(box)
+              const selected = box.id === selectedId
+              return (
+                <div
+                  key={box.id}
+                  role="group"
+                  aria-label={name}
+                  onClick={() => {
+                    if (!isSelectingText()) onRowClick?.(box)
+                  }}
+                  className={cn('box-card group', onRowClick && 'cursor-pointer', selected && 'is-selected')}
+                >
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <div className="box-identity">
+                      <Cube />
+                      <button
+                        className="box-name"
+                        type="button"
+                        title={name}
+                        disabled={!onRowClick}
+                        aria-current={(selected && view === 'cards') || undefined}
+                      >
+                        {name}
+                      </button>
+                      <CopyNameButton name={name} className="box-copy" />
                     </div>
-                    <div className="my-4 flex min-w-0 items-center gap-2 text-muted-foreground">
-                      <Layers aria-hidden="true" className="size-4 shrink-0" />
-                      <TechnicalText
-                        className="relative truncate text-meta [&>[data-part=prefix]]:sr-only"
-                        value={box.image ?? '—'}
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-1 border-t pt-3">
-                      <span className="text-meta text-muted-foreground">{created}</span>
-                      <span className="box-actions flex gap-1" onClick={(e) => e.stopPropagation()}>
-                        {renderActions(box, 'h-9 w-auto min-w-9 rounded-[8px] px-2', 'size-4', true)}
-                      </span>
+                    <BoxStatusIndicator box={box} />
+                  </div>
+                  <span className="truncate font-mono text-meta text-muted-foreground" title={box.image}>
+                    {box.image ?? '—'}
+                  </span>
+                  <div className="flex items-center justify-between gap-1 border-t pt-2 text-meta text-muted-foreground">
+                    <span title={box.updatedAt}>{getRelativeTimeString(box.updatedAt, '—').relativeTimeString}</span>
+                    <div className="box-actions" onClick={(e) => e.stopPropagation()}>
+                      {renderActions(box, undefined, 'size-4', true)}
                     </div>
                   </div>
-                )
-              })}
+                </div>
+              )
+            })}
       </div>
-
-      {(pageCount > 1 || pageIndex > 0 || pageSize !== DEFAULT_PAGE_SIZE) && (
+      {pageCount > 1 || pageIndex > 0 || pageSize !== DEFAULT_PAGE_SIZE ? (
         <ResourcePagination
           pageIndex={pageIndex}
           pageSize={pageSize}
@@ -404,7 +403,31 @@ export function BoxTable({
           itemRangeLabel={itemRangeLabel}
           onPaginationChange={onPaginationChange}
         />
+      ) : (
+        <div className="box-count" role="status">
+          {isPageFetching
+            ? 'Loading Boxes…'
+            : totalItems.toLocaleString('en-US') + (totalItems === 1 ? ' Box' : ' Boxes')}
+        </div>
       )}
     </div>
+  )
+}
+
+function Cube() {
+  return (
+    <svg
+      className="box-cube"
+      viewBox="0 0 26 28"
+      fill="none"
+      stroke="currentColor"
+      strokeLinejoin="round"
+      strokeWidth="1.1"
+      aria-hidden="true"
+    >
+      <path d="M13 1 24 7.3v13L13 27 2 20.3v-13Z" fill="hsl(var(--background))" />
+      <path d="m2 7.3 11 6.5 11-6.5v13L13 27 2 20.3Z" fill="currentColor" fillOpacity=".08" />
+      <path d="M13 13.8v13L24 20.3v-13Z" fill="currentColor" fillOpacity=".13" />
+    </svg>
   )
 }

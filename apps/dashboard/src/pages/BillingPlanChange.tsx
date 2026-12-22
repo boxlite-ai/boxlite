@@ -7,7 +7,7 @@ import { AsciiButton, Panel, PanelNote, SectionTitle } from '@/components/ascii'
 import { PlanChangeNote, PlanComparison, planChangeSummary } from '@/components/billing/planChange'
 import { ArrowLeft, RefreshCcw } from '@/components/ui/icon'
 import { Button } from '@/components/ui/button'
-import { Skeleton } from '@/components/ui/skeleton'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { Spinner } from '@/components/ui/spinner'
 import { RoutePath } from '@/enums/RoutePath'
 import { useDowngradePlanMutation } from '@/hooks/mutations/useDowngradePlanMutation'
@@ -70,7 +70,11 @@ function BillingPlanChange() {
     return <Navigate to={RoutePath.BILLING} replace />
   }
   if (!selectedOrganization || !membersResolved) {
-    return <PlanChangeShell>{<Skeleton className="h-[320px] w-full" />}</PlanChangeShell>
+    return (
+      <PlanChangeShell>
+        <ResourceLoadingState title="Loading plan details…" />
+      </PlanChangeShell>
+    )
   }
   if (!isOwner) {
     return (
@@ -110,7 +114,11 @@ function BillingPlanChange() {
   // states nothing, so nothing renders until both the catalog and the live plan
   // have actually landed — no zero-value fallbacks.
   if (!plansQuery.isSuccess || !planQuery.isSuccess) {
-    return <PlanChangeShell>{<Skeleton className="h-[320px] w-full" />}</PlanChangeShell>
+    return (
+      <PlanChangeShell>
+        <ResourceLoadingState title="Loading plan details…" />
+      </PlanChangeShell>
+    )
   }
 
   const summary = planChangeSummary({

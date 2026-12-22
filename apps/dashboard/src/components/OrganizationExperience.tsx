@@ -263,16 +263,11 @@ export function OrganizationSwitcher() {
   const destination = organizationSwitchPath(pathname, search)
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
-  const identity = (
-    <>
-      <Building2 className="size-[18px] shrink-0 text-muted-foreground" />
-      <span className="min-w-0 truncate text-body font-medium">{selectedOrganization?.name}</span>
-    </>
-  )
+  const identity = <span className="min-w-0 truncate text-meta font-medium">{selectedOrganization?.name}</span>
   return (
-    <div className="ml-3 min-w-0 flex-1 md:ml-6 md:flex-none">
+    <div className="workspace-organization">
       {organizations.length < 2 ? (
-        <div className="flex h-9 items-center gap-2 px-3" title={selectedOrganization?.id}>
+        <div className="flex h-6 items-center" title={selectedOrganization?.id}>
           {identity}
         </div>
       ) : (
@@ -286,7 +281,7 @@ export function OrganizationSwitcher() {
           <PopoverTrigger asChild>
             <Button
               variant="ghost"
-              className="h-9 w-full max-w-full justify-start gap-2 px-3 md:max-w-[280px]"
+              className="h-6 w-full justify-start gap-1 border-0 px-0 text-muted-foreground"
               aria-label={`Switch organization: ${selectedOrganization?.name}`}
             >
               {identity}

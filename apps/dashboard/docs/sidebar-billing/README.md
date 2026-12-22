@@ -1,10 +1,12 @@
-# Header billing summary
+# Sidebar billing summary
 
-Owners with billing enabled can focus or hover over the wallet icon to inspect funding details.
-Select the icon to open Billing. The shortcut appears from 768px and includes the remaining amount from 1380px.
+Choose **Management → Billing** in the primary navigation. The desktop sidebar opens by default from 1024px wide at any height.
+In narrower windows or when the sidebar is closed, choose **Show sidebar** first.
 
-On smaller screens open the navigation menu and choose **Billing** under **Management**.
-The [billing summary rules](../../README.md#header-billing-summary) describe how the console selects a funding source.
+Owners with billing enabled see the remaining amount next to **Billing**.
+Focus or hover over the row to see the funding source and any warnings. Select the row to open Billing.
+
+The [billing summary rules](../../README.md#sidebar-billing-summary) describe how the console selects a funding source.
 
 ## Mock preview checks
 

@@ -14,12 +14,14 @@ import {
 } from '@boxlite-ai/api-client'
 import { ColumnFiltersState, SortingState } from '@tanstack/react-table'
 
+export type CapacitySort = { field: 'cpu' | 'memory'; direction: 'asc' | 'desc' }
 export interface BoxTableProps {
+  capacitySort?: CapacitySort
+  onCapacitySort?: (sort: CapacitySort) => void
   view?: 'cards' | 'list'
   data: Box[]
   boxIsLoading: Record<string, boolean>
   boxStateIsTransitioning: Record<string, boolean>
-  loading: boolean
   isPageFetching?: boolean
   handleStart: (id: string) => void
   handleStop: (id: string) => void
@@ -28,6 +30,8 @@ export interface BoxTableProps {
   handleBulkDelete: (ids: string[]) => void
   handleBulkStart: (ids: string[]) => void
   handleBulkStop: (ids: string[]) => void
+  selectedId?: string
+  onTerminal?: (box: Box) => void
   onRowClick?: (box: Box) => void
   pagination: {
     pageIndex: number

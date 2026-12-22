@@ -7,35 +7,38 @@
 import { NavigationIcon, type NavigationIconName } from '@/components/NavigationIcon'
 import { SidebarBalance } from '@/components/billing/SidebarBalance'
 import { AccountAvatar, accountInitials } from '@/components/AccountAvatar'
-import { Logo, LogoText } from '@/assets/Logo'
+import { ConsoleBrand } from '@/assets/Logo'
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { Sheet, SheetContent, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import { BOXLITE_DOCS_URL, BOXLITE_SLACK_URL } from '@/constants/ExternalLinks'
 import { Theme, useTheme } from '@/contexts/ThemeContext'
 import { RoutePath } from '@/enums/RoutePath'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { OrganizationSwitcher } from './OrganizationExperience'
+import { useMatchMedia } from '@/hooks/useMatchMedia'
+import { readSidebarExpanded, saveSidebarExpanded } from '@/lib/sidebar'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { accountSwitchPath } from '@/lib/auth-session'
 import { cn } from '@/lib/utils'
 import {
   BookOpen,
   ChevronDown,
-  KeyRound,
+  Code2,
   LogOut,
   UserRound,
   MessageCircle,
   Monitor,
   MoonIcon,
-  MoreHorizontal,
   PanelLeft,
   SunIcon,
 } from '@/components/ui/icon'
@@ -49,7 +52,7 @@ import {
   AlertDialogCancel,
   AlertDialogAction,
 } from '@/components/ui/alert-dialog'
-import { Fragment, useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, matchPath, useLocation } from 'react-router-dom'
 
@@ -68,47 +71,34 @@ const themeOptions: { value: Theme; label: string; icon: React.ReactElement }[] 
 /** Offers explicit light/dark choices while preserving the system-theme option in the account menu. */
 function ThemeMenuItems({ theme, setTheme }: { theme: Theme; setTheme: (theme: Theme) => void }) {
   return (
-    <div className="px-2 py-2">
-      <div className="px-1 pb-2 font-sans text-meta uppercase tracking-[0.18em] text-muted-foreground">Theme</div>
-      <ToggleGroup
-        type="single"
-        value={theme}
-        onValueChange={(value) => {
-          if (value) setTheme(value as Theme)
-        }}
-        size="sm"
-        className="grid w-full grid-cols-3 gap-0"
-      >
-        {themeOptions.map((option) => (
-          <ToggleGroupItem
-            key={option.value}
-            value={option.value}
-            aria-label={`Use ${option.label.toLowerCase()} theme`}
-            // Collapse shared borders; focus must paint above a selected neighbor.
-            className={cn(
-              'relative -ml-px h-9 justify-center gap-1.5 rounded-none border border-border text-meta text-muted-foreground transition-colors first:ml-0',
-              'hover:bg-control-hover hover:text-foreground',
-              'data-[state=on]:z-10 data-[state=on]:bg-selection data-[state=on]:text-selection-foreground data-[state=on]:font-semibold data-[state=on]:hover:bg-selection data-[state=on]:hover:text-selection-foreground',
-              'focus-visible:z-20 focus-visible:border-border focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ring-offset-background data-[state=on]:focus-visible:z-20',
-            )}
-          >
-            {option.icon}
-            <span>{option.label}</span>
-          </ToggleGroupItem>
-        ))}
-      </ToggleGroup>
-    </div>
+    <DropdownMenuRadioGroup aria-label="Theme" value={theme} onValueChange={(value) => setTheme(value as Theme)}>
+      <DropdownMenuLabel className="text-meta text-muted-foreground">Theme</DropdownMenuLabel>
+      {themeOptions.map((option) => (
+        <DropdownMenuRadioItem
+          key={option.value}
+          value={option.value}
+          aria-label={`Use ${option.label.toLowerCase()} theme`}
+          className="min-h-9 cursor-pointer gap-2 rounded-control data-[state=checked]:bg-selection data-[state=checked]:text-selection-foreground"
+          onSelect={(event) => event.preventDefault()}
+        >
+          {option.icon}
+          {option.label}
+        </DropdownMenuRadioItem>
+      ))}
+    </DropdownMenuRadioGroup>
   )
 }
 
-/** The same destinations power the desktop sidebar and compact menu. */
+/** The same destinations power the desktop sidebar and the narrow-screen drawer. */
 export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisible: boolean; children?: ReactNode }) {
   const { theme, setTheme } = useTheme()
   const { user } = useAuth()
-  const { pathname: locationPathname, search, hash } = useLocation()
+  const { pathname: locationPathname, search, hash, key: locationKey } = useLocation()
   // Quickstart is where Boxes sends an organization with no Boxes, so Boxes stays current there.
   const pathname = matchPath(RoutePath.QUICKSTART, locationPathname) ? RoutePath.BOXES : locationPathname
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const compact = !useMatchMedia('(min-width: 1024px)')
+  const [sidebarOpen, setSidebarOpen] = useState(readSidebarExpanded)
+  const desktopToggle = useRef<HTMLButtonElement>(null)
   const [switchAccountOpen, setSwitchAccountOpen] = useState(false)
 
   const { selectedOrganization, authenticatedUserHasPermission } = useSelectedOrganization()
@@ -129,7 +119,10 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
     { label: 'Domains', path: RoutePath.DOMAINS, icon: 'domain' },
     { label: 'Secrets', path: RoutePath.SECRETS, icon: 'secret' },
   ]
-  const management: Destination[] = [{ label: 'Billing', path: RoutePath.BILLING, icon: 'billing' }]
+  const management: Destination[] = [
+    { label: 'API Keys', path: RoutePath.KEYS, icon: 'key' },
+    { label: 'Billing', path: RoutePath.BILLING, icon: 'billing' },
+  ]
   if (selectedOrganization) management.push({ label: 'Organization', path: RoutePath.SETTINGS, icon: 'organization' })
   if (canReadAuditLogs) management.push({ label: 'Audit', path: RoutePath.AUDIT, icon: 'audit' })
   const groups: { label: string; items: Destination[] }[] = [
@@ -149,13 +142,14 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
 
   function link(item: Destination) {
     const active = matches(item)
+    if (item.path === RoutePath.BILLING) return <SidebarBalance key={item.path} active={active} />
     return (
       <Link
         key={item.path}
         to={item.path}
         aria-current={active ? 'page' : undefined}
         data-replay-label={item.label}
-        className="console-nav w-full gap-3 aria-[current=page]:bg-muted aria-[current=page]:font-bold aria-[current=page]:text-primary"
+        className="console-nav w-full"
       >
         <NavigationIcon name={item.icon} selected={active} />
         {item.label}
@@ -163,15 +157,25 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
     )
   }
 
-  function entry(item: Destination) {
-    return (
-      <DropdownMenuItem key={item.path} asChild>
-        {link(item)}
-      </DropdownMenuItem>
-    )
-  }
+  const destinations = (
+    <nav
+      id="console-destinations"
+      inert={!compact && !sidebarOpen}
+      aria-label="Primary"
+      className={compact ? 'workspace-drawer' : 'workspace-links'}
+    >
+      {link(boxes)}
+      {groups.map((group) => (
+        <div key={group.label} role="group" aria-label={group.label} className="mt-[17px]">
+          <div className="mb-1.5 px-3 text-meta font-semibold text-muted-foreground">{group.label}</div>
+          {group.items.map(link)}
+        </div>
+      ))}
+    </nav>
+  )
+
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div className="workspace" data-sidebar={!compact && sidebarOpen ? 'open' : 'closed'}>
       <AlertDialog open={switchAccountOpen} onOpenChange={setSwitchAccountOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -194,155 +198,125 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
 
       <header
         aria-label="Application navigation"
-        className={cn('sticky z-40 shrink-0 border-b bg-background', isBannerVisible ? 'top-16 md:top-12' : 'top-0')}
+        className={cn('workspace-navigation', isBannerVisible ? 'top-16 md:top-12' : 'top-0')}
       >
-        <div className="mx-auto flex h-[calc(var(--app-header-height,64px)-1px)] max-w-[1536px] items-center px-3 sm:px-6 lg:px-10">
-          <button
-            className="mr-3 hidden size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring min-[1160px]:inline-flex"
-            aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-            aria-expanded={sidebarOpen}
-            aria-controls="console-destinations"
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-          >
-            <PanelLeft className="size-[18px]" />
-          </button>
-          <Link to={RoutePath.BOXES} aria-label="BoxLite home" className="flex shrink-0 items-center">
-            <span className="hidden sm:inline-flex">
-              <LogoText className="h-10 w-auto" />
-            </span>
-            <span className="inline-flex sm:hidden">
-              <Logo decorative className="size-8" />
-            </span>
-          </Link>
-          <div className="ml-3 flex min-w-0 flex-1 items-center border-l md:max-w-[230px] md:flex-initial [&>div]:m-0 [&>div]:max-w-full">
+        {compact && (
+          <Sheet key={locationKey}>
+            <SheetTrigger aria-label="Show sidebar" title="Show sidebar" className="workspace-menu">
+              <PanelLeft className="size-5" />
+            </SheetTrigger>
+            <SheetContent
+              side="left"
+              aria-describedby={undefined}
+              className="flex w-[min(18rem,calc(100vw_-_2rem))] flex-col gap-0 p-0"
+              onCloseAutoFocus={(event) => {
+                if (desktopToggle.current) {
+                  event.preventDefault()
+                  desktopToggle.current.focus({ preventScroll: true })
+                }
+              }}
+            >
+              <SheetTitle className="shrink-0 px-6 py-4 text-body">Navigation</SheetTitle>
+              {destinations}
+            </SheetContent>
+          </Sheet>
+        )}
+        <div className="workspace-identity">
+          <div className="min-w-0 flex-1">
+            {!compact && sidebarOpen ? (
+              <span className="inline-flex align-top">
+                <ConsoleBrand />
+              </span>
+            ) : (
+              <Link to={RoutePath.BOXES} aria-label="BoxLite home" className="inline-flex align-top">
+                <ConsoleBrand />
+              </Link>
+            )}
             <OrganizationSwitcher />
           </div>
-          <div className="ml-auto hidden items-center gap-1 md:flex">
-            <SidebarBalance />
-            <Link
-              className="console-nav"
-              to={RoutePath.KEYS}
-              aria-label="API Keys"
-              aria-current={isActive(RoutePath.KEYS) ? 'page' : undefined}
-              title="API Keys"
+          {!compact && (
+            <button
+              ref={desktopToggle}
+              type="button"
+              className="workspace-collapse"
+              title={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+              aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+              aria-expanded={sidebarOpen}
+              aria-controls="console-destinations"
+              onClick={() => {
+                setSidebarOpen(!sidebarOpen)
+                saveSidebarExpanded(!sidebarOpen)
+              }}
             >
-              <KeyRound className="size-4" />
-              <span className="hidden xl:inline">API Keys</span>
-            </Link>
-          </div>
-          {/* Account actions and theme */}
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              aria-label={`Open profile menu for ${initials} ${userName}`}
-              title="Profile"
-              className="inline-flex h-11 max-w-[172px] rounded-[9px] shrink-0 items-center justify-center gap-2 px-2 text-body font-medium text-foreground transition-colors hover:bg-control-hover data-[state=open]:bg-selection data-[state=open]:hover:bg-selection focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
-            >
-              <AccountAvatar
-                key={JSON.stringify([user?.profile.iss, user?.profile.sub, avatarUrl])}
-                src={avatarUrl}
-                initials={initials}
-              />{' '}
-              <span className="hidden min-w-0 truncate 2xl:inline">{userName}</span>
-              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              side="bottom"
-              align="end"
-              sideOffset={8}
-              collisionPadding={8}
-              className="rounded-[12px] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-[min(18rem,calc(100vw_-_1rem))] max-w-[calc(100vw_-_1rem)] overflow-y-auto"
-            >
-              <DropdownMenuLabel className="flex flex-col gap-0.5">
-                <span className="truncate text-body font-semibold text-foreground">{userName}</span>
-                {user?.profile.email && user.profile.email !== userName && (
-                  <span className="truncate font-mono text-meta font-normal text-muted-foreground">
-                    {user.profile.email}
-                  </span>
-                )}
-              </DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              <ThemeMenuItems theme={theme} setTheme={setTheme} />
-              <DropdownMenuSeparator />
-              <DropdownMenuItem asChild className="cursor-pointer">
-                <Link to={RoutePath.QUICKSTART}>
-                  <BookOpen className="size-4" />
-                  Quickstart
-                </Link>
-              </DropdownMenuItem>
-              <DropdownMenuItem asChild className="cursor-pointer">
-                <a href={BOXLITE_DOCS_URL} target="_blank" rel="noopener noreferrer">
-                  <BookOpen className="size-4" />
-                  Docs
-                </a>
-              </DropdownMenuItem>
-              <DropdownMenuItem asChild className="cursor-pointer">
-                <a href={BOXLITE_SLACK_URL} target="_blank" rel="noopener noreferrer">
-                  <MessageCircle className="size-4" />
-                  Discord
-                </a>
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem className="cursor-pointer" onSelect={() => setSwitchAccountOpen(true)}>
-                <UserRound className="size-4" />
-                Switch account
-              </DropdownMenuItem>
-              <DropdownMenuItem className="cursor-pointer" onClick={() => window.location.assign(RoutePath.LOGOUT)}>
-                <LogOut className="size-4" />
-                Sign out
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              aria-label="Open navigation menu"
-              className="console-nav size-11 justify-center min-[1160px]:hidden"
-            >
-              <MoreHorizontal className="size-5" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              collisionPadding={8}
-              className="max-h-[var(--radix-dropdown-menu-content-available-height)] w-64 overflow-y-auto rounded-[12px] p-2"
-            >
-              {entry(boxes)}
-              {groups.map((group) => (
-                <Fragment key={group.label}>
-                  <DropdownMenuLabel>{group.label}</DropdownMenuLabel>
-                  {group.items.map(entry)}
-                </Fragment>
-              ))}
-              <DropdownMenuSeparator className="md:hidden" />
-              <DropdownMenuItem asChild className="md:hidden">
-                <Link to={RoutePath.KEYS}>
-                  <KeyRound className="size-4" />
-                  API Keys
-                </Link>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </header>
-      <div className="flex min-h-0 min-w-0 flex-1">
-        <nav
-          id="console-destinations"
-          aria-label="Primary"
-          className={cn(
-            'sticky hidden h-[var(--app-content-height)] w-[196px] shrink-0 overflow-y-auto border-r bg-background px-3 py-5',
-            'top-[calc(var(--app-header-height)_+_var(--app-banner-height))]',
-            sidebarOpen && 'min-[1160px]:block',
+              <PanelLeft className="size-[18px]" />
+            </button>
           )}
-        >
-          {link(boxes)}
-          {groups.map((group) => (
-            <div key={group.label} role="group" aria-label={group.label} className="mt-5">
-              <div className="mb-1 px-3 text-meta font-medium text-muted-foreground">{group.label}</div>
-              {group.items.map(link)}
-            </div>
-          ))}
-        </nav>
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
-      </div>
+        </div>
+        {!compact && destinations}
+        {/* Account actions and theme */}
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger
+            aria-label={`Open profile menu for ${initials} ${userName}`}
+            title="Profile"
+            className="workspace-profile"
+          >
+            <AccountAvatar
+              key={JSON.stringify([user?.profile.iss, user?.profile.sub, avatarUrl])}
+              src={avatarUrl}
+              initials={initials}
+            />{' '}
+            <span className="min-w-0 truncate">{userName}</span>
+            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            side="bottom"
+            align="end"
+            sideOffset={8}
+            collisionPadding={8}
+            className="rounded-[12px] max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-[min(18rem,calc(100vw_-_1rem))] max-w-[calc(100vw_-_1rem)] overflow-y-auto"
+          >
+            <DropdownMenuLabel className="flex min-w-0 flex-col gap-0.5">
+              <span className="truncate text-body font-semibold text-foreground">{userName}</span>
+              {user?.profile.email && user.profile.email !== userName && (
+                <span className="truncate font-mono text-meta font-normal text-muted-foreground">
+                  {user.profile.email}
+                </span>
+              )}
+            </DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            <ThemeMenuItems theme={theme} setTheme={setTheme} />
+            <DropdownMenuSeparator />
+            <DropdownMenuItem asChild className="cursor-pointer">
+              <Link to={RoutePath.QUICKSTART}>
+                <Code2 className="size-4" />
+                Quickstart
+              </Link>
+            </DropdownMenuItem>
+            <DropdownMenuItem asChild className="cursor-pointer">
+              <a href={BOXLITE_DOCS_URL} target="_blank" rel="noopener noreferrer">
+                <BookOpen className="size-4" />
+                Docs
+              </a>
+            </DropdownMenuItem>
+            <DropdownMenuItem asChild className="cursor-pointer">
+              <a href={BOXLITE_SLACK_URL} target="_blank" rel="noopener noreferrer">
+                <MessageCircle className="size-4" />
+                Discord
+              </a>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem className="cursor-pointer" onSelect={() => setSwitchAccountOpen(true)}>
+              <UserRound className="size-4" />
+              Switch account
+            </DropdownMenuItem>
+            <DropdownMenuItem className="cursor-pointer" onClick={() => window.location.assign(RoutePath.LOGOUT)}>
+              <LogOut className="size-4" />
+              Sign out
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </header>
+      <div className="workspace-content flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
     </div>
   )
 }

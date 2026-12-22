@@ -14,7 +14,7 @@ import { cn } from '@/lib/utils'
  * Vertices (64×64): top face A(32,10) B(54,22) C(32,34) D(10,22); the two
  * visible side faces hang from D–C–B down to D'(10,44) C'(32,56) B'(54,44).
  */
-export type CubeState = 'empty' | 'building' | 'disposable' | 'persistent' | 'reachable' | 'error' | 'stopped' | 'ci'
+export type CubeState = 'empty' | 'disposable' | 'persistent' | 'reachable' | 'error' | 'stopped' | 'ci'
 
 const TOP = 'M32 10L54 22L32 34L10 22Z'
 const LEFT = 'M10 22L32 34L32 56L10 44Z'
@@ -47,30 +47,7 @@ export function BoxCube({
       aria-label={title}
       aria-hidden={title ? undefined : true}
     >
-      {state === 'building' ? (
-        // A box assembling itself: each face's outline draws in, then the top
-        // lights once the three have met. The console's own loading state is
-        // the thing the console is about, rather than a generic spinner.
-        <>
-          {[TOP, LEFT, RIGHT].map((face, i) => (
-            <path
-              key={i}
-              d={face}
-              {...stroke}
-              strokeDasharray={140}
-              style={{ animationDelay: `${i * 0.22}s` }}
-              className="motion-safe:animate-[box-draw_2.4s_ease-in-out_infinite]"
-            />
-          ))}
-          <path
-            d={TOP}
-            fill={brand}
-            fillOpacity={0}
-            style={{ animationDelay: '0.66s' }}
-            className="motion-safe:animate-[box-lit_2.4s_ease-in-out_infinite] motion-reduce:hidden"
-          />
-        </>
-      ) : state === 'empty' ? (
+      {state === 'empty' ? (
         <>
           <path d={TOP} {...stroke} strokeDasharray="3 3" />
           <path d={LEFT} {...stroke} strokeDasharray="3 3" />

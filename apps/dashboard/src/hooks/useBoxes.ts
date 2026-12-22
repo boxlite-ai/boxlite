@@ -110,7 +110,8 @@ export function useBoxes(queryKey: QueryKey, params: BoxQueryParams) {
           const box = (await boxApi.getBox(filters.idOrName, selectedOrganization.id)).data
           const existsInPaginatedData = paginatedData.items.some((item) => item.id === box.id)
 
-          if (!existsInPaginatedData) {
+          const matchesState = !filters.states?.length || filters.states.some((state) => state === box.state)
+          if (matchesState && !existsInPaginatedData) {
             paginatedData = {
               ...paginatedData,
               // This is an exact UUID match, ignore sorting
@@ -125,6 +126,8 @@ export function useBoxes(queryKey: QueryKey, params: BoxQueryParams) {
 
       return paginatedData
     },
+    // Keep the list mounted during a filter change, but never carry rows across organizations.
+    placeholderData: (previous, query) => (query?.queryKey[1] === selectedOrganization?.id ? previous : undefined),
     enabled: !!selectedOrganization,
     staleTime: 1000 * 10, // 10 seconds
     refetchInterval: (query) => {

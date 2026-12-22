@@ -90,6 +90,7 @@ export function buildMockConfig(billingApiUrl: string): BoxliteConfiguration {
     maintananceMode: false,
     environment: 'mock',
     billingApiUrl,
+    ...(mockQuery.get('preview') === 'fleet' && { analyticsApiUrl: '/api/analytics' }),
   }
 }
 
@@ -239,17 +240,39 @@ export const MOCK_BOXES: Box[] = [
 
 // Opt-in fleet fixtures survive reloads without changing the default small account.
 if (mockQuery.get('preview') === 'fleet') {
+  Object.assign(MOCK_BOXES[0], { cpu: 2, memory: 4, image: 'python:3.12-slim', autoDelete: 3600 })
+  Object.assign(MOCK_BOXES[1], { cpu: 4, memory: 8, image: 'python:3.12-slim' })
+  Object.assign(MOCK_BOXES[2], {
+    cpu: 2,
+    memory: 2,
+    image: 'node:22-alpine',
+    errorReason: 'Memory limit reached. The process exceeded 2 GiB.',
+  })
+  Object.assign(MOCK_BOXES[3], { name: 'agent-runtime', image: 'boxlite/agent:1.4', cpu: 2, memory: 4 })
+  Object.assign(MOCK_BOXES[4], {
+    name: 'build-cache',
+    image: 'alpine:3.21',
+    memory: 2,
+    state: BoxState.STARTED,
+    desiredState: BoxDesiredState.STARTED,
+  })
+  Object.assign(MOCK_BOXES[5], { name: 'image-builder', image: 'golang:1.23', cpu: 4, memory: 8 })
   for (let index = 0; index < 7; index++) {
-    const running = index < 4
+    const running = index < 3
     MOCK_BOXES.push(
       buildBox({
         id: `mock-fleet-${index + 1}`,
-        name: `${running ? 'worker' : 'batch'}-${index + 1}`,
+        image: 'python:3.12-slim',
+        memory: 2,
+        name: `${index < 4 ? 'worker' : 'batch'}-${index + 1}`,
         state: running ? BoxState.STARTED : BoxState.STOPPED,
         desiredState: running ? BoxDesiredState.STARTED : BoxDesiredState.STOPPED,
       }),
     )
   }
+  MOCK_BOXES.forEach((box, i) => {
+    box.updatedAt = hoursAgo(box.id === 'mock-box-private' ? 1 : (i * 2) / 60)
+  })
 }
 
 export const MOCK_PAGINATED_BOXES: PaginatedBoxes = {

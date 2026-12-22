@@ -1281,7 +1281,7 @@
   },
   "dashboard/src/components/first-run/FirstBoxOnboarding.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 8
+      "count": 7
     }
   },
   "dashboard/src/components/images/ImageCatalog.test.tsx": {
@@ -1431,9 +1431,6 @@
     }
   },
   "dashboard/src/pages/Boxes.test.tsx": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 5
-    },
     "react/jsx-no-useless-fragment": {
       "count": 1
     }

@@ -36,10 +36,13 @@ module.exports = {
         body: ['13px', { lineHeight: '20px' }],
         em: ['15px', { lineHeight: '1.4' }],
         section: ['20px', { lineHeight: '1.25', letterSpacing: '-0.01em' }],
-        page: ['28px', { lineHeight: '32px', letterSpacing: '-0.02em' }],
+        page: ['26px', { lineHeight: '32px', letterSpacing: '-0.045em' }],
       },
       borderRadius: {
-        // Square corners are a load-bearing part of the design; only pills/dots stay round.
+        // Keep legacy utility sizes flat. Named roles opt controls and surfaces into the shared geometry.
+        inset: '4px',
+        control: '8px',
+        surface: '12px',
         none: '0',
         sm: '0',
         md: '0',
@@ -142,6 +145,9 @@ module.exports = {
         },
       },
       keyframes: {
+        // Fade without overriding Radix positioning or the dialog's centering transform.
+        'surface-in': { from: { opacity: '0' } },
+        'surface-out': { to: { opacity: '0' } },
         'accordion-down': {
           from: {
             height: '0',
@@ -160,6 +166,8 @@ module.exports = {
         },
       },
       animation: {
+        'surface-in': 'surface-in 150ms ease-out',
+        'surface-out': 'surface-out 100ms ease-in',
         'accordion-down': 'accordion-down 0.2s ease-out',
         'accordion-up': 'accordion-up 0.2s ease-out',
       },

@@ -34,7 +34,7 @@ Preview: `/dashboard/ci?preview=ci-disconnected`, `ci-connected`, `ci-unknown`,
 
 ## Navigation and cardinality
 
-Choose **CI** under **Applications** in the sidebar. Below 1160px, open the navigation menu and select **CI** under **Applications**.
+Choose **CI** under **Applications** in the sidebar. If the sidebar is hidden, choose **Show sidebar** first.
 Both routes highlight the same destination.
 
 The CI page header contains two always-visible tabs, Runners and GitHub connections.

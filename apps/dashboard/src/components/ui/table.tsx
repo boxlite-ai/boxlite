@@ -10,7 +10,10 @@ import { cn } from '@/lib/utils'
 
 const Table = React.forwardRef<HTMLTableElement, React.HTMLAttributes<HTMLTableElement>>(
   ({ className, ...props }, ref) => (
-    <div className="flex-1 w-full overflow-auto scrollbar-thin scrollbar-thumb-border scrollbar-track-background">
+    <div
+      tabIndex={0}
+      className="flex-1 w-full overflow-auto scrollbar-thin scrollbar-thumb-border scrollbar-track-background focus-visible:outline-offset-[-2px]"
+    >
       <table ref={ref} className={cn('w-full caption-bottom text-body', className)} {...props} />
     </div>
   ),

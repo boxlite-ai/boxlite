@@ -10,7 +10,11 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ConsoleNavigation } from './ConsoleNavigation'
 
-vi.mock('./billing/SidebarBalance', () => ({ SidebarBalance: () => null }))
+vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
+vi.mock('@/hooks/queries/billingQueries', () => ({
+  useOwnerWalletQuery: () => ({ isSuccess: true, data: { ongoingBalanceCents: 1234 } }),
+  useOwnerPlanQuery: () => ({ isSuccess: true, data: null }),
+}))
 
 vi.mock('posthog-js/react', () => ({
   usePostHog: () => ({ capture: vi.fn(), reset: vi.fn() }),
@@ -41,6 +45,7 @@ const organizationState = vi.hoisted(() => {
   const personal = { id: 'org-1', name: 'Default Organization', isDefaultForAuthenticatedUser: true }
   return {
     personal,
+    role: 'member',
     organizations: [personal],
     onSelectOrganization: vi.fn(async () => true),
     permissions: new Set<string>(['read:apps', 'read:audit_logs']),
@@ -49,6 +54,7 @@ const organizationState = vi.hoisted(() => {
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: organizationState.personal,
+    authenticatedUserOrganizationMember: { role: organizationState.role },
     onSelectOrganization: organizationState.onSelectOrganization,
     authenticatedUserHasPermission: (permission: string) => organizationState.permissions.has(permission),
   }),
@@ -59,6 +65,7 @@ vi.mock('@/hooks/useOrganizations', () => ({
 
 describe('ConsoleNavigation primary navigation', () => {
   let root: Root | null = null
+  let compact = false
 
   beforeAll(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -70,12 +77,16 @@ describe('ConsoleNavigation primary navigation', () => {
         disconnect() {}
       },
     )
-    window.matchMedia = vi
-      .fn()
-      .mockReturnValue({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: !compact && query === '(min-width: 1024px)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }))
   })
 
   beforeEach(() => {
+    compact = false
+    organizationState.role = 'member'
     localStorage.clear()
     authState.profile = { sub: 'user-a', name: 'BoxLite User', email: 'user@example.com', picture: '' }
   })
@@ -198,6 +209,7 @@ describe('ConsoleNavigation primary navigation', () => {
     ['Applications', '/dashboard/ci/connections', 'CI'],
     ['Applications', '/dashboard/apps', 'Applet'],
     ['Management', '/dashboard/audit', 'Audit'],
+    ['Management', '/dashboard/keys', 'API Keys'],
     ['Management', '/dashboard/billing', 'Billing'],
     ['Management', '/dashboard/settings', 'Organization'],
   ])('marks only the matching destination in %s for %s', (group, path, label) => {
@@ -215,10 +227,36 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(document.querySelector('a[href="/dashboard/billing"]')).not.toBeNull()
   })
 
-  it('keeps Boxes current at Quickstart and API Keys in the header', () => {
+  it('keeps Boxes current at Quickstart', () => {
     renderRoute('/dashboard/quickstart')
     expect(document.querySelector('nav [aria-current="page"]')?.textContent).toBe('Boxes')
-    expect(document.querySelector('header a[href="/dashboard/keys"]')).not.toBeNull()
+  })
+
+  it('shows the owner balance inside the only Billing link, including on Wallet', () => {
+    organizationState.role = 'owner'
+    renderRoute('/dashboard/billing?tab=wallet')
+    const links = document.querySelectorAll('a[href="/dashboard/billing"]')
+    expect(links).toHaveLength(1)
+    expect(links[0].closest('[role="group"]')?.getAttribute('aria-label')).toBe('Management')
+    expect(links[0].textContent).toContain('$12.34 left')
+    expect(links[0].getAttribute('aria-current')).toBe('page')
+  })
+
+  it('has one link per destination while the desktop sidebar is open', () => {
+    renderRoute('/dashboard/boxes')
+    const destinations = [...document.querySelectorAll<HTMLAnchorElement>('header a[href]')].map((link) => link.href)
+    expect(new Set(destinations).size).toBe(destinations.length)
+  })
+
+  it('puts API Keys and the owner balance in the drawer without duplicate header links', async () => {
+    organizationState.role = 'owner'
+    await openDrawer()
+    for (const path of ['keys', 'billing']) {
+      const links = document.querySelectorAll(`a[href="/dashboard/${path}"]`)
+      expect(links).toHaveLength(1)
+      expect(links[0].closest('[role="group"]')?.getAttribute('aria-label')).toBe('Management')
+    }
+    expect(document.querySelector('nav a[href="/dashboard/billing"]')?.textContent).toContain('$12.34 left')
   })
 
   it('hides the whole sidebar and restores it without changing the destination', () => {
@@ -231,19 +269,37 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(document.querySelector('nav [aria-current="page"]')?.textContent).toBe('Images')
   })
 
-  it('closes the compact menu on Escape and restores focus to the trigger', async () => {
+  it('remembers the desktop choice and lets users reopen the sidebar after a reload', () => {
+    renderRoute('/dashboard/images')
+    const toggle = () => required(document.querySelector<HTMLButtonElement>('.workspace-collapse'))
+    act(() => toggle().click())
+    act(() => root?.unmount())
     renderRoute('/dashboard/boxes')
-    const trigger = required(document.querySelector<HTMLButtonElement>('button[aria-label="Open navigation menu"]'))
-    await act(async () =>
-      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })),
-    )
-    expect(document.querySelector('[role="menu"]')).not.toBeNull()
+    expect(toggle().getAttribute('aria-expanded')).toBe('false')
+    act(() => toggle().click())
+    act(() => root?.unmount())
+    renderRoute('/dashboard/images')
+    expect(toggle().getAttribute('aria-expanded')).toBe('true')
+  })
+
+  async function openDrawer() {
+    compact = true
+    renderRoute('/dashboard/boxes')
+    const trigger = required(document.querySelector<HTMLButtonElement>('button.workspace-menu'))
+    await act(async () => trigger.click())
+    return trigger
+  }
+
+  it('closes the sidebar drawer on Escape and restores focus to the trigger', async () => {
+    const trigger = await openDrawer()
+    expect(document.querySelector('[role="dialog"] nav [aria-current="page"]')?.textContent).toBe('Boxes')
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     })
     await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
-    expect(document.querySelector('[role="menu"]')).toBeNull()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
+
   it('omits the personal invitations entry from the profile menu', async () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
@@ -269,15 +325,15 @@ describe('ConsoleNavigation primary navigation', () => {
     )
   })
 
-  it('keeps API Keys reachable through the mobile navigation menu', async () => {
-    renderRoute('/dashboard/boxes')
-    const trigger = required(document.querySelector<HTMLButtonElement>('button[aria-label="Open navigation menu"]'))
-    await act(async () =>
-      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })),
-    )
-    const link = document.querySelector<HTMLAnchorElement>('[role="menu"] a[href="/dashboard/keys"]')
-    expect(link).not.toBeNull()
-    expect(link?.textContent).toContain('API Keys')
+  it.each([
+    ['keys', 'API Keys'],
+    ['boxes', 'Boxes'],
+  ])('closes the drawer after selecting %s', async (path, label) => {
+    await openDrawer()
+    const link = document.querySelector<HTMLAnchorElement>(`[role="dialog"] nav a[href="/dashboard/${path}"]`)
+    expect(link?.textContent).toContain(label)
+    await act(async () => required(link).click())
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
   it('shows the global switcher with complete IDs and removes the profile organization list', async () => {

@@ -49,13 +49,15 @@ async function mount(url = '/dashboard/quickstart') {
 async function click(label: string) {
   await act(async () =>
     Array.from(host.querySelectorAll('button'))
-      .find((e) => e.getAttribute('aria-label') === label || e.textContent === label)!
+      .find((e) => e.querySelector('[data-replay-label]')?.textContent === label || e.textContent === label)!
       .click(),
   )
 }
 it('switches between SDK, console and agent prompt without reopening the old modal', async () => {
   await mount()
-  expect(host.querySelector('[aria-label="Deploy from SDK / CLI"]')!.getAttribute('aria-pressed')).toBe('true')
+  expect(
+    host.querySelector('[data-replay-label="Deploy from SDK / CLI"]')?.closest('button')?.getAttribute('aria-pressed'),
+  ).toBe('true')
   await click('Deploy from console')
   expect(host.textContent).toContain('Image picker')
   expect(host.querySelector('[data-testid="guide"]')!.parentElement!.hidden).toBe(true)

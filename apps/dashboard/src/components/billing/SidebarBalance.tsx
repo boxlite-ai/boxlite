@@ -10,8 +10,7 @@ import { RoutePath } from '@/enums/RoutePath'
 import { formatAmount } from '@/lib/utils'
 import { balanceWarning } from './BalanceLowBanner'
 
-/** Read-only shortcut to the existing organization billing page. */
-export function SidebarBalance() {
+function useBillingSummary() {
   const config = useConfig()
   const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
   const wallet = useOwnerWalletQuery()
@@ -24,7 +23,7 @@ export function SidebarBalance() {
     return null
 
   const failed = wallet.isError || plan.isError
-  const ready = wallet.isSuccess && plan.isSuccess && !wallet.isPlaceholderData && !plan.isPlaceholderData
+  const ready = !failed && wallet.isSuccess && plan.isSuccess && !wallet.isPlaceholderData && !plan.isPlaceholderData
   const currentPlan = plan.data?.status === 'canceled' ? null : plan.data
   const warning = ready ? balanceWarning(wallet.data, currentPlan) : null
   const remaining = plan.data?.quotaRemainingCents
@@ -53,33 +52,42 @@ export function SidebarBalance() {
 
   const compactAmount = remaining === null && showPlan ? amount : `${amount} left`
   const funding = showPlan ? `${currentPlan?.planName} · ${compactAmount}` : `Wallet · ${amount} balance`
-  const tooltip = [
-    ready && funding,
-    ready && showPlan && percentUsed !== null && `${percentUsed}% used`,
-    note,
-    'View billing',
-  ]
+  const tooltip = [ready && funding, ready && showPlan && percentUsed !== null && `${percentUsed}% used`, note]
     .filter(Boolean)
     .join(' · ')
+  return { amount: ready ? compactAmount : undefined, attention, tooltip }
+}
 
+/** Billing stays reachable even when the selected organization has no visible balance. */
+export function SidebarBalance({ active = false }: { active?: boolean }) {
+  const summary = useBillingSummary()
+  const link = (
+    <Link
+      to={RoutePath.BILLING}
+      aria-current={active ? 'page' : undefined}
+      aria-label={summary?.amount ? `Billing, ${summary.amount}` : 'Billing'}
+      data-replay-label="Billing"
+      className="console-nav billing-link w-full"
+    >
+      <span className="inline-flex items-center gap-[inherit]">
+        <NavigationIcon name="billing" selected={active} />
+        Billing
+      </span>
+      {summary?.amount && (
+        <span className="ml-auto inline-flex items-center gap-1 text-meta font-medium tabular-nums tracking-tight text-muted-foreground [overflow-wrap:anywhere]">
+          {summary.attention && <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-warning" />}
+          {summary.amount}
+        </span>
+      )}
+    </Link>
+  )
+  if (!summary) return link
   return (
     <Tooltip>
-      <TooltipTrigger asChild>
-        <Link
-          to={RoutePath.BILLING}
-          aria-label={ready ? `View billing and balance, ${compactAmount}` : 'View billing and balance'}
-          className="relative flex h-10 min-w-10 items-center justify-center gap-2 rounded-[9px] px-3 text-sidebar-foreground hover:bg-control-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
-        >
-          <NavigationIcon name="billing" selected={false} />
-          {ready && (
-            <span className="hidden max-w-[148px] truncate text-body font-semibold min-[1380px]:inline">
-              {compactAmount}
-            </span>
-          )}
-          {attention && <span className="absolute right-1 top-1 size-1.5 bg-warning" />}
-        </Link>
-      </TooltipTrigger>
-      <TooltipContent side="bottom">{tooltip}</TooltipContent>
+      <TooltipTrigger asChild>{link}</TooltipTrigger>
+      <TooltipContent side="right" className="max-w-[calc(100vw-24px)]">
+        {summary.tooltip}
+      </TooltipContent>
     </Tooltip>
   )
 }

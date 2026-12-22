@@ -87,6 +87,8 @@ describe('dashboard shell layout', () => {
     })
     expect(document.querySelector('nav')).toBe(shell)
     expect(state.shellMounts).toBe(1)
+    expect(document.querySelector('[role="status"]')?.textContent).toContain('Loading')
+    expect(document.querySelector('[class*="skeleton-shimmer"]')).toBeNull()
     await act(async () => {
       resolve({ default: () => <h1>Loaded content</h1> })
     })

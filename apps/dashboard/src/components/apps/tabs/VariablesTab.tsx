@@ -469,7 +469,7 @@ export function VariablesTab({ app }: { app: AppDetail }) {
           </>
         ) : undefined
       }
-      padded={false}
+      wide={configured}
     >
       {!configured ? (
         <AgentEmptyState

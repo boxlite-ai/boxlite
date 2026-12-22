@@ -77,7 +77,6 @@ const baseProps: BoxTableProps = {
   data: Array.from({ length: 25 }, (_, index) => makeBox(`${index + 1}`)),
   boxIsLoading: {},
   boxStateIsTransitioning: {},
-  loading: false,
   handleStart: vi.fn(),
   handleStop: vi.fn(),
   handleDelete: vi.fn(),
