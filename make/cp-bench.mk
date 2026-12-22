@@ -18,3 +18,8 @@ cp-load:
 .PHONY: cp-demand-load
 cp-demand-load:
 	cargo run --locked --release -p cp-autoscaler --example demand_load
+
+# Build beforehand so compilation cannot delay a synchronized start.
+.PHONY: cp-runner-load
+cp-runner-load:
+	python3 -B apps/control-plane/bench/runner_load.py --binary target/release/examples/edge_load $(CP_RUNNER_ARGS)
