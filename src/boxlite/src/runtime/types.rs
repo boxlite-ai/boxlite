@@ -577,7 +577,11 @@ impl BoxInfo {
                 RootfsSpec::RootfsPath(p) => format!("rootfs:{}", p),
                 RootfsSpec::Checkpoint(c) => format!("checkpoint:{}", c),
             },
-            cpus: config.options.cpus.unwrap_or(f64::from(DEFAULT_CPUS)),
+            cpus: state
+                .cpu_allocation
+                .map(|cpu| cpu.cores())
+                .or(config.options.cpus)
+                .unwrap_or(f64::from(DEFAULT_CPUS)),
             memory_mib: config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
             privileged: Some(config.options.advanced.privileged),
             vmm: Some(config.engine_kind),

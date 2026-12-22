@@ -404,6 +404,9 @@ pub struct CreateBoxOptions<S = SecretBindings> {
     /// For REST runtimes, this requirement applies to the server.
     #[serde(serialize_with = "super::cpu_count::serialize_optional")]
     pub cpus: Option<f64>,
+    /// Native vCPU ceiling. Defaults to the initial allocation rounded up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u8>,
     pub memory_mib: Option<u32>,
     /// Requested virtual capacity of the container rootfs at creation, in GiB.
     ///
@@ -758,6 +761,7 @@ impl<S> CreateBoxOptions<S> {
     {
         Self {
             cpus: None,
+            max_cpus: None,
             memory_mib: None,
             disk_size_gb: None,
             working_dir: None,
@@ -811,6 +815,7 @@ impl<S> CreateBoxOptions<S> {
         (
             CreateBoxOptions {
                 cpus: self.cpus,
+                max_cpus: self.max_cpus,
                 memory_mib: self.memory_mib,
                 disk_size_gb: self.disk_size_gb,
                 working_dir: self.working_dir,
@@ -1170,6 +1175,17 @@ impl<S> CreateBoxOptions<S> {
         self.cpus.map(super::cpu_count::CpuCount::new).transpose()
     }
 
+    pub(crate) fn allocation(&self) -> BoxliteResult<super::cpu_count::CpuCount> {
+        super::cpu_count::CpuCount::new(
+            self.cpus
+                .unwrap_or(f64::from(super::constants::vm_defaults::DEFAULT_CPUS)),
+        )
+    }
+
+    pub(crate) fn cpu_ceiling(&self) -> BoxliteResult<u8> {
+        Ok(self.max_cpus.unwrap_or(self.allocation()?.vcpus()))
+    }
+
     /// The requested vCPU count when the bundled guest kernel cannot bring
     /// all of them online. A custom kernel sets its own ceiling, so it never
     /// exceeds this one.
@@ -1188,7 +1204,23 @@ impl<S> CreateBoxOptions<S> {
     /// reuse, and a box created before this limit must keep starting (boot
     /// warns via `cpus_beyond_guest_kernel`).
     pub(crate) fn validate_cpus(&self) -> BoxliteResult<()> {
-        self.cpu_count()?;
+        let count = self.allocation()?.vcpus();
+        let engine = self.advanced.vmm.unwrap_or_default();
+        if self.max_cpus.is_some()
+            && !crate::vmm::VmHandle::engine_capabilities(engine).dynamic_vcpus
+        {
+            return Err(BoxliteError::Unsupported(
+                "max_cpus requires Native Linux x86_64".into(),
+            ));
+        }
+        if engine == crate::vmm::VmmKind::Native {
+            if !(count..=64).contains(&self.cpu_ceiling()?) {
+                return Err(BoxliteError::InvalidArgument(format!(
+                    "Native requires {count} <= max_cpus <= 64"
+                )));
+            }
+            return Ok(());
+        }
         match self.cpus {
             Some(cpus) if self.cpus_beyond_guest_kernel().is_some() => Err(
                 boxlite_shared::errors::BoxliteError::InvalidArgument(format!(
@@ -2683,9 +2715,33 @@ mod tests {
         }
     }
 
-    /// The vCPU ceiling is a create-time check. A box persisted (or exported)
-    /// with more vCPUs than the guest kernel supports must still restart and
-    /// import, so neither shared validation path may enforce it.
+    #[test]
+    fn cpu_capacity_defaults_to_rounded_allocation_and_requires_native() {
+        let mut options = BoxOptions {
+            cpus: Some(1.5),
+            ..Default::default()
+        };
+        assert_eq!(options.cpu_ceiling().unwrap(), 2);
+        assert!(
+            serde_json::to_value(&options)
+                .unwrap()
+                .get("max_cpus")
+                .is_none()
+        );
+        options.max_cpus = Some(4);
+        options.advanced.vmm = Some(crate::vmm::VmmKind::Libkrun);
+        assert!(options.validate_cpus().is_err());
+        options.advanced.vmm = Some(crate::vmm::VmmKind::Native);
+        for max in [1, 2, 64, 65] {
+            options.max_cpus = Some(max);
+            assert_eq!(
+                options.validate_cpus().is_ok(),
+                cfg!(all(target_os = "linux", target_arch = "x86_64")) && (2..=64).contains(&max)
+            );
+        }
+    }
+
+    /// Existing boxes can still restart or import above the libkrun kernel limit.
     #[test]
     fn persisted_and_imported_boxes_keep_cpus_beyond_guest_kernel() {
         let mut opts = BoxOptions {

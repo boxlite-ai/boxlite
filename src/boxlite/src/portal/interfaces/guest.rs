@@ -270,6 +270,22 @@ impl GuestInterface {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn cpu_resources(
+        &mut self,
+        id: &str,
+        quota_us: Option<u64>,
+    ) -> Result<boxlite_shared::CpuResourcesResponse, Box<tonic::Status>> {
+        self.client
+            .cpu_resources(boxlite_shared::CpuResourcesRequest {
+                container_id: id.into(),
+                quota_us,
+            })
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(Box::new)
+    }
+
     /// Fill the container root disk after the kernel observes its new capacity.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) async fn resize_filesystem(&mut self, minimum_bytes: u64) -> BoxliteResult<()> {

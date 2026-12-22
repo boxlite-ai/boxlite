@@ -4,6 +4,7 @@
 
 use crate::ContainerID;
 use crate::lock::LockId;
+use crate::runtime::cpu_count::CpuCount;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -262,6 +263,14 @@ pub struct BoxState {
     /// Last completed online resize target in GiB.
     #[serde(default)]
     pub disk_size_gb: Option<u64>,
+    /// Last completed online CPU target and any unconfirmed operation.
+    #[serde(default)]
+    pub cpu_allocation: Option<CpuCount>,
+    #[serde(default)]
+    pub cpu_pending: Option<String>,
+    /// PID and process start fingerprint of the last CPU-checked boot.
+    #[serde(default)]
+    pub cpu_boot: Option<(u32, u64)>,
     /// Current lifecycle status.
     pub status: BoxStatus,
     pub pid: Option<u32>,
@@ -408,6 +417,22 @@ pub enum HealthState {
 }
 
 impl BoxState {
+    pub(crate) fn requires_cpu_check(&self, options: &crate::BoxOptions) -> bool {
+        options.max_cpus.is_some() || self.cpu_allocation.is_some() || self.cpu_pending.is_some()
+    }
+
+    /// Resolve the original ceiling before replacing the initial allocation.
+    pub(crate) fn apply_cpu_allocation(
+        &self,
+        options: &mut crate::BoxOptions,
+    ) -> BoxliteResult<()> {
+        if let Some(cpu) = self.cpu_allocation {
+            options.max_cpus = Some(options.cpu_ceiling()?);
+            options.cpus = Some(cpu.cores());
+        }
+        Ok(())
+    }
+
     /// Create initial state for a new box.
     /// Box starts in Configured status (persisted, no VM yet).
     pub fn new() -> Self {
@@ -415,6 +440,9 @@ impl BoxState {
             status: BoxStatus::Configured,
             outbound_policy: None,
             disk_size_gb: None,
+            cpu_allocation: None,
+            cpu_pending: None,
+            cpu_boot: None,
             pid: None,
             container_id: None,
             last_updated: Utc::now(),

@@ -207,6 +207,9 @@ impl BoxStore {
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.memory_resize', json_extract(json, '$.memory_resize'), \
+                 '$.cpu_allocation', json_extract(json, '$.cpu_allocation'), \
+                 '$.cpu_pending', json_extract(CASE WHEN ?5 IS NULL THEN json ELSE ?3 END, '$.cpu_pending'), \
+                 '$.cpu_boot', json_extract(CASE WHEN ?5 IS NULL THEN json ELSE ?3 END, '$.cpu_boot'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
              WHERE id = ?4",
             params![state.status.as_str(), state.pid, json, box_id, mounts],

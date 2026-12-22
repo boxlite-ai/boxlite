@@ -488,6 +488,17 @@ If the server unexpectedly returns `201 Created`, it started an asynchronous
 execution. The SDK reports its execution ID when available; do not blindly
 retry the command.
 
+#### CPU capacity
+
+On local Linux x86_64 with Native and a hotplug-capable kernel, set
+`BoxOptions.max_cpus` to reserve capacity up to 64 vCPUs. With 1.5 cores
+and a ceiling of four, two vCPUs start online. Larger reservations increase
+startup and snapshot costs.
+
+Before starting the workload, BoxLite verifies the guest CPU topology,
+the worker count and the CPU budgets. The jailer requires a delegated
+cgroup v2 CPU controller. Disk archives retain the CPU ceiling.
+
 #### Online disk growth
 
 `ResizeOptions::disk_size_gb` is an absolute capacity in binary GiB, from 1 through 1024.
@@ -1198,6 +1209,9 @@ Options for constructing a box.
 pub struct BoxOptions {
     /// CPU allocation (default: 1); fractions require a Linux execution host
     pub cpus: Option<f64>,
+
+    /// Native vCPU ceiling, defaulting to the initial rounded count
+    pub max_cpus: Option<u8>,
 
     /// Memory in MiB (default: 1024)
     pub memory_mib: Option<u32>,
