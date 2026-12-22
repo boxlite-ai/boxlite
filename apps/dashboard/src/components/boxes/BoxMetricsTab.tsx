@@ -32,8 +32,9 @@ const BYTES_TO_GIB = 1024 * 1024 * 1024
 type ViewMode = '%' | 'GiB'
 
 const METRIC_GROUPS = [
-  { key: 'cpu', title: 'CPU', prefix: '.cpu.', hasToggle: false },
+  { key: 'cpu', title: 'CPU (%)', prefix: '.cpu.', hasToggle: false },
   { key: 'memory', title: 'Memory', prefix: '.memory.', hasToggle: true },
+  { key: 'network', title: 'Network (bytes/s)', prefix: '.network.', hasToggle: false },
   { key: 'filesystem', title: 'Filesystem', prefix: '.filesystem.', hasToggle: true },
 ]
 
@@ -171,7 +172,7 @@ function MetricGroupChart({
                   strokeWidth={isLimit ? 1.5 : 2}
                   strokeDasharray={isLimit ? '6 3' : undefined}
                   dot={false}
-                  connectNulls
+                  connectNulls={false}
                 />
               )
             })}
@@ -185,7 +186,7 @@ function MetricGroupChart({
 function MetricsChartsSkeleton() {
   return (
     <div className="flex flex-col gap-6">
-      {['CPU', 'Memory', 'Filesystem'].map((title) => (
+      {['CPU', 'Memory', 'Network', 'Filesystem'].map((title) => (
         <div key={title} className="min-h-[250px]">
           <div className="flex items-center gap-2 mb-2">
             <Skeleton className="h-4 w-20" />
@@ -230,8 +231,14 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
   const [timeRange, setTimeRange] = useQueryStates(timeRangeSearchParams)
   const [viewModes, setViewModes] = useState<Record<string, ViewMode>>({ memory: '%', filesystem: '%' })
 
-  const resolvedFrom = useMemo(() => timeRange.from ?? subHours(new Date(), 1), [timeRange.from])
-  const resolvedTo = useMemo(() => timeRange.to ?? new Date(), [timeRange.to])
+  const [now, setNow] = useState(() => new Date())
+  React.useEffect(() => {
+    if (timeRange.to) return
+    const timer = setInterval(() => setNow(new Date()), 30_000)
+    return () => clearInterval(timer)
+  }, [timeRange.to])
+  const resolvedFrom = useMemo(() => timeRange.from ?? subHours(now, 1), [timeRange.from, now])
+  const resolvedTo = timeRange.to ?? now
 
   const queryParams: MetricsQueryParams = { from: resolvedFrom, to: resolvedTo }
   const { data, isLoading, isError, refetch } = useBoxMetrics(boxId, queryParams)
@@ -280,7 +287,12 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
           defaultRange={timeRange.from && timeRange.to ? { from: timeRange.from, to: timeRange.to } : undefined}
           className="w-auto"
         />
-        <Button variant="ghost" size="icon-sm" onClick={() => refetch()} className="ml-auto">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={() => (timeRange.to ? refetch() : setNow(new Date()))}
+          className="ml-auto"
+        >
           <RefreshCw className="size-4" />
         </Button>
       </div>

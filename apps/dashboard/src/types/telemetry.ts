@@ -42,7 +42,7 @@ export interface TraceSpan {
 
 export interface MetricDataPoint {
   timestamp: string
-  value: number
+  value: number | null
 }
 
 export interface MetricSeries {

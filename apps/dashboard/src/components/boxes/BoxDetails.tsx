@@ -57,6 +57,7 @@ import { toast } from 'sonner'
 import { BoxOverview } from './BoxOverview'
 import { BoxTerminalSession } from './BoxTerminalSession'
 import { cn } from '@/lib/utils'
+import { BoxMetricsTab } from './BoxMetricsTab'
 import { BoxPageNavigation, type BoxView } from './BoxPageNavigation'
 import { AuditLogsView } from '@/pages/AuditLogs'
 import { BoxSshTab } from './BoxSshTab'
@@ -64,7 +65,12 @@ import { BoxStatusIndicator } from './box-presentation'
 import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 
-const PAGE_TITLE_SUFFIX: Record<BoxView, string> = { overview: '', terminal: ' · Terminal', audit: ' · Audit' }
+const PAGE_TITLE_SUFFIX: Record<BoxView, string> = {
+  overview: '',
+  terminal: ' · Terminal',
+  metrics: ' · Metrics',
+  audit: ' · Audit',
+}
 
 /** Keep one Box's header and SSH controls mounted across its views. */
 export default function BoxDetails({ page = 'overview' }: { page?: BoxView }) {
@@ -229,7 +235,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
         'page-container flex min-w-0 flex-col gap-3 pb-6 pt-4 font-sans text-body',
         page === 'terminal' && box && isStoppable(box)
           ? 'h-[var(--app-content-height,calc(100svh_-_60px))] min-h-[640px]'
-          : page === 'audit'
+          : page === 'audit' || page === 'metrics'
             ? 'h-[var(--app-content-height,calc(100svh_-_60px))]'
             : 'min-h-[var(--app-content-height,calc(100svh_-_60px))]',
       )}
@@ -387,6 +393,10 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
                 starting={startMutation.isPending || startInProgress}
                 startFailed={startFailed}
               />
+            </div>
+          ) : page === 'metrics' ? (
+            <div className="min-h-0 flex-1">
+              <BoxMetricsTab boxId={box.id} />
             </div>
           ) : page === 'audit' ? (
             <AuditLogsView target={auditTarget} refreshSignal={refreshSignal} />

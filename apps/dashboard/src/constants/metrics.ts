@@ -13,6 +13,8 @@ export const METRIC_DISPLAY_NAMES: Record<string, string> = {
   'boxlite.box.filesystem.usage': 'Disk Usage',
   'boxlite.box.filesystem.total': 'Disk Total',
   'boxlite.box.filesystem.available': 'Disk Available',
+  'boxlite.box.network.rx': 'Download',
+  'boxlite.box.network.tx': 'Upload',
   'system.memory.utilization': 'System Memory Utilization',
 }
 

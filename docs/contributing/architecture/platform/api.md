@@ -2068,7 +2068,10 @@ Only the OTLP/HTTP receiver is enabled; OTLP gRPC is not configured.
 The Collector sends a Runner bearer token and up to 128 Box IDs to
 `POST /api/runners/me/box-metric-owners`. The API returns the organization
 for each assigned Box and excludes unassigned warm pool inventory.
-See the [ingestion contract](../../../../apps/infra/docs/clickhouse.md#box-metric-history-contract).
+The Dashboard calls `GET /api/box/:boxIdOrName/metrics/history` with
+`from` (inclusive) and `to` (exclusive) in epoch milliseconds. This internal
+route checks organization access and returns 503 when storage is disabled.
+See the [aggregation rules](../../../../apps/infra/docs/clickhouse.md#box-metric-history-contract).
 
 ## Local development stack
 

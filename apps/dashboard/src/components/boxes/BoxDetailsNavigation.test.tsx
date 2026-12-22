@@ -168,6 +168,7 @@ describe('BoxTerminal page', () => {
     expect(links.map((link) => [link.textContent, link.getAttribute('aria-current')])).toEqual([
       ['Overview', null],
       ['Terminal', 'page'],
+      ['Metrics', null],
       ['Audit', null],
     ])
     await act(async () =>
@@ -383,8 +384,8 @@ describe('BoxTerminal page', () => {
   )
 
   it.each([
-    ['omits', false, true, ['Overview', 'Terminal']],
-    ['shows', true, false, ['Overview', 'Terminal', 'Audit']],
+    ['omits', false, true, ['Overview', 'Terminal', 'Metrics']],
+    ['shows', true, false, ['Overview', 'Terminal', 'Metrics', 'Audit']],
   ] as const)(
     '%s the Audit tab when audit read is %s and Box write is %s',
     async (_, canReadAuditLogs, writable, expected) => {
