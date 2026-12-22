@@ -113,7 +113,7 @@ two independent formats and version namespaces:
 1. **Disk-only archives** (`LiteBox::export(ExportOptions::default(), ...)` and disk checkpoints):
    - Versions `1`–`7` use a top-level integer `"version": 1..=7`. Export
      automatically selects the minimum version required by the box configuration
-     (`3`–`7`).
+     (`3`–`8`).
 
      | Version | Key format / feature |
      |---------|----------------------|
@@ -125,13 +125,14 @@ two independent formats and version namespaces:
      | `6` | Fractional CPUs |
      | `7` | Managed/typed mounts |
 
-   - Future disk-only versions (`>= 8`) use `"format": "disk"` and
-     `"format_version": <n>` without top-level `"version"` or
-     `"memory_checkpoint"`, so older importers fail closed due to the missing
-     required `"version"` field and disk-only evolution stays decoupled from full
-     memory checkpoints. Any `"memory_checkpoint"` field on a `"format": "disk"`
-     manifest (including `null`) is rejected as a format error. The current
-     build supports disk-only archives through version `7`.
+   - A box with `max_cpus` uses `"format": "disk"` and `"format_version": 8`.
+     The options include the committed CPU allocation and its original ceiling,
+     including an implicit ceiling made explicit after resizing. An unfinished
+     operation belongs to the source run and stays out of the copy.
+
+   - Disk version 8 omits `version` and rejects `memory_checkpoint` even when null.
+     Older readers reject the missing `version`. Bare `"version": 8` still
+     identifies a draft full checkpoint.
 
 2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
    - Use `"format": "full"` and `"format_version": 1`

@@ -59,6 +59,13 @@ impl boxlite_shared::Guest for LegacyStartGuest {
         self.inner.thaw(request).await
     }
 
+    async fn cpu_resources(
+        &self,
+        _: tonic::Request<boxlite_shared::CpuResourcesRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::CpuResourcesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("CPU resources"))
+    }
+
     async fn set_online_cpus(
         &self,
         _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
@@ -279,6 +286,13 @@ impl boxlite_shared::Guest for HangingPingGuest {
         request: tonic::Request<boxlite_shared::ThawRequest>,
     ) -> Result<tonic::Response<boxlite_shared::ThawResponse>, tonic::Status> {
         self.inner.thaw(request).await
+    }
+
+    async fn cpu_resources(
+        &self,
+        _: tonic::Request<boxlite_shared::CpuResourcesRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::CpuResourcesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("CPU resources"))
     }
 
     async fn set_online_cpus(

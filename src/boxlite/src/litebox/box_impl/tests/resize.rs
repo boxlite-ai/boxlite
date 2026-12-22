@@ -59,6 +59,7 @@ struct GuestGate {
     observation_version: AtomicU32,
     limit_calls: Mutex<Vec<(String, u64)>>,
     fail_limit_once: AtomicBool,
+    cpu: parking_lot::Mutex<CpuFixture>,
     fail: AtomicBool,
     control_refuses: AtomicBool,
     control_fails: AtomicBool,
@@ -69,6 +70,16 @@ struct GuestGate {
     release: Semaphore,
     completed: Semaphore,
     disk_replacement_on_thaw: OnceLock<(PathBuf, Weak<BoxImpl>)>,
+}
+
+struct CpuFixture {
+    running: bool,
+    stall: bool,
+    granted: u32,
+    online: u32,
+    quota: u64,
+    writes: Vec<(&'static str, u64)>,
+    fail_quota: Option<tonic::Code>,
 }
 
 impl GuestGate {
@@ -85,6 +96,15 @@ impl GuestGate {
             observation_version: AtomicU32::new(2),
             limit_calls: Mutex::new(Vec::new()),
             fail_limit_once: AtomicBool::new(false),
+            cpu: parking_lot::Mutex::new(CpuFixture {
+                running: true,
+                stall: false,
+                granted: 2,
+                online: 2,
+                quota: 200000,
+                writes: vec![],
+                fail_quota: None,
+            }),
             fail: AtomicBool::new(true),
             control_refuses: AtomicBool::new(false),
             control_fails: AtomicBool::new(false),
@@ -168,11 +188,42 @@ impl Guest for ResizeGuest {
     ) -> Result<Response<SyncClockResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn cpu_resources(
+        &self,
+        req: Request<CpuResourcesRequest>,
+    ) -> Result<Response<CpuResourcesResponse>, Status> {
+        if self.0.cpu.lock().stall {
+            self.0.observation_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let mut cpu = self.0.cpu.lock();
+        if let Some(quota) = req.into_inner().quota_us {
+            cpu.writes.push(("quota", quota));
+            if let Some(code) = cpu.fail_quota.take() {
+                return Err(Status::new(code, "injected quota failure"));
+            }
+            cpu.quota = quota;
+        }
+        Ok(Response::new(CpuResourcesResponse {
+            present: (0..4).collect(),
+            online: (0..cpu.online).collect(),
+            cpu_max: format!("{} 100000", cpu.quota),
+            running: cpu.running,
+        }))
+    }
+
     async fn set_online_cpus(
         &self,
-        _: Request<SetOnlineCpusRequest>,
+        req: Request<SetOnlineCpusRequest>,
     ) -> Result<Response<SetOnlineCpusResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let count = req.into_inner().count;
+        let mut cpu = self.0.cpu.lock();
+        assert!(count <= cpu.granted);
+        cpu.writes.push(("online", count.into()));
+        cpu.online = count;
+        Ok(Response::new(SetOnlineCpusResponse {
+            online: (0..count).collect(),
+        }))
     }
     async fn memory_observation(
         &self,
@@ -278,6 +329,30 @@ async fn fixture_with_memory_mib(
     kind: VmmKind,
     memory_mib: Option<u32>,
 ) -> Fixture {
+    resource_fixture(
+        gate,
+        kind,
+        BoxOptions {
+            memory_mib,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn resource_fixture(gate: Arc<GuestGate>, kind: VmmKind, options: BoxOptions) -> Fixture {
+    let (fixture, live) = staged_resources(gate, kind, options, BoxStatus::Running).await;
+    assert!(fixture.inner.live.set(live).is_ok());
+    fixture
+}
+
+async fn staged_resources(
+    gate: Arc<GuestGate>,
+    kind: VmmKind,
+    options: BoxOptions,
+    status: BoxStatus,
+) -> (Fixture, LiveState) {
+    let memory_mib = options.memory_mib;
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
         home_dir: home.path().to_path_buf(),
@@ -298,14 +373,17 @@ async fn fixture_with_memory_mib(
             memory_mib,
             auto_delete: Some(0),
             detach: true,
-            ..Default::default()
+            ..options
         },
         engine_kind: kind,
         box_home: runtime.layout.boxes_dir().join(id.as_str()),
     };
     config.options.advanced.vmm = Some(kind);
     let mut state = BoxState::new();
-    state.status = BoxStatus::Running;
+    state.status = status;
+    if status == BoxStatus::Stopped {
+        state.cpu_pending = Some("unconfirmed".into());
+    }
     let lock_id = runtime.lock_manager.allocate().unwrap();
     runtime
         .disk_lock_manager
@@ -328,6 +406,19 @@ async fn fixture_with_memory_mib(
     vmm_socket::serve(&inner.layout.sockets().vmm_sock(), move |op, directory| {
         assert!(directory.is_none());
         let (block_id, bytes) = match op {
+            ControlOp::Vcpus { target } => {
+                let mut cpu = control_gate.cpu.lock();
+                if let Some(count) = target {
+                    assert!(count >= cpu.online);
+                    cpu.writes.push(("grant", count.into()));
+                    cpu.granted = count;
+                }
+                return Ok(ControlReply::Vcpus(crate::vmm::VcpuStatus {
+                    boot_targets: 15,
+                    target: cpu.granted,
+                    online: None,
+                }));
+            }
             ControlOp::ResizeDisk { block_id, bytes } => (block_id, bytes),
             // No engine answers a stop here; the signal path ends the stand-in.
             ControlOp::Vm { .. } => return Err(ControlError::Unsupported("no engine".into())),
@@ -429,7 +520,7 @@ async fn fixture_with_memory_mib(
             )
             .unwrap();
     }
-    {
+    if status == BoxStatus::Running {
         let mut state = inner.state.write();
         state.pid = Some(vm.pid());
         inner
@@ -438,7 +529,7 @@ async fn fixture_with_memory_mib(
             .save_box(inner.id(), &state)
             .unwrap();
     }
-    let live = LiveState::new(
+    let mut live = LiveState::new(
         vm,
         GuestSession::new(BoxTransport::tcp(address.port())),
         None,
@@ -448,20 +539,218 @@ async fn fixture_with_memory_mib(
         None,
         None,
     );
-    assert!(inner.live.set(live).is_ok());
+    live.check_adopted_init = inner.config.options.max_cpus.is_some();
     let inner = Arc::new(inner);
     let bx = Arc::new(crate::LiteBox::new(
         inner.clone(),
         inner.clone(),
         Arc::new(crate::litebox::LocalSnapshotBackend::new(inner.clone())),
     ));
-    Fixture {
-        bx,
-        inner,
-        home,
-        server,
-        _shim: shim,
+    (
+        Fixture {
+            bx,
+            inner,
+            home,
+            server,
+            _shim: shim,
+        },
+        live,
+    )
+}
+
+fn cpu_options() -> BoxOptions {
+    let mut options = BoxOptions {
+        cpus: Some(2.0),
+        max_cpus: Some(4),
+        ..Default::default()
+    };
+    options.advanced.security.jailer_enabled = false;
+    options
+}
+
+async fn cpu_fixture(gate: Arc<GuestGate>) -> Fixture {
+    resource_fixture(gate, VmmKind::Native, cpu_options()).await
+}
+
+#[tokio::test]
+async fn commit_built_box_rejects_cpu_mismatch_before_clearing_pending_restart() {
+    use crate::litebox::init::{BuiltBox, InitPipelineContext};
+    let gate = GuestGate::new();
+    gate.cpu.lock().running = false;
+    gate.cpu.lock().online = 1;
+    let (f, live) =
+        staged_resources(gate, VmmKind::Native, cpu_options(), BoxStatus::Stopped).await;
+    let bx = &f.inner;
+    let mut ctx =
+        InitPipelineContext::new(bx.config.clone(), bx.runtime.clone(), true, false, None);
+    ctx.guard.set_box_state(bx.state.clone());
+    ctx.guard.set_vm(live.vm);
+    ctx.guest_session = Some(live.guest_session);
+    ctx.container_disk = Some(live._container_rootfs_disk);
+    let built = BuiltBox::from_context(&mut ctx, BoxStatus::Stopped, live.metrics, false).unwrap();
+    let err = bx
+        .commit_built_box(
+            built,
+            BoxStatus::Stopped,
+            Some(bx.config.options.allocation().unwrap()),
+        )
+        .await
+        .err()
+        .expect("must reject mismatched CPUs on restart");
+    assert!(err.to_string().contains("online CPUs"), "{err}");
+    assert!(!bx.is_started());
+    let state = bx.refresh_state().unwrap();
+    assert_ne!(state.status, BoxStatus::Running);
+    assert!(state.cpu_boot.is_none());
+    assert_eq!(state.cpu_pending.as_deref(), Some("unconfirmed"));
+}
+
+#[tokio::test]
+async fn stalled_cpu_boot_probe_releases_admission_for_stop() {
+    let gate = GuestGate::new();
+    gate.cpu.lock().stall = true;
+    let f = cpu_fixture(gate.clone()).await;
+    let inner = f.inner.clone();
+    let boot = tokio::spawn(async move { inner.ensure_booted().await.map(|_| ()) });
+    tokio::time::timeout(Duration::from_secs(5), gate.observation_entered.notified())
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let err = tokio::time::timeout(Duration::from_secs(2), boot)
+        .await
+        .expect("CPU boot probe held the lifecycle lock")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(!f.inner.is_started());
+    tokio::time::timeout(Duration::from_secs(5), f.inner.stop())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cpu_reconnect_requires_verified_staged_init_or_observed_running_init() {
+    let gate = GuestGate::new();
+    let f = cpu_fixture(gate.clone()).await;
+    let bx = &f.inner;
+    let record = bx.live.get().unwrap().vm.checked_record().unwrap();
+    let db = bx.runtime.box_manager.db();
+    let mark = |pending: Option<&str>| {
+        db.conn().execute(
+            "UPDATE box_state SET json=json_set(json,'$.cpu_boot',json_array(?1,?2),'$.cpu_pending',?3) WHERE id=?4",
+            rusqlite::params![record.pid, i64::try_from(record.start_time.unwrap()).unwrap(), pending, bx.id().as_str()],
+        ).unwrap();
+    };
+    mark(Some("unconfirmed"));
+    gate.cpu.lock().running = false;
+    gate.cpu.lock().online = 1;
+    let err = bx.ensure_booted().await.err().unwrap();
+    assert!(err.to_string().contains("online CPUs"), "{err}");
+    assert!(!bx.is_started());
+    assert_eq!(
+        bx.refresh_state().unwrap().cpu_pending.as_deref(),
+        Some("unconfirmed")
+    );
+
+    gate.cpu.lock().online = 2;
+    assert!(matches!(
+        bx.ensure_booted().await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+    assert!(!bx.is_started());
+    mark(None);
+    bx.ensure_booted().await.unwrap();
+    assert!(!bx.is_started());
+    gate.cpu.lock().running = true;
+    bx.ensure_booted().await.unwrap();
+    assert!(bx.is_started());
+}
+
+#[tokio::test]
+async fn resize_cpus_orders_grants_rolls_back_and_fences_unknown_writes() {
+    let gate = GuestGate::new();
+    let f = cpu_fixture(gate.clone()).await;
+    let resize = |cpus| {
+        f.bx.resize(crate::ResizeOptions {
+            cpus: Some(cpus),
+            ..Default::default()
+        })
+    };
+    for bad in [0.0, 1.5, 4.001] {
+        assert!(resize(bad).await.is_err());
     }
+    assert!(gate.cpu.lock().writes.is_empty());
+    let stale = f.inner.state.read().clone();
+    let result = resize(4.0).await.unwrap();
+    assert_eq!(result.cpus.unwrap().cores(), 4.0);
+    assert_eq!(result.max_cpus, 4);
+    gate.cpu.lock().fail_quota = Some(tonic::Code::FailedPrecondition);
+    assert!(resize(1.0).await.is_err());
+    assert_eq!(
+        gate.cpu.lock().writes,
+        [
+            ("grant", 4),
+            ("online", 4),
+            ("quota", 400000),
+            ("online", 1),
+            ("grant", 1),
+            ("quota", 100000),
+            ("grant", 4),
+            ("online", 4),
+            ("quota", 400000)
+        ]
+    );
+    // A rejected final commit must undo the live change before permitting a retry.
+    let db = f.inner.runtime.box_manager.db();
+    db.conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_cpu_commit BEFORE UPDATE ON box_state
+         WHEN json_extract(NEW.json, '$.cpu_allocation') = 3
+         BEGIN SELECT RAISE(ABORT, 'injected persistence failure'); END;",
+        )
+        .unwrap();
+    assert!(
+        resize(3.0)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not saved")
+    );
+    assert_eq!(gate.cpu.lock().online, 4);
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), result);
+    let shrunk = resize(1.0).await.unwrap();
+    f.inner
+        .runtime
+        .box_manager
+        .save_box(f.inner.id(), &stale)
+        .unwrap();
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), shrunk);
+    gate.cpu.lock().fail_quota = Some(tonic::Code::DeadlineExceeded);
+    assert!(resize(2.0).await.is_err());
+    f.inner
+        .runtime
+        .box_manager
+        .save_box(f.inner.id(), &stale)
+        .unwrap();
+    let query = f.bx.resize(Default::default()).await.unwrap();
+    assert!(query.cpus.is_none());
+    assert_eq!(query.max_cpus, 4);
+    assert!(resize(3.0).await.is_err());
+    assert_eq!(gate.cpu.lock().granted, 2);
+    gate.fail.store(false, Ordering::SeqCst);
+    gate.release.add_permits(1);
+    let disk =
+        f.bx.resize(crate::ResizeOptions {
+            disk_size_gb: Some(20),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(disk.disk_size_gb, 20);
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap().cpus, None);
 }
 
 const SAVED_DISK_GIB: u64 = 20;
@@ -818,6 +1107,8 @@ async fn resize_retries_after_mismatched_device_reply() {
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
+            cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
+            max_cpus: 1
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -882,6 +1173,8 @@ async fn resize_reports_partial_completion_after_database_failure_and_retries() 
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
+            cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
+            max_cpus: 1
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -900,7 +1193,7 @@ async fn resize_rejects_invalid_targets_and_old_shims_before_the_guest() {
             .bx
             .resize(crate::ResizeOptions {
                 disk_size_gb: Some(size),
-                memory_mib: None,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -921,7 +1214,7 @@ async fn resize_rejects_invalid_targets_and_old_shims_before_the_guest() {
         .bx
         .resize(crate::ResizeOptions {
             disk_size_gb: Some(20),
-            memory_mib: None,
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -958,7 +1251,7 @@ async fn resize_reports_an_unknown_capacity_after_a_device_failure_and_retries()
     let disk = fixture.inner.layout.disk_path();
     let target = crate::ResizeOptions {
         disk_size_gb: Some(20),
-        memory_mib: None,
+        ..Default::default()
     };
     let error = fixture.bx.resize(target).await.unwrap_err();
     let BoxliteError::Engine(message) = error else {
@@ -993,6 +1286,8 @@ async fn resize_reports_an_unknown_capacity_after_a_device_failure_and_retries()
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
+            cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
+            max_cpus: 1
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -1182,6 +1477,8 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
         serde_json::to_value(state).unwrap(),
         serde_json::json!({
             "disk_size_gb": 10,
+            "max_cpus": 1,
+            "cpus": 1,
             "memory_mib": BOOT_MEMORY,
             "requested_memory_mib": BOOT_MEMORY,
             "plugged_hotplug_memory_mib": 0,
@@ -1408,6 +1705,7 @@ async fn memory_resize_validates_before_control_and_disk_only_skips_telemetry() 
             .resize(crate::ResizeOptions {
                 disk_size_gb: Some(20),
                 memory_mib: Some(1024),
+                ..Default::default()
             })
             .await,
         Err(BoxliteError::InvalidArgument(_))

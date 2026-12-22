@@ -1,4 +1,4 @@
-//! Online root-disk allocation and recovery.
+//! Online CPU, memory and root-disk allocation and recovery.
 
 use boxlite_shared::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
@@ -26,14 +26,25 @@ pub struct ResizeOptions {
     /// Total nominal VM memory in MiB, in 128 MiB increments from boot RAM up to the default online resize ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u32>,
+    /// CPU cores, including fractions, within the original vCPU ceiling.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::runtime::cpu_count::serialize_optional"
+    )]
+    pub cpus: Option<f64>,
 }
 
 impl ResizeOptions {
     pub(crate) fn validate(&self) -> BoxliteResult<()> {
-        if self.disk_size_gb.is_some() && self.memory_mib.is_some() {
+        if (self.disk_size_gb.is_some() && self.memory_mib.is_some())
+            || (self.cpus.is_some() && (self.disk_size_gb.is_some() || self.memory_mib.is_some()))
+        {
             return Err(BoxliteError::InvalidArgument(
                 "a resize request must contain at most one resource target".into(),
             ));
+        }
+        if let Some(cpus) = self.cpus {
+            crate::runtime::cpu_count::CpuCount::new(cpus)?;
         }
         if let Some(size) = self.disk_size_gb
             && !(1..=ONLINE_GROW_MAX_GB).contains(&size)
@@ -55,7 +66,10 @@ impl ResizeOptions {
                 current.disk_size_gb
             )));
         }
-        Ok(BoxResources::disk_only(disk_size_gb))
+        Ok(BoxResources {
+            disk_size_gb,
+            ..current
+        })
     }
 }
 
@@ -76,10 +90,21 @@ impl super::box_impl::BoxImpl {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     async fn resize_native(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
-        if !VmHandle::engine_capabilities(self.config.engine_kind).disk_resize {
+        let caps = VmHandle::engine_capabilities(self.config.engine_kind);
+        if options.cpus.is_some() && !caps.dynamic_vcpus {
+            return Err(BoxliteError::Unsupported(
+                "CPU resize requires Native Linux x86_64".into(),
+            ));
+        }
+        if !caps.disk_resize {
             return Err(BoxliteError::Unsupported(
                 "online resize requires the native VMM".into(),
             ));
+        }
+        if let Some(cores) = options.cpus {
+            return self
+                .resize_cpus(crate::runtime::cpu_count::CpuCount::new(cores)?)
+                .await;
         }
         self.with_disk_admission(self.with_operation(self.resize_admitted(options)))
             .await
@@ -88,7 +113,11 @@ impl super::box_impl::BoxImpl {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     async fn resize_admitted(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
         let live = self.existing_live_state_locked().await?;
-        let mut current = BoxResources::from_disk(&self.layout.disk_path())?;
+        let mut current = BoxResources::from_disk(
+            &self.layout.disk_path(),
+            &self.config.options,
+            &self.state.read(),
+        )?;
         if options.disk_size_gb.is_none() {
             self.resize_memory(
                 &live.vm,
@@ -202,8 +231,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resize_cpu_wire_contract() {
+        let mut request: ResizeOptions = serde_json::from_str(r#"{"cpus":1.5}"#).unwrap();
+        request.validate().unwrap();
+        assert_eq!(serde_json::to_string(&request).unwrap(), r#"{"cpus":1.5}"#);
+        request.memory_mib = Some(1024);
+        assert!(request.validate().is_err());
+        request.memory_mib = None;
+        request.disk_size_gb = Some(15);
+        assert!(request.validate().is_err());
+        let result: BoxResources =
+            serde_json::from_str(r#"{"disk_size_gb":10,"cpus":1.5,"max_cpus":8}"#).unwrap();
+        assert_eq!(result.cpus.unwrap().cores(), 1.5);
+        assert_eq!(
+            serde_json::from_str::<BoxResources>(&serde_json::to_string(&result).unwrap()).unwrap(),
+            result
+        );
+    }
+
+    #[test]
     fn resize_disk_targets_and_wire_contract() {
-        let current = BoxResources::disk_only(10);
+        let current: BoxResources = serde_json::from_str(r#"{"disk_size_gb":10}"#).unwrap();
+        assert_eq!((current.cpus, current.max_cpus), (None, 0));
         assert_eq!(
             serde_json::to_value(current).unwrap(),
             serde_json::json!({"disk_size_gb": 10})
@@ -214,6 +263,7 @@ mod tests {
             requested_memory_mib: Some(1024),
             plugged_hotplug_memory_mib: Some(256),
             pending_memory_mib: Some(1024),
+            ..current
         };
         let encoded = serde_json::to_value(with_memory).unwrap();
         assert_eq!(
@@ -263,7 +313,7 @@ mod tests {
         for body in [
             r#"{"disk_size_gb":-1}"#,
             r#"{"disk_size_gb":1.5}"#,
-            r#"{"cpus":2}"#,
+            r#"{"unknown":2}"#,
         ] {
             assert!(serde_json::from_str::<ResizeOptions>(body).is_err());
         }

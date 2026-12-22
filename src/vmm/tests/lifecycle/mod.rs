@@ -540,12 +540,12 @@ fn pause_timeout_cancels_own_unconsumed_park_and_advances_epoch() {
 
     #[cfg(target_arch = "x86_64")]
     {
-        lifecycle.finish_startup();
+        lifecycle.finish_startup(1);
         let (reply, result) = mpsc::sync_channel(1);
         lifecycle
             .submit_cpu(crate::control::CpuRequest { target: 2, reply })
             .unwrap();
-        lifecycle.finish_resize(Ok(2));
+        lifecycle.finish_resize(Ok(2), 2);
         assert_eq!(result.recv_timeout(WAIT).unwrap().unwrap(), 2);
     }
 

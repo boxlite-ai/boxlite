@@ -1015,9 +1015,10 @@ mod mounts {
             ControlOp::RemoveMount { export } => registry
                 .remove(tag, &export)
                 .map(|_| ControlReply::MountUpdated),
-            ControlOp::ResizeDisk { .. } | ControlOp::Memory { .. } | ControlOp::Vm { .. } => {
-                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-            }
+            ControlOp::ResizeDisk { .. }
+            | ControlOp::Memory { .. }
+            | ControlOp::Vm { .. }
+            | ControlOp::Vcpus { .. } => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
         };
         reply.map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
     }

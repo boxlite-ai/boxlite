@@ -177,7 +177,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             .all(|slot| matches!(slot, Slot::Detached(_)))
         {
             before_entry()?;
-            self.vcpus.lifecycle.finish_startup();
+            self.vcpus.lifecycle.finish_startup(self.current);
         }
         Ok(())
     }
@@ -193,7 +193,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
         {
             return;
         }
-        self.vcpus.lifecycle.finish_resize(result);
+        self.vcpus.lifecycle.finish_resize(result, self.current);
     }
 
     fn resize(&mut self, scope: &'scope Scope<'scope, 'env>, target: u8) -> Result<u8> {

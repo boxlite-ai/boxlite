@@ -33,7 +33,37 @@ fn disk_manifest_round_trips_v7_without_emitting_memory_checkpoint() {
 }
 
 #[test]
-fn disk_parse_manifest_rejects_tagged_disk_and_legacy_v8() {
+fn disk_manifest_preserves_fractional_allocation_and_capacity() {
+    let mut options = crate::BoxOptions {
+        cpus: Some(1.5),
+        max_cpus: Some(8),
+        ..Default::default()
+    };
+    options.advanced.vmm = Some(crate::vmm::VmmKind::Native);
+    let manifest = ArchiveManifest {
+        version: archive_version_for_options(&options),
+        box_options: Some(options),
+        box_name: None,
+        image: "alpine".into(),
+        guest_disk_checksum: String::new(),
+        container_disk_checksum: String::new(),
+        exported_at: String::new(),
+    };
+    let mut wire = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(wire["format"], "disk");
+    assert_eq!(wire["format_version"], 8);
+    assert!(wire.get("version").is_none());
+    let options = parse_manifest(&serde_json::to_vec(&wire).unwrap())
+        .unwrap()
+        .box_options
+        .unwrap();
+    assert_eq!((options.cpus, options.max_cpus), (Some(1.5), Some(8)));
+    wire["box_options"]["max_cpus"] = 1.into();
+    assert!(parse_manifest(&serde_json::to_vec(&wire).unwrap()).is_err());
+}
+
+#[test]
+fn disk_parse_manifest_rejects_incomplete_tagged_disk_and_legacy_v8() {
     let tagged_v8 = br#"{"format":"disk","format_version":8,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
     let err = parse_manifest(tagged_v8).unwrap_err();
     assert!(matches!(err, BoxliteError::Storage(_)));
@@ -600,7 +630,7 @@ fn disk_extract_and_verify_rejects_full_checkpoints_and_legacy_drafts_before_tem
 }
 
 #[test]
-fn disk_extract_and_verify_rejects_tagged_disk_v8_and_bare_v9_before_tempdir() {
+fn disk_extract_and_verify_rejects_incomplete_disk_v8_and_bare_v9_before_tempdir() {
     use crate::litebox::archive::disk::extract_and_verify;
 
     let cases = [
@@ -626,7 +656,12 @@ fn disk_extract_and_verify_rejects_tagged_disk_v8_and_bare_v9_before_tempdir() {
         assert!(matches!(err, BoxliteError::Storage(_)));
         let msg = err.to_string();
         assert!(msg.contains(expected_ver), "got: {msg}");
-        assert!(msg.contains('7'), "expected max supported 7 in: {msg}");
+        let reason = if name == "tagged_disk_8" {
+            "missing field `container_disk_checksum`"
+        } else {
+            "max supported: 7"
+        };
+        assert!(msg.contains(reason), "expected {reason} in: {msg}");
         assert!(!temp_root.exists());
     }
 }
@@ -874,7 +909,11 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
     ] {
         let current_err = serde_json::from_slice::<ArchiveManifest>(bytes).unwrap_err();
         assert!(
-            current_err.to_string().contains("missing field `version`"),
+            current_err.to_string().contains(if name == "full_v1" {
+                "full checkpoint is not a disk archive"
+            } else {
+                "version 8 without max_cpus"
+            }),
             "{name} ArchiveManifest JSON deserialize error: {current_err}"
         );
         let pre_3453_err = serde_json::from_slice::<Pre3453ArchiveManifest>(bytes).unwrap_err();

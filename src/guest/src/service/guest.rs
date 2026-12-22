@@ -367,6 +367,41 @@ impl GuestService for GuestServer {
         Ok(Response::new(ThawResponse { thawed_count }))
     }
 
+    async fn cpu_resources(
+        &self,
+        request: Request<boxlite_shared::CpuResourcesRequest>,
+    ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
+        let request = request.into_inner();
+        let permit = self
+            .cpu_resize
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::unavailable("CPU operation in progress"))?;
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let runner = crate::container::zygote::ZYGOTE
+                .get()
+                .ok_or("container runner unavailable")?;
+            let (running, cpu_max) = runner
+                .cpu_resources(request.container_id, request.quota_us)
+                .map_err(|e| e.to_string())?;
+            let (present, online) = crate::cpus::Cpus::new(crate::cpus::SYSFS_CPUS)
+                .topology()
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(Response::new(boxlite_shared::CpuResourcesResponse {
+                present,
+                online,
+                cpu_max,
+                running,
+            }))
+        });
+        tokio::time::timeout(SET_ONLINE_CPUS_TIMEOUT, task)
+            .await
+            .map_err(|_| Status::deadline_exceeded("CPU resources timed out"))?
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(Status::failed_precondition)
+    }
+
     /// Brings CPUs online or offline so the lowest `count` are online.
     async fn set_online_cpus(
         &self,

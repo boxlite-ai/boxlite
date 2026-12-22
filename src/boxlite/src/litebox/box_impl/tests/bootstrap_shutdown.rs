@@ -71,7 +71,7 @@ async fn commit_built_box_publishes_running_for_detached_box_when_shutdown_cance
     box_impl.shutdown_token.cancel();
 
     let (_live_state, started, _op_lock) = box_impl
-        .commit_built_box(built, false, true)
+        .commit_built_box(built, BoxStatus::Configured, None)
         .await
         .expect("detached commit must publish Running even when runtime shutdown is cancelled");
     assert!(started);
@@ -200,6 +200,13 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
         Ok(Response::new(boxlite_shared::ThawResponse {
             thawed_count: 0,
         }))
+    }
+
+    async fn cpu_resources(
+        &self,
+        _: tonic::Request<boxlite_shared::CpuResourcesRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::CpuResourcesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("CPU resources"))
     }
 
     async fn set_online_cpus(
@@ -411,7 +418,7 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
         .expect("build BuiltBox")
     };
     let (_live_state, committed_started, _op_lock) = box_impl
-        .commit_built_box(built, false, true)
+        .commit_built_box(built, BoxStatus::Configured, None)
         .await
         .expect("detached legacy boot must commit Running");
     assert!(committed_started);
@@ -475,7 +482,7 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
     )
     .expect("build adopted BuiltBox");
     let (adopted_live, _, _op_lock) = adopted_box
-        .commit_built_box(adopt_built, true, false)
+        .commit_built_box(adopt_built, BoxStatus::Running, None)
         .await
         .expect("commit adopted Running box");
     adopted_box.live.set(adopted_live).ok();
@@ -517,7 +524,7 @@ async fn commit_built_box_clears_error_reason_when_transitioning_failed_to_runni
         Some("previous initialization failure")
     );
     let (_live_state, started, _op_lock) = box_impl
-        .commit_built_box(built, false, false)
+        .commit_built_box(built, BoxStatus::Failed, None)
         .await
         .expect("retrying Failed box must transition to Running");
     assert!(started);

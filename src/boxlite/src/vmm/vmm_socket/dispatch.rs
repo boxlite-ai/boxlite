@@ -60,6 +60,15 @@ fn handle_control_op(
         return Err(ControlError::Unsupported("device control".into()));
     }
     match op {
+        ControlOp::Vcpus { target } => {
+            if let Some(count) = target {
+                vm.set_vcpu_count(count, ENGINE_TIMEOUT)
+                    .map_err(control_error)?;
+            }
+            vm.vcpu_status()
+                .map(ControlReply::Vcpus)
+                .map_err(control_error)
+        }
         ControlOp::Vm { command } => match command {
             VmCommand::Pause => vm
                 .pause(ENGINE_TIMEOUT)

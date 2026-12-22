@@ -26,6 +26,11 @@ impl Cpus {
         Self { root: root.into() }
     }
 
+    pub(crate) fn topology(&self) -> io::Result<(Vec<u32>, Vec<u32>)> {
+        let read = |name| parse_cpu_list(&fs::read_to_string(self.root.join(name))?);
+        Ok((read("present")?, read("online")?))
+    }
+
     /// Onlines the lowest `count` present CPUs and offlines the rest, the
     /// highest first, then returns the online CPUs. Fails with
     /// [`io::ErrorKind::InvalidInput`] unless `1 <= count <= present`.

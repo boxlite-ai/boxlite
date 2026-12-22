@@ -4,6 +4,7 @@
 
 use crate::ContainerID;
 use crate::lock::LockId;
+use crate::runtime::cpu_count::CpuCount;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -202,6 +203,10 @@ impl std::fmt::Display for BoxStatus {
     }
 }
 
+fn is_zero_capacity(value: &u8) -> bool {
+    *value == 0
+}
+
 /// Current resources of a running native Box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxResources {
@@ -219,6 +224,12 @@ pub struct BoxResources {
     /// Target VM memory total in MiB recorded before sending to the VMM while completion is still pending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_memory_mib: Option<u32>,
+    /// Unknown during recovery or when reading a disk-only response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<CpuCount>,
+    /// Fixed vCPU capacity. Zero indicates a legacy disk-only response.
+    #[serde(default, skip_serializing_if = "is_zero_capacity")]
+    pub max_cpus: u8,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -235,6 +246,8 @@ impl BoxResources {
     pub(crate) fn disk_only(disk_size_gb: u64) -> Self {
         Self {
             disk_size_gb,
+            cpus: None,
+            max_cpus: 0,
             memory_mib: None,
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
@@ -243,9 +256,20 @@ impl BoxResources {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn from_disk(path: &std::path::Path) -> boxlite_shared::BoxliteResult<Self> {
+    pub(crate) fn from_disk(
+        path: &std::path::Path,
+        options: &crate::BoxOptions,
+        state: &BoxState,
+    ) -> boxlite_shared::BoxliteResult<Self> {
         let bytes = crate::disk::Qcow2Helper::qcow2_virtual_size(path)?;
-        Ok(Self::disk_only(bytes.div_ceil(1 << 30)))
+        Ok(Self {
+            cpus: state
+                .cpu_pending
+                .is_none()
+                .then_some(state.cpu_allocation.unwrap_or(options.allocation()?)),
+            max_cpus: options.cpu_ceiling()?,
+            ..Self::disk_only(bytes.div_ceil(1 << 30))
+        })
     }
 }
 
@@ -262,6 +286,14 @@ pub struct BoxState {
     /// Last completed online resize target in GiB.
     #[serde(default)]
     pub disk_size_gb: Option<u64>,
+    /// Last completed online CPU target and any unconfirmed operation.
+    #[serde(default)]
+    pub cpu_allocation: Option<CpuCount>,
+    #[serde(default)]
+    pub cpu_pending: Option<String>,
+    /// PID and process start fingerprint of the last CPU-checked boot.
+    #[serde(default)]
+    pub cpu_boot: Option<(u32, u64)>,
     /// Current lifecycle status.
     pub status: BoxStatus,
     pub pid: Option<u32>,
@@ -418,6 +450,22 @@ pub enum HealthState {
 }
 
 impl BoxState {
+    pub(crate) fn requires_cpu_check(&self, options: &crate::BoxOptions) -> bool {
+        options.max_cpus.is_some() || self.cpu_allocation.is_some() || self.cpu_pending.is_some()
+    }
+
+    /// Resolve the original ceiling before replacing the initial allocation.
+    pub(crate) fn apply_cpu_allocation(
+        &self,
+        options: &mut crate::BoxOptions,
+    ) -> BoxliteResult<()> {
+        if let Some(cpu) = self.cpu_allocation {
+            options.max_cpus = Some(options.cpu_ceiling()?);
+            options.cpus = Some(cpu.cores());
+        }
+        Ok(())
+    }
+
     /// Create initial state for a new box.
     /// Box starts in Configured status (persisted, no VM yet).
     pub fn new() -> Self {
@@ -425,6 +473,9 @@ impl BoxState {
             status: BoxStatus::Configured,
             outbound_policy: None,
             disk_size_gb: None,
+            cpu_allocation: None,
+            cpu_pending: None,
+            cpu_boot: None,
             pid: None,
             container_id: None,
             last_updated: Utc::now(),

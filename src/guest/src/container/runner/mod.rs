@@ -194,6 +194,26 @@ impl RunnerRegistry {
         }
     }
 
+    pub(super) fn cpu_resources(
+        &mut self,
+        id: &str,
+        quota: Option<u64>,
+    ) -> io::Result<(bool, String)> {
+        use super::zygote::Status;
+        let running = match self.status(id) {
+            Status::Running => true,
+            Status::Created if quota.is_none() => false,
+            _ => return Err(io::Error::other("container is not running")),
+        };
+        let entry = &self.entries[id];
+        let group = entry
+            .cgroup
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no container cgroup"))?;
+        let limit = cpu_quota(group.path(), &entry.identity, quota)?;
+        Ok((running, limit))
+    }
+
     pub(super) fn status(&mut self, id: &str) -> super::zygote::Status {
         use super::zygote::Status;
         self.drain_stale_cgroups();
@@ -255,6 +275,30 @@ impl Drop for RunnerRegistry {
     }
 }
 
+fn cpu_quota(dir: &Path, init: &process::Identity, quota: Option<u64>) -> io::Result<String> {
+    let pid = init.pid.to_string();
+    let check = || {
+        if !init.is_alive()
+            || !std::fs::read_to_string(dir.join("cgroup.procs"))?
+                .lines()
+                .any(|p| p == pid)
+        {
+            return Err(io::Error::other("init outside CPU cgroup"));
+        }
+        Ok(())
+    };
+    check()?;
+    let path = dir.join("cpu.max");
+    if let Some(quota) = quota {
+        if !(12500..=6400000).contains(&quota) {
+            return Err(io::Error::other("invalid CPU quota"));
+        }
+        std::fs::write(&path, format!("{quota} 100000"))?;
+        check()?;
+    }
+    std::fs::read_to_string(path)
+}
+
 fn set_entry_memory_max<C>(
     entry: Option<Option<&C>>,
     id: &str,
@@ -274,6 +318,23 @@ fn set_entry_memory_max<C>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn cpu_quota_requires_init_membership_before_writing() {
+        let init = process::Identity::open(Pid::this(), None).unwrap();
+        let group = tempfile::tempdir().unwrap();
+        let dir = group.path();
+        std::fs::write(dir.join("cpu.max"), "150000 100000").unwrap();
+        std::fs::write(dir.join("cgroup.procs"), "").unwrap();
+        let err = cpu_quota(dir, &init, Some(180000)).unwrap_err();
+        assert!(err.to_string().contains("outside CPU cgroup"));
+        std::fs::write(dir.join("cgroup.procs"), init.pid.to_string()).unwrap();
+        assert_eq!(cpu_quota(dir, &init, None).unwrap(), "150000 100000");
+        assert_eq!(
+            cpu_quota(dir, &init, Some(180000)).unwrap(),
+            "180000 100000"
+        );
+    }
 
     #[test]
     fn set_entry_memory_max_handles_missing_no_cgroup_and_active_cgroup() {

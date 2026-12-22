@@ -275,14 +275,6 @@ impl VmHandle {
         Err(VmmError::Unsupported("memory_status"))
     }
 
-    pub async fn set_vcpu_count(&self, _count: u32, _timeout: Duration) -> VmmResult<()> {
-        Err(VmmError::Unsupported("set_vcpu_count"))
-    }
-
-    pub async fn vcpu_status(&self) -> VmmResult<VcpuStatus> {
-        Err(VmmError::Unsupported("vcpu_status"))
-    }
-
     pub async fn save_checkpoint(
         &self,
         _target: &CheckpointTarget,
@@ -385,6 +377,32 @@ mod devices {
             tokio::time::timeout_at(deadline, exchange)
                 .await
                 .map_err(|_| expired())??
+        }
+
+        pub async fn set_vcpu_count(&self, count: u32, timeout: Duration) -> VmmResult<()> {
+            let status = self.cpu_control(Some(count), timeout).await?;
+            if status.target != count {
+                return Err(unexpected());
+            }
+            Ok(())
+        }
+
+        pub async fn vcpu_status(&self) -> VmmResult<VcpuStatus> {
+            self.cpu_control(None, vmm_socket::CLIENT_TIMEOUT).await
+        }
+
+        async fn cpu_control(
+            &self,
+            target: Option<u32>,
+            timeout: Duration,
+        ) -> VmmResult<VcpuStatus> {
+            match self
+                .exchange(ControlOp::Vcpus { target }, None, timeout)
+                .await?
+            {
+                ControlReply::Vcpus(status) => Ok(status),
+                _ => Err(unexpected()),
+            }
         }
 
         pub(crate) async fn request_shutdown(&self, budget: Duration) -> bool {

@@ -100,6 +100,7 @@ impl EngineCapabilities {
                 nested_virtualization: linux_x86,
                 disk_resize: linux_x86,
                 dynamic_memory: linux_x86,
+                dynamic_vcpus: linux_x86,
                 hot_mounts: linux_x86 && cfg!(feature = "native"),
                 checkpoint_export: linux_x86 && cfg!(feature = "native"),
                 checkpoint_restore: linux_x86 && cfg!(feature = "native"),
@@ -176,7 +177,9 @@ pub struct MemoryStatus {
     pub retained_empty_mib: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VcpuStatus {
+    pub boot_targets: u64,
     pub target: u32,
     pub online: Option<u32>,
 }
