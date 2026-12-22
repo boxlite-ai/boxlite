@@ -73,6 +73,7 @@ pub struct Usage(Option<Arc<Origin>>);
 struct Origin {
     home: PathBuf,
     context: Context,
+    target: schedule::Target,
     namespace: String,
     timer: std::sync::OnceLock<()>,
     series: std::sync::Mutex<Option<record::Series>>,
@@ -101,6 +102,7 @@ impl Usage {
         };
         Self(Context::new(sdk, backend).map(|context| {
             Arc::new(Origin {
+                target: schedule::Target::current(),
                 timer: Default::default(),
                 series: Default::default(),
                 #[cfg(test)]

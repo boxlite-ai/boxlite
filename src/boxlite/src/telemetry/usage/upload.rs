@@ -14,18 +14,62 @@ use std::{io, path::Path};
 use uuid::Uuid;
 
 #[derive(Serialize)]
+struct Marker<'a> {
+    #[serde(flatten)]
+    activity: &'a Active,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wsl2: Option<bool>,
+}
+
+fn valid_zone(zone: &str) -> bool {
+    zone.len() <= 128
+        && zone.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_+-.".contains(&b))
+        })
+}
+
+impl<'a> Marker<'a> {
+    fn new(activity: &'a Active) -> Self {
+        let Some(target) = &activity.target else {
+            return Self {
+                activity,
+                timezone: None,
+                wsl2: None,
+            };
+        };
+        let timezone = iana_time_zone::get_timezone()
+            .ok()
+            .filter(|zone| valid_zone(zone));
+        let wsl2 = target.os == "linux"
+            && std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .is_ok_and(|release| release.to_ascii_lowercase().contains("wsl2"));
+        Self {
+            activity,
+            timezone,
+            wsl2: wsl2.then_some(true),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Batch<'a> {
     v: u8,
     installation_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
-    active_today: Option<&'a Active>,
+    active_today: Option<Marker<'a>>,
     pending_days: &'a [Snapshot],
     events: &'a [Trace],
 }
 
 fn batch(id: Uuid, due: &Due, pending: &Pending) -> io::Result<Option<Vec<u8>>> {
     let active_today = match due {
-        Due::First(marker) => Some(marker),
+        Due::First(marker) => Some(Marker::new(marker)),
         Due::Periodic => None,
     };
     let traces = events::sample(&pending.journals, events::LIMIT)?;
@@ -141,6 +185,24 @@ mod tests {
         Sdk,
         usage::counts::{Backend, Context},
     };
+
+    #[test]
+    fn timezone_rejects_paths_and_unbounded_labels() {
+        for name in ["Etc/UTC", "Asia/Shanghai", "Etc/GMT+8", &"A".repeat(128)] {
+            assert!(valid_zone(name));
+        }
+        for name in [
+            "",
+            "/etc/localtime",
+            "../a",
+            "A//B",
+            "Bad Zone",
+            &"A".repeat(129),
+        ] {
+            assert!(!valid_zone(name));
+        }
+    }
+
     #[test]
     fn empty_period_is_silent_and_first_has_no_credentials() {
         let id = Uuid::new_v4();
@@ -152,12 +214,16 @@ mod tests {
         let due = Due::First(Active {
             day: Utc::now().date_naive(),
             context: Context::new(Sdk::Cli, Backend::Cloud).unwrap(),
+            target: None,
         });
         let json: serde_json::Value =
             serde_json::from_slice(&batch(id, &due, &pending).unwrap().unwrap()).unwrap();
         assert_eq!(json["installation_id"], id.to_string());
         assert_eq!(json["active_today"]["source"], "cli");
         assert_eq!(json["active_today"]["backend"], "cloud");
+        for key in ["os", "arch", "timezone", "wsl2"] {
+            assert!(json["active_today"].get(key).is_none());
+        }
         assert!(json["active_today"].get("sdk").is_none());
         assert_eq!(json.as_object().unwrap().len(), 5);
     }

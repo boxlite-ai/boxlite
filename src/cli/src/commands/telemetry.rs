@@ -5,6 +5,7 @@ use boxlite::telemetry;
 pub const NOTICE: &str = concat!(
     "BoxLite reports daily usage and sampled Box operations by default to telemetry.boxlite.ai ",
     "or your configured receiver. The same random user UUID covers local and Cloud clients. ",
+    "Daily activity includes client OS, architecture, available time zone and detected WSL2. ",
     "The service stores full exit IP, country, subdivision, city and city coordinates without a fixed expiry. ",
     "Guest command text, arguments and output stay local. Use BOXLITE_TELEMETRY=off, DO_NOT_TRACK=1 or ",
     "'boxlite telemetry disable' to opt out. See 'boxlite telemetry preview' for an example."

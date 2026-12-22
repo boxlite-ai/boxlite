@@ -4,6 +4,7 @@ use super::{
     Origin,
     counts::{self, Context},
     launcher,
+    schedule::Target,
     state::{self, State},
     upload,
 };
@@ -32,6 +33,14 @@ pub(super) enum Record {
 }
 
 const MAX_LINE: usize = 16 * 1024;
+
+// Keep the producer target out of the counter key and event journal.
+#[derive(Serialize, Deserialize)]
+struct Client<C, T> {
+    #[serde(flatten)]
+    context: C,
+    target: T,
+}
 
 thread_local! {
     static CHANNEL: std::cell::RefCell<Option<Channel>> = const { std::cell::RefCell::new(None) };
@@ -94,7 +103,11 @@ impl Origin {
     pub(super) fn enqueue(&self, settings: &config::Settings, record: &Record) -> io::Result<()> {
         let root = self.root()?;
         let path = address(&root, settings);
-        let mut line = serde_json::to_vec(&(&self.home, &self.context, record))?;
+        let client = Client {
+            context: &self.context,
+            target: &self.target,
+        };
+        let mut line = serde_json::to_vec(&(&self.home, client, record))?;
         line.push(b'\n');
         if line.len() > MAX_LINE {
             return Err(io::Error::other("oversized telemetry record"));
@@ -138,7 +151,10 @@ async fn read_client(stream: tokio::net::UnixStream, path: PathBuf) -> io::Resul
         if !line.ends_with(b"\n") {
             return Ok(());
         }
-        let (home, context, record): (PathBuf, Context, Record) = serde_json::from_slice(&line)?;
+        let (home, client, record): (PathBuf, Client<Context, Option<Target>>, Record) =
+            serde_json::from_slice(&line)?;
+        let context = client.context;
+        let target = client.target.unwrap_or_else(Target::current);
         if !home.is_absolute() {
             continue;
         }
@@ -150,11 +166,11 @@ async fn read_client(stream: tokio::net::UnixStream, path: PathBuf) -> io::Resul
         }
         if origin
             .as_ref()
-            .is_some_and(|o: &Origin| o.home != home || o.context != context)
+            .is_some_and(|o: &Origin| o.home != home || o.context != context || o.target != target)
         {
             origin = None;
         }
-        let client = origin.get_or_insert_with(|| Origin::writer(home, context));
+        let client = origin.get_or_insert_with(|| Origin::writer(home, context, target));
         if client.persist(&settings, &record).is_err() {
             tracing::debug!("could not persist usage");
         }

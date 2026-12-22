@@ -8,16 +8,43 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::io;
 
+// A different executable may upload this slot later in the day.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Target {
+    pub os: String,
+    pub arch: String,
+}
+
+impl Target {
+    pub fn current() -> Self {
+        let os = match std::env::consts::OS {
+            os @ ("linux" | "macos" | "windows") => os,
+            _ => "unknown",
+        };
+        let arch = match std::env::consts::ARCH {
+            arch @ ("aarch64" | "x86_64") => arch,
+            _ => "unknown",
+        };
+        Self {
+            os: os.into(),
+            arch: arch.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Active {
     pub day: NaiveDate,
     #[serde(flatten)]
     pub context: Context,
+    #[serde(flatten)]
+    pub target: Option<Target>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Slot {
     context: Context,
+    target: Option<Target>,
     destination: String,
     attempted: bool,
 }
@@ -83,12 +110,19 @@ impl State {
 }
 
 impl Schedule {
-    pub fn register(&mut self, state: &State, endpoint: &str, context: &Context) -> io::Result<()> {
+    pub fn register(
+        &mut self,
+        state: &State,
+        endpoint: &str,
+        context: &Context,
+        target: &Target,
+    ) -> io::Result<()> {
         if self.known(context) {
             return Ok(());
         }
         self.slots.push(Slot {
             context: context.clone(),
+            target: Some(target.clone()),
             destination: digest(endpoint.as_bytes()),
             attempted: false,
         });
@@ -123,6 +157,7 @@ impl Schedule {
             return Some(Due::First(Active {
                 day: self.day,
                 context: slot.context.clone(),
+                target: slot.target.clone(),
             }));
         }
         (!self.slots.is_empty() && self.next <= now).then_some(Due::Periodic)
@@ -170,14 +205,18 @@ mod tests {
             let mut schedule = state.schedule(now, 6).unwrap();
             for backend in [Backend::Local, Backend::SelfHosted, Backend::Cloud] {
                 let context = Context::new(sdk, backend).unwrap();
-                schedule.register(&state, "one", &context).unwrap();
+                schedule
+                    .register(&state, "one", &context, &Target::current())
+                    .unwrap();
                 assert!(schedule.unclaimed(&context, "one"));
                 assert!(schedule.due(now, "two").is_none());
                 assert!(matches!(
                     schedule.claim(&state, now, "one").unwrap(),
                     Some(Due::First(active)) if active.context == context
                 ));
-                schedule.register(&state, "one", &context).unwrap();
+                schedule
+                    .register(&state, "one", &context, &Target::current())
+                    .unwrap();
                 assert!(!schedule.unclaimed(&context, "one"));
             }
             assert!(state.schedule(now, 6).unwrap().due(now, "one").is_none());
@@ -196,6 +235,7 @@ mod tests {
             &state,
             "one",
             &Context::new(Sdk::Python, Backend::Cloud).unwrap(),
+            &Target::current(),
         )
         .unwrap();
         assert!(matches!(next.due(tomorrow, "one"), Some(Due::First(_))));
