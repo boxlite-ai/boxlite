@@ -396,8 +396,22 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                         </linearGradient>
                       </defs>
                       <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border/40" />
-                      <XAxis dataKey="timestamp" tickFormatter={xFmt} minTickGap={40} tickLine={false} axisLine={false} className="text-meta" />
-                      <YAxis width={38} domain={[0, 100]} tickFormatter={(v) => `${v}%`} tickLine={false} axisLine={false} className="font-mono text-meta" />
+                      <XAxis
+                        dataKey="timestamp"
+                        tickFormatter={xFmt}
+                        minTickGap={40}
+                        tickLine={false}
+                        axisLine={false}
+                        className="text-meta"
+                      />
+                      <YAxis
+                        width={38}
+                        domain={[0, 100]}
+                        tickFormatter={(v) => `${v}%`}
+                        tickLine={false}
+                        axisLine={false}
+                        className="font-mono text-meta"
+                      />
                       <ReferenceLine y={80} stroke="hsl(var(--warning))" strokeOpacity={0.35} strokeDasharray="3 3" />
                       <ChartTooltip
                         content={(props) => (
@@ -413,9 +427,29 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                         )}
                       />
                       {showPeak && (
-                        <Area type="linear" dataKey="cpuPeak" stroke={COLOR.cpuPeak} strokeWidth={1.25} strokeDasharray="4 3" fill="none" dot={false} connectNulls={false} isAnimationActive={false} />
+                        <Area
+                          type="linear"
+                          dataKey="cpuPeak"
+                          stroke={COLOR.cpuPeak}
+                          strokeWidth={1.25}
+                          strokeDasharray="4 3"
+                          fill="none"
+                          dot={false}
+                          connectNulls={false}
+                          isAnimationActive={false}
+                        />
                       )}
-                      <Area type="linear" dataKey="cpu" stroke={COLOR.cpu} strokeWidth={1.75} fill="url(#bm-cpu)" dot={false} activeDot={{ r: 3 }} connectNulls={false} isAnimationActive={false} />
+                      <Area
+                        type="linear"
+                        dataKey="cpu"
+                        stroke={COLOR.cpu}
+                        strokeWidth={1.75}
+                        fill="url(#bm-cpu)"
+                        dot={false}
+                        activeDot={{ r: 3 }}
+                        connectNulls={false}
+                        isAnimationActive={false}
+                      />
                     </AreaChart>
                   </ChartContainer>
                 </div>
@@ -449,7 +483,14 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                         </linearGradient>
                       </defs>
                       <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border/40" />
-                      <XAxis dataKey="timestamp" tickFormatter={xFmt} minTickGap={40} tickLine={false} axisLine={false} className="text-meta" />
+                      <XAxis
+                        dataKey="timestamp"
+                        tickFormatter={xFmt}
+                        minTickGap={40}
+                        tickLine={false}
+                        axisLine={false}
+                        className="text-meta"
+                      />
                       <YAxis
                         width={memUnit === '%' ? 38 : 42}
                         domain={
@@ -477,7 +518,17 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                         )}
                       />
                       {memUnit === 'GiB' && (
-                        <Area type="linear" dataKey="memTotalGiB" stroke={COLOR.limit} strokeWidth={1.25} strokeDasharray="4 3" fill="none" dot={false} connectNulls={false} isAnimationActive={false} />
+                        <Area
+                          type="linear"
+                          dataKey="memTotalGiB"
+                          stroke={COLOR.limit}
+                          strokeWidth={1.25}
+                          strokeDasharray="4 3"
+                          fill="none"
+                          dot={false}
+                          connectNulls={false}
+                          isAnimationActive={false}
+                        />
                       )}
                       <Area
                         type="linear"
@@ -506,10 +557,12 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                   </span>
                   <div className="ml-auto flex items-center gap-3 font-mono text-meta tabular-nums">
                     <span className="inline-flex items-center gap-1.5 text-foreground">
-                      <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.rx }} />↓ {fmtRate(stats.rxCur)}
+                      <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.rx }} />↓{' '}
+                      {fmtRate(stats.rxCur)}
                     </span>
                     <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                      <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.tx }} />↑ {fmtRate(stats.txCur)}
+                      <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.tx }} />↑{' '}
+                      {fmtRate(stats.txCur)}
                     </span>
                   </div>
                 </div>
@@ -523,8 +576,21 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                         </linearGradient>
                       </defs>
                       <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border/40" />
-                      <XAxis dataKey="timestamp" tickFormatter={xFmt} minTickGap={40} tickLine={false} axisLine={false} className="text-meta" />
-                      <YAxis width={54} tickFormatter={(v) => fmtRateAxis(Number(v))} tickLine={false} axisLine={false} className="font-mono text-meta" />
+                      <XAxis
+                        dataKey="timestamp"
+                        tickFormatter={xFmt}
+                        minTickGap={40}
+                        tickLine={false}
+                        axisLine={false}
+                        className="text-meta"
+                      />
+                      <YAxis
+                        width={54}
+                        tickFormatter={(v) => fmtRateAxis(Number(v))}
+                        tickLine={false}
+                        axisLine={false}
+                        className="font-mono text-meta"
+                      />
                       <ChartTooltip
                         content={(props) => (
                           <RichTooltip
@@ -536,8 +602,28 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                           />
                         )}
                       />
-                      <Area type="linear" dataKey="rx" stroke={COLOR.rx} strokeWidth={1.75} fill="url(#bm-rx)" dot={false} activeDot={{ r: 3 }} connectNulls={false} isAnimationActive={false} />
-                      <Area type="linear" dataKey="tx" stroke={COLOR.tx} strokeWidth={1.5} fill="none" dot={false} activeDot={{ r: 3 }} connectNulls={false} isAnimationActive={false} />
+                      <Area
+                        type="linear"
+                        dataKey="rx"
+                        stroke={COLOR.rx}
+                        strokeWidth={1.75}
+                        fill="url(#bm-rx)"
+                        dot={false}
+                        activeDot={{ r: 3 }}
+                        connectNulls={false}
+                        isAnimationActive={false}
+                      />
+                      <Area
+                        type="linear"
+                        dataKey="tx"
+                        stroke={COLOR.tx}
+                        strokeWidth={1.5}
+                        fill="none"
+                        dot={false}
+                        activeDot={{ r: 3 }}
+                        connectNulls={false}
+                        isAnimationActive={false}
+                      />
                     </AreaChart>
                   </ChartContainer>
                 </div>
@@ -571,7 +657,14 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                         </linearGradient>
                       </defs>
                       <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border/40" />
-                      <XAxis dataKey="timestamp" tickFormatter={xFmt} minTickGap={40} tickLine={false} axisLine={false} className="text-meta" />
+                      <XAxis
+                        dataKey="timestamp"
+                        tickFormatter={xFmt}
+                        minTickGap={40}
+                        tickLine={false}
+                        axisLine={false}
+                        className="text-meta"
+                      />
                       <YAxis
                         width={diskUnit === '%' ? 38 : 42}
                         domain={
@@ -599,7 +692,17 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
                         )}
                       />
                       {diskUnit === 'GiB' && (
-                        <Area type="linear" dataKey="diskTotalGiB" stroke={COLOR.limit} strokeWidth={1.25} strokeDasharray="4 3" fill="none" dot={false} connectNulls={false} isAnimationActive={false} />
+                        <Area
+                          type="linear"
+                          dataKey="diskTotalGiB"
+                          stroke={COLOR.limit}
+                          strokeWidth={1.25}
+                          strokeDasharray="4 3"
+                          fill="none"
+                          dot={false}
+                          connectNulls={false}
+                          isAnimationActive={false}
+                        />
                       )}
                       <Area
                         type="linear"
