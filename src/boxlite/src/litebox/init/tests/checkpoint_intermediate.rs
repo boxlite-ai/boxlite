@@ -27,17 +27,12 @@ async fn fixture(runtime: &SharedRuntimeImpl, restore: bool) -> BoxImpl {
         auto_delete: Some(0),
         ..Default::default()
     };
-    let status = if restore {
-        BoxStatus::Configured
-    } else {
-        BoxStatus::Stopped
-    };
     let handle = runtime
         .provision_box_with_restore(
             staging.path().to_owned(),
             None,
             options,
-            status,
+            None,
             None,
             None,
             restore.then(ContainerID::new),

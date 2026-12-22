@@ -110,7 +110,7 @@ async fn create_restore_box(
             staging.path().to_owned(),
             None,
             options,
-            BoxStatus::Configured,
+            None,
             None,
             None,
             Some(ContainerID::new()),
