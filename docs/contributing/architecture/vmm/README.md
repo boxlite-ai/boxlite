@@ -865,11 +865,13 @@ exercise the same restore paths under coverage.
   both `RestRuntime` and untrusted REST archive imports reject `advanced.vmm`.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
-  a request it cannot serve fails `create` with `Unsupported` (no kernel, a
-  non-ELF kernel, a virtio-fs root). It converts filesystem
+  a request it cannot serve fails `create` with `Unsupported` (on cold boot,
+  no kernel or a non-ELF kernel; a virtio-fs root; datagram network backends;
+  or nested virtualization on restore). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
-  configuration. It takes its kernel from `InstanceSpec.kernel`, preserves disk
-  attach order (`vda` container, `vdb` guest root), and defaults to `console=hvc0`.
+  configuration. On cold boot it takes its kernel from `InstanceSpec.kernel`,
+  preserves disk attach order (`vda` container, `vdb` guest root), and defaults
+  to `console=hvc0`.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
@@ -1257,13 +1259,32 @@ and the shim controller:
   kills and reaps the child before any config is delivered. `ShimController::start()`
   enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
   before spawning the shim so unsupported/unenabled engines fail closed with
-  `BoxliteError::Unsupported`, and engines without checkpoint restore reject
+  `BoxliteError::Unsupported`, while the Native engine itself now accepts
+  restore shapes in `unsupported_requests()` and fails closed via the shared
+  `validate_capabilities()` gate while `EngineCapabilities::checkpoint_restore`
+  remains `false`. Other engines without checkpoint restore continue to reject
   `checkpoint_restore.is_some()` in `unsupported_requests()`. When
   `checkpoint_restore` is enabled and set, `ShimController` collects both
   `state_path` and `memory_path` plus any read-only `BlockDevice` paths via
   `collect_extra_ro_paths()` and passes them to
   `ShimSpawner::with_extra_ro_paths()`, which grants deduplicated read-only
   `PathAccess` entries in the shim sandbox without widening cold-boot boxes.
+- **Native restore wiring:** `NativeVmmInstance` (`src/boxlite/src/vmm/native/engine.rs`)
+  distinguishes cold boot (`Boot(VmConfig)` -> `Vm::new`) from snapshot restore
+  (`Restore { files, config }` -> `Vm::from_state`), sharing device mapping
+  helpers (`build_disks`, `build_filesystem`, `build_vsock`, `build_network`),
+  console sink setup, `mounts` registry creation, `NativeControl`
+  registration, and `VmExit` translation. In restore mode,
+  `unsupported_requests()` drops the `advanced.kernel` requirement while keeping
+  the disk rootfs and non-datagram network checks and rejecting
+  `nested_virtualization`. `build_restore_config()` sets
+  `RestoreConfig::rebind_fs_roots = true` only when `fs_shares` is non-empty and
+  every share tag equals `boxlite_shared::constants::mount_tags::SHARED`
+  (`"BoxLiteShared"`); empty share lists or any user volume share keep
+  `rebind_fs_roots = false` so strict `(dev, ino)` verification remains active.
+  `EngineCapabilities::checkpoint_restore` and `memory_checkpoint_platform()`
+  remain disabled so `Native::create()` still fails closed in
+  `validate_capabilities()`.
 
 ## References
 

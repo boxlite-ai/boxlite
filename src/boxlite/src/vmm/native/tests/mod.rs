@@ -6,8 +6,8 @@ use std::{fs, io, path::PathBuf, time::Duration};
 use boxlite_shared::{BoxTransport, errors::BoxliteError};
 
 use super::engine::{
-    build_cmdline, build_config, map_control_error, map_vm_status, map_vmm_error,
-    needs_vsock_bridge, unsupported_requests,
+    build_cmdline, build_config, build_restore_config, map_control_error, map_vm_status,
+    map_vmm_error, needs_vsock_bridge, unsupported_requests,
 };
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::jailer::SecurityOptions;
@@ -320,18 +320,121 @@ fn a_non_elf_kernel_is_unsupported() {
 }
 
 #[test]
-fn checkpoint_restore_is_unsupported() {
+fn checkpoint_restore_allows_missing_kernel_and_keeps_engine_guards() {
     let test_box = TestBox::new();
-    let kernel = test_box.stage_kernel(&fake_kernel(), None);
-    let mut spec = test_box.spec(Some(kernel));
+    let mut spec = test_box.spec(None);
     spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
 
-    assert_eq!(unsupported_requests(&spec), ["checkpoint restore"]);
+    assert!(unsupported_requests(&spec).is_empty());
     let error = Native.create(spec).err().expect("create fails");
     assert!(
         matches!(&error, BoxliteError::Unsupported(message) if message.contains("checkpoint restore")),
-        "{error:?}"
+        "capability gate stays fail-closed: {error:?}"
     );
+
+    let mut guarded = test_box.spec(None);
+    guarded.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    guarded.nested_virtualization = true;
+    guarded.guest_rootfs.strategy = Strategy::Direct;
+    guarded.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+        path: PathBuf::from("/sockets/net.sock"),
+        connection_type: crate::net::ConnectionType::UnixDgram,
+        mac_address: [0x02, 0, 0, 0, 0, 1],
+    });
+    assert_eq!(
+        unsupported_requests(&guarded),
+        [
+            "checkpoint restore with nested virtualization",
+            "a virtio-fs root",
+            "datagram network backends",
+        ]
+    );
+}
+
+#[test]
+fn build_restore_config_rebinds_only_pure_private_shared_and_maps_devices() {
+    let test_box = TestBox::new();
+    let mut spec = runtime_like_spec(&test_box, None);
+    spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+        path: PathBuf::from("/sockets/net.sock"),
+        connection_type: crate::net::ConnectionType::UnixStream,
+        mac_address: [0x02, 0, 0, 0, 0, 1],
+    });
+
+    // (a) Pure private SHARED share enables rebinding and maps all devices.
+    let restored = build_restore_config(&spec).unwrap();
+    assert!(restored.rebind_fs_roots);
+    assert_eq!(
+        restored.disks,
+        [
+            boxlite_vmm::DiskConfig {
+                block_id: "vda".into(),
+                path: PathBuf::from("/disks/disk.qcow2"),
+                format: boxlite_vmm::DiskFormat::Qcow2,
+                read_only: false,
+            },
+            boxlite_vmm::DiskConfig {
+                block_id: "vdb".into(),
+                path: PathBuf::from("/bases/guest.ext4"),
+                format: boxlite_vmm::DiskFormat::Raw,
+                read_only: true,
+            },
+        ]
+    );
+    let filesystem = restored.filesystem.unwrap();
+    assert_eq!(
+        filesystem.tag,
+        boxlite_shared::constants::mount_tags::AGGREGATE
+    );
+    assert_eq!(
+        filesystem.shares,
+        [boxlite_vmm::FsShareConfig {
+            name: boxlite_shared::constants::mount_tags::SHARED.into(),
+            path: "/shared".into(),
+            read_only: false,
+        }]
+    );
+    let vsock = restored.vsock.unwrap();
+    assert_eq!(vsock.cid, 3);
+    assert_eq!(vsock.listen, [(2695, test_box.layout.socket_path())]);
+    assert_eq!(vsock.connect, [(2696, test_box.layout.ready_socket_path())]);
+    assert_eq!(
+        restored.network,
+        Some(boxlite_vmm::NetConfig {
+            path: PathBuf::from("/sockets/net.sock"),
+            mac: [0x02, 0, 0, 0, 0, 1],
+        })
+    );
+
+    // (d) Restore config works without a kernel; cold boot still requires one.
+    use super::engine::NativeVmmInstance;
+    use crate::vmm::VmInstance;
+    assert!(matches!(
+        build_config(&spec),
+        Err(BoxliteError::Unsupported(message)) if message.contains("advanced.kernel")
+    ));
+    let mut create_spec = runtime_like_spec(&test_box, None);
+    create_spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    create_spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+        path: PathBuf::from("/sockets/net.sock"),
+        connection_type: crate::net::ConnectionType::UnixStream,
+        mac_address: [0x02, 0, 0, 0, 0, 1],
+    });
+    assert!(NativeVmmInstance::create(create_spec).is_ok());
+
+    // (b) Mixing SHARED with any user volume disables rebinding.
+    spec.fs_shares
+        .add("uservol", PathBuf::from("/user-volume"), true);
+    let mixed = build_restore_config(&spec).unwrap();
+    assert!(!mixed.rebind_fs_roots);
+
+    // (c) Empty fs_shares keeps rebinding disabled.
+    let mut empty_spec = test_box.spec(None);
+    empty_spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    let empty = build_restore_config(&empty_spec).unwrap();
+    assert!(!empty.rebind_fs_roots);
+    assert!(empty.filesystem.unwrap().shares.is_empty());
 }
 
 #[test]
