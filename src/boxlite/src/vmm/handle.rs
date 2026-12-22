@@ -346,6 +346,10 @@ mod devices {
                 response.map_err(|error| match error {
                     ControlError::Unsupported(_) => VmmError::Unsupported("device control"),
                     ControlError::InvalidInput(msg) => BoxliteError::InvalidArgument(msg).into(),
+                    ControlError::InvalidState(msg) => BoxliteError::InvalidState(msg).into(),
+                    ControlError::TimedOut(msg) => {
+                        io::Error::new(io::ErrorKind::TimedOut, msg).into()
+                    }
                     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
                     ControlError::Mount(errno) => io::Error::from_raw_os_error(errno).into(),
                     ControlError::Failed(message) | ControlError::ShimShutdown(message) => {

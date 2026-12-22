@@ -12,9 +12,9 @@ use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::vmm::controller::mount_control::Registry;
 pub(crate) use crate::vmm::native_cmdline::{build_cmdline, needs_vsock_bridge};
 use crate::vmm::{
-    ControlMount, DiskFormat, InstanceSpec, MemoryStatus, MountRegistration, MountRequestId,
-    RunContext, VmControl, VmExitReason, VmInstance, VmStatus, Vmm, VmmConfig, VmmError,
-    VmmInstance, VmmKind, VmmResult,
+    CheckpointTarget, ControlMount, DiskFormat, InstanceSpec, MemoryStatus, MountRegistration,
+    MountRequestId, RunContext, VmControl, VmExitReason, VmInstance, VmStatus, Vmm, VmmConfig,
+    VmmError, VmmInstance, VmmKind, VmmResult,
     lifecycle::{VmRegistration, VmRun},
     registry::EngineFactoryRegistration,
 };
@@ -106,12 +106,17 @@ impl VmControl for NativeControl {
     }
 
     fn pause(&self, timeout: Duration) -> VmmResult<()> {
-        self.vm.request_pause().map_err(map_control_error)?;
-        self.vm.wait_paused(timeout).map_err(map_control_error)
+        self.vm.pause(timeout).map_err(map_control_error)
     }
 
     fn resume(&self) -> VmmResult<()> {
         self.vm.resume().map_err(map_control_error)
+    }
+
+    fn save_checkpoint(&self, target: &CheckpointTarget) -> VmmResult<()> {
+        self.vm
+            .export(&target.state_path, &target.memory_path)
+            .map_err(map_control_error)
     }
 
     fn stop(&self) -> VmmResult<()> {
@@ -294,7 +299,10 @@ pub(crate) fn map_control_error(error: boxlite_vmm::Error) -> VmmError {
     match &error {
         Error::Control {
             operation,
-            reason: ControlReason::Unsupported | ControlReason::UnsupportedDevice,
+            reason:
+                ControlReason::Unsupported
+                | ControlReason::UnsupportedDevice
+                | ControlReason::NestedVirtualization,
         } => VmmError::Unsupported(operation),
         Error::Control {
             reason: ControlReason::DeadlineTimeout,

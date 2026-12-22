@@ -75,19 +75,23 @@ fn capture_checkpoint_atomic_publish_and_overwrite() {
     let old_dir = tmp.path().join(OLD_CAPTURE_DIRNAME);
 
     for cycle in 1..=2 {
-        capture_checkpoint(tmp.path(), |target| {
-            assert_eq!(target.state_path, temp_dir.join(STATE_FILENAME));
-            assert_eq!(target.memory_path, temp_dir.join(MEMORY_FILENAME));
-            File::create_new(&target.state_path)
-                .unwrap()
-                .write_all(format!("state-{cycle}").as_bytes())
-                .unwrap();
-            File::create_new(&target.memory_path)
-                .unwrap()
-                .write_all(format!("memory-{cycle}").as_bytes())
-                .unwrap();
-            Ok(())
-        })
+        capture_checkpoint(
+            tmp.path(),
+            |target| {
+                assert_eq!(target.state_path, temp_dir.join(STATE_FILENAME));
+                assert_eq!(target.memory_path, temp_dir.join(MEMORY_FILENAME));
+                File::create_new(&target.state_path)
+                    .unwrap()
+                    .write_all(format!("state-{cycle}").as_bytes())
+                    .unwrap();
+                File::create_new(&target.memory_path)
+                    .unwrap()
+                    .write_all(format!("memory-{cycle}").as_bytes())
+                    .unwrap();
+                Ok(())
+            },
+            || false,
+        )
         .unwrap();
         assert_eq!(
             fs::read(slot_dir.join(STATE_FILENAME)).unwrap(),
@@ -119,18 +123,22 @@ fn capture_checkpoint_cleans_stale_temp_and_old_dirs() {
     fs::create_dir_all(&old_dir).unwrap();
     fs::write(old_dir.join(MEMORY_FILENAME), b"stale-old-memory").unwrap();
 
-    capture_checkpoint(tmp.path(), |target| {
-        // create_new succeeds only if stale temp directory was removed beforehand.
-        File::create_new(&target.state_path)
-            .unwrap()
-            .write_all(b"fresh-state")
-            .unwrap();
-        File::create_new(&target.memory_path)
-            .unwrap()
-            .write_all(b"fresh-memory")
-            .unwrap();
-        Ok(())
-    })
+    capture_checkpoint(
+        tmp.path(),
+        |target| {
+            // create_new succeeds only if stale temp directory was removed beforehand.
+            File::create_new(&target.state_path)
+                .unwrap()
+                .write_all(b"fresh-state")
+                .unwrap();
+            File::create_new(&target.memory_path)
+                .unwrap()
+                .write_all(b"fresh-memory")
+                .unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap();
 
     assert_eq!(
@@ -152,10 +160,14 @@ fn capture_checkpoint_rejects_unsafe_tmp_dir() {
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
         let mut called = false;
-        let err = capture_checkpoint(tmp.path(), |_| {
-            called = true;
-            Ok(())
-        })
+        let err = capture_checkpoint(
+            tmp.path(),
+            |_| {
+                called = true;
+                Ok(())
+            },
+            || false,
+        )
         .unwrap_err();
         assert!(
             matches!(err, ControlError::Failed(_)),
@@ -172,10 +184,14 @@ fn capture_checkpoint_rejects_unsafe_tmp_dir() {
     std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
 
     let mut called = false;
-    let err = capture_checkpoint(&link_dir, |_| {
-        called = true;
-        Ok(())
-    })
+    let err = capture_checkpoint(
+        &link_dir,
+        |_| {
+            called = true;
+            Ok(())
+        },
+        || false,
+    )
     .unwrap_err();
     assert!(
         matches!(err, ControlError::Failed(_)),
@@ -196,12 +212,16 @@ fn capture_checkpoint_rejects_symlink_slot_temp_or_old_dir() {
     for path in [&slot_dir, &temp_dir, &old_dir] {
         std::os::unix::fs::symlink(&outside, path).unwrap();
         let mut called = false;
-        let err = capture_checkpoint(tmp.path(), |target| {
-            called = true;
-            fs::write(&target.state_path, b"should-not-write").unwrap();
-            fs::write(&target.memory_path, b"should-not-write").unwrap();
-            Ok(())
-        })
+        let err = capture_checkpoint(
+            tmp.path(),
+            |target| {
+                called = true;
+                fs::write(&target.state_path, b"should-not-write").unwrap();
+                fs::write(&target.memory_path, b"should-not-write").unwrap();
+                Ok(())
+            },
+            || false,
+        )
         .unwrap_err();
         assert!(matches!(err, ControlError::InvalidInput(_)), "{err:?}");
         assert!(!called);
@@ -219,57 +239,81 @@ fn capture_checkpoint_rejects_missing_or_invalid_outputs_and_preserves_slot() {
     let outside = tmp.path().join("outside");
     fs::write(&outside, b"outside").unwrap();
 
-    capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.state_path, b"good-state").unwrap();
-        fs::write(&target.memory_path, b"good-memory").unwrap();
-        Ok(())
-    })
+    capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"good-state").unwrap();
+            fs::write(&target.memory_path, b"good-memory").unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap();
 
     // Missing state
-    let err = capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.memory_path, b"only-memory").unwrap();
-        Ok(())
-    })
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.memory_path, b"only-memory").unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap_err();
     assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
     assert!(!temp_dir.exists());
 
     // Missing memory
-    let err = capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.state_path, b"only-state").unwrap();
-        Ok(())
-    })
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"only-state").unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap_err();
     assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
     assert!(!temp_dir.exists());
 
     // Symlink state
-    let err = capture_checkpoint(tmp.path(), |target| {
-        std::os::unix::fs::symlink(&outside, &target.state_path).unwrap();
-        fs::write(&target.memory_path, b"new-memory").unwrap();
-        Ok(())
-    })
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            std::os::unix::fs::symlink(&outside, &target.state_path).unwrap();
+            fs::write(&target.memory_path, b"new-memory").unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap_err();
     assert!(matches!(err, ControlError::InvalidInput(_)), "{err:?}");
     assert!(!temp_dir.exists());
 
     // Symlink memory
-    let err = capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.state_path, b"new-state").unwrap();
-        std::os::unix::fs::symlink(&outside, &target.memory_path).unwrap();
-        Ok(())
-    })
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"new-state").unwrap();
+            std::os::unix::fs::symlink(&outside, &target.memory_path).unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap_err();
     assert!(matches!(err, ControlError::InvalidInput(_)), "{err:?}");
     assert!(!temp_dir.exists());
 
     // Directory instead of regular file
-    let err = capture_checkpoint(tmp.path(), |target| {
-        fs::create_dir(&target.state_path).unwrap();
-        fs::write(&target.memory_path, b"new-memory").unwrap();
-        Ok(())
-    })
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::create_dir(&target.state_path).unwrap();
+            fs::write(&target.memory_path, b"new-memory").unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap_err();
     assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
     assert!(!temp_dir.exists());
@@ -291,17 +335,25 @@ fn capture_checkpoint_writer_error_cleans_temp_and_preserves_existing_slot() {
     let slot_dir = checkpoint_capture_dir(tmp.path());
     let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
 
-    capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.state_path, b"good-state").unwrap();
-        fs::write(&target.memory_path, b"good-memory").unwrap();
-        Ok(())
-    })
+    capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"good-state").unwrap();
+            fs::write(&target.memory_path, b"good-memory").unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap();
 
-    let err = capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.state_path, b"partial-state").unwrap();
-        Err(ControlError::Failed("disk full".into()))
-    })
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"partial-state").unwrap();
+            Err(ControlError::Failed("disk full".into()))
+        },
+        || false,
+    )
     .unwrap_err();
     assert!(matches!(err, ControlError::Failed(ref msg) if msg == "disk full"));
     assert!(!temp_dir.exists());
@@ -314,10 +366,14 @@ fn capture_checkpoint_writer_error_cleans_temp_and_preserves_existing_slot() {
         b"good-memory"
     );
 
-    let err = capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.memory_path, b"partial-memory").unwrap();
-        Err(ControlError::ShimShutdown("save ambiguous".into()))
-    })
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.memory_path, b"partial-memory").unwrap();
+            Err(ControlError::ShimShutdown("save ambiguous".into()))
+        },
+        || false,
+    )
     .unwrap_err();
     assert!(matches!(
         err,
@@ -342,11 +398,15 @@ fn capture_checkpoint_non_dir_target_cleans_temp_and_preserves_target() {
     let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
     fs::write(&slot_dir, b"not-a-directory").unwrap();
 
-    let err = capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.state_path, b"new-state").unwrap();
-        fs::write(&target.memory_path, b"new-memory").unwrap();
-        Ok(())
-    })
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"new-state").unwrap();
+            fs::write(&target.memory_path, b"new-memory").unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap_err();
 
     assert!(matches!(err, ControlError::Failed(_)), "{err:?}");
@@ -360,11 +420,15 @@ fn capture_checkpoint_ignores_sigxfsz() {
     let tmp = tempfile::tempdir().unwrap();
     private(tmp.path());
 
-    capture_checkpoint(tmp.path(), |target| {
-        fs::write(&target.state_path, b"state").unwrap();
-        fs::write(&target.memory_path, b"memory").unwrap();
-        Ok(())
-    })
+    capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"state").unwrap();
+            fs::write(&target.memory_path, b"memory").unwrap();
+            Ok(())
+        },
+        || false,
+    )
     .unwrap();
 
     let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -372,4 +436,45 @@ fn capture_checkpoint_ignores_sigxfsz() {
     let rc = unsafe { libc::sigaction(libc::SIGXFSZ, std::ptr::null(), &mut act) };
     assert_eq!(rc, 0);
     assert_eq!(act.sa_sigaction, libc::SIG_IGN);
+}
+
+#[test]
+fn capture_checkpoint_aborts_publish_when_peer_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path());
+    let slot_dir = checkpoint_capture_dir(tmp.path());
+    let temp_dir = tmp.path().join(TEMP_CAPTURE_DIRNAME);
+
+    capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"old-state").unwrap();
+            fs::write(&target.memory_path, b"old-memory").unwrap();
+            Ok(())
+        },
+        || false,
+    )
+    .unwrap();
+
+    let err = capture_checkpoint(
+        tmp.path(),
+        |target| {
+            fs::write(&target.state_path, b"new-state").unwrap();
+            fs::write(&target.memory_path, b"new-memory").unwrap();
+            Ok(())
+        },
+        || true,
+    )
+    .unwrap_err();
+
+    assert!(matches!(err, ControlError::TimedOut(_)), "{err:?}");
+    assert!(!temp_dir.exists());
+    assert_eq!(
+        fs::read(slot_dir.join(STATE_FILENAME)).unwrap(),
+        b"old-state"
+    );
+    assert_eq!(
+        fs::read(slot_dir.join(MEMORY_FILENAME)).unwrap(),
+        b"old-memory"
+    );
 }

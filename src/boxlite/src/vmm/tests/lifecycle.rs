@@ -274,6 +274,7 @@ fn signal_stop_only_dispatches_to_a_registered_control() {
         &state,
         control,
         &dir.path().join("vm.sock"),
+        dir.path(),
         VmmKind::Libkrun,
     )
     .unwrap();

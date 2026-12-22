@@ -20,9 +20,13 @@ fn answer(
     owner: libc::uid_t,
     handler: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
 ) -> io::Result<()> {
-    answer_with_shutdown(runtime, stream, owner, handler, || {
-        panic!("unexpected shim shutdown")
-    })
+    answer_with_shutdown(
+        runtime,
+        stream,
+        owner,
+        &mut |op, file, _| handler(op, file),
+        || panic!("unexpected shim shutdown"),
+    )
 }
 
 fn echo_resize(op: ControlOp, directory: Option<File>) -> ControlResponse {
@@ -206,9 +210,13 @@ fn accept_recovers_from_temporary_errors_with_bounded_backoff() {
         panic!("the listener must stop accepting after EBADF")
     }));
     let mut waits = Vec::new();
-    serve_connections(&runtime(), incoming, owner_uid(), echo_resize, |delay| {
-        waits.push(delay)
-    });
+    serve_connections(
+        &runtime(),
+        incoming,
+        owner_uid(),
+        |op, file, _| echo_resize(op, file),
+        |delay| waits.push(delay),
+    );
 
     let reply = read_http(&client);
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
@@ -296,7 +304,7 @@ fn only_complete_first_requests_dispatch_when_clients_disconnect_before_accept()
         &runtime(),
         listener.incoming().take(3),
         owner_uid(),
-        |op, directory| {
+        |op, directory, _| {
             let reply = echo_resize(op, directory);
             match &reply {
                 Ok(ControlReply::DiskSize(bytes)) => submitted.push(*bytes),
@@ -670,7 +678,7 @@ fn terminal_checkpoint_failure_replies_before_shim_shutdown() {
         &runtime(),
         server,
         owner_uid(),
-        &mut |_, _| Err(ControlError::ShimShutdown("guest terminated".into())),
+        &mut |_, _, _| Err(ControlError::ShimShutdown("guest terminated".into())),
         || {
             let http = read_http(&client);
             assert!(http.starts_with("HTTP/1.1 500 "), "{http}");
@@ -708,7 +716,7 @@ fn checkpoint_roundtrips_and_enforces_peer_uid() {
             &runtime(),
             listener.incoming().take(1),
             foreign_owner,
-            |_, _| panic!("foreign peer must be rejected before handler"),
+            |_, _, _| panic!("foreign peer must be rejected before handler"),
             std::thread::sleep,
         );
     });
@@ -808,6 +816,88 @@ fn large_ancillary_write_times_out_when_peer_does_not_read() {
         elapsed >= timeout,
         "send timed out before the deadline: {elapsed:?}"
     );
+}
+
+#[test]
+fn peer_closed_distinguishes_open_half_closed_and_disconnected_peers() {
+    let (client, server) = UnixStream::pair().unwrap();
+    assert!(!peer_closed(&server));
+
+    // Half-closing the writer while awaiting a reply is not a disconnect.
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(!peer_closed(&server));
+
+    // Closing the peer socket is a disconnect.
+    drop(client);
+    assert!(peer_closed(&server));
+
+    // A disconnected peer with unread trailing bytes is still detected as closed.
+    let (client, server) = UnixStream::pair().unwrap();
+    write_http(&client, "POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    drop(client);
+    assert!(peer_closed(&server));
+}
+
+#[test]
+fn stale_vm_command_is_dropped_when_peer_closed_before_dispatch() {
+    let (client, server) = UnixStream::pair().unwrap();
+    write_http(&client, "POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    drop(client);
+
+    let mut dispatched = false;
+    let _ = answer(&runtime(), server, owner_uid(), &mut |_, _| {
+        dispatched = true;
+        Ok(PAUSED)
+    });
+    assert!(!dispatched, "stale VM command must not reach handler");
+}
+
+#[test]
+fn typed_control_errors_map_http_status_and_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| match op {
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        } => Err(ControlError::InvalidState("already paused".into())),
+        ControlOp::Vm {
+            command: VmCommand::Save,
+        } => Err(ControlError::TimedOut("save deadline".into())),
+        _ => Err(ControlError::Failed("generic failure".into())),
+    })
+    .unwrap();
+
+    let conflict = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"pause"}"#);
+    assert!(conflict.starts_with("HTTP/1.1 409 "), "{conflict}");
+    assert!(matches!(
+        request(
+            &path,
+            ControlOp::Vm {
+                command: VmCommand::Pause,
+            },
+            TEST_TIMEOUT,
+        ),
+        Err(BoxliteError::InvalidState(msg)) if msg == "already paused"
+    ));
+
+    let timeout_reply = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"save"}"#);
+    assert!(
+        timeout_reply.starts_with("HTTP/1.1 504 "),
+        "{timeout_reply}"
+    );
+    assert!(matches!(
+        request(
+            &path,
+            ControlOp::Vm {
+                command: VmCommand::Save,
+            },
+            TEST_TIMEOUT,
+        ),
+        Err(BoxliteError::Engine(msg)) if msg.contains("save deadline")
+    ));
+
+    let failed = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"resume"}"#);
+    assert!(failed.starts_with("HTTP/1.1 500 "), "{failed}");
 }
 
 #[test]
@@ -1169,7 +1259,7 @@ mod mounts {
                 &runtime(),
                 listener.incoming().take(4),
                 owner,
-                move |op, directory| {
+                move |op, directory, _| {
                     seen.fetch_add(1, Ordering::SeqCst);
                     deliver(&mut registry, &tag, op, directory)
                 },

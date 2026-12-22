@@ -51,17 +51,21 @@ impl Backend {
                 Ok(VmReply::Paused)
             }
             (BackendState::Paused, VmCommand::Save) => {
-                let result = capture_checkpoint(&self.tmp_dir, |target| {
-                    let parent = target.state_path.parent().unwrap().to_path_buf();
-                    self.entered.send(parent).unwrap();
-                    self.release.recv_timeout(Duration::from_secs(10)).unwrap();
-                    if let Some(err) = self.save_error.take() {
-                        return Err(err);
-                    }
-                    fs::write(&target.state_path, b"state-bytes").unwrap();
-                    fs::write(&target.memory_path, b"memory-bytes").unwrap();
-                    Ok(())
-                });
+                let result = capture_checkpoint(
+                    &self.tmp_dir,
+                    |target| {
+                        let parent = target.state_path.parent().unwrap().to_path_buf();
+                        self.entered.send(parent).unwrap();
+                        self.release.recv_timeout(Duration::from_secs(10)).unwrap();
+                        if let Some(err) = self.save_error.take() {
+                            return Err(err);
+                        }
+                        fs::write(&target.state_path, b"state-bytes").unwrap();
+                        fs::write(&target.memory_path, b"memory-bytes").unwrap();
+                        Ok(())
+                    },
+                    || false,
+                );
                 if matches!(result, Err(ControlError::ShimShutdown(_))) {
                     self.state = BackendState::Terminated;
                 }
@@ -1014,4 +1018,53 @@ async fn checkpoint_pause_failed_error_resumes_via_guard() {
         1,
         "ambiguous Pause failure must keep ResumeGuard armed and send Resume"
     );
+}
+
+#[tokio::test]
+async fn checkpoint_pause_timeout_and_invalid_state_keep_resume_guard_armed() {
+    for (pause_err, expect_invalid_state) in [
+        (ControlError::TimedOut("pause timed out".into()), false),
+        (ControlError::InvalidState("already pausing".into()), true),
+    ] {
+        let gate = Arc::new(StartGate::default());
+        gate.release.add_permits(1);
+        let fixture = running_box_for_start_test(gate).await;
+        let bx = &fixture.box_impl;
+        prepare_checkpoint_disks(bx);
+        let resumes = Arc::new(AtomicUsize::new(0));
+        let resumes_server = Arc::clone(&resumes);
+        vmm_socket::serve(&bx.layout.sockets().vmm_sock(), move |op, _| {
+            let ControlOp::Vm { command } = op else {
+                panic!()
+            };
+            match command {
+                VmCommand::Pause => Err(pause_err.clone()),
+                VmCommand::Save => Ok(ControlReply::Vm(VmReply::Saved)),
+                VmCommand::Resume => {
+                    resumes_server.fetch_add(1, Ordering::SeqCst);
+                    Ok(ControlReply::Vm(VmReply::Resumed))
+                }
+                VmCommand::Stop => panic!("unexpected stop command"),
+            }
+        })
+        .unwrap();
+
+        let error = bx
+            .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+            .await
+            .err()
+            .expect("Pause error must fail capture");
+        if expect_invalid_state {
+            assert!(
+                matches!(error, BoxliteError::InvalidState(ref msg) if msg == "already pausing"),
+                "unexpected error: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, BoxliteError::Engine(ref msg) if msg.contains("pause timed out")),
+                "unexpected error: {error:?}"
+            );
+        }
+        assert_eq!(resumes.load(Ordering::SeqCst), 1);
+    }
 }

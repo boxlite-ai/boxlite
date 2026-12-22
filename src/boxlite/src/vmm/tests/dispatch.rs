@@ -89,10 +89,15 @@ async fn vm_contract_pause_resume_and_listener_reuse() {
         let (tx, rx) = mpsc::channel::<()>();
         let devices = Arc::new(Devices::default());
         let control = devices.clone();
-        let listener = serve_control(&path, VmmKind::Libkrun, move || {
-            let _keep_alive = &tx;
-            Some(control.clone())
-        })
+        let listener = serve_control(
+            &path,
+            layout.tmp_dir().as_path(),
+            VmmKind::Libkrun,
+            move || {
+                let _keep_alive = &tx;
+                Some(control.clone())
+            },
+        )
         .unwrap();
         vm.pause(WAIT).await.unwrap();
         assert!(devices.paused.load(Ordering::SeqCst));
@@ -111,7 +116,7 @@ async fn vm_contract_pause_resume_and_listener_reuse() {
 fn vm_contract_libkrun_listener_rejects_native_devices() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vmm.sock");
-    let _listener = serve_control(&path, VmmKind::Libkrun, || {
+    let _listener = serve_control(&path, dir.path(), VmmKind::Libkrun, || {
         Some(Arc::new(Devices::default()))
     })
     .unwrap();
@@ -146,7 +151,7 @@ fn vm_contract_replacement_listener_survives_old_request_completion() {
     let (release, blocked) = mpsc::channel();
     let (owner, closed) = mpsc::channel::<()>();
     let old = Arc::new(Blocked(entered, Mutex::new(blocked)));
-    let listener = serve_control(&path, VmmKind::Libkrun, move || {
+    let listener = serve_control(&path, dir.path(), VmmKind::Libkrun, move || {
         let _keep_alive = &owner;
         Some(old.clone())
     })
@@ -162,8 +167,10 @@ fn vm_contract_replacement_listener_survives_old_request_completion() {
         drop(listener);
         let next = Arc::new(Devices::default());
         let control = next.clone();
-        let _replacement =
-            serve_control(&path, VmmKind::Libkrun, move || Some(control.clone())).unwrap();
+        let _replacement = serve_control(&path, dir.path(), VmmKind::Libkrun, move || {
+            Some(control.clone())
+        })
+        .unwrap();
         request(VmCommand::Pause);
         assert!(next.paused.load(Ordering::SeqCst));
         release.send(()).unwrap();
@@ -198,9 +205,12 @@ async fn vm_contract_pause_deadline_does_not_cancel_control() {
     let (release, block) = mpsc::channel();
     let (done, finished) = mpsc::channel();
     let control = Arc::new(Slow(Mutex::new(block), done));
-    let _listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
-        Some(control.clone())
-    })
+    let _listener = serve_control(
+        &layout.sockets().vmm_sock(),
+        &layout.tmp_dir(),
+        VmmKind::Native,
+        move || Some(control.clone()),
+    )
     .unwrap();
     assert!(
         matches!(vm.pause(Duration::from_millis(200)).await, Err(VmmError::Io(e)) if e.kind() == io::ErrorKind::TimedOut)
@@ -221,10 +231,104 @@ async fn vm_contract_pause_deadline_does_not_cancel_control() {
 }
 
 #[test]
+fn vm_contract_save_publishes_dual_files_and_maps_typed_errors() {
+    use crate::litebox::archive::{MEMORY_FILENAME, STATE_FILENAME};
+    use crate::vmm::checkpoint::checkpoint_capture_dir;
+    use crate::vmm::vmm_socket::{
+        ControlError, ControlReply, VmReply, dispatch::serve_control_for_test,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Saving;
+    impl VmControl for Saving {
+        fn save_checkpoint(&self, target: &CheckpointTarget) -> VmmResult<()> {
+            std::fs::write(&target.state_path, b"saved-state")?;
+            std::fs::write(&target.memory_path, b"saved-memory")?;
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = tmp.path().join("vmm.sock");
+    let _listener = serve_control_for_test(
+        &path,
+        tmp.path(),
+        EngineCapabilities {
+            checkpoint_export: true,
+            ..Default::default()
+        },
+        || Some(Arc::new(Saving)),
+    )
+    .unwrap();
+    let reply = vmm_socket::exchange(
+        &path,
+        ControlOp::Vm {
+            command: VmCommand::Save,
+        },
+        None,
+        WAIT,
+    )
+    .unwrap();
+    assert_eq!(reply, Ok(ControlReply::Vm(VmReply::Saved)));
+    let slot = checkpoint_capture_dir(tmp.path());
+    assert_eq!(
+        std::fs::read(slot.join(STATE_FILENAME)).unwrap(),
+        b"saved-state"
+    );
+    assert_eq!(
+        std::fs::read(slot.join(MEMORY_FILENAME)).unwrap(),
+        b"saved-memory"
+    );
+
+    struct Failing;
+    impl VmControl for Failing {
+        fn pause(&self, _: Duration) -> VmmResult<()> {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "pause deadline").into())
+        }
+        fn resume(&self) -> VmmResult<()> {
+            Err(boxlite_shared::BoxliteError::InvalidState("not paused".into()).into())
+        }
+    }
+    let fail_path = tmp.path().join("fail.sock");
+    let _fail_listener = serve_control(&fail_path, tmp.path(), VmmKind::Native, || {
+        Some(Arc::new(Failing))
+    })
+    .unwrap();
+    assert!(matches!(
+        vmm_socket::exchange(
+            &fail_path,
+            ControlOp::Vm {
+                command: VmCommand::Pause,
+            },
+            None,
+            WAIT,
+        )
+        .unwrap(),
+        Err(ControlError::TimedOut(msg)) if msg.contains("pause deadline")
+    ));
+    assert!(matches!(
+        vmm_socket::exchange(
+            &fail_path,
+            ControlOp::Vm {
+                command: VmCommand::Resume,
+            },
+            None,
+            WAIT,
+        )
+        .unwrap(),
+        Err(ControlError::InvalidState(msg)) if msg == "not paused"
+    ));
+}
+
+#[test]
 fn vm_contract_save_is_unsupported() {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("vmm.sock");
-    let _listener = serve_control(&path, VmmKind::Libkrun, || {
+    let _listener = serve_control(&path, dir.path(), VmmKind::Libkrun, || {
         Some(Arc::new(Devices::default()))
     })
     .unwrap();
@@ -235,6 +339,7 @@ fn vm_contract_save_is_unsupported() {
         vmm_socket::exchange(&path, op, None, WAIT).unwrap(),
         Err(vmm_socket::ControlError::Unsupported(_))
     ));
+    assert!(!dir.path().join(".checkpoint.tmp").exists());
 }
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
@@ -253,9 +358,12 @@ async fn vm_contract_device_roundtrip() {
         Err(VmmError::Unavailable(_))
     ));
     let devices = Arc::new(Devices::default());
-    let _listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
-        Some(devices.clone())
-    })
+    let _listener = serve_control(
+        &layout.sockets().vmm_sock(),
+        &layout.tmp_dir(),
+        VmmKind::Native,
+        move || Some(devices.clone()),
+    )
     .unwrap();
     for bytes in [0, 1] {
         assert!(matches!(
@@ -320,9 +428,12 @@ async fn vm_contract_mount_recovers_an_unconfirmed_registration_without_replay()
     let (dir, id, layout) = test_layout();
     let vm = reconnect_process(id, &layout, VmmKind::Native, PidRecord::current()).await;
     let control = Arc::new(Unconfirmed(Devices::default()));
-    let _listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
-        Some(control.clone())
-    })
+    let _listener = serve_control(
+        &layout.sockets().vmm_sock(),
+        &layout.tmp_dir(),
+        VmmKind::Native,
+        move || Some(control.clone()),
+    )
     .unwrap();
     let request = registration();
     let id = request.request_id;
@@ -344,7 +455,10 @@ fn stop_request_waits_for_control_acknowledgment() {
     let path = dir.path().join("vmm.sock");
     let vm = Arc::new(Devices::default());
     let control = vm.clone();
-    let _listener = serve_control(&path, VmmKind::Libkrun, move || Some(control.clone())).unwrap();
+    let _listener = serve_control(&path, dir.path(), VmmKind::Libkrun, move || {
+        Some(control.clone())
+    })
+    .unwrap();
     let op = ControlOp::Vm {
         command: VmCommand::Stop,
     };
@@ -363,7 +477,10 @@ async fn sdk_shutdown_requires_a_live_control_acknowledgment() {
     let devices = Arc::new(Devices::default());
     let control = devices.clone();
     let path = layout.sockets().vmm_sock();
-    let listener = serve_control(&path, VmmKind::Native, move || Some(control.clone())).unwrap();
+    let listener = serve_control(&path, &layout.tmp_dir(), VmmKind::Native, move || {
+        Some(control.clone())
+    })
+    .unwrap();
     assert!(handle.request_shutdown(WAIT).await);
     assert!(devices.stopped.swap(false, Ordering::SeqCst));
     std::fs::remove_file(layout.pid_file_path()).unwrap();

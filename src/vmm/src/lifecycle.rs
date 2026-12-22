@@ -104,6 +104,7 @@ struct LifecycleState {
     acknowledgements: u64,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     paused_participants: u64,
+    pause_waiters: Vec<(u64, usize, bool)>,
 }
 
 impl LifecycleState {
@@ -139,6 +140,50 @@ impl LifecycleState {
         if self.status == VmStatus::Pausing && self.epoch == epoch && u32::from(id) < u64::BITS {
             self.acknowledgements |= 1u64 << id;
         }
+    }
+
+    fn register_pause_waiter(&mut self, epoch: u64) {
+        if let Some((_, waiters, _)) = self
+            .pause_waiters
+            .iter_mut()
+            .find(|(entry_epoch, _, _)| *entry_epoch == epoch)
+        {
+            *waiters += 1;
+        } else {
+            self.pause_waiters.push((epoch, 1, false));
+        }
+    }
+
+    fn is_pause_waiter_cancelled(&self, epoch: u64) -> bool {
+        self.pause_waiters
+            .iter()
+            .any(|(entry_epoch, _, cancelled)| *entry_epoch == epoch && *cancelled)
+    }
+
+    fn mark_pause_waiters_cancelled(&mut self, epoch: u64) {
+        if let Some((_, _, cancelled)) = self
+            .pause_waiters
+            .iter_mut()
+            .find(|(entry_epoch, _, _)| *entry_epoch == epoch)
+        {
+            *cancelled = true;
+        }
+    }
+
+    fn unregister_pause_waiter(&mut self, epoch: u64) -> bool {
+        let Some(index) = self
+            .pause_waiters
+            .iter()
+            .position(|(entry_epoch, _, _)| *entry_epoch == epoch)
+        else {
+            return false;
+        };
+        let cancelled = self.pause_waiters[index].2;
+        self.pause_waiters[index].1 -= 1;
+        if self.pause_waiters[index].1 == 0 {
+            self.pause_waiters.swap_remove(index);
+        }
+        cancelled
     }
 }
 
@@ -190,6 +235,7 @@ impl Lifecycle {
                 acknowledgements: 0,
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 paused_participants: 0,
+                pause_waiters: Vec::new(),
             }),
             changed: Condvar::new(),
         }
@@ -214,17 +260,13 @@ impl Lifecycle {
         self.changed.notify_all();
     }
 
-    pub(crate) fn request_pause(&self) -> Result<()> {
-        let mut state = self.state();
-        let invalid = || control_error("request_pause", ControlReason::InvalidState);
+    fn enqueue_pause(&self, state: &mut LifecycleState, operation: &'static str) -> Result<u64> {
+        let invalid = || control_error(operation, ControlReason::InvalidState);
         if state.is_terminal() {
             return Err(invalid());
         }
         if !self.can_snapshot {
-            return Err(control_error(
-                "request_pause",
-                ControlReason::UnsupportedDevice,
-            ));
+            return Err(control_error(operation, ControlReason::UnsupportedDevice));
         }
         if state.command.is_some() || !matches!(state.status, VmStatus::Created | VmStatus::Running)
         {
@@ -235,7 +277,20 @@ impl Lifecycle {
         if state.status == VmStatus::Running {
             state.sender().wake();
         }
+        Ok(epoch)
+    }
+
+    pub(crate) fn request_pause(&self) -> Result<()> {
+        let mut state = self.state();
+        self.enqueue_pause(&mut state, "request_pause")?;
         Ok(())
+    }
+
+    pub(crate) fn pause(&self, timeout: Duration) -> Result<()> {
+        let mut state = self.state();
+        let epoch = self.enqueue_pause(&mut state, "pause")?;
+        self.await_pause(state, epoch, timeout, true)
+            .map_err(|reason| control_error("pause", reason))
     }
 
     pub(crate) fn resume(&self) -> Result<()> {
@@ -385,7 +440,7 @@ impl Lifecycle {
             (VmStatus::Pausing | VmStatus::Paused, _) => state.epoch,
             _ => return Err(control_error("wait_paused", ControlReason::InvalidState)),
         };
-        self.await_pause(state, epoch, timeout)
+        self.await_pause(state, epoch, timeout, false)
             .map_err(|reason| control_error("wait_paused", reason))
     }
 
@@ -394,21 +449,41 @@ impl Lifecycle {
         mut state: MutexGuard<'_, LifecycleState>,
         epoch: u64,
         timeout: Duration,
+        cancel_unconsumed_on_timeout: bool,
     ) -> std::result::Result<(), ControlReason> {
-        if !timeout.is_zero() {
+        let cancelled = if !timeout.is_zero() {
+            state.register_pause_waiter(epoch);
             state = self
                 .changed
                 .wait_timeout_while(state, timeout, |state| {
-                    !state.is_terminal() && state.completed_epoch < epoch
+                    !state.is_terminal()
+                        && !state.is_pause_waiter_cancelled(epoch)
+                        && state.completed_epoch < epoch
                 })
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-        }
+            state.unregister_pause_waiter(epoch)
+        } else {
+            false
+        };
         if state.is_terminal() {
             Err(ControlReason::TerminalOutcome)
+        } else if cancelled {
+            Err(ControlReason::InvalidState)
         } else if state.completed_epoch >= epoch {
             Ok(())
         } else {
+            // Only the owning `pause()` call cancels its `Park` if it is still
+            // unconsumed once the lock is reacquired; advancing `epoch` prevents
+            // later requests from reusing the cancelled epoch.
+            if cancel_unconsumed_on_timeout
+                && matches!(state.command, Some(Command::Park(pending)) if pending == epoch)
+            {
+                state.command = None;
+                state.epoch = epoch;
+                state.mark_pause_waiters_cancelled(epoch);
+                self.changed.notify_all();
+            }
             Err(ControlReason::DeadlineTimeout)
         }
     }

@@ -678,7 +678,13 @@ the driver to check the mailbox, and terminal events keep their queue priority.
 
 `request_pause()` posts the request and wakes the driver without waiting.
 `wait_paused(timeout)` observes the reserved, queued, or active epoch and its
-timeout leaves the pause in place.
+timeout leaves the pause in place. `pause(timeout)` combines queueing and
+waiting for one caller: only if `Park` is still unconsumed when timeout handling
+reacquires the lifecycle lock does it cancel that request and advance the
+lifecycle epoch so later requests never reuse the cancelled epoch. Concurrent
+`wait_paused` waiters observing that cancelled epoch return `InvalidState` even
+if a later epoch completes before they reacquire the lock. If the driver has
+already consumed `Park` into `Pausing`, it is left intact.
 
 A stop or terminal event moves the VM to `Stopping`, releases paused workers,
 and wakes pending control calls with `TerminalOutcome`. A stop in `Created`
@@ -900,9 +906,12 @@ exercise the same restore paths under coverage.
   requests with a whole-exchange deadline across Unix platforms. The
   `vmm_socket::request` wrapper is compiled only for tests.
   The dispatcher routes Stop, Pause and Resume to the registered Native control
-  (`NativeControl::status` also reports the live `VmStatus`). Save still returns
-  `Unsupported`. Mount and resize requests are admitted independently at both
-  ends of the socket.
+  (`NativeControl::status` also reports the live `VmStatus`). `VmCommand::Save`
+  is wired through `capture_checkpoint()` to `VmControl::save_checkpoint()`,
+  while `EngineCapabilities::checkpoint_export` and
+  `memory_checkpoint_platform()` remain disabled until end-to-end restore and
+  export hardening land. Mount and resize requests are admitted independently at
+  both ends of the socket.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,
@@ -1187,6 +1196,41 @@ and the shim controller:
   directory replacement and preserving the existing slot on failure). On Linux
   it uses `SYS_renameat2`, `mkdirat`, and `unlinkat(..., AT_REMOVEDIR)` so it
   stays within the shim's seccomp allowlist.
+- **Native save wiring, disconnect guards, and typed control errors:**
+  `NativeControl::save_checkpoint()` delegates to `boxlite_vmm::VmControl::export()`.
+  `VmRun` threads `resolve_vmm_paths()?.box_tmp_dir` through `Controls::register()`
+  and `serve_control()`, and `dispatch.rs` routes `VmCommand::Save` through
+  `capture_checkpoint(&box_tmp_dir, ..., peer_closed)`.
+  Before dispatching `ControlOp::Vm`, `vmm_socket.rs` checks `peer_closed()` and
+  drops stale commands if the client has disconnected (including an expired
+  compensating `Resume` queued past the client deadline, avoiding late state
+  mutation behind the Runtime `Paused` fence); `capture_checkpoint()`
+  checks `peer_closed()` again right before `publish_capture_dir()`
+  (`SYS_renameat2`) so a disconnected client aborts publication and cleans up
+  `.checkpoint.tmp/`. On Linux x86_64 and macOS, `peer_closed()` uses
+  non-blocking `poll(2)` checking `POLLHUP | POLLERR | POLLNVAL` (`events = POLLOUT`
+  on macOS so XNU reports `POLLHUP` on full disconnects; `events = 0` on Linux;
+  `ppoll(2)` is outside the VMM seccomp allowlist) so half-closed writers
+  (`SHUT_WR`) still waiting for a reply are preserved; Linux aarch64 falls back
+  to a zero-length `sendmsg(2)`.
+  `boxlite_vmm::VmControl::pause(timeout)` cancels only its own `Command::Park(epoch)`
+  if still unconsumed when timeout handling reacquires the lifecycle lock,
+  advances `state.epoch`, and marks any registered concurrent `wait_paused`
+  waiters for that epoch as cancelled (returning `InvalidState` even if a later
+  epoch completes first) without disturbing an already accepted
+  `Pausing`/`Paused` transition; passive `wait_paused(timeout)` retains the
+  request. `ControlError` preserves
+  `InvalidState` (HTTP `409 Conflict` -> `BoxliteError::InvalidState`) and
+  `TimedOut` (HTTP `504 Gateway Timeout`). `VmHandle` maps `TimedOut` back to
+  `io::ErrorKind::TimedOut`, while `litebox::checkpoint` maps `InvalidState` to
+  `BoxliteError::InvalidState` and `TimedOut` to `BoxliteError::Engine`.
+  `map_control_error()` maps `ControlReason::NestedVirtualization` to
+  `VmmError::Unsupported`. In `litebox::checkpoint::pause()`, only
+  `Unsupported` and `InvalidInput` disarm `ResumeGuard`; `Failed`, `TimedOut`,
+  and `InvalidState` keep it armed so ambiguous pauses attempt `Resume`.
+  Runtime enablement (`EngineCapabilities::checkpoint_export` and
+  `memory_checkpoint_platform()`) remains fail-closed until end-to-end restore
+  and export hardening land.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
   `InstanceSpec.checkpoint_restore: Option<CheckpointFiles>` (`#[serde(default)]`)
   carries optional saved `state` and `memory` file paths from the host launcher

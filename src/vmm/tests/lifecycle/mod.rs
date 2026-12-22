@@ -363,7 +363,7 @@ fn created_pause_reservation_survives_wait_timeouts_and_disallows_resume() {
             ControlReason::DeadlineTimeout,
         );
     }
-    assert!(lifecycle.state().command.is_some());
+    assert!(matches!(lifecycle.state().command, Some(Command::Park(1))));
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn created_pause_has_one_winner_and_stop_or_exit_releases_waiters() {
                     // Signal while holding the lock so teardown cannot run
                     // before this waiter releases it in the condition wait.
                     ready.send(()).unwrap();
-                    lifecycle.await_pause(state, epoch, WAIT)
+                    lifecycle.await_pause(state, epoch, WAIT, false)
                 })
             });
             for _ in 0..waiters.len() {
@@ -523,6 +523,182 @@ fn running_pause_posts_without_blocking_and_survives_wait_timeouts() {
 }
 
 #[test]
+fn pause_timeout_cancels_own_unconsumed_park_and_advances_epoch() {
+    let (mut events, lifecycle, control) = fixture(true);
+    lifecycle.begin_run().unwrap();
+
+    assert_error(
+        control.pause(Duration::from_millis(10)),
+        "pause",
+        ControlReason::DeadlineTimeout,
+    );
+    assert!(events.wait(Some(WAIT)).unwrap().is_none());
+    assert!(lifecycle.state().command.is_none());
+    assert_eq!(lifecycle.state().epoch, 1);
+    assert_eq!(lifecycle.state().completed_epoch, 0);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        lifecycle.finish_startup();
+        let (reply, result) = mpsc::sync_channel(1);
+        lifecycle
+            .submit_cpu(crate::control::CpuRequest { target: 2, reply })
+            .unwrap();
+        lifecycle.finish_resize(Ok(2));
+        assert_eq!(result.recv_timeout(WAIT).unwrap().unwrap(), 2);
+    }
+
+    // A later pause uses epoch 2 instead of reusing the cancelled epoch 1.
+    control.request_pause().unwrap();
+    assert!(matches!(lifecycle.state().command, Some(Command::Park(2))));
+    assert!(lifecycle.drive(1));
+    assert_eq!(control.status(), VmStatus::Pausing);
+    assert_eq!(lifecycle.state().epoch, 2);
+    // An already-accepted Pausing transition is not disturbed by pause() timing out.
+    assert_error(
+        control.pause(Duration::from_millis(10)),
+        "pause",
+        ControlReason::InvalidState,
+    );
+    assert_error(
+        control.wait_paused(Duration::ZERO),
+        "wait_paused",
+        ControlReason::DeadlineTimeout,
+    );
+    assert_eq!(control.status(), VmStatus::Pausing);
+    lifecycle.state().acknowledge(2, 0);
+    assert!(!lifecycle.drive(1));
+    control.wait_paused(Duration::ZERO).unwrap();
+}
+
+#[test]
+fn concurrent_wait_paused_sees_invalid_state_when_pause_cancels_epoch() {
+    let (_, lifecycle, control) = fixture(true);
+    lifecycle.begin_run().unwrap();
+
+    thread::scope(|scope| {
+        let (ready, waiting) = mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let owner = {
+            let lifecycle = Arc::clone(&lifecycle);
+            scope.spawn(move || {
+                let mut state = lifecycle.state();
+                let epoch = lifecycle.enqueue_pause(&mut state, "pause").unwrap();
+                assert_eq!(epoch, 1);
+                ready.send(epoch).unwrap();
+                drop(state);
+                let deadline = Instant::now() + WAIT;
+                while !lifecycle
+                    .state()
+                    .pause_waiters
+                    .iter()
+                    .any(|(entry_epoch, waiters, _)| *entry_epoch == epoch && *waiters == 1)
+                {
+                    assert!(Instant::now() < deadline, "waiter never registered");
+                    thread::yield_now();
+                }
+                let state = lifecycle.state();
+                let result = lifecycle
+                    .await_pause(state, epoch, Duration::ZERO, true)
+                    .map_err(|reason| super::control_error("pause", reason));
+                cancelled_tx.send(()).unwrap();
+                result
+            })
+        };
+        let waiter = {
+            let lifecycle = Arc::clone(&lifecycle);
+            scope.spawn(move || {
+                let epoch = waiting.recv_timeout(WAIT).unwrap();
+                let state = lifecycle.state();
+                lifecycle
+                    .await_pause(state, epoch, WAIT, false)
+                    .map_err(|reason| super::control_error("wait_paused", reason))
+            })
+        };
+
+        assert_error(
+            owner.join().unwrap(),
+            "pause",
+            ControlReason::DeadlineTimeout,
+        );
+        cancelled_rx.recv_timeout(WAIT).unwrap();
+        assert_error(
+            waiter.join().unwrap(),
+            "wait_paused",
+            ControlReason::InvalidState,
+        );
+        assert_eq!(lifecycle.state().epoch, 1);
+        assert!(lifecycle.state().command.is_none());
+
+        // A subsequent pause advances to epoch 2 and completes cleanly without
+        // disturbing the already-rejected epoch-1 waiter.
+        control.request_pause().unwrap();
+        assert!(matches!(lifecycle.state().command, Some(Command::Park(2))));
+        assert!(lifecycle.drive(1));
+        lifecycle.state().acknowledge(2, 0);
+        assert!(!lifecycle.drive(1));
+        control.wait_paused(Duration::ZERO).unwrap();
+        assert!(lifecycle.state().pause_waiters.is_empty());
+    });
+}
+
+#[test]
+fn cancelled_waiter_returns_invalid_state_even_after_later_epoch_completes() {
+    let (_, lifecycle, control) = fixture(true);
+    lifecycle.begin_run().unwrap();
+
+    thread::scope(|scope| {
+        let (registered, ready) = mpsc::channel();
+        let waiter = {
+            let lifecycle = Arc::clone(&lifecycle);
+            scope.spawn(move || {
+                let state = lifecycle.state();
+                registered.send(()).unwrap();
+                lifecycle
+                    .await_pause(state, 1, WAIT, false)
+                    .map_err(|reason| super::control_error("wait_paused", reason))
+            })
+        };
+
+        // Queue epoch 1 while the waiter enters wait_timeout_while for epoch 1.
+        control.request_pause().unwrap();
+        ready.recv_timeout(WAIT).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !lifecycle
+            .state()
+            .pause_waiters
+            .iter()
+            .any(|(epoch, waiters, _)| *epoch == 1 && *waiters == 1)
+        {
+            assert!(Instant::now() < deadline, "waiter never registered");
+            thread::yield_now();
+        }
+
+        // Hold the lifecycle lock across cancellation AND full completion of
+        // epoch 2 so the epoch-1 waiter only wakes after `completed_epoch == 2`.
+        {
+            let mut state = lifecycle.state();
+            assert!(matches!(state.command, Some(Command::Park(1))));
+            state.command = None;
+            state.epoch = 1;
+            state.mark_pause_waiters_cancelled(1);
+            state.start_pause(2);
+            state.acknowledge(2, 0);
+            state.completed_epoch = 2;
+            state.status = VmStatus::Paused;
+            lifecycle.changed.notify_all();
+        }
+
+        assert_error(
+            waiter.join().unwrap(),
+            "wait_paused",
+            ControlReason::InvalidState,
+        );
+        assert!(lifecycle.state().pause_waiters.is_empty());
+    });
+}
+
+#[test]
 fn competing_clones_claim_only_one_command_slot() {
     let (mut events, lifecycle, control) = fixture(true);
     lifecycle.begin_run().unwrap();
@@ -616,7 +792,7 @@ fn terminal_stop_rejects_queued_and_accepted_operations() {
                     // before this waiter releases it in the condition wait.
                     ready.send(()).unwrap();
                     lifecycle
-                        .await_pause(state, epoch, WAIT)
+                        .await_pause(state, epoch, WAIT, false)
                         .map_err(|reason| super::control_error("wait_paused", reason))
                 }),
             )
@@ -771,7 +947,7 @@ fn wait_paused_succeeds_for_epoch_1_after_resume_and_epoch_2_request() {
                 // happen while this waiter is blocked in `await_pause`.
                 ready.send(()).unwrap();
                 lifecycle
-                    .await_pause(state, epoch, WAIT)
+                    .await_pause(state, epoch, WAIT, false)
                     .map_err(|reason| super::control_error("wait_paused", reason))
             })
         };

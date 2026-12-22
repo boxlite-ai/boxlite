@@ -1,5 +1,14 @@
 //! Host control paths and seccomp-safe atomic dual-file checkpoint capture helper.
 
+#![cfg_attr(
+    not(any(
+        test,
+        feature = "krun",
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io;
@@ -18,10 +27,8 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 pub(crate) const CHECKPOINT_CAPTURE_DIRNAME: &str = "checkpoint";
 
-#[cfg_attr(not(test), allow(dead_code))]
 const TEMP_CAPTURE_DIRNAME: &str = ".checkpoint.tmp";
 
-#[cfg_attr(not(test), allow(dead_code))]
 const OLD_CAPTURE_DIRNAME: &str = ".checkpoint.old";
 
 pub(crate) fn checkpoint_capture_dir(box_tmp_dir: &Path) -> PathBuf {
@@ -71,10 +78,10 @@ pub(crate) fn resolve_vmm_paths(spec: &InstanceSpec) -> BoxliteResult<VmmRuntime
 ///
 /// On Linux this uses `SYS_renameat2`, `mkdirat`, and `unlinkat(..., AT_REMOVEDIR)`
 /// so it stays within the shim's seccomp filter allowlist.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn capture_checkpoint(
     tmp_dir: &Path,
     write_checkpoint: impl FnOnce(&CheckpointTarget) -> Result<(), ControlError>,
+    peer_closed: impl FnOnce() -> bool,
 ) -> Result<(), ControlError> {
     validate_tmp_dir(tmp_dir).map_err(failed)?;
     let slot_dir = checkpoint_capture_dir(tmp_dir);
@@ -102,10 +109,16 @@ pub(crate) fn capture_checkpoint(
         return Err(err);
     }
 
+    if peer_closed() {
+        let _ = remove_capture_dir_ignore_not_found(&temp_dir);
+        return Err(ControlError::TimedOut(
+            "control client disconnected before checkpoint publish".into(),
+        ));
+    }
+
     publish_capture_dir(&temp_dir, &slot_dir, &old_dir)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn publish_capture_dir(
     temp_dir: &Path,
     slot_dir: &Path,
@@ -139,12 +152,10 @@ fn publish_capture_dir(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn failed(err: io::Error) -> ControlError {
     ControlError::Failed(err.to_string())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn validate_tmp_dir(path: &Path) -> io::Result<()> {
     let dir = File::options()
         .read(true)
@@ -158,7 +169,6 @@ fn validate_tmp_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn validate_regular_file(path: &Path, label: &str) -> Result<(), ControlError> {
     let meta = fs::symlink_metadata(path)
         .map_err(|err| ControlError::Failed(format!("missing checkpoint {label} file: {err}")))?;
@@ -175,7 +185,6 @@ fn validate_regular_file(path: &Path, label: &str) -> Result<(), ControlError> {
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn reject_symlink(path: &Path) -> Result<(), ControlError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(ControlError::InvalidInput(
@@ -194,7 +203,6 @@ fn path_to_cstring(path: &Path) -> io::Result<CString> {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(test), allow(dead_code))]
 fn atomic_rename(src: &Path, dst: &Path) -> io::Result<()> {
     let src = path_to_cstring(src)?;
     let dst = path_to_cstring(dst)?;
@@ -217,13 +225,11 @@ fn atomic_rename(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-#[cfg_attr(not(test), allow(dead_code))]
 fn atomic_rename(src: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(src, dst)
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(test), allow(dead_code))]
 fn create_private_dir(path: &Path) -> io::Result<()> {
     let c_path = path_to_cstring(path)?;
     // SAFETY: c_path is a valid NUL-terminated C string.
@@ -236,7 +242,6 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-#[cfg_attr(not(test), allow(dead_code))]
 fn create_private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(path)
@@ -395,7 +400,6 @@ fn remove_empty_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn ignore_sigxfsz() -> Result<(), ControlError> {
     static IGNORED: OnceLock<bool> = OnceLock::new();
     // SAFETY: process-wide shim policy makes oversized writes report EFBIG.

@@ -367,6 +367,13 @@ fn copy(mut src: &File, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn control_error_to_boxlite(error: ControlError) -> BoxliteError {
+    match error {
+        ControlError::InvalidState(msg) => BoxliteError::InvalidState(msg),
+        other => BoxliteError::Engine(other.to_string()),
+    }
+}
+
 fn send(socket: &Path, command: VmCommand) -> BoxliteResult<VmReply> {
     match vmm_socket::exchange(
         socket,
@@ -376,7 +383,7 @@ fn send(socket: &Path, command: VmCommand) -> BoxliteResult<VmReply> {
     )? {
         Ok(ControlReply::Vm(reply)) => Ok(reply),
         Ok(_) => Err(invalid()),
-        Err(error) => Err(BoxliteError::Engine(error.to_string())),
+        Err(error) => Err(control_error_to_boxlite(error)),
     }
 }
 
@@ -399,7 +406,7 @@ fn pause(socket: &Path, guard: &mut ResumeGuard) -> BoxliteResult<()> {
                 // These rejections happen before the VM enters the paused state.
                 guard.resumed = true;
             }
-            Err(BoxliteError::Engine(error.to_string()))
+            Err(control_error_to_boxlite(error))
         }
     }
 }

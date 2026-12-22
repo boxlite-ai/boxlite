@@ -671,7 +671,11 @@ fn native_control_maps_vm_status_and_control_errors() {
     assert_eq!(map_vm_status(NativeStatus::Stopping), VmStatus::Stopping);
     assert_eq!(map_vm_status(NativeStatus::Exited), VmStatus::Exited);
 
-    for reason in [ControlReason::Unsupported, ControlReason::UnsupportedDevice] {
+    for reason in [
+        ControlReason::Unsupported,
+        ControlReason::UnsupportedDevice,
+        ControlReason::NestedVirtualization,
+    ] {
         assert!(matches!(
             map_control_error(Error::Control {
                 operation: "request_pause",
