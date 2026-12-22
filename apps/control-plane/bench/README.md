@@ -119,3 +119,23 @@ and remove the disposable services after the test.
 A passing component probe establishes only that boundary. It cannot establish
 the rate of a combined control plane, a real VMM, managed failover or the
 minimum hardware for production.
+
+### Multi-host Runner load
+
+Run `make cp-load-build` first. On each test host choose two writable directories
+on dedicated local disks. The following command runs one host's share of the
+million-item test. Set `START` to the same future Unix second on each host.
+Use synchronized clocks. For three hosts use 14, 13 and 13 processes. For two
+hosts use 20 each. For a single host omit `--start $START` and use 40 processes.
+
+```sh
+make -s cp-runner-load CP_RUNNER_ARGS="--processes 14 --start $START /mnt/disk0 /mnt/disk1"
+```
+
+The launcher alternates disks and gives each process two Tokio workers,
+25,000 items, 10 items per RPC, 32 outstanding batches and a 59-second
+offering interval. Each process starts its 60-second timer after initialization.
+The JSON records launch timestamps, exit codes and individual reports. Check
+the launch spread across hosts. Require all hosts to pass and the sum of
+`on_time_items` to reach one million. Each process owns a separate SQLite
+database and capacity receiver, with no cross-host dispatch or real VM startup.
