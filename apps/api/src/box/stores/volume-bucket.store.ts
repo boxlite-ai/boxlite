@@ -74,7 +74,8 @@ export function createVolumeBucketStore(configService: TypedConfigService): Volu
     if (!location) {
       throw new Error('GCS_LOCATION must be set when VOLUME_STORAGE_BACKEND is "gcs"')
     }
-    return new GcsVolumeBucketStore(location, configService.get('gcs.projectId')?.trim() || undefined)
+    const projectId = configService.get('gcs.projectId')?.trim() || undefined
+    return new GcsVolumeBucketStore(location, projectId, configService.get('volume.emulator'))
   }
 
   if (!isVolumeStorageConfigured(configService)) {
@@ -159,15 +160,25 @@ class GcsVolumeBucketStore implements VolumeBucketStore {
   constructor(
     private readonly location: string,
     projectId?: string,
+    private readonly emulator?: string,
   ) {
+    if (emulator && !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(emulator)) {
+      throw new Error('BOXLITE_E2E_VOLUME_GCS must be a loopback endpoint')
+    }
     // No credentials are passed: the client resolves Application Default
     // Credentials — the attached service account on GCE/GKE/Cloud Run, or
     // `gcloud auth application-default login` locally. Service-account key
     // files are deliberately not supported.
-    this.storage = new Storage(projectId ? { projectId } : {})
+    this.storage = new Storage({ projectId, apiEndpoint: emulator })
+    // The SDK gives the checkpoint STORAGE_EMULATOR_HOST precedence over apiEndpoint.
+    if (emulator) this.storage.baseUrl = `${emulator}/storage/v1`
   }
 
   async probe(): Promise<void> {
+    if (this.emulator) {
+      await this.storage.getBuckets({ maxResults: 1, autoPaginate: false })
+      return
+    }
     // Minting a token is what actually exercises the credential chain — the
     // metadata server on GCE, or the ADC file locally. getProjectId() cannot
     // serve here: with projectId configured it returns the cached option

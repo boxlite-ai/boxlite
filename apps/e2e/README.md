@@ -269,7 +269,23 @@ a newly available Podman socket never changes the selected engine automatically.
 
 The launcher script tests keep real `/proc` process checks Linux-only and mock process discovery in platform-independent lifecycle tests. Each simulated shim signals readiness before startup cleanup inspects its Linux process identity. Runtime process tests resolve `sleep` through `PATH`, preserving its executable name for multicall coreutils on NixOS; neither `/bin/sleep` nor a renamed sleep applet is required.
 
-Nix is optional: install the same tools with the distro and run the same commands. Host prerequisites remain Docker with Compose v2, `/dev/kvm`, and (for volumes) `/dev/fuse`, `mount-s3` and `user_allow_other` in `/etc/fuse.conf`. The devshell includes `docker-compose`; Ubuntu can use `docker-compose-v2`. On hosts whose default primary group is not GID 1000, such as NixOS `isNormalUser = true` accounts that use `users` (GID 100), run volume E2E tests with primary GID 1000 so unprivileged libkrun virtio-fs permits guest writes. The bootstrap instructions below are the legacy Ubuntu system-service path and are no longer used by `make test:e2e:setup`.
+Nix is optional. You can install the same tools with the distro and run the same commands.
+The host needs Docker with Compose v2 and `/dev/kvm`. Volume tests also need
+`/dev/fuse`, `fusermount3` and `gcsfuse` (tested with 3.8.4).
+The devshell includes `docker-compose`. Ubuntu can use `docker-compose-v2`.
+Run volume tests with primary GID 1000 so unprivileged libkrun virtio-fs permits guest writes.
+The bootstrap instructions below cover the legacy Ubuntu service setup.
+
+Local `object_storage` cases use `VOLUME_STORAGE_BACKEND=gcs`. The API creates
+buckets and the Runner mounts them with `gcsfuse` as the current user.
+In development, `BOXLITE_E2E_VOLUME_GCS` directs both clients to the loopback
+`volume-gcs` emulator on port 34445 without Google credentials. Its memory
+backend keeps directory markers across Box restarts and clears data when
+the emulator stops. Checkpoint archives use the separate disk-backed service on port 34444.
+
+```bash
+make test:e2e E2E_ARGS="cases/test_volumes.py -k 'object_storage and not filestore'"
+```
 
 ## Prereqs
 
@@ -488,7 +504,7 @@ make test:e2e:down
 ```
 
 `-k filestore` selects five lifecycle cases and twenty volume cases, including
-eleven shared with object storage. The mixed-backend case needs the local S3
+eleven shared with object storage. The mixed-backend case needs the local GCS
 service too. Tests verify binary content and numeric ownership across Boxes,
 isolation of same-named files on distinct mounts, read-only mount flags,
 symlink rejection, stopped Box references, and retry after a second mount fails.

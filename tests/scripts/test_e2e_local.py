@@ -336,8 +336,17 @@ class LocalE2ETest(unittest.TestCase):
 
     def test_compose_declares_all_dependency_services(self):
         compose = (local.E2E / "compose.yaml").read_text()
-        for service in ("postgres", "redis", "registry", "rauthy", "rustfs", "gcs"):
+        for service in ("postgres", "redis", "registry", "rauthy", "rustfs", "gcs", "volume-gcs"):
             self.assertIn(f"  {service}:", compose)
+
+    def test_volume_storage_uses_a_separate_local_gcs_endpoint(self):
+        env = local.base_env()
+        self.assertEqual(env["VOLUME_STORAGE_BACKEND"], "gcs")
+        self.assertEqual(env["GCS_PROJECT_ID"], local.PROJECT)
+        self.assertEqual(env["GCS_LOCATION"], "us-central1")
+        self.assertEqual(env["BOXLITE_E2E_VOLUME_GCS"], "http://127.0.0.1:34445")
+        self.assertEqual(env["STORAGE_EMULATOR_HOST"], "http://127.0.0.1:34444")
+        self.assertEqual(env["CLOUD_APP_SOURCE_BACKEND"], "s3")
 
     def test_environment_has_persistent_unpredictable_credentials_and_loopback_binding(self):
         env = local.base_env()
@@ -554,13 +563,13 @@ class LocalE2ETest(unittest.TestCase):
 
     def test_owned_volume_mounts_are_this_instances_tools_only(self):
         environ = {
-            "10": {b"BOXLITE_HOME_DIR": self.HOME},
-            "11": {b"BOXLITE_HOME_DIR": b"/tmp/ble2e-1000-other/r"},
-            "12": {},
+            "10": {b"HOME": self.HOME, b"GCSFUSE_IN_BACKGROUND_MODE": b"true"},
+            "11": {b"HOME": b"/tmp/ble2e-1000-other/r", b"GCSFUSE_IN_BACKGROUND_MODE": b"true"},
+            "12": {b"HOME": self.HOME},
         }
         argv = {
-            "10": ["mount-s3", "bucket", self.VOLUME],
-            "11": ["mount-s3", "bucket", self.OTHER],
+            "10": ["gcsfuse", "bucket", self.VOLUME],
+            "11": ["gcsfuse", "bucket", self.OTHER],
             "12": ["mount-s3", "bucket", self.OTHER],
         }
 
@@ -575,6 +584,13 @@ class LocalE2ETest(unittest.TestCase):
             pids=["10", "11", "12", "self", "acpi"],
         )
 
+        self.assertEqual(owned, {self.VOLUME: 10})
+
+    def test_owned_volume_mounts_recognizes_tools_that_keep_the_runner_environment(self):
+        owned = local.owned_volume_mounts(
+            {self.VOLUME}, environ=lambda _: {b"BOXLITE_HOME_DIR": self.HOME},
+            argv=lambda _: ["mount-s3", "bucket", self.VOLUME], home=self.HOME, pids=["10"],
+        )
         self.assertEqual(owned, {self.VOLUME: 10})
 
     def test_unmount_volumes_stops_this_instances_tools_and_skips_live_ones(self):

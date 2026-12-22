@@ -9,6 +9,7 @@ import { createVolumeBucketStore, VolumeBucketNotEmptyError } from './volume-buc
 
 const mockCreateBucket = jest.fn()
 const mockGetAccessToken = jest.fn()
+const mockGetBuckets = jest.fn()
 const mockSetLabels = jest.fn()
 const mockDeleteFiles = jest.fn()
 const mockDeleteBucket = jest.fn()
@@ -23,6 +24,7 @@ jest.mock('@google-cloud/storage', () => ({
   Storage: jest.fn().mockImplementation(() => ({
     createBucket: mockCreateBucket,
     authClient: { getAccessToken: mockGetAccessToken },
+    getBuckets: mockGetBuckets,
     bucket: jest.fn(() => ({
       setLabels: mockSetLabels,
       deleteFiles: mockDeleteFiles,
@@ -147,6 +149,21 @@ describe('GCS volume bucket store', () => {
   it('passes once a token can be minted, without needing a storage grant', async () => {
     await expect(buildStore(gcsConfig).probe()).resolves.toBeUndefined()
     expect(mockGetAccessToken).toHaveBeenCalled()
+  })
+
+  it('rejects remote volume emulator endpoints', () => {
+    expect(() => buildStore({ ...gcsConfig, 'volume.emulator': 'http://example.com:34445' })).toThrow('loopback')
+  })
+
+  it('probes the local volume emulator independently of the checkpoint endpoint and ADC', async () => {
+    const endpoint = 'http://127.0.0.1:34445'
+    const store = buildStore({ ...gcsConfig, 'volume.emulator': endpoint })
+    expect(Storage).toHaveBeenCalledWith({ apiEndpoint: endpoint })
+    expect((Storage as unknown as jest.Mock).mock.results[0].value.baseUrl).toBe(endpoint + '/storage/v1')
+    mockGetBuckets.mockRejectedValueOnce(new Error('unreachable'))
+    await expect(store.probe()).rejects.toThrow('unreachable')
+    await expect(store.probe()).resolves.toBeUndefined()
+    expect(mockGetAccessToken).not.toHaveBeenCalled()
   })
 
   // Soft delete is the one that has to be asked for: GCS applies a seven-day

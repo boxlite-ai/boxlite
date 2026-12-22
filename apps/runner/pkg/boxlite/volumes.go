@@ -32,6 +32,7 @@ const filestoreMountPrefix = "boxlite-filestore-"
 const volumeMountRecordDir = ".boxlite-volume-mounts"
 
 var filestoreInstanceNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+var volumeEmulatorPattern = regexp.MustCompile(`^http://127\.0\.0\.1:\d{1,5}$`)
 
 // How long a mount command may run before it is killed. The request context
 // cannot serve as this bound: Create is handed an undeadlined gin request
@@ -1267,11 +1268,20 @@ type mountSpec struct {
 	bin  string
 	args []string
 	env  []string
+
+	direct bool
 }
 
 func (c *Client) getMountCmd(ctx context.Context, volume string, path string) *exec.Cmd {
 	if c.volumeBackend == volumeBackendGCS {
-		return c.wrapMountCmd(ctx, gcsfuseMountSpec(volume, path))
+		var endpoint string
+		if os.Getenv("ENVIRONMENT") == "development" {
+			endpoint = os.Getenv("BOXLITE_E2E_VOLUME_GCS")
+			if endpoint != "" && !volumeEmulatorPattern.MatchString(endpoint) {
+				return &exec.Cmd{Err: errors.New("BOXLITE_E2E_VOLUME_GCS must be a loopback endpoint")}
+			}
+		}
+		return c.wrapMountCmd(ctx, gcsfuseMountSpec(volume, path, endpoint))
 	}
 	return c.wrapMountCmd(ctx, c.mountS3Spec(volume, path))
 }
@@ -1313,24 +1323,26 @@ func (c *Client) mountS3Spec(bucket string, path string) mountSpec {
 //     staleness window it does not have today. Raising this is the first knob to
 //     reach for once GCS request volume is measured.
 //
-// The spec contributes no credential environment of its own; gcsfuse resolves
-// Application Default Credentials, which on GCE is the attached instance
-// service account. The runner's own environment is still passed through, which
-// is what lets a GOOGLE_APPLICATION_CREDENTIALS path work off-GCE.
-// Keeping a secret off the argv is not what the empty spec buys — wrapMountCmd
-// does that for both backends now — so this is simply a backend with no
-// credential of its own to carry.
-func gcsfuseMountSpec(bucket string, path string) mountSpec {
+// Cloud mounts use Application Default Credentials from the runner environment.
+func gcsfuseMountSpec(bucket, path, endpoint string) mountSpec {
+	options := []string{"-o", "allow_other"}
+	var env []string
+	if endpoint != "" {
+		// The daemon keeps HOME but drops BOXLITE_HOME_DIR. Teardown needs the stack identity.
+		env = []string{"HOME=" + os.Getenv("BOXLITE_HOME_DIR")}
+		options = []string{"--custom-endpoint", endpoint + "/storage/v1/", "--anonymous-access", "--enable-hns=false"}
+	}
 	return mountSpec{
-		bin: "gcsfuse",
-		args: []string{
-			"-o", "allow_other",
+		bin:    "gcsfuse",
+		env:    env,
+		direct: endpoint != "",
+		args: append(options,
 			"--file-mode", volumeFileMode,
 			"--dir-mode", volumeDirMode,
 			"--implicit-dirs",
 			"--metadata-cache-ttl-secs", "0",
 			bucket, path,
-		},
+		),
 	}
 }
 
@@ -1349,7 +1361,7 @@ func gcsfuseMountSpec(bucket string, path string) mountSpec {
 func (c *Client) wrapMountCmd(ctx context.Context, spec mountSpec) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, spec.bin, spec.args...)
 
-	if _, err := os.Stat("/run/systemd/system"); err == nil {
+	if _, err := os.Stat("/run/systemd/system"); err == nil && !spec.direct {
 		sdArgs := []string{"--scope", "--", spec.bin}
 		sdArgs = append(sdArgs, spec.args...)
 		cmd = exec.CommandContext(ctx, "systemd-run", sdArgs...)
