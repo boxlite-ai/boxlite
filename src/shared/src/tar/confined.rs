@@ -83,9 +83,10 @@ impl<'a> Guest<'a> {
     /// Start at the nearest existing directory. Resolve each new prefix
     /// from the same base so symlinks retain their root and parent semantics.
     fn directory(&self, mut path: &Path, create: bool) -> io::Result<File> {
+        let open = |path: &Path| self.open(path, OFlag::O_DIRECTORY);
         let mut missing = Vec::new();
         let mut dir = loop {
-            match self.open(path, OFlag::O_DIRECTORY) {
+            match open(path) {
                 Ok(dir) => break dir,
                 Err(err) if create && err.kind() == io::ErrorKind::NotFound => {
                     let (parent, leaf) = split(path)?;
@@ -97,17 +98,21 @@ impl<'a> Guest<'a> {
         };
         for (path, leaf) in missing.into_iter().rev() {
             self.mkdir(&dir, leaf)?;
-            dir = self.open(path, OFlag::O_DIRECTORY)?;
+            dir = open(path)?;
         }
         Ok(dir)
+    }
+
+    fn open_parent<'p>(&self, path: &'p Path, create: bool) -> io::Result<(File, &'p Path)> {
+        let (parent, leaf) = split(path)?;
+        Ok((self.directory(parent, create)?, leaf))
     }
 
     fn hard_link(&self, source: &Path, parent: &File, leaf: &Path) -> io::Result<()> {
         // Validate the target as well as its parent. linkat links the leaf
         // itself and preserves ownership of the existing inode.
         self.open(source, OFlag::empty())?;
-        let (dir, name) = split(source)?;
-        let dir = self.directory(dir, false)?;
+        let (dir, name) = self.open_parent(source, false)?;
         linkat(
             Some(dir.as_raw_fd()),
             name,
@@ -122,17 +127,12 @@ impl<'a> Guest<'a> {
         let dir = if name.as_os_str().is_empty() {
             &self.base
         } else {
-            let (path, leaf) = split(name)?;
-            let parent = self.directory(path, true)?;
-            let conflict = match self.mkdir(&parent, leaf) {
-                Ok(()) => None,
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Some(err),
-                Err(err) => return Err(err),
-            };
-            let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
-            &self
-                .open(name, flags)
-                .map_err(|err| conflict.unwrap_or(err))?
+            let (parent, leaf) = self.open_parent(name, true)?;
+            let open = || self.open(name, OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW);
+            &match self.mkdir(&parent, leaf) {
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => open().map_err(|_| err),
+                created => created.and_then(|()| open()),
+            }?
         };
         if let Ok(mode) = header.mode() {
             std::fs::set_permissions(fd_path(dir), Permissions::from_mode(mode & 0o777))?;
@@ -168,8 +168,8 @@ impl Extraction for Guest<'_> {
     }
 
     fn create_dir(&self, name: &Path) -> io::Result<()> {
-        let (dir, leaf) = split(name)?;
-        self.mkdir(&self.directory(dir, false)?, leaf)
+        let (parent, leaf) = self.open_parent(name, false)?;
+        self.mkdir(&parent, leaf)
     }
 
     fn unpack<R: Read>(&self, entry: &mut tar::Entry<'_, R>, landed: &Landed) -> io::Result<()> {
@@ -177,8 +177,7 @@ impl Extraction for Guest<'_> {
         if entry_is_directory(entry) {
             return self.unpack_dir(name, entry.header());
         }
-        let (dir, leaf) = split(name)?;
-        let parent = self.directory(dir, true)?;
+        let (parent, leaf) = self.open_parent(name, true)?;
         if entry.header().entry_type().is_hard_link() {
             let source = landed
                 .link

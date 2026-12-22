@@ -532,6 +532,40 @@ impl Landing {
         Ok(Shape::File(name))
     }
 
+    /// Ready the host destination for what the first entry decided.
+    fn prepare(&self, opts: &UnpackContext) -> BoxliteResult<()> {
+        let dest = &self.dest;
+        if self.lands_a_file() {
+            if let Some(parent) = dest
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty() && !parent.exists())
+            {
+                if !opts.mkdir_parents {
+                    return Err(BoxliteError::Storage(format!(
+                        "parent directory of {} does not exist",
+                        dest.display()
+                    )));
+                }
+                create_parents(parent).map_err(copy_unpack_error)?;
+            }
+        } else if !self.dest_exists {
+            if !opts.mkdir_parents {
+                return Err(BoxliteError::Storage(format!(
+                    "destination {} does not exist",
+                    dest.display()
+                )));
+            }
+            create_parents(dest).map_err(copy_unpack_error)?;
+        }
+        if self.dest_exists && !self.dest_is_dir && !opts.overwrite {
+            return Err(BoxliteError::AlreadyExists(format!(
+                "destination {} exists and overwrite=false",
+                dest.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Where `entry` lands, or `None` for what extraction skips: records about
     /// other entries, which `Entry::unpack` skips too, and names that are
     /// empty or climb out with `..`.
@@ -647,6 +681,36 @@ fn entry_is_directory<R: Read>(entry: &tar::Entry<'_, R>) -> bool {
             && entry.path_bytes().ends_with(b"/"))
 }
 
+/// Unpack `entry` where `landed` says, after the checks
+/// `Entry::unpack_in` makes (`tar-0.4.45/src/entry.rs`). `unpack_in` takes
+/// the place from the entry's own name, so it cannot land an entry anywhere
+/// else; `Entry::unpack` writes the entry as `unpack_in` would.
+fn unpack_at<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    dest: &Path,
+    landed: &Landed,
+) -> io::Result<()> {
+    if landed.name.as_os_str().is_empty() {
+        return entry.unpack(dest).map(drop);
+    }
+    let path = dest.join(&landed.name);
+    let parent = path.parent().unwrap_or(dest);
+    create_dirs_inside(dest, parent)?;
+    let base = inside(dest, parent)?;
+    match &landed.link {
+        // `Entry::unpack` would resolve the target from the working directory.
+        Some(target) => {
+            let target = base.join(target);
+            inside(&base, &target)?;
+            std::fs::hard_link(&target, &path).map_err(|e| {
+                let context = format!("hard linking {} to {}", target.display(), path.display());
+                io::Error::new(e.kind(), format!("{e} when {context}"))
+            })
+        }
+        None => entry.unpack(&path).map(drop),
+    }
+}
+
 struct Host<'a>(&'a Path);
 
 impl Extraction for Host<'_> {
@@ -668,64 +732,11 @@ impl Extraction for Host<'_> {
     }
 
     fn prepare(&mut self, landing: &Landing, opts: &UnpackContext) -> BoxliteResult<()> {
-        let dest = self.0;
-        if landing.lands_a_file() {
-            if let Some(parent) = dest
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty() && !parent.exists())
-            {
-                if !opts.mkdir_parents {
-                    return Err(BoxliteError::Storage(format!(
-                        "parent directory of {} does not exist",
-                        dest.display()
-                    )));
-                }
-                create_parents(parent).map_err(copy_unpack_error)?;
-            }
-        } else if !landing.dest_exists {
-            if !opts.mkdir_parents {
-                return Err(BoxliteError::Storage(format!(
-                    "destination {} does not exist",
-                    dest.display()
-                )));
-            }
-            create_parents(dest).map_err(copy_unpack_error)?;
-        }
-        if landing.dest_exists && !landing.dest_is_dir && !opts.overwrite {
-            return Err(BoxliteError::AlreadyExists(format!(
-                "destination {} exists and overwrite=false",
-                dest.display()
-            )));
-        }
-        Ok(())
+        landing.prepare(opts)
     }
 
-    /// Unpack `entry` where `landed` says, after the checks
-    /// `Entry::unpack_in` makes (`tar-0.4.45/src/entry.rs`). `unpack_in` takes
-    /// the place from the entry's own name, so it cannot land an entry anywhere
-    /// else; `Entry::unpack` writes the entry as `unpack_in` would.
     fn unpack<R: Read>(&self, entry: &mut tar::Entry<'_, R>, landed: &Landed) -> io::Result<()> {
-        let dest = self.0;
-        if landed.name.as_os_str().is_empty() {
-            return entry.unpack(dest).map(drop);
-        }
-        let path = dest.join(&landed.name);
-        let parent = path.parent().unwrap_or(dest);
-        create_dirs_inside(dest, parent)?;
-        let base = inside(dest, parent)?;
-        match &landed.link {
-            // `Entry::unpack` would resolve the target from the working directory.
-            Some(target) => {
-                let target = base.join(target);
-                inside(&base, &target)?;
-                std::fs::hard_link(&target, &path).map_err(|e| {
-                    let context =
-                        format!("hard linking {} to {}", target.display(), path.display());
-                    io::Error::new(e.kind(), format!("{e} when {context}"))
-                })
-            }
-            None => entry.unpack(&path).map(drop),
-        }
+        unpack_at(entry, self.0, landed)
     }
 }
 
