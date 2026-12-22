@@ -378,7 +378,7 @@ The Action depends on three things outside its code:
 - **The link Form** in `bootstrap/auth0/account-link-form.json` includes a Password field and two custom fields from `bootstrap/auth0/account-link-form/`.
   The Action enforces the password requirement so the Form allows Continue.
   - `account` displays the read-only address and hides the password field in code mode.
-    `bootstrap/account-link-form.ts` resolves the login font and [36 px flat lockup](../auth0/branding/README.md#runtime-contract) on the stage dashboard origin.
+    `bootstrap/account-link-form.ts` resolves the fallback font and [36 px flat lockup](../auth0/branding/README.md#runtime-contract) on the stage dashboard origin.
     Unknown tenants keep Auth0's defaults.
   - `cancel` appears under Continue and answers `cancel` on click, reload or a previously stored render id.
     It calls `context.form.goForward()` to collect that answer. A Jump button would skip collection.
@@ -467,7 +467,84 @@ and identity-provider verification/reset messages independently.
 An invitation email links to `<DASHBOARD_URL>/dashboard/user/invitations?id=<invitation>`, so set
 `DASHBOARD_URL` to the console's origin, not to a path under it.
 
+## Release branding
+
+During a product release, each opted-in environment updates its Auth0 pages
+after the approved API deployment serves the Console. The workflow reads the
+palette, theme and Form CSS at the verified release commit. The deployment
+workflow supplies the code and [tenant catalog](../auth0/targets.json).
+
+```text
+Release commit → Console colors + theme + Form CSS
+                                       ↓
+Approved API deploy → verify assets → compare → update Auth0 → read back
+```
+
+Publishing a tag, previewing, deploying the Runner alone or running a standalone
+deployment leaves Auth0 unchanged.
+
+### Enable one environment
+
+Start with dev. Keep prod disabled until you have checked the hosted pages.
+
+1. Check that the tenant has the `boxlite-console` default theme and both Forms
+   named below. Save the current theme and both Form styles for recovery.
+   The sync accepts empty CSS or CSS bearing an intact BoxLite digest.
+2. Create a dedicated machine-to-machine client in that tenant. Grant the Auth0
+   Management API scopes `read:branding`, `update:branding`, `read:forms` and
+   `update:forms`. Keep credentials separate for each GitHub Environment.
+3. Set the following values on the matching GitHub Environment. Keep the
+   secret at environment scope. Leave the switch off until setup is complete.
+
+| Setting | Kind | Value |
+| --- | --- | --- |
+| `AUTH0_BRANDING_CLIENT_ID` | Variable | Dedicated client ID |
+| `AUTH0_BRANDING_CLIENT_SECRET` | Secret | Dedicated client secret |
+| `AUTH0_VERIFICATION_FORM_ID` | Variable | ID of `BoxLite email verification` |
+| `AUTH0_LINK_FORM_ID` | Variable | ID of `BoxLite account link` |
+| `AUTH0_BRANDING_ENABLED` | Variable | `true` to sync, otherwise the release logs a warning and skips |
+
+The sync checks the live issuer, dashboard origin and [public assets](../auth0/branding/README.md#runtime-contract).
+It validates all three resources before writing. It updates only changed theme
+settings and Form `style.css`, leaving prompt text, tenant settings, Actions
+and Form definitions to their existing procedures.
+
+### Verify and recover
+
+For a read-only preview, use a trusted checkout at the deployed commit with
+the client credentials and Form IDs in the environment. From `apps/infra`, run
+
+```bash
+STAGE=dev node --import tsx auth0/release-branding.ts
+```
+
+This reads committed files at `HEAD`. Expect `Would update` for differences
+and `Verified ... unchanged` after a successful sync.
+
+Open a fresh browser session on dev. Check sign-in, signup, reset, MFA, email verification and both
+account-link modes. Check keyboard focus, errors, resend and cancel on a
+narrow screen before enabling prod.
+
+The three writes are sequential. A failure stops the deployment job and
+leaves successful writes in place. Inspect a preview for the affected stage,
+correct the cause and retry that release.
+
+For a reviewed manual recovery, append `--apply` to the preview command, then preview again. Match the stage
+and credentials to the deployment.
+
+Before retrying full publication of a version that predates `branding/forms.css`,
+disable the switch for that deployment. The sync needs all three data files.
+
+For rollback, restore the stage's last known good visuals while the referenced
+assets are still served. Preview and apply from that commit, or restore the
+saved theme and Form styles if the release predates this command. Check the
+[asset rollback steps](../auth0/branding/README.md#dashboard-rollback) before
+rolling back the dashboard image.
+
 ## Universal Login branding
+
+Use this separate manual procedure to provision the theme or update the
+tenant image and prompt copy. It does not update the two Form styles.
 
 Deploy the dashboard assets first, then preview the reviewed stage target:
 

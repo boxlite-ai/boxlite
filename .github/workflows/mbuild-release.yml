@@ -777,6 +777,7 @@ jobs:
       apply: true
       confirm: true
     secrets:
+      AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
       BOXLITE_DEV_API_KEY: ${{ secrets.BOXLITE_DEV_API_KEY }}
       BOXLITE_DEV_P2_API_KEY: ${{ secrets.BOXLITE_DEV_P2_API_KEY }}
@@ -1312,6 +1313,7 @@ jobs:
       apply: true
       confirm: true
     secrets:
+      AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
 
   report:

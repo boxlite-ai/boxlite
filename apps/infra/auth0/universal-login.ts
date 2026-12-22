@@ -2,6 +2,7 @@
 // Copyright (c) 2026 BoxLite AI
 
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -11,6 +12,7 @@ const DEFAULT_READBACK_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_ASSET_BYTES = 5 * 1024 * 1024
 const STAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/
 const PROMPT_PART_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+export const ACCOUNT_LINK_LOGO = '/auth0/boxlite-link-9100f302.png'
 
 type JsonPrimitive = string | number | boolean | null
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject
@@ -250,10 +252,48 @@ function requireRelativeAsset(name: string, value: JsonValue | undefined, stackO
   return url.href
 }
 
-export function prepareTheme(raw: JsonObject, target: BrandingTarget) {
+// The Console declares its dark palette as HSL channels or six-digit hex.
+// Auth0 needs concrete hex colors before the browser sees a prompt.
+function consoleColors(css: string) {
+  const tokens = new Map<string, string>()
+  for (const [, block] of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/(?:^|\s)\.dark\s*\{([^{}]*)\}/g)) {
+    for (const [, key, value] of block.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) tokens.set(key, value.trim())
+  }
+  return (key: JsonValue) => {
+    if (typeof key !== 'string' || !key.startsWith('--')) return key
+    const value = tokens.get(key) ?? ''
+    if (/^#[\da-f]{6}$/i.test(value)) return value.toUpperCase()
+    const hsl = /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)%\s+(\d+(?:\.\d+)?)%$/.exec(value)
+    if (!hsl) throw new Error(`missing or unsupported dark Console color ${key}`)
+    const [hue, saturation, lightness] = hsl.slice(1).map(Number)
+    if (hue > 360 || saturation > 100 || lightness > 100) throw new Error(`invalid Console HSL color ${key}`)
+    // CSS Color 4, HSL to sRGB. Offsets select the red, green and blue channels.
+    const light = lightness / 100
+    const amplitude = (saturation / 100) * Math.min(light, 1 - light)
+    const channel = (offset: number) => {
+      const k = (offset + hue / 30) % 12
+      const intensity = light - amplitude * Math.max(-1, Math.min(k - 3, 9 - k, 1))
+      return Math.round(255 * intensity)
+        .toString(16)
+        .padStart(2, '0')
+    }
+    return `#${channel(0)}${channel(8)}${channel(4)}`.toUpperCase()
+  }
+}
+
+export function prepareTheme(
+  raw: JsonObject,
+  target: BrandingTarget,
+  css = readFileSync(join(import.meta.dirname, '../../dashboard/src/index.css'), 'utf8'),
+) {
   const theme = withoutComments(raw) as JsonObject
   if (!isObject(theme.colors) || !isObject(theme.fonts) || !isObject(theme.widget)) {
     throw new Error('branding/theme.json needs colors, fonts, and widget objects')
+  }
+  const resolveColor = consoleColors(css)
+  for (const key of Object.keys(theme.colors)) theme.colors[key] = resolveColor(theme.colors[key])
+  if (isObject(theme.page_background)) {
+    theme.page_background.background_color = resolveColor(theme.page_background.background_color)
   }
   const fonts = theme.fonts
   const widget = theme.widget
@@ -311,6 +351,7 @@ export class FileBrandingSource implements BrandingSource {
     const sourceParts = [
       `targets.json:${targetsContents}`,
       `branding/theme.json:${themeContents}`,
+      canonicalJson(theme),
       `branding/tenant.json:${tenantContents}`,
     ]
     const prompts: PromptText[] = []
@@ -353,7 +394,8 @@ async function readBoundedBody(response: Response, url: string, maxBytes: number
     await response.body?.cancel()
     throw new Error(`the Universal Login asset ${url} exceeds the ${maxBytes}-byte download limit`)
   }
-  if (!response.body) return 0
+  if (!response.body) throw new Error(`the Universal Login asset ${url} returned an empty body`)
+  const hash = createHash('sha256')
   const reader = response.body.getReader()
   let length = 0
   try {
@@ -361,6 +403,7 @@ async function readBoundedBody(response: Response, url: string, maxBytes: number
       const { done, value } = await reader.read()
       if (done) break
       length += value.byteLength
+      hash.update(value)
       if (length > maxBytes) {
         await reader.cancel()
         throw new Error(`the Universal Login asset ${url} exceeds the ${maxBytes}-byte download limit`)
@@ -369,7 +412,9 @@ async function readBoundedBody(response: Response, url: string, maxBytes: number
   } finally {
     reader.releaseLock()
   }
-  return length
+  if (!length) throw new Error(`the Universal Login asset ${url} returned an empty body`)
+  const prefix = /-([a-f0-9]{8})\.(?:woff2|png)$/.exec(url)?.[1]
+  if (prefix && !hash.digest('hex').startsWith(prefix)) throw new Error(`asset digest mismatch for ${url}`)
 }
 
 const ASSET_CONTENT_TYPES: Record<string, string> = { '.png': 'image/png', '.woff2': 'font/woff2' }
@@ -480,12 +525,11 @@ export class HttpBrandingVerifier implements BrandingVerifier {
       await response.body?.cancel()
       throw cause
     }
-    const bodyLength = await readBoundedBody(response, url, this.maxAssetBytes)
-    if (bodyLength === 0) throw new Error(`the Universal Login asset ${url} returned an empty body`)
+    await readBoundedBody(response, url, this.maxAssetBytes)
   }
 }
 
-function projectManaged(remote: JsonObject, desired: JsonObject): JsonObject {
+export function projectManaged(remote: JsonObject, desired: JsonObject): JsonObject {
   return Object.fromEntries(
     Object.entries(desired).map(([key, desiredValue]) => {
       const remoteValue = remote[key]

@@ -1634,6 +1634,48 @@ test('release deployment consumes one published version for both components', ()
   )
 })
 
+test('only opted-in product API releases sync Auth0 after deployment and before dev acceptance', () => {
+  const steps: any[] = load(readFileSync(join(REPO_ROOT, '.github/workflows/mdeploy-all.yml'), 'utf8')).jobs.plan.steps
+  const [deploy, gate, checkout, sync, applied] = steps.slice(
+    steps.findIndex((step) => step.uses === './.github/actions/mdeploy'),
+  )
+  assert.equal(deploy.if, "needs.resolve.outputs.version != ''")
+  assert.equal(applied.id, 'applied')
+  const eligible = (inputs = {}, ref = 'refs/heads/main', outcome = 'success') =>
+    Boolean(
+      workflowExpression(gate.if, {
+        inputs: { apply: true, components: 'api+runner', release_sha: 'abc', ...inputs },
+        github: { ref },
+        needs: { resolve: { outputs: { sha: 'abc' } } },
+        steps: { [deploy.id]: { outcome } },
+      }),
+    )
+  assert.ok(eligible() && eligible({ components: 'api' }))
+  for (const inputs of [{ apply: false }, { components: 'runner' }, { release_sha: '' }, { release_sha: 'other' }]) {
+    assert.equal(eligible(inputs), false, JSON.stringify(inputs))
+  }
+  assert.equal(eligible({}, 'refs/heads/topic'), false)
+  for (const outcome of ['skipped', 'failure']) assert.equal(eligible({}, undefined, outcome), false)
+  assert.equal(gate.env.ENABLED, "${{ vars.AUTH0_BRANDING_ENABLED == 'true' }}")
+  assert.match(gate.run, /if \[\[ "\$ENABLED" != true \]\]; then\s+echo "::warning::/)
+  assert.equal(checkout.if, `steps.${gate.id}.outputs.enabled == 'true'`)
+  assert.equal(checkout.with.path, 'branding-source')
+  assert.equal(checkout.with.ref, '${{ needs.resolve.outputs.sha }}')
+  assert.equal(checkout.with['persist-credentials'], false)
+  assert.equal(sync.if, `steps.${checkout.id}.outcome == 'success'`)
+  assert.equal(sync['working-directory'], 'candidate-source/apps/infra')
+  assert.equal(sync.run, 'node --import tsx auth0/release-branding.ts --apply')
+  assert.equal(sync.env.AUTH0_BRANDING_CLIENT_SECRET, '${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}')
+  assert.deepEqual(
+    steps.filter((step) => step.env?.AUTH0_BRANDING_CLIENT_SECRET),
+    [sync],
+  )
+  const callers = load(readFileSync(join(REPO_ROOT, '.github/workflows/mbuild-release.yml'), 'utf8')).jobs
+  for (const job of [callers.dev, callers.prod]) {
+    assert.equal(job.secrets.AUTH0_BRANDING_CLIENT_SECRET, sync.env.AUTH0_BRANDING_CLIENT_SECRET)
+  }
+})
+
 test('the deployment workflows cap the token they hand their jobs', () => {
   // CodeQL actions/missing-workflow-permissions: without a top-level block a job inherits the
   // repository default, which can be write. Scoped to the workflows this change owns — ten

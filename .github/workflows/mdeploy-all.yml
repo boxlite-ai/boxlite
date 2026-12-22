@@ -28,6 +28,7 @@ on:
       apply: { required: true, type: boolean }
       confirm: { required: true, type: boolean }
     secrets:
+      AUTH0_BRANDING_CLIENT_SECRET: { required: false }
       SLACK_WEBHOOK_URL: { required: false }
       SLACK_DEV_DEPLOYMENT_WEBHOOK_URL: { required: false }
       BOXLITE_DEV_API_KEY: { required: false }
@@ -813,6 +814,7 @@ jobs:
           sha: ${{ needs.resolve.outputs.sha }}
 
       - name: Deploy the released version
+        id: released
         if: needs.resolve.outputs.version != ''
         uses: ./.github/actions/mdeploy
         with:
@@ -834,6 +836,45 @@ jobs:
           api-route: ${{ steps.plan.outputs.api }}
           apply: ${{ inputs.apply }}
           confirm: ${{ inputs.confirm }}
+
+      - name: Check Auth0 branding opt-in
+        id: branding
+        if: >-
+          steps.released.outcome == 'success' && inputs.apply && github.ref == 'refs/heads/main' &&
+          inputs.release_sha && inputs.release_sha == needs.resolve.outputs.sha &&
+          (inputs.components == 'api' || inputs.components == 'api+runner')
+        env:
+          ENABLED: ${{ vars.AUTH0_BRANDING_ENABLED == 'true' }}
+        run: |
+          echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
+          if [[ "$ENABLED" != true ]]; then
+            echo "::warning::Skipping Auth0 branding because AUTH0_BRANDING_ENABLED is off"
+          fi
+
+      - name: Check out released branding data
+        id: branding_source
+        if: steps.branding.outputs.enabled == 'true'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: branding-source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /apps/dashboard/src/index.css
+            /apps/infra/auth0/branding/theme.json
+            /apps/infra/auth0/branding/forms.css
+
+      - name: Sync Auth0 branding
+        if: steps.branding_source.outcome == 'success'
+        working-directory: candidate-source/apps/infra
+        env:
+          STAGE: ${{ inputs.stage }}
+          AUTH0_BRANDING_CLIENT_ID: ${{ vars.AUTH0_BRANDING_CLIENT_ID }}
+          AUTH0_VERIFICATION_FORM_ID: ${{ vars.AUTH0_VERIFICATION_FORM_ID }}
+          AUTH0_LINK_FORM_ID: ${{ vars.AUTH0_LINK_FORM_ID }}
+          AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
+        run: node --import tsx auth0/release-branding.ts --apply
 
       - name: Record the approved dev apply
         id: applied

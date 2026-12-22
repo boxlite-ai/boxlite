@@ -53,6 +53,7 @@ test('ref selection pins infrastructure independently of component and workflow 
     const checkouts = job.steps.filter((item: any) => item.uses?.startsWith('actions/checkout@'))
     assert.deepEqual(checkouts.map((item: any) => [item.with.ref, item.with.path]), [
       ['${{ github.sha }}', undefined], ['${{ needs.resolve.outputs.infra_sha }}', 'candidate-source'],
+      ...(job === deployment.jobs.plan ? [['${{ needs.resolve.outputs.sha }}', 'branding-source']] : []),
     ])
   }
   for (const name of ['mbuild', 'build-staged-runner']) {

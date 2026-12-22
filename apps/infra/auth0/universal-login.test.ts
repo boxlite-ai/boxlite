@@ -410,6 +410,8 @@ test('the dashboard ships only the documented content-addressed Auth0 assets', (
     'boxlite-link-9100f302.png': '9100f3022e150b75abd0f5803cf373fd5c728d705a341c9903d918aba35ce83d',
     'github-invertocat-white-ccd84c89.svg': 'ccd84c89b1056345608fc3489357f8acc7397e49a3cdc2d418b6c8016911d47b',
     'ibm-plex-mono-400-ba204497.woff2': 'ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350',
+    'manrope-8c2def02.woff2': '8c2def024c1bf31aacf3624ae3c4d701269b4ec3dc765c04830839f0d36b2d9e',
+    'Manrope-OFL-d6a309fc.txt': 'd6a309fcfb963d329a93baf9df66fa5f3c23a4be2b5f67edf24d6cafecde12ac',
   }
   assert.deepEqual(readdirSync(root).sort(), Object.keys(expectedHashes).sort())
   for (const [fileName, expectedHash] of Object.entries(expectedHashes)) {
