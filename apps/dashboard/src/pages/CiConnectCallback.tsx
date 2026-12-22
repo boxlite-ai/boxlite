@@ -5,6 +5,7 @@ import { useApi } from '@/hooks/useApi'
 import { clearCiConnectSession, getCiConnectSession, completeCiRedirect } from '@/lib/ci-connect'
 import { useAuth } from 'react-oidc-context'
 import { saveOrganizationSession } from '@/lib/organization-session'
+import { LoadingStatus } from '@/components/LoadingStatus'
 import { AsciiButton } from '@/components/ascii'
 import { CiOrganizationRecovery } from '@/components/CiAccountPicker'
 import { CiFirstJobGuide } from '@/components/ci/CiFirstJobGuide'
@@ -68,6 +69,13 @@ export default function CiConnectCallback() {
     }
   }, [api, retry, selectOrganization])
   const result = view?.result
+  if (
+    !storageFailed &&
+    result?.id &&
+    ['selection_required', 'installation_required', 'pending'].includes(result.status)
+  ) {
+    return <Navigate replace to={'/dashboard/ci/connects?connect=' + encodeURIComponent(result.id)} />
+  }
   return (
     <main className="mx-auto flex min-h-svh w-full max-w-[560px] flex-col justify-center px-6 py-12 font-sans">
       <div className="space-y-5">
@@ -78,8 +86,11 @@ export default function CiConnectCallback() {
         >
           Back to Connects
         </Link>
-        <h1 className="font-display text-page font-semibold">Connect GitHub CI</h1>
-        {!view && !failed && <p role="status">Verifying GitHub authorization…</p>}
+        {view || failed ? (
+          <h1 className="font-display text-page font-semibold">Connect GitHub CI</h1>
+        ) : (
+          <LoadingStatus title="Verifying GitHub authorization…" offerHelp />
+        )}
         {storageFailed && (
           <div role="alert">
             GitHub authorization was received, but this browser could not select the original BoxLite organization. Free
@@ -89,12 +100,7 @@ export default function CiConnectCallback() {
             </AsciiButton>
           </div>
         )}
-        {['selection_required', 'installation_required', 'pending'].includes(result?.status || '') &&
-        !storageFailed &&
-        view &&
-        result?.id ? (
-          <Navigate replace to={'/dashboard/ci/connects?connect=' + encodeURIComponent(result.id)} />
-        ) : result?.status === 'connected' ? (
+        {result?.status === 'connected' ? (
           <>
             <p role="status">GitHub connected. Listener setup: {result.listener_status}.</p>
             <CiFirstJobGuide label="Set up a job" primary context={() => <p>GitHub connected.</p>} />

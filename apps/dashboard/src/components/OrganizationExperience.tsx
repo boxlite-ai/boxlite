@@ -1,4 +1,5 @@
 /* Copyright BoxLite AI, 2026 · SPDX-License-Identifier: AGPL-3.0 */
+import LoadingFallback from './LoadingFallback'
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { matchPath, useLocation } from 'react-router-dom'
 import { useAuth } from 'react-oidc-context'
@@ -215,14 +216,7 @@ export function OrganizationGate({ children }: { children: ReactNode }) {
       active = false
     }
   }, [userId, restoreId, restoreKey, attempted, organizationsApi])
-  if (restoreId && attempted !== restoreKey)
-    return (
-      <AccountEntryLayout size="compact" title="Opening Console">
-        <p role="status" className="text-body text-muted-foreground">
-          Checking organization access…
-        </p>
-      </AccountEntryLayout>
-    )
+  if (restoreId && attempted !== restoreKey) return <LoadingFallback />
   if (bypass || organizations.length === 1 || organizations.some((org) => org.id === selectedId)) return children
   return (
     <AccountEntryLayout

@@ -5,7 +5,7 @@
  */
 
 import { takeSignupSource } from '@/lib/signup-attribution'
-import { completeSignIn, safeReturnTo } from '@/lib/auth-session'
+import { completeSignIn, finishLogout, isLogoutReturn, safeReturnTo } from '@/lib/auth-session'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { BoxliteConfiguration } from '@boxlite-ai/api-client'
 import { useSuspenseQuery } from '@tanstack/react-query'
@@ -79,6 +79,8 @@ export function ConfigProvider(props: Props) {
         window.dispatchEvent(new PopStateEvent('popstate'))
       },
       post_logout_redirect_uri: window.location.origin,
+      matchSignoutCallback: isLogoutReturn,
+      onSignoutCallback: finishLogout,
       // For IdPs (e.g. Dex) that don't advertise end_session_endpoint via discovery,
       // the API exposes a compatible endpoint and reports it here.
       ...(config.oidc.endSessionEndpoint && {

@@ -154,7 +154,6 @@ function CheckpointPage() {
                 <CheckpointTable
                   data={rows}
                   boxes={boxes.isError ? undefined : boxes.data}
-                  loading={false}
                   filtered={!!filter.trim()}
                   onClearFilter={() => setFilter('')}
                   createBoxEnabled={capabilities.data?.checkpoints_enabled === true}

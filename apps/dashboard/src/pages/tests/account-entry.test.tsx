@@ -55,21 +55,15 @@ const click = async () => {
   await act(async () => container.querySelector('button')!.click())
 }
 
-it('shows the hosted legal notice before starting sign-in', async () => {
+it('starts hosted sign-in once when registration requires legal acceptance', async () => {
   config.legal = { tosUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' }
   await mount(true)
-  expect(auth.signinRedirect).not.toHaveBeenCalled()
-  expect(container.querySelector('button')?.textContent).toBe('Continue to BoxLite')
-  expect([...container.querySelectorAll('a')].map((link) => link.href)).toEqual([
-    config.legal.tosUrl,
-    config.legal.privacyUrl,
-  ])
-  await click()
-  expect(auth.signinRedirect).toHaveBeenCalledTimes(1)
+  expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: '/dashboard' } })
+  expect(container.querySelector('button')).toBeNull()
 })
 
-it('shows the hosted legal notice on a protected deep link and preserves the destination', async () => {
-  const destination = '/dashboard/keys?source=welcome#tokens'
+it('opens hosted authentication directly for an invitation with legal settings', async () => {
+  const destination = '/dashboard/user/invitations?id=inv-123#accept'
   config.legal = { tosUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' }
   await act(async () =>
     root.render(
@@ -88,11 +82,9 @@ it('shows the hosted legal notice on a protected deep link and preserves the des
       </MemoryRouter>,
     ),
   )
-  expect(auth.signinRedirect).not.toHaveBeenCalled()
-  expect(container.textContent).toContain('Review the Terms of Service and Privacy Policy before continuing.')
+  expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: destination } })
   expect(container.textContent).not.toContain('Protected data')
-  await click()
-  expect(auth.signinRedirect).toHaveBeenCalledWith({ state: { returnTo: destination } })
+  expect(container.querySelector('button')).toBeNull()
 })
 
 describe('account entry regression', () => {

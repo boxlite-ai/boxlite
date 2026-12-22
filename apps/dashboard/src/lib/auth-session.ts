@@ -10,7 +10,37 @@ import { ORGANIZATION_SESSION_KEY } from './organization-session'
 import { clearPendingPlanUpgrade } from './pending-plan-upgrade'
 
 const SIGN_IN_INTENT_KEY = 'boxlite-just-logged-out'
+const HOSTED_CONSOLE = 'https://app.boxlite.ai'
+const LOGOUT_STATE = 'return-to-homepage'
 type SignInIntent = { signedOut: boolean; returnTo: string }
+
+export function logoutRequest(idToken?: string) {
+  return {
+    id_token_hint: idToken,
+    ...(window.location.origin === HOSTED_CONSOLE ? { state: LOGOUT_STATE } : {}),
+  }
+}
+
+// The provider initializes the user before it finishes validating a logout return.
+export function isLogoutReturn(): boolean {
+  const { origin, pathname, search } = window.location
+  if (origin !== HOSTED_CONSOLE || pathname !== RoutePath.LANDING || !getSignInIntent()?.signedOut) return false
+  const params = new URLSearchParams(search)
+  return !window.location.hash && params.size === 1 && Boolean(params.get('state'))
+}
+
+export function finishLogout(response?: { userState: unknown }) {
+  if (!isLogoutReturn() || response?.userState !== LOGOUT_STATE) throw new Error('Unexpected sign-out response')
+  // Only the fixed homepage navigation needs the Console origin to display confirmation.
+  const policy = document.querySelector<HTMLMetaElement>('meta[name="referrer"]')
+  const previous = policy?.content
+  if (policy) policy.content = 'origin'
+  try {
+    window.location.replace('https://boxlite.ai/#signed-out')
+  } finally {
+    if (policy && previous !== undefined) policy.content = previous
+  }
+}
 
 export function safeReturnTo(value: unknown): string {
   if (

@@ -215,15 +215,22 @@ No separate console login, cookie client or production mock backend is required.
 
 ## New-account registration
 
-When the API publishes `legal` in `/api/config`, the console shows the Terms of
-Service and Privacy Policy links before starting sign-in. After OIDC sign-in,
-the console checks `GET /users/me` before loading organization features.
+Fresh visits start hosted sign-in directly, including when `/api/config` publishes
+`legal`. The registration form shows the Terms of Service and Privacy Policy.
+
+| Entry | Console and provider sequence | Destination |
+| --- | --- | --- |
+| Fresh visit | Hosted sign-in → Console checks `GET /users/me` | Requested page after organization checks |
+| Registration required | Refresh configuration → show terms → submit acceptance | Resume the same request |
+| Sign-in cancelled or interrupted | Stop automatic sign-in → offer retry or account choice | Preserve the validated local link |
+
 A `registration_required` response refreshes the API configuration and opens
 the registration form at the current URL, including in a tab opened before
 the API enabled the requirement. Ordinary sign-in uses the account check without
 a second configuration request. Removing an invalid referral checks the account
-again before loading organization features. If a required configuration refresh
-stalls for ten seconds, select **Try again** to retry.
+again before loading organization features.
+
+If a required configuration refresh stalls for ten seconds, select **Try again** to retry.
 
 New users must tick the checkbox before submitting. The console sends the
 versions shown on the form, and a version mismatch refreshes the links and
@@ -1345,15 +1352,15 @@ Usage on Images and Domains wraps as needed. Private registries supports local f
 
 Billing pagers retain Previous on a failed later page with unknown totals. Cached Images refresh failures identify the retained rows as previously loaded data. Unknown invoice statuses preserve the upstream text. Create Box pricing and validation scroll inside the body while header and action footer remain visible.
 
-The signed-out landing state shares the registration entry header and top-aligned,
-left-aligned content layout, a semantic heading,
-and a primary Sign in action with a secondary Use another account recovery action.
-The compact authentication variant has a 360px inner content width.
-An explicit logout remains manual across reloads and Back until authentication succeeds.
-Ordinary unauthenticated visits and expired-session recovery start hosted sign-in once;
-cancellation or failure leaves the same retryable entry screen.
+Fresh links and expired sessions start hosted sign-in once. Cancellation, failed
+authentication or an intentional exit in the same tab leaves **Sign in** and
+**Use another account** available for recovery. Reload and Back keep that choice.
 
 ## Console navigation
+
+The `/docs` and `/slack` shortcuts open the documentation and community in
+the current tab. Each replaces the shortcut in browser history with its fixed
+destination, so Back returns to the referring page.
 
 At 1024px wide and above, the sidebar opens by default at any window height.
 In short windows, the links scroll independently while the sidebar toggle and profile stay visible.
@@ -1909,9 +1916,15 @@ continue running. This conservative route warning is not general form-dirty trac
 list-page modal editors already block access to the header.
 
 A failed membership request or session write leaves the current context intact and
-shows a retryable error. Failed invitation entry can be retried through the header.
-Email verification waits for organization selection and does not replay the token
-when React effects rerun. GitHub CI authorization callbacks save the authenticated
+shows a retryable error. After a successful email action, the Console replaces
+the completed link in browser history.
+
+| Link | Console sequence | Recovery |
+| --- | --- | --- |
+| Verify email | Verify once → select organization → open Billing and announce **Email verified** | Open Billing manually if verification or selection fails |
+| Join organization | Accept once → refresh memberships → select organization → open Members | Check the invited address if acceptance fails. If only selection fails, use the organization switcher |
+
+GitHub CI authorization callbacks save the authenticated
 user’s organization session before returning to Connects, including attempts started
 before the session selection rollout. Storage failure keeps a retry action on the callback.
 
@@ -1947,7 +1960,12 @@ Search terms, account details, organization names and interactive controls wait 
 Hosted sign-in, registration checks, sign-out and account switching use the same delayed status.
 After five seconds in an entry wait, **Contact support** becomes available. Returning through the browser's back/forward cache restores manual entry.
 
-Verification, organization selection and failure recovery remain interactive pages.
+When restoring a saved organization, the public frame stays visible until
+membership is confirmed. If access cannot be confirmed, choose an organization.
+Invitations, email verification, App permissions and details use delayed status
+in the workspace.
+
+GitHub authorization keeps **Back to Connects** available while the request runs.
 Account checks retain their request timeouts, and admitted Console sessions stay
 mounted during background refreshes.
 
@@ -1964,6 +1982,16 @@ the captured ID-token hint. If local storage cannot be cleared, the page offers
 retry without claiming success. If provider logout fails after local clear, it
 reports that BoxLite is signed out and offers account choice. Browser Back never
 replays an account-switch URL. No global Google/GitHub logout is requested.
+
+| Action | Sequence | Result |
+| --- | --- | --- |
+| Sign out on `https://app.boxlite.ai` | Console clears session → provider returns opaque state to Console root → OIDC client validates pending logout | Replace location with `https://boxlite.ai/#signed-out` |
+| Unmatched return or another deployment | Console keeps automatic sign-in paused | Local sign-in action |
+| Switch account | Clear local session → provider receives `prompt=login` → validate account and membership | Resume the requested page |
+
+Only this homepage navigation sends the Console origin as its referrer.
+The Console restores its default `no-referrer` policy immediately, even if
+navigation fails. Browsers that suppress the referrer skip the homepage confirmation.
 
 Authentication-error recovery preserves the full local destination, including query
 parameters and fragments, even without saved intent. For example, an invitation
