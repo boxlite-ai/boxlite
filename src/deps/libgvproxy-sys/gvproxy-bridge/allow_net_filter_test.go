@@ -8,13 +8,12 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
-// testFilter builds a filter exactly the way gvproxy_create does — via the
-// production newAllowNetFilter, which owns the set of always-allowed internal
-// addresses — so that address set cannot drift between tests and a box.
+// Use the same legacy startup path as the production controller.
 func testFilter(rules ...string) *AllowNetFilter {
 	cfg := testGvproxyConfig()
-	cfg.AllowNet = rules
-	return newAllowNetFilter(cfg)
+	p := outboundPolicy{Mode: "enabled", AllowNet: rules}
+	filter, _ := p.filter(false, cfg.GatewayIP, cfg.GuestIP)
+	return filter
 }
 
 func TestAllowNetFilter_ExactIP(t *testing.T) {

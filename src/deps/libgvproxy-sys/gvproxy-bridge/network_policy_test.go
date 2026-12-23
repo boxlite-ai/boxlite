@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -180,6 +181,9 @@ func TestOutboundPolicyTCPReplacement(t *testing.T) {
 		{`{"mode":"enabled","allow_net":["198.51.100.9"]}`, true},
 		{`{"mode":"enabled","allow_net":["example.com"]}`, false},
 		{`{"mode":"enabled","allow_net":[]}`, true},
+		{fmt.Sprintf(`{"mode":"enabled","allow_net":["198.51.100.0/24"],"deny_net":["198.51.100.9:%d"]}`, port), false},
+		{fmt.Sprintf(`{"mode":"enabled","allow_net":["198.51.100.9:%d"],"deny_net":[]}`, port), true},
+		{fmt.Sprintf(`{"mode":"enabled","allow_net":["198.51.100.9:%d"]}`, port-1), false},
 	} {
 		wantConnects := connects.Load()
 		if step.allowed {

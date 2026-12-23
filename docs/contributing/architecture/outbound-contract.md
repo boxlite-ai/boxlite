@@ -60,6 +60,14 @@ The MITM test uses an isolated test CA in a subprocess so production certificate
 The MITM reuse tests check the upstream server's protocol and connection identity. Sequential HTTP/1.1 requests reuse one connection, and concurrent HTTP/2 requests share one connection while both upstream handlers are active.
 For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and stream sharing; each pool dial owns a fresh guest/proxy TLS pipe.
 
+### Bridge rule matching
+
+On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
+TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule. UDP uses address and port rules.
+
+An unmarked startup list retains the historical interpretation of `example.com:443` as a bare name on HTTP port 80 and TLS port 443.
+An explicit `deny_net` list, even an empty one, marks strict startup rules. A replacement also parses the port strictly, so the same rule cannot grant port 80.
+
 ## Configuration boundary
 
 The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
