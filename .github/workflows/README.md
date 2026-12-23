@@ -83,7 +83,7 @@ PRODUCT RELEASE (version PR merged)     start-product-release → tag merged com
                                                                               └─▶ verify public C SDK downloads → Go tag
 
 PUBLISH API (dispatch from main)         mbuild-release → publish service images to GHCR → dev approval
-                                        → mdeploy-all checks production Runner and clients → deploy pair to dev → cloud E2E pass
+                                        → mdeploy-all checks production Runner and clients → deploy pair to dev → cloud E2E pass or approved waiver
                                         → prod approval → recheck production Runner → deploy API to prod
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
