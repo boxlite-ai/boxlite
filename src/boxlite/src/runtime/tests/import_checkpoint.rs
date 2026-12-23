@@ -44,6 +44,8 @@ fn sample_full_manifest(
             memory_checksum,
             guest_rootfs_checksum,
             outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
         },
         container_disk_checksum,
         exported_at: "2026-12-21T00:00:00Z".into(),
@@ -570,4 +572,127 @@ async fn full_checkpoint_import_persists_and_validates_restore_key() {
     assert_eq!(saved_state.status, BoxStatus::Configured);
     assert!(saved_state.pending_memory_restore);
     assert_eq!(saved_state.rootfs_initialized, Some(true));
+}
+
+#[test]
+fn checkpoint_cpu_fingerprint_is_validated_before_archive_extraction() {
+    const INTEL_FP: &str = "v1:x86_64:GenuineIntel:f6m106s6:3ab310024e7909bf";
+    const AMD_FP: &str = "v1:x86_64:AuthenticAMD:f25m17s1:c8d39cce9ec4bff9";
+    const INTEL_MODEL: &str = "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz";
+
+    let dir = TempDir::new_in("/tmp").unwrap();
+    let layout = FilesystemLayout::new(dir.path().join("home"), Default::default());
+    std::fs::create_dir_all(layout.temp_dir()).unwrap();
+    let archive_path = dir.path().join("checkpoint-cpu.boxlite");
+
+    let mut manifest = sample_full_manifest(
+        "sha256:state".into(),
+        64,
+        "sparse-sha256:memory".into(),
+        128 * 1024,
+        "sha256:guest".into(),
+        "sha256:disk".into(),
+    );
+    manifest.memory_checkpoint.cpu_model = Some(INTEL_MODEL.into());
+    manifest.memory_checkpoint.cpu_fingerprint = Some(INTEL_FP.into());
+
+    // 1. Mismatched CPU fingerprint fails before extracting archive members.
+    write_corrupt_tail_archive(&archive_path, &manifest.to_json_bytes().unwrap());
+    let err = extract_and_validate_with_platform_and_cpu(
+        &archive_path,
+        &layout,
+        ArchiveImportPolicy::Trusted,
+        TEST_PLATFORM,
+        Some(AMD_FP),
+    )
+    .unwrap_err();
+    assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains(INTEL_FP), "{msg}");
+    assert!(msg.contains(AMD_FP), "{msg}");
+    assert!(msg.contains(INTEL_MODEL), "{msg}");
+    assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
+
+    // 2. Missing host CPU fingerprint fails closed before extraction.
+    let err = extract_and_validate_with_platform_and_cpu(
+        &archive_path,
+        &layout,
+        ArchiveImportPolicy::Trusted,
+        TEST_PLATFORM,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains(INTEL_FP), "{msg}");
+    assert!(msg.contains(INTEL_MODEL), "{msg}");
+    assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
+
+    // 3. Blank cpu_fingerprint is rejected with InvalidArgument before extraction.
+    let mut blank_fp = manifest.clone();
+    blank_fp.memory_checkpoint.cpu_fingerprint = Some("   ".into());
+    write_corrupt_tail_archive(&archive_path, &blank_fp.to_json_bytes().unwrap());
+    let err = extract_and_validate_with_platform_and_cpu(
+        &archive_path,
+        &layout,
+        ArchiveImportPolicy::Trusted,
+        TEST_PLATFORM,
+        Some(INTEL_FP),
+    )
+    .unwrap_err();
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+    assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
+
+    // 4. Legacy archive without cpu_fingerprint passes preflight (hits corrupt tail).
+    let mut legacy = manifest.clone();
+    legacy.memory_checkpoint.cpu_model = None;
+    legacy.memory_checkpoint.cpu_fingerprint = None;
+    write_corrupt_tail_archive(&archive_path, &legacy.to_json_bytes().unwrap());
+    let err = extract_and_validate_with_platform_and_cpu(
+        &archive_path,
+        &layout,
+        ArchiveImportPolicy::Trusted,
+        TEST_PLATFORM,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+    assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
+
+    // 5. Matching CPU fingerprint passes preflight and extracts a valid archive.
+    let (disk, state, memory, guest_rootfs) = build_fixture_files(dir.path());
+    let mut matching = manifest_for_files(&disk, &state, &memory, &guest_rootfs);
+    matching.memory_checkpoint.cpu_model = Some(INTEL_MODEL.into());
+    matching.memory_checkpoint.cpu_fingerprint = Some(INTEL_FP.into());
+    build_full_archive(
+        &archive_path,
+        &matching,
+        &disk,
+        &state,
+        &memory,
+        &guest_rootfs,
+        1,
+    )
+    .unwrap();
+    let (decoded, _extracted) = extract_and_validate_with_platform_and_cpu(
+        &archive_path,
+        &layout,
+        ArchiveImportPolicy::Trusted,
+        TEST_PLATFORM,
+        Some(INTEL_FP),
+    )
+    .unwrap();
+    match decoded {
+        ImportedManifest::Full(full) => {
+            assert_eq!(
+                full.memory_checkpoint.cpu_fingerprint.as_deref(),
+                Some(INTEL_FP)
+            );
+            assert_eq!(
+                full.memory_checkpoint.cpu_model.as_deref(),
+                Some(INTEL_MODEL)
+            );
+        }
+        ImportedManifest::Disk(_) => panic!("expected full manifest"),
+    }
 }
