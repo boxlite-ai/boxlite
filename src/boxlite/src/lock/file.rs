@@ -387,14 +387,14 @@ unsafe impl Sync for FileLock {}
 /// it never interleaves with a reservation whose file does not exist yet.
 ///
 /// [`TmpFileLockManager::tmpfs_locks_dir`] names the in-memory directory for
-/// a home: the first candidate root that is a tmpfs and in which this user can
-/// create a verified private directory wins, `$XDG_RUNTIME_DIR` before
-/// `/dev/shm`, giving `<root>/boxlite-<uid>/<sha256 of the home path>/locks`.
-/// Each level is checked to be a real directory owned by this user, so a
-/// squatted path is refused rather than used. Where no candidate works the
-/// layout keeps `<home>/locks`; the allocation below does not depend on the
-/// location. Everything but allocation is the wrapped [`FileLockManager`]'s;
-/// this type reaches into its private state because both live in this module.
+/// a home: `/dev/shm/boxlite-<uid>/<sha256 of the home path>/locks`, used when
+/// `/dev/shm` is a tmpfs in which this user can create a verified private
+/// directory. Each level is checked to be a real directory owned by this user,
+/// so a squatted path is refused rather than used. Where `/dev/shm` does not
+/// qualify, the runtime keeps a [`FileLockManager`] under `<home>/locks` with
+/// its original allocation order instead. Everything but allocation is the
+/// wrapped [`FileLockManager`]'s; this type reaches into its private state
+/// because both live in this module.
 pub struct TmpFileLockManager {
     inner: FileLockManager,
     /// Test seam run before a lock file is created, outside every lock.
