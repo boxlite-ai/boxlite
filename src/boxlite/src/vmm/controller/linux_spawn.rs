@@ -16,6 +16,34 @@ pub(crate) fn spawn_no_fork(
     Ok(NoForkOutcome::FallbackToCommand)
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn should_retry_without_cgroup(errno: i32, require_cgroup: bool) -> bool {
+    !require_cgroup
+        && matches!(
+            errno,
+            libc::EBADF
+                | libc::EACCES
+                | libc::EROFS
+                | libc::ENODEV
+                | libc::EOPNOTSUPP
+                | libc::ENOENT
+                | libc::EINVAL
+                | libc::EPERM
+        )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn should_fallback_to_command(errno: i32, require_cgroup: bool) -> bool {
+    if require_cgroup {
+        errno == libc::ENOSYS
+    } else {
+        matches!(
+            errno,
+            libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::E2BIG
+        )
+    }
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use arch::spawn_no_fork;
 
@@ -29,13 +57,13 @@ mod arch {
     };
     use boxlite_shared::errors::BoxliteError;
     use libc::{
-        AT_FDCWD, E2BIG, EACCES, EBADF, EINTR, EINVAL, EIO, ELOOP, ENAMETOOLONG, ENODEV, ENOENT,
-        ENOSYS, ENOTDIR, EOPNOTSUPP, EPERM, EROFS, F_DUPFD_CLOEXEC, O_CLOEXEC, O_CREAT,
-        O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, RLIM_INFINITY, RLIMIT_AS, RLIMIT_CPU,
-        RLIMIT_FSIZE, RLIMIT_NOFILE, SIG_DFL, SIG_IGN, SIG_SETMASK, SIGCHLD, SIGKILL, SIGPIPE,
-        SIGSTOP, SYS_chdir, SYS_close, SYS_dup3, SYS_execve, SYS_exit, SYS_fcntl, SYS_getdents64,
-        SYS_getpid, SYS_openat, SYS_pipe2, SYS_prlimit64, SYS_read, SYS_rt_sigaction,
-        SYS_rt_sigprocmask, SYS_setpgid, SYS_setsid, SYS_write, c_long,
+        AT_FDCWD, EACCES, EINTR, EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR,
+        F_DUPFD_CLOEXEC, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY,
+        RLIM_INFINITY, RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE, SIG_DFL, SIG_IGN,
+        SIG_SETMASK, SIGCHLD, SIGKILL, SIGPIPE, SIGSTOP, SYS_chdir, SYS_close, SYS_dup3,
+        SYS_execve, SYS_exit, SYS_fcntl, SYS_getdents64, SYS_getpid, SYS_openat, SYS_pipe2,
+        SYS_prlimit64, SYS_read, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_setpgid, SYS_setsid,
+        SYS_write, c_long,
     };
     use std::collections::BTreeMap;
     use std::ffi::{CString, OsStr, OsString, c_char};
@@ -352,16 +380,43 @@ mod arch {
             .as_deref()
             .and_then(|dir| dir.file_name())
             .and_then(|id| id.to_str());
-        let cg_fd = plan.cgroup_dir.as_ref().and_then(|dir| {
-            let cd = CString::new(dir.as_os_str().as_bytes()).ok()?;
-            let r = unsafe { open_at(cd.as_ptr(), O_PATH | O_DIRECTORY | O_CLOEXEC, 0) };
-            if r < 0 {
-                tracing::warn!(box_id, dir = %dir.display(), errno = (-r) as i32, "open cgroup failed");
-                None
-            } else {
-                Some(unsafe { OwnedFd::from_raw_fd(r as i32) })
+        let cg_fd = match plan.cgroup_dir.as_ref() {
+            Some(dir) => match CString::new(dir.as_os_str().as_bytes()) {
+                Ok(cd) => {
+                    let r = unsafe { open_at(cd.as_ptr(), O_PATH | O_DIRECTORY | O_CLOEXEC, 0) };
+                    if r < 0 {
+                        let errno = (-r) as i32;
+                        if plan.require_cgroup {
+                            return Err(BoxliteError::Engine(format!(
+                                "jailed checkpoint restore failed to open cgroup {}: {}",
+                                dir.display(),
+                                os_err(errno)
+                            )));
+                        }
+                        tracing::warn!(box_id, dir = %dir.display(), errno, "open cgroup failed");
+                        None
+                    } else {
+                        Some(unsafe { OwnedFd::from_raw_fd(r as i32) })
+                    }
+                }
+                Err(_) if plan.require_cgroup => {
+                    return Err(BoxliteError::Engine(format!(
+                        "invalid cgroup directory path: {}",
+                        dir.display()
+                    )));
+                }
+                Err(_) => {
+                    tracing::warn!(box_id, dir = %dir.display(), "invalid cgroup directory path");
+                    None
+                }
+            },
+            None if plan.require_cgroup => {
+                return Err(BoxliteError::Engine(
+                    "jailed checkpoint restore requires cgroup_dir in LinuxSpawnPlan".into(),
+                ));
             }
-        });
+            None => None,
+        };
 
         let mut stack = Vec::<u128>::with_capacity(4096);
         let (all, mut old) = (!0u64, 0u64);
@@ -403,10 +458,7 @@ mod arch {
         let mut ret = unsafe { clone3_trampoline(&args, child_entry, &ctx) };
         if ret < 0 && cg_fd.is_some() {
             let e = (-ret) as i32;
-            if matches!(
-                e,
-                EBADF | EACCES | EROFS | ENODEV | EOPNOTSUPP | ENOENT | EINVAL | EPERM
-            ) {
+            if super::should_retry_without_cgroup(e, plan.require_cgroup) {
                 args.flags = CLONE_VM | CLONE_VFORK;
                 args.cgroup = 0;
                 ret = unsafe { clone3_trampoline(&args, child_entry, &ctx) };
@@ -425,7 +477,7 @@ mod arch {
         }
         if ret < 0 {
             let e = (-ret) as i32;
-            return if matches!(e, ENOSYS | EPERM | EINVAL | E2BIG) {
+            return if super::should_fallback_to_command(e, plan.require_cgroup) {
                 Ok(NoForkOutcome::FallbackToCommand)
             } else {
                 Err(BoxliteError::Engine(format!("clone3: {}", os_err(e))))
@@ -793,6 +845,7 @@ mod tests {
             preserved_fds: Vec::new(),
             detach: false,
             cgroup_dir: None,
+            require_cgroup: false,
         };
 
         // Lower soft RLIMIT_NOFILE in this isolated subprocess so we can fill the FD table
@@ -887,5 +940,34 @@ mod tests {
             identity.start_time.is_some(),
             "expected /proc/self/stat start time to be recorded once extra FDs are closed"
         );
+    }
+}
+
+#[cfg(test)]
+mod cgroup_policy_tests {
+    use super::{should_fallback_to_command, should_retry_without_cgroup};
+
+    #[test]
+    fn require_cgroup_disables_unconfined_retry_and_restricts_fallback_to_enosys() {
+        for errno in [
+            libc::EBADF,
+            libc::EACCES,
+            libc::EROFS,
+            libc::ENODEV,
+            libc::EOPNOTSUPP,
+            libc::ENOENT,
+            libc::EINVAL,
+            libc::EPERM,
+        ] {
+            assert!(should_retry_without_cgroup(errno, false));
+            assert!(!should_retry_without_cgroup(errno, true));
+        }
+
+        assert!(should_fallback_to_command(libc::ENOSYS, false));
+        assert!(should_fallback_to_command(libc::ENOSYS, true));
+        for errno in [libc::EPERM, libc::EINVAL, libc::E2BIG] {
+            assert!(should_fallback_to_command(errno, false));
+            assert!(!should_fallback_to_command(errno, true));
+        }
     }
 }

@@ -115,6 +115,7 @@ impl From<VmmError> for boxlite_shared::BoxliteError {
         match error {
             VmmError::Runtime(err) => err,
             VmmError::Unsupported(reason) => Self::Unsupported(reason.into()),
+            VmmError::PauseCancelled(message) => Self::Engine(message),
             VmmError::Io(err) | VmmError::Unavailable(err) => err.into(),
             VmmError::Worker(err) => Self::Internal(err.to_string()),
         }
@@ -127,6 +128,8 @@ pub type VmmResult<T> = Result<T, VmmError>;
 pub enum VmmError {
     #[error("unsupported operation: {0}")]
     Unsupported(&'static str),
+    #[error("{0}")]
+    PauseCancelled(String),
     #[error("control unavailable: {0}")]
     Unavailable(#[source] io::Error),
     #[error(transparent)]

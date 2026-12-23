@@ -45,8 +45,9 @@
 #define CKPT_RAM_SENTINEL "ram-sentinel-v1"
 
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((format(printf, 1, 2)))
+static void log_err(const char *, ...) __attribute__((format(printf, 1, 2)));
 #endif
+
 static void log_err(const char *fmt, ...) {
   char buf[9216] = {0};
   va_list args;

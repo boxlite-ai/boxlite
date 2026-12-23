@@ -375,6 +375,10 @@ pub(crate) fn map_control_error(error: boxlite_vmm::Error) -> VmmError {
                 | ControlReason::NestedVirtualization,
         } => VmmError::Unsupported(operation),
         Error::Control {
+            reason: ControlReason::PauseCancelled,
+            ..
+        } => VmmError::PauseCancelled(error.to_string()),
+        Error::Control {
             reason: ControlReason::DeadlineTimeout,
             ..
         } => io::Error::new(io::ErrorKind::TimedOut, error.to_string()).into(),

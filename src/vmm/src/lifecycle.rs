@@ -492,6 +492,7 @@ impl Lifecycle {
                 state.epoch = epoch;
                 state.mark_pause_waiters_cancelled(epoch);
                 self.changed.notify_all();
+                return Err(ControlReason::PauseCancelled);
             }
             Err(ControlReason::DeadlineTimeout)
         }

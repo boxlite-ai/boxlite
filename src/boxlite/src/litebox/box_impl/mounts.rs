@@ -432,6 +432,7 @@ fn shim_error(step: &str, error: VmmError) -> BoxliteError {
         // No shim listens at the control socket.
         VmmError::Unavailable(error) => BoxliteError::Storage(format!("{step}: {error}")),
         VmmError::Unsupported(reason) => BoxliteError::Unsupported(format!("{step}: {reason}")),
+        VmmError::PauseCancelled(message) => BoxliteError::Storage(format!("{step}: {message}")),
         VmmError::Runtime(BoxliteError::InvalidArgument(message)) => {
             BoxliteError::InvalidArgument(format!("{step}: {message}"))
         }

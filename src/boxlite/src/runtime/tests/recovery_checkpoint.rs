@@ -987,3 +987,47 @@ fn recovery_keeps_remove_on_stop_paused_box_with_unverified_live_pid() {
     assert!(runtime.box_manager.box_by_id(&cfg.id).unwrap().is_some());
     assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
 }
+
+#[test]
+fn recovery_keeps_paused_fence_without_checkpoint_dir_when_shim_live() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let config = test_box_config_in_layout(false, &runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    state.started_at = Some(chrono::Utc::now());
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    assert!(!layout.checkpoint_dir().exists());
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let recovered = runtime
+        .recover_single_box(config.clone(), state)
+        .expect("recover_single_box should succeed");
+    assert!(
+        recovered.is_none(),
+        "Paused fence without checkpoint/ must not be promoted to Running"
+    );
+    assert!(crate::util::is_process_alive(pid));
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Paused);
+    assert_eq!(loaded.pid, Some(pid));
+    assert_eq!(loaded.started_at, None);
+    assert!(!loaded.pending_memory_restore);
+    assert!(!layout.checkpoint_dir().exists());
+    assert!(layout.pid_file_path().exists());
+}

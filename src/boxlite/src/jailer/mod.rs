@@ -612,12 +612,28 @@ impl<S: Sandbox> Jail for Jailer<S> {
     }
 
     fn try_command(&self, binary: &Path, args: &[String]) -> BoxliteResult<Command> {
+        self.try_command_with_cgroup(binary, args, false)
+    }
+}
+
+impl<S: Sandbox> Jailer<S> {
+    pub(crate) fn try_command_with_cgroup(
+        &self,
+        binary: &Path,
+        args: &[String],
+        require_cgroup: bool,
+    ) -> BoxliteResult<Command> {
         let (ctx, mut cmd) = self.prepare_base_command(binary, args)?;
 
         if self.security.jailer_enabled && self.sandbox.is_available() {
             tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
-            self.sandbox.apply(&ctx, &mut cmd);
+            self.sandbox.try_apply(&ctx, &mut cmd, require_cgroup)?;
         } else if self.security.jailer_enabled {
+            if require_cgroup {
+                return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                    "jailed checkpoint restore requires an available Linux sandbox".into(),
+                ));
+            }
             tracing::warn!("Sandbox not available, falling back to direct command");
         } else {
             tracing::info!("Jailer disabled, running shim without sandbox isolation");
@@ -626,7 +642,7 @@ impl<S: Sandbox> Jail for Jailer<S> {
         // Pre-exec hook: PID file, FD preservation, FD cleanup, rlimits. The
         // PID file goes first on purpose — see `pre_exec`'s module docs.
         // Sandbox-specific pre_exec hooks (cgroup, Landlock) are already added
-        // by sandbox.apply() above — Command supports multiple pre_exec closures.
+        // by sandbox.try_apply() above — Command supports multiple pre_exec closures.
         let resource_limits = self.security.resource_limits.clone();
         let pid_writer = self.pid_file_writer();
         pre_exec::add_pre_exec_hook(
@@ -638,9 +654,6 @@ impl<S: Sandbox> Jail for Jailer<S> {
         );
         Ok(cmd)
     }
-}
-
-impl<S: Sandbox> Jailer<S> {
     fn prepare_base_command(
         &self,
         binary: &Path,
@@ -762,6 +775,34 @@ impl<S: Sandbox> Jailer<S> {
 /// current process environment. `cmd.env_clear()` is not supported because
 /// `std::process::Command` does not expose whether the environment was cleared
 /// (matching current `Jailer` / `BwrapSandbox` behavior).
+#[cfg(any(test, target_os = "linux"))]
+fn resolve_spawn_cgroup_dir(
+    box_id: &str,
+    jailer_enabled: bool,
+    sandbox_available: bool,
+    cgroup_dir: Option<PathBuf>,
+    require_cgroup: bool,
+) -> BoxliteResult<Option<PathBuf>> {
+    if !jailer_enabled {
+        return Ok(None);
+    }
+    if !sandbox_available {
+        if require_cgroup {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                "jailed checkpoint restore requires an available Linux sandbox".into(),
+            ));
+        }
+        tracing::warn!("Sandbox not available, falling back to direct command");
+        return Ok(None);
+    }
+    if require_cgroup && cgroup_dir.is_none() {
+        return Err(boxlite_shared::errors::BoxliteError::Engine(format!(
+            "jailed checkpoint restore requires cgroup v2 directory for box {box_id}"
+        )));
+    }
+    Ok(cgroup_dir)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxSpawnPlan {
     pub cmd: Command,
@@ -770,6 +811,7 @@ pub(crate) struct LinuxSpawnPlan {
     pub preserved_fds: Vec<(std::os::fd::RawFd, std::os::fd::RawFd)>,
     pub detach: bool,
     pub cgroup_dir: Option<PathBuf>,
+    pub require_cgroup: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -793,26 +835,31 @@ impl Jailer<PlatformSandbox> {
         &self,
         binary: &Path,
         args: &[String],
+        require_cgroup: bool,
     ) -> BoxliteResult<Option<LinuxSpawnPlan>> {
         if !self.sandbox.is_bwrap_only() {
             return Ok(None);
         }
 
         let (ctx, mut cmd) = self.prepare_base_command(binary, args)?;
-
-        let cgroup_dir = if self.security.jailer_enabled {
-            if self.sandbox.is_available() {
-                tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
-                self.sandbox.wrap_bwrap_command(&ctx, &mut cmd);
-                cgroup::is_cgroup_v2_available().then(|| cgroup::cgroup_path(&self.box_id))
-            } else {
-                tracing::warn!("Sandbox not available, falling back to direct command");
-                None
-            }
+        let sandbox_available = self.sandbox.is_available();
+        let candidate_cgroup = if self.security.jailer_enabled && sandbox_available {
+            tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
+            self.sandbox.wrap_bwrap_command(&ctx, &mut cmd);
+            cgroup::is_cgroup_v2_available().then(|| cgroup::cgroup_path(&self.box_id))
         } else {
-            tracing::info!("Jailer disabled, running shim without sandbox isolation");
+            if !self.security.jailer_enabled {
+                tracing::info!("Jailer disabled, running shim without sandbox isolation");
+            }
             None
         };
+        let cgroup_dir = resolve_spawn_cgroup_dir(
+            &self.box_id,
+            self.security.jailer_enabled,
+            sandbox_available,
+            candidate_cgroup,
+            require_cgroup,
+        )?;
 
         Ok(Some(LinuxSpawnPlan {
             cmd,
@@ -821,6 +868,7 @@ impl Jailer<PlatformSandbox> {
             preserved_fds: self.preserved_fds.clone(),
             detach: self.detach,
             cgroup_dir,
+            require_cgroup,
         }))
     }
 }
@@ -2208,6 +2256,36 @@ mod tests {
         assert!(
             !try_reap_box(&box_id).expect("absent box must return Ok(false)"),
             "try_reap_box must return Ok(false) when no box cgroup exists"
+        );
+    }
+
+    #[test]
+    fn test_resolve_spawn_cgroup_dir_enforces_require_cgroup() {
+        let path = PathBuf::from("/sys/fs/cgroup/boxlite/test-box");
+
+        assert_eq!(
+            resolve_spawn_cgroup_dir("test-box", false, false, None, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_spawn_cgroup_dir("test-box", true, false, None, false).unwrap(),
+            None
+        );
+        assert!(matches!(
+            resolve_spawn_cgroup_dir("test-box", true, false, None, true),
+            Err(boxlite_shared::errors::BoxliteError::Unsupported(_))
+        ));
+        assert_eq!(
+            resolve_spawn_cgroup_dir("test-box", true, true, None, false).unwrap(),
+            None
+        );
+        assert!(matches!(
+            resolve_spawn_cgroup_dir("test-box", true, true, None, true),
+            Err(boxlite_shared::errors::BoxliteError::Engine(_))
+        ));
+        assert_eq!(
+            resolve_spawn_cgroup_dir("test-box", true, true, Some(path.clone()), true).unwrap(),
+            Some(path)
         );
     }
 }

@@ -311,6 +311,8 @@ pub(crate) enum ControlError {
     #[error("timed out: {0}")]
     TimedOut(String),
     #[error("{0}")]
+    PauseCancelled(String),
+    #[error("{0}")]
     Failed(String),
     #[error("{0}")]
     ShimShutdown(String),
@@ -752,7 +754,9 @@ fn reply_status(reply: &ControlResponse) -> StatusCode {
         Err(ControlError::InvalidInput(_)) => StatusCode::BAD_REQUEST,
         Err(ControlError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
         Err(ControlError::InvalidState(_)) => StatusCode::CONFLICT,
-        Err(ControlError::TimedOut(_)) => StatusCode::GATEWAY_TIMEOUT,
+        Err(ControlError::TimedOut(_)) | Err(ControlError::PauseCancelled(_)) => {
+            StatusCode::GATEWAY_TIMEOUT
+        }
         Err(ControlError::Failed(_)) | Err(ControlError::ShimShutdown(_)) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
@@ -951,6 +955,7 @@ pub(crate) fn request(
         ControlError::InvalidInput(message) => BoxliteError::InvalidArgument(message),
         ControlError::InvalidState(message) => BoxliteError::InvalidState(message),
         ControlError::TimedOut(message) => BoxliteError::Engine(format!("timed out: {message}")),
+        ControlError::PauseCancelled(message) => BoxliteError::Engine(message),
         ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
             BoxliteError::Engine(message)
         }

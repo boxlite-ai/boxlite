@@ -182,6 +182,7 @@ pub(crate) struct BoxImpl {
     /// independent of handle lifetime.
     pub(crate) exec_shutdown_token: CancellationToken,
     auto_removed: AtomicBool,
+    paused_fence_unpersisted: Arc<AtomicBool>,
 
     /// Event listeners (from runtime options).
     pub(crate) event_listeners: Vec<Arc<dyn EventListener>>,
@@ -246,6 +247,7 @@ impl BoxImpl {
             shutdown_token,
             exec_shutdown_token,
             auto_removed: AtomicBool::new(false),
+            paused_fence_unpersisted: Arc::new(AtomicBool::new(false)),
             event_listeners: Vec::new(), // populated from runtime options
             live: OnceCell::new(),
             container_start: Arc::new(OnceCell::new()),
@@ -1245,6 +1247,8 @@ impl BoxImpl {
                 true
             };
             *current = state;
+            self.paused_fence_unpersisted
+                .store(false, Ordering::Release);
             (remove_checkpoint, row_exists)
         };
 
@@ -2114,18 +2118,26 @@ pub(super) fn ensure_no_active_mounts(
     }
 }
 
-fn fence_box_paused(box_id: &BoxID, state: &RwLock<BoxState>, box_manager: &super::BoxManager) {
+fn fence_box_paused(
+    box_id: &BoxID,
+    state: &RwLock<BoxState>,
+    box_manager: &super::BoxManager,
+    paused_fence_unpersisted: &AtomicBool,
+) {
     let snapshot = {
         let mut guard = state.write();
         guard.force_status(BoxStatus::Paused);
         guard.clone()
     };
     if let Err(error) = box_manager.save_box(box_id, &snapshot) {
+        paused_fence_unpersisted.store(true, Ordering::Release);
         tracing::error!(
             box_id = %box_id,
             %error,
             "failed to persist paused fence after checkpoint resume failure; keeping in-memory paused state"
         );
+    } else {
+        paused_fence_unpersisted.store(false, Ordering::Release);
     }
 }
 
@@ -2232,6 +2244,7 @@ impl BoxImpl {
         let layout = self.layout.clone();
         let box_id = self.id().clone();
         let state = Arc::clone(&self.state);
+        let paused_fence_unpersisted = Arc::clone(&self.paused_fence_unpersisted);
         let cancel = self.shutdown_token.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
 
@@ -2251,7 +2264,12 @@ impl BoxImpl {
 
             let vm_left_paused = resume_failed.load(Ordering::Acquire);
             if vm_left_paused {
-                fence_box_paused(&box_id, &state, &runtime.box_manager);
+                fence_box_paused(
+                    &box_id,
+                    &state,
+                    &runtime.box_manager,
+                    &paused_fence_unpersisted,
+                );
             }
 
             // Pause/resume can reset host vsock connections.
@@ -3960,6 +3978,141 @@ mod tests {
         );
 
         drop((litebox, child));
+    }
+
+    #[tokio::test]
+    async fn unpersisted_paused_fence_keeps_refresh_fenced_and_stop_retryable() {
+        let gate = Arc::new(StartGate::default());
+        let fixture = running_box_for_start_test(gate).await;
+        let bx = &fixture.box_impl;
+        let started_at = Utc::now();
+        let child = ChildGuard(
+            std::process::Command::new("sleep")
+                .arg("300")
+                .spawn()
+                .expect("spawn stand-in shim"),
+        );
+        let shim_pid = child.0.id();
+        let shim_start_time =
+            crate::util::process_start_time(shim_pid).expect("read stand-in start time");
+        std::fs::create_dir_all(bx.layout.root()).unwrap();
+        std::fs::write(
+            bx.layout.pid_file_path(),
+            format!("{shim_pid}\n{shim_start_time}\n"),
+        )
+        .unwrap();
+
+        let mut db_state = bx.state.read().clone();
+        db_state.status = BoxStatus::Running;
+        db_state.set_pid(Some(shim_pid));
+        db_state.started_at = Some(started_at);
+        bx.runtime.box_manager.save_box(bx.id(), &db_state).unwrap();
+        *bx.state.write() = db_state.clone();
+
+        // Fail persistence via a missing box ID while the handle's DB row remains Running.
+        let missing_id = BoxIDMint::mint();
+        fence_box_paused(
+            &missing_id,
+            &bx.state,
+            &bx.runtime.box_manager,
+            &bx.paused_fence_unpersisted,
+        );
+        assert_eq!(bx.state.read().status, BoxStatus::Paused);
+        assert!(bx.paused_fence_unpersisted.load(Ordering::Acquire));
+
+        // Update an unrelated DB field and verify refresh keeps the Paused fence while syncing it.
+        db_state.exit_code = Some(42);
+        bx.runtime.box_manager.save_box(bx.id(), &db_state).unwrap();
+
+        let refreshed = bx
+            .refresh_state()
+            .expect("unpersisted paused fence must not fail as earlier VM");
+        assert_eq!(refreshed.status, BoxStatus::Paused);
+        assert_eq!(refreshed.exit_code, Some(42));
+        assert_eq!(bx.state.read().status, BoxStatus::Paused);
+        assert_eq!(bx.state.read().exit_code, Some(42));
+        assert!(bx.paused_fence_unpersisted.load(Ordering::Acquire));
+
+        let cached = bx
+            .refresh_cached_state(&db_state)
+            .expect("refresh_cached_state must stay fenced for same live VM");
+        assert_eq!(cached.status, BoxStatus::Paused);
+        assert!(bx.paused_fence_unpersisted.load(Ordering::Acquire));
+
+        // A genuinely replaced VM (different pid or started_at) must still fail as earlier VM.
+        let mut new_pid_state = db_state.clone();
+        new_pid_state.set_pid(Some(999_998));
+        let err = bx
+            .refresh_cached_state(&new_pid_state)
+            .expect_err("different pid must be rejected as earlier VM");
+        assert!(
+            matches!(err, BoxliteError::Stopped(ref msg) if msg.contains("earlier VM")),
+            "unexpected error: {err:?}"
+        );
+
+        let mut new_start_state = db_state.clone();
+        new_start_state.started_at = Some(started_at + chrono::Duration::seconds(1));
+        let err = bx
+            .refresh_cached_state(&new_start_state)
+            .expect_err("different started_at must be rejected as earlier VM");
+        assert!(
+            matches!(err, BoxliteError::Stopped(ref msg) if msg.contains("earlier VM")),
+            "unexpected error: {err:?}"
+        );
+
+        // stop() must proceed through cleanup, persist Stopped, and clear the flag.
+        bx.stop()
+            .await
+            .expect("stop() must be retryable after unpersisted paused fence");
+        assert_eq!(bx.state.read().status, BoxStatus::Stopped);
+        assert!(!bx.paused_fence_unpersisted.load(Ordering::Acquire));
+        let persisted = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+        assert_eq!(persisted.status, BoxStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn unpersisted_paused_fence_clears_on_non_running_refresh_and_save_success() {
+        let gate = Arc::new(StartGate::default());
+        let fixture = running_box_for_start_test(gate).await;
+        let bx = &fixture.box_impl;
+
+        let missing_id = BoxIDMint::mint();
+        fence_box_paused(
+            &missing_id,
+            &bx.state,
+            &bx.runtime.box_manager,
+            &bx.paused_fence_unpersisted,
+        );
+        assert!(bx.paused_fence_unpersisted.load(Ordering::Acquire));
+
+        let mut stopped = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+        stopped.mark_stop();
+        let refreshed = bx
+            .refresh_cached_state(&stopped)
+            .expect("non-Running refresh should clear fence and apply state");
+        assert_eq!(refreshed.status, BoxStatus::Stopped);
+        assert_eq!(bx.state.read().status, BoxStatus::Stopped);
+        assert!(!bx.paused_fence_unpersisted.load(Ordering::Acquire));
+
+        // A failing save followed by a succeeding save clears the flag too.
+        fence_box_paused(
+            &missing_id,
+            &bx.state,
+            &bx.runtime.box_manager,
+            &bx.paused_fence_unpersisted,
+        );
+        assert!(bx.paused_fence_unpersisted.load(Ordering::Acquire));
+        fence_box_paused(
+            bx.id(),
+            &bx.state,
+            &bx.runtime.box_manager,
+            &bx.paused_fence_unpersisted,
+        );
+        assert!(!bx.paused_fence_unpersisted.load(Ordering::Acquire));
+        assert_eq!(
+            bx.runtime.box_manager.update_box(bx.id()).unwrap().status,
+            BoxStatus::Paused
+        );
     }
 }
 

@@ -407,7 +407,9 @@ fn pause(socket: &Path, guard: &mut ResumeGuard<'_>) -> BoxliteResult<()> {
         Err(error) => {
             if matches!(
                 error,
-                ControlError::Unsupported(_) | ControlError::InvalidInput(_)
+                ControlError::Unsupported(_)
+                    | ControlError::InvalidInput(_)
+                    | ControlError::PauseCancelled(_)
             ) {
                 // These rejections happen before the VM enters the paused state.
                 guard.state = ResumeState::Done;

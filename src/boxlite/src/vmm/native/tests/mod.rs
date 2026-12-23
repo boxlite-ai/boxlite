@@ -795,6 +795,14 @@ fn native_control_maps_vm_status_and_control_errors() {
         }),
         VmmError::Io(error) if error.kind() == io::ErrorKind::TimedOut
     ));
+    assert!(matches!(
+        map_control_error(Error::Control {
+            operation: "pause",
+            reason: ControlReason::PauseCancelled,
+        }),
+        VmmError::PauseCancelled(ref message)
+            if message.contains("pause") && message.contains("cancelled")
+    ));
     for reason in [ControlReason::InvalidState, ControlReason::TerminalOutcome] {
         assert!(matches!(
             map_control_error(Error::Control {

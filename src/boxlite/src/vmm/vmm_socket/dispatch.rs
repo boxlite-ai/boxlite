@@ -303,6 +303,7 @@ fn dispatch_memory_control_checks_capability_and_maps_replies_and_errors() {
 fn control_error(error: VmmError) -> ControlError {
     match error {
         VmmError::Unsupported(op) => ControlError::Unsupported(op.into()),
+        VmmError::PauseCancelled(msg) => ControlError::PauseCancelled(msg),
         VmmError::Runtime(BoxliteError::InvalidArgument(msg)) => ControlError::InvalidInput(msg),
         VmmError::Runtime(BoxliteError::InvalidState(msg)) => ControlError::InvalidState(msg),
         VmmError::Io(e) if e.kind() == io::ErrorKind::TimedOut => {

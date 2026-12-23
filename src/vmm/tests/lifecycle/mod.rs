@@ -530,8 +530,9 @@ fn pause_timeout_cancels_own_unconsumed_park_and_advances_epoch() {
     assert_error(
         control.pause(Duration::from_millis(10)),
         "pause",
-        ControlReason::DeadlineTimeout,
+        ControlReason::PauseCancelled,
     );
+    assert_eq!(control.status(), VmStatus::Running);
     assert!(events.wait(Some(WAIT)).unwrap().is_none());
     assert!(lifecycle.state().command.is_none());
     assert_eq!(lifecycle.state().epoch, 1);
@@ -554,11 +555,20 @@ fn pause_timeout_cancels_own_unconsumed_park_and_advances_epoch() {
     assert!(lifecycle.drive(1));
     assert_eq!(control.status(), VmStatus::Pausing);
     assert_eq!(lifecycle.state().epoch, 2);
-    // An already-accepted Pausing transition is not disturbed by pause() timing out.
+    // An already-accepted Pausing transition is not disturbed by pause() timing out,
+    // and owning await_pause still reports DeadlineTimeout (distinct from PauseCancelled).
     assert_error(
         control.pause(Duration::from_millis(10)),
         "pause",
         ControlReason::InvalidState,
+    );
+    let consumed_state = lifecycle.state();
+    assert_error(
+        lifecycle
+            .await_pause(consumed_state, 2, Duration::ZERO, true)
+            .map_err(|reason| super::control_error("pause", reason)),
+        "pause",
+        ControlReason::DeadlineTimeout,
     );
     assert_error(
         control.wait_paused(Duration::ZERO),
@@ -619,7 +629,7 @@ fn concurrent_wait_paused_sees_invalid_state_when_pause_cancels_epoch() {
         assert_error(
             owner.join().unwrap(),
             "pause",
-            ControlReason::DeadlineTimeout,
+            ControlReason::PauseCancelled,
         );
         cancelled_rx.recv_timeout(WAIT).unwrap();
         assert_error(

@@ -2723,6 +2723,7 @@ impl RuntimeImpl {
         let box_id = config.id.clone();
         let original_status = state.status;
         let original_pid = state.pid;
+        let original_started_at = state.started_at;
         let original_lock_id = state.lock_id;
         let original_pending_memory_restore = state.pending_memory_restore;
         if state.lock_id.is_none() {
@@ -2793,16 +2794,20 @@ impl RuntimeImpl {
         let mut retire_checkpoint = false;
         match shim {
             Some(record) => {
-                if has_checkpoint && state.status != BoxStatus::Running {
-                    // Delivery crossed the DB latch boundary, but Running was
-                    // never committed. Fence as Paused without adopting it or
-                    // registering a Running watcher, and preserve checkpoint/.
+                if state.status == BoxStatus::Paused
+                    || (has_checkpoint && state.status != BoxStatus::Running)
+                {
+                    // Delivery crossed the DB latch boundary without committing
+                    // Running (preserve checkpoint/), or a Paused fence was
+                    // persisted without a checkpoint/ directory. Keep it fenced
+                    // as Paused without adopting it or registering a Running watcher.
                     state.set_status(BoxStatus::Paused);
                     state.set_pid(Some(record.pid));
                     state.started_at = None;
                     state.pending_memory_restore = false;
                     if state.status != original_status
                         || state.pid != original_pid
+                        || state.started_at != original_started_at
                         || state.lock_id != original_lock_id
                         || state.pending_memory_restore != original_pending_memory_restore
                     {
@@ -2811,7 +2816,8 @@ impl RuntimeImpl {
                     tracing::warn!(
                         box_id = %box_id,
                         pid = record.pid,
-                        "Fenced live uncommitted checkpoint shim as Paused"
+                        has_checkpoint,
+                        "Fenced live uncommitted checkpoint or paused shim as Paused"
                     );
                     return Ok(None);
                 }

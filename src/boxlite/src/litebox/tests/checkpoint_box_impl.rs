@@ -1090,6 +1090,86 @@ async fn checkpoint_pause_timeout_and_invalid_state_keep_resume_guard_armed() {
     }
 }
 
+#[tokio::test]
+async fn checkpoint_pause_cancelled_disarms_resume_guard_and_timeout_resume_failure_fences() {
+    // Part A: PauseCancelled means Park was cancelled before taking effect;
+    // ResumeGuard must be disarmed (no Resume, no Paused fence).
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    prepare_checkpoint_disks(bx);
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let resumes_server = Arc::clone(&resumes);
+    vmm_socket::serve(&bx.layout.sockets().vmm_sock(), move |op, _| {
+        let ControlOp::Vm { command } = op else {
+            panic!()
+        };
+        match command {
+            VmCommand::Pause => Err(ControlError::PauseCancelled(
+                "pause: timed out before taking effect and was cancelled".into(),
+            )),
+            VmCommand::Save => Ok(ControlReply::Vm(VmReply::Saved)),
+            VmCommand::Resume => {
+                resumes_server.fetch_add(1, Ordering::SeqCst);
+                Ok(ControlReply::Vm(VmReply::Resumed))
+            }
+            VmCommand::Stop => panic!("unexpected stop command"),
+        }
+    })
+    .unwrap();
+
+    let error = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("PauseCancelled must fail capture");
+    assert!(
+        matches!(error, BoxliteError::Engine(ref msg)
+            if msg.contains("pause") && msg.contains("cancelled") && !msg.contains("paused")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(bx.state.read().status, BoxStatus::Running);
+
+    // Part B: TimedOut keeps ResumeGuard armed; if Resume then fails, box is fenced Paused.
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    prepare_checkpoint_disks(bx);
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let resumes_server = Arc::clone(&resumes);
+    vmm_socket::serve(&bx.layout.sockets().vmm_sock(), move |op, _| {
+        let ControlOp::Vm { command } = op else {
+            panic!()
+        };
+        match command {
+            VmCommand::Pause => Err(ControlError::TimedOut("pause deadline".into())),
+            VmCommand::Save => Ok(ControlReply::Vm(VmReply::Saved)),
+            VmCommand::Resume => {
+                resumes_server.fetch_add(1, Ordering::SeqCst);
+                Err(ControlError::InvalidState("not paused".into()))
+            }
+            VmCommand::Stop => panic!("unexpected stop command"),
+        }
+    })
+    .unwrap();
+
+    let error = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("TimedOut with failed Resume must fail capture");
+    assert!(
+        matches!(error, BoxliteError::Engine(ref msg)
+            if msg.contains("pause deadline") && msg.contains("paused")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(bx.state.read().status, BoxStatus::Paused);
+}
+
 #[test]
 fn ensure_no_active_mounts_handles_all_four_outcomes() {
     use crate::vmm::{ControlMount, VmmError};

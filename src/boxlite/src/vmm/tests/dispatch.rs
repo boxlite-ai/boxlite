@@ -319,6 +319,33 @@ fn vm_contract_save_publishes_dual_files_and_maps_typed_errors() {
         .unwrap(),
         Err(ControlError::InvalidState(msg)) if msg == "not paused"
     ));
+
+    struct CancelledPause;
+    impl VmControl for CancelledPause {
+        fn pause(&self, _: Duration) -> VmmResult<()> {
+            Err(VmmError::PauseCancelled(
+                "pause: timed out before taking effect and was cancelled".into(),
+            ))
+        }
+    }
+    let cancel_path = tmp.path().join("cancel.sock");
+    let _cancel_listener = serve_control(&cancel_path, tmp.path(), VmmKind::Native, || {
+        Some(Arc::new(CancelledPause))
+    })
+    .unwrap();
+    assert!(matches!(
+        vmm_socket::exchange(
+            &cancel_path,
+            ControlOp::Vm {
+                command: VmCommand::Pause,
+            },
+            None,
+            WAIT,
+        )
+        .unwrap(),
+        Err(ControlError::PauseCancelled(msg))
+            if msg.contains("pause") && msg.contains("cancelled")
+    ));
 }
 
 #[test]
