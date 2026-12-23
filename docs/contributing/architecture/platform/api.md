@@ -1060,6 +1060,15 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 `204` with no body if the box exists and `404` if the lookup finds no match.
 Unexpected lookup failures return `500`.
 
+#### Box identity during startup
+
+Start accepts a Box ID or name. Once the API accepts the request, it checks
+readiness against the resolved ID.
+
+For example, Box A disappears during startup and Box B is named after A's ID.
+The API reports that A disappeared. B's readiness or deletion errors cannot
+change that result.
+
 </details>
 
 <details>
