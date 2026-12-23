@@ -269,7 +269,7 @@ function only<T>(items?: T[]) {
 }
 
 // Older validators can contain identical pins but skip the serving executable check.
-// Only accept the exact scripts the GCP provider generates for the two startup phases.
+// Compare complete generated validators. These templates are never submitted to OS Config.
 function pinnedBinaryPolicy({ run, project, zone, assignment, revision, release, identity, labels }: ComplianceRequest) {
   if (!release) return
   const result = run('gcloud', ['compute', 'os-config', 'os-policy-assignments', 'describe', assignment,
@@ -283,11 +283,12 @@ function pinnedBinaryPolicy({ run, project, zone, assignment, revision, release,
     identity, port: RUNNER_PORT, requireServingVersion: binary?.id === ENROLLED_RUNNER_POLICY,
     binary: { ...releaseArtifactFor(release), source: 'release' as const, identity },
   }
+  const variants = [{}, { waitForStartup: true }, { waitForStartup: true, allowDowngrade: true }]
   if (!release.pins || release.tag !== 'v' + identity || policy.revisionId !== revision ||
       (labels && !matchesRunnerFilter(policy.instanceFilter, labels)) ||
       binary?.mode !== 'ENFORCEMENT' || group?.inventoryFilters?.length || validate?.interpreter !== 'NONE' ||
       validate.file || validate.args?.length ||
-      ![false, true].some(waitForStartup => validate.script === renderPolicyScripts({ ...target, waitForStartup }).validate)) {
+      !variants.some(options => validate.script === renderPolicyScripts({ ...target, ...options }).validate)) {
     throw new Error(`Live Runner policy ${assignment} does not verify the selected ${release.tag} digests`)
   }
   return binary.id

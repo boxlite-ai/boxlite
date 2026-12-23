@@ -50,7 +50,8 @@ import {
 import { encodeUpgradePayload, renderPolicyScripts } from '../stack/runner-upgrade.ts'
 import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import { RUNNER_PORT, runnerNamePrefix, runnerPolicyBatches } from '../stack/runners.ts'
-import { resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { releaseArtifactFor, resolveRunnerBinary, type ResolvedRunnerBinary } from '../stack/runner-binary.ts'
+import { releaseRunner } from '../stack/runner-registry.ts'
 import { gcpHosts, matchesRunnerFilter, runnerLabelsKey, RunnerUpdateError, verifyAssignmentInventory } from './gcp-runner-inventory.ts'
 
 export { RunnerUpdateError }
@@ -157,6 +158,29 @@ const selected = (hosts: Host[], named: string[]): Host[] => {
   return hosts.filter((host) => named.includes(host.label) || named.includes(host.target))
 }
 
+// Every batch and the boot script must retain the same pins after a manual rollback.
+async function pinRollback(binary: ResolvedRunnerBinary): Promise<ResolvedRunnerBinary> {
+  if (binary.release?.pins) return binary
+  const tag = 'v' + binary.version
+  const read = async (url: string) => {
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) })
+    if (response.status !== 200) throw new Error(`HTTP ${response.status} reading ${url}`)
+    return response.json()
+  }
+  try {
+    const candidate = await read(`https://github.com/boxlite-ai/boxlite/releases/download/${tag}/release-candidate.json`)
+    const release = releaseRunner(binary.version, JSON.stringify(candidate))
+    if (candidate.tag !== tag || candidate.sha !== release.pins?.sha) {
+      throw new Error('Runner and release identities differ')
+    }
+    const commit = await read(`https://api.github.com/repos/boxlite-ai/boxlite/commits/refs%2Ftags%2F${tag}`)
+    if (commit.sha !== candidate.sha) throw new Error('Release tag does not match the published commit')
+    return { ...binary, ...releaseArtifactFor(release) }
+  } catch (error) {
+    throw new RunnerUpdateError(`Cannot verify Runner rollback ${tag}: ${error instanceof Error ? error.message : error}`)
+  }
+}
+
 export type UpdateInput = {
   argv: string[]
   environment?: NodeJS.ProcessEnv
@@ -227,7 +251,7 @@ export const updateRunners = async ({
    * inherited: a build is addressed by a commit and staged per stage, and
    * installing one is what deploying that commit does.
    */
-  const binary = resolveRunnerBinary({
+  const requested = resolveRunnerBinary({
     environment: {
       ...environment,
       ...(version ? { VERSION: version } : {}),
@@ -256,6 +280,7 @@ export const updateRunners = async ({
   )
   if (hosts.length === 0) throw new RunnerUpdateError(`no running runner in ${config.app}/${scope.stage}`)
 
+  const binary = home.identity.home === 'gcp' && allowDowngrade ? await pinRollback(requested) : requested
   const payload = encodeUpgradePayload({
     identity: binary.identity,
     binary,

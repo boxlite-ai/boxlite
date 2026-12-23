@@ -140,6 +140,9 @@ The inventory check stops if the checkpoint lacks a canary assignment or GCE lis
 Running instance names, IDs, zones, Runner labels, assignment filters and live revisions must match the Pulumi checkpoint.
 
 Each assignment must use a recognized validator that checks the running executable at `/proc/<pid>/exe` against the installed binary digest and the pinned release.
+The check accepts the final validator from a [manual GCP rollback](runners.md#upgrade-or-roll-back-a-release) when its commit and both digests match the selected Runner.
+It rejects interim policies and validators that resolve a version at runtime.
+
 After all batches converge, the deployer reads every report again. Each must show compliance with the selected revision and be at most 90 minutes old at the final check.
 
 If a host is ahead or its policy cannot verify the running binary, reconcile the fleet separately.
