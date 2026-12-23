@@ -275,6 +275,17 @@ func (l *TargetLease) FinishMigrationRollback(req RestoreRequest) error {
 	return l.write(*record)
 }
 
+// PublishedMigration returns the inputs of the exact disk accepted by this
+// operation. Replacements must never inherit an earlier Box's bindings.
+func (l *TargetLease) PublishedMigration() (*RestoreRequest, error) {
+	record, err := l.read()
+	if err != nil || record == nil || record.Stage != "accepted" ||
+		record.PublishedID == "" || record.PublishedID != record.AcceptedID || record.Request.Archive.SourceNativeID == "" {
+		return nil, err
+	}
+	return &record.Request, nil
+}
+
 // ReturnKey separates a replacement create or import from the checkpoint it supersedes.
 func (l *TargetLease) ReturnKey() (string, error) {
 	record, err := l.read()
