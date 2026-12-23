@@ -371,7 +371,19 @@ pub unsafe extern "C" fn boxlite_image_pull(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    image_pull(handle, image_ref, cb, user_data, out_error)
+    image_pull(handle, image_ref, cb, user_data, out_error, false)
+}
+
+/// Check a migration image with the same callback ownership as an image pull.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_check_image(
+    handle: *mut CBoxliteImageHandle,
+    image_ref: *const c_char,
+    cb: CBoxImagePullCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    image_pull(handle, image_ref, cb, user_data, out_error, true)
 }
 
 #[unsafe(no_mangle)]
@@ -613,6 +625,7 @@ unsafe fn image_pull(
     cb: CBoxImagePullCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
+    migration: bool,
 ) -> BoxliteErrorCode {
     unsafe {
         if handle.is_null() {
@@ -641,7 +654,12 @@ unsafe fn image_pull(
         let user_data_addr = user_data as usize;
 
         handle_ref.tokio_rt.spawn(async move {
-            let result = core_handle.pull(&image_ref).await.map(|image| {
+            let pulled = if migration {
+                core_handle.pull_for_runner(&image_ref).await
+            } else {
+                core_handle.pull(&image_ref).await
+            };
+            let result = pulled.map(|image| {
                 crate::event_queue::OwnedFfiPtr::new_with(
                     Box::new(CImagePullResult::new(
                         image.reference(),

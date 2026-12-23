@@ -100,6 +100,18 @@ impl ImageObject {
         &self.manifest.manifest_digest
     }
 
+    /// Check the same pin and defaults during the pre-stop probe and import.
+    pub(crate) async fn restart_config(&self) -> BoxliteResult<super::ContainerImageConfig> {
+        let pin = super::restart_digest(self.reference())?;
+        if !self.blob_source.matches_pin(pin, self.manifest_digest())? {
+            return Err(BoxliteError::Storage(
+                "unexpected restart image digest".into(),
+            ));
+        }
+        let config = self.load_config_shared().await?;
+        super::ContainerImageConfig::from_oci_config(&config)
+    }
+
     /// Sum of the layer sizes the manifest declared, in bytes.
     ///
     /// A layer whose size the manifest did not declare (`size <= 0`) counts as
