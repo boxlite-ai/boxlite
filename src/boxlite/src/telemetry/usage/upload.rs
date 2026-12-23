@@ -1,9 +1,9 @@
 //! The standalone uploader owns the network request. Its separate sender
 //! lock excludes competing uploads but never blocks a client-side increment.
 use super::{
-    counts::Snapshot,
+    counts::{Context, Snapshot},
     events::{self, Trace},
-    rotation::Pending,
+    rotation::{Batch, Pending},
     schedule::{Active, Due},
     state::{self, State},
 };
@@ -58,10 +58,37 @@ impl<'a> Marker<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum CountReport<'a> {
+    Cumulative(&'a Snapshot),
+    Delta {
+        day: chrono::NaiveDate,
+        batch_id: Uuid,
+        #[serde(flatten)]
+        context: &'a Context,
+        counts: &'a std::collections::BTreeMap<String, u64>,
+    },
+}
+
+impl<'a> From<&'a Batch> for CountReport<'a> {
+    fn from(batch: &'a Batch) -> Self {
+        match batch.batch_id {
+            Some(batch_id) => Self::Delta {
+                day: batch.end.day,
+                batch_id,
+                context: &batch.end.context,
+                counts: &batch.counts,
+            },
+            None => Self::Cumulative(&batch.end),
+        }
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Payload<'a> {
     ActiveToday(Marker<'a>),
-    PendingDays(&'a [Snapshot]),
+    PendingDays(Vec<CountReport<'a>>),
     Events(&'a [Trace]),
 }
 
@@ -138,11 +165,19 @@ impl Sender<'_> {
         Ok(())
     }
 
-    async fn counts(&self, pending: &Pending) -> io::Result<()> {
-        if !pending.series.is_empty() {
-            self.post(Payload::PendingDays(&pending.series)).await?;
-            self.checked_state()?
-                .confirm(self.endpoint, pending, Utc::now().date_naive())?;
+    async fn counts(&self, mut pending: Pending) -> io::Result<()> {
+        // Allow one follow-up for increments made after a failed historical batch froze.
+        for _ in 0..2 {
+            if pending.series.is_empty() {
+                break;
+            }
+            self.post(Payload::PendingDays(
+                pending.series.iter().map(CountReport::from).collect(),
+            ))
+            .await?;
+            pending.series =
+                self.checked_state()?
+                    .confirm(self.endpoint, &pending, Utc::now().date_naive())?;
         }
         Ok(())
     }
@@ -157,7 +192,8 @@ impl Sender<'_> {
         }
         // A sealed segment with no eligible samples can be discarded locally.
         self.checked_state()?
-            .confirm(self.endpoint, pending, Utc::now().date_naive())
+            .confirm(self.endpoint, pending, Utc::now().date_naive())?;
+        Ok(())
     }
 
     async fn flush(&self, through: chrono::NaiveDate) -> io::Result<()> {
@@ -168,7 +204,7 @@ impl Sender<'_> {
             journals: std::mem::take(&mut counts.journals),
         };
         // A failure in either request must leave only its own data pending.
-        let count_result = self.counts(&counts).await;
+        let count_result = self.counts(counts).await;
         let trace_result = self.traces(&traces).await;
         count_result.and(trace_result)
     }

@@ -125,7 +125,7 @@ after commit. Changing the URL alone cannot translate between the two.
 
 ```text
 first active call  ──► POST active_today ──► 204
-counter snapshot   ──► POST pending_days ──► 204 ──► acknowledge counters
+counter delta      ──► POST pending_days ──► 204 ──► acknowledge counters
 sampled operations ──► POST events ─────────► 204 ──► remove sealed journal
 ```
 
@@ -176,7 +176,7 @@ reports Python Cloud activity. Two more requests deliver earlier local data.
   "pending_days": [
     {
       "day": "2026-01-01",
-      "series_id": "bc7896a249eb413993deb4535af0e5fc",
+      "batch_id": "bc7896a249eb413993deb4535af0e5fc",
       "source": "sdk", "sdk": "python", "sdk_version": "0.17",
       "runtime_version": "0.17", "backend": "local", "ci": "no",
       "counts": {
@@ -210,9 +210,16 @@ include the current day. Each nonempty component has its own POST and
 acknowledgement, so a rejected count upload still allows trace delivery.
 The receiver records each request's trusted ingress location separately.
 
-A series belongs to one day and set
-of dimensions. Merge cumulative counts by maximum per UUID, day, series and
-key.
+Each of up to 128 rows in `pending_days` reports positive increments for
+one UTC day and one set of client dimensions. A new `batch_id` identifies
+each frozen delta. Store it once per installation and sum batches. A retry
+reuses the same ID and contents, including the operation day. The first
+accepted request fixes each marker or batch's receipt time and location.
+
+Upgrade the receiver before the clients. For compatibility, a row carrying
+`series_id` instead of `batch_id` is a cumulative snapshot. Merge those
+by maximum per installation, day, series and key. Reject rows with both IDs.
+Both formats use `v: 1` and the same endpoint.
 
 Historical A counts can recover a missed active day. Events never
 activate a user. Deduplicate them by UUID and event ID.
@@ -241,7 +248,7 @@ to avoid copying one user's UUID to other machines.
 Each series uses a fixed-size mmap file for one UTC day. Producers
 increment registered counters atomically. The sender reads each counter
 atomically, so a call that changes several counters can straddle two
-snapshots. The next cumulative snapshot includes both changes.
+snapshots. The next upload covers any increments after each counter was read.
 
 A client can reuse a mapping for up to one second. Each call checks
 preferences, the receiver, the user state directory, the UTC day and
@@ -253,8 +260,22 @@ reference within a resource namespace. Incomplete JSONL lines are skipped
 during recovery. The client caps each active segment at 16 MiB.
 
 At UTC midnight the next write selects a new series. Pending days remain
-eligible regardless of time offline. Acknowledging a snapshot of 100
-while the live count reaches 120 leaves 120 eligible for the next upload.
+eligible regardless of time offline. Each new counter file uses a
+`delta-` prefix and a distinct format tag so cumulative uploaders skip it.
+The helper can still drain older files using their original series IDs.
+
+The uploader holds `sender.lock` and subtracts each confirmed `.ack` value
+from the mapped total. Before POST it saves the difference, batch UUID and
+ending snapshot to `.pending`. After 204 it saves that snapshot to `.ack`
+before deleting `.pending`. A retry reuses the saved batch. If the ack
+already matches the saved end, cleanup resumes without resending.
+
+For example, reading 100 with 60 confirmed sends 40. If the live value
+reaches 120 before the response, the next delta is 20. A historical retry
+can send that remainder immediately in a second request. An acknowledged
+historical file with unchanged totals is removed. Upload times can slip
+while clients are idle, so deltas describe actual snapshots, not fixed
+hourly windows.
 
 First use requests bypass the interval. With a six-hour period, Python
 embedded at 09:00, Python Cloud at 09:30 and CLI Cloud at 10:00 each
@@ -341,7 +362,7 @@ the measured latency.
 
 The client reserves journal space in 256 KiB chunks. It stops allocating
 journal chunks at a 64 MiB user budget and reserves another 16 MiB for
-counters and acknowledgements. These are admission thresholds. File
+counters, frozen batches and acknowledgements. These are admission thresholds. File
 system metadata and temporary files can affect actual disk usage. The
 uploader gives up after 250 ms of contention on its state lock. Producers
 do not acquire that lock. Check `boxlite telemetry status` for a local gap
