@@ -1,8 +1,24 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
-import { Activity, AlertCircle, Bot, CheckCircle, Clock, Plus, RefreshCw, ShieldCheck } from '@/components/ui/icon'
+import { generatePath } from 'react-router-dom'
+import { RoutePath } from '@/enums/RoutePath'
+import {
+  Activity,
+  AlertCircle,
+  ArrowDown,
+  ArrowLeft,
+  Bot,
+  CheckCircle,
+  Clock,
+  Pencil,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  SquareTerminal,
+} from '@/components/ui/icon'
+import { Textarea } from '@/components/ui/textarea'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { useApi } from '@/hooks/useApi'
@@ -352,6 +368,50 @@ function NewAgent({ org, close, opened }: { org: string; close: () => void; open
   )
 }
 
+function recordText(record: unknown, key: string) {
+  if (!record || typeof record !== 'object') return
+  const value = Reflect.get(record, key)
+  return typeof value === 'string' ? value : undefined
+}
+
+function RecordedPart({ part }: { part: unknown }) {
+  if (!part || typeof part !== 'object' || ('type' in part && part.type === 'text'))
+    return <span>{describePart(part)}</span>
+  const state = 'state' in part ? part.state : undefined
+  const status = recordText(state, 'status') || recordText(part, 'status')
+  const input = state && typeof state === 'object' && 'input' in state ? state.input : undefined
+  const name =
+    recordText(part, 'command') ||
+    recordText(input, 'command') ||
+    recordText(part, 'name') ||
+    recordText(part, 'tool') ||
+    recordText(part, 'type') ||
+    'Details'
+  const target = recordText(input, 'filePath')
+  return (
+    <details className="my-1.5 rounded-control border border-border bg-muted/20">
+      <summary className="cursor-pointer px-3 py-2 font-mono text-meta focus-visible:outline-ring">
+        {name}
+        {target && ' ' + target}
+        {status && (
+          <span
+            className={cn(
+              'ml-2 font-sans text-muted-foreground',
+              ['failed', 'error'].includes(status) && 'text-destructive',
+            )}
+          >
+            {' · '}
+            {status}
+          </span>
+        )}
+      </summary>
+      <pre className="max-h-60 overflow-auto whitespace-pre-wrap border-t border-border p-3 text-meta">
+        {JSON.stringify(part, null, 2).slice(0, 12000)}
+      </pre>
+    </details>
+  )
+}
+
 function Conversation({
   org,
   entry,
@@ -378,7 +438,18 @@ function Conversation({
   const [busy, lock] = useState(false)
   const [editing, rename] = useState(false)
   const [newName, setName] = useState(label(entry))
-  const bottom = useRef<HTMLDivElement>(null)
+  const transcript = useRef<HTMLDivElement>(null)
+  const opened = useRef(false)
+  const firstTurn = useRef<HTMLElement>(null)
+  const anchor = useRef<{ element: HTMLElement; top: number } | null>(null)
+  function rememberScroll() {
+    const pending = anchor.current
+    if (pending) pending.top = pending.element.getBoundingClientRect().top
+  }
+  function latest() {
+    const el = transcript.current
+    if (el) el.scrollTop = el.scrollHeight
+  }
   const history = useInfiniteQuery({
     queryKey: ['agent-history', path],
     enabled: running,
@@ -389,6 +460,18 @@ function Conversation({
     queryFn: async ({ signal, pageParam }) =>
       (await http.get<Snapshot>(path + '/turns', { signal, params: { pageToken: pageParam } })).data,
   })
+  function loadEarlier() {
+    const element = firstTurn.current
+    if (element) anchor.current = { element, top: element.getBoundingClientRect().top }
+    void history.fetchNextPage()
+  }
+  useLayoutEffect(() => {
+    if (history.isFetchingNextPage || !anchor.current) return
+    const { element, top } = anchor.current
+    anchor.current = null
+    if (element.isConnected && transcript.current)
+      transcript.current.scrollTop += element.getBoundingClientRect().top - top
+  }, [history.isFetchingNextPage, history.data])
   const turns = history.data?.pages.flatMap((p) => p.items).reverse() ?? []
   const queued = history.data?.pages[0]?.queue ?? []
   const detail = useQuery<Turn>({
@@ -446,10 +529,12 @@ function Conversation({
       clearTimeout(timer)
     }
   }, [path, http, attempt, running, cache])
-  const latestTurn = turns.at(-1)
-  useEffect(() => {
-    bottom.current?.scrollIntoView({ block: 'nearest' })
-  }, [latestTurn?.id, latestTurn?.items.length, turn?.status])
+  useLayoutEffect(() => {
+    if (history.isSuccess && !opened.current && running) {
+      latest()
+      opened.current = true
+    }
+  }, [history.isSuccess, running])
   async function run(action: () => Promise<void>) {
     if (busy) return
     lock(true)
@@ -460,15 +545,19 @@ function Conversation({
       void history.refetch()
       void detail.refetch()
     } catch (e) {
+      void detail.refetch()
       report(problem(e) + ' Check the current state before retrying.')
     } finally {
       lock(false)
     }
   }
   const turnPath = path + '/turns/' + encodeURIComponent(turn?.id ?? '')
+  const canWrite = online && running && !busy && !!text.trim()
+  const canSend = canWrite && (!active || native)
+  const canSteer = canWrite && !!active
   async function send(steer = false) {
+    if (!(steer ? canSteer : canSend)) return
     const message = text.trim()
-    if (!message) return
     await run(async () => {
       if (steer) await http.post(turnPath + '/steer', { text: message })
       else {
@@ -480,12 +569,12 @@ function Conversation({
     })
   }
   return (
-    <section className="flex min-w-0 flex-1 flex-col">
-      <header className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-        <Button variant="quiet" size="sm" className="md:hidden" onClick={back}>
-          Back
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5 sm:px-4">
+        <Button variant="quiet" size="icon-sm" aria-label="Back to sessions" className="md:hidden" onClick={back}>
+          <ArrowLeft aria-hidden />
         </Button>
-        <div className="min-w-0 flex-1">
+        <div className={cn('min-w-0 flex-1', editing && 'basis-full')}>
           {editing ? (
             <form
               className="flex gap-2"
@@ -511,18 +600,44 @@ function Conversation({
             </form>
           ) : (
             <div className="flex items-center gap-2">
-              <h2 className="truncate font-semibold">{label(entry)}</h2>
-              <Button size="sm" variant="quiet" onClick={() => rename(true)}>
-                Rename
+              <h2 className="truncate text-body font-semibold" title={label(entry)}>
+                {label(entry)}
+              </h2>
+              <Button
+                size="icon-sm"
+                variant="quiet"
+                aria-label="Rename session"
+                title="Rename session"
+                onClick={() => {
+                  setName(label(entry))
+                  rename(true)
+                }}
+              >
+                <Pencil aria-hidden />
               </Button>
             </div>
           )}
           <p className="truncate text-meta text-muted-foreground" title={entry.agent_id}>
-            {entry.box_name} / {entry.provider} · {entry.agent_id}
+            {entry.box_name} · {providerLabel(entry)} <span className="hidden xl:inline">· {entry.agent_id}</span>
           </p>
         </div>
-        {active && (
+        {running && (
+          <Button variant="outline" size="sm" className="px-2" asChild>
+            <a
+              href={generatePath(RoutePath.BOX_TERMINAL, { boxId: encodeURIComponent(entry.box_id) })}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={'Open terminal for ' + entry.box_name + ' in a new tab'}
+              title="Open terminal in a new tab"
+            >
+              <SquareTerminal aria-hidden />
+              <span className="hidden lg:inline">Terminal</span>
+            </a>
+          </Button>
+        )}
+        {running && active && (
           <Button
+            size="sm"
             variant="danger"
             disabled={busy}
             onClick={() =>
@@ -535,8 +650,15 @@ function Conversation({
           </Button>
         )}
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
-        <div className="mx-auto grid max-w-3xl gap-5 break-words [overflow-wrap:anywhere]">
+      <div
+        ref={transcript}
+        onScroll={rememberScroll}
+        role="region"
+        aria-label="Conversation"
+        tabIndex={0}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 focus-visible:outline-ring focus-visible:-outline-offset-2 sm:p-5"
+      >
+        <div className="mx-auto grid max-w-3xl grid-cols-1 gap-5 break-words [overflow-wrap:anywhere]">
           {!running ? (
             <p>Box {entry.box_state}. Start it from Boxes, then refresh sessions.</p>
           ) : (
@@ -551,7 +673,7 @@ function Conversation({
                 </p>
               )}
               {history.hasNextPage && (
-                <Button variant="outline" disabled={history.isFetchingNextPage} onClick={() => history.fetchNextPage()}>
+                <Button variant="outline" disabled={history.isFetchingNextPage} onClick={loadEarlier}>
                   {history.isFetchingNextPage ? 'Loading…' : 'Load earlier turns'}
                 </Button>
               )}
@@ -559,9 +681,14 @@ function Conversation({
                 <p className="py-10 text-center text-muted-foreground">Send a task to get started.</p>
               )}
               {turns.map((t) => (
-                <section key={t.id} className="grid gap-3 border-t border-border pt-4">
+                <section
+                  key={t.id}
+                  ref={t === turns[0] ? firstTurn : null}
+                  className="grid min-w-0 grid-cols-1 gap-3 border-t border-border pt-4 first:border-0 first:pt-0"
+                >
                   <h2 className="text-meta text-muted-foreground">
-                    Turn · {t.id.slice(-8)} {t.id === turn?.id ? turn.status : t.status}
+                    Turn {t.id.slice(-8)} ·{' '}
+                    {(t.id === turn?.id ? turn.status : t.status)?.replaceAll('_', ' ') || 'Unknown'}
                   </h2>
                   {t.items.map((m, i) => {
                     const content = m.content ?? m.text ?? m.error ?? (m.type === 'idle' ? null : m)
@@ -575,20 +702,11 @@ function Conversation({
                         )}
                       >
                         <h3 className="mb-1 text-meta font-semibold text-muted-foreground">
-                          {m.type === 'user' ? 'You' : entry.provider}
+                          {m.type === 'user' ? 'You' : providerLabel(entry)}
                         </h3>
-                        {(Array.isArray(content) ? content : [content]).map((part, j) =>
-                          part && typeof part === 'object' && part.type !== 'text' ? (
-                            <details key={j} className="my-2 rounded-control border border-border p-3">
-                              <summary className="cursor-pointer font-mono text-meta">
-                                {String(part.tool ?? part.type ?? 'Details')}
-                              </summary>
-                              <pre className="mt-2 whitespace-pre-wrap text-meta">{describePart(part)}</pre>
-                            </details>
-                          ) : (
-                            <span key={j}>{describePart(part)}</span>
-                          ),
-                        )}
+                        {(Array.isArray(content) ? content : [content]).map((part, j) => (
+                          <RecordedPart key={j} part={part} />
+                        ))}
                       </article>
                     )
                   })}
@@ -631,7 +749,6 @@ function Conversation({
               ))}
             </>
           )}
-          <div ref={bottom} />
         </div>
       </div>
       {running && !!turn?.requests?.length && (
@@ -694,9 +811,9 @@ function Conversation({
           ))}
         </section>
       )}
-      <footer className="border-t border-border p-4">
+      <footer className="shrink-0 border-t border-border p-3 sm:px-4">
         {error && (
-          <p role="alert" className="mb-2 text-destructive">
+          <p role="alert" className="mb-2 max-h-14 overflow-auto text-meta text-destructive [overflow-wrap:anywhere]">
             {error}
           </p>
         )}
@@ -707,24 +824,42 @@ function Conversation({
             void send()
           }}
         >
-          <textarea
-            className={cn(field, 'min-h-20 resize-y')}
+          <Textarea
+            className="max-h-[14svh] min-h-12 resize-none"
             aria-label="Message"
-            placeholder="Describe a task or ask a follow-up…"
+            placeholder={active ? 'Guide the current task or add a follow-up…' : 'Describe a task or ask a follow-up…'}
             value={text}
             disabled={busy || !running}
             onChange={(e) => write(e.target.value)}
             onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && online) {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
                 e.preventDefault()
                 void send()
               }
             }}
           />
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <span role="status" className="mr-auto text-meta text-muted-foreground">
-              {online ? '● Live' : running ? 'Stream offline' : 'Offline'} · {turn?.status ?? entry.box_state}
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span role="status" className="mr-auto inline-flex items-center gap-1.5 text-meta text-muted-foreground">
+              <span className={cn('size-1.5 rounded-full', online ? 'bg-success' : 'bg-muted-foreground')} />
+              {online ? 'Live' : running ? 'Stream offline' : 'Box ' + entry.box_state}
             </span>
+            {running && !!turns.length && (
+              <Button
+                variant="quiet"
+                size="sm"
+                type="button"
+                onClick={() => {
+                  latest()
+                  rememberScroll()
+                }}
+                aria-label="Latest message"
+                className="px-1.5"
+                title="Latest message"
+              >
+                <ArrowDown aria-hidden />
+                <span className="hidden lg:inline">Latest</span>
+              </Button>
+            )}
             {!online && running && (
               <Button
                 type="button"
@@ -738,17 +873,12 @@ function Conversation({
               </Button>
             )}
             {active && (
-              <Button
-                type="button"
-                variant="outline"
-                disabled={!online || busy || !text.trim()}
-                onClick={() => send(true)}
-              >
-                Steer
+              <Button type="button" variant="outline" size="sm" disabled={!canSteer} onClick={() => send(true)}>
+                Steer now
               </Button>
             )}
-            <Button disabled={!online || busy || !text.trim() || (!!active && !native)}>
-              {active && native ? 'Queue' : 'Send'}
+            <Button size="sm" disabled={!canSend}>
+              {active && native ? 'Queue next' : 'Send'}
             </Button>
           </div>
         </form>

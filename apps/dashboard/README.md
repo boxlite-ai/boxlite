@@ -2101,10 +2101,15 @@ the new hosted routes. Existing agent calls remain available.
 
 With Box write access, open **Agents → New agent**, choose a running Box
 with model credentials and select OpenCode. Send “Run pwd and report the path”.
-Check the reply, rename the session and reopen it. During a long task, use
-**Steer** for an immediate instruction or **Queue** followed by **Promote**.
-**Stop** interrupts the current task. Opening another session releases the event
-subscription. It does not delete history.
+Check the reply, rename the session and reopen it.
+
+### Guide a task
+
+- **Steer now** sends an immediate instruction. **Stop** interrupts the task.
+- In OpenCode, **Queue next** saves a follow-up. **Promote** moves it into
+  the active turn.
+- Ctrl+Enter or Command+Enter follows **Send** or **Queue next**. If the
+  button is disabled, the shortcut leaves the draft in place.
 
 ### Find a session
 
@@ -2126,6 +2131,16 @@ OpenCode accepts a text reply for a single string field with a key.
 Other forms require structured answers that the dashboard cannot send.
 If OpenCode rejects a reply, the dashboard shows the error without retrying.
 
+Expand a command or tool to read its recorded details. A completed turn
+alone does not establish that a test passed. **Terminal** opens the selected
+running Box in a separate tab.
+
+### Read history
+
+New activity keeps your reading position. Choose **Latest** to jump to the
+bottom or **Back** on a phone to return to your filtered list. Opening
+another session releases the event subscription and preserves history.
+
 For a running Box, open a session and select **Load earlier turns** to read
 older messages. Both providers use `GET …/agents/{agentId}/turns` (newest
 first or `order=asc` for oldest first, default 20, `pageSize` 1–100). Pass `next_page_token` back as
@@ -2137,5 +2152,6 @@ the read exceeds its limits, the page reports unavailable history.
 
 Renaming an OpenCode session updates its native title before saving the
 console label. If the second write fails, retry the same title. A change made
-directly in OpenCode does not refresh the saved label. Codex labels are
-console-only. Queue and Promote are OpenCode actions.
+directly in OpenCode does not refresh the saved label.
+
+Codex labels are console-only. **Queue next** and **Promote** are OpenCode actions.

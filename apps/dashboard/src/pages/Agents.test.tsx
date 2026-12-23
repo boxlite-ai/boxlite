@@ -47,7 +47,7 @@ describe('Agents workspace', () => {
       })
     expect(test()).toBe(true)
   }
-  async function open(provider: string, requests: unknown[] = []) {
+  async function open(provider: string, requests: unknown[] = [], earlier = false) {
     const session = {
       box_id: 'box',
       box_name: 'dev',
@@ -79,6 +79,7 @@ describe('Agents workspace', () => {
                 ],
               },
             ],
+            next_page_token: earlier ? 'older' : undefined,
             queue: [],
           },
         }
@@ -95,6 +96,64 @@ describe('Agents workspace', () => {
     await click('Inspect retries')
     await ready(() => !!button('Stop') && !!host.textContent?.includes('Live'))
   }
+  async function shortcut(modifier: 'ctrlKey' | 'metaKey') {
+    const input = host.querySelector('textarea')
+    const change = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+    if (!input || !change) throw Error('Missing composer')
+    await act(() => {
+      change.call(input, 'Check retries')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(() => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', [modifier]: true, bubbles: true, cancelable: true }),
+      )
+    })
+    return input.value
+  }
+  it('keeps the draft when the dashboard disables Send during an active turn', async () => {
+    await open('codex')
+    expect(button('Send')?.disabled).toBe(true)
+    const draft = await shortcut('ctrlKey')
+    expect(http.post).not.toHaveBeenCalled()
+    expect(draft).toBe('Check retries')
+  })
+  it('leaves the reader in place when the status changes', async () => {
+    await open('opencode')
+    await ready(() => host.querySelectorAll('summary').length >= 3)
+    const scroll = vi.mocked(HTMLElement.prototype.scrollIntoView)
+    scroll.mockClear()
+    await act(async () => {
+      client.setQueryData(['agent-turn', path], { id: 't', status: 'completed' })
+    })
+    await ready(() => !button('Stop'))
+    expect(scroll).not.toHaveBeenCalled()
+  })
+  it('keeps Latest at the bottom when an earlier page arrives after the click', async () => {
+    await open('opencode', [], true)
+    await ready(() => !!button('Load earlier turns'))
+    const log = host.querySelector<HTMLElement>('[aria-label="Conversation"]')
+    const first = log?.querySelector('section')
+    if (!log || !first) throw Error('Missing transcript')
+    let finish!: () => void
+    const page = new Promise<{ data: unknown }>((resolve) => {
+      finish = () => resolve({ data: { items: [{ id: 'older', items: [] }], queue: [] } })
+    })
+    http.get.mockImplementationOnce(() => page)
+    // jsdom has no layout. Each rendered turn adds 500 pixels to the scroll range.
+    Object.defineProperty(log, 'scrollHeight', { get: () => log.querySelectorAll('section').length * 500 })
+    vi.spyOn(first, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(0, log.scrollHeight - 500 - log.scrollTop),
+    )
+    log.scrollTop = 0
+    await click('Load earlier turns')
+    await ready(() => !!button('Loading…'))
+    await click('Latest')
+    expect(log.scrollTop).toBe(500)
+    await act(async () => finish())
+    await ready(() => !!host.textContent?.includes('Turn older'))
+    expect(log.scrollTop).toBe(1000)
+  })
   it('shows a single review destination and responds only to the selected request', async () => {
     await open('opencode', [
       { id: 'read/1', kind: { type: 'permission', tool: 'read', arguments: { resources: ['src/config.ts'] } } },
@@ -128,5 +187,23 @@ describe('Agents workspace', () => {
     expect(http.post).toHaveBeenCalledExactlyOnceWith(path + '/requests/permission/respond', {
       response: { type: 'permission', approved: true },
     })
+  })
+  it('distinguishes recorded commands, tool status and unknown records', async () => {
+    await open('opencode')
+    await ready(() => host.querySelectorAll('summary').length >= 3)
+    const labels = Array.from(host.querySelectorAll('summary')).map((s) => s.textContent)
+    expect(host.querySelector('a')?.getAttribute('href')).toBe('/dashboard/boxes/box/terminal')
+    expect(labels).toContain('pwd')
+    expect(labels).toContainEqual(expect.stringMatching(/read.*failed/i))
+    expect(
+      Array.from(host.querySelectorAll('details'))
+        .find((d) => d.textContent?.includes('unknown'))
+        ?.querySelector('pre')?.textContent,
+    ).toContain('42')
+  })
+  it('queues once for an active OpenCode session', async () => {
+    await open('opencode')
+    expect(await shortcut('metaKey')).toBe('')
+    expect(http.post).toHaveBeenCalledExactlyOnceWith(path + '/turns', { text: 'Check retries' })
   })
 })
