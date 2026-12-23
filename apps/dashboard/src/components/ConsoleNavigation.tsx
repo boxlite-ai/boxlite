@@ -98,6 +98,7 @@ function ThemeMenuItems({ theme, setTheme }: { theme: Theme; setTheme: (theme: T
 export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisible: boolean; children?: ReactNode }) {
   const { theme, setTheme } = useTheme()
   const { user } = useAuth()
+  const agentsEnabled = useContext(ConfigContext)?.agentsConsoleEnabled === true
   const { pathname: locationPathname, search, hash, key: locationKey } = useLocation()
   // Quickstart is where Boxes sends an organization with no Boxes, so Boxes stays current there.
   const pathname = matchPath(RoutePath.QUICKSTART, locationPathname) ? RoutePath.BOXES : locationPathname
@@ -108,7 +109,6 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
   const [switchAccountOpen, setSwitchAccountOpen] = useState(false)
 
   const { selectedOrganization, authenticatedUserHasPermission } = useSelectedOrganization()
-  const agentsEnabled = useContext(ConfigContext)?.agentsConsoleEnabled === true
   const canReadAuditLogs = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS)
 
   const accountName = user?.profile.name?.trim() || user?.profile.email?.trim() || ''
