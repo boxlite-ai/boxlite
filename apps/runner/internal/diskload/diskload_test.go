@@ -3,6 +3,7 @@ package diskload
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -20,6 +21,7 @@ func newTestLoad(t *testing.T, target float64, duration time.Duration) *Load {
 		Duration:        duration,
 		BlockSize:       64 << 10,
 		Writers:         4,
+		Files:           2,
 		Region:          4 << 20,
 		TargetMiBPerSec: target,
 	})
@@ -56,13 +58,34 @@ func TestRegionSizeIsWholeStrides(t *testing.T) {
 	}
 }
 
-func TestInitFillsTheFileAndBurstsOnlyOverwriteIt(t *testing.T) {
+func TestWritersSpreadEvenlyOverTheFiles(t *testing.T) {
+	for _, tc := range []struct{ writers, files, wantFiles, wantPerFile int }{
+		{24, 3, 3, 8},
+		{4, 5, 4, 1},
+		{0, 0, DefaultFiles, DefaultWriters / DefaultFiles},
+	} {
+		load := New(Config{Dir: t.TempDir(), Writers: tc.writers, Files: tc.files})
+		if len(load.files) != tc.wantFiles || load.perFile != tc.wantPerFile {
+			t.Fatalf("writers=%d files=%d: got %d files with %d writers each, want %d and %d",
+				tc.writers, tc.files, len(load.files), load.perFile, tc.wantFiles, tc.wantPerFile)
+		}
+		for i, path := range load.files {
+			if want := filepath.Join(load.files[0], "..", fmt.Sprintf("%s%d", FilePrefix, i)); path != filepath.Clean(want) {
+				t.Fatalf("file %d = %s, want %s", i, path, want)
+			}
+		}
+	}
+}
+
+func TestInitFillsEveryFileAndBurstsOnlyOverwriteThem(t *testing.T) {
 	dir := t.TempDir()
 	load := New(Config{
 		Dir:       dir,
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Duration:  150 * time.Millisecond,
 		BlockSize: 64 << 10,
 		Writers:   4,
+		Files:     2,
 		Region:    4 << 20,
 	})
 	if load.Trigger() {
@@ -71,17 +94,19 @@ func TestInitFillsTheFileAndBurstsOnlyOverwriteIt(t *testing.T) {
 	if err := load.Init(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, FileName)
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Size() != 4<<20 {
-		t.Fatalf("file size = %d, want the whole 4 MiB region initialized", info.Size())
-	}
-	for i, b := range readHead(t, path) {
-		if b != 0 {
-			t.Fatalf("initialized byte %d = %q, want the zero fill", i, b)
+	paths := []string{filepath.Join(dir, "burst-0"), filepath.Join(dir, "burst-1")}
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != 4<<20 {
+			t.Fatalf("%s size = %d, want the whole 4 MiB region initialized", path, info.Size())
+		}
+		for i, b := range readHead(t, path) {
+			if b != 0 {
+				t.Fatalf("%s byte %d = %q, want the zero fill", path, i, b)
+			}
 		}
 	}
 
@@ -92,13 +117,15 @@ func TestInitFillsTheFileAndBurstsOnlyOverwriteIt(t *testing.T) {
 	if result.Err != nil || result.Bytes == 0 {
 		t.Fatalf("burst = %+v", result)
 	}
-	for i, b := range readHead(t, path) {
-		if b != 'x' {
-			t.Fatalf("byte %d = %q after the burst, want 'x'", i, b)
+	for _, path := range paths {
+		for i, b := range readHead(t, path) {
+			if b != 'x' {
+				t.Fatalf("%s byte %d = %q after the burst, want 'x'", path, i, b)
+			}
 		}
-	}
-	if info, _ = os.Stat(path); info.Size() != 4<<20 {
-		t.Fatalf("file size = %d after the burst, want the burst to keep the region", info.Size())
+		if info, _ := os.Stat(path); info.Size() != 4<<20 {
+			t.Fatalf("%s size = %d after the burst, want the burst to keep the region", path, info.Size())
+		}
 	}
 }
 
@@ -128,7 +155,7 @@ func TestTriggerRunsOneBurstAtATime(t *testing.T) {
 	}
 }
 
-func TestFailedBurstReleasesTheSlotAndKeepsTheFile(t *testing.T) {
+func TestFailedBurstReleasesTheSlotAndKeepsTheFiles(t *testing.T) {
 	load := newTestLoad(t, 0, 0)
 	boom := errors.New("open failed")
 	load.openDirect = func(string, int) (int, error) { return -1, boom }
@@ -140,8 +167,10 @@ func TestFailedBurstReleasesTheSlotAndKeepsTheFile(t *testing.T) {
 	if !errors.Is(result.Err, boom) {
 		t.Fatalf("err = %v, want the open error", result.Err)
 	}
-	if info, err := os.Stat(load.file); err != nil || info.Size() != int64(load.region) {
-		t.Fatalf("file after a failed burst: info=%v err=%v, want the initialized region intact", info, err)
+	for _, path := range load.files {
+		if info, err := os.Stat(path); err != nil || info.Size() != int64(load.region) {
+			t.Fatalf("%s after a failed burst: info=%v err=%v, want the initialized region intact", path, info, err)
+		}
 	}
 	if !load.Trigger() {
 		t.Fatal("a failed burst must release the slot")
@@ -183,6 +212,7 @@ func TestPacedBurstStaysNearTheTarget(t *testing.T) {
 		Duration:        300 * time.Millisecond,
 		BlockSize:       block,
 		Writers:         4,
+		Files:           1,
 		Region:          4 << 20,
 		TargetMiBPerSec: target,
 	})
@@ -209,8 +239,22 @@ func TestPacedBurstStaysNearTheTarget(t *testing.T) {
 	}
 }
 
-func TestWriteBurstKeepsWholeBlocksInFlight(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "burst")
+func TestGapStatsKeepAverageAndMaximum(t *testing.T) {
+	var g gapStats
+	if g.Average() != 0 || g.Max() != 0 {
+		t.Fatal("empty gap stats must report zero")
+	}
+	g.Record(-time.Second)
+	g.Record(2 * time.Millisecond)
+	g.Record(5 * time.Millisecond)
+	wantAvg := time.Duration((int64(2*time.Millisecond) + int64(5*time.Millisecond)) / 3)
+	if g.Average() != wantAvg || g.Max() != 5*time.Millisecond {
+		t.Fatalf("gaps = avg %v max %v, want %v and 5ms", g.Average(), g.Max(), wantAvg)
+	}
+}
+
+func TestWriteBurstsKeepWholeBlocksInFlight(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "burst-0")
 	fd, err := openDirectFile(path, syscall.O_CREAT|syscall.O_EXCL)
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)
@@ -222,12 +266,16 @@ func TestWriteBurstKeepsWholeBlocksInFlight(t *testing.T) {
 	}
 
 	const writers = 3
-	written, err := writeBurst(fd, block, writers, 64<<20, newPacer(0, 0, time.Now()), time.Now().Add(100*time.Millisecond))
+	var gaps gapStats
+	written, err := writeBursts([]int{fd}, block, writers, 64<<20, newPacer(0, 0, time.Now()), time.Now().Add(100*time.Millisecond), &gaps)
 	if err != nil {
-		t.Fatalf("writeBurst: %v (written=%d)", err, written)
+		t.Fatalf("writeBursts: %v (written=%d)", err, written)
 	}
 	if written <= 0 || written%int64(len(block)) != 0 {
 		t.Fatalf("written = %d, want a positive multiple of the %d-byte block", written, len(block))
+	}
+	if gaps.count.Load() == 0 || gaps.Max() < 0 {
+		t.Fatalf("gaps recorded %d times with max %v, want the re-issue gaps tracked", gaps.count.Load(), gaps.Max())
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -240,8 +288,8 @@ func TestWriteBurstKeepsWholeBlocksInFlight(t *testing.T) {
 	}
 }
 
-func TestWriteBurstWrapsInsideTheRegion(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "burst")
+func TestWriteBurstsWrapInsideTheRegion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "burst-0")
 	fd, err := openDirectFile(path, syscall.O_CREAT|syscall.O_EXCL)
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)
@@ -255,9 +303,10 @@ func TestWriteBurstWrapsInsideTheRegion(t *testing.T) {
 	// Two writers of 4 KiB blocks cycle through two strides: a burst longer
 	// than one pass must wrap instead of extending the file.
 	const writers, region = 2, 2 * 2 * 4096
-	written, err := writeBurst(fd, block, writers, region, newPacer(0, 0, time.Now()), time.Now().Add(150*time.Millisecond))
+	var gaps gapStats
+	written, err := writeBursts([]int{fd}, block, writers, region, newPacer(0, 0, time.Now()), time.Now().Add(150*time.Millisecond), &gaps)
 	if err != nil {
-		t.Fatalf("writeBurst: %v (written=%d)", err, written)
+		t.Fatalf("writeBursts: %v (written=%d)", err, written)
 	}
 	if written <= region {
 		t.Fatalf("written = %d, want more than one pass over the %d-byte region", written, region)
@@ -272,7 +321,7 @@ func TestWriteBurstWrapsInsideTheRegion(t *testing.T) {
 }
 
 func TestFillRegionWritesEveryBlockOnceAndStopsWhenCancelled(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "burst")
+	path := filepath.Join(t.TempDir(), "burst-0")
 	fd, err := openDirectFile(path, syscall.O_CREAT|syscall.O_EXCL)
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)

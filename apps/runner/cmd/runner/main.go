@@ -117,17 +117,19 @@ func run() int {
 	logger.Info("BoxLite runtime initialized")
 
 	// Benchmark data disk burst on every box create. Init writes the burst
-	// file once on the data disk, so it stays off the startup path; a create
-	// that arrives before it finishes starts no burst.
+	// files once on the data disk, so it stays off the startup path; a create
+	// that arrives before it finishes starts no burst. A burst can run for
+	// tens of seconds, so shutdown does not wait for it: the writes are
+	// whole blocks over initialized files, and the kernel completes the ones
+	// in flight when the process exits.
 	diskLoad := diskload.New(diskload.Config{
 		Dir:             filepath.Join(boxliteClient.HomeDir(), "tmp", "diskload"),
 		Logger:          logger,
 		TargetMiBPerSec: cfg.DiskLoadTargetMiBPerSec,
 	})
-	defer diskLoad.Wait()
 	go func() {
 		if err := diskLoad.Init(ctx); err != nil {
-			logger.Warn("Data disk burst file not ready; bursts are disabled", "error", err)
+			logger.Warn("Data disk burst files not ready; bursts are disabled", "error", err)
 		}
 	}()
 
