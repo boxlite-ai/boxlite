@@ -43,7 +43,7 @@ func TestHealthcheckCPUMetadataAndMemoryCheckpointCapabilityWireContract(t *test
 			name:                    "enabled with valid cpu",
 			cpu:                     fullCPU,
 			memoryCheckpointEnabled: true,
-			wantCaps:                append(slices.Clone(baseCaps), memoryCheckpointCapability),
+			wantCaps:                append(slices.Clone(baseCaps), "memory_checkpoint"),
 			wantModel:               fullCPU.Model,
 			wantFingerprint:         fullCPU.Fingerprint,
 		},

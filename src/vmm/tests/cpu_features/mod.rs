@@ -411,7 +411,6 @@ fn snapshot_cpu_compat_accepts_matching_intel_and_amd_with_synthesized_bits_and_
         snap.push(subleaf_entry(0xd, 1, [1 << 31, 0, 0, 1 << 31]));
 
         check_snapshot_vcpu_compat(0, &snap, xsave_words, &host).unwrap();
-        check_snapshot_vcpu_compat(0, &snap, 0, &host).unwrap();
     }
 }
 
@@ -420,19 +419,19 @@ fn snapshot_cpu_compat_rejects_vendor_mismatch_and_missing_vendor() {
     let intel_host = host_compat_intel();
     let amd_host = host_compat_amd();
 
-    let err = check_snapshot_vcpu_compat(1, &amd_host, 0, &intel_host).unwrap_err();
+    let err = check_snapshot_vcpu_compat(1, &amd_host, 1024, &intel_host).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     assert!(err.to_string().contains("vCPU 1"), "{err}");
     assert!(err.to_string().contains("AuthenticAMD"), "{err}");
     assert!(err.to_string().contains("GenuineIntel"), "{err}");
 
     let missing_snap = &intel_host[1..];
-    let err = check_snapshot_vcpu_compat(0, missing_snap, 0, &intel_host).unwrap_err();
+    let err = check_snapshot_vcpu_compat(0, missing_snap, 1024, &intel_host).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("missing CPUID vendor"), "{err}");
 
     let missing_host = &intel_host[1..];
-    let err = check_snapshot_vcpu_compat(0, &intel_host, 0, missing_host).unwrap_err();
+    let err = check_snapshot_vcpu_compat(0, &intel_host, 1024, missing_host).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     assert!(
         err.to_string().contains("host CPUID missing vendor"),
@@ -444,7 +443,7 @@ fn snapshot_cpu_compat_rejects_vendor_mismatch_and_missing_vendor() {
 fn snapshot_cpu_compat_rejects_missing_feature_bits_by_leaf_and_register() {
     let host = host_compat_intel();
     let cases = [
-        (1, 0, [0, 0, 1 << 29, 0], "leaf 0x1", "ECX", "0x20000000"),
+        (1, 0, [0, 0, 1 << 2, 0], "leaf 0x1", "ECX", "0x4"),
         (1, 0, [0, 0, 0, 1 << 30], "leaf 0x1", "EDX", "0x40000000"),
         (7, 0, [0, 1 << 16, 0, 0], "leaf 0x7", "EBX", "0x10000"),
         (7, 0, [0, 0, 1 << 7, 0], "leaf 0x7", "ECX", "0x80"),
@@ -452,10 +451,10 @@ fn snapshot_cpu_compat_rejects_missing_feature_bits_by_leaf_and_register() {
         (
             0x8000_0001,
             0,
-            [0, 0, 1 << 8, 0],
+            [0, 0, 1 << 6, 0],
             "leaf 0x80000001",
             "ECX",
-            "0x100",
+            "0x40",
         ),
         (
             0x8000_0001,
@@ -480,7 +479,7 @@ fn snapshot_cpu_compat_rejects_missing_feature_bits_by_leaf_and_register() {
         target.ecx |= ecx;
         target.edx |= edx;
 
-        let err = check_snapshot_vcpu_compat(2, &snap, 0, &host).unwrap_err();
+        let err = check_snapshot_vcpu_compat(2, &snap, 1024, &host).unwrap_err();
         let msg = err.to_string();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
         assert!(msg.contains("vCPU 2"), "{msg}");
@@ -492,15 +491,15 @@ fn snapshot_cpu_compat_rejects_missing_feature_bits_by_leaf_and_register() {
     // Duplicate subleaf 0 entry cannot bypass the check.
     let mut dup = host.clone();
     dup.push(subleaf_entry(7, 0, [0, 1 << 16, 0, 0]));
-    let err = check_snapshot_vcpu_compat(0, &dup, 0, &host).unwrap_err();
+    let err = check_snapshot_vcpu_compat(0, &dup, 1024, &host).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     assert!(err.to_string().contains("0x10000"), "{err}");
 
     // Snapshot omitting leaf 0xD:0 is accepted; host omitting 0xD:0 rejects nonzero XCR0 bits.
     let snap_without_0xd: Vec<_> = host.iter().copied().filter(|e| e.leaf != 0xd).collect();
     let host_without_0xd = snap_without_0xd.clone();
-    check_snapshot_vcpu_compat(0, &snap_without_0xd, 0, &host_without_0xd).unwrap();
-    let err = check_snapshot_vcpu_compat(0, &host, 0, &host_without_0xd).unwrap_err();
+    check_snapshot_vcpu_compat(0, &snap_without_0xd, 1024, &host_without_0xd).unwrap();
+    let err = check_snapshot_vcpu_compat(0, &host, 1024, &host_without_0xd).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     assert!(err.to_string().contains("leaf 0xd"), "{err}");
     assert!(err.to_string().contains("EAX"), "{err}");
@@ -517,8 +516,8 @@ fn snapshot_cpu_compat_checks_xsave_bounds() {
         .collect();
     let snap_no_0xd = host_no_0xd.clone();
 
-    // Undersized non-empty XSAVE is rejected.
-    for words in [1, 1023] {
+    // Undersized (including empty) XSAVE is rejected.
+    for words in [0, 1, 1023] {
         let err = check_snapshot_vcpu_compat(0, &host_intel, words, &host_intel).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains(&(words * 4).to_string()), "{err}");
@@ -546,4 +545,52 @@ fn snapshot_cpu_compat_checks_xsave_bounds() {
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     assert!(err.to_string().contains("4100"), "{err}");
     assert!(err.to_string().contains("4096"), "{err}");
+}
+
+#[test]
+fn snapshot_cpu_compat_ignores_cr4_mirrored_bits_but_checks_backing_features() {
+    const XSAVE: u32 = 1 << 26;
+    const OSXSAVE: u32 = 1 << 27;
+    const PKU: u32 = 1 << 3;
+    const OSPKE: u32 = 1 << 4;
+
+    let mut host = host_compat_intel();
+    host.iter_mut().find(|e| e.leaf == 1).unwrap().ecx |= XSAVE;
+    host.iter_mut()
+        .find(|e| e.leaf == 7 && e.subleaf == 0)
+        .unwrap()
+        .ecx |= PKU;
+
+    // KVM omits CR4-mirrored OSXSAVE and OSPKE from KVM_GET_SUPPORTED_CPUID.
+    let mut snap = host.clone();
+    snap.iter_mut().find(|e| e.leaf == 1).unwrap().ecx |= OSXSAVE;
+    snap.iter_mut()
+        .find(|e| e.leaf == 7 && e.subleaf == 0)
+        .unwrap()
+        .ecx |= OSPKE;
+    check_snapshot_vcpu_compat(0, &snap, 1024, &host).unwrap();
+
+    // Missing backing XSAVE bit (leaf 1 ECX bit 26) is still rejected.
+    let mut host_no_xsave = host.clone();
+    host_no_xsave.iter_mut().find(|e| e.leaf == 1).unwrap().ecx &= !XSAVE;
+    let err = check_snapshot_vcpu_compat(0, &snap, 1024, &host_no_xsave).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("leaf 0x1"), "{msg}");
+    assert!(msg.contains("ECX"), "{msg}");
+    assert!(msg.contains("0x4000000"), "{msg}");
+
+    // Missing backing PKU bit (leaf 7:0 ECX bit 3) is still rejected.
+    let mut host_no_pku = host;
+    host_no_pku
+        .iter_mut()
+        .find(|e| e.leaf == 7 && e.subleaf == 0)
+        .unwrap()
+        .ecx &= !PKU;
+    let err = check_snapshot_vcpu_compat(0, &snap, 1024, &host_no_pku).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("leaf 0x7"), "{msg}");
+    assert!(msg.contains("ECX"), "{msg}");
+    assert!(msg.contains("0x8"), "{msg}");
 }

@@ -473,13 +473,14 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
 // bump its generation) once per heartbeat per instance, which is the cache the
 // selection exists to use.
 describe('RunnerService heartbeat candidate-cache invalidation', () => {
-  function makeHeartbeatService() {
+  function makeHeartbeatService(overrides: Record<string, unknown> = {}) {
     const runner = {
       id: 'runner-1',
       state: RunnerState.READY,
       supportsPrivileged: false,
       nestedVirtualizationEnabled: false,
       capabilities: null,
+      ...overrides,
     }
     const runnerRepository = {
       findOne: jest.fn().mockResolvedValue(runner),
@@ -537,6 +538,22 @@ describe('RunnerService heartbeat candidate-cache invalidation', () => {
     await service.updateRunnerHealth('runner-1', undefined, undefined, undefined, undefined, undefined, 'dev', false, {
       cpuModel: 'Intel Xeon',
       cpuFingerprint: 'fp-1',
+    })
+    await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears the candidates when a heartbeat changes only cpuFingerprint', async () => {
+    const { service, runnerRepository } = makeHeartbeatService({
+      cpuModel: 'Intel Xeon',
+      cpuFingerprint: 'fp-1',
+    })
+
+    await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
+    await service.updateRunnerHealth('runner-1', undefined, undefined, undefined, undefined, undefined, 'dev', false, {
+      cpuModel: 'Intel Xeon',
+      cpuFingerprint: 'fp-2',
     })
     await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
 

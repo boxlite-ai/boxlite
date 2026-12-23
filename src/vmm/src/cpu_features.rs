@@ -31,6 +31,7 @@ const VMX: u32 = 1 << 5;
 const SVM: u32 = 1 << 2;
 const LEAF_STRUCTURED_FEATURES: u32 = 7;
 const LEAF_TOPOLOGY: u32 = 0xb;
+#[cfg(any(test, target_os = "linux"))]
 const LEAF_XSAVE: u32 = 0xd;
 const LEAF_TOPOLOGY_V2: u32 = 0x1f;
 const LEAF_AMD_ADDRESS_SIZES: u32 = 0x8000_0008;
@@ -49,6 +50,14 @@ const HYPERVISOR: u32 = 1 << 31;
 /// Leaf 1 ECX: the TSC-deadline timer, which the in-kernel local APIC
 /// emulates and which spares Linux its APIC timer calibration.
 const TSC_DEADLINE: u32 = 1 << 24;
+/// Leaf 1 ECX: mirrors guest `CR4.OSXSAVE`; KVM reports it on live guest
+/// vCPU CPUID but omits it from `KVM_GET_SUPPORTED_CPUID` (backing feature: XSAVE bit 26).
+#[cfg(any(test, target_os = "linux"))]
+const OSXSAVE: u32 = 1 << 27;
+/// Leaf 7 subleaf 0 ECX: mirrors guest `CR4.PKE`; KVM reports it on live guest
+/// vCPU CPUID but omits it from `KVM_GET_SUPPORTED_CPUID` (backing feature: PKU bit 3).
+#[cfg(any(test, target_os = "linux"))]
+const OSPKE: u32 = 1 << 4;
 /// Leaf 7 subleaf 0 ECX: CET shadow stack (CET_SS or SHSTK).
 const SHSTK: u32 = 1 << 7;
 /// Leaf 1 EDX: more than one logical processor per package.
@@ -309,8 +318,8 @@ pub(crate) fn check_snapshot_vcpu_compat(
     {
         match entry.leaf {
             LEAF_FEATURES => {
-                // Ignore bits the VMM synthesizes per VM or vCPU count.
-                let snap_ecx = entry.ecx & !(HYPERVISOR | TSC_DEADLINE);
+                // Ignore bits the VMM synthesizes per VM/vCPU count or KVM mirrors from guest CR4.
+                let snap_ecx = entry.ecx & !(HYPERVISOR | TSC_DEADLINE | OSXSAVE);
                 let snap_edx = entry.edx & !HTT;
                 let (host_ecx, host_edx) = host_leaf_1.map_or((0, 0), |h| (h.ecx, h.edx));
                 check_register_subset(vcpu_id, LEAF_FEATURES, "ECX", snap_ecx, host_ecx)?;
@@ -319,6 +328,7 @@ pub(crate) fn check_snapshot_vcpu_compat(
             LEAF_STRUCTURED_FEATURES => {
                 let (host_ebx, host_ecx, host_edx) =
                     host_leaf_7.map_or((0, 0, 0), |h| (h.ebx, h.ecx, h.edx));
+                let snap_ecx = entry.ecx & !OSPKE;
                 check_register_subset(
                     vcpu_id,
                     LEAF_STRUCTURED_FEATURES,
@@ -330,7 +340,7 @@ pub(crate) fn check_snapshot_vcpu_compat(
                     vcpu_id,
                     LEAF_STRUCTURED_FEATURES,
                     "ECX",
-                    entry.ecx,
+                    snap_ecx,
                     host_ecx,
                 )?;
                 check_register_subset(
@@ -355,35 +365,33 @@ pub(crate) fn check_snapshot_vcpu_compat(
         }
     }
 
-    if xsave_words > 0 {
-        let xsave_bytes = u64::try_from(xsave_words)
-            .ok()
-            .and_then(|words| words.checked_mul(size_of::<u32>() as u64))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("vCPU {vcpu_id} snapshot XSAVE byte length overflows"),
-                )
-            })?;
-        if xsave_bytes < LEGACY_XSAVE_BYTES {
-            return Err(io::Error::new(
+    let xsave_bytes = u64::try_from(xsave_words)
+        .ok()
+        .and_then(|words| words.checked_mul(size_of::<u32>() as u64))
+        .ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "vCPU {vcpu_id} snapshot XSAVE size {xsave_bytes} bytes is smaller than legacy KVM minimum {LEGACY_XSAVE_BYTES} bytes"
-                ),
-            ));
-        }
-        let host_max_xsave_bytes = host_leaf_xsave.map_or(LEGACY_XSAVE_BYTES, |h| {
-            LEGACY_XSAVE_BYTES.max(u64::from(h.ecx))
-        });
-        if xsave_bytes > host_max_xsave_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "vCPU {vcpu_id} snapshot XSAVE size {xsave_bytes} bytes exceeds host maximum {host_max_xsave_bytes} bytes"
-                ),
-            ));
-        }
+                format!("vCPU {vcpu_id} snapshot XSAVE byte length overflows"),
+            )
+        })?;
+    if xsave_bytes < LEGACY_XSAVE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "vCPU {vcpu_id} snapshot XSAVE size {xsave_bytes} bytes is smaller than legacy KVM minimum {LEGACY_XSAVE_BYTES} bytes"
+            ),
+        ));
+    }
+    let host_max_xsave_bytes = host_leaf_xsave.map_or(LEGACY_XSAVE_BYTES, |h| {
+        LEGACY_XSAVE_BYTES.max(u64::from(h.ecx))
+    });
+    if xsave_bytes > host_max_xsave_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "vCPU {vcpu_id} snapshot XSAVE size {xsave_bytes} bytes exceeds host maximum {host_max_xsave_bytes} bytes"
+            ),
+        ));
     }
 
     Ok(())

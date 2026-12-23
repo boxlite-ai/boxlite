@@ -434,7 +434,7 @@ async def test_full_memory_checkpoint_preserves_live_state_on_restore(
             mkdir -p /workspace
             printf '%s' '{disk_marker}' > /workspace/ckpt-disk.txt
             sync
-            sh -c 'printf "%s" "$1" > /dev/shm/ckpt-live && sleep 300' _ '{mem_marker}' </dev/null >/dev/null 2>&1 &
+            sh -c 'printf "%s" "$1" > /dev/shm/ckpt-live && sleep 300; :' _ '{mem_marker}' </dev/null >/dev/null 2>&1 &
             pid=$!
             printf '%s' "$pid" > /dev/shm/ckpt-live.pid
             i=0
@@ -444,15 +444,16 @@ async def test_full_memory_checkpoint_preserves_live_state_on_restore(
             done
             test "$(cat /dev/shm/ckpt-live)" = '{mem_marker}'
             kill -0 "$pid"
+            tr '\\000' ' ' < "/proc/$pid/cmdline" | grep -F '{mem_marker}' >/dev/null
             printf '%s' "$pid"
             """,
         )
     ).strip()
     assert pid.isdigit() and int(pid) > 0, f"Unexpected background PID: {pid!r}"
 
-    # Full checkpoints capture live RAM and device state from a started Box.
+    # Full checkpoints capture live RAM and device state from a running Box.
     await wait_for_box_state(
-        rt, source.id, "started", timeout=LIFECYCLE_TIMEOUT_SECONDS
+        rt, source.id, "running", timeout=LIFECYCLE_TIMEOUT_SECONDS
     )
     created = await rt.checkpoints.create(
         source.id, names["archive"], options=boxlite.CheckpointOptions(kind="full")

@@ -3918,6 +3918,9 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
         .cpuid
         .push(kvm_entry(7, 1, 0, [0, 1 << 17, 0, 0]));
 
+    let mut empty_xsave = make_valid();
+    empty_xsave.vcpus[1].state.xsave.clear();
+
     let mut bad_xsave = make_valid();
     bad_xsave.vcpus[1].state.xsave = vec![0; 1025];
 
@@ -3925,6 +3928,7 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
         (bad_vendor, io::ErrorKind::Unsupported, "AuthenticAMD"),
         (bad_leaf7_sub0, io::ErrorKind::Unsupported, "0x10000"),
         (bad_leaf7_unflagged, io::ErrorKind::Unsupported, "0x20000"),
+        (empty_xsave, io::ErrorKind::InvalidData, "0 bytes"),
         (bad_xsave, io::ErrorKind::Unsupported, "4100"),
     ] {
         let bytes = encode_snapshot(&snapshot_machine);
