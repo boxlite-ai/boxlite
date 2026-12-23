@@ -229,10 +229,33 @@ pub(crate) fn advertises_nesting(leaf: u32, ecx: u32) -> bool {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn cpuid_leaf_subleaf0(entries: &[X86CpuidEntry], leaf: u32) -> Option<&X86CpuidEntry> {
-    entries
-        .iter()
-        .find(|entry| entry.leaf == leaf && (!entry.subleaf_required || entry.subleaf == 0))
+fn cpuid_leaf_subleaf(
+    entries: &[X86CpuidEntry],
+    leaf: u32,
+    subleaf: u32,
+) -> io::Result<Option<&X86CpuidEntry>> {
+    let mut matches = entries.iter().filter(|entry| {
+        if subleaf == 0 {
+            entry.leaf == leaf && (!entry.subleaf_required || entry.subleaf == 0)
+        } else {
+            entry.leaf == leaf && entry.subleaf_required && entry.subleaf == subleaf
+        }
+    });
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.any(|other| {
+        other.eax != first.eax
+            || other.ebx != first.ebx
+            || other.ecx != first.ecx
+            || other.edx != first.edx
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("host CPUID has conflicting entries for leaf {leaf:#x} subleaf {subleaf}"),
+        ));
+    }
+    Ok(Some(first))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -248,6 +271,7 @@ fn vendor_bytes(entry: &X86CpuidEntry) -> [u8; 12] {
 fn check_register_subset(
     vcpu_id: u8,
     leaf: u32,
+    subleaf: u32,
     register: &str,
     snapshot_bits: u32,
     host_bits: u32,
@@ -257,7 +281,7 @@ fn check_register_subset(
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "vCPU {vcpu_id} snapshot requires unsupported CPUID features in leaf {leaf:#x} subleaf 0 {register}: missing {missing:#x} (snapshot {snapshot_bits:#x}, host {host_bits:#x})"
+                "vCPU {vcpu_id} snapshot requires unsupported CPUID features in leaf {leaf:#x} subleaf {subleaf} {register}: missing {missing:#x} (snapshot {snapshot_bits:#x}, host {host_bits:#x})"
             ),
         ));
     }
@@ -273,7 +297,7 @@ pub(crate) fn check_snapshot_vcpu_compat(
     xsave_words: usize,
     host_supported: &[X86CpuidEntry],
 ) -> io::Result<()> {
-    let host_vendor = cpuid_leaf_subleaf0(host_supported, LEAF_VENDOR).ok_or_else(|| {
+    let host_vendor = cpuid_leaf_subleaf(host_supported, LEAF_VENDOR, 0)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             "host CPUID missing vendor leaf 0x0",
@@ -307,61 +331,139 @@ pub(crate) fn check_snapshot_vcpu_compat(
         }
     }
 
-    let host_leaf_1 = cpuid_leaf_subleaf0(host_supported, LEAF_FEATURES);
-    let host_leaf_7 = cpuid_leaf_subleaf0(host_supported, LEAF_STRUCTURED_FEATURES);
-    let host_leaf_ext = cpuid_leaf_subleaf0(host_supported, LEAF_EXT_FEATURES);
-    let host_leaf_xsave = cpuid_leaf_subleaf0(host_supported, LEAF_XSAVE);
+    let host_leaf_1 = cpuid_leaf_subleaf(host_supported, LEAF_FEATURES, 0)?;
+    let host_leaf_7 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 0)?;
+    let host_leaf_7_1 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 1)?;
+    let host_leaf_7_2 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 2)?;
+    let host_leaf_ext = cpuid_leaf_subleaf(host_supported, LEAF_EXT_FEATURES, 0)?;
+    let host_leaf_xsave = cpuid_leaf_subleaf(host_supported, LEAF_XSAVE, 0)?;
+    let host_leaf_xsave_1 = cpuid_leaf_subleaf(host_supported, LEAF_XSAVE, 1)?;
 
-    for entry in cpuid
-        .iter()
-        .filter(|entry| !entry.subleaf_required || entry.subleaf == 0)
-    {
-        match entry.leaf {
-            LEAF_FEATURES => {
-                // Ignore bits the VMM synthesizes per VM/vCPU count or KVM mirrors from guest CR4.
-                let snap_ecx = entry.ecx & !(HYPERVISOR | TSC_DEADLINE | OSXSAVE);
-                let snap_edx = entry.edx & !HTT;
-                let (host_ecx, host_edx) = host_leaf_1.map_or((0, 0), |h| (h.ecx, h.edx));
-                check_register_subset(vcpu_id, LEAF_FEATURES, "ECX", snap_ecx, host_ecx)?;
-                check_register_subset(vcpu_id, LEAF_FEATURES, "EDX", snap_edx, host_edx)?;
+    for entry in cpuid {
+        if !entry.subleaf_required || entry.subleaf == 0 {
+            match entry.leaf {
+                LEAF_FEATURES => {
+                    // Ignore bits the VMM synthesizes per VM/vCPU count or KVM mirrors from guest CR4.
+                    let snap_ecx = entry.ecx & !(HYPERVISOR | TSC_DEADLINE | OSXSAVE);
+                    let snap_edx = entry.edx & !HTT;
+                    let (host_ecx, host_edx) = host_leaf_1.map_or((0, 0), |h| (h.ecx, h.edx));
+                    check_register_subset(vcpu_id, LEAF_FEATURES, 0, "ECX", snap_ecx, host_ecx)?;
+                    check_register_subset(vcpu_id, LEAF_FEATURES, 0, "EDX", snap_edx, host_edx)?;
+                }
+                LEAF_STRUCTURED_FEATURES => {
+                    let (host_ebx, host_ecx, host_edx) =
+                        host_leaf_7.map_or((0, 0, 0), |h| (h.ebx, h.ecx, h.edx));
+                    let snap_ecx = entry.ecx & !OSPKE;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        0,
+                        "EBX",
+                        entry.ebx,
+                        host_ebx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        0,
+                        "ECX",
+                        snap_ecx,
+                        host_ecx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        0,
+                        "EDX",
+                        entry.edx,
+                        host_edx,
+                    )?;
+                }
+                LEAF_EXT_FEATURES => {
+                    let (host_ecx, host_edx) = host_leaf_ext.map_or((0, 0), |h| (h.ecx, h.edx));
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_EXT_FEATURES,
+                        0,
+                        "ECX",
+                        entry.ecx,
+                        host_ecx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_EXT_FEATURES,
+                        0,
+                        "EDX",
+                        entry.edx,
+                        host_edx,
+                    )?;
+                }
+                LEAF_XSAVE => {
+                    let (host_eax, host_edx) = host_leaf_xsave.map_or((0, 0), |h| (h.eax, h.edx));
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 0, "EAX", entry.eax, host_eax)?;
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 0, "EDX", entry.edx, host_edx)?;
+                }
+                _ => {}
             }
-            LEAF_STRUCTURED_FEATURES => {
-                let (host_ebx, host_ecx, host_edx) =
-                    host_leaf_7.map_or((0, 0, 0), |h| (h.ebx, h.ecx, h.edx));
-                let snap_ecx = entry.ecx & !OSPKE;
-                check_register_subset(
-                    vcpu_id,
-                    LEAF_STRUCTURED_FEATURES,
-                    "EBX",
-                    entry.ebx,
-                    host_ebx,
-                )?;
-                check_register_subset(
-                    vcpu_id,
-                    LEAF_STRUCTURED_FEATURES,
-                    "ECX",
-                    snap_ecx,
-                    host_ecx,
-                )?;
-                check_register_subset(
-                    vcpu_id,
-                    LEAF_STRUCTURED_FEATURES,
-                    "EDX",
-                    entry.edx,
-                    host_edx,
-                )?;
+        } else {
+            match (entry.leaf, entry.subleaf) {
+                (LEAF_STRUCTURED_FEATURES, 1) => {
+                    let (host_eax, host_ebx, host_ecx, host_edx) =
+                        host_leaf_7_1.map_or((0, 0, 0, 0), |h| (h.eax, h.ebx, h.ecx, h.edx));
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        1,
+                        "EAX",
+                        entry.eax,
+                        host_eax,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        1,
+                        "EBX",
+                        entry.ebx,
+                        host_ebx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        1,
+                        "ECX",
+                        entry.ecx,
+                        host_ecx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        1,
+                        "EDX",
+                        entry.edx,
+                        host_edx,
+                    )?;
+                }
+                (LEAF_STRUCTURED_FEATURES, 2) => {
+                    let host_edx = host_leaf_7_2.map_or(0, |h| h.edx);
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        2,
+                        "EDX",
+                        entry.edx,
+                        host_edx,
+                    )?;
+                }
+                (LEAF_XSAVE, 1) => {
+                    // Skip EBX: it reports the dynamic size of enabled XSAVE areas.
+                    let (host_eax, host_ecx, host_edx) =
+                        host_leaf_xsave_1.map_or((0, 0, 0), |h| (h.eax, h.ecx, h.edx));
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 1, "EAX", entry.eax, host_eax)?;
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 1, "ECX", entry.ecx, host_ecx)?;
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 1, "EDX", entry.edx, host_edx)?;
+                }
+                _ => {}
             }
-            LEAF_EXT_FEATURES => {
-                let (host_ecx, host_edx) = host_leaf_ext.map_or((0, 0), |h| (h.ecx, h.edx));
-                check_register_subset(vcpu_id, LEAF_EXT_FEATURES, "ECX", entry.ecx, host_ecx)?;
-                check_register_subset(vcpu_id, LEAF_EXT_FEATURES, "EDX", entry.edx, host_edx)?;
-            }
-            LEAF_XSAVE => {
-                let (host_eax, host_edx) = host_leaf_xsave.map_or((0, 0), |h| (h.eax, h.edx));
-                check_register_subset(vcpu_id, LEAF_XSAVE, "EAX", entry.eax, host_eax)?;
-                check_register_subset(vcpu_id, LEAF_XSAVE, "EDX", entry.edx, host_edx)?;
-            }
-            _ => {}
         }
     }
 

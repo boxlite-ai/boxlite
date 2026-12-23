@@ -3828,25 +3828,15 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
                 KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
                 [0, 0x1234, 0x20, 0x08],
             ),
-            // Subleaf 1 carrying bits absent on the host must not fail subleaf 0 validation.
-            kvm_entry(
-                7,
-                1,
-                KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
-                [0, 1 << 31, 1 << 31, 1 << 31],
-            ),
+            // All-zero leaf 7:1 and dynamic-EBX-only 0xD:1 pass on a host without subleaf 1.
+            kvm_entry(7, 1, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, [0, 0, 0, 0]),
             kvm_entry(
                 0xd,
                 0,
                 KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
                 [0xe7, 0xa88, 0x1000, 0],
             ),
-            kvm_entry(
-                0xd,
-                1,
-                KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
-                [1 << 31, 0, 0, 1 << 31],
-            ),
+            kvm_entry(0xd, 1, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, [0, 1 << 31, 0, 0]),
         ]
     };
 
@@ -3912,6 +3902,9 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
     let mut bad_leaf7_sub0 = make_valid();
     bad_leaf7_sub0.vcpus[1].state.cpuid[2].ebx |= 1 << 16;
 
+    let mut bad_leaf7_sub1 = make_valid();
+    bad_leaf7_sub1.vcpus[1].state.cpuid[3].eax |= 1 << 4; // AVX_VNNI
+
     let mut bad_leaf7_unflagged = make_valid();
     bad_leaf7_unflagged.vcpus[1]
         .state
@@ -3927,6 +3920,11 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
     for (snapshot_machine, kind, expected) in [
         (bad_vendor, io::ErrorKind::Unsupported, "AuthenticAMD"),
         (bad_leaf7_sub0, io::ErrorKind::Unsupported, "0x10000"),
+        (
+            bad_leaf7_sub1,
+            io::ErrorKind::Unsupported,
+            "leaf 0x7 subleaf 1",
+        ),
         (bad_leaf7_unflagged, io::ErrorKind::Unsupported, "0x20000"),
         (empty_xsave, io::ErrorKind::InvalidData, "0 bytes"),
         (bad_xsave, io::ErrorKind::Unsupported, "4100"),

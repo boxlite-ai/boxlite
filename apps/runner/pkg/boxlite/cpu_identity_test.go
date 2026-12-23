@@ -4,6 +4,7 @@
 package boxlite
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -203,8 +204,15 @@ func TestParseLinuxCPUInfoModelName(t *testing.T) {
 func TestDetectHostCPUIdentityIsDeterministic(t *testing.T) {
 	first := DetectHostCPUIdentity()
 	second := DetectHostCPUIdentity()
-	if !first.Valid() {
-		t.Fatalf("DetectHostCPUIdentity returned incomplete identity: %+v", first)
+	if (first.Model != "") != (first.Fingerprint != "") {
+		t.Fatalf("DetectHostCPUIdentity returned partially populated identity: %+v", first)
+	}
+	if runtime.GOARCH == "amd64" {
+		if !first.Valid() {
+			t.Fatalf("DetectHostCPUIdentity returned incomplete identity on amd64: %+v", first)
+		}
+	} else if (first != HostCPUIdentity{}) && !first.Valid() {
+		t.Fatalf("DetectHostCPUIdentity returned invalid non-zero identity: %+v", first)
 	}
 	if first != second {
 		t.Fatalf("DetectHostCPUIdentity is not deterministic: %+v != %+v", first, second)
