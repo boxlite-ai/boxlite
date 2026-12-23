@@ -4,7 +4,7 @@
 use crate::{
     Result, Sample, Waiting, eligible,
     gcp::Budget,
-    observations::{Fleet, History, Spare},
+    observations::{Fleet, History, ScaleIn, Spare},
     solver::{Placement, Problem, vector},
     sub_floor,
 };
@@ -120,6 +120,12 @@ impl Engine {
             reserve_bps: (ratio * 10_000.).round() as u64,
             ..Default::default()
         })
+    }
+
+    pub(crate) fn configured(ratio: f64, scale_in: ScaleIn) -> Result<Self> {
+        let mut engine = Self::with_reserve_ratio(ratio)?;
+        engine.history.scale_in = scale_in;
+        Ok(engine)
     }
 
     /// Call when any source, even an empty page, could not be trusted.
@@ -253,11 +259,13 @@ impl Engine {
         let mut drain = vec![];
         if can_finish {
             can_remove = removable(&fleet, window.floor, now_ms, None);
+            let scale_in = self.history.scale_in;
             if window.scale_in_due {
                 let rate = (window.peak / 10)
+                    .max(scale_in.minimum_budget)
                     .saturating_sub(l.reclaimed)
                     .saturating_sub(l.recovering);
-                drain = removable(&fleet, window.floor, now_ms, Some(rate));
+                drain = removable(&fleet, window.floor, now_ms, Some((rate, scale_in)));
             }
         }
         let grow_bytes = if l.grow_disk
@@ -312,15 +320,18 @@ impl Engine {
 
 /// Manual candidates are evaluated independently. Automatic candidates are
 /// subtracted cumulatively in longest-idle-first order.
-fn removable(fleet: &Fleet<'_>, floor: u32, now: u64, rate: Option<u32>) -> Vec<String> {
+fn removable(fleet: &Fleet<'_>, floor: u32, now: u64, rate: Option<(u32, ScaleIn)>) -> Vec<String> {
     let mut selected = vec![];
     let mut capacity = fleet.capacity;
     let mut ready = fleet.ready;
-    for ((reg, _, _), _, since) in &fleet.idle {
-        if ready <= floor || rate.is_some_and(|n| selected.len() >= n as usize) {
+    for ((reg, _, _), idle, since) in &fleet.idle {
+        if ready <= floor || rate.is_some_and(|(n, _)| selected.len() >= n as usize) {
             break;
         }
-        if rate.is_some() && now.saturating_sub(*since) < 900_000 {
+        if rate.is_some_and(|(_, timing)| {
+            now.saturating_sub(*since) < timing.ready_ms
+                || now.saturating_sub(*idle) < timing.idle_ms
+        }) {
             continue;
         }
         let Some(left) = capacity.checked_sub(reg.physical) else {

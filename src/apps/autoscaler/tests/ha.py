@@ -188,6 +188,13 @@ def check():
         (evidence / "ha.log").write_text(log)
         (evidence / "submissions.json").write_text(json.dumps(GCE.posts, indent=2))
         result.check_returncode()
+        counter = "plan_store::tests::rolling_reclamation_window"
+        counts = run("make", "cp-test", "CRATE=cp-autoscaler",
+                     f"CP_TEST_ARGS=--lib -- --ignored --exact {counter}",
+                     env=env, capture_output=True).stdout
+        if f"test {counter} ... ok" not in counts:
+            raise AssertionError("rolling window database test did not run")
+        print(counts)
         if len(GCE.posts) != 1 or GCE.posts[0][1]["count"] != "20":
             raise AssertionError("expected exactly one bulk submission for 20 hosts")
         print(f"one submission for {GCE.posts[0][0]}, evidence {evidence}")
