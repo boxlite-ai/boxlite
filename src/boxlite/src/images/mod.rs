@@ -32,6 +32,13 @@ pub(crate) mod test_support {
 
 use oci_client::Reference;
 
+pub(crate) fn restart_digest(image: &str) -> boxlite_shared::BoxliteResult<&str> {
+    let (_, digest) = image.split_once('@').ok_or_else(|| {
+        boxlite_shared::BoxliteError::InvalidArgument("migration requires a pinned image".into())
+    })?;
+    crate::runtime::images::checked_digest(digest)
+}
+
 /// `image_ref` pinned to `digest`: its registry and repository, any tag or
 /// digest it carried replaced. Kept as written rather than normalised, so an
 /// unqualified ref still resolves through the configured search registries.

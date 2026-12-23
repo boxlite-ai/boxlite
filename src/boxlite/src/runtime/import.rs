@@ -13,6 +13,7 @@ use crate::litebox::archive::{
     FullCheckpointManifest, GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, MemoryCheckpointMetadata,
     STATE_FILENAME, extract_with_manifest_precheck, move_file, sha256_file, sparse_sha256_file,
 };
+use crate::litebox::migration::DiskRestart;
 use crate::runtime::advanced_options::SecurityOptions;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{
@@ -73,19 +74,50 @@ async fn import_box_inner(
 
     // Phase 1: Extract and validate archive (blocking I/O).
     let layout = runtime.layout.clone();
-    let (manifest, temp_dir) = tokio::task::spawn_blocking(move || {
+    let migration = archive.runner_bindings.is_some();
+    let (manifest, temp_dir, bundled) = tokio::task::spawn_blocking(move || {
         extract_and_validate_with_policy(
             &archive_path,
             &layout,
             import_policy,
             owned_platform.as_deref(),
             None,
+            migration,
         )
     })
     .await
     .map_err(|e| BoxliteError::Internal(format!("Import extraction task panicked: {}", e)))??;
 
-    let options = options_from_manifest(&manifest, import_policy)?;
+    let mut options = options_from_manifest(&manifest, import_policy)?;
+    let mut restart = None;
+    if let Some(bindings) = archive.runner_bindings {
+        if !options.secrets.is_empty()
+            || !options.mounts.is_empty()
+            || !matches!(manifest, ImportedManifest::Disk(_))
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "migration requires a disk without external bindings".into(),
+            ));
+        }
+        let (RootfsSpec::Image(expected), RootfsSpec::Image(image)) =
+            (&bindings.rootfs, &options.rootfs)
+        else {
+            return Err(BoxliteError::InvalidArgument(
+                "migration requires an image".into(),
+            ));
+        };
+        if image != expected {
+            return Err(BoxliteError::InvalidArgument(
+                "migration image differs from receipt".into(),
+            ));
+        }
+        // The Runner has already replaced the allowlisted Agent directory.
+        options.volumes.extend(bindings.volumes);
+        options.secrets = bindings.secrets;
+        options.validate_secrets()?;
+        options.sanitize()?;
+        restart = Some(DiskRestart::for_import(&runtime.image_manager, expected, bundled).await?);
+    }
 
     let memory_checkpoint = match &manifest {
         ImportedManifest::Disk(_) => None,
@@ -128,6 +160,9 @@ async fn import_box_inner(
     let has_memory_checkpoint = memory_checkpoint.is_some();
     tokio::task::spawn_blocking(move || {
         install_disks(&temp_path, &staging_clone)?;
+        if let Some(restart) = restart {
+            restart.stage(&staging_clone)?;
+        }
         if has_memory_checkpoint {
             install_checkpoint_artifacts(&temp_path, &staging_clone, has_guest_rootfs)?;
         }
@@ -401,7 +436,9 @@ fn extract_and_validate(
         ArchiveImportPolicy::Trusted,
         None,
         None,
+        false,
     )
+    .map(|(manifest, temp, _)| (manifest, temp))
 }
 
 #[cfg(test)]
@@ -411,7 +448,8 @@ fn extract_and_validate_with_platform(
     policy: ArchiveImportPolicy,
     platform: &str,
 ) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
-    extract_and_validate_with_policy(archive_path, layout, policy, Some(platform), None)
+    extract_and_validate_with_policy(archive_path, layout, policy, Some(platform), None, false)
+        .map(|(manifest, temp, _)| (manifest, temp))
 }
 
 #[cfg(test)]
@@ -428,7 +466,9 @@ fn extract_and_validate_with_platform_and_cpu(
         policy,
         Some(platform),
         Some(host_cpu_fingerprint),
+        false,
     )
+    .map(|(manifest, temp, _)| (manifest, temp))
 }
 
 /// Validate the manifest before extracting and hashing archive members.
@@ -438,10 +478,22 @@ fn extract_and_validate_with_policy(
     policy: ArchiveImportPolicy,
     platform_override: Option<&str>,
     cpu_fingerprint_override: Option<Option<&str>>,
-) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
-    let (manifest, temp_dir) =
+    migration: bool,
+) -> BoxliteResult<(ImportedManifest, tempfile::TempDir, Option<DiskRestart>)> {
+    #[derive(serde::Deserialize)]
+    struct MigrationFields {
+        runner_restart: Option<DiskRestart>,
+    }
+    let ((manifest, restart), temp_dir) =
         extract_with_manifest_precheck(archive_path, &layout.temp_dir(), |bytes| {
-            parse_import_manifest(bytes, policy, platform_override, cpu_fingerprint_override)
+            let manifest =
+                parse_import_manifest(bytes, policy, platform_override, cpu_fingerprint_override)?;
+            let restart = if migration {
+                serde_json::from_slice::<MigrationFields>(bytes)?.runner_restart
+            } else {
+                None
+            };
+            Ok((manifest, restart))
         })?;
 
     let container_disk_checksum = match &manifest {
@@ -602,7 +654,7 @@ fn extract_and_validate_with_policy(
         guest_rootfs_res
     })?;
 
-    Ok((manifest, temp_dir))
+    Ok((manifest, temp_dir, restart))
 }
 
 /// Validate and stage memory checkpoint artifacts into `box_home/checkpoint/`.

@@ -36,6 +36,15 @@ pub enum BlobSource {
 }
 
 impl BlobSource {
+    pub(super) fn matches_pin(&self, pin: &str, selected: &str) -> BoxliteResult<bool> {
+        match self {
+            Self::Store(source) => {
+                super::store::ImageStore::matches_pin(&source.storage, pin, selected)
+            }
+            Self::LocalBundle(_) => Ok(false),
+        }
+    }
+
     /// Get path to layer tarball for given digest.
     pub fn layer_tarball_path(&self, digest: &str) -> PathBuf {
         match self {
