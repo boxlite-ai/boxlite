@@ -116,7 +116,14 @@ func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID st
 }
 
 func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
+	if _, err := validutil.SafePathElement(target); err != nil {
+		return err
+	}
 	id, err := validutil.SafePathElement(nativeID)
+	if err != nil {
+		return err
+	}
+	mapped, err := c.nativeBoxID(target)
 	if err != nil {
 		return err
 	}
@@ -125,29 +132,45 @@ func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.Tar
 	if err != nil && !boxlite.IsNotFound(err) {
 		return err
 	}
+	ownsRecord := mapped == id
 	if err == nil && info.ID == id {
-		if err := c.removeMigrationDisk(context.WithoutCancel(ctx), lease, target, id); err != nil && !boxlite.IsNotFound(err) {
+		if info.State != boxlite.StateStopped || info.PID != 0 {
+			return fmt.Errorf("migration disk %s is not stopped", id)
+		}
+		ownsRecord = ownsRecord || (mapped == target && info.Name == target)
+		ctx = context.WithoutCancel(ctx)
+		backend := nativeCheckpointRecovery{client: c, target: target}
+		if err := backend.Remove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
+	} else if mapped == target && !ownsRecord {
+		// A retry may find that removal committed before reference cleanup.
+		// Leave the record alone if a replacement owns the public name.
+		_, err = c.runtime.GetInfo(ctx, target)
+		if err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
+		ownsRecord = boxlite.IsNotFound(err)
+	}
+	if err := c.reclaimMigrationDirectory(ctx, id); err != nil {
+		return err
+	}
+	if ownsRecord {
+		instances, err := c.readFilestoreInstancesFromRecord(target)
+		if err != nil {
+			return err
+		}
+		if err := c.removeBoxVolumeMountRecordLocked(ctx, target, instances); err != nil {
 			return err
 		}
 	}
-
-	return c.reclaimMigrationDirectory(ctx, id)
-}
-
-func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
-	mapped, err := c.nativeBoxID(target)
-	if err != nil {
-		return err
-	}
-	if mapped == nativeID {
+	if mapped == id {
 		if err := lease.Invalidate(); err != nil {
 			return err
 		}
-		if err := lease.ClearPublished(); err != nil {
-			return err
-		}
+		return lease.ClearPublished()
 	}
-	return (nativeCheckpointRecovery{client: c, target: target}).Remove(ctx, nativeID)
+	return nil
 }
 
 // This adapter is invoked with the logical target lease already held. Calling

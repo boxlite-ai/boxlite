@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1412,6 +1414,102 @@ func TestMigrationPinnedIndex(t *testing.T) {
 	}
 	if err := importDisk(); err == nil {
 		t.Error("import accepted a build outside the pinned index")
+	}
+}
+
+func TestNativeMigrationBindingChecks(t *testing.T) {
+	ctx := t.Context()
+	a := migrationRunner(t)
+	backend := volumeBackendGCS
+	id := uuid.NewString()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	useVolumeMountBasePath(t, base)
+	path := os.Getenv("PATH")
+	installFakeMountpoint(t, 0)
+	t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+path)
+	installFakeFindmnt(t, "10.0.0.7:/vol1")
+	a.volumeBackend = backend
+	a.volumeMutexes = make(map[string]*sync.Mutex)
+	a.testProbeRunner = func(context.Context, string) (bool, error) { return true, nil }
+	sub, writable := "team", "reports/jan"
+	volumes := []dto.VolumeDTO{
+		{VolumeId: uuid.NewString(), MountPath: "/models", ReadOnly: true, Subpath: &sub},
+		{VolumeId: uuid.NewString(), MountPath: "/shared", Filestore: &dto.FilestoreRef{Instance: "ml", Server: "10.0.0.7", Export: "/vol1"}},
+		{VolumeId: uuid.NewString(), MountPath: "/reports", Subpath: &writable},
+	}
+	root := filepath.Join(base, volumeMountPrefix+volumes[0].VolumeId)
+	nfs := filepath.Join(base, filestoreMountPrefix+"ml")
+	legacyRoot := filepath.Join(base, volumeMountPrefix+volumes[2].VolumeId)
+	for _, dir := range []string{filepath.Join(root, sub), filepath.Join(nfs, volumes[1].VolumeId), filepath.Join(legacyRoot, writable)} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mounts, err := a.getVolumeMounts(ctx, id, volumes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bx, err := a.runtime.Create(ctx, "example.invalid/app:1", sdk.WithName(id), sdk.WithAutoRemove(false),
+		sdk.WithCmd("sleep", "240"), bindMountOption(mounts[0]), bindMountOption(mounts[1]),
+		sdk.WithBindMount(filepath.Join(legacyRoot, writable), "/reports"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	bindings := &checkpoint.MigrationBindings{Volumes: volumes, VolumeBackend: backend}
+	fields, err := bx.RunnerMigrationSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.checkMigrationBindings(fields, bindings, sourceDisk); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.checkMigrationBindings(fields, bindings, targetDisk); !errors.Is(err, checkpoint.ErrMigrationMounts) {
+		t.Fatal("target accepted a legacy joined host path")
+	}
+	for _, change := range []string{"volume", "read only", "guest", "subpath", "instance", "foreign backend", "extra", "missing", "secret", "escape", "other directory", "writable parent", "legacy as readonly", "legacy traversal"} {
+		altered := *bindings
+		altered.Volumes = append([]dto.VolumeDTO(nil), volumes...)
+		v := &altered.Volumes[0]
+		switch change {
+		case "volume":
+			v.VolumeId = uuid.NewString()
+		case "read only":
+			v.ReadOnly = false
+		case "guest":
+			v.MountPath = "/other"
+		case "subpath":
+			v.Subpath = nil
+		case "instance":
+			altered.Volumes[1].Filestore = &dto.FilestoreRef{Instance: "other", Server: "10.0.0.7", Export: "/vol1"}
+		case "foreign backend":
+			altered.VolumeBackend = "other"
+		case "extra":
+			altered.Volumes = append(altered.Volumes, *v)
+		case "missing":
+			altered.Volumes = altered.Volumes[1:]
+		case "secret":
+			altered.SecretNames = []string{"unexpected"}
+		case "escape":
+			v.VolumeId = "../escape"
+		case "other directory":
+			other := "reports/feb"
+			altered.Volumes[2].Subpath = &other
+		case "writable parent":
+			altered.Volumes[2].Subpath = nil
+		case "legacy as readonly":
+			altered.Volumes[2].ReadOnly = true
+		case "legacy traversal":
+			// filepath.Join would turn this back into the authorized path.
+			path := "reports/private/../jan"
+			altered.Volumes[2].Subpath = &path
+		}
+		if _, err := a.checkMigrationBindings(fields, &altered, sourceDisk); !errors.Is(err, checkpoint.ErrMigrationMounts) {
+			t.Errorf("accepted wrong binding %s: %v", change, err)
+		}
 	}
 }
 

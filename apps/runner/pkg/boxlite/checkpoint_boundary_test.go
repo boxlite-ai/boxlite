@@ -28,6 +28,9 @@ import (
 )
 
 func checkpointRESTClient(t *testing.T, handler http.HandlerFunc) *Client {
+	if volumeMountBasePathOverride == "" {
+		useVolumeMountBasePath(t, t.TempDir())
+	}
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
@@ -447,6 +450,40 @@ func TestMigrationDiscardStopsAtAnUnverifiedDisk(t *testing.T) {
 			}
 			if data, err := os.ReadFile(disk); err != nil || string(data) != "keep" {
 				t.Fatalf("cleanup changed unverified data: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestMigrationDiscardPreservesLiveDisksAndReplacementMounts(t *testing.T) {
+	for _, state := range []string{"running", "replaced", "absent"} {
+		t.Run(state, func(t *testing.T) {
+			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected mutation %s", r.Method)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if state == "running" {
+					_, _ = io.WriteString(w, checkpointWireBox("captured", "target", "running", "app"))
+				} else if state == "replaced" && filepath.Base(r.URL.Path) == "target" {
+					_, _ = io.WriteString(w, checkpointWireBox("new-disk", "target", "stopped", "app"))
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"gone"}}`)
+				}
+			})
+			root := t.TempDir()
+			if err := client.recordBoxVolumeMounts(t.Context(), "target", []volumeMount{
+				{rootPath: root, hostPath: root, mountPath: "/data", backend: volumeBackendS3},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.DiscardMigrationSource(t.Context(), "target", "captured"); (err != nil) != (state == "running") {
+				t.Fatalf("discard: %v", err)
+			}
+			record, err := client.readBoxVolumeMountRecord("target")
+			if err != nil || (len(record.Entries) == 0) != (state == "absent") {
+				t.Fatalf("unexpected mount ownership: %#v, %v", record, err)
 			}
 		})
 	}

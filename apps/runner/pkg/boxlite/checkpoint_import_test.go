@@ -74,6 +74,15 @@ func installMigrationCodex(t *testing.T, root string) {
 	writeAgentFixture(t, filepath.Join(root, codexTarget), "bin/codex")
 }
 
+func TestMigrationRejectsArchiveCredentials(t *testing.T) {
+	artifact := checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("e", 64), SourceNativeID: "native"}
+	env := map[string]string{"BOXLITE_BOX_ID": "box"}
+	raw := []byte(`{"box_options":{"secrets":[{"name":"token","value":"injected"}]}}`)
+	if _, err := (&Client{}).checkpointImportManifest(raw, artifact, env); err == nil {
+		t.Fatal("accepted a secret value from the migration archive")
+	}
+}
+
 func TestMigrationAgentMount(t *testing.T) {
 	client := &Client{testAgentRoot: t.TempDir()}
 	env := map[string]string{"BOXLITE_BOX_ID": "target"}

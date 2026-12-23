@@ -71,10 +71,7 @@ func (c *Client) exportedMigrationBinds(ctx context.Context, box *boxlite.Box) (
 	if err != nil {
 		return nil, err
 	}
-	if options["volumes"] == nil || options["mounts"] == nil {
-		return nil, fmt.Errorf("missing export mount configuration")
-	}
-	return c.migrationBinds(options)
+	return c.checkMigrationBindings(options, nil, sourceDisk)
 }
 
 func (c *Client) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {

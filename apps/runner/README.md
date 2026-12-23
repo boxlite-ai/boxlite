@@ -1498,6 +1498,18 @@ Offline restart applies to the moved Box. A native clone gets a new home
 without these settings. Its first start needs access to the pinned image
 when the destination image cache is empty.
 
+#### Migration attachment checks
+
+The Runner checks each authorized volume against the local backend, mount
+root, volume ID, guest path, subpath and access mode. Secret names must
+match the authorization. Archive options containing secret bindings fail
+validation before native import.
+
+The source can recognize a writable GCS or S3 bind with the subpath
+already joined to its root. A destination expects its own root and a
+separate subpath. Cleanup preserves running disks and the mount records
+of replacement Boxes.
+
 Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
 Box's recorded image digest and effective export mounts. The Runner checks the
 same mount fields as the importer. Host paths stay local.
