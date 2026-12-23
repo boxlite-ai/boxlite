@@ -446,7 +446,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await jobs.count()).toBe(0)
   })
 
-  async function confirmImage(box: Box, agentMounts: string | null = 'none') {
+  async function confirmImage(box: Box, agentMounts: string | null = 'none', requiresImage = false) {
     const check = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, resourceId: box.id })
     expect(check.getPayload()?.checkImageAt).toBeTruthy()
     await jobs.update(check.id, {
@@ -455,6 +455,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       resultMetadata: JSON.stringify({
         pinnedImage: 'alpine@sha256:' + 'b'.repeat(64),
         agentMounts,
+        requiresImage,
         sourceNativeId: 'running-disk',
       }),
     })
@@ -700,7 +701,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     },
   )
 
-  async function exportBox(manager: BoxMigrationManager, box: Box, requiresAgents = false) {
+  async function exportBox(manager: BoxMigrationManager, box: Box, requiresAgents = false, requiresImage = false) {
     await manager.submitMigrationJobs()
     const job = await jobs.findOneByOrFail({ resourceId: box.id, type: JobType.EXPORT_BOX, status: JobStatus.PENDING })
     const ref = job.getPayload()
@@ -718,6 +719,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
         pinnedImage: 'alpine@sha256:' + 'b'.repeat(64),
         sourceNativeId: 'captured-native',
         requiresAgents,
+        requiresImage,
       }),
     })
     await manager.submitMigrationJobs()
@@ -1007,6 +1009,35 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const retry = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })
     expect(retry.getPayload().checkpointId).not.toBe(checkpointId)
     expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBe(drainingRunnerId)
+  })
+
+  it('checks the original digest before stopping a source without local defaults', async () => {
+    const box = await running()
+    await recordRun(box, 72)
+    const service = drainService()
+    await service.markBoxesOnDrainingRunners()
+    const source = await confirmImage(box, 'none', true)
+    await service.markBoxesOnDrainingRunners()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    expect(probe.getPayload()).toMatchObject({
+      checkAgentsFor: source.id,
+      restartPin: 'alpine@sha256:' + 'b'.repeat(64),
+    })
+  })
+
+  it('probes the destination for a captured disk without local defaults', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box, false, true)
+    await manager.submitMigrationJobs()
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    const row = await migrations.findOneByOrFail({ boxId: box.id })
+    expect(probe.getPayload()).toMatchObject({
+      checkAgentsFor: row.exportJobId,
+      restartPin: 'alpine@sha256:' + 'b'.repeat(64),
+    })
+    expect(row).toMatchObject({ runnerId: null, targetSequence: 0 })
   })
 
   it('checks the destination before assigning an Agent archive and never repeats the export while blocked', async () => {

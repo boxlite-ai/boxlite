@@ -36,16 +36,22 @@ func (c *Client) inspectMigration(ctx context.Context, info *boxlite.BoxInfo, bx
 		return source, err
 	}
 	pin, err := checkpointImage(info)
-	if err != nil && info.ResolvedImage == nil && !strings.Contains(info.Image, "@") {
-		var cached string
-		if json.Unmarshal(fields["cachedRestartPin"], &cached) == nil {
+	var cached string
+	if raw := fields["cachedRestartPin"]; raw != nil {
+		if json.Unmarshal(raw, &cached) != nil || cached == "" {
+			return source, checkpoint.ErrImageDigest
+		}
+		if err != nil && info.ResolvedImage == nil && !strings.Contains(info.Image, "@") {
 			pin, err = checkpoint.PinImage(cached, "")
-			source.CachedRestart = err == nil
+		}
+		if cached != pin {
+			return source, checkpoint.ErrImageDigest
 		}
 	}
 	if err != nil {
 		return source, err
 	}
+	source.RequiresImage = cached == ""
 	agents, err := c.checkMigrationBindings(fields, bindings, sourceDisk)
 	if err != nil {
 		return source, err
@@ -113,7 +119,7 @@ func (c *Client) ExportMigration(ctx context.Context, id, dir string, bindings *
 		return checkpoint.CaptureResult{}, fmt.Errorf("migration source changed during capture")
 	}
 	return checkpoint.CaptureResult{ArchivePath: path, SourceNativeID: info.ID, PinnedImage: source.PinnedImage,
-		CachedRestart: source.CachedRestart, RequiresAgents: source.AgentMounts == "required"}, nil
+		RequiresImage: source.RequiresImage, RequiresAgents: source.AgentMounts == "required"}, nil
 }
 
 func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error) {

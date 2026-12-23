@@ -1022,7 +1022,7 @@ export class RunnerService {
     const imageReasons = {
       blocked: IMAGE_BLOCK,
       mounts: MOUNT_BLOCK,
-      checking: 'Checking the original image digest for migration',
+      checking: 'Checking the source disk, restart configuration and mounts',
       ready: 'Source image verified. Waiting for the next drain scan',
     }
     const checkpointing = new Set(busy.map((row) => row.boxId))

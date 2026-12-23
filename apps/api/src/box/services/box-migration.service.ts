@@ -185,7 +185,7 @@ export class BoxMigrationService {
             {
               checkAgentsFor: verified.agentsFor,
               requiresAgents: verified.source.agentMounts === 'required',
-              restartPin: verified.source.cachedRestart ? verified.source.pinnedImage : undefined,
+              restartPin: verified.source.requiresImage ? verified.source.pinnedImage : undefined,
               bindings,
             },
             { boxSnapshot: box },

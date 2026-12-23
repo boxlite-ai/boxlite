@@ -92,7 +92,7 @@ export class BoxMigrationJobReceiver {
               sourceNativeId: result.sourceNativeId,
               requiresAgents: result.requiresAgents === true,
               ...(payload.bindings ? { bindings: payload.bindings } : {}),
-              ...(result.cachedRestart === true ? { cachedRestart: true } : {}),
+              ...(result.requiresImage === true ? { requiresImage: true } : {}),
             }
           } else if (success) {
             reason = 'Invalid migration export receipt'

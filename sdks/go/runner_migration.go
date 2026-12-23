@@ -4,6 +4,8 @@ package boxlite
 
 /*
 #include "bridge.h"
+extern enum BoxliteErrorCode boxlite_internal_runner_check_image(
+    CBoxliteImageHandle*, const char*, CBoxImagePullCb, void*, CBoxliteError*);
 extern enum BoxliteErrorCode boxlite_internal_runner_migration_source(
     CBoxHandle*, CBoxMountCb, void*, CBoxliteError*);
 extern enum BoxliteErrorCode boxlite_internal_runner_export(
@@ -15,6 +17,14 @@ import (
 	"encoding/json"
 	"unsafe"
 )
+
+// RunnerCheckImage verifies the platform manifest and restart defaults for a migration.
+func (i *Images) RunnerCheckImage(ctx context.Context, pin string) error {
+	_, err := i.pullImage(ctx, pin, func(handle *C.CBoxliteImageHandle, ref *C.char, data unsafe.Pointer, out *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_internal_runner_check_image(handle, ref, C.cbImagePull(), data, out)
+	})
+	return err
+}
 
 // RunnerMigrationSource inspects bindings and the local restart pin without starting the Box.
 func (b *Box) RunnerMigrationSource(ctx context.Context) (map[string]json.RawMessage, error) {

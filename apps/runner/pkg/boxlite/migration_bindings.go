@@ -114,7 +114,7 @@ func (c *Client) prepareMigratedVolumes(ctx context.Context, req *checkpoint.Res
 		return checkpoint.ErrMigrationMounts
 	}
 	backend := nativeCheckpointRecovery{client: c, target: req.Target, migration: true, bindings: &current,
-		requiresAgents: req.Archive.RequiresAgents, restoreKey: req.RestoreKey()}
+		requiresAgents: req.Archive.RequiresAgents, restartPin: req.Archive.PinnedImage, restoreKey: req.RestoreKey()}
 	_, err = backend.Lookup(ctx, req.Target, "")
 	return err
 }
@@ -129,7 +129,15 @@ func (c *Client) CheckMigrationTarget(ctx context.Context, agents bool, pin stri
 		if _, err := checkpoint.PinImage(pin, ""); err != nil {
 			return err
 		}
-		if _, err := c.PullImage(ctx, pin); err != nil {
+		if c == nil || c.runtime == nil {
+			return errRuntimeUnavailable
+		}
+		images, err := c.runtime.Images()
+		if err != nil {
+			return err
+		}
+		defer images.Close()
+		if err := images.RunnerCheckImage(ctx, pin); err != nil {
 			return fmt.Errorf("cannot load pinned restart image: %w", err)
 		}
 	}
@@ -144,7 +152,7 @@ func (c *Client) CheckMigrationTarget(ctx context.Context, agents bool, pin stri
 
 func (n nativeCheckpointRecovery) migrationOptions(ctx context.Context, artifact checkpoint.Artifact) ([]sdk.BoxOption, error) {
 	var pin string
-	if artifact.CachedRestart {
+	if artifact.RequiresImage {
 		pin = artifact.PinnedImage
 	}
 	if err := n.client.CheckMigrationTarget(ctx, artifact.RequiresAgents, pin, n.bindings); err != nil {

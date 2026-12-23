@@ -5,6 +5,7 @@ package boxlite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -41,8 +42,8 @@ func (c *Client) RestoreCheckpoint(ctx context.Context, request checkpoint.Resto
 		Store:      store,
 		Backend: nativeCheckpointRecovery{
 			client: c, target: request.Target, migration: request.Archive.SourceNativeID != "",
-			requiresAgents: request.Archive.RequiresAgents,
-			bindings:       request.Bindings, secrets: request.Secrets, restoreKey: request.RestoreKey(),
+			requiresAgents: request.Archive.RequiresAgents, restartPin: request.Archive.PinnedImage,
+			bindings: request.Bindings, secrets: request.Secrets, restoreKey: request.RestoreKey(),
 		},
 	}
 	return restorer.Restore(ctx, request, attemptID)
@@ -183,6 +184,7 @@ type nativeCheckpointRecovery struct {
 	target         string
 	migration      bool
 	requiresAgents bool
+	restartPin     string
 	bindings       *checkpoint.MigrationBindings
 	secrets        []dto.SecretDTO
 	restoreKey     string
@@ -200,7 +202,7 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string
 	if err != nil {
 		return nil, err
 	}
-	if key != "" || (n.migration && n.bindings != nil && target == n.target) {
+	if key != "" || (n.migration && target == n.target) {
 		bx, err := n.client.runtime.Get(ctx, info.ID)
 		if err != nil {
 			return nil, err
@@ -252,6 +254,10 @@ func (n nativeCheckpointRecovery) verifyMigrationCandidate(ctx context.Context, 
 		if len(binds) != 1 || binds[0].Host != plan.source {
 			return fmt.Errorf("migration candidate does not use the destination Agent directory")
 		}
+	}
+	var pin string
+	if json.Unmarshal(fields["cachedRestartPin"], &pin) != nil || pin == "" || pin != n.restartPin {
+		return fmt.Errorf("migration candidate lacks the pinned restart configuration")
 	}
 	if n.bindings != nil && len(n.bindings.Volumes) != 0 {
 		volumes := slices.Clone(n.bindings.Volumes)

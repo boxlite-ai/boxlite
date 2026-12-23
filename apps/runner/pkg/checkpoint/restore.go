@@ -27,7 +27,7 @@ type MigrationSource struct {
 	PinnedImage   string `json:"pinnedImage"`
 	NativeID      string `json:"sourceNativeId,omitempty"`
 	AgentMounts   string `json:"agentMounts"`
-	CachedRestart bool   `json:"cachedRestart,omitempty"`
+	RequiresImage bool   `json:"requiresImage,omitempty"`
 }
 
 var ErrDrainChanged = errors.New("migration preflight changed before stop")

@@ -76,7 +76,7 @@ export type SourceCheck =
   | 'mounts'
   | { retryAt: number }
   | {
-      source: { sourceNativeId: string; pinnedImage: string; agentMounts: string; cachedRestart: boolean }
+      source: { sourceNativeId: string; pinnedImage: string; agentMounts: string; requiresImage: boolean }
       bindings?: MigrationBindings
       agentsFor?: string
     }
@@ -162,7 +162,7 @@ export async function migrationAgentTarget(
     const completed = job.completedAt.getTime()
     if (job.status === JobStatus.COMPLETED && job.getResultMetadata()?.agentsReady === true) {
       const expiresAt = Math.min(job.createdAt.getTime(), completed) + AGENT_READY_MS
-      if (expiresAt > now) return { state: 'ready', id, expiresAt, reason: 'Destination Agent tools verified' }
+      if (expiresAt > now) return { state: 'ready', id, expiresAt, reason: 'Destination migration checks passed' }
       // Refresh an expired success immediately. Only failures incur backoff.
       untested ??= id
       continue
@@ -203,7 +203,7 @@ export async function migrationImageChecks(manager: EntityManager, boxes: Box[])
       job.getPayload()?.capability !== MIGRATION_CAPABILITY
     )
       continue
-    const { pinnedImage: pin, agentMounts, cachedRestart, sourceNativeId } = job.getResultMetadata() ?? {}
+    const { pinnedImage: pin, agentMounts, requiresImage, sourceNativeId } = job.getResultMetadata() ?? {}
     const failure = { retryAt: job.completedAt.getTime() + PROBE_RETRY_MS }
     if (job.status !== JobStatus.COMPLETED || typeof pin !== 'string') results.set(box.id, failure)
     else if (agentMounts === 'unsupported') results.set(box.id, 'mounts')
@@ -217,10 +217,10 @@ export async function migrationImageChecks(manager: EntityManager, boxes: Box[])
       results.set(box.id, failure)
     } else {
       results.set(box.id, {
-        source: { sourceNativeId, pinnedImage: pin, agentMounts, cachedRestart: cachedRestart === true },
+        source: { sourceNativeId, pinnedImage: pin, agentMounts, requiresImage: requiresImage === true },
         bindings: job.getPayload()?.bindings,
         agentsFor:
-          agentMounts === 'required' || cachedRestart || box.volumes?.length || box.secrets?.length
+          agentMounts === 'required' || requiresImage || box.volumes?.length || box.secrets?.length
             ? job.id
             : undefined,
       })

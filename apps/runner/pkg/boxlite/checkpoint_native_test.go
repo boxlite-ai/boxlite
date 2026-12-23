@@ -14,8 +14,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -912,7 +915,7 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	ctx := t.Context()
 	a, b := migrationRunner(t), migrationRunner(t)
 	publicID := uuid.NewString()
-	fixture := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64))
+	fixture := checkpointSourceFixture(t, cachedMigrationImage(t, a))
 	orig, err := a.runtime.Import(ctx, fixture.Path, publicID)
 	if err != nil {
 		t.Fatal(err)
@@ -932,6 +935,12 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Mode: "create", Target: publicID, Archive: archive, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": publicID}}
+	wrong := req
+	wrong.Archive.PinnedImage = "example.invalid/app@sha256:" + strings.Repeat("b", 64)
+	other := migrationRunner(t)
+	if _, err := other.RestoreCheckpoint(ctx, wrong, uuid.NewString(), checkpoint.Artifacts{Root: t.TempDir()}, &nativeArchiveStore{data: store.data}); err == nil || !strings.Contains(err.Error(), "differs from the pinned image") {
+		t.Fatalf("configuration from another build: %v", err)
+	}
 	dest := checkpoint.Artifacts{Root: filepath.Join(b.homeDir, "work", "checkpoints")}
 	first, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), dest, store)
 	if err != nil {
@@ -944,6 +953,16 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	if info, err := b.nativeBoxInfo(ctx, publicID); err != nil || info.ID != first.NativeID || info.State != sdk.StateStopped {
 		t.Fatalf("target: %+v %v", info, err)
 	}
+	settings := filepath.Join(b.homeDir, "boxes", first.NativeID, "runner-restart.json")
+	if err := os.Rename(settings, settings+".lost"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), dest, store); err == nil {
+		t.Fatal("replay accepted a disk after losing its only restart configuration")
+	}
+	if err := os.Rename(settings+".lost", settings); err != nil {
+		t.Fatal(err)
+	}
 	before := migrationDiskDigest(t, store.data)
 	captured, err := b.ExportCheckpoint(ctx, publicID, t.TempDir(), checkpoint.KindDisk)
 	if err != nil {
@@ -955,6 +974,9 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	}
 	if after := migrationDiskDigest(t, data); before != after {
 		t.Fatalf("restored disk differs: %s != %s", before, after)
+	}
+	if bytes.Contains(migrationManifest(t, captured.ArchivePath), []byte(`"runner_restart"`)) {
+		t.Error("ordinary checkpoint exposed private restart settings")
 	}
 	sourceID, err := artifacts.RetireMigration(ctx, ref, store, true)
 	if err != nil {
@@ -1047,6 +1069,26 @@ func migrationGuestImage() string {
 	return registry + "/library/alpine:3.21"
 }
 
+// Use a registry build with real, digest-verified defaults. The empty disk
+// fixtures only test import and publication, so these tests need no VM.
+func cachedMigrationImage(t *testing.T, source *Client) string {
+	t.Helper()
+	name := strings.TrimSuffix(migrationGuestImage(), ":3.21")
+	if _, err := source.PullImage(t.Context(), migrationGuestImage()); err != nil {
+		t.Fatal(err)
+	}
+	images, err := source.runtime.Images()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer images.Close()
+	info, err := images.Get(t.Context(), name)
+	if err != nil || len(info.Versions) != 1 {
+		t.Fatalf("expected one cached build of %s: %+v, %v", name, info, err)
+	}
+	return name + "@" + info.Versions[0].Digest
+}
+
 func migrationRunner(t *testing.T) *Client {
 	t.Helper()
 	if volumeMountBasePathOverride == "" {
@@ -1082,7 +1124,7 @@ func (b *lostMigrationReceipt) Import(ctx context.Context, archive *checkpoint.D
 
 func TestMigrationReplayWithoutAgents(t *testing.T) {
 	ctx := t.Context()
-	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	image := cachedMigrationImage(t, migrationRunner(t))
 	fixture := checkpointSourceFixture(t, image)
 	data, err := os.ReadFile(fixture.Path)
 	if err != nil {
@@ -1193,7 +1235,7 @@ func TestMigrationAgentBinding(t *testing.T) {
 	root := t.TempDir()
 	installMigrationCodex(t, root)
 	installOpenCodeFixture(t, root)
-	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
+	image := cachedMigrationImage(t, migrationRunner(t))
 	host := filepath.Join(root, agentTarget, ".bundles", strings.Repeat("a", 64))
 	fixture := checkpointSourceFixture(t, image, map[string]any{"host_path": host, "guest_path": agentTarget, "read_only": true})
 	data, err := os.ReadFile(fixture.Path)
@@ -1393,7 +1435,7 @@ func TestCheckpointNativePlatformEnvironment(t *testing.T) {
 				ctx := t.Context()
 				client := migrationRunner(t)
 				id, sourceID, op := uuid.NewString(), uuid.NewString(), uuid.NewString()
-				fixture := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("b", 64))
+				fixture := checkpointSourceFixture(t, cachedMigrationImage(t, client))
 				path, err := prepareImportArchive(fixture.Path, func(raw []byte) ([]byte, error) {
 					var manifest map[string]any
 					if err := json.Unmarshal(raw, &manifest); err != nil {
@@ -1459,13 +1501,185 @@ func TestCheckpointNativePlatformEnvironment(t *testing.T) {
 	}
 }
 
+// A flattened disk contains the application, but the runtime still needs
+// the image defaults to start it. Neither destination trusts the source's
+// HTTP registry and each opens an empty image store.
+func TestMigrationOfflineRestart(t *testing.T) {
+	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" || os.Getenv("BOXLITE_TEST_REGISTRY") == "" {
+		t.Skip("requires the migration VM and local registry")
+	}
+	ctx := t.Context()
+	id := uuid.NewString()
+	a := migrationRunner(t)
+	bx, err := a.runtime.Create(ctx, migrationGuestImage(), sdk.WithName(id), sdk.WithAutoRemove(false),
+		sdk.WithCmd("sleep", "240"), sdk.WithEnv("APP", "kept"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	if err := bx.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	proof := "printf '%s' \"$(id -u)|$PATH|$APP\""
+	before, err := bx.Exec(ctx, "sh", "-c", proof+" > /original && cat /original")
+	if err != nil || before.ExitCode != 0 || !strings.HasSuffix(before.Stdout, "|kept") {
+		t.Fatalf("source: %+v, %v", before, err)
+	}
+	if err := bx.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("BOXLITE_TEST_REGISTRY", "")
+	for hop := range 2 {
+		ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
+		artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+		record, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+			return a.ExportMigration(ctx, id, dir, nil)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := &migrationArchiveStore{}
+		if _, err = artifacts.Upload(ctx, record, store); err != nil {
+			t.Fatal(err)
+		}
+		b := migrationRunner(t)
+		if _, err := b.PullImage(ctx, record.PinnedImage); err == nil {
+			t.Fatal("test destination unexpectedly has access to the source image")
+		}
+		req := checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Mode: "create", Target: id, Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+		result, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), checkpoint.Artifacts{Root: t.TempDir()}, store)
+		if err != nil {
+			t.Fatalf("offline migration %d failed: %v", hop, err)
+		}
+		dest, err := b.runtime.Get(ctx, result.NativeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dest.Close()
+		if err := dest.Start(ctx); err != nil {
+			t.Fatalf("offline restart %d required unavailable image: %v", hop, err)
+		}
+		current, err := dest.Exec(ctx, "sh", "-c", proof+" | cmp - /original && cat /original")
+		if err != nil || current.ExitCode != 0 || current.Stdout != before.Stdout {
+			t.Fatalf("offline restart %d lost disk or settings: %+v, %v", hop, current, err)
+		}
+		if err := dest.Stop(ctx); err != nil {
+			t.Fatal(err)
+		}
+		a = b
+	}
+}
+
+func TestMigrationPinnedIndex(t *testing.T) {
+	ctx := t.Context()
+	config := fmt.Sprintf(`{"architecture":%q,"os":"linux","rootfs":{"type":"layers","diff_ids":[]},"config":{"Cmd":["sleep","240"]}}`, runtime.GOARCH)
+	digest := func(s string) string { return "sha256:" + checkpointDigest([]byte(s)) }
+	const imageType = "application/vnd.oci.image.manifest.v1+json"
+	const indexType = "application/vnd.oci.image.index.v1+json"
+	image := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":%q,"size":%d},"layers":[]}`,
+		imageType, digest(config), len(config))
+	index := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"manifests":[{"mediaType":%q,"digest":%q,"size":%d,"platform":{"os":"linux","architecture":%q}}]}`,
+		indexType, imageType, digest(image), len(image), runtime.GOARCH)
+	objects := map[string]struct{ kind, contents string }{
+		"/v2/":                               {"application/json", "{}"},
+		"/v2/app/manifests/" + digest(index): {indexType, index},
+		"/v2/app/manifests/" + digest(image): {imageType, image},
+		"/v2/app/blobs/" + digest(config):    {"application/octet-stream", config},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		obj, ok := objects[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", obj.kind)
+		w.Header().Set("Docker-Content-Digest", digest(obj.contents))
+		_, _ = io.WriteString(w, obj.contents)
+	}))
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	t.Setenv("BOXLITE_TEST_REGISTRY", host)
+	pin := host + "/app@" + digest(index)
+	fixture := checkpointSourceFixture(t, pin)
+	c := migrationRunner(t)
+	if err := c.CheckMigrationTarget(ctx, false, pin, nil); err != nil {
+		t.Fatal(err)
+	}
+	tagged := host + "/app:pinned@" + digest(index)
+	other := migrationRunner(t)
+	if _, err := other.PullImage(ctx, tagged); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+
+	for _, tc := range []struct {
+		runner *Client
+		ref    string
+	}{{c, pin}, {other, tagged}} {
+		id := uuid.NewString()
+		source, err := tc.runner.runtime.Import(ctx, checkpointSourceFixture(t, tc.ref).Path, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.Close()
+		capture, err := tc.runner.ExportMigration(ctx, id, t.TempDir(), nil)
+		if err != nil || capture.PinnedImage != pin || capture.RequiresImage {
+			t.Errorf("source dropped the verified defaults for %s: pin=%q requiresImage=%v err=%v", tc.ref, capture.PinnedImage, capture.RequiresImage, err)
+		}
+	}
+	importDisk := func() error {
+		name := uuid.NewString()
+		bx, err := c.runtime.RunnerMigrate(ctx, fixture.Path, name, name+"/1/"+uuid.NewString(), pin)
+		if err == nil {
+			bx.Close()
+		}
+		return err
+	}
+	if err := importDisk(); err != nil {
+		t.Errorf("preflight passed but import rejected the selected platform: %v", err)
+	}
+
+	// Keep the cached platform image, but break its link to the pinned index.
+	path := filepath.Join(c.homeDir, "images", "manifests", strings.Replace(digest(index), ":", "-", 1)+".json")
+	if err := os.WriteFile(path, []byte(strings.Replace(index, digest(image), digest("other"), 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CheckMigrationTarget(ctx, false, pin, nil); err == nil {
+		t.Error("preflight accepted a build outside the pinned index")
+	}
+	if err := importDisk(); err == nil {
+		t.Error("import accepted a build outside the pinned index")
+	}
+}
+
+func TestMigrationUnavailableBuild(t *testing.T) {
+	ctx := t.Context()
+	id, op := uuid.NewString(), uuid.NewString()
+	c := migrationRunner(t)
+	fixture := checkpointSourceFixture(t, "127.0.0.1:1/app@sha256:"+strings.Repeat("c", 64))
+	data, err := os.ReadFile(fixture.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"}
+	req := checkpoint.RestoreRequest{OperationID: op, Sequence: 1, Mode: "create", Target: id, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id},
+		Archive: checkpoint.Artifact{Reference: ref, PinnedImage: fixture.PinnedImage, SHA256: fixture.SHA256, SizeBytes: int64(len(data)), SourceNativeID: "disk"}}
+	if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), checkpoint.Artifacts{Root: t.TempDir()}, &nativeArchiveStore{data: data}); err == nil {
+		t.Fatal("accepted a disk without readable restart settings")
+	}
+	if _, err := c.runtime.GetInfo(ctx, req.CandidateName()); !sdk.IsNotFound(err) {
+		t.Fatalf("published a disk with missing restart settings: %v", err)
+	}
+}
+
 func TestMigrationProtectsNativeSecret(t *testing.T) {
 	ctx := t.Context()
 	a := migrationRunner(t)
 	id := uuid.NewString()
 	secret := dto.SecretDTO{Name: "key", Value: uuid.NewString(), Hosts: []string{"example.test"},
 		Headers: map[string]string{"Authorization": "Bearer {value}"}, Placeholder: "guest-placeholder"}
-	source := checkpointSourceFixture(t, "app@sha256:"+strings.Repeat("c", 64))
+	source := checkpointSourceFixture(t, cachedMigrationImage(t, a))
 	path, err := prepareImportArchive(source.Path, func(raw []byte) ([]byte, error) {
 		var manifest map[string]any
 		if err := json.Unmarshal(raw, &manifest); err != nil {
@@ -1861,7 +2075,7 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 		t.Fatal(err)
 	}
 	source, err := legacy.MigrationSource(ctx, id, nil)
-	if err != nil || source.PinnedImage != verified || !source.CachedRestart {
+	if err != nil || source.PinnedImage != verified || source.RequiresImage {
 		t.Errorf("cached restart pin = %+v, want %q: %v", source, verified, err)
 	}
 	for _, stale := range []checkpoint.DrainStop{

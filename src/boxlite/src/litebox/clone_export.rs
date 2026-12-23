@@ -6,6 +6,7 @@ use std::time::Instant;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::box_impl::BoxImpl;
+use super::migration::DiskRestart;
 use crate::disk::BaseDiskKind;
 use crate::disk::constants::filenames as disk_filenames;
 use crate::disk::{BackingFormat, Qcow2Helper};
@@ -276,6 +277,11 @@ impl BoxImpl {
             }
             let box_home = self.config.box_home.clone();
             let runtime_layout = self.runtime.layout.clone();
+            let restart = if migration {
+                self.migration_restart().await?
+            } else {
+                None
+            };
 
             // Phase 1: Flatten disks inside quiesce bracket (VM paused only for this).
             // Flatten reads live qcow2 chains and must see consistent disk state.
@@ -310,6 +316,7 @@ impl BoxImpl {
                     flatten_result,
                     config_name.as_deref(),
                     &config_options,
+                    restart,
                     &box_id_str,
                     &dest,
                 )
@@ -456,6 +463,7 @@ fn do_export_finalize(
     flatten: FlattenResult,
     config_name: Option<&str>,
     config_options: &crate::runtime::options::BoxOptions,
+    restart: Option<DiskRestart>,
     box_id_str: &str,
     dest: &std::path::Path,
 ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
@@ -481,7 +489,7 @@ fn do_export_finalize(
     };
 
     let t_archive = Instant::now();
-    build_archive(&output_path, &manifest, &flatten.flat_container, 3)?;
+    build_archive(&output_path, &manifest, restart, &flatten.flat_container, 3)?;
     let archive_ms = t_archive.elapsed().as_millis() as u64;
 
     tracing::info!(

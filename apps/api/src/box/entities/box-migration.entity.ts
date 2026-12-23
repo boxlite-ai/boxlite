@@ -26,7 +26,7 @@ export class BoxMigration {
     | (CheckpointArchive & {
         sourceNativeId: string
         requiresAgents?: boolean
-        cachedRestart?: boolean
+        requiresImage?: boolean
         bindings?: MigrationBindings
         platformEnv?: Record<string, string>
       })

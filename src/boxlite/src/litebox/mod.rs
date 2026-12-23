@@ -17,6 +17,7 @@ pub(crate) mod local_snapshot;
 mod manager;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod memory_resize;
+pub(crate) mod migration;
 pub(crate) mod mounts;
 mod network;
 pub(crate) mod ports;
@@ -104,16 +105,8 @@ impl LiteBox {
             "mounts": options.mounts,
             "secretNames": options.secrets.iter().map(|s| &s.name).collect::<Vec<_>>(),
         });
-        if let crate::runtime::options::RootfsSpec::Image(image) = &options.rootfs
-            && !image.contains('@')
-            && local.info().resolved_image.is_none()
-            && let Some(pin) = local
-                .runtime
-                .image_manager
-                .cached_restart_pin(image)
-                .await?
-        {
-            fields["cachedRestartPin"] = pin.into();
+        if let Some(restart) = local.migration_restart().await? {
+            fields["cachedRestartPin"] = restart.image.into();
         }
         Ok(fields)
     }

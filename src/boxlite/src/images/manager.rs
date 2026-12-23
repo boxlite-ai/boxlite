@@ -130,12 +130,15 @@ impl ImageManager {
         Ok(self.image_object(image_ref, manifest).await)
     }
 
-    #[cfg(feature = "runner-internal")]
-    pub(crate) async fn cached_restart_pin(
+    pub(crate) async fn cached_restart(
         &self,
         image_ref: &str,
-    ) -> BoxliteResult<Option<String>> {
-        self.store.cached_restart_pin(image_ref).await
+    ) -> BoxliteResult<Option<(String, super::ContainerImageConfig)>> {
+        self.store
+            .cached_restart(image_ref)
+            .await?
+            .map(|(pin, config)| Ok((pin, super::ContainerImageConfig::from_oci_config(&config)?)))
+            .transpose()
     }
 
     /// Resolve an image reference against its registry, even when it is cached.

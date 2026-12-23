@@ -347,7 +347,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     let pinned = m.runnerId ?? candidates[0]
     let probe = false
     let expiresAt: number | undefined
-    if (!m.runnerId && (m.archive.requiresAgents || m.archive.cachedRestart || bindings) && candidates.length) {
+    if (!m.runnerId && (m.archive.requiresAgents || m.archive.requiresImage || bindings) && candidates.length) {
       const check = await migrationAgentTarget(em, box.id, candidates, m.archive.exportJobId, bindings)
       m.blockReason = check.reason
       if (check.state === 'wait') return null
@@ -368,7 +368,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         payload: {
           checkAgentsFor: m.archive.exportJobId,
           requiresAgents: m.archive.requiresAgents,
-          restartPin: m.archive.cachedRestart ? m.archive.pinnedImage : undefined,
+          restartPin: m.archive.requiresImage ? m.archive.pinnedImage : undefined,
           bindings,
         },
       }
@@ -381,7 +381,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         return null
       }
       if (expiresAt !== undefined && Date.now() >= expiresAt) {
-        m.blockReason = 'Destination Agent check expired before assignment'
+        m.blockReason = 'Destination migration check expired before assignment'
         return null
       }
       m.targetSequence = ++checkpoint.sequence

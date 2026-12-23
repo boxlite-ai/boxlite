@@ -411,7 +411,7 @@ fn disk_v3_to_v7_build_and_extract_roundtrip_and_wire_shape() {
             container_disk_checksum: checksum.clone(),
             exported_at: "2026-07-26T00:00:00Z".into(),
         };
-        build_archive(&archive_path, &manifest, &disk_file, 3).unwrap();
+        build_archive(&archive_path, &manifest, None, &disk_file, 3).unwrap();
 
         // Verify manifest.json is the first member and omits full/tagged fields
         {
@@ -487,7 +487,7 @@ fn disk_extract_and_verify_rejects_checksum_mismatch_and_missing_disk() {
             "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
         exported_at: "2026-07-26T00:00:00Z".into(),
     };
-    build_archive(&bad_checksum_archive, &manifest, &disk_file, 3).unwrap();
+    build_archive(&bad_checksum_archive, &manifest, None, &disk_file, 3).unwrap();
     let err = extract_and_verify(&bad_checksum_archive, &temp_root).unwrap_err();
     assert!(matches!(err, BoxliteError::Storage(_)));
     assert!(err.to_string().contains("checksum mismatch"));

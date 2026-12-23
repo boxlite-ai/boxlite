@@ -1894,7 +1894,7 @@ pub struct BoxArchive {
     path: PathBuf,
     import_policy: ArchiveImportPolicy,
     pub(crate) restore_key: Option<String>,
-    pub(crate) runner_bindings: Option<(Vec<VolumeSpec>, Vec<Secret>)>,
+    pub(crate) runner_bindings: Option<Box<BoxOptions>>,
 }
 
 impl BoxArchive {
@@ -1943,7 +1943,7 @@ impl BoxArchive {
     ) -> Self {
         Self {
             restore_key: Some(key),
-            runner_bindings: bindings.map(|options| (options.volumes, options.secrets)),
+            runner_bindings: bindings.map(Box::new),
             ..Self::new(path)
         }
     }

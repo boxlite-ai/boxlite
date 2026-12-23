@@ -1480,18 +1480,25 @@ job from capturing the changed source again.
 
 Both Runners advertise `checkpoint-migration-v2` on heartbeat and poll.
 Startup replay declares the same capabilities on the individual job read.
+
 A running Box first receives an `EXPORT_BOX` check with `checkImageAt`.
 The eventual drain stop rechecks the native disk ID, pin, mounts and target
 check expiry. Stopped Boxes go directly to export.
 
 | Source evidence | Runner action |
 | --- | --- |
-| Recorded image digest or pinned reference | Preserve the pin for restart |
-| Tag and verified local restart configuration | Pin its manifest without looking up the tag remotely. Require the target to load that digest |
+| Recorded image digest or pinned reference | Keep the original pin even if the local tag points to a different build |
+| Tag and verified local restart configuration | Pin the cached build without looking up the tag remotely |
+| Pin without local configuration | Probe the destination for that exact build and require it before import |
 | Unresolved tag or unrecognized bind | Retain the source and report the block |
 | GCS, S3 or Filestore binding | Match the configured backend, local root, volume ID, guest path, subpath and write access |
 | Secret binding | Check the expected names locally. Deliver values separately on the winning import claim |
 | Platform tools | Require the destination's own Agent directory |
+
+An immutable reference can name a multi-platform OCI index. The Runner
+keeps that pin and checks that the index selects the cached manifest for
+its Linux architecture. The destination uses the same check during
+preflight and import when it must obtain the image.
 
 For a writable GCS or S3 subpath, an older source may bind the subdirectory
 directly. The source matches the full path against its own volume root and
@@ -1502,19 +1509,37 @@ An `IMPORT_BOX` probe with `checkAgentsFor` names the source check or
 export job. It tests requested prerequisites and returns `agentsReady`.
 It receives no secret values or credentials and imports no disk.
 
+The flattened `disk.qcow2` includes the base filesystem and the Box's
+changes. The private migration manifest carries verified image defaults
+for the entrypoint, arguments, user, working directory, environment and
+exposed ports. If the source lacks those defaults, `requiresImage` tells
+the destination to obtain them from the pinned image.
+
+After checking the archive checksum and pinned image, native import stages
+`runner-restart.json` beside the disk directory. An ordinary archive
+import ignores the private defaults.
+
+Restart reads those defaults and applies the Box's own settings. The
+next migration can carry them again, even with an empty image cache and
+an unreachable registry.
+
 After stop, `EXPORT_BOX` checks the actual source again. Native export
 omits host mounts and secret bindings before writing the manifest.
 The receipt identifies the native disk and any Agent or restart-image
-requirements. `IMPORT_BOX` reconstructs mounts under the destination's
-root and injects secrets through the private native restore call. The
-restore journal records the authorized bindings and operation identity.
-Only the local runtime receives the secret values.
+requirements.
+
+`IMPORT_BOX` reconstructs mounts under the destination's root and injects
+secrets through the private native restore call. The restore journal
+records the authorized bindings and operation identity. Only the local
+runtime receives the secret values.
 
 The destination checks the volume roots, permissions and subpaths before
 accepting a candidate and on replay. Start requires the original bindings
 and a working mount, including for object storage. The API can refresh the
-server address of the same Filestore instance. Failure retains the disk
-for retry. Rollback and source discard release the matching Box's mount
+server address of the same Filestore instance.
+
+Failure retains the disk for retry. Rollback and source discard
+release the matching Box's mount
 record only after confirming disk removal. Shared roots follow normal
 reference-based reclamation.
 
@@ -1577,10 +1602,17 @@ from the repository root on a host that supports the native runtime. The test
 compares disk digests across two Runner homes, replays the import, then checks
 source cleanup and target rollback without starting a guest.
 
-On a virtualization host, run
-`BOXLITE_TEST_MIGRATION_VM=1 make test:integration:runner FILTER=TestDrain`.
+On a virtualization host, run the migration suite.
+
+```sh
+BOXLITE_TEST_MIGRATION_VM=1 make test:integration:runner \
+  GOTEST_FILTER="-run 'Test(Drain|Migration|Checkpoint|LegacyAgent)' -v"
+```
+
 The [local test registry](../../src/boxlite/tests/README.md#test_registries--the-local-registry)
-records Alpine on first use. The tests boot guests in separate Runner homes.
+records Alpine on first use.
+
+The tests boot guests in separate Runner homes.
 They use temporary directories and mount probes in place of live cloud storage
 to check subpath isolation, read-only access and persistent writes.
 
