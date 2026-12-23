@@ -123,11 +123,6 @@ func (s *Service) Start(ctx context.Context) {
 }
 
 func (s *Service) newHealthcheck(nestedVirtualizationEnabled bool) *apiclient.RunnerHealthcheck {
-	memoryCheckpointEnabled := s.boxlite != nil && s.boxlite.MemoryCheckpointEnabled()
-	return s.newHealthcheckWithCapabilities(nestedVirtualizationEnabled, memoryCheckpointEnabled)
-}
-
-func (s *Service) newHealthcheckWithCapabilities(nestedVirtualizationEnabled, memoryCheckpointEnabled bool) *apiclient.RunnerHealthcheck {
 	healthcheck := apiclient.NewRunnerHealthcheck(internal.Version)
 	healthcheck.SetDomain(s.domain)
 	healthcheck.SetSupportsPrivileged(true)
@@ -136,9 +131,7 @@ func (s *Service) newHealthcheckWithCapabilities(nestedVirtualizationEnabled, me
 	// Mount options include both readOnly and subpath; a runner must not
 	// advertise only one half because guest/VMM/core support is one atomic
 	// implementation contract.
-	// memory_checkpoint is advertised only when the BoxLite client reports
-	// VMM, kernel path, and host platform support.
-	healthcheck.SetCapabilities(capabilitiesFor(memoryCheckpointEnabled))
+	healthcheck.SetCapabilities(dto.CompiledCapabilities())
 	healthcheck.SetNestedVirtualizationEnabled(nestedVirtualizationEnabled)
 
 	proxyUrl := fmt.Sprintf("http://%s:%d", s.domain, s.proxyPort)
@@ -157,14 +150,6 @@ func (s *Service) newHealthcheckWithCapabilities(nestedVirtualizationEnabled, me
 	}
 
 	return healthcheck
-}
-
-func capabilitiesFor(memoryCheckpointEnabled bool) []string {
-	caps := dto.CompiledCapabilities()
-	if memoryCheckpointEnabled {
-		caps = append(caps, "memory_checkpoint")
-	}
-	return caps
 }
 
 func (s *Service) sendHealthcheck(ctx context.Context) error {

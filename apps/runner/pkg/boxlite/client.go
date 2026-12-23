@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -492,16 +491,6 @@ func (c *Client) Close() error {
 // NestedVirtualizationEnabled combines startup ENV authorization and current host support.
 func (c *Client) NestedVirtualizationEnabled() bool {
 	return c.nestedVirtualizationAllowed && nestedVirtualizationAvailable()
-}
-
-// MemoryCheckpointEnabled reports whether full VM memory checkpoint capture and
-// restore are supported for the configured VMM, kernel path, and current host platform.
-func (c *Client) MemoryCheckpointEnabled() bool {
-	return c != nil && memoryCheckpointSupported(c.vmm, c.kernelPath, runtime.GOOS, runtime.GOARCH)
-}
-
-func memoryCheckpointSupported(vmm boxlite.Vmm, kernelPath, goos, goarch string) bool {
-	return vmm == boxlite.VmmNative && strings.TrimSpace(kernelPath) != "" && goos == "linux" && goarch == "amd64"
 }
 
 // Create creates a new box (VM) from the given image and configuration.

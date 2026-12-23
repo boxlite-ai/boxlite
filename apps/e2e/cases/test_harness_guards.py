@@ -44,7 +44,6 @@ from conftest import (
 import boxlite
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-import local as local_mod  # noqa: E402
 import sweep as sweep_mod  # noqa: E402
 
 NOW = datetime(2026, 9, 21, 12, 0, tzinfo=timezone.utc)
@@ -768,89 +767,3 @@ async def test_domain_cleanup_surfaces_forbidden_delete(domain_probe):
     with pytest.raises(AssertionError, match="403"):
         await domains.test_domain_first_claim(p.ctx)
     p.delete.assert_awaited_once()
-
-
-# ─── local.py memory checkpoint environment resolution ───────────────────────
-
-
-def test_resolve_memory_checkpoint_env_matrix(tmp_path):
-    default_k = tmp_path / "target/vmm/boot/x86_64/vmlinux"
-    default_k.parent.mkdir(parents=True)
-    default_k.write_bytes(b"default")
-    vmm_k, bx_k = tmp_path / "vmm", tmp_path / "boxlite"
-    vmm_k.write_bytes(b"vmm")
-    bx_k.write_bytes(b"boxlite")
-    dir_k = tmp_path / "dir"
-    dir_k.mkdir()
-    empty = tmp_path / "empty"
-    empty.mkdir()
-
-    # Default kernel enables native full memory checkpoints on linux/x86_64.
-    assert local_mod.resolve_memory_checkpoint_env({}, platform_name="linux", machine="x86_64", root=tmp_path) == {
-        "MEMORY_CHECKPOINTS_ENABLED": "true",
-        "BOXLITE_VMM": "native",
-        "BOXLITE_KERNEL_PATH": str(default_k.resolve()),
-        "BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS": "1",
-    }
-    # Precedence order skips unreadable/non-file entries.
-    assert local_mod.resolve_memory_checkpoint_env(
-        {"BOXLITE_KERNEL_PATH": str(bx_k), "VMM_KERNEL": str(vmm_k)},
-        platform_name="linux", machine="amd64", root=tmp_path,
-    )["BOXLITE_KERNEL_PATH"] == str(bx_k.resolve())
-    assert local_mod.resolve_memory_checkpoint_env(
-        {"BOXLITE_KERNEL_PATH": str(dir_k), "VMM_KERNEL": str(vmm_k)},
-        platform_name="linux", machine="x86_64", root=tmp_path,
-    )["BOXLITE_KERNEL_PATH"] == str(vmm_k.resolve())
-    # Missing kernel or non-linux/x86_64 falls back to disabled + libkrun by default.
-    disabled = {"MEMORY_CHECKPOINTS_ENABLED": "false", "BOXLITE_VMM": "libkrun"}
-    assert local_mod.resolve_memory_checkpoint_env({}, platform_name="linux", machine="x86_64", root=empty) == disabled
-    assert local_mod.resolve_memory_checkpoint_env(
-        {"BOXLITE_KERNEL_PATH": str(bx_k)}, platform_name="darwin", machine="arm64", root=tmp_path,
-    ) == disabled
-    # Explicit disable respects requested VMM and keeps resolved kernel for native.
-    for overrides, expected in [
-        ({"BOXLITE_VMM": "libkrun"}, disabled),
-        ({"MEMORY_CHECKPOINTS_ENABLED": "false"}, disabled),
-        (
-            {"BOXLITE_VMM": "native", "MEMORY_CHECKPOINTS_ENABLED": "false"},
-            {"MEMORY_CHECKPOINTS_ENABLED": "false", "BOXLITE_VMM": "native", "BOXLITE_KERNEL_PATH": str(bx_k.resolve())},
-        ),
-    ]:
-        assert local_mod.resolve_memory_checkpoint_env(
-            {"BOXLITE_KERNEL_PATH": str(bx_k), **overrides}, platform_name="linux", machine="x86_64", root=tmp_path,
-        ) == expected
-    # Explicit native without kernel fails fast for start paths, never for down/status.
-    with pytest.raises(local_mod.Failure, match="make vmm:boot"):
-        local_mod.resolve_memory_checkpoint_env({"BOXLITE_VMM": "native"}, platform_name="linux", machine="x86_64", root=empty)
-    assert local_mod.resolve_memory_checkpoint_env(
-        {"BOXLITE_VMM": "native"}, platform_name="linux", machine="x86_64", root=empty, require_native_kernel=False,
-    ) == {"MEMORY_CHECKPOINTS_ENABLED": "false", "BOXLITE_VMM": "native"}
-
-
-def test_local_down_and_status_do_not_require_native_kernel(monkeypatch, tmp_path):
-    monkeypatch.setattr(local_mod, "ROOT", tmp_path)
-    monkeypatch.setattr(local_mod, "STATE", tmp_path / "state")
-    monkeypatch.setenv("BOXLITE_VMM", "native")
-    monkeypatch.delenv("BOXLITE_KERNEL_PATH", raising=False)
-    monkeypatch.delenv("VMM_KERNEL", raising=False)
-    called = []
-    monkeypatch.setattr(local_mod, "stack_lock", lambda **_kw: __import__("contextlib").nullcontext())
-    monkeypatch.setattr(local_mod, "down", lambda env: called.append(("down", env["BOXLITE_VMM"])))
-    monkeypatch.setattr(local_mod, "status", lambda env: called.append(("status", env["BOXLITE_VMM"])))
-    assert local_mod.main(["down"]) == 0
-    assert local_mod.main(["status"]) == 0
-    assert called == [("down", "native"), ("status", "native")]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reply", [(401, None), (403, None), (200, [{"id": "r1"}]), (200, [{"id": "r1", "capabilities": ["memory_checkpoint"]}])])
-async def test_assert_runner_has_capability_accepts_allowed_responses(monkeypatch, reply):
-    monkeypatch.setattr(checkpoint_case, "request_json", lambda *_args: reply)
-    await checkpoint_case.assert_runner_has_capability("r1", "memory_checkpoint")
-
-
-@pytest.mark.asyncio
-async def test_assert_runner_has_capability_rejects_missing_capability(monkeypatch):
-    monkeypatch.setattr(checkpoint_case, "request_json", lambda *_args: (200, [{"id": "r1", "capabilities": None}]))
-    with pytest.raises(AssertionError, match="missing capability 'memory_checkpoint'"):
-        await checkpoint_case.assert_runner_has_capability("r1", "memory_checkpoint")

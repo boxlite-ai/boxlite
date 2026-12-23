@@ -401,6 +401,62 @@ pub(super) async fn adopt_restored(
     .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
 }
 
+/// Reject full checkpoint export when online memory resize is pending or unconverged.
+pub(super) async fn ensure_checkpoint_ready(
+    manager: &BoxManager,
+    config: &BoxConfig,
+    vm: &VmHandle,
+) -> BoxliteResult<()> {
+    if let Some(state) = manager.memory_resize(&config.id)?
+        && let Some(pending_mib) = state.pending_mib
+    {
+        return Err(BoxliteError::InvalidState(format!(
+            "cannot export full checkpoint while memory resize to {pending_mib} MiB is pending; retry that target or stop the Box"
+        )));
+    }
+    if config.engine_kind != VmmKind::Native {
+        return Ok(());
+    }
+    let boot_mib = config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
+    let hotplug_mib = default_hotplug_mib(boot_mib);
+    if hotplug_mib == 0 {
+        return Ok(());
+    }
+    let ceiling_mib = boot_mib + hotplug_mib;
+    let vmm = match vm.memory_status(RESIZE_TIMEOUT).await {
+        Ok(status) => status,
+        Err(VmmError::Unsupported(reason)) => {
+            tracing::debug!(
+                box_id = %config.id,
+                reason,
+                "online memory resize unavailable for VMM; allowing full checkpoint export"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(memory_control_error(error, "unexpected VMM memory status"));
+        }
+    };
+    let total_mib = boot_mib
+        .checked_add(vmm.requested_mib)
+        .filter(|&total| {
+            total <= ceiling_mib && vmm.requested_mib.is_multiple_of(MEMORY_RESIZE_INCREMENT_MIB)
+        })
+        .ok_or_else(|| {
+            BoxliteError::InvalidState(format!(
+                "cannot export full checkpoint with invalid VMM hotplug memory target ({} MiB above {boot_mib} MiB boot RAM, ceiling {ceiling_mib} MiB)",
+                vmm.requested_mib
+            ))
+        })?;
+    if vmm.plugged_mib != vmm.requested_mib || vmm.retained_empty_mib != 0 {
+        return Err(BoxliteError::InvalidState(format!(
+            "cannot export full checkpoint while hotplug memory is not converged (requested {total_mib} MiB, plugged {} MiB, retained empty {} MiB)",
+            vmm.plugged_mib, vmm.retained_empty_mib
+        )));
+    }
+    Ok(())
+}
+
 impl BoxImpl {
     pub(super) async fn resize_memory(
         &self,

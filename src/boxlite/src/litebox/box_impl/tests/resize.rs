@@ -332,7 +332,9 @@ async fn fixture_with_memory_mib(
             // No engine answers a stop here; the signal path ends the stand-in.
             ControlOp::Vm { .. } => return Err(ControlError::Unsupported("no engine".into())),
             ControlOp::Memory { target_mib } => {
-                let memory = control_gate.memory.as_ref().expect("memory fixture");
+                let Some(memory) = control_gate.memory.as_ref() else {
+                    return Err(ControlError::Unsupported("no memory engine".into()));
+                };
                 let mut status = memory.status.lock().unwrap();
                 if let Some(target) = target_mib {
                     memory.set_calls.fetch_add(1, Ordering::SeqCst);
@@ -2272,4 +2274,175 @@ async fn memory_resize_adopt_restored_rejects_unconverged_and_underflow_states()
         "expected underflow guard error, got {err:?}"
     );
     assert!(manager.memory_resize(inner.id()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn memory_resize_checkpoint_ready_rejects_pending_after_container_limit_failure() {
+    let memory = MemoryGate::new(false);
+    let gate = GuestGate::with_memory(Some(memory));
+    let fixture = fixture(gate.clone(), VmmKind::Native).await;
+    let inner = &fixture.inner;
+    let manager = &inner.runtime.box_manager;
+    let vm = &inner.live.get().unwrap().vm;
+
+    gate.fail_limit_once.store(true, Ordering::SeqCst);
+    let resize_err = fixture
+        .bx
+        .resize(crate::ResizeOptions {
+            memory_mib: Some(1024),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(resize_err, BoxliteError::Engine(_)),
+        "{resize_err:?}"
+    );
+    let pending_state = manager.memory_resize(inner.id()).unwrap().unwrap();
+    assert_eq!(pending_state.completed_mib, BOOT_MEMORY);
+    assert_eq!(pending_state.pending_mib, Some(1024));
+
+    let err = crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("1024") && msg.contains("pending")),
+        "expected InvalidState for pending resize, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_resize_checkpoint_ready_rejects_unconverged_and_invalid_vmm_states() {
+    let memory = MemoryGate::new(false);
+    let gate = GuestGate::with_memory(Some(memory.clone()));
+    let fixture = fixture(gate, VmmKind::Native).await;
+    let inner = &fixture.inner;
+    let manager = &inner.runtime.box_manager;
+    let vm = &inner.live.get().unwrap().vm;
+
+    // 1. plugged_mib != requested_mib
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 256,
+        plugged_mib: 128,
+        mapped_mib: 256,
+        retained_empty_mib: 0,
+    };
+    let err = crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("not converged")),
+        "expected InvalidState for plugged mismatch, got {err:?}"
+    );
+
+    // 2. retained_empty_mib > 0
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 256,
+        plugged_mib: 256,
+        mapped_mib: 384,
+        retained_empty_mib: 128,
+    };
+    let err = crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("retained empty 128")),
+        "expected InvalidState for retained empty slots, got {err:?}"
+    );
+
+    // 3. Misaligned requested_mib
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 64,
+        plugged_mib: 64,
+        mapped_mib: 64,
+        retained_empty_mib: 0,
+    };
+    let err = crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("invalid VMM hotplug memory target")),
+        "expected InvalidState for misaligned target, got {err:?}"
+    );
+
+    // 4. requested_mib exceeds ceiling
+    let over_ceiling = MAX_MEMORY - BOOT_MEMORY + 128;
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: over_ceiling,
+        plugged_mib: over_ceiling,
+        mapped_mib: over_ceiling,
+        retained_empty_mib: 0,
+    };
+    let err = crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("invalid VMM hotplug memory target")),
+        "expected InvalidState for target above ceiling, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_resize_checkpoint_ready_allows_converged_unsupported_and_zero_hotplug_window() {
+    // 1. Clean converged hotplug state is allowed.
+    let memory = MemoryGate::new(false);
+    let gate = GuestGate::with_memory(Some(memory.clone()));
+    let fixture = fixture(gate, VmmKind::Native).await;
+    let inner = &fixture.inner;
+    let manager = &inner.runtime.box_manager;
+    let vm = &inner.live.get().unwrap().vm;
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 256,
+        plugged_mib: 256,
+        mapped_mib: 256,
+        retained_empty_mib: 0,
+    };
+    crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+        .await
+        .unwrap();
+
+    // 2. VMM returning Unsupported is allowed.
+    let unsupported_fixture = self::fixture(GuestGate::new(), VmmKind::Native).await;
+    let unsupported_inner = &unsupported_fixture.inner;
+    crate::litebox::memory_resize::ensure_checkpoint_ready(
+        &unsupported_inner.runtime.box_manager,
+        &unsupported_inner.config,
+        &unsupported_inner.live.get().unwrap().vm,
+    )
+    .await
+    .unwrap();
+
+    // 3. Zero hotplug window skips VMM status query and is allowed.
+    let memory_cap = MemoryGate::new(false);
+    *memory_cap.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 256,
+        plugged_mib: 0,
+        mapped_mib: 256,
+        retained_empty_mib: 128,
+    };
+    let cap_fixture = fixture_with_memory_mib(
+        GuestGate::with_memory(Some(memory_cap)),
+        VmmKind::Native,
+        Some(32 * 1024),
+    )
+    .await;
+    let cap_inner = &cap_fixture.inner;
+    crate::litebox::memory_resize::ensure_checkpoint_ready(
+        &cap_inner.runtime.box_manager,
+        &cap_inner.config,
+        &cap_inner.live.get().unwrap().vm,
+    )
+    .await
+    .unwrap();
+
+    // 4. Non-Native engine is allowed.
+    let krun_fixture = self::fixture(GuestGate::new(), VmmKind::Libkrun).await;
+    let krun_inner = &krun_fixture.inner;
+    crate::litebox::memory_resize::ensure_checkpoint_ready(
+        &krun_inner.runtime.box_manager,
+        &krun_inner.config,
+        &krun_inner.live.get().unwrap().vm,
+    )
+    .await
+    .unwrap();
 }

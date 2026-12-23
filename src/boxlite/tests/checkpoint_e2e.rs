@@ -481,9 +481,8 @@ async fn published_tcp_port(bx: &LiteBox) -> u16 {
 
 async fn read_tcp_line_with_retry(port: u16, expected_prefix: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
-    let mut last_err = String::new();
     loop {
-        match tokio::time::timeout(Duration::from_secs(2), async {
+        let last_err = match tokio::time::timeout(Duration::from_secs(2), async {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
             let mut buf = Vec::new();
             stream.read_to_end(&mut buf).await?;
@@ -492,10 +491,10 @@ async fn read_tcp_line_with_retry(port: u16, expected_prefix: &str, timeout: Dur
         .await
         {
             Ok(Ok(reply)) if reply == expected_prefix => return reply,
-            Ok(Ok(reply)) => last_err = format!("unexpected reply: {reply:?}"),
-            Ok(Err(err)) => last_err = err.to_string(),
-            Err(_) => last_err = "timed out reading TCP reply".to_string(),
-        }
+            Ok(Ok(reply)) => format!("unexpected reply: {reply:?}"),
+            Ok(Err(err)) => err.to_string(),
+            Err(_) => "timed out reading TCP reply".to_string(),
+        };
         assert!(
             Instant::now() < deadline,
             "timed out waiting for {expected_prefix:?} on 127.0.0.1:{port}: {last_err}"

@@ -2274,6 +2274,13 @@ impl BoxImpl {
         })?;
         self.ensure_container_started(live).await?;
         ensure_no_active_mounts(live.vm.list_mounts().await)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        crate::litebox::memory_resize::ensure_checkpoint_ready(
+            &self.runtime.box_manager,
+            &self.config,
+            &live.vm,
+        )
+        .await?;
         let options = self.options_for_copy().await?;
         let container_id = self.config.container.id.as_str().to_owned();
         let engine = self.config.engine_kind.as_checkpoint_engine_id();

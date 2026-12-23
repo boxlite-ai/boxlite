@@ -92,45 +92,12 @@ the error message.
 
 ### Managed checkpoints
 
-`cases/test_checkpoints.py` exercises both disk and full memory checkpoint flows through
-the SDK and actual guests:
+`cases/test_checkpoints.py` exercises stopped-source export and upload, source deletion and
+creating a Box from the checkpoint through the SDK and actual guests.
+Guest reads verify immutable disk contents and inherited environment values.
+Deleting the checkpoint must leave the created Box usable.
 
-- Disk checkpoints (`test_checkpoint_archive_survives_source_deletion_and_creates_boxes`) stop the
-  source before capture, verify immutable disk contents, rewritten `BOXLITE_BOX_ID`, and inherited
-  environment values, and delete the archive without breaking the restored Box.
-- Full memory checkpoints (`test_full_memory_checkpoint_survives_source_deletion_and_restores_live_state`)
-  capture a running source Box directly with `CheckpointOptions(kind="full")`, verify tmpfs RAM
-  state, disk state, live background process PID continuity, post-restore tick advancement, and
-  post-capture immutability after mutating and deleting the source Box. After restore, the case
-  writes a new file on the guest disk (`virtio-blk`), runs `sync`, deletes the checkpoint archive,
-  and reads back both captured and post-restore disk data along with RAM state. Because live memory
-  restore skips `ContainerRootfsTask` and `GuestInitTask`, restored `exec` calls retain the captured
-  `Container.env` (including the source `BOXLITE_BOX_ID`) rather than cold-init manifest rewrites.
-  When `GET /v1/config` reports `memory_checkpoints_enabled=false`, the full memory checkpoint cases
-  fail if `BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS=1` and skip otherwise so older cloud stages remain
-  green. When `GET /admin/runners` returns HTTP 200 and includes runner `capabilities`, they also
-  assert `"memory_checkpoint"` on the relevant Runners; non-admin HTTP 401/403 keys do not block
-  cloud runs.
-- Offline network recovery (`test_full_memory_checkpoint_restores_network_after_source_deletion`)
-  creates a Box with outbound networking enabled, writes and reads back a unique marker in
-  `/dev/shm/full-checkpoint-net-ram.txt` (tmpfs), resolves the stack's `/health` URL dynamically
-  from `e2e_auth.url` (mapping `127.0.0.1`/`localhost`/`::1` to gvproxy's host alias
-  `192.168.127.254:<port>` with no proxy and no external internet dependency), verifies `eth0` is UP
-  with an active default route (zero destination, zero mask, `RTF_UP`) plus HTTP 200
-  `{"status": "ok"}` before capture, deletes the source Box, and verifies that the restored copy
-  preserves the tmpfs marker (memory continuity) and independently reaches the same health endpoint
-  after source deletion.
-- Managed volume rejection contract (`test_full_memory_checkpoint_rejects_managed_volume`) attaches
-  a managed volume (`virtio-fs`) to a running Box (skipping gracefully when volume permissions or
-  object storage are absent), confirms `/mnt/e2e-volume` is a mounted directory in
-  `/proc/self/mountinfo`, attempts `CheckpointOptions(kind="full")`, and asserts API rejection via
-  `InvalidArgumentError` containing `Checkpoints with volumes or secrets are not supported` with
-  no archive listed and clean Box and volume teardown.
-
-Dynamic memory resize (`max_memory_mib` / `resize`) is not yet exposed by the Cloud API, Runner, or
-SDK; full dynamic memory resize E2E coverage lives in `src/boxlite/tests/checkpoint_e2e.rs`.
-
-Stop requests are asynchronous: the disk case waits for the source to report `stopped`
+Stop requests are asynchronous: the case waits for the source to report `stopped`
 before capture. Source deletion and teardown wait for absence by stable Box ID,
 since deletion admission renames a Box before destruction finishes. Cleanup retries
 only the state-change conflict, bounds each Box removal to 30 seconds, and reports
@@ -139,31 +106,21 @@ other errors while continuing the remaining cleanup.
 Checkpoint creates leave lifecycle options unset instead of receiving the harness
 defaults again. The source receives the suite's 300-second `auto_stop` and
 600-second `auto_delete` policy before capture; the restored Box must inherit both,
-which the cases verify through the API-backed SDK metadata.
+which the case verifies through the API-backed SDK metadata.
 
-Run the managed REST checkpoint suite locally, against a remote API, or run the local KVM
-native/CLI full checkpoint suites:
+Run against an API/runner built from this branch with checkpoint storage enabled:
 
 ```bash
 make test:e2e E2E_ARGS=cases/test_checkpoints.py
-make test:rest:e2e FILTER=checkpoints
-make test:integration:checkpoint
 ```
 
-The managed local stack provides checkpoint storage and automatic memory checkpoint activation.
-`local.py` runs a `fake-gcs-server` Compose service (`gcs`, bound to `127.0.0.1:34444` and kept in
-the `gcs` volume), creates its `boxlite-e2e-checkpoints` bucket, and configures the API and runner
-as a deployed stage: `CHECKPOINTS_ENABLED=true`,
+The managed local stack provides this storage. `local.py` runs a `fake-gcs-server`
+Compose service (`gcs`, bound to `127.0.0.1:34444` and kept in the `gcs` volume),
+creates its `boxlite-e2e-checkpoints` bucket, and configures the API and runner as a
+deployed stage: `CHECKPOINTS_ENABLED=true`,
 `CHECKPOINT_ARCHIVE_PREFIX=gs://boxlite-e2e-checkpoints/checkpoints/`, and
-`STORAGE_EMULATOR_HOST` pointing at that service. On `linux/x86_64`, when a readable native VMM
-kernel exists (checked in order: `BOXLITE_KERNEL_PATH`, `VMM_KERNEL`,
-`target/vmm/boot/x86_64/vmlinux`) and neither `BOXLITE_VMM=libkrun` nor
-`MEMORY_CHECKPOINTS_ENABLED=false` is explicitly set, `local.py` also injects
-`MEMORY_CHECKPOINTS_ENABLED=true`, `BOXLITE_VMM=native`, `BOXLITE_KERNEL_PATH=<resolved>`, and
-`BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS=1`. Explicitly setting `BOXLITE_VMM=native` without a
-readable kernel fails fast on `setup`/`up`/`run` (not on `down`/`status`, so cleanup stays
-runnable). Non-`linux/x86_64` or kernel-less hosts keep `MEMORY_CHECKPOINTS_ENABLED=false` and
-default `BOXLITE_VMM` to `libkrun` when unspecified.
+`STORAGE_EMULATOR_HOST` pointing at that service. The case then runs real guests
+against emulated object storage.
 
 Use the existing environment/profile authentication described below. The case
 requires `capabilities.checkpoints_enabled=true`; absence fails before creating
