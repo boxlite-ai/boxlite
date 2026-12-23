@@ -1,7 +1,9 @@
+use crate::lock::{LockManager, TmpFileLockManager, lock_manager_for};
 use crate::net::socket_path::BoxSockets;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_shared::layout::{SharedGuestLayout, dirs as shared_dirs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Directory structure constants
 pub mod dirs {
@@ -52,6 +54,9 @@ pub mod dirs {
     /// Subdirectory for per-entity locks
     pub const LOCKS_DIR: &str = "locks";
 
+    /// Subdirectory of `LOCKS_DIR` for disk-operation locks
+    pub const DISK_LOCKS_DIR: &str = "disk";
+
     /// Subdirectory for staged memory checkpoint restore files.
     #[allow(
         dead_code,
@@ -100,7 +105,8 @@ impl FsLayoutConfig {
 /// Filesystem layout for the BoxLite home directory.
 ///
 /// All runtime data lives under a single home directory (`~/.boxlite/` by default,
-/// overridable via `BOXLITE_HOME`). This layout manages the top-level structure
+/// overridable via `BOXLITE_HOME`), except the lock files, which live in memory
+/// where `/dev/shm` is a usable tmpfs. This layout manages the top-level structure
 /// and delegates per-box and per-image layouts to their respective types.
 ///
 /// # Directory Structure
@@ -124,7 +130,7 @@ impl FsLayoutConfig {
 /// │   └── {nanoid}.ext4                        # Guest rootfs cache
 /// ├── volumes/                             # Managed local volumes and legacy anonymous binds
 /// │   └── {volume_id}/                         # .metadata.json + _data/
-/// ├── locks/                               # Per-entity lock files
+/// ├── locks/                               # Per-entity lock files (in memory on Linux; see locks_dir)
 /// ├── logs/                                # Home-level logs
 /// └── tmp/                                 # Transient temp files (same-fs for rename)
 /// ```
@@ -206,17 +212,43 @@ impl FilesystemLayout {
         self.home_dir.join("bases")
     }
 
-    /// Per-entity locks directory: ~/.boxlite/locks
+    /// The in-memory locks directory for this home, where the host has a
+    /// usable tmpfs (see `TmpFileLockManager::tmpfs_locks_dir`); `None` keeps
+    /// the lock files on disk under the home.
+    pub fn tmpfs_locks_dir(&self) -> Option<PathBuf> {
+        TmpFileLockManager::tmpfs_locks_dir(&self.home_dir)
+    }
+
+    /// Per-entity locks directory: in memory where `/dev/shm` is a usable
+    /// tmpfs (Linux: `/dev/shm/boxlite-<uid>/<home digest>/locks`), else
+    /// `~/.boxlite/locks`. See [`Self::lock_manager`].
     ///
-    /// Contains lock files managed by FileLockManager for multiprocess-safe
-    /// locking of individual entities (boxes, volumes, etc.).
+    /// Contains lock files for multiprocess-safe locking of individual
+    /// entities (boxes, volumes, etc.). The files are only flock carriers,
+    /// rebuilt from the database at startup, so they need no disk.
     pub fn locks_dir(&self) -> PathBuf {
-        self.home_dir.join(dirs::LOCKS_DIR)
+        self.tmpfs_locks_dir()
+            .unwrap_or_else(|| self.home_dir.join(dirs::LOCKS_DIR))
     }
 
     /// Disk-operation locks, separate from lifecycle admission.
     pub fn disk_locks_dir(&self) -> PathBuf {
-        self.locks_dir().join("disk")
+        self.locks_dir().join(dirs::DISK_LOCKS_DIR)
+    }
+
+    /// The lock manager for [`Self::locks_dir`]: a `TmpFileLockManager` where
+    /// that directory is in memory, else a `FileLockManager` on disk.
+    pub fn lock_manager(&self) -> BoxliteResult<Arc<dyn LockManager>> {
+        lock_manager_for(self.tmpfs_locks_dir(), self.home_dir.join(dirs::LOCKS_DIR))
+    }
+
+    /// The lock manager for [`Self::disk_locks_dir`].
+    pub fn disk_lock_manager(&self) -> BoxliteResult<Arc<dyn LockManager>> {
+        let namespace = Path::new(dirs::DISK_LOCKS_DIR);
+        lock_manager_for(
+            self.tmpfs_locks_dir().map(|dir| dir.join(namespace)),
+            self.home_dir.join(dirs::LOCKS_DIR).join(namespace),
+        )
     }
 
     /// Temporary directory for transient files: ~/.boxlite/tmp

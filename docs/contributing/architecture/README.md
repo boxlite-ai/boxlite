@@ -125,6 +125,26 @@ pending waiter releases only its own admission, not the current owner's lock.
 Dropping an acquired guard releases its lock; process exit also releases file
 locks when the last owning descriptor closes.
 
+Each lock file is only a flock carrier: it is empty, the kernel keeps the lock
+state, and startup recovery deletes every lock file and rebuilds both sets from
+the database, so the files need no disk. Where the host offers a tmpfs, both of
+the runtime's managers are `TmpFileLockManager`s that keep the files in memory
+and create each one outside the allocation lock; elsewhere they are plain
+`FileLockManager`s under `<home>/locks` with the original allocation order.
+`FilesystemLayout::lock_manager` makes that choice for each namespace. The
+placement uses `/dev/shm` only when `statfs` confirms it is a tmpfs this user
+can write into (so a read-only mount is refused), a 0700
+directory chain owned by the current user can be created under it, and the
+`locks` directory takes this user's entries (`access(W_OK | X_OK)`); the files then live at
+`/dev/shm/boxlite-<uid>/<sha256 of the home path>/locks`. A squatted, unwritable
+or read-only root falls back to the home, and so does a `TmpFileLockManager`
+that fails to build there. `/dev/shm` is the only in-memory root: `/tmp` is aged
+by systemd-tmpfiles, which could delete the lock files of an idle box while the
+runtime is up, and hosts without systemd often use it as `XDG_RUNTIME_DIR`.
+Allocation reserves the ID under the allocation lock and creates the file
+outside it, undoing the reservation if creation fails, so a slow lock-file
+creation queues no concurrent create.
+
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the
 waiter cannot acquire until release. Cancellation checks probe read and write
@@ -378,7 +398,9 @@ awaiting stops and clears it only after every stop succeeds. Timeout, failure, o
 cancellation leaves a later synchronous shutdown or runtime Drop able to retry.
 
 Disk APIs use the runtime's shared lock manager with persisted box lock IDs in
-an independent `<home>/locks/disk/` namespace, serializing operations across handles.
+an independent `disk/` namespace beneath the lifecycle lock directory (see
+[Reader/writer locks](#readerwriter-locks) for where that directory lives),
+serializing operations across handles.
 Blocking acquisition follows disk → lifecycle → short state guard order, with
 box existence rechecked after disk admission and before disk side effects.
 
