@@ -105,6 +105,8 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     state: 'creating',
     sourceBoxId: 'box-1',
     sourceRunnerId: 'runner-1',
+    sourceCpuModel: 'Intel Xeon',
+    sourceCpuFingerprint: 'fp-1',
     sourceState: 'STOPPED',
     exportJobId: jobId,
     kind: 'disk',
@@ -147,6 +149,8 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     // The projection must land before the runner notification: the LPUSH await
     // is the window where a concurrent STOP write-through would land.
     expect(cache.invalidateAndWait.mock.invocationCallOrder[0]).toBeLessThan(redis.lpush.mock.invocationCallOrder[0])
+    expect(checkpoint.sourceCpuModel).toBe('Intel Xeon')
+    expect(checkpoint.sourceCpuFingerprint).toBe('fp-1')
   })
 
   it('skips the box snapshot when the box row was not modified', async () => {

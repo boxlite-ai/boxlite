@@ -529,6 +529,19 @@ describe('RunnerService heartbeat candidate-cache invalidation', () => {
 
     expect(runnerRepository.find).toHaveBeenCalledTimes(2)
   })
+
+  it('clears the candidates when a heartbeat changes cpuFingerprint', async () => {
+    const { service, runnerRepository } = makeHeartbeatService()
+
+    await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
+    await service.updateRunnerHealth('runner-1', undefined, undefined, undefined, undefined, undefined, 'dev', false, {
+      cpuModel: 'Intel Xeon',
+      cpuFingerprint: 'fp-1',
+    })
+    await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
 })
 
 // The admin full read is uncached on purpose: the lookup cache's window would

@@ -807,7 +807,15 @@ Coverage runs bypass the cache.
   lacks `memory_checkpoint`. When enabled, full capture requires an idle, running
   (`started`) Box on a runner with `memory_checkpoint`. Its responses include
   `kind: "full"` and omit `memory_size_bytes` while `creating`. Once `ready`, they
-  report the known memory size, including `0`.
+  report the known memory size, including `0`. Full checkpoints also persist the
+  source runner's `sourceCpuModel` and `sourceCpuFingerprint` (disk checkpoints
+  leave both `null`).
+
+Runners optionally report `cpuModel` and `cpuFingerprint` (strings, max 255
+characters) on `POST /runners/healthcheck`. Values are trimmed and empty or
+whitespace-only inputs are stored as `null`; heartbeats with `infoFailed` leave
+the stored values untouched. Changes to either field clear the candidate cache
+(`topScoreRunnersCache`) and bump `runnerSelectionGeneration`.
 
 `GET /api/v1/config` reports `capabilities.memory_checkpoints_enabled: false` when
 full capture is disabled and `true` when it is enabled.
@@ -844,8 +852,16 @@ write permission. `checkpoint_id` is mutually exclusive with `image` and
 `rootfs_path`. The Box inherits the checkpoint's saved settings, so any other
 field returns `400`. Requests without `checkpoint_id` are unchanged.
 The existing scheduler selects a compatible ready v2 runner; creation skips the
-warm pool. Box admission, the import operation and its job commit together, so
-quota, name conflicts or a checkpoint deleted during admission leave no job.
+warm pool. When restoring a `full` checkpoint that recorded a
+`sourceCpuFingerprint`, scheduling passes `requiredCpuFingerprint` to the SQL
+`where` filter (keeping `topScoreRunnersCache` active) and the transaction
+rechecks `runner.cpuFingerprint === checkpoint.sourceCpuFingerprint` in
+`assertRunner`, failing closed with `503` (`code: "upstream_unavailable"`) on a
+mismatch or `null` runner fingerprint. Legacy `full` checkpoints with
+`sourceCpuFingerprint: null` remain recoverable on any runner advertising
+`memory_checkpoint`, and `disk` checkpoints apply no CPU constraint. Box
+admission, the import operation and its job commit together, so quota, name
+conflicts or a checkpoint deleted during admission leave no job.
 
 `DELETE /api/v1/checkpoints/{id-or-name}` requires Box write permission and
 returns 204 after object and metadata deletion. It refuses active capture and
