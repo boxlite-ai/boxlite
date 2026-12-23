@@ -168,7 +168,7 @@ impl Controller {
     ) -> Result<()> {
         if self.version != rt.settings.pool.config_version {
             *self = Self {
-                engine: Engine::with_reserve_ratio(rt.settings.reserve_ratio)?,
+                engine: rt.settings.policy()?,
                 version: rt.settings.pool.config_version,
                 ..Default::default()
             };
@@ -390,7 +390,8 @@ impl Controller {
 
     async fn limits(rt: &Runtime, state: &Snapshot, obs: &Observation) -> Result<Limits> {
         let (min, max) = bounds(rt);
-        let (last_ready_ms, reclaimed) = rt.store.recent(obs.at).await?;
+        let (last_ready_ms, reclaimed) =
+            rt.store.recent_for(obs.at, rt.settings.scale_in()).await?;
         let recovering = state
             .plans
             .iter()

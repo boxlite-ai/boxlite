@@ -446,6 +446,15 @@ fn transition(plan: &Plan, next: &str, pause: &str) -> bool {
 
 impl Store {
     pub async fn recent(&self, now_ms: u64) -> Result<(u64, u32)> {
+        self.recent_for(now_ms, crate::observations::ScaleIn::STANDARD)
+            .await
+    }
+
+    pub(crate) async fn recent_for(
+        &self,
+        now_ms: u64,
+        scale_in: crate::observations::ScaleIn,
+    ) -> Result<(u64, u32)> {
         let (last, count): (i64, i64) = sqlx::query_as(
             "SELECT
             coalesce((SELECT (extract(epoch FROM updated_at)*1000)::bigint FROM scaling_plan
@@ -457,7 +466,7 @@ impl Store {
         .bind(&self.env)
         .bind(&self.pool_id)
         .bind(&self.region)
-        .bind(i64::try_from(now_ms.saturating_sub(600_000))?)
+        .bind(i64::try_from(now_ms.saturating_sub(scale_in.rate_ms))?)
         .fetch_one(self.db.pool())
         .await?;
         Ok((last.try_into()?, count.try_into()?))
@@ -467,6 +476,33 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "make cp-scaler-ha-test creates a migrated, disposable PostgreSQL database"]
+    async fn rolling_reclamation_window() -> Result<()> {
+        let url = std::env::var("CP_HA_DATABASE")?;
+        assert!(
+            url.starts_with("postgres://cp:")
+                && url.contains("@127.0.0.1:")
+                && url.ends_with("/scaler_ha")
+        );
+        let db = Database::connect(&url, &Default::default()).await?;
+        sqlx::query(
+            "INSERT INTO scaling_plan
+            (plan_id,request_id,region_id,target_count,status,revision,env,pool_id,updated_at)
+            SELECT e,e,'us-east5',1,'deleted',1,e,e || '-us-east5-next',to_timestamp(1000)
+            FROM unnest(ARRAY['ultra','stage']) AS e",
+        )
+        .execute(db.pool())
+        .await?;
+        let store = Store::new(db, "ultra", "us-east5", "boxlite-dev-project")?;
+        let timing = crate::observations::ScaleIn::ULTRA_TEST;
+        assert_eq!(store.recent_for(1_059_999, timing).await?, (0, 1));
+        assert_eq!(store.recent_for(1_060_000, timing).await?, (0, 0));
+        assert_eq!(store.recent(1_060_000).await?, (0, 1));
+        assert_eq!(store.recent(1_600_000).await?, (0, 0));
+        Ok(())
+    }
+
     #[test]
     fn pausing_allows_receipts_and_cancellation_only() {
         let mut plan = Plan {

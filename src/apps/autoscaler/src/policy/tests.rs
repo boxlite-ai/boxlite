@@ -330,3 +330,76 @@ async fn stopped_target_is_only_subtracted_once_and_recovery_still_needs_history
         }
     }
 }
+
+#[tokio::test]
+async fn small_ultra_pool_only_reclaims_after_complete_window_and_idle_period() {
+    let b = budget();
+    for timing in [ScaleIn::STANDARD, ScaleIn::ULTRA_TEST] {
+        for case in [
+            "idle",
+            "cooldown",
+            "hold",
+            "recovering",
+            "reclaimed",
+            "pause",
+            "floor",
+            "gap",
+        ] {
+            let mut engine = Engine::configured(0.3, timing).unwrap();
+            for tick in 0..=39 {
+                if case == "gap" && tick == 15 {
+                    continue;
+                }
+                let now = tick * 5_000;
+                let mut pair = hosts(now);
+                pair.truncate(2);
+                // The second VM remains busy. Only the first can be drained.
+                pair[1].1.allocated = unit();
+                pair[1].2.allocated = unit();
+                if case == "hold" && tick < 21 {
+                    pair[0].1.allocated = unit();
+                    pair[0].2.allocated = unit();
+                }
+                let mut i = input(now, &pair, &b);
+                i.limits.min = if case == "floor" { 2 } else { 1 };
+                i.limits.reclaimed = u32::from(case == "reclaimed");
+                i.limits.recovering = u32::from(case == "recovering");
+                i.limits.pause_in = case == "pause";
+                if case == "cooldown" && tick >= 3 {
+                    i.limits.last_ready_ms = 15_000;
+                }
+                let d = engine.decide(i).await.unwrap();
+                let expected = timing.window_ms == 180_000
+                    && matches!((case, tick), ("idle", 36 | 39) | ("cooldown" | "hold", 39));
+                assert_eq!(d.drain.len(), usize::from(expected), "{case} tick={tick}");
+                if expected {
+                    assert_eq!(d.drain, ["1"]);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_minute_peak_expires_before_the_next_test_drain() {
+    let b = budget();
+    let mut engine = Engine::configured(0.3, ScaleIn::ULTRA_TEST).unwrap();
+    for tick in 0..=39 {
+        let now = tick * 5000;
+        let mut samples = hosts(now);
+        if tick > 27 {
+            samples.truncate(3);
+        }
+        let d = engine.decide(input(now, &samples, &b)).await.unwrap();
+        // At 180s a 20-machine peak remains in the last minute.
+        // At 195s the last such observation is exactly 60s old.
+        assert_eq!(
+            d.drain.len(),
+            match tick {
+                36 => 2,
+                39 => 1,
+                _ => 0,
+            }
+        );
+    }
+}

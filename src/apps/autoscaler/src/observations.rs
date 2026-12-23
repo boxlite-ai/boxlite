@@ -8,8 +8,41 @@ const SAMPLE_MS: u64 = 5_000;
 // Halfway between an ordinary tick and two periods without a sample.
 const GAP_MS: u64 = SAMPLE_MS * 3 / 2;
 const MINUTE: u64 = 60_000;
-const WINDOW: u64 = 30 * MINUTE;
-const RATE_WINDOW: u64 = 10 * MINUTE;
+/// Both observed peaks and persisted deletion counts must use the same time span.
+#[derive(Clone, Copy)]
+pub(crate) struct ScaleIn {
+    pub window_ms: u64,
+    pub rate_ms: u64,
+    pub decision_ms: u64,
+    pub ready_ms: u64,
+    pub idle_ms: u64,
+    pub minimum_budget: u32,
+}
+
+impl ScaleIn {
+    pub const STANDARD: Self = Self {
+        window_ms: 30 * MINUTE,
+        rate_ms: 10 * MINUTE,
+        decision_ms: MINUTE,
+        ready_ms: 15 * MINUTE,
+        idle_ms: 0,
+        minimum_budget: 0,
+    };
+
+    pub const ULTRA_TEST: Self = Self {
+        window_ms: 3 * MINUTE,
+        rate_ms: MINUTE,
+        decision_ms: 15_000,
+        ready_ms: 90_000,
+        idle_ms: 90_000,
+        minimum_budget: 1,
+    };
+}
+impl Default for ScaleIn {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Tick {
@@ -20,6 +53,7 @@ struct Tick {
 
 #[derive(Default)]
 pub(crate) struct History {
+    pub scale_in: ScaleIn,
     ticks: VecDeque<Tick>,
     hosts: HashMap<String, Host>,
     last_sample: Option<u64>,
@@ -218,17 +252,26 @@ impl History {
                 });
             }
             // Retain the predecessor of the boundary for elapsed-time proof.
-            while self.ticks.get(1).is_some_and(|t| now - t.at >= WINDOW) {
+            while self
+                .ticks
+                .get(1)
+                .is_some_and(|t| now - t.at >= self.scale_in.window_ms)
+            {
                 self.ticks.pop_front();
             }
         }
-        let recovery_complete = self.ticks.front().is_some_and(|t| now - t.at >= WINDOW)
-            && now.saturating_sub(last_ready) >= WINDOW;
-        let complete =
-            recovery_complete && self.strict_since.is_some_and(|start| now - start >= WINDOW);
+        let recovery_complete = self
+            .ticks
+            .front()
+            .is_some_and(|t| now - t.at >= self.scale_in.window_ms)
+            && now.saturating_sub(last_ready) >= self.scale_in.window_ms;
+        let complete = recovery_complete
+            && self
+                .strict_since
+                .is_some_and(|start| now - start >= self.scale_in.window_ms);
         let due =
             |last: Option<u64>, period: u64| last.is_none_or(|t| now < t || now - t >= period);
-        let scale_in_due = complete && due(self.last_in, MINUTE);
+        let scale_in_due = complete && due(self.last_in, self.scale_in.decision_ms);
         let scale_out_due = urgent || due(self.last_out, 15_000);
         if scale_in_due {
             self.last_in = Some(now)
@@ -242,7 +285,7 @@ impl History {
             peak: self
                 .ticks
                 .iter()
-                .filter(|t| now - t.at < RATE_WINDOW)
+                .filter(|t| now - t.at < self.scale_in.rate_ms)
                 .map(|t| t.ready)
                 .max()
                 .unwrap_or(ready),

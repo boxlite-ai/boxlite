@@ -39,6 +39,8 @@ pub struct Settings {
     pub gcp: Config,
     pub mode: String,
     pub reserve_ratio: f64,
+    #[serde(default)]
+    pub test_scale_in: bool,
     pub slices: Vec<String>,
 }
 
@@ -53,7 +55,8 @@ impl Validate for Settings {
         self.pool.validate().map_err(|_| bad())?;
         self.gcp.validate().map_err(|_| bad())?;
         let region = &self.pool.regions[0];
-        if self.gcp.region != region.region_id
+        if (self.test_scale_in && (self.gcp.environment != "ultra" || !self.gcp.is_mock_pool()))
+            || self.gcp.region != region.region_id
             || self.pool.config_version != self.gcp.config_version
             || !matches!(
                 self.gcp.environment.as_str(),
@@ -90,6 +93,22 @@ impl Validate for Settings {
 }
 
 impl Settings {
+    /// Build a fresh decision engine on every new revision. No time spent
+    /// under a shorter window is credited to a subsequent longer one.
+    pub fn policy(&self) -> Result<crate::policy::Engine> {
+        self.validate()?;
+        crate::policy::Engine::configured(self.reserve_ratio, self.scale_in())
+    }
+
+    pub(crate) fn scale_in(&self) -> crate::observations::ScaleIn {
+        use crate::observations::ScaleIn;
+        if self.test_scale_in && self.gcp.environment == "ultra" && self.gcp.is_mock_pool() {
+            ScaleIn::ULTRA_TEST
+        } else {
+            ScaleIn::STANDARD
+        }
+    }
+
     fn successor(&self, old: &Self) -> Result<()> {
         self.pool.accept_after(&old.pool)?;
         if self.gcp.environment != old.gcp.environment
@@ -269,9 +288,13 @@ mod tests {
             gcp,
             mode: "observe".into(),
             reserve_ratio: 0.3,
+            test_scale_in: false,
             slices: vec!["07".into()],
         };
         s.validate().unwrap();
+        s.test_scale_in = true;
+        assert!(s.validate().is_err());
+        s.test_scale_in = false;
         let old = s.clone();
         s.mode = "auto".into();
         assert!(s.successor(&old).is_err());
