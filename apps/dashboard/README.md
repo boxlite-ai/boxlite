@@ -2265,9 +2265,11 @@ mock stores routing metadata and discards the entered credential value.
 ## Agents preview
 
 Apply the pre-deploy database migration and deploy the API, Runner and dashboard.
-Set `AGENTS_CONSOLE_ENABLED=true` on the API and reload the console. The same
-switch works on every deployment. Missing or false hides the page and disables
-the new hosted routes. Existing agent calls remain available.
+Set `AGENTS_CONSOLE_ENABLED=true` on the API and reload the console.
+
+`GET /api/config` exposes the switch as the optional boolean `agentsConsoleEnabled`.
+The dashboard hides Agents when the value is missing or `false`.
+With the switch off, the API disables the hosted routes and keeps existing agent calls available.
 
 With Box write access, open **Agents → New agent**, choose a running Box
 with model credentials and select OpenCode. Send “Run pwd and report the path”.

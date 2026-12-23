@@ -7,6 +7,5 @@
 import { BoxliteConfiguration } from '@boxlite-ai/api-client'
 
 export type DashboardConfig = BoxliteConfiguration & {
-  agentsConsoleEnabled?: boolean
   apiUrl: string
 }

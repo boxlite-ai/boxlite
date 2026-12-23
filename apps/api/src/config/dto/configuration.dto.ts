@@ -195,7 +195,11 @@ export class ConfigurationDto {
   @IsOptional()
   webhooksEnabled?: boolean
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({
+    type: Boolean,
+    description: 'Whether the Agents console is enabled on this deployment',
+    example: true,
+  })
   agentsConsoleEnabled = process.env.AGENTS_CONSOLE_ENABLED === 'true'
 
   @ApiProperty({
