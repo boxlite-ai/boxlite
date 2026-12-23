@@ -357,4 +357,206 @@ describe('Console analytics HTTP boundary', () => {
     }
     expect(capture).not.toHaveBeenCalled()
   })
+
+  it('relays a Welcome exposure over Billing with the actual route and authenticated member', async () => {
+    capture.mockClear()
+    const path = '/analytics/organizations/' + org + '/console-events'
+    const occurredAt = new Date().toISOString()
+    const properties = {
+      tracking_version: 2,
+      surface: 'welcome_dialog',
+      action: 'welcome_viewed',
+      visit_kind: 'first',
+      exposure_source: 'opened',
+    }
+    const input = { event: 'console_onboarding_step', page: '/dashboard/billing', occurredAt, ...properties }
+    expect((await request(path, 'POST', bearer, input)).status).toBe(204)
+    expect(capture).toHaveBeenCalledTimes(1)
+    expect(capture).toHaveBeenCalledWith(
+      {
+        event: input.event,
+        distinctId: 'member',
+        groups: { organization: org },
+        timestamp: new Date(occurredAt),
+        properties: { $pathname: input.page, ...properties },
+      },
+      { users: ['member'], organizations: [org] },
+    )
+    for (const extra of [
+      { tracking_version: undefined },
+      { tracking_version: 3 },
+      { surface: 'quickstart' },
+      { event: 'console_control_click' },
+      { page: '/dashboard/boxes/private' },
+      { visit_kind: undefined },
+      { exposure_source: 'private' },
+      { billingTab: 'wallet' },
+      { distinctId: 'outsider' },
+      { prompt: 'private' },
+      { selection: 'exploring' },
+    ])
+      expect((await request(path, 'POST', bearer, { ...input, ...extra })).status).toBe(400)
+    expect(capture).toHaveBeenCalledTimes(1)
+  })
+
+  const attempt = { attempt_id: '6d42aada-8432-4202-b8a2-f44475bb69be' }
+  const welcome = {
+    event: 'console_onboarding_step',
+    page: '/dashboard/boxes',
+    surface: 'welcome_dialog',
+    visit_kind: 'reminder',
+  }
+  const trial = { cta: 'start_trial', eligibility: 'eligible' }
+  const quick = { event: 'console_onboarding_step', page: '/dashboard/quickstart', surface: 'quickstart' }
+  const button = { ...quick, control: 'button' }
+  const billing = {
+    event: 'console_billing_step',
+    page: '/dashboard/billing',
+    surface: 'billing_plans',
+    entry: 'plans',
+  }
+  const plan = {
+    current_plan: 'payg',
+    target_plan: 'starter',
+    direction: 'subscribe',
+    offer: 'trial',
+    card_state: 'unbound',
+  }
+  const change = { ...billing, ...plan, page: '/dashboard/billing/plan/:planId', surface: 'plan_change' }
+  const resume = { ...billing, ...plan, ...attempt, surface: 'billing_return' }
+  const copy = {
+    ...quick,
+    ...attempt,
+    action: 'quickstart_copy_result',
+    mode: 'sdk_cli',
+    copy_target: 'code',
+    language: 'python',
+    result: 'success',
+  }
+  const submit = {
+    ...change,
+    ...attempt,
+    action: 'billing_request_result',
+    phase: 'initial',
+    operation: 'change_plan',
+    result: 'redirect_required',
+  }
+  const steps = [
+    { ...welcome, action: 'welcome_viewed', exposure_source: 'consent_granted' },
+    {
+      ...welcome,
+      ...trial,
+      action: 'welcome_offer_viewed',
+      offered_plans: ['starter', 'team'],
+      default_plan: 'starter',
+    },
+    { ...welcome, action: 'welcome_use_case_changed', selection: 'none' },
+    { ...welcome, action: 'welcome_plan_selected', previous_plan: 'starter', target_plan: 'team' },
+    {
+      ...welcome,
+      ...trial,
+      ...attempt,
+      action: 'welcome_cta_clicked',
+      choice_source: 'default',
+      target_plan: 'starter',
+      has_use_case: false,
+    },
+    { ...welcome, action: 'welcome_dismissed', cta: 'get_started', has_use_case: true },
+    {
+      ...welcome,
+      ...attempt,
+      action: 'welcome_use_case_save_result',
+      trigger: 'dismiss',
+      selection: 'exploring',
+      result: 'failed',
+      error_stage: 'save',
+    },
+    { ...quick, action: 'quickstart_mode_viewed', mode: 'sdk_cli', source: 'default' },
+    { ...button, action: 'quickstart_deploy_mode_selected', selection: 'prompt', previous_mode: 'sdk_cli' },
+    { ...quick, action: 'quickstart_sdk_tab_selected', control: 'tab', selection: 'typescript' },
+    { ...button, action: 'quickstart_template_selected', selection: 'pgvector' },
+    { ...button, ...attempt, action: 'quickstart_template_create_click', template: 'pgvector' },
+    { ...button, ...attempt, action: 'quickstart_prompt_prepared' },
+    { ...button, ...attempt, action: 'quickstart_prompt_copied' },
+    { ...button, ...attempt, action: 'quickstart_code_copied' },
+    { ...quick, ...attempt, action: 'quickstart_prepare_result', result: 'success', input_kind: 'custom' },
+    copy,
+    { ...quick, ...attempt, action: 'quickstart_create_result', template: 'pgvector', result: 'accepted' },
+    { ...billing, action: 'plans_viewed', current_plan: 'payg', offered_plans: ['starter', 'team'] },
+    { ...billing, ...plan, event: 'console_control_click', action: 'select_plan', control: 'button' },
+    { ...change, action: 'plan_change_viewed', state: 'ready' },
+    { ...change, ...attempt, event: 'console_control_click', action: 'confirm_plan_change', control: 'button' },
+    { ...change, action: 'plan_change_cancelled' },
+    { ...billing, ...attempt, action: 'add_card_clicked', entry: 'wallet', surface: 'wallet' },
+    submit,
+    {
+      ...change,
+      ...attempt,
+      action: 'checkout_handoff',
+      operation: 'change_plan',
+      phase: 'initial',
+      delivery: 'same_tab',
+      pending_saved: 'yes',
+    },
+    { ...resume, action: 'plan_resume_started' },
+    { ...change, action: 'plan_change_viewed', state: 'ready', current_plan: 'starter_legacy' },
+    { ...copy, result: 'blocked', error_stage: 'clipboard' },
+    { ...resume, action: 'plan_resume_result', result: 'accepted' },
+  ]
+  const path = '/analytics/organizations/' + org + '/console-events'
+  const envelope = { tracking_version: 2, occurredAt: new Date().toISOString() }
+  it.each(steps)('relays only the expected properties for $action', async (step) => {
+    capture.mockClear()
+    const { event, page, ...properties } = step
+    expect((await request(path, 'POST', bearer, { ...envelope, ...step })).status).toBe(204)
+    expect(capture).toHaveBeenCalledTimes(1)
+    expect(capture).toHaveBeenCalledWith(
+      {
+        event,
+        distinctId: 'member',
+        groups: { organization: org },
+        timestamp: new Date(envelope.occurredAt),
+        properties: { $pathname: page, tracking_version: 2, ...properties },
+      },
+      { users: ['member'], organizations: [org] },
+    )
+  })
+  it('rejects mismatched v2 steps and untrusted details before capture', async () => {
+    capture.mockClear()
+    expect((await request(path, 'POST', undefined, { ...envelope, ...copy })).status).toBe(401)
+    expect(
+      (
+        await request(path.replace(org, 'ae7cc449-a06a-43f3-a8db-8a52ff6dfd1e'), 'POST', bearer, {
+          ...envelope,
+          ...copy,
+        })
+      ).status,
+    ).toBe(403)
+    for (const step of [
+      { ...copy, attempt_id: 'private' },
+      { ...copy, language: undefined },
+      { ...copy, language: 'secret' },
+      { ...copy, page: '/dashboard/billing' },
+      { ...copy, copy_target: 'prompt' },
+      { ...copy, result: 'failed' },
+      { ...copy, result: 'failed', error_stage: 'checkout' },
+      { ...resume, action: 'plan_resume_started', entry: 'wallet' },
+      { ...resume, action: 'plan_resume_result', result: 'failed', error_stage: 'clipboard' },
+      { ...submit, result: 'failed', error_stage: 'resume' },
+      { ...copy, error_kind: 'network' },
+      { ...copy, rawError: 'private' },
+      { ...copy, code: 'private' },
+      { ...submit, phase: 'resume' },
+      { ...submit, operation: 'add_card' },
+      { ...submit, entry: 'https://invalid.example' },
+      { ...submit, target_plan: undefined },
+      { ...submit, tracking_version: undefined },
+      { ...submit, checkout_url: 'private' },
+      { ...welcome, ...trial, action: 'welcome_cta_clicked', has_use_case: false },
+      { ...welcome, ...trial, action: 'welcome_offer_viewed', offered_plans: ['starter'], default_plan: 'team' },
+      { ...quick, action: 'quickstart_template_selected', selection: 'private', control: 'button' },
+    ])
+      expect((await request(path, 'POST', bearer, { ...envelope, ...step })).status).toBe(400)
+    expect(capture).not.toHaveBeenCalled()
+  })
 })
