@@ -434,26 +434,34 @@ For self-hosted deployments,
 [configure Svix on the API](../api/src/webhook/README.md#configuration)
 and reload the Dashboard.
 
-Open **Management → Webhooks** below **Audit**. Enter a public HTTPS callback URL
-and select **Save**. This single address receives Box and Volume events for the
-organization. To replace it, edit the URL and select **Save**. While
-sync is pending, the last confirmed address may still receive deliveries.
+Open **Management → Webhooks** directly below **API Keys** in the sidebar or drawer.
+Enter or replace the public HTTPS callback URL and select **Save**.
+This single address receives the organization’s Box and Volume events.
 
-Once the callback is active, choose **Show** to obtain the signing secret for
-your receiver. Store it securely. Select **Test** to send a signed delivery.
-A spinner beside **Test** stays visible while the Dashboard sends the test,
-waits 1.5 seconds for the first check and retries pending results or HTTP 503.
-The button stays disabled during this time to prevent duplicate deliveries.
-Success and failure results include the HTTP status and duration when available.
-If confirmation times out after 30 seconds, delivery may still have succeeded.
-Select **Check again** to look up the same test without sending another callback.
-Results are available for five minutes or until you change the callback.
+While the change syncs, the previous address may still receive deliveries.
+**Configured** means BoxLite has confirmed the saved address.
+To verify signatures, select **Show** and store the signing secret securely on your receiver.
+
+| Action | What happens |
+| --- | --- |
+| **Test** | Sends a new signed `svix.ping` message, even when you have a failed event open. |
+| **Check again** | Looks up the same test after a timeout. Results expire after five minutes or a callback change. |
+| **Refresh** | Fetches recent messages without sending a test. The list also refreshes after a test. |
+
+The spinner stays visible and **Test** stays disabled while the Dashboard waits 1.5 seconds between checks for pending results or HTTP 503.
+Results include the HTTP status and duration when available.
+Delivery may succeed even if confirmation times out after 30 seconds.
 
 Below **Signing secret**, **Recent messages** lists up to ten messages for
 this endpoint, newest first. Each row shows the event, local time and delivery
 status. When available, the resource ID and state change help distinguish
-events for the same Box or Volume. The list refreshes after a test. Select
-**Refresh** to check for new deliveries without sending another test.
+events for the same Box or Volume.
+
+Select **Failed** to see only failed deliveries among the messages shown by **All**.
+Expand a row with a click, Enter or Space to copy its message ID or the resource ID when available.
+
+For example, two `box.state.updated` messages can share a Box ID.
+Use the message ID to find one transition in your receiver logs.
 
 Editing the callback URL keeps the same endpoint, so earlier rows may refer
 to a previous destination. Removing the callback and saving a new one starts
@@ -1462,7 +1470,7 @@ Opening the drawer preserves your desktop preference.
 | Boxes | Inventory and Quickstart for an empty organization |
 | Resources | Checkpoints, Images, Private registries, Volumes, Domains and Secrets |
 | Applications | CI and Applet |
-| Management | API Keys, Billing, Organization when selected, and Audit with read permission |
+| Management | API Keys, Webhooks for owners when enabled, Billing, Organization when selected, and Audit with read permission |
 
 Use Tab and Shift+Tab to move between links. Escape closes the drawer and returns focus to **Show sidebar**.
 The current destination keeps its route highlight, including on nested pages.

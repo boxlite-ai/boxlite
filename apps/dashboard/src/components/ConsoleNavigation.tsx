@@ -125,13 +125,11 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
     { label: 'Domains', path: RoutePath.DOMAINS, icon: 'domain' },
     { label: 'Secrets', path: RoutePath.SECRETS, icon: 'secret' },
   ]
-  const management: Destination[] = [
-    { label: 'API Keys', path: RoutePath.KEYS, icon: 'key' },
-    { label: 'Billing', path: RoutePath.BILLING, icon: 'billing' },
-  ]
+  const management: Destination[] = [{ label: 'API Keys', path: RoutePath.KEYS, icon: 'key' }]
+  if (webhookOrganization) management.push({ label: 'Webhooks', path: RoutePath.WEBHOOKS, icon: 'webhook' })
+  management.push({ label: 'Billing', path: RoutePath.BILLING, icon: 'billing' })
   if (selectedOrganization) management.push({ label: 'Organization', path: RoutePath.SETTINGS, icon: 'organization' })
   if (canReadAuditLogs) management.push({ label: 'Audit', path: RoutePath.AUDIT, icon: 'audit' })
-  if (webhookOrganization) management.push({ label: 'Webhooks', path: RoutePath.WEBHOOKS, icon: 'webhook' })
   const groups: { label: string; items: Destination[] }[] = [
     { label: 'Resources', items: resources },
     {
