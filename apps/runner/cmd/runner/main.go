@@ -126,7 +126,14 @@ func run() int {
 		Boxlite:          boxliteClient,
 		Interval:         10 * time.Second,
 	})
-	boxSyncService.StartSyncProcess(ctx)
+	readCtx, stopReads := context.WithCancel(ctx)
+	syncDone := boxSyncService.StartSyncProcess(readCtx)
+	var readers sync.WaitGroup
+	readers.Go(func() { <-syncDone })
+	defer func() {
+		stopReads()
+		readers.Wait()
+	}()
 
 	var observeCPU func(time.Time, float64)
 	var observeMemory func(context.Context, time.Time, float64)
@@ -153,9 +160,7 @@ func run() int {
 			return result, nil
 		}, report)
 		observeCPU = monitor.Observe
-		monitorDone := make(chan struct{})
-		go func() { defer close(monitorDone); monitor.Run(ctx) }()
-		defer func() { cancel(); <-monitorDone }()
+		readers.Go(func() { monitor.Run(readCtx) })
 
 		memoryReport, err := memorymonitor.NewReporter(cfg.BoxliteApiUrl, cfg.ApiToken, &http.Client{
 			Timeout:       10 * time.Second,
@@ -179,9 +184,7 @@ func run() int {
 			return result, nil
 		}, memoryReport)
 		observeMemory = memoryMonitor.Observe
-		memoryDone := make(chan struct{})
-		go func() { defer close(memoryDone); memoryMonitor.Run(ctx) }()
-		defer func() { cancel(); <-memoryDone }()
+		readers.Go(func() { memoryMonitor.Run(readCtx) })
 	}
 
 	metricsCollector := metrics.NewCollector(metrics.CollectorConfig{
@@ -194,7 +197,7 @@ func run() int {
 		ObserveCPU:                         observeCPU,
 		ObserveMemory:                      observeMemory,
 	})
-	metricsCollector.Start(ctx)
+	readers.Go(metricsCollector.Start(readCtx))
 
 	// Grow the data disk filesystem whenever the block device gets larger
 	// (hyperdisk LLD §5.1). No-op on hosts without the data disk device.
@@ -323,10 +326,10 @@ func run() int {
 		if cfg.ApiVersion != 2 {
 			return
 		}
-		go func() {
+		readers.Go(func() {
 			logger.Info("Starting healthcheck service")
-			healthcheckService.Start(ctx)
-		}()
+			healthcheckService.Start(readCtx)
+		})
 
 		go func() {
 			defer close(pollerDone)
@@ -354,15 +357,10 @@ func run() int {
 		defer cancelDrain()
 		logger.Info("Signal received, shutting down")
 
-		// Gracefully stop all running boxes BEFORE freeing the runtime / killing
-		// the API server. Without this step, the systemd SIGTERM that restarts
-		// this runner would kill libkrun mid-write, leaving boxes that can't
-		// re-boot (the original CL84LvGx7RBE incident).
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := boxliteClient.Shutdown(shutdownCtx, 25*time.Second); err != nil {
-			logger.Warn("BoxLite graceful shutdown failed; boxes may be in inconsistent state", "error", err)
-		}
-		shutdownCancel()
+		// Submit the stop before joining readers. Deferred cleanup waits
+		// for them and the native shutdown before releasing the runtime.
+		stopReads()
+		shutdownVMs(boxliteClient.Shutdown, logger)
 
 		apiServer.Stop()
 		select {
@@ -372,6 +370,14 @@ func run() int {
 		}
 		logger.Info("Shutdown complete")
 		return 143
+	}
+}
+
+func shutdownVMs(shutdown func(context.Context, time.Duration) error, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := shutdown(ctx, 25*time.Second); err != nil {
+		logger.Warn("BoxLite graceful shutdown failed; boxes may be in inconsistent state", "error", err)
 	}
 }
 

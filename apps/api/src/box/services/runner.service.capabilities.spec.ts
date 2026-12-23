@@ -47,6 +47,40 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
     ).resolves.toEqual([capable])
   })
 
+  it('combines v2 outbound and mount requirements before scoring and caching', async () => {
+    const matches = { ...capable, apiVersion: '2', capabilities: ['extended-outbound', 'filestore'] }
+    const old = { ...matches, apiVersion: '0', id: 'old', availabilityScore: 99 }
+    const incompatible = Array.from({ length: 10 }, (_, index) => ({
+      ...unrelated,
+      apiVersion: '2',
+      id: 'old-' + index,
+    }))
+    const service = serviceWithRunners([...incompatible, old, matches])
+    const ordinary = { availabilityScoreThreshold: 1, requiredCapability: 'filestore' }
+    expect(await service.findAvailableRunners(ordinary)).toHaveLength(10)
+    await expect(service.findAvailableRunners({ ...ordinary, requiresExtendedOutbound: true })).resolves.toEqual([
+      matches,
+    ])
+  })
+
+  it('filters native IPv6 before the score limit and distinguishes cached IPv4 candidates', async () => {
+    const v4 = Array.from({ length: 11 }, (_, i) => ({
+      ...capable,
+      id: String(i),
+      apiVersion: '2',
+      availabilityScore: 99,
+      capabilities: ['extended-outbound'],
+    }))
+    const dual = { ...capable, id: 'dual', apiVersion: '2', capabilities: ['extended-outbound', 'extended_dual_stack'] }
+    const service = serviceWithRunners([...v4, dual])
+    const params = { availabilityScoreThreshold: 1, requiresExtendedOutbound: true }
+    expect(await service.findAvailableRunners(params)).toHaveLength(10)
+    await expect(service.findAvailableRunners({ ...params, requiresNativeIPv6: true })).resolves.toEqual([dual])
+    await expect(
+      serviceWithRunners(v4).getRandomAvailableRunner({ ...params, requiresNativeIPv6: true }),
+    ).rejects.toThrow('IPv6')
+  })
+
   it('keeps runners regardless of capability when none is required', async () => {
     const service = serviceWithRunners([capable, unrelated, undeclared])
     await expect(service.findAvailableRunners({ availabilityScoreThreshold: 1 })).resolves.toEqual([

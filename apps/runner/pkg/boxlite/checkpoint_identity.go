@@ -18,7 +18,16 @@ func (c *Client) nativeBoxID(target string) (string, error) {
 	return c.checkpointOperations().Resolve(target)
 }
 
+// SavedBoxInfo reads the published target, including policy edits saved after creation.
+func (c *Client) SavedBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo, error) {
+	return c.nativeBoxInfo(context.WithoutCancel(ctx), target)
+}
+
 func (c *Client) nativeBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo, error) {
+	if err := c.admitNative(); err != nil {
+		return nil, err
+	}
+	defer c.nativeCalls.Done()
 	id, err := c.nativeBoxID(target)
 	if err != nil {
 		return nil, err

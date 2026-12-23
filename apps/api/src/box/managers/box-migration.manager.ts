@@ -21,6 +21,7 @@ import { TrackJobExecution } from '../../common/decorators/track-job-execution.d
 import { TrackableJobExecutions } from '../../common/interfaces/trackable-job-executions'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { Box } from '../entities/box.entity'
+import { outboundJobFields } from '../utils/extended-outbound'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Job } from '../entities/job.entity'
@@ -291,7 +292,11 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       m.blockReason = exportBlockReason(box, source, prefix)
       if (!m.blockReason) {
         m.arcPath = `${prefix}migrations/${box.organizationId}/${m.operationId}/archive.boxlite`
-        return { type: JobType.EXPORT_BOX, runnerId: m.sourceRunnerId, payload: { ...ref, arcPath: m.arcPath } }
+        return {
+          type: JobType.EXPORT_BOX,
+          runnerId: m.sourceRunnerId,
+          payload: { ...ref, arcPath: m.arcPath, ...outboundJobFields(box) },
+        }
       }
       return null
     }

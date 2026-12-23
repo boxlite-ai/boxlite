@@ -162,6 +162,10 @@ type nativeCheckpointRecovery struct {
 func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string) (*checkpoint.NativeBox, error) {
 	lookup := n.client.nativeBoxInfo
 	if key != "" {
+		if err := n.client.admitNative(); err != nil {
+			return nil, err
+		}
+		defer n.client.nativeCalls.Done()
 		lookup = n.client.runtime.GetInfo
 	}
 	info, err := lookup(ctx, target)
@@ -222,6 +226,10 @@ func (n nativeCheckpointRecovery) verifyMigrationCandidate(ctx context.Context, 
 }
 
 func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) error {
+	if err := n.client.admitNative(); err != nil {
+		return err
+	}
+	defer n.client.nativeCalls.Done()
 	n.client.mu.Lock()
 	if active := n.client.uploadCancels[n.target]; active != nil && (active.nativeID == "" || active.nativeID == nativeID) {
 		n.client.cancelFileUploadsLocked(n.target)
@@ -244,6 +252,10 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 	if err != nil {
 		return "", err
 	}
+	if err := n.client.admitNative(); err != nil {
+		return "", err
+	}
+	defer n.client.nativeCalls.Done()
 	bx, err := n.client.runtime.RunnerRestore(ctx, path, name, archive.RestoreKey)
 	if err != nil {
 		return "", err

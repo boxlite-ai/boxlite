@@ -6,6 +6,46 @@ It does not advertise proxy, deny-rule or IPv6 support before the corresponding 
 The [design rationale](https://github.com/boxlite-ai/boxlite/issues/2715) explains the foundation.
 [Shared examples](../../../tests/fixtures/outbound/contract-v1.json) supply inputs for each implementation layer.
 
+## Cloud placement and recovery
+
+Ordinary Boxes keep their existing placement and warm pool paths. The
+[nullable deny list](platform/schema.md) lets the scheduler identify policies
+that require an extended v2 Runner. Native IPv6 also requires dual stack.
+
+An extended warm claim assigns the tenant with admission pending and inbound
+access disabled. The API sends the policy outside the database transaction,
+then checks ownership, the Runner, the claim timestamp and lifecycle before
+admission. A failed or unconfirmed update retires the Box.
+
+An extended startup must be acknowledged before execution. A lost dispatch
+response leaves unacknowledged work eligible for expiry. When expiring a job,
+the API checks whether the Box still belongs to that attempt.
+
+```mermaid
+flowchart TD
+    W[Assign warm Box to tenant] --> P[Pending admission with inbound off]
+    P --> U{Runner confirms policy?}
+    U -->|No or unknown| R[Retire claim]
+    U -->|Yes| C{Still owned by this claim?}
+    C -->|Yes| A[Save policy and admit]
+    C -->|No| S[Leave current owner untouched]
+    D[Dispatch startup] --> K{Execution acknowledged?}
+    K -->|Yes| E[Execute admitted attempt]
+    K -->|No or lost| T[Wait for expiry]
+    T --> O{Same assignment?}
+    O -->|Yes| F[Expire stale startup]
+    O -->|No| S
+```
+
+An ordinary speculative create can refresh startup state by ID and organization
+before admission completes. The request still waits for the admission decision.
+Other clients cannot read a pending Box through public lookup.
+
+During shutdown the Runner seals new work before draining native calls.
+A local outbound writer retains the Runtime and Box lock through SQLite
+persistence and any compensation, even when the caller stops waiting.
+The Runtime uses the existing SQLite migration from v10 to v11 for old Box states.
+
 ## Connection ownership
 
 Capture one immutable policy and route snapshot when a new guest flow enters the forwarding boundary, before resolution or dialing.

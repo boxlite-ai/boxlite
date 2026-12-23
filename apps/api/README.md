@@ -2895,15 +2895,18 @@ The jsonb guard is `pg_input_is_valid`, the reason for the PostgreSQL 16 floor a
 
 ## Direct CREATE_BOX dispatch
 
-`RUNNER_DIRECT_CREATE_ENABLED` lets a fresh CREATE_BOX skip the runner's long-poll; it
-defaults to true and `RUNNER_DIRECT_CREATE_ENABLED=false` falls back to the long-poll
-chain. It has no organization override. Only an ordinary fresh CREATE_BOX
-assigned to a READY v2 runner whose latest heartbeat declares `direct-create-v1` and that
-has an `apiUrl` is dispatched directly: the API inserts the job as `IN_PROGRESS` and POSTs
-it to the runner's authenticated `POST /internal/jobs/:jobId/direct-create`, which
-registers the job ID and starts it in the background before answering 202. Every other
-job type, checkpoint recovery, unsupported runners, and the disabled configuration keep
-`PENDING` insertion, Redis notification and long-poll claiming.
+Direct dispatch defaults to enabled. Set `RUNNER_DIRECT_CREATE_ENABLED=false` to
+use long polling for every organization.
+
+A fresh CREATE_BOX can go directly to a READY v2 Runner with an `apiUrl` and
+`direct-create-v1` in its latest heartbeat. Extended requests also require
+a Runner that supports the requested outbound policy.
+
+The API inserts the job as `IN_PROGRESS` and sends it to the authenticated
+`POST /internal/jobs/:jobId/direct-create` endpoint. The Runner registers the
+job ID and starts background processing before returning 202. Other eligible
+work, including checkpoint recovery, uses `PENDING` insertion, Redis notification
+and long polling.
 
 The direct POST is not retried by the API. A rejection the runner itself answered — a
 status other than 202, 404, 502, 503, and 504 — marks the job FAILED under the same
@@ -2919,29 +2922,25 @@ never established
 the runner answering 404 (route missing, e.g. a rolled-back binary) or 503 (stopping, or
 direct-create capacity full) — returns the job to `PENDING` with a warn log
 (`box.direct_create_fallback`) and the normal Redis notification, so the long-poll chain
-takes it over. A timeout, reset, or gateway 502/504 after the request left the API is
-ambiguous: the runner may already be executing, so the job is left `IN_PROGRESS` for the
-stale-job sweep or runner recovery rather than risk a second native Create, and the Box
-simply advances to `CREATING` and converges through the callback or the sweep — the
-create call does not fail the Box. A running runner deduplicates repeats by job ID and
-re-sends only an unconfirmed terminal callback without repeating native Create; that
-cache is process-local and bounded, so the dedup guarantee holds within a single
-runner process only — a restart recovers with an empty cache, and the startup
-`IN_PROGRESS` replay re-registers the job, which recovery may therefore re-execute.
-Existing-box adoption through `runtime.GetOrCreate` is what keeps a repeated
-`CREATE_BOX` idempotent across a restart.
-The dispatch itself stays out of the replay's way: a direct row is inserted with the
-internal `directDispatching` flag set, `GET /jobs?status=IN_PROGRESS` (the replay's
-only data source) excludes flagged rows, and every dispatch exit clears the flag — the
-intake's 202, an ambiguous outcome, the fallback requeue in the same UPDATE as
-`PENDING`. Once the dispatch has resolved, the row replays normally after a restart,
-however fresh it is, and the stale-job sweep still covers every `IN_PROGRESS` row.
-The replay lists once per runner process, which is the accepted trade-off: a runner
-that starts while a dispatch is still unresolved — the 10s request timeout plus the
-clearing UPDATE, or for good when the API process dies before the dispatch exit or
-that UPDATE fails — never replays that row, which then converges through the
-callback or the sweep.
-The `directDispatching` filter is version-skew sensitive: the replay's listing only
+takes it over.
+
+A timeout, reset or gateway 502/504 can leave delivery uncertain. The job stays
+`IN_PROGRESS` and the Box advances to `CREATING` pending a callback or the stale
+job sweep. The Runner uses a bounded process-local cache keyed by job ID to
+retry an unconfirmed callback without repeating native creation.
+
+The startup scan runs once and skips jobs marked `directDispatching`. Ordinary
+creates clear this flag on acceptance, ambiguous delivery or requeue, and
+can adopt an existing Box through `runtime.GetOrCreate` on replay.
+
+Extended creates retain the flag after a direct 202 or ambiguous delivery.
+A polled extended create or start also sets the flag on claim. The Runner
+must acknowledge execution before the API clears it.
+
+The recovery listing excludes extended work for callers without
+`extended-outbound`. Unacknowledged startups expire through the sweep.
+
+The replay listing only
 excludes flagged rows once every API instance runs this version. During a rolling
 deploy, an older API instance still lists direct-dispatched rows to a Runner that
 restarts, so a row whose dispatch has not resolved can re-enter the restarted

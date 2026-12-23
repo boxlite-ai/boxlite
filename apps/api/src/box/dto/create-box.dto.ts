@@ -136,6 +136,9 @@ export class CreateBoxDto {
   @IsString({ each: true })
   outboundAllowNet?: string[]
 
+  // Internal projection of network.outbound.deny_net from the public request.
+  outboundDenyNet?: string[]
+
   @ApiPropertyOptional({
     description: 'The box class type',
     enum: BoxClass,

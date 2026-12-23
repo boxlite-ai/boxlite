@@ -43,14 +43,17 @@ type PulledImage struct {
 // Client wraps the BoxLite Go SDK to provide the same interface as the Docker client.
 // It manages VMs instead of containers, providing hardware-level isolation.
 type Client struct {
-	runtime                *boxlite.Runtime
-	logger                 *slog.Logger
-	homeDir                string
-	kernelPath             string
-	mu                     sync.RWMutex
-	boxes                  map[string]*boxlite.Box
-	uploadCancels          map[string]*uploadCancel
-	uploadAdmissionsClosed bool
+	runtime          *boxlite.Runtime
+	logger           *slog.Logger
+	homeDir          string
+	kernelPath       string
+	mu               sync.RWMutex
+	nativeCalls      sync.WaitGroup
+	watchCtx         context.Context
+	stopWatch        context.CancelFunc
+	boxes            map[string]*boxlite.Box
+	uploadCancels    map[string]*uploadCancel
+	admissionsClosed bool
 	// What each freshly created box's image resolved to, until it has been
 	// reported once. Held in memory only: an entry lost to a runner restart is
 	// simply gone, and the control plane re-resolves on the next create.
@@ -450,29 +453,59 @@ func (c *Client) HomeDir() string {
 	return c.homeDir
 }
 
-// Shutdown gracefully stops all running boxes in the underlying BoxLite
-// runtime. Blocks until shutdown completes or `timeout` elapses. Call this
-// BEFORE Close so VMs aren't killed mid-write on systemd SIGTERM.
-//
-// Without this, restart attempts for the killed boxes hit a 30s
-// `guest_connect` timeout because the guest agent inside never re-establishes
-// vsock after an unclean shutdown — and (until the matching Rust-side fix
-// landed) that timeout would auto-delete the box record.
-//
-// `timeout=0` means "use the runtime default (10s)". Negative values are
-// clamped by the SDK.
+// Shutdown seals admission and submits the runtime stop without draining
+// ongoing work. The caller can stop waiting, but Close must join the SDK.
 func (c *Client) Shutdown(ctx context.Context, timeout time.Duration) error {
 	c.mu.Lock()
-	c.closeUploadAdmissionsLocked()
+	if err := c.admitNativeLocked(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	c.sealAdmissionsLocked()
 	c.mu.Unlock()
-	return c.runtime.Shutdown(ctx, timeout)
+	done := make(chan error, 1)
+	go func() {
+		defer c.nativeCalls.Done()
+		done <- c.runtime.Shutdown(context.WithoutCancel(ctx), timeout)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// drainNative seals admission before waiting. An admitted startup can still
+// take mu to publish its handle, so the wait must be outside the critical section.
+func (c *Client) drainNative() {
+	c.mu.Lock()
+	c.sealAdmissionsLocked()
+	c.mu.Unlock()
+	c.nativeCalls.Wait()
+}
+
+func (c *Client) admitNative() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.admitNativeLocked()
+}
+
+// Register under the same lock as sealing, so Close can wait without
+// racing a late Add or blocking a caller that must publish its handle.
+func (c *Client) admitNativeLocked() error {
+	if c.admissionsClosed {
+		return &boxlite.Error{Code: boxlite.ErrStopped, Message: "runner is shutting down"}
+	}
+	c.nativeCalls.Add(1)
+	return nil
 }
 
 // Close releases the BoxLite runtime handle. Prefer calling `Shutdown` first
 // so boxes get a graceful stop before the C handle is freed.
 func (c *Client) Close() error {
+	c.drainNative()
 	c.mu.Lock()
-	c.closeUploadAdmissionsLocked()
 	boxes := make([]*boxlite.Box, 0, len(c.boxes))
 	for id, bx := range c.boxes {
 		boxes = append(boxes, bx)
@@ -496,6 +529,10 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
+	if err := c.admitNative(); err != nil {
+		return "", "", err
+	}
+	defer c.nativeCalls.Done()
 	return c.createWithMounts(ctx, boxDto, nil)
 }
 
@@ -558,6 +595,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", err
 	}
 	defer operation.Close()
+	if err := c.checkAdmissionsOpen(); err != nil {
+		return "", "", err
+	}
 	if err := operation.CheckIdle(); err != nil {
 		return "", "", err
 	}
@@ -872,6 +912,10 @@ func boxLookupError(err error) error {
 
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
+	if err := c.admitNative(); err != nil {
+		return "", err
+	}
+	defer c.nativeCalls.Done()
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -884,6 +928,9 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 		return "", err
 	}
 	defer operation.Close()
+	if err := c.checkAdmissionsOpen(); err != nil {
+		return "", err
+	}
 	ctx = context.WithoutCancel(ctx)
 	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
 		if isFilestoreVolumePreparationError(err) {
@@ -915,6 +962,10 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 		return err
 	}
 	defer operation.Close()
+	if err := c.admitNative(); err != nil {
+		return err
+	}
+	defer c.nativeCalls.Done()
 	ctx = context.WithoutCancel(ctx)
 	bx, err := c.getOrFetchBox(ctx, boxId)
 	if err != nil {
@@ -933,6 +984,14 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 
 // Destroy removes a box entirely.
 func (c *Client) Destroy(ctx context.Context, boxId string) error {
+	if err := c.admitNative(); err != nil {
+		return err
+	}
+	defer c.nativeCalls.Done()
+	return c.destroy(ctx, boxId)
+}
+
+func (c *Client) destroy(ctx context.Context, boxId string) error {
 	// Same boundary check as Create/Start: the runtime removal and the
 	// volume mount record paths below all key off boxId, so a
 	// traversal-shaped id is rejected before any of them runs.
@@ -945,6 +1004,9 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 		return err
 	}
 	defer operation.Close()
+	if err := c.checkAdmissionsOpen(); err != nil {
+		return err
+	}
 	if err := operation.Invalidate(); err != nil {
 		return err
 	}
@@ -1029,7 +1091,7 @@ func ToBoxState(state boxlite.State) enums.BoxState {
 // BoxExists distinguishes absence from runtime lookup failures without fetching
 // a bootable handle. GetBoxInfo intentionally maps absence to an unknown state.
 func (c *Client) BoxExists(ctx context.Context, boxId string) (bool, error) {
-	_, err := c.nativeBoxInfo(ctx, boxId)
+	_, err := c.SavedBoxInfo(ctx, boxId)
 	if boxlite.IsNotFound(err) {
 		return false, nil
 	}
@@ -1133,6 +1195,10 @@ func (c *Client) CopyOutStream(ctx context.Context, boxId, guestSrc string, w io
 
 // ListImages returns all locally cached images.
 func (c *Client) ListImages(ctx context.Context) ([]boxlite.ImageInfo, error) {
+	if err := c.admitNative(); err != nil {
+		return nil, err
+	}
+	defer c.nativeCalls.Done()
 	images, err := c.runtime.Images()
 	if err != nil {
 		return nil, err
@@ -1171,13 +1237,17 @@ func (c *Client) Ping(ctx context.Context) error {
 	if c == nil || c.runtime == nil {
 		return errRuntimeUnavailable
 	}
-	_, err := c.runtime.Metrics(ctx)
+	_, err := c.Metrics(ctx)
 	return err
 }
 
 // Metrics returns runtime-level metrics.
 func (c *Client) Metrics(ctx context.Context) (*boxlite.RuntimeMetrics, error) {
-	return c.runtime.Metrics(ctx)
+	if err := c.admitNative(); err != nil {
+		return nil, err
+	}
+	defer c.nativeCalls.Done()
+	return c.runtime.Metrics(context.WithoutCancel(ctx))
 }
 
 // BoxMetrics returns metrics for a specific box.
@@ -1191,11 +1261,29 @@ func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetr
 
 // ListInfo returns info for all boxes managed by this runtime.
 func (c *Client) ListInfo(ctx context.Context) ([]boxlite.BoxInfo, error) {
-	return c.listPublicBoxes(ctx)
+	if err := c.admitNative(); err != nil {
+		return nil, err
+	}
+	defer c.nativeCalls.Done()
+	return c.listPublicBoxes(context.WithoutCancel(ctx))
 }
 
 // WatchSSHUsage holds a separate native handle for the subscription.
 func (c *Client) WatchSSHUsage(ctx context.Context, nativeID string, receive func(*boxlite.SSHUsageBatch)) error {
+	c.mu.Lock()
+	if err := c.admitNativeLocked(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	defer c.nativeCalls.Done()
+	if c.watchCtx == nil {
+		c.watchCtx, c.stopWatch = context.WithCancel(context.Background())
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.watchCtx, cancel)
+	c.mu.Unlock()
+	defer stop()
 	box, err := c.runtime.Get(ctx, nativeID)
 	if err != nil {
 		return err
@@ -1223,6 +1311,10 @@ func (c *Client) GetBox(ctx context.Context, boxId string) (*boxlite.Box, error)
 // That is the auto-restart the control plane depends on: its reaper stops idle
 // boxes and the next call is expected to bring them back.
 func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box, error) {
+	if err := c.admitNative(); err != nil {
+		return nil, err
+	}
+	defer c.nativeCalls.Done()
 	id, err := c.nativeBoxID(boxId)
 	if err != nil {
 		return nil, err

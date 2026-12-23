@@ -308,18 +308,16 @@ describe('JobService.findJobsForRunner', () => {
     const runnerId = 'runner-1'
     await service.findJobsForRunner(runnerId)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId },
+      where: { runnerId, payload: expect.objectContaining({ type: 'raw' }) },
       order: { createdAt: 'DESC' },
       skip: 0,
       take: 100,
     })
-    // The IN_PROGRESS listing feeds the startup recovery replay, which must not
-    // claim a direct dispatch whose POST may still be in flight: rows still in
-    // the direct-dispatching state stay invisible, while every claimed row —
-    // however fresh — replays normally after a restart.
+    // Recovery excludes unresolved direct dispatches and unacknowledged
+    // extended startups. The caller also needs the extended capability to see those jobs.
     await service.findJobsForRunner(runnerId, status, 2, 100)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status, directDispatching: false },
+      where: { runnerId, status, directDispatching: false, payload: expect.objectContaining({ type: 'raw' }) },
       order: { createdAt: 'DESC' },
       skip: 100,
       take: 100,
@@ -333,7 +331,13 @@ describe('JobService.findJobsForRunner', () => {
       status,
     })
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status, id: MoreThan(cursor), directDispatching: false },
+      where: {
+        runnerId,
+        status,
+        id: MoreThan(cursor),
+        directDispatching: false,
+        payload: expect.objectContaining({ type: 'raw' }),
+      },
       order: { id: 'ASC' },
       skip: 0,
       take: 100,
@@ -347,7 +351,7 @@ describe('JobService.findJobsForRunner', () => {
     await service.findJobsForRunner('runner-1', JobStatus.PENDING)
 
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId: 'runner-1', status: JobStatus.PENDING },
+      where: { runnerId: 'runner-1', status: JobStatus.PENDING, payload: expect.objectContaining({ type: 'raw' }) },
       order: { createdAt: 'DESC' },
       skip: 0,
       take: 100,
