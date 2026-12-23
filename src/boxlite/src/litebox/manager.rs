@@ -179,11 +179,9 @@ impl BoxManager {
         &self,
         id: &BoxID,
         pid: u32,
-        allocation: Option<crate::runtime::cpu_count::CpuCount>,
-        pending: Option<&str>,
+        allocation: crate::runtime::cpu_count::CpuCount,
     ) -> BoxliteResult<()> {
-        self.store
-            .update_cpu_resize(id.as_str(), pid, allocation, pending)
+        self.store.update_cpu_resize(id.as_str(), pid, allocation)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

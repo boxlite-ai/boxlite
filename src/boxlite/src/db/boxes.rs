@@ -189,12 +189,6 @@ impl BoxStore {
         Self::write_state(&self.db.conn(), box_id, state, None)
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn try_update_state(&self, box_id: &str, state: &BoxState) -> BoxliteResult<()> {
-        self.db
-            .try_operation(|conn| Ok(Self::write_state(conn, box_id, state, None)))?
-    }
-
     /// The exit watcher retries after releasing lifecycle admission. A busy
     /// writer must therefore yield here without holding the SDK connection.
     pub(crate) fn try_write_exit(
@@ -285,8 +279,6 @@ impl BoxStore {
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.memory_resize', json_extract(json, '$.memory_resize'), \
                  '$.cpu_allocation', json_extract(json, '$.cpu_allocation'), \
-                 '$.cpu_pending', json_extract(CASE WHEN ?5 IS NULL THEN json ELSE ?3 END, '$.cpu_pending'), \
-                 '$.cpu_boot', json_extract(CASE WHEN ?5 IS NULL THEN json ELSE ?3 END, '$.cpu_boot'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
              WHERE id = ?4",
             params![state.status.as_str(), state.pid, json, box_id, mounts],
@@ -354,14 +346,13 @@ impl BoxStore {
         &self,
         box_id: &str,
         pid: u32,
-        allocation: Option<crate::runtime::cpu_count::CpuCount>,
-        pending: Option<&str>,
+        allocation: crate::runtime::cpu_count::CpuCount,
     ) -> BoxliteResult<()> {
         let changed = self.db.try_operation(|conn| {
             conn.execute(
-                "UPDATE box_state SET json=json_set(json,'$.cpu_allocation',?1,'$.cpu_pending',?2)
-                 WHERE id=?3 AND pid=?4 AND status='running'",
-                params![allocation.map(|count| count.cores()), pending, box_id, pid],
+                "UPDATE box_state SET json=json_set(json,'$.cpu_allocation',?1)
+                 WHERE id=?2 AND pid=?3 AND status='running'",
+                params![allocation.cores(), box_id, pid],
             )
         })?;
         if changed == 0 {

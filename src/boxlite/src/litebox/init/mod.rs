@@ -57,7 +57,7 @@ pub(crate) use crate::litebox::box_impl::LiveState;
 /// disarmed so dropping `BuiltBox` leaves the live VM untouched.
 pub(crate) struct BuiltBox {
     guard: types::CleanupGuard,
-    pub(crate) guest_session: crate::portal::GuestSession,
+    guest_session: crate::portal::GuestSession,
     network: Option<Box<dyn crate::net::NetworkBackend>>,
     published_ports: Option<crate::litebox::ports::LivePublishedPorts>,
     metrics: BoxMetricsStorage,

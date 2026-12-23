@@ -233,7 +233,6 @@ impl From<VmReply> for VmReplyWire {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum ControlOp {
-    /// None queries the settled grants without running a resize.
     Vcpus {
         target: Option<u32>,
     },
@@ -300,6 +299,7 @@ pub(crate) enum ControlReply {
     MemoryTargetPublished,
     Memory(MemoryObservation),
     Vcpus(super::VcpuStatus),
+    VcpusUpdated,
     Vm(VmReply),
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     MountRegistered(ControlMount),
@@ -882,23 +882,9 @@ pub(super) fn exchange_for_run(
     op: ControlOp,
     directory: Option<&File>,
     timeout: Duration,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> io::Result<ControlResponse> {
     let path = identity.layout.sockets().vmm_sock();
-    exchange_checked(
-        &path,
-        op,
-        directory,
-        timeout,
-        Some(&|| {
-            // A retry can already have queried the serial listener if this worker
-            // connected late. Once connected, later queries queue behind us.
-            if cancel.is_some_and(|token| token.is_cancelled()) {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            identity.verify().map_err(io::Error::other)
-        }),
-    )
+    exchange_checked(&path, op, directory, timeout, Some(identity))
 }
 
 fn exchange_checked(
@@ -906,7 +892,7 @@ fn exchange_checked(
     op: ControlOp,
     directory: Option<&File>,
     timeout: Duration,
-    check: Option<&dyn Fn() -> io::Result<()>>,
+    identity: Option<&super::VmIdentity>,
 ) -> io::Result<ControlResponse> {
     let deadline = std::time::Instant::now() + timeout;
     let (route, body, max_body) = match op {
@@ -934,7 +920,7 @@ fn exchange_checked(
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         op => (MOUNT_PATH, serde_json::to_vec(&op)?, MAX_MOUNT_BODY),
     };
-    exchange_blocking_http(path, route, body, max_body, directory, deadline, check)
+    exchange_blocking_http(path, route, body, max_body, directory, deadline, identity)
 }
 
 fn exchange_blocking_http(
@@ -944,7 +930,7 @@ fn exchange_blocking_http(
     max_body: usize,
     directory: Option<&File>,
     deadline: std::time::Instant,
-    check: Option<&dyn Fn() -> io::Result<()>>,
+    identity: Option<&super::VmIdentity>,
 ) -> io::Result<ControlResponse> {
     // Linux nonblocking connect fails immediately on a full listener backlog.
     #[cfg(target_os = "linux")]
@@ -960,8 +946,8 @@ fn exchange_blocking_http(
             let stream = tokio::net::UnixStream::connect(path).await?.into_std()?;
             // A replacement shim may bind the same path after the first check.
             // Once connected, rebinding cannot redirect this stream.
-            if let Some(check) = check {
-                check()?;
+            if let Some(identity) = identity {
+                identity.verify().map_err(io::Error::other)?;
             }
             #[cfg(target_os = "macos")]
             suppress_sigpipe(&stream)?;

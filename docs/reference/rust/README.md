@@ -500,7 +500,6 @@ two online vCPUs. Use one absolute target per call on a running container.
 
 `start()` can return while the container is still starting. Wait for a
 successful guest operation such as `exec()` before the first CPU resize.
-A request made before init starts is rejected without changing the allocation.
 
 ```rust,no_run
 use boxlite::ResizeOptions;
@@ -527,29 +526,28 @@ cores are supported. Privileged containers and workloads with `SYS_ADMIN`
 cannot resize CPUs.
 
 ```text
-Reserved or resized box → stage init → verify CPUs and quotas → save run → allow init
-Grow   → grant workers → online guest CPUs → apply and verify quotas → save
-Shrink → offline guest CPUs → retire workers → apply and verify quotas → save
+Grow   → grant vCPUs → set guest quota and online CPUs → set host quota → save
+Shrink → set guest quota and online CPUs → retire vCPUs → set host quota → save
 ```
 
-If the rounded count stays the same, only the quotas change.
-Restart and disk copies use the last committed allocation and preserve
-the original ceiling. Cancellation of the caller leaves the operation running.
+The SDK sends one guest request and skips the VMM resize when the rounded
+target matches the live vCPU count. The host quota applies only with the jailer enabled.
+Send CPU, disk and memory changes separately.
 
-Use `bx.resize(ResizeOptions::default())` to query the disk and committed
-CPU resources. BoxLite saves the target before the first change. If the
-operation stops partway through, `cpus` is `None` and completed steps stay
-in effect.
+Use `bx.resize(ResizeOptions::default())` to read the last saved CPU allocation.
+Restart and disk copies use that allocation and preserve the original ceiling.
+Cancelling the caller's wait leaves the operation running.
 
-Retry the same target to finish the remaining steps. For example, if
-shrinking from 4 to 1 leaves just the quota update pending, retrying 1
-keeps the single online CPU. Wait for any in-flight guest operation to
-finish before retrying.
+A failed or timed-out resize can leave the live CPU count or quotas different
+from the saved allocation. For example, the guest may have four CPUs online
+while the saved count is still two if persistence failed.
 
-To choose a different CPU target, finish the pending change first or stop
-and restart the box to restore the last committed allocation.
+Each CPU resize asks the VMM how many vCPUs currently have workers.
+In this example, a request for three cores takes the fourth CPU offline
+in the guest before the VMM retires its worker.
 
-Disk operations remain available. Send CPU, disk and memory changes separately.
+The query does not cancel timed-out operations. If an earlier operation
+may still be running, restart the box to restore its saved allocation.
 
 #### Online disk growth
 

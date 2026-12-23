@@ -20,6 +20,7 @@ use super::{Detached, Kick, WorkerOutput, Workers};
 use crate::{
     Error, Result,
     config::cpu_mask,
+    control::CpuOperation,
     events::{Event, RECHECK},
     lifecycle::{DriveAction, StartupPhase, VmStatus},
 };
@@ -121,7 +122,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             // those that have yet to register their kick handle.
             cpu_mask(self.vcpus.boot_count)
         } else {
-            self.drive_resize(scope);
+            self.drive_cpu(scope);
             self.attached_mask()
         };
         let action = self.vcpus.lifecycle.poll_drive(participants);
@@ -177,23 +178,23 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             .all(|slot| matches!(slot, Slot::Detached(_)))
         {
             before_entry()?;
-            self.vcpus.lifecycle.finish_startup(self.current);
+            self.vcpus.lifecycle.finish_startup();
         }
         Ok(())
     }
 
-    fn drive_resize(&mut self, scope: &'scope Scope<'scope, 'env>) {
-        let Some(target) = self.vcpus.lifecycle.resize_target() else {
-            return;
+    fn drive_cpu(&mut self, scope: &'scope Scope<'scope, 'env>) {
+        let result = match self.vcpus.lifecycle.cpu_operation() {
+            Some(CpuOperation::Query) => Ok(self.current),
+            Some(CpuOperation::Resize(target)) => self.resize(scope, target),
+            None => return,
         };
-
-        let result = self.resize(scope, target);
         if self.vcpus.sender.is_stopping()
             || (result.is_ok() && !self.vcpus.sender.try_commit_control())
         {
             return;
         }
-        self.vcpus.lifecycle.finish_resize(result, self.current);
+        self.vcpus.lifecycle.finish_cpu(result);
     }
 
     fn resize(&mut self, scope: &'scope Scope<'scope, 'env>, target: u8) -> Result<u8> {

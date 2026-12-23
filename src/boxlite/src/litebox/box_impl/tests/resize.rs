@@ -73,11 +73,8 @@ struct GuestGate {
 }
 
 struct CpuFixture {
-    running: bool,
-    stall: bool,
     granted: u32,
     online: u32,
-    quota: u64,
     writes: Vec<(&'static str, u64)>,
     fail_quota: Option<tonic::Code>,
 }
@@ -97,11 +94,8 @@ impl GuestGate {
             limit_calls: Mutex::new(Vec::new()),
             fail_limit_once: AtomicBool::new(false),
             cpu: parking_lot::Mutex::new(CpuFixture {
-                running: true,
-                stall: false,
                 granted: 2,
                 online: 2,
-                quota: 200000,
                 writes: vec![],
                 fail_quota: None,
             }),
@@ -192,30 +186,17 @@ impl Guest for ResizeGuest {
         &self,
         req: Request<CpuResourcesRequest>,
     ) -> Result<Response<CpuResourcesResponse>, Status> {
-        if self.0.cpu.lock().stall {
-            self.0.observation_entered.notify_one();
-            std::future::pending::<()>().await;
-        }
         let mut cpu = self.0.cpu.lock();
         let req = req.into_inner();
-        if let Some(count) = req.online_count {
-            assert!(count <= cpu.granted);
-            cpu.writes.push(("online", count.into()));
-            cpu.online = count;
+        cpu.writes.push(("quota", req.quota_us));
+        if let Some(code) = cpu.fail_quota.take() {
+            return Err(Status::new(code, "injected quota failure"));
         }
-        if let Some(quota) = req.quota_us {
-            cpu.writes.push(("quota", quota));
-            if let Some(code) = cpu.fail_quota.take() {
-                return Err(Status::new(code, "injected quota failure"));
-            }
-            cpu.quota = quota;
-        }
+        assert!(req.online_count <= cpu.granted);
+        cpu.writes.push(("online", req.online_count.into()));
+        cpu.online = req.online_count;
         Ok(Response::new(CpuResourcesResponse {
-            present: (0..4).collect(),
             online: (0..cpu.online).collect(),
-            cpu_max: format!("{} 100000", cpu.quota),
-            running: cpu.running,
-            revision: 1,
         }))
     }
 
@@ -341,7 +322,7 @@ async fn fixture_with_memory_mib(
 }
 
 async fn resource_fixture(gate: Arc<GuestGate>, kind: VmmKind, options: BoxOptions) -> Fixture {
-    let (fixture, live) = staged_resources(gate, kind, options, BoxStatus::Running).await;
+    let (fixture, live) = staged_resources(gate, kind, options).await;
     assert!(fixture.inner.live.set(live).is_ok());
     fixture
 }
@@ -350,7 +331,6 @@ async fn staged_resources(
     gate: Arc<GuestGate>,
     kind: VmmKind,
     options: BoxOptions,
-    status: BoxStatus,
 ) -> (Fixture, LiveState) {
     let memory_mib = options.memory_mib;
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -380,10 +360,7 @@ async fn staged_resources(
     };
     config.options.advanced.vmm = Some(kind);
     let mut state = BoxState::new();
-    state.status = status;
-    if status == BoxStatus::Stopped {
-        state.cpu_pending = Some("unconfirmed".into());
-    }
+    state.status = BoxStatus::Running;
     let lock_id = runtime.lock_manager.allocate().unwrap();
     runtime
         .disk_lock_manager
@@ -406,18 +383,20 @@ async fn staged_resources(
     vmm_socket::serve(&inner.layout.sockets().vmm_sock(), move |op, directory| {
         assert!(directory.is_none());
         let (block_id, bytes) = match op {
-            ControlOp::Vcpus { target } => {
-                let mut cpu = control_gate.cpu.lock();
-                if let Some(count) = target {
-                    assert!(count >= cpu.online);
-                    cpu.writes.push(("grant", count.into()));
-                    cpu.granted = count;
-                }
+            ControlOp::Vcpus { target: None } => {
                 return Ok(ControlReply::Vcpus(crate::vmm::VcpuStatus {
-                    boot_targets: 15,
-                    target: cpu.granted,
+                    target: control_gate.cpu.lock().granted,
                     online: None,
                 }));
+            }
+            ControlOp::Vcpus {
+                target: Some(target),
+            } => {
+                let mut cpu = control_gate.cpu.lock();
+                assert!(target >= cpu.online);
+                cpu.writes.push(("grant", target.into()));
+                cpu.granted = target;
+                return Ok(ControlReply::VcpusUpdated);
             }
             ControlOp::ResizeDisk { block_id, bytes } => (block_id, bytes),
             // No engine answers a stop here; the signal path ends the stand-in.
@@ -520,7 +499,7 @@ async fn staged_resources(
             )
             .unwrap();
     }
-    if status == BoxStatus::Running {
+    {
         let mut state = inner.state.write();
         state.pid = Some(vm.pid());
         inner
@@ -529,7 +508,7 @@ async fn staged_resources(
             .save_box(inner.id(), &state)
             .unwrap();
     }
-    let mut live = LiveState::new(
+    let live = LiveState::new(
         vm,
         GuestSession::new(BoxTransport::tcp(address.port())),
         None,
@@ -539,7 +518,6 @@ async fn staged_resources(
         None,
         None,
     );
-    live.check_adopted_init = inner.config.options.max_cpus.is_some();
     let inner = Arc::new(inner);
     let bx = Arc::new(crate::LiteBox::new(
         inner.clone(),
@@ -573,103 +551,6 @@ async fn cpu_fixture(gate: Arc<GuestGate>) -> Fixture {
 }
 
 #[tokio::test]
-async fn commit_built_box_rejects_cpu_mismatch_before_clearing_pending_restart() {
-    use crate::litebox::init::{BuiltBox, InitPipelineContext};
-    let gate = GuestGate::new();
-    gate.cpu.lock().running = false;
-    gate.cpu.lock().online = 1;
-    let (f, live) =
-        staged_resources(gate, VmmKind::Native, cpu_options(), BoxStatus::Stopped).await;
-    let bx = &f.inner;
-    let mut ctx =
-        InitPipelineContext::new(bx.config.clone(), bx.runtime.clone(), true, false, None);
-    ctx.guard.set_box_state(bx.state.clone());
-    ctx.guard.set_vm(live.vm);
-    ctx.guest_session = Some(live.guest_session);
-    ctx.container_disk = Some(live._container_rootfs_disk);
-    let built = BuiltBox::from_context(&mut ctx, BoxStatus::Stopped, live.metrics, false).unwrap();
-    let err = bx
-        .commit_built_box(
-            built,
-            BoxStatus::Stopped,
-            Some(bx.config.options.allocation().unwrap()),
-        )
-        .await
-        .err()
-        .expect("must reject mismatched CPUs on restart");
-    assert!(err.to_string().contains("online CPUs"), "{err}");
-    assert!(!bx.is_started());
-    let state = bx.refresh_state().unwrap();
-    assert_ne!(state.status, BoxStatus::Running);
-    assert!(state.cpu_boot.is_none());
-    assert_eq!(state.cpu_pending.as_deref(), Some("unconfirmed"));
-}
-
-#[tokio::test]
-async fn stalled_cpu_boot_probe_releases_admission_for_stop() {
-    let gate = GuestGate::new();
-    gate.cpu.lock().stall = true;
-    let f = cpu_fixture(gate.clone()).await;
-    let inner = f.inner.clone();
-    let boot = tokio::spawn(async move { inner.ensure_booted().await.map(|_| ()) });
-    tokio::time::timeout(Duration::from_secs(5), gate.observation_entered.notified())
-        .await
-        .unwrap();
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(31)).await;
-    tokio::time::resume();
-    let err = tokio::time::timeout(Duration::from_secs(2), boot)
-        .await
-        .expect("CPU boot probe held the lifecycle lock")
-        .unwrap()
-        .unwrap_err();
-    assert!(err.to_string().contains("timed out"), "{err}");
-    assert!(!f.inner.is_started());
-    tokio::time::timeout(Duration::from_secs(5), f.inner.stop())
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-#[tokio::test]
-async fn cpu_reconnect_requires_verified_staged_init_or_observed_running_init() {
-    let gate = GuestGate::new();
-    let f = cpu_fixture(gate.clone()).await;
-    let bx = &f.inner;
-    let record = bx.live.get().unwrap().vm.checked_record().unwrap();
-    let db = bx.runtime.box_manager.db();
-    let mark = |pending: Option<&str>| {
-        db.conn().execute(
-            "UPDATE box_state SET json=json_set(json,'$.cpu_boot',json_array(?1,?2),'$.cpu_pending',?3) WHERE id=?4",
-            rusqlite::params![record.pid, i64::try_from(record.start_time.unwrap()).unwrap(), pending, bx.id().as_str()],
-        ).unwrap();
-    };
-    mark(Some("unconfirmed"));
-    gate.cpu.lock().running = false;
-    gate.cpu.lock().online = 1;
-    let err = bx.ensure_booted().await.err().unwrap();
-    assert!(err.to_string().contains("online CPUs"), "{err}");
-    assert!(!bx.is_started());
-    assert_eq!(
-        bx.refresh_state().unwrap().cpu_pending.as_deref(),
-        Some("unconfirmed")
-    );
-
-    gate.cpu.lock().online = 2;
-    assert!(matches!(
-        bx.ensure_booted().await,
-        Err(BoxliteError::InvalidState(_))
-    ));
-    assert!(!bx.is_started());
-    mark(None);
-    bx.ensure_booted().await.unwrap();
-    assert!(!bx.is_started());
-    gate.cpu.lock().running = true;
-    bx.ensure_booted().await.unwrap();
-    assert!(bx.is_started());
-}
-
-#[tokio::test]
 async fn resize_cpus_releases_admission_when_the_database_is_busy() {
     for attached in [true, false] {
         check_cpu_admission_under_contention(attached).await;
@@ -678,13 +559,7 @@ async fn resize_cpus_releases_admission_when_the_database_is_busy() {
 
 async fn check_cpu_admission_under_contention(attached: bool) {
     let gate = GuestGate::new();
-    let (f, live) = staged_resources(
-        gate.clone(),
-        VmmKind::Native,
-        cpu_options(),
-        BoxStatus::Running,
-    )
-    .await;
+    let (f, live) = staged_resources(gate.clone(), VmmKind::Native, cpu_options()).await;
     let mut live = Some(live);
     if attached {
         assert!(f.inner.live.set(live.take().unwrap()).is_ok());
@@ -720,7 +595,7 @@ async fn check_cpu_admission_under_contention(attached: bool) {
 }
 
 #[tokio::test]
-async fn resize_cpus_resumes_partial_changes_and_retries_persistence() {
+async fn resize_cpus_accepts_a_new_target_after_partial_failure() {
     let gate = GuestGate::new();
     let f = cpu_fixture(gate.clone()).await;
     let resize = |cpus| {
@@ -739,79 +614,86 @@ async fn resize_cpus_resumes_partial_changes_and_retries_persistence() {
     assert_eq!(result.max_cpus, 4);
     gate.cpu.lock().fail_quota = Some(tonic::Code::FailedPrecondition);
     assert!(resize(1.0).await.is_err());
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), result);
+    let shrunk = resize(2.0).await.unwrap();
+    assert_eq!(shrunk.cpus.unwrap().cores(), 2.0);
     assert_eq!(
         gate.cpu.lock().writes,
         [
             ("grant", 4),
-            ("online", 4),
             ("quota", 400000),
-            ("online", 1),
-            ("grant", 1),
-            ("quota", 100000)
+            ("online", 4),
+            ("quota", 100000),
+            ("quota", 200000),
+            ("online", 2),
+            ("grant", 2)
         ]
     );
-    assert_eq!(f.bx.resize(Default::default()).await.unwrap().cpus, None);
-    assert!(resize(3.0).await.is_err());
-    let shrunk = resize(1.0).await.unwrap();
-    assert_eq!(shrunk.cpus.unwrap().cores(), 1.0);
-    assert_eq!(&gate.cpu.lock().writes[6..], &[("quota", 100000)]);
 
-    // A failed final commit leaves the live allocation in place for retry.
+    fail_cpu_save(&f, &gate, 3).await;
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), shrunk);
+    assert_eq!(resize(4.0).await.unwrap(), result);
+    f.inner
+        .runtime
+        .box_manager
+        .save_box(f.inner.id(), &stale)
+        .unwrap();
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), result);
+}
+
+async fn fail_cpu_save(f: &Fixture, gate: &GuestGate, count: u32) {
     let db = f.inner.runtime.box_manager.db();
     db.conn()
         .execute_batch(
             "CREATE TRIGGER fail_cpu_commit BEFORE UPDATE ON box_state
-         WHEN json_extract(NEW.json, '$.cpu_allocation') = 3
-         BEGIN SELECT RAISE(ABORT, 'injected persistence failure'); END;",
+             BEGIN SELECT RAISE(ABORT, 'injected persistence failure'); END;",
         )
         .unwrap();
-    assert!(resize(3.0).await.is_err());
-    assert_eq!(gate.cpu.lock().online, 3);
-    assert_eq!(f.bx.resize(Default::default()).await.unwrap().cpus, None);
+    let result =
+        f.bx.resize(crate::ResizeOptions {
+            cpus: Some(count.into()),
+            ..Default::default()
+        })
+        .await;
     db.conn()
         .execute_batch("DROP TRIGGER fail_cpu_commit")
         .unwrap();
-    gate.cpu.lock().writes.clear();
-    let committed = resize(3.0).await.unwrap();
-    assert_eq!(committed.cpus.unwrap().cores(), 3.0);
-    assert!(gate.cpu.lock().writes.is_empty());
-    f.inner
-        .runtime
-        .box_manager
-        .save_box(f.inner.id(), &stale)
-        .unwrap();
-    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), committed);
-    gate.cpu.lock().fail_quota = Some(tonic::Code::DeadlineExceeded);
-    assert!(resize(2.0).await.is_err());
-    f.inner
-        .runtime
-        .box_manager
-        .save_box(f.inner.id(), &stale)
-        .unwrap();
-    let query = f.bx.resize(Default::default()).await.unwrap();
-    assert!(query.cpus.is_none());
-    assert_eq!(query.max_cpus, 4);
-    assert!(resize(3.0).await.is_err());
-    assert_eq!(gate.cpu.lock().granted, 2);
-    gate.fail.store(false, Ordering::SeqCst);
-    gate.release.add_permits(1);
-    let disk =
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("injected persistence failure")
+    );
+    assert_eq!(gate.cpu.lock().online, count);
+}
+
+async fn retry_intermediate_cpu_target(saved: u32, live: u32) {
+    let gate = GuestGate::new();
+    let f = cpu_fixture(gate.clone()).await;
+    let resize = |cpus| {
         f.bx.resize(crate::ResizeOptions {
-            disk_size_gb: Some(20),
+            cpus: Some(cpus),
             ..Default::default()
         })
-        .await
-        .unwrap();
-    assert_eq!(disk.disk_size_gb, 20);
-    assert_eq!(f.bx.resize(Default::default()).await.unwrap().cpus, None);
-    assert_eq!(resize(2.0).await.unwrap().cpus.unwrap().cores(), 2.0);
-    assert_eq!(
-        resize(4.0).await.unwrap(),
-        crate::BoxResources {
-            disk_size_gb: 20,
-            ..result
-        }
-    );
+    };
+    let committed = resize(saved.into()).await.unwrap();
+    fail_cpu_save(&f, &gate, live).await;
+    assert_eq!(f.bx.resize(Default::default()).await.unwrap(), committed);
+
+    // The fixture checks that the guest only uses CPUs backed by VMM workers.
+    assert_eq!(resize(3.0).await.unwrap().cpus.unwrap().cores(), 3.0);
+    let cpu = gate.cpu.lock();
+    assert_eq!((cpu.granted, cpu.online), (3, 3));
+}
+
+#[tokio::test]
+async fn resize_cpus_after_unsaved_growth() {
+    retry_intermediate_cpu_target(2, 4).await;
+}
+
+#[tokio::test]
+async fn resize_cpus_after_unsaved_shrink() {
+    retry_intermediate_cpu_target(4, 2).await;
 }
 
 const SAVED_DISK_GIB: u64 = 20;

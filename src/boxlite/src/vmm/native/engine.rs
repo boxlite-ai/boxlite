@@ -159,20 +159,18 @@ impl VmControl for NativeControl {
         Ok(())
     }
 
+    fn vcpu_status(&self) -> VmmResult<crate::vmm::VcpuStatus> {
+        Ok(crate::vmm::VcpuStatus {
+            target: self.vm.granted_vcpus().map_err(map_vmm_error)?.into(),
+            online: None,
+        })
+    }
+
     fn set_vcpu_count(&self, count: u32, _timeout: Duration) -> VmmResult<()> {
         let count = u8::try_from(count)
             .map_err(|_| BoxliteError::InvalidArgument("invalid vCPU target".into()))?;
         self.vm.set_online_vcpus(count).map_err(map_vmm_error)?;
         Ok(())
-    }
-
-    fn vcpu_status(&self) -> VmmResult<crate::vmm::VcpuStatus> {
-        let target = self.vm.granted_vcpus().map_err(map_vmm_error)?;
-        Ok(crate::vmm::VcpuStatus {
-            boot_targets: self.vm.vcpu_boot_targets(),
-            target: target.into(),
-            online: None,
-        })
     }
 
     fn resize_disk(&self, block_id: &str, bytes: u64, timeout: Duration) -> VmmResult<u64> {

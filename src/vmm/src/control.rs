@@ -21,9 +21,16 @@ mod memory;
 pub(crate) use memory::{MemoryRequest, MemoryRequests};
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CpuOperation {
+    Query,
+    Resize(u8),
+}
+
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug)]
 pub(crate) struct CpuRequest {
-    pub(crate) target: u8,
+    pub(crate) operation: CpuOperation,
     pub(crate) reply: mpsc::SyncSender<Result<u8>>,
 }
 
@@ -39,8 +46,6 @@ pub struct VmControl {
     lifecycle: Arc<Lifecycle>,
     #[cfg(target_arch = "x86_64")]
     pub(crate) max_vcpus: u8,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) boot_targets: u64,
 }
 
 impl VmControl {
@@ -145,16 +150,13 @@ impl VmControl {
         self.lifecycle.wait_paused(timeout)
     }
 
-    /// Bit n-1 is set if n boot CPUs fit the current kernel command line.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub fn vcpu_boot_targets(&self) -> u64 {
-        self.boot_targets
-    }
-
-    /// Number of settled host grants. Guest online state is tracked separately.
+    /// Read the running VM's worker count. The guest controls its own online CPUs.
+    /// Queries share the command slot and busy errors with `set_online_vcpus`.
     #[cfg(target_arch = "x86_64")]
     pub fn granted_vcpus(&self) -> Result<u8> {
-        self.lifecycle.granted_vcpus()
+        self.enqueue_cpu(CpuOperation::Query)?
+            .recv()
+            .map_err(|_| Error::VmNotRunning)?
     }
 
     /// Grants exactly the lowest `count` vCPUs of a running VM.
@@ -177,11 +179,13 @@ impl VmControl {
         if !(1..=self.max_vcpus).contains(&count) {
             return Err(Error::InvalidVcpuCount(count));
         }
+        self.enqueue_cpu(CpuOperation::Resize(count))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn enqueue_cpu(&self, operation: CpuOperation) -> Result<mpsc::Receiver<Result<u8>>> {
         let (reply, answer) = mpsc::sync_channel(1);
-        self.lifecycle.submit_cpu(CpuRequest {
-            target: count,
-            reply,
-        })?;
+        self.lifecycle.submit_cpu(CpuRequest { operation, reply })?;
         Ok(answer)
     }
 
@@ -282,8 +286,6 @@ impl ControlRegistry {
             lifecycle,
             #[cfg(target_arch = "x86_64")]
             max_vcpus: 0,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            boot_targets: 0,
         }
     }
 

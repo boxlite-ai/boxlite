@@ -117,11 +117,8 @@ async fn a_rust_caller_resizes_vcpus_with_the_real_guest_agent() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let (client, boot) = (&mut guest.0, guest.1);
-        assert_eq!(control.granted_vcpus()?, 1);
-        assert_eq!(control.vcpu_boot_targets(), 0b1111);
         let grow = control.clone();
         let granted = tokio::task::spawn_blocking(move || grow.set_online_vcpus(4)).await??;
-        assert_eq!(control.granted_vcpus()?, 4);
         let expanded = client
             .set_online_cpus(SetOnlineCpusRequest { count: 4 })
             .await?
@@ -134,7 +131,6 @@ async fn a_rust_caller_resizes_vcpus_with_the_real_guest_agent() {
             .online;
         let shrink = control.clone();
         let revoked = tokio::task::spawn_blocking(move || shrink.set_online_vcpus(2)).await??;
-        assert_eq!(control.granted_vcpus()?, 2);
         Ok::<_, Box<dyn std::error::Error>>((boot, expanded, shrunk, [granted, revoked]))
     })
     .await;

@@ -314,10 +314,6 @@ impl<H: HostVm> Vm<H> {
         {
             vm.control.max_vcpus = config.max_vcpus;
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            vm.control.boot_targets = config.boot_targets();
-        }
         vm.boot_regs = boot(&vm.ram, &config)?;
         Ok(vm)
     }

@@ -184,40 +184,6 @@ fn vm_contract_replacement_listener_survives_old_request_completion() {
     });
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[test]
-fn cancelled_cpu_write_never_reaches_the_shim() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let (_dir, id, layout) = test_layout();
-        let vm = reconnect_process(id, &layout, VmmKind::Native, PidRecord::current()).await;
-        let (tx, calls) = mpsc::channel();
-        let path = layout.sockets().vmm_sock();
-        let _listener = serve_control(&path, VmmKind::Native, move || {
-            tx.send(()).unwrap();
-            Some(Arc::new(Devices::default()))
-        })
-        .unwrap();
-        // Hold the only blocking thread past the outer resize timeout.
-        let (release, block) = mpsc::channel();
-        let occupied = tokio::task::spawn_blocking(move || block.recv_timeout(WAIT).unwrap());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), vm.set_vcpu_count(2, WAIT))
-                .await
-                .is_err()
-        );
-        release.send(()).unwrap();
-        occupied.await.unwrap();
-        vm.pause(WAIT).await.unwrap();
-        assert_eq!(calls.try_iter().count(), 1, "only pause should arrive");
-        layout.cleanup().unwrap();
-    });
-}
-
 #[tokio::test]
 async fn vm_contract_pause_deadline_does_not_cancel_control() {
     struct Slow(Mutex<mpsc::Receiver<()>>, mpsc::Sender<()>);

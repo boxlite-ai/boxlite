@@ -340,9 +340,6 @@ mod devices {
                 .checked_add(timeout)
                 .ok_or_else(|| BoxliteError::InvalidArgument("invalid device timeout".into()))?;
             let expired = || io::Error::new(io::ErrorKind::TimedOut, "VMM control deadline");
-            let cancel = matches!(op, ControlOp::Vcpus { target: Some(_) })
-                .then(tokio_util::sync::CancellationToken::new);
-            let _guard = cancel.clone().map(|token| token.drop_guard());
             let vm = self.run.clone();
             let exchange = spawn_blocking(move || {
                 let id = &vm.identity;
@@ -350,24 +347,18 @@ mod devices {
                 let timeout = deadline
                     .checked_duration_since(tokio::time::Instant::now())
                     .ok_or_else(expired)?;
-                let response = vmm_socket::exchange_for_run(
-                    id,
-                    op,
-                    directory.as_ref(),
-                    timeout,
-                    cancel.as_ref(),
-                )
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-                        VmmError::Unavailable(error)
-                    }
-                    // The second identity check runs after connect, inside
-                    // the transport. Preserve the first check's error type.
-                    _ => match error.downcast::<BoxliteError>() {
-                        Ok(cause) => VmmError::Runtime(cause),
-                        Err(error) => VmmError::Io(error),
-                    },
-                })?;
+                let response = vmm_socket::exchange_for_run(id, op, directory.as_ref(), timeout)
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                            VmmError::Unavailable(error)
+                        }
+                        // The second identity check runs after connect, inside
+                        // the transport. Preserve the first check's error type.
+                        _ => match error.downcast::<BoxliteError>() {
+                            Ok(cause) => VmmError::Runtime(cause),
+                            Err(error) => VmmError::Io(error),
+                        },
+                    })?;
                 response.map_err(|error| match error {
                     ControlError::Unsupported(_) => VmmError::Unsupported("device control"),
                     ControlError::InvalidInput(msg) => BoxliteError::InvalidArgument(msg).into(),
@@ -388,28 +379,20 @@ mod devices {
                 .map_err(|_| expired())??
         }
 
-        pub async fn set_vcpu_count(&self, count: u32, timeout: Duration) -> VmmResult<()> {
-            let status = self.cpu_control(Some(count), timeout).await?;
-            if status.target != count {
-                return Err(unexpected());
-            }
-            Ok(())
-        }
-
         pub async fn vcpu_status(&self) -> VmmResult<VcpuStatus> {
-            self.cpu_control(None, vmm_socket::CLIENT_TIMEOUT).await
+            let op = ControlOp::Vcpus { target: None };
+            match self.exchange(op, None, vmm_socket::CLIENT_TIMEOUT).await? {
+                ControlReply::Vcpus(status) => Ok(status),
+                _ => Err(unexpected()),
+            }
         }
 
-        async fn cpu_control(
-            &self,
-            target: Option<u32>,
-            timeout: Duration,
-        ) -> VmmResult<VcpuStatus> {
-            match self
-                .exchange(ControlOp::Vcpus { target }, None, timeout)
-                .await?
-            {
-                ControlReply::Vcpus(status) => Ok(status),
+        pub async fn set_vcpu_count(&self, target: u32, timeout: Duration) -> VmmResult<()> {
+            let op = ControlOp::Vcpus {
+                target: Some(target),
+            };
+            match self.exchange(op, None, timeout).await? {
+                ControlReply::VcpusUpdated => Ok(()),
                 _ => Err(unexpected()),
             }
         }

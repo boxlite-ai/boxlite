@@ -104,34 +104,3 @@ async fn set_online_cpus_maps_a_bad_count_to_invalid_argument() {
     .unwrap();
     assert_eq!(online, [0]);
 }
-
-#[tokio::test]
-async fn cpu_retry_rejects_delayed_topology_and_quota_writes() {
-    use super::GuestServer;
-    use crate::layout::GuestLayout;
-    use boxlite_shared::{CpuResourcesRequest, Guest};
-    use std::sync::atomic::Ordering::Relaxed;
-    use tonic::Request;
-
-    let root = tempfile::tempdir().unwrap();
-    let server = GuestServer::new(GuestLayout::with_base(root.path()));
-    // There is no container here. Even a failed observation invalidates
-    // writes that have yet to reach the service.
-    let observe = || server.cpu_resources(Request::new(CpuResourcesRequest::default()));
-    let _ = observe().await;
-    let revision = server.cpu_revision.load(Relaxed);
-    assert_ne!(revision, 0);
-    let _ = observe().await;
-    for (online_count, quota_us) in [(Some(2), None), (None, Some(200000))] {
-        let err = server
-            .cpu_resources(Request::new(CpuResourcesRequest {
-                revision,
-                online_count,
-                quota_us,
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Aborted);
-    }
-}

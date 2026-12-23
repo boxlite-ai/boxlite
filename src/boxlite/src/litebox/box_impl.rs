@@ -57,14 +57,6 @@ use operations::{StopCommit, StopReason};
 /// Shared reference to BoxImpl.
 pub type SharedBoxImpl = Arc<BoxImpl>;
 
-#[derive(Clone, Copy, PartialEq)]
-enum InitMode {
-    Start,
-    Attach,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    CpuResize,
-}
-
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[path = "box_impl/tests/resize.rs"]
 mod resize_tests;
@@ -101,8 +93,6 @@ pub(crate) struct LiveState {
         reason = "read by restore commit and full checkpoint capture"
     )]
     pub(super) checkpoint_disks: std::sync::OnceLock<Arc<super::checkpoint::RunningDisks>>,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    check_adopted_init: bool,
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
@@ -157,8 +147,6 @@ impl LiveState {
             vm,
             guest_session,
             checkpoint_disks: std::sync::OnceLock::new(),
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            check_adopted_init: false,
             network: network.map(Arc::from),
             published_ports,
             metrics,
@@ -926,7 +914,7 @@ impl BoxImpl {
         }
         self.live
             .get_or_try_init(|| async {
-                let (live, _, _) = self.init_live_state(InitMode::Attach, false, None).await?;
+                let (live, _, _) = self.init_live_state(false, false, None).await?;
                 Ok(live)
             })
             .await
@@ -1677,34 +1665,13 @@ impl BoxImpl {
             .live
             .get_or_try_init(|| async {
                 let (live, container_started, returned_lock) = self
-                    .init_live_state(InitMode::Start, start_container, op_lock.take())
+                    .init_live_state(true, start_container, op_lock.take())
                     .await?;
                 started_here = container_started;
                 op_lock = returned_lock;
                 Ok::<_, BoxliteError>(live)
             })
             .await?;
-        // Disk recovery and stop may attach without releasing a staged init.
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if live.check_adopted_init && !self.is_started() {
-            let state = self.state.read().clone();
-            let record = live.vm.checked_record()?;
-            let current = record.start_time.map(|time| (record.pid, time));
-            let cpus = state
-                .cpu_allocation
-                .unwrap_or(self.config.options.allocation()?);
-            if self
-                .check_cpu_boot(&live.vm, &live.guest_session, cpus)
-                .await?
-            {
-                let _ = self.container_start.set(());
-            } else if current.is_none() || state.cpu_boot != current || state.cpu_pending.is_some()
-            {
-                return Err(BoxliteError::InvalidState(
-                    "unverified CPU boot, stop and restart the box".into(),
-                ));
-            }
-        }
         Ok((live, started_here, op_lock))
     }
 
@@ -1877,19 +1844,20 @@ impl BoxImpl {
     /// happens in create().
     async fn init_live_state(
         &self,
-        mode: InitMode,
+        allow_start: bool,
         start_container: bool,
         operation_lock: Option<OwnedLockGuard>,
     ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         let state = self.state.read().clone();
-        if mode != InitMode::Start && state.status != BoxStatus::Running {
+        if !allow_start && state.status != BoxStatus::Running {
             return Err(BoxliteError::InvalidState(format!(
                 "Box {} is not running",
                 self.config.id
             )));
         }
+        let adopting_running = state.status == BoxStatus::Running;
         let result = self
-            .build_live_state(state, mode, start_container, operation_lock)
+            .build_live_state(state, adopting_running, start_container, operation_lock)
             .await;
         if result.is_err() {
             // Spawn or cleanup may have persisted a newer state (for example,
@@ -1905,31 +1873,22 @@ impl BoxImpl {
     async fn build_live_state(
         &self,
         mut state: BoxState,
-        mode: InitMode,
+        adopting_running: bool,
         start_container: bool,
         operation_lock: Option<OwnedLockGuard>,
     ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         use super::BoxBuilder;
         use std::sync::Arc;
 
-        let status = state.status;
+        let is_first_start = state.status == BoxStatus::Configured;
         // Build the box (lock is held)
         // New and restarted VMs remain guarded until DB persistence succeeds.
         // Running adoption disarms cleanup before reconnecting to the live VM.
-        let persisted = match mode {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            // CPU admission already refreshed the row under this lifecycle lock.
-            InitMode::CpuResize => state.clone(),
-            _ => self.runtime.box_manager.update_box(self.id())?,
-        };
+        let persisted = self.runtime.box_manager.update_box(self.id())?;
         state.outbound_policy = persisted.outbound_policy;
-        let mut config = self.config.clone();
         state.cpu_allocation = persisted.cpu_allocation;
-        state.cpu_pending = persisted.cpu_pending;
-        state.cpu_boot = persisted.cpu_boot;
-        let checked = state.requires_cpu_check(&config.options);
+        let mut config = self.config.clone();
         state.apply_cpu_allocation(&mut config.options)?;
-        let checked_cpus = checked.then(|| config.options.allocation()).transpose()?;
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
         let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),
@@ -1940,22 +1899,12 @@ impl BoxImpl {
         if let Some(op_lock) = operation_lock {
             builder = builder.with_operation_lock(op_lock);
         }
-        let auto_start = !checked && start_container && !self.has_user_main_command();
+        let auto_start = start_container && !self.has_user_main_command();
         let built = builder
             .build(auto_start, self.bootstrap_shutdown_token())
             .await?;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if mode == InitMode::CpuResize {
-            return self
-                .commit_with_save(built, status, checked_cpus, |state| {
-                    self.runtime
-                        .box_manager
-                        .store()
-                        .try_update_state(self.id().as_str(), state)
-                })
-                .await;
-        }
-        self.commit_built_box(built, status, checked_cpus).await
+        self.commit_built_box(built, adopting_running, is_first_start)
+            .await
     }
 
     /// Persist a built box's PID and Running state, arm its watcher, and only
@@ -1971,36 +1920,10 @@ impl BoxImpl {
     /// `runtime.get()` can reattach later.
     async fn commit_built_box(
         &self,
-        built: crate::litebox::init::BuiltBox,
-        status: BoxStatus,
-        checked_cpus: Option<crate::runtime::cpu_count::CpuCount>,
-    ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
-        self.commit_with_save(built, status, checked_cpus, |state| {
-            self.runtime.box_manager.save_box(self.id(), state)
-        })
-        .await
-    }
-
-    async fn commit_with_save(
-        &self,
         mut built: crate::litebox::init::BuiltBox,
-        status: BoxStatus,
-        checked_cpus: Option<crate::runtime::cpu_count::CpuCount>,
-        save: impl FnOnce(&BoxState) -> BoxliteResult<()>,
+        adopting_running: bool,
+        is_first_start: bool,
     ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
-        let adopting_running = status == BoxStatus::Running;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(cpus) = checked_cpus
-            && !adopting_running
-            && (built.container_started
-                || self
-                    .check_cpu_boot(built.vm(), &built.guest_session, cpus)
-                    .await?)
-        {
-            return Err(BoxliteError::InvalidState(
-                "expected a staged container for CPU verification".into(),
-            ));
-        }
         let container_started = built.container_started;
         let restoring_checkpoint = !adopting_running && built.is_restoring_checkpoint();
         let abort_on_shutdown = !adopting_running
@@ -2070,15 +1993,6 @@ impl BoxImpl {
             // timestamp atomically. An adopted Running box is the same lifecycle,
             // so its existing Some/None value must be preserved.
             if !adopting_running {
-                if checked_cpus.is_some() {
-                    next_state.cpu_boot = Some((
-                        pid,
-                        record.start_time.ok_or_else(|| {
-                            BoxliteError::InvalidState("missing shim start time".into())
-                        })?,
-                    ));
-                    next_state.cpu_pending = None;
-                }
                 next_state.mark_started();
             }
 
@@ -2113,7 +2027,9 @@ impl BoxImpl {
             if adopting_running
                 || !VmHandle::engine_capabilities(self.config.engine_kind).persisted_mounts
             {
-                save(&next_state)?;
+                self.runtime
+                    .box_manager
+                    .save_box(&self.config.id, &next_state)?;
             } else {
                 let mounts = std::mem::take(&mut built.mounts);
                 self.runtime.box_manager.store().update_mounts(
@@ -2177,13 +2093,12 @@ impl BoxImpl {
             return Err(err);
         }
 
-        let checked_adoption = adopting_running && checked_cpus.is_some();
         // Archive any leftover crash artifact from a prior lifecycle so
         // the next attach preflight doesn't trip on stale evidence.
         // Stash (rename → exit.previous) preserves forensic data.
         crate::runtime::rt_impl::stash_exit_file(&self.layout);
 
-        if !checked_adoption && (adopting_running || container_started) {
+        if adopting_running || container_started {
             let _ = self.container_start.set(());
         }
 
@@ -2194,16 +2109,11 @@ impl BoxImpl {
         if restoring_checkpoint {
             self.finish_checkpoint_restore();
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let live_state = LiveState {
-            check_adopted_init: checked_adoption,
-            ..live_state
-        };
 
         tracing::info!(
             box_id = %self.config.id,
             "Box booted successfully (first_start={})",
-            status == BoxStatus::Configured
+            is_first_start
         );
         Ok((live_state, container_started, op_lock))
     }
@@ -3499,7 +3409,7 @@ mod tests {
             .expect("remove box row");
 
         let err = box_impl
-            .commit_built_box(built, BoxStatus::Configured, None)
+            .commit_built_box(built, false, true)
             .await
             .err()
             .expect("missing DB row must fail commit");
@@ -3556,7 +3466,7 @@ mod tests {
         box_impl.shutdown_token.cancel();
 
         let err = box_impl
-            .commit_built_box(built, BoxStatus::Configured, None)
+            .commit_built_box(built, false, true)
             .await
             .err()
             .expect("cancelled shutdown token must abort non-detached auto-started commit");
@@ -3584,7 +3494,7 @@ mod tests {
         // Without its record the adoption commit cannot identify the live shim.
         std::fs::remove_file(box_impl.layout.pid_file_path()).expect("remove PID file");
         let err = box_impl
-            .commit_built_box(built, BoxStatus::Running, None)
+            .commit_built_box(built, true, false)
             .await
             .err()
             .expect("missing PID file must fail adoption commit");
@@ -3609,7 +3519,7 @@ mod tests {
         );
 
         let (_live_state, started, _op_lock) = box_impl
-            .commit_built_box(built, BoxStatus::Configured, None)
+            .commit_built_box(built, false, true)
             .await
             .expect("commit succeeds");
         assert!(started);
@@ -3650,7 +3560,7 @@ mod tests {
         assert!(box_impl.state.read().pending_memory_restore);
 
         let (_live_state, started, _op_lock) = box_impl
-            .commit_built_box(built, BoxStatus::Configured, None)
+            .commit_built_box(built, false, true)
             .await
             .expect("commit succeeds");
         assert!(started);

@@ -177,9 +177,9 @@ pub struct MemoryStatus {
     pub retained_empty_mib: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VcpuStatus {
-    pub boot_targets: u64,
+    /// Number of vCPUs currently granted by the VMM.
     pub target: u32,
     pub online: Option<u32>,
 }

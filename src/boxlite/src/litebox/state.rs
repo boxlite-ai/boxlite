@@ -224,7 +224,7 @@ pub struct BoxResources {
     /// Target VM memory total in MiB recorded before sending to the VMM while completion is still pending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_memory_mib: Option<u32>,
-    /// Unknown during recovery or when reading a disk-only response.
+    /// Last committed CPU allocation, absent in disk-only responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<CpuCount>,
     /// Fixed vCPU capacity. Zero indicates a legacy disk-only response.
@@ -263,10 +263,7 @@ impl BoxResources {
     ) -> boxlite_shared::BoxliteResult<Self> {
         let bytes = crate::disk::Qcow2Helper::qcow2_virtual_size(path)?;
         Ok(Self {
-            cpus: state
-                .cpu_pending
-                .is_none()
-                .then_some(state.cpu_allocation.unwrap_or(options.allocation()?)),
+            cpus: Some(state.cpu_allocation.unwrap_or(options.allocation()?)),
             max_cpus: options.cpu_ceiling()?,
             ..Self::disk_only(bytes.div_ceil(1 << 30))
         })
@@ -289,12 +286,6 @@ pub struct BoxState {
     /// Last completed online CPU target.
     #[serde(default)]
     pub cpu_allocation: Option<CpuCount>,
-    /// Canonical core count. An opaque marker from an older writer requires restart.
-    #[serde(default)]
-    pub cpu_pending: Option<String>,
-    /// PID and process start fingerprint of the last CPU-checked boot.
-    #[serde(default)]
-    pub cpu_boot: Option<(u32, u64)>,
     /// Current lifecycle status.
     pub status: BoxStatus,
     pub pid: Option<u32>,
@@ -451,10 +442,6 @@ pub enum HealthState {
 }
 
 impl BoxState {
-    pub(crate) fn requires_cpu_check(&self, options: &crate::BoxOptions) -> bool {
-        options.max_cpus.is_some() || self.cpu_allocation.is_some() || self.cpu_pending.is_some()
-    }
-
     /// Resolve the original ceiling before replacing the initial allocation.
     pub(crate) fn apply_cpu_allocation(
         &self,
@@ -475,8 +462,6 @@ impl BoxState {
             outbound_policy: None,
             disk_size_gb: None,
             cpu_allocation: None,
-            cpu_pending: None,
-            cpu_boot: None,
             pid: None,
             container_id: None,
             last_updated: Utc::now(),

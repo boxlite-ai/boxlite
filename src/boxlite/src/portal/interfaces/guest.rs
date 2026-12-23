@@ -274,20 +274,25 @@ impl GuestInterface {
     pub(crate) async fn cpu_resources(
         &mut self,
         id: &str,
-        revision: u64,
-        online_count: Option<u32>,
-        quota_us: Option<u64>,
-    ) -> Result<boxlite_shared::CpuResourcesResponse, Box<tonic::Status>> {
-        self.client
+        online_count: u32,
+        quota_us: u64,
+    ) -> BoxliteResult<()> {
+        let response = self
+            .client
             .cpu_resources(boxlite_shared::CpuResourcesRequest {
                 container_id: id.into(),
-                revision,
                 online_count,
                 quota_us,
             })
             .await
-            .map(tonic::Response::into_inner)
-            .map_err(Box::new)
+            .map_err(|err| BoxliteError::Engine(format!("guest CPU resize failed: {err}")))?
+            .into_inner();
+        if !response.online.into_iter().eq(0..online_count) {
+            return Err(BoxliteError::Engine(
+                "guest did not confirm the requested CPUs".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Fill the container root disk after the kernel observes its new capacity.

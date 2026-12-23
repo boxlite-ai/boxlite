@@ -1025,10 +1025,14 @@ checkpoint. [Design](https://github.com/boxlite-ai/boxlite/issues/3078)
 Use `VmControl::set_online_vcpus(n)` on a running VM to grant exactly CPU IDs
 below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
 
-For growth, grant first, then promptly call `Guest.SetOnlineCpus`.
+Use `VmControl::granted_vcpus()` to read the driver's current grant count.
+The VM run thread answers through the same command slot as a resize.
+The guest controls which of these CPUs are online.
+
+For growth, grant first, then promptly bring the CPUs online in the guest.
 For shrink, wait for guest confirmation before revoking host workers.
 
-During startup, resize returns `VcpuResizeBusy` until surplus workers have
+During startup, queries and resizes return `VcpuResizeBusy` until surplus workers have
 joined. Once running, the driver handles a resize and any rollback in one
 call to `drive()` on the VM run thread.
 
@@ -1041,8 +1045,8 @@ Both waits recheck for terminal events with delays of up to 10 ms. Stop,
 guest shutdown or reset, and fatal worker or device errors interrupt the
 wait so the VM loop can handle the queued event.
 
-A resize occupies the lifecycle command slot until the driver replies.
-During that time another resize returns `VcpuResizeBusy`, and a pause request
+A CPU command occupies the lifecycle command slot until the driver replies.
+During that time another CPU command returns `VcpuResizeBusy`, and a pause request
 on a snapshot-capable VM returns `InvalidState`. Request pause after resize
 completes so only the attached CPUs acknowledge it.
 

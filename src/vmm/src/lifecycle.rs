@@ -50,7 +50,7 @@ pub enum VmStatus {
 #[derive(Debug)]
 enum Command {
     #[cfg(target_arch = "x86_64")]
-    Resize(crate::control::CpuRequest),
+    Cpu(crate::control::CpuRequest),
     Park(u64),
     #[cfg_attr(not(any(test, target_arch = "x86_64")), expect(dead_code))]
     Resume(u64),
@@ -102,8 +102,6 @@ struct LifecycleState {
     startup: StartupPhase,
     #[cfg(target_arch = "x86_64")]
     cpu_resize_closed: bool,
-    #[cfg(target_arch = "x86_64")]
-    granted: u8,
     #[cfg(any(test, target_arch = "x86_64"))]
     acknowledgements: u64,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -235,8 +233,6 @@ impl Lifecycle {
                 startup: StartupPhase::Configuring,
                 #[cfg(target_arch = "x86_64")]
                 cpu_resize_closed: false,
-                #[cfg(target_arch = "x86_64")]
-                granted: 0,
                 #[cfg(any(test, target_arch = "x86_64"))]
                 acknowledgements: 0,
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -520,41 +516,25 @@ impl Lifecycle {
         {
             return Err(Error::VcpuResizeBusy);
         }
-        state.command = Some(Command::Resize(request));
+        state.command = Some(Command::Cpu(request));
         state.sender().wake();
         Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn resize_target(&self) -> Option<u8> {
+    pub(crate) fn cpu_operation(&self) -> Option<crate::control::CpuOperation> {
         match &self.state().command {
-            Some(Command::Resize(request)) => Some(request.target),
+            Some(Command::Cpu(request)) => Some(request.operation),
             _ => None,
         }
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn granted_vcpus(&self) -> Result<u8> {
-        let state = self.state();
-        if state.is_terminal() || state.cpu_resize_closed {
-            return Err(Error::VmNotRunning);
-        }
-        if state.startup != StartupPhase::Checkpoint
-            || state.status != VmStatus::Running
-            || state.command.is_some()
-        {
-            return Err(Error::VcpuResizeBusy);
-        }
-        Ok(state.granted)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn finish_resize(&self, result: Result<u8>, current: u8) {
+    pub(crate) fn finish_cpu(&self, result: Result<u8>) {
         let mut state = self.state();
-        let Some(Command::Resize(request)) = state.command.take() else {
-            unreachable!("active resize");
+        let Some(Command::Cpu(request)) = state.command.take() else {
+            unreachable!("active CPU command");
         };
-        state.granted = current;
         if matches!(result, Err(Error::VcpuResizeUnsettled(_))) {
             state.cpu_resize_closed = true;
         }
@@ -598,7 +578,7 @@ impl Lifecycle {
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn finish_startup(&self, current: u8) {
+    pub(crate) fn finish_startup(&self) {
         let mut state = self.state();
         if state.is_terminal() {
             return;
@@ -606,7 +586,6 @@ impl Lifecycle {
         if let Some(epoch) = state.take_pause() {
             state.start_pause(epoch);
         }
-        state.granted = current;
         state.startup = StartupPhase::Checkpoint;
         self.changed.notify_all();
     }
@@ -788,7 +767,7 @@ impl Lifecycle {
         }
         state.status = VmStatus::Stopping;
         #[cfg(target_arch = "x86_64")]
-        if let Some(Command::Resize(request)) = &state.command {
+        if let Some(Command::Cpu(request)) = &state.command {
             let _ = request.reply.try_send(Err(Error::VmNotRunning));
         }
         let _command = state.command.take();

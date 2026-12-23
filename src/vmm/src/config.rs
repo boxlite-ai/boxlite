@@ -195,26 +195,12 @@ impl VmConfig {
     /// Prepend the boot limit before any caller-supplied kernel or init arguments.
     #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn kernel_cmdline(&self) -> Result<std::borrow::Cow<'_, str>> {
-        self.kernel_cmdline_for(self.vcpu_count)
-    }
-
-    /// Bit n-1 indicates that booting n CPUs fits the final command line,
-    /// including the device announcements added during VM construction.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn boot_targets(&self) -> u64 {
-        (1..=self.max_vcpus)
-            .filter(|&n| self.kernel_cmdline_for(n).is_ok())
-            .fold(0, |mask, n| mask | (1 << (n - 1)))
-    }
-
-    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-    fn kernel_cmdline_for(&self, count: u8) -> Result<std::borrow::Cow<'_, str>> {
-        if self.max_vcpus == count {
+        if self.max_vcpus == self.vcpu_count {
             return Ok(self.cmdline.as_str().into());
         }
         let cmdline = match self.cmdline.as_str() {
-            "" => format!("maxcpus={count}"),
-            args => format!("maxcpus={count} {args}"),
+            "" => format!("maxcpus={}", self.vcpu_count),
+            args => format!("maxcpus={} {args}", self.vcpu_count),
         };
         if cmdline.len() >= MAX_CMDLINE_BYTES {
             return Err(Error::InvalidCommandLine("2048 bytes or longer"));
@@ -394,11 +380,7 @@ mod tests {
         assert_eq!(vm.kernel_cmdline().unwrap(), "maxcpus=2");
         vm.cmdline = "a".repeat(MAX_CMDLINE_BYTES - "maxcpus=2 ".len() - 1);
         assert_eq!(vm.kernel_cmdline().unwrap().len(), MAX_CMDLINE_BYTES - 1);
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        assert_eq!(vm.boot_targets(), 0b1111);
         vm.cmdline.push('a');
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        assert_eq!(vm.boot_targets(), 0b1000);
         assert!(matches!(
             vm.kernel_cmdline(),
             Err(Error::InvalidCommandLine(_))

@@ -65,7 +65,7 @@ enum Request {
     BuildInit(InitBuildSpec),
     Start(String),
     Status(String),
-    CpuResources(String, Option<u64>),
+    SetCpuQuota(String, u64),
     Signal { id: String, force: bool },
     SetMemoryMax { id: String, bytes: u64 },
     Remove(String),
@@ -77,7 +77,7 @@ enum Response {
     BuildInit(BuildResult),
     Start(Result<(), BuildResult>),
     Status(Status),
-    CpuResources(Result<(bool, String), String>),
+    SetCpuQuota(Result<(), String>),
     Signal(Result<(), String>),
     SetMemoryMax(Result<(), String>),
     Remove(Result<(), String>),
@@ -152,13 +152,9 @@ impl Zygote {
         }
     }
 
-    pub(crate) fn cpu_resources(
-        &self,
-        id: String,
-        quota: Option<u64>,
-    ) -> BoxliteResult<(bool, String)> {
-        match self.exchange(Request::CpuResources(id, quota), &[], 0)?.0 {
-            Response::CpuResources(result) => result.map_err(BoxliteError::Internal),
+    pub(crate) fn set_cpu_quota(&self, id: String, quota: u64) -> BoxliteResult<()> {
+        match self.exchange(Request::SetCpuQuota(id, quota), &[], 0)?.0 {
+            Response::SetCpuQuota(result) => result.map_err(BoxliteError::Internal),
             other => Err(protocol(other)),
         }
     }
@@ -283,9 +279,9 @@ fn serve(sock: OwnedFd, mut registry: RunnerRegistry) {
                 Response::BuildInit(result)
             }
             Request::Start(id) => Response::Start(registry.start(&id).map_err(Into::into)),
-            Request::CpuResources(id, quota) => Response::CpuResources(
+            Request::SetCpuQuota(id, quota) => Response::SetCpuQuota(
                 registry
-                    .cpu_resources(&id, quota)
+                    .set_cpu_quota(&id, quota)
                     .map_err(|e| e.to_string()),
             ),
             Request::Status(id) => Response::Status(registry.status(&id)),
