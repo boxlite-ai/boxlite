@@ -605,6 +605,13 @@ const assertNoHighSeverityAdvisories = async ({
   run: Run
   log: (line: string) => void
 }): Promise<void> => {
+  // Said in the declaration, never inferred from a failure: a repository that
+  // turns the audit off names it in `audit.enabled`, and the log says it did,
+  // so a publish that skipped the gate cannot read as one that passed it.
+  if (config.audit.enabled === false) {
+    log('Dependency audit is off in the repository declaration; shipped dependencies are not audited')
+    return
+  }
   log('Auditing the dependencies that ship')
   const { file, args, options } = auditCommand({ audit: config.audit, repository: config.repository })
   // Not echoed — that is reserved for the commands that take minutes — so what

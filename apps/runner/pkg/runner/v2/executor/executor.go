@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/internal/diskload"
 	"github.com/boxlite-ai/runner/internal/metrics"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/backend"
@@ -37,6 +38,9 @@ type ExecutorConfig struct {
 	ArchiveStore      storage.ArchiveStore
 	MigrateWorkDir    string
 	CheckpointWorkDir string
+	// DiskLoad receives a trigger on every CREATE_BOX for benchmark runs; nil
+	// disables the data disk burst.
+	DiskLoad *diskload.Load
 }
 
 // Executor handles job execution
@@ -53,6 +57,7 @@ type Executor struct {
 	boxOperations     map[string]*boxOperation
 	secretFetcher     *secretFetcher
 	jobcache          *jobCache
+	diskLoad          *diskload.Load
 }
 
 type boxOperation struct {
@@ -102,6 +107,7 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		checkpointWorkDir: cfg.CheckpointWorkDir,
 		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
 		jobcache:          newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now),
+		diskLoad:          cfg.DiskLoad,
 	}, nil
 }
 

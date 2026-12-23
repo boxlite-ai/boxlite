@@ -337,6 +337,47 @@ test('an advisory of high severity stops the publish before it builds', async ()
   assert.equal(probe.ran((call) => call[1] === 'build').length, 0, 'nothing may be built after a failed audit')
 })
 
+test('a declaration that turns the audit off ships without running it', async () => {
+  // Off is said in the declaration, never inferred from a failure. The double
+  // would fail either spelling of the audit, so the builds prove the gate was
+  // off, and the log proves a skipped gate does not read as a passed one.
+  const unaudited = declare({
+    artifacts: ARTIFACTS,
+    stages: { dev: ecrStage('boxlite-backoffice-dev') },
+    audit: { directory: 'apps', manager: 'yarn', enabled: false },
+  })
+  const probe = registryDouble()
+  const run: typeof probe.run = async (command, args, options) =>
+    (command === 'npm' || command === 'corepack') && args.includes('audit')
+      ? { code: 1, stdout: 'high severity advisory in a shipped dependency', stderr: '' }
+      : probe.run(command, args, options)
+  const lines: string[] = []
+  const outcomes = await publish({
+    config: unaudited,
+    stage: 'dev',
+    registry: resolveRegistry({ config: unaudited, stage: 'dev', region: 'ap-southeast-1', accountId: ACCOUNT }),
+    tag: SHA,
+    run,
+    log: (line) => lines.push(line),
+  })
+  assert.ok(outcomes.length > 0 && outcomes.every(({ built }) => built))
+  assert.equal(probe.ran((call) => call.includes('audit')).length, 0, 'nothing is audited once the declaration turns it off')
+  assert.ok(lines.some((line) => /audit is off/.test(line)), 'the log says the gate was off')
+})
+
+test('audit.enabled is read only as true or false, and true still audits', () => {
+  const stages = { dev: ecrStage('boxlite-backoffice-dev') }
+  const on = declare({ artifacts: ARTIFACTS, stages, audit: { directory: 'apps', manager: 'yarn', enabled: true } })
+  assert.equal(on.audit.enabled, true)
+  const refused = (enabled: unknown) =>
+    declare({ artifacts: ARTIFACTS, stages, audit: { directory: 'apps', manager: 'yarn', enabled } })
+  assert.throws(() => refused('yes'), /enabled must be true or false/)
+  assert.throws(
+    () => declare({ artifacts: ARTIFACTS, stages, audit: { directory: 'apps', manager: 'yarn', skip: true } }),
+    /does not take skip/,
+  )
+})
+
 test('a failed audit reports what npm said, from whichever stream carried it', async () => {
   // A non-zero exit is also how npm says it could not audit at all — no
   // lockfile, no registry — and that answer arrives on stderr with stdout

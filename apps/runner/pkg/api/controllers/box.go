@@ -46,6 +46,11 @@ func Create(ctx *gin.Context) {
 		return
 	}
 
+	// Benchmark data disk burst; the create never waits for it.
+	if runner.DiskLoad != nil {
+		runner.DiskLoad.Trigger()
+	}
+
 	_, daemonVersion, err := runner.Boxlite.Create(ctx.Request.Context(), createBoxDto)
 	if err != nil {
 		common.ContainerOperationCount.WithLabelValues("create", string(common.PrometheusOperationStatusFailure)).Inc()

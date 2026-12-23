@@ -54,6 +54,9 @@ func TestGetConfigLegacyCredentialsAndDefaults(t *testing.T) {
 	if cfg.PollTimeout != 30*time.Second || cfg.PollLimit != 10 || !cfg.VolumeCleanupDryRun {
 		t.Errorf("poll timeout=%v limit=%d cleanup dry run=%t", cfg.PollTimeout, cfg.PollLimit, cfg.VolumeCleanupDryRun)
 	}
+	if cfg.DiskLoadTargetMiBPerSec != 400 {
+		t.Errorf("disk load target = %v MiB/s, want the 400 default", cfg.DiskLoadTargetMiBPerSec)
+	}
 }
 
 func TestGetConfigPrefersAndCachesRunnerSettings(t *testing.T) {
@@ -66,6 +69,7 @@ func TestGetConfigPrefersAndCachesRunnerSettings(t *testing.T) {
 	t.Setenv("ENVIRONMENT", "staging")
 	t.Setenv("POLL_LIMIT", "100")
 	t.Setenv("VOLUME_CLEANUP_INTERVAL", "10s")
+	t.Setenv("RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC", "150")
 	cfg, err := GetConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -73,8 +77,8 @@ func TestGetConfigPrefersAndCachesRunnerSettings(t *testing.T) {
 	if cfg.BoxliteApiUrl != "https://api.example.test" || cfg.ApiToken != "runner-token" || cfg.ApiPort != 9090 {
 		t.Error("explicit runner settings did not override legacy settings and defaults")
 	}
-	if cfg.PollLimit != 100 || cfg.VolumeCleanupInterval != 10*time.Second {
-		t.Errorf("poll limit=%d cleanup interval=%v", cfg.PollLimit, cfg.VolumeCleanupInterval)
+	if cfg.PollLimit != 100 || cfg.VolumeCleanupInterval != 10*time.Second || cfg.DiskLoadTargetMiBPerSec != 150 {
+		t.Errorf("poll limit=%d cleanup interval=%v disk load target=%v", cfg.PollLimit, cfg.VolumeCleanupInterval, cfg.DiskLoadTargetMiBPerSec)
 	}
 	t.Setenv("ENVIRONMENT", "changed")
 	if again, err := GetConfig(); err != nil || again != cfg || GetEnvironment() != "staging" {

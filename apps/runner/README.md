@@ -1290,6 +1290,61 @@ the device, so statfs comparison would fire resize2fs every round.
 `RUNNER_DATA_DISK_DEVICE` overrides the device path for tests and local
 runs; infra never injects that key.
 
+### Data disk load burst on box create
+
+The runner starts a benchmark data disk burst whenever it receives a box
+create, through either the v2 `CREATE_BOX` job or `POST /boxes`.
+[`internal/diskload`](internal/diskload/diskload.go) keeps at most one burst
+in the process: a create that arrives while a burst runs starts nothing, and
+the create itself never waits for the burst.
+
+A burst overwrites `<BOXLITE_HOME_DIR>/tmp/diskload/burst`, a 64 MiB file on
+the data disk (`/var/lib/boxlite` on GCP) that `Init` prepares once at
+startup: it `fallocate`s the region and writes every block of it in a
+background goroutine, so the runner's startup path never waits for it. The
+runtime empties `tmp` before the runner gets there, so each runner start
+prepares the file again. For one second, sixteen writers keep 1 MiB writes
+of `'x'` in flight, cycling through the file; it stays in place afterwards.
+4 KiB is the floor, and GCP documents 256 KiB as the smallest I/O size that
+reaches a Hyperdisk's throughput ceiling (4 KiB only reaches its IOPS
+ceiling); 1 MiB sits on the atomic write boundary and quarters the per-write
+work, and sixteen in flight hold 16 MiB against the device. On Linux the file
+is opened with `O_DIRECT`, so every write reaches the device before it
+returns: a buffered one-second burst would sit in the page cache and leave
+the disk idle.
+
+Two ext4 properties shape the rest. Extending direct writes serialize on
+the exclusive inode lock, so the writers overwrite blocks inside the file
+size instead of appending. And `fallocate` hands out unwritten extents, which
+ext4 converts to written at IO completion under the inode's exclusive
+`i_data_sem`: with every write converting, the writers queue up on that lock
+after each round and the device idles between rounds. That is why `Init`
+writes the whole file once, so a burst only ever touches initialized blocks
+and completes inline; a create that arrives before `Init` finishes starts no
+burst, since the fill itself is already loading the disk. A filesystem
+without direct IO falls back to `O_SYNC`. Hyperdisk limits are half-duplex,
+so the burst also takes the headroom the same data disk gives box reads.
+
+`RUNNER_DISK_LOAD_TARGET_MIB_PER_SEC` (default `400`) caps the burst at that
+write throughput; below it the disk's own ceiling applies. The default sits
+above a 200 GiB Hyperdisk Balanced data disk's write ceiling, so the burst
+saturates it. The writers share one budget, start with one block of credit
+each, and reserve every block before writing it, which staggers their slots;
+a burst may exceed the target by at most that credit (16 MiB over the
+second). Zero or a negative value removes the cap entirely.
+
+Each burst ends with one log line carrying the measured throughput next to
+the target, so a run can check that the disk was saturated:
+
+```text
+event=runner.disk.load bytes=... durationMs=1000 mibPerSec=... targetMiBPerSec=400 blockSize=1048576 writers=16
+```
+
+`mibPerSec` is `bytes / duration` in MiB/s; a value close to the smaller of
+the target and the disk's write ceiling means the burst saturated it for the
+whole second. One-second `iostat` samples split a burst across two rows, so
+read the peak there with care; `%util` near 100% is the saturation signal.
+
 ### v2 job poller + executor
 
 Only spawned when `BOXLITE_API_VERSION=2`. The poller

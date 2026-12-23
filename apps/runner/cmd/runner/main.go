@@ -23,6 +23,7 @@ import (
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/internal"
 	"github.com/boxlite-ai/runner/internal/cpumonitor"
+	"github.com/boxlite-ai/runner/internal/diskload"
 	"github.com/boxlite-ai/runner/internal/diskresize"
 	"github.com/boxlite-ai/runner/internal/memorymonitor"
 	"github.com/boxlite-ai/runner/internal/metrics"
@@ -114,6 +115,21 @@ func run() int {
 	defer boxliteClient.Close()
 
 	logger.Info("BoxLite runtime initialized")
+
+	// Benchmark data disk burst on every box create. Init writes the burst
+	// file once on the data disk, so it stays off the startup path; a create
+	// that arrives before it finishes starts no burst.
+	diskLoad := diskload.New(diskload.Config{
+		Dir:             filepath.Join(boxliteClient.HomeDir(), "tmp", "diskload"),
+		Logger:          logger,
+		TargetMiBPerSec: cfg.DiskLoadTargetMiBPerSec,
+	})
+	defer diskLoad.Wait()
+	go func() {
+		if err := diskLoad.Init(ctx); err != nil {
+			logger.Warn("Data disk burst file not ready; bursts are disabled", "error", err)
+		}
+	}()
 
 	observeSSHInventory, stopSSHUsage := startSSHUsage(ctx, cfg, boxliteClient, logger)
 	defer stopSSHUsage()
@@ -212,6 +228,7 @@ func run() int {
 		Boxlite:          boxliteClient,
 		BoxService:       boxService,
 		MetricsCollector: metricsCollector,
+		DiskLoad:         diskLoad,
 	})
 	if err != nil {
 		logger.Error("Failed to initialize runner instance", "error", err)
@@ -264,6 +281,7 @@ func run() int {
 			ArchiveStore:      archiveStore(cfg, logger),
 			MigrateWorkDir:    migrationWorkDir(cfg, boxliteClient.HomeDir()),
 			CheckpointWorkDir: filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
+			DiskLoad:          diskLoad,
 		})
 		if err != nil {
 			logger.Error("Failed to create executor service", "error", err)
