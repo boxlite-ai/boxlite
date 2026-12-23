@@ -92,6 +92,8 @@ export type AuditConfig = {
   directory: string
   /** Which tool reads it. Nothing else can read the other's lockfile. */
   manager: 'npm' | 'yarn'
+  /** Off only where the declaration says `enabled: false` in as many words. */
+  enabled: boolean
 }
 
 const AUDIT_MANAGERS: AuditConfig['manager'][] = ['npm', 'yarn']
@@ -279,15 +281,19 @@ const parseArtifacts = (raw: unknown, where: string): Record<string, ArtifactCon
 const parseAudit = (raw: unknown, where: string): AuditConfig => {
   // The default is the incumbent behaviour, so a repository that never declared
   // one keeps auditing exactly as it did.
-  if (raw === undefined) return { directory: '.', manager: 'npm' }
+  if (raw === undefined) return { directory: '.', manager: 'npm', enabled: true }
   const block = assertObject(raw, where)
-  assertKeys(block, ['directory', 'manager'], where)
+  assertKeys(block, ['directory', 'manager', 'enabled'], where, ['enabled'])
   if (!AUDIT_MANAGERS.includes(block.manager as AuditConfig['manager'])) {
     throw new BuildConfigError(`${where}.manager must be one of ${AUDIT_MANAGERS.join(', ')}`)
+  }
+  if (block.enabled !== undefined && typeof block.enabled !== 'boolean') {
+    throw new BuildConfigError(`${where}.enabled must be true or false`)
   }
   return {
     directory: assertContainedPath(block.directory, `${where}.directory`),
     manager: block.manager as AuditConfig['manager'],
+    enabled: block.enabled !== false,
   }
 }
 

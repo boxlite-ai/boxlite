@@ -130,6 +130,10 @@ Upgrade affected dependencies and commit both `package.json` and `yarn.lock` bef
 rerunning publication. If the audit could not reach its registry, resolve connectivity
 and rerun deliberately; the workflow will not retry the failed audit automatically.
 
+A stage declaration turns the gate off with `"enabled": false` in its `audit` block.
+The publish then logs that the audit is off and builds without it; the default is on,
+and a repository that declares no `audit` block is audited as before.
+
 The API, proxy, collector and registry-proxy publications share this `apps/` audit;
 a vulnerable workspace dependency can block all four before any image is built.
 The workspace requires `ws ^8.23.0` and uses a Yarn resolution to upgrade copies
