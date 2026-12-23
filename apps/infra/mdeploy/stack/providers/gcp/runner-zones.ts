@@ -1,6 +1,6 @@
 import type { DeployedResource } from '../../../src/components.ts'
 
-export const B2000_MACHINE = 'n4-highmem-96'
+export const B2000_MACHINE = 'n4d-highmem-96'
 
 /** A recorded disk also reserves its slot's zone when VM creation is retried. */
 export function runnerZonesFromState({ app, stage, region, fleet, defaultZone, resources }: {
