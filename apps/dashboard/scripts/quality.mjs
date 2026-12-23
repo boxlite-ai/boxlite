@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { auditDevice, fleetUrl } from './lighthouse.mjs'
+import { checkInspectorFocus } from './tests/box-focus.mjs'
 import { checkPanelRetry } from './tests/box-retry.mjs'
 
 const require = createRequire(import.meta.url)
@@ -376,6 +377,7 @@ try {
   try {
     await checkSidebar(browser)
     await checkMobileRoutes(browser)
+    await checkInspectorFocus(browser, fleetUrl)
     for (const width of [1280, 375]) {
       for (const theme of ['light', 'dark']) await checkView(browser, width, theme)
     }
