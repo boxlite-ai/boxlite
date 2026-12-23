@@ -100,9 +100,11 @@ describe('App routes', () => {
     root = createRoot(host)
     act(() => {
       root?.render(
-        <MemoryRouter initialEntries={[path]}>
-          <App />
-        </MemoryRouter>,
+        <React.StrictMode>
+          <MemoryRouter initialEntries={[path]}>
+            <App />
+          </MemoryRouter>
+        </React.StrictMode>,
       )
     })
     // The pages are lazy chunks: let the dynamic imports settle.

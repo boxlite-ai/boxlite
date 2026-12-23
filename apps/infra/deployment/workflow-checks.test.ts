@@ -788,8 +788,10 @@ test('every test source is ignored, so a test-only change still qualifies for th
     'apps/dashboard/src/components/apps/spec.tsx',    // renders the App spec editor
     'apps/libs/api-client-go/model_inbound_network_spec.go',   // generated client model
     'apps/libs/api-client-go/model_outbound_network_spec.go',  // generated client model
+    'apps/libs/api-client-go/model_webhook_callback_test_.go', // generated webhook delivery result
     'apps/libs/api-client/src/models/inbound-network-spec.ts', // generated client model
     'apps/libs/api-client/src/models/outbound-network-spec.ts', // generated client model
+    'apps/libs/api-client/src/models/webhook-callback-test.ts', // generated webhook delivery result
     'make/test.mk',                                  // the recipes it calls
     'scripts/setup/setup-test.sh',                   // installs test tooling
     'sdks/go/images_cgo_test_support_dev.go',        // dev-tag cgo bridge, shipped

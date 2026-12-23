@@ -2001,7 +2001,12 @@ On narrow screens, the static **Name or ID** and **Filter** labels occupy the sa
 Search terms, account details, organization names and interactive controls wait for access checks.
 
 Hosted sign-in, registration checks, sign-out and account switching use the same delayed status.
-After five seconds in an entry wait, **Contact support** becomes available. Returning through the browser's back/forward cache restores manual entry.
+After five seconds in an entry wait, **Contact support** becomes available.
+
+If you press **Back** from hosted sign-in, the Console offers **Sign in** again,
+even when the browser restores a cached page. It waits for your click before
+starting another request. A protected link takes precedence over an older
+destination saved in the same tab.
 
 When restoring a saved organization, the public frame stays visible until
 membership is confirmed. If access cannot be confirmed, choose an organization.
@@ -2035,10 +2040,9 @@ replays an account-switch URL. No global Google/GitHub logout is requested.
 The homepage replaces the logout callback in browser history. The Console keeps its
 `no-referrer` policy throughout sign-out.
 
-Authentication-error recovery preserves the full local destination, including query
-parameters and fragments, even without saved intent. For example, an invitation
-link retains its invitation ID after retrying sign-in. The destination still passes
-through the same local-route validation.
+Retrying after Back or an authentication error preserves the validated local path,
+query and fragment. For example, opening `/dashboard/user/invitations?id=123#accept`
+and retrying sign-in keeps both the invitation ID and `#accept`.
 
 Interactive intent is stored per tab until a successful callback. Read operations
 do not consume it, and unsuccessful redirects retain a usable Sign in

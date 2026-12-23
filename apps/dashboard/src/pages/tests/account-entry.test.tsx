@@ -18,7 +18,7 @@ const auth = vi.hoisted(() => ({
   isAuthenticated: false,
   isLoading: false,
   error: undefined as undefined | { innerError: { error: string } },
-  user: undefined as undefined | { profile: { sub: string } },
+  user: undefined as undefined | { profile: { sub: string }; access_token?: string },
   activeNavigator: undefined as string | undefined,
 }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => auth }))
@@ -62,12 +62,11 @@ it('starts hosted sign-in once when registration requires legal acceptance', asy
   expect(container.querySelector('button')).toBeNull()
 })
 
-it('opens hosted authentication directly for an invitation with legal settings', async () => {
-  const destination = '/dashboard/user/invitations?id=inv-123#accept'
-  config.legal = { tosUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' }
+const invitation = '/dashboard/user/invitations?id=inv-123#accept'
+async function renderInvitation() {
   await act(async () =>
     root.render(
-      <MemoryRouter initialEntries={[destination]}>
+      <MemoryRouter initialEntries={[invitation]}>
         <Routes>
           <Route path="/" element={<LandingPage />} />
           <Route
@@ -82,12 +81,67 @@ it('opens hosted authentication directly for an invitation with legal settings',
       </MemoryRouter>,
     ),
   )
-  expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: destination } })
+}
+
+it('opens hosted authentication directly for an invitation with legal settings and allows retry after Back', async () => {
+  config.legal = { tosUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' }
+  await renderInvitation()
+  expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: invitation } })
   expect(container.textContent).not.toContain('Protected data')
   expect(container.querySelector('button')).toBeNull()
+
+  auth.activeNavigator = 'signinRedirect'
+  auth.isLoading = true
+  await renderInvitation()
+  await act(async () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false })))
+  auth.activeNavigator = undefined
+  auth.isLoading = false
+  await renderInvitation()
+  expect(container.querySelector('button')).toBeNull()
+
+  await act(async () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+  expect(container.querySelector('button')?.textContent).toBe('Sign in')
+  expect(container.textContent).not.toContain('Protected data')
+  expect(auth.signinRedirect).toHaveBeenCalledOnce()
+  await click()
+  expect(auth.signinRedirect).toHaveBeenCalledTimes(2)
+  expect(auth.signinRedirect).toHaveBeenLastCalledWith({ state: { returnTo: invitation } })
+})
+
+it('shows a signed-in invitation only after session loading finishes', async () => {
+  auth.user = { profile: { sub: 'member' }, access_token: 'member-token' }
+  auth.isAuthenticated = true
+  auth.isLoading = true
+  await renderInvitation()
+  expect(container.textContent).not.toContain('Protected data')
+
+  auth.isLoading = false
+  await renderInvitation()
+  expect(container.textContent).toContain('Protected data')
+  expect(auth.signinRedirect).not.toHaveBeenCalled()
+})
+
+it('uses the current invitation instead of a previous destination after logout', async () => {
+  markJustLoggedOut('/dashboard/keys')
+  await renderInvitation()
+  expect(auth.signinRedirect).not.toHaveBeenCalled()
+  expect(container.textContent).not.toContain('Protected data')
+  await click()
+  expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: invitation } })
 })
 
 describe('account entry regression', () => {
+  it('waits for an explicit retry if automatic sign-in throws during StrictMode replay', async () => {
+    auth.signinRedirect.mockImplementationOnce(() => {
+      throw new Error('offline')
+    })
+    await mount(true)
+    expect(auth.signinRedirect).toHaveBeenCalledOnce()
+    expect(container.querySelector('[role="alert"]')).not.toBeNull()
+    await click()
+    expect(auth.signinRedirect).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps explicit logout manual through StrictMode and a fresh mount', async () => {
     markJustLoggedOut()
     await mount(true)
@@ -158,13 +212,13 @@ describe('account entry refinement', () => {
 })
 
 describe('account entry recovery coverage', () => {
-  it('preserves the full destination when recovering from an authentication error', async () => {
-    const destination = '/dashboard/user/invitations?id=inv-123#accept'
+  it.each([true, false])('preserves the invitation on authentication errors with stale intent = %s', async (stale) => {
+    if (stale) markJustLoggedOut('/dashboard/keys')
     auth.error = { innerError: { error: 'login_required' } }
-    await mount(false, destination)
+    await mount(false, invitation)
     expect(auth.signinRedirect).not.toHaveBeenCalled()
     await click()
-    expect(auth.signinRedirect).toHaveBeenCalledWith({ state: { returnTo: destination } })
+    expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: invitation } })
   })
   it('recovers when the redirect rejects and permits a retry', async () => {
     markJustLoggedOut()

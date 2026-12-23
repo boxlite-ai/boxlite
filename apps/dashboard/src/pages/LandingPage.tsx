@@ -17,18 +17,17 @@ const LandingPage: React.FC = () => {
   const { signinRedirect, removeUser, user, isAuthenticated, isLoading, error, activeNavigator } = useAuth()
   const location = useLocation()
   const redirecting = useRef(false)
-  const [intent] = useState(getSignInIntent)
+  const intent = getSignInIntent()
   const [opening, setOpening] = useState(false)
   const [failure, setFailure] = useState(false)
   const errorCode = (error?.innerError as { error?: string } | undefined)?.error
   const cancelled = errorCode === 'access_denied'
   const params = new URLSearchParams(location.search)
+  const isAccountRoute = location.pathname === RoutePath.LANDING || location.pathname === RoutePath.LOGOUT
   const returnTo =
     location.pathname === RoutePath.LANDING && params.has(REFERRAL_CODE_PARAM)
       ? `${RoutePath.DASHBOARD}?${REFERRAL_CODE_PARAM}=${readReferralCode(params) ?? ''}`
-      : safeReturnTo(
-          location.state?.returnTo ?? intent?.returnTo ?? location.pathname + location.search + location.hash,
-        )
+      : safeReturnTo(isAccountRoute ? intent?.returnTo : location.pathname + location.search + location.hash)
 
   const signIn = useCallback(
     async (chooseAccount = true) => {
@@ -55,9 +54,10 @@ const LandingPage: React.FC = () => {
     [signinRedirect, removeUser, user, returnTo],
   )
 
-  const automaticSignIn = !isLoading && !isAuthenticated && !error && !activeNavigator && !getSignInIntent() && !failure
+  const automaticSignIn = !isLoading && !isAuthenticated && !error && !activeNavigator && !intent && !failure
   useEffect(() => {
-    if (automaticSignIn) void signIn(false)
+    // StrictMode can replay this effect after a synchronous failure, before the next render.
+    if (automaticSignIn && !getSignInIntent()) void signIn(false)
   }, [automaticSignIn, signIn])
 
   useEffect(() => {
