@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream'
 import test from 'node:test'
 
 import { Auth0ManagementCli } from './management-cli.js'
-import { parseUniversalLoginArgs, runUniversalLoginCommand } from './universal-login-command.js'
+import { parseUniversalLoginArgs, renderPreview, runUniversalLoginCommand } from './universal-login-command.js'
 import {
   FileBrandingSource,
   HttpBrandingVerifier,
@@ -34,8 +34,8 @@ const TARGET = {
 
 const THEME = {
   colors: { page_background: '#13161B' },
-  fonts: { font_url: 'https://dev.example.com/auth0/font.woff2' },
-  widget: { logo_url: 'https://dev.example.com/auth0/logo.png' },
+  fonts: { font_url: 'https://dev.example.com/auth0/font-d59386e0.woff2' },
+  widget: { logo_url: 'https://dev.example.com/auth0/logo-d59386e0.png' },
 } satisfies JsonObject
 
 const TENANT = { picture_url: 'https://dev.example.com/auth0/tenant-logo.png' } satisfies JsonObject
@@ -281,7 +281,7 @@ test('the file source discovers one complete prompt document per language and pr
       }),
     )
     const theme = JSON.parse(readFileSync(join(import.meta.dirname, 'branding/theme.json'), 'utf8'))
-    theme.widget.logo_url = '/auth0/logo.png'
+    theme.widget.logo_url = '/auth0/logo-d59386e0.png'
     writeFileSync(join(root, 'branding', 'theme.json'), JSON.stringify(theme))
     writeFileSync(join(root, 'branding', 'tenant.json'), JSON.stringify({ picture_url: '/auth0/tenant-logo.png' }))
     writeFileSync(join(root, 'branding', 'prompts', 'en', 'login.json'), JSON.stringify(PROMPTS[0].text))
@@ -306,6 +306,10 @@ test('the file source discovers one complete prompt document per language and pr
       JSON.stringify({ login: { title: 'Changed after preview' } }),
     )
     assert.notEqual((await source.load('dev')).sourceDigest, firstDigest)
+    for (const text of [{ 'wrong/screen': { title: 'Hello' } }, { login: { title: '<b>Hello</b>' } }]) {
+      writeFileSync(join(root, 'branding', 'prompts', 'en', 'login.json'), JSON.stringify(text))
+      await assert.rejects(source.load('dev'), /invalid/)
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -597,3 +601,45 @@ test('the Auth0 adapter closes the CLI stdin, so a write never waits on it', asy
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test('provisioning preserves unmanaged screens and fields when Auth0 replaces the prompt', async () => {
+  const { branding, gateway } = service()
+  gateway.prompts.set('login/en', {
+    login: { title: 'Earlier', invitationTitle: 'Join this team' },
+    other: { greeting: 'Hello' },
+  })
+  await branding.apply(await branding.prepare('dev'))
+  assert.deepEqual(gateway.prompts.get('login/en'), {
+    login: { title: 'Welcome back', invitationTitle: 'Join this team' },
+    other: { greeting: 'Hello' },
+  })
+  assert.deepEqual((await branding.prepare('dev')).changes, [])
+})
+
+test('the provisioning command leaves enrolled themes and prompts to the protected workflow', async () => {
+  const { branding, gateway } = service()
+  gateway.theme = { ...gateway.theme, displayName: 'boxlite-console' }
+  const prepared = await branding.prepare('dev')
+  assert.match(renderPreview(prepared), /workflow manages the theme and prompts/)
+  assert.deepEqual(
+    prepared.changes.map((item) => item.kind),
+    ['tenant'],
+  )
+  await branding.apply(prepared)
+  assert.deepEqual(
+    gateway.events.filter((entry) => entry.startsWith('write:')),
+    ['write:tenant'],
+  )
+})
+
+for (const name of ['logo.png', 'logo-00000000.png?v=2', 'logo-d59386e0.png#any']) {
+  test('the verifier refuses assets without a verifiable version at ' + name, async () => {
+    const verifier = new HttpBrandingVerifier({
+      fetch: async (input) =>
+        String(input).endsWith('/api/config')
+          ? Response.json({ dashboardUrl: TARGET.stackOrigin, oidc: { issuer: TARGET.publicOidcIssuer } })
+          : new Response('asset', { headers: { 'access-control-allow-origin': '*', 'content-type': 'image/png' } }),
+    })
+    await assert.rejects(verifier.verify(TARGET, [TARGET.stackOrigin + '/auth0/' + name]), /versioned asset/)
+  })
+}

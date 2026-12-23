@@ -1,0 +1,161 @@
+name: Auth0 branding
+
+on:
+  push:
+    branches: [main]
+    # The release retry compares these same paths against the last verified revision.
+    paths:
+      - '.github/workflows/auth0-branding.yml'
+      - 'apps/infra/deployment/auth0-branding.ts'
+      - 'apps/infra/auth0/branding/*.json'
+      - 'apps/infra/auth0/branding/forms.css'
+      - 'apps/infra/auth0/branding/page.html'
+      - 'apps/infra/auth0/branding/prompts/en/*.json'
+      - 'apps/infra/auth0/targets.json'
+      - 'apps/infra/auth0/branding-archive.ts'
+      - 'apps/infra/auth0/console-theme.ts'
+      - 'apps/infra/auth0/form-styles.ts'
+      - 'apps/infra/auth0/page-template.ts'
+      - 'apps/infra/auth0/sync-branding.ts'
+      - 'apps/infra/auth0/universal-login.ts'
+      - 'apps/infra/auth0/tests/hosted-login*.ts'
+      - 'apps/dashboard/console-theme.json'
+      - 'apps/dashboard/src/index.css'
+      - 'apps/dashboard/public/auth0/**'
+  workflow_dispatch:
+  workflow_run:
+    workflows: [mbuild-release]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auth0-branding
+  cancel-in-progress: false
+  queue: max
+
+defaults:
+  run:
+    working-directory: apps/infra
+    shell: bash
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/mbuild-release.yml' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      pending: ${{ steps.retry.outputs.pending }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-infra
+      - id: retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILDER_ID: ${{ github.event.workflow_run.workflow_id }}
+        run: node --import tsx deployment/auth0-branding.ts --pending >> "$GITHUB_OUTPUT"
+      - name: Check both public stacks
+        if: steps.retry.outputs.pending == 'true'
+        run: node --conditions=development --import tsx auth0/sync-branding.ts --assets
+      - name: Exercise the production template offline
+        if: steps.retry.outputs.pending == 'true'
+        env:
+          AUTH0_FIXTURE_CHROME: '1'
+        run: node --import tsx --test auth0/tests/hosted-login.spec.ts
+
+  dev:
+    needs: check
+    if: github.ref == 'refs/heads/main' && needs.check.outputs.pending == 'true'
+    environment: dev
+    env:
+      STAGE: dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: &write-stage
+      contents: read
+      id-token: write
+    outputs:
+      verified: ${{ steps.apply.outputs.verified }}
+    steps:
+      - *checkout
+      - &setup
+        uses: ./.github/actions/setup-infra
+        with:
+          stages: ${{ env.STAGE }}
+          stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
+      - &config
+        id: config
+        run: npm run --silent mbuild inspect -- --stage "$STAGE" >> "$GITHUB_OUTPUT"
+      - &aws
+        if: steps.config.outputs.kind == 'ecr'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/boxlite-${{ env.STAGE }}-github-deploy
+          aws-region: ${{ steps.config.outputs.region }}
+          role-session-name: auth0-${{ github.run_id }}
+      - &gcp
+        if: steps.config.outputs.kind == 'artifact-registry'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER }}
+      - &gcloud
+        if: steps.config.outputs.kind == 'artifact-registry'
+        uses: google-github-actions/setup-gcloud@v2
+      - &current
+        name: Reject a superseded revision after approval
+        run: node --import tsx deployment/auth0-branding.ts --current
+      - id: apply
+        env:
+          AUTH0_BRANDING_CLIENT_ID: ${{ vars.AUTH0_BRANDING_CLIENT_ID }}
+          AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
+          AUTH0_VERIFICATION_FORM_ID: ${{ vars.AUTH0_VERIFICATION_FORM_ID }}
+          AUTH0_LINK_FORM_ID: ${{ vars.AUTH0_LINK_FORM_ID }}
+          AUTH0_BRANDING_TEST_EMAIL: ${{ secrets.AUTH0_BRANDING_TEST_EMAIL }}
+          AUTH0_BRANDING_TEST_PASSWORD: ${{ secrets.AUTH0_BRANDING_TEST_PASSWORD }}
+        run: |
+          node --conditions=development --import tsx auth0/sync-branding.ts --apply
+          echo "verified=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  prod:
+    needs: dev
+    if: github.ref == 'refs/heads/main' && needs.dev.outputs.verified == github.sha
+    environment: prod
+    env:
+      STAGE: prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: *write-stage
+    steps:
+      - *checkout
+      - *setup
+      - *config
+      - *aws
+      - *gcp
+      - *gcloud
+      - *current
+      - id: apply
+        env:
+          VERIFIED_DEV_SHA: ${{ needs.dev.outputs.verified }}
+          AUTH0_BRANDING_CLIENT_ID: ${{ vars.AUTH0_BRANDING_CLIENT_ID }}
+          AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
+          AUTH0_VERIFICATION_FORM_ID: ${{ vars.AUTH0_VERIFICATION_FORM_ID }}
+          AUTH0_LINK_FORM_ID: ${{ vars.AUTH0_LINK_FORM_ID }}
+        run: node --conditions=development --import tsx auth0/sync-branding.ts --apply

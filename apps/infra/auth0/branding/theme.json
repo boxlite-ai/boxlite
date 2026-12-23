@@ -2,7 +2,7 @@
   "_comment": [
     "Read dark colors and the primary sans face from the Console stylesheet.",
     "Use console-theme.json for text sizes and corner radii.",
-    "Apply with npm run auth0:universal-login -- apply --stage <name>.",
+    "Provision the theme once, then use the Auth0 branding workflow.",
     "Keys beginning with _ are stripped before the Management API call.",
     "Asset paths are resolved only from the selected target's stackOrigin.",
     "The production page template places the brand and the widget independently."

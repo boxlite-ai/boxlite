@@ -777,9 +777,6 @@ jobs:
       apply: true
       confirm: true
     secrets:
-      AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
-      AUTH0_BRANDING_TEST_EMAIL: ${{ secrets.AUTH0_BRANDING_TEST_EMAIL }}
-      AUTH0_BRANDING_TEST_PASSWORD: ${{ secrets.AUTH0_BRANDING_TEST_PASSWORD }}
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
       BOXLITE_DEV_API_KEY: ${{ secrets.BOXLITE_DEV_API_KEY }}
       BOXLITE_DEV_P2_API_KEY: ${{ secrets.BOXLITE_DEV_P2_API_KEY }}
@@ -1309,15 +1306,12 @@ jobs:
       candidate_id: ${{ needs.dev.outputs.candidate_id }}
       candidate_digest: ${{ needs.dev.outputs.candidate_digest }}
       registry_digests: ${{ needs.dev.outputs.registry_digests }}
-      deployment_attempt: ${{ needs.dev.outputs.deployment_attempt }}
-      dev_login: ${{ needs.dev.outputs.dev_login }}
       accepted_attempt: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
       e2e_waived: ${{ needs.e2e-override.result == 'success' }}
       components: api+runner
       apply: true
       confirm: true
     secrets:
-      AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
 
   report:

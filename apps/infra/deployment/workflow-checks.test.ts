@@ -227,8 +227,9 @@ for (const [path, suites] of [
   ['apps/dashboard/public/auth0/boxlite-black-c4762aa9.png', ['api', 'dashboard', 'infra']],
   ['apps/dashboard/public/auth0/boxlite-light-160fe74b.png', ['dashboard', 'infra']],
   ['.github/assets/boxlite-banner-dark.png', ['infra']],
+  ['.github/workflows/auth0-branding.yml', ['infra']],
 ] as const) {
-  test(`Scout changes run the suites that read ${path}`, () => {
+  test(`Branding changes run the suites that read ${path}`, () => {
     assert.deepEqual(testSuites([path]), suites)
     assert.ok(acceptsFiles('test.yml', 'push', [path]))
   })

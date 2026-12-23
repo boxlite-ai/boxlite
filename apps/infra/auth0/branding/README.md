@@ -66,7 +66,7 @@ published font is Plex Mono.
 Production hides the duplicate widget logo.
 Dev uses the native layout and the same email-first theme. Follow the
 [enrollment procedure](../../docs/identity-and-mail.md#enroll-the-production-page-template)
-before the first production release.
+before the first production branding update.
 
 ## Screen coverage
 
@@ -109,7 +109,7 @@ unless a [managed English field](prompts/en) replaces them.
 
 Verify signup, recovery, OTP delivery, MFA enrollment and account linking
 with disposable identities on dev. `make test:apps:dashboard:auth0` renders
-the Form graphs locally and exercises an intercepted browser flow. The release
+the Form graphs locally and exercises an intercepted browser flow. The protected workflow’s
 browser checks the actual sign-in and signup prompts and a returning dev session.
 
 Identity providers control their own pages. Browsers and operating systems
@@ -146,7 +146,7 @@ The [Forms stylesheet](forms.css) uses the same theme colors and font for
 verification and account linking. For example, `--primary` supplies the theme's
 `primary_button` and the Form rule `var(--bl-primary_button)`.
 
-The release command resolves these references before sending CSS. Keep the rendered CSS,
+The branding workflow resolves these references before sending CSS. Keep the rendered CSS,
 including the font face and ownership comment, within 5,000 characters.
 
 `branding/theme.json` and `branding/tenant.json` contain stage-relative
@@ -171,16 +171,19 @@ X-Content-Type-Options: nosniff
 ```
 
 When an asset changes, record its SHA-256 here and in the asset test. Keep the
-first eight characters in the filename. Update each consumer and deploy the dashboard.
+first eight characters in the filename.
 
-For theme and tenant references, run
-`npm run auth0:universal-login -- preview --stage <name>`.
+Use a plain file path without a query or fragment.
+Update each consumer and deploy the dashboard.
+
+For the tenant image, run `npm run auth0:universal-login -- preview --stage <name>`.
+For the enrolled theme, use [the workflow preview](../../docs/identity-and-mail.md#verify-and-recover).
 
 The [account link Form](../../bootstrap/account-link-form.ts) embeds the compact
 logo and a stable Plex fallback. Changing either embedded URL changes the Form
 definition that the login policy checks.
 
-[Release branding](../../docs/identity-and-mail.md#release-branding)
+[The branding workflow](../../docs/identity-and-mail.md#independent-branding-updates)
 checks the compact logo and sets the displayed font through Form CSS.
 The manual Universal Login command checks the widget, tenant and font assets.
 
@@ -189,9 +192,10 @@ with `--replace-link-form` during preview and apply.
 
 ## Dashboard rollback
 
+Before removing `/auth-error.html`, reset the tenant Custom Error Page URL or point it to a working page.
 Keep all published font and logo URLs available during rollback.
 Auth0 retains its applied URLs, and sent invitations keep the URL embedded at send time.
 
-- If the rollback drops the widget or tenant logo, first restore the previous `widget.logo_url` and `picture_url`. Check that the earlier images load, then [preview, apply and verify the branding](../../docs/identity-and-mail.md#universal-login-branding) for that stage.
+- If the rollback drops the widget or tenant logo, first restore the previous `widget.logo_url` and `picture_url`. Check that the earlier images load, then update [the tenant image](../../docs/identity-and-mail.md#universal-login-branding) and [the widget](../../docs/identity-and-mail.md#independent-branding-updates).
 - Before dropping the Form image, [restore the previous Form definition](../../docs/identity-and-mail.md#account-linking-at-login) and verify both the sign-in and account linking screens.
 - Keep serving the original PNG bytes at every URL used in sent invitations, even after restoring Auth0. Check an earlier invitation against the rolled-back dashboard.

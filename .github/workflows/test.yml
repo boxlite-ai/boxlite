@@ -67,6 +67,7 @@ on:
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/test.yml'
+      - '.github/workflows/auth0-branding.yml'
       - '.github/workflows/lint.yml'
       - '.pre-commit-config.yaml'
       - '.github/workflows/config.yml'

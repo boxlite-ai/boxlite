@@ -5,10 +5,8 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { JsonObject } from './universal-login.js'
 
-// Only this trusted checkout supplies markup. Release data supplies validated colors.
 const source = readFileSync(new URL('./branding/page.html', import.meta.url), 'utf8')
 const digest = (body: string) => createHash('sha256').update(body).digest('hex')
-export const pageRevision = digest(source)
 
 function stamp(body: string) {
   return body + '<!-- BoxLite ' + digest(body) + ' -->'

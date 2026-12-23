@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 BoxLite AI
 
-import { resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
 import { chromium, type Page } from 'playwright-core'
+import loginPrompt from '../branding/prompts/en/login-id.json' with { type: 'json' }
+import passwordPrompt from '../branding/prompts/en/login-password.json' with { type: 'json' }
+import signupPrompt from '../branding/prompts/en/signup-id.json' with { type: 'json' }
 import { pageTemplate } from '../page-template.js'
-import { readRelease } from '../release-branding.js'
 import targets from '../targets.json' with { type: 'json' }
-import { parseTarget, prepareTheme, type JsonObject } from '../universal-login.js'
+import { parseTarget, type JsonObject } from '../universal-login.js'
 
 async function checkPrompt(page: Page, title: string, action: string, theme: JsonObject) {
   await page.getByRole('heading', { name: title, exact: true }).waitFor()
@@ -116,7 +116,7 @@ async function waitForTemplate(page: Page, theme: JsonObject, pause: (ms: number
 export async function verifyHostedLogin(
   page: Page,
   env: NodeJS.ProcessEnv,
-  read: (path: string) => string,
+  theme: JsonObject,
   pause: (ms: number) => Promise<void> = wait,
 ) {
   let step = 'configuration'
@@ -125,15 +125,12 @@ export async function verifyHostedLogin(
     if (stage !== 'dev' && stage !== 'prod') throw new Error()
     if (stage === 'dev' ? !email || !password : email || password) throw new Error()
     const target = parseTarget(targets, stage)
-    const theme = prepareTheme(
-      JSON.parse(read('apps/infra/auth0/branding/theme.json')),
-      target,
-      read('apps/dashboard/src/index.css'),
-      read('apps/dashboard/console-theme.json'),
-    )
     const issuer = new URL(target.publicOidcIssuer).origin
     const destination = `${target.stackOrigin}/dashboard/images`
     const login = `${issuer}/u/login/identifier`
+    const signIn = loginPrompt['login-id']
+    const signUp = signupPrompt['signup-id']
+    const passwordScreen = passwordPrompt['login-password']
     let state = ''
     let callback = false
     let authorizations = 0
@@ -164,21 +161,21 @@ export async function verifyHostedLogin(
     await page.waitForURL((url) => url.origin + url.pathname === login)
     if (!state || authorizations !== 1) throw new Error()
     if (stage === 'prod') await waitForTemplate(page, theme, pause)
-    await checkPrompt(page, 'Sign in to BoxLite', 'Continue with email', theme)
+    await checkPrompt(page, signIn.title, signIn.buttonText, theme)
     await page.locator('input[name=username]').waitFor()
     step = 'hosted signup'
-    await page.getByRole('link', { name: 'Create an account', exact: true }).click()
+    await page.getByRole('link', { name: signIn.signupActionLinkText, exact: true }).click()
     await page.waitForURL((url) => url.origin === issuer && url.pathname === '/u/signup/identifier')
     if (stage === 'prod') await waitForTemplate(page, theme, pause)
-    await checkPrompt(page, 'Create your BoxLite account', 'Continue with email', theme)
+    await checkPrompt(page, signUp.title, signUp.buttonText, theme)
     if (stage === 'prod') return
 
     step = 'email'
-    await page.getByRole('link', { name: 'Sign in', exact: true }).click()
+    await page.getByRole('link', { name: signUp.loginActionLinkText, exact: true }).click()
     await page.waitForURL((url) => url.origin + url.pathname === login)
-    await credential(page, login, 'input[name=username]', 'Continue with email', email)
+    await credential(page, login, 'input[name=username]', signIn.buttonText, email)
     step = 'password'
-    await checkPrompt(page, 'Enter your password', 'Sign in', theme)
+    await checkPrompt(page, passwordScreen.title, passwordScreen.buttonText, theme)
     const session = async (navigate: () => Promise<unknown>) => {
       const [response] = await Promise.all([
         page.waitForResponse((response) => {
@@ -201,7 +198,7 @@ export async function verifyHostedLogin(
     }
     step = 'password submission and callback'
     const id = await session(() =>
-      credential(page, `${issuer}/u/login/password`, 'input[type=password]', 'Sign in', password),
+      credential(page, `${issuer}/u/login/password`, 'input[type=password]', passwordScreen.buttonText, password),
     )
     step = 'session restoration'
     if ((await session(() => page.reload())) !== id) throw new Error()
@@ -211,14 +208,14 @@ export async function verifyHostedLogin(
   }
 }
 
-if (fileURLToPath(import.meta.url) === resolve(process.argv[1] ?? '')) {
+export async function runHostedLogin(env: NodeJS.ProcessEnv, theme: JsonObject) {
   if (process.env.DEBUG || process.env.NODE_DEBUG || process.env.PWDEBUG)
     throw new Error('Disable browser debug logging')
   const browser = await chromium.launch({ channel: 'chrome', env: { PATH: process.env.PATH, HOME: process.env.HOME } })
   try {
     const page = await browser.newPage({ locale: 'en-US', serviceWorkers: 'block', acceptDownloads: false })
     page.setDefaultTimeout(20000)
-    await verifyHostedLogin(page, process.env, readRelease)
+    await verifyHostedLogin(page, env, theme)
     console.log('Verified hosted login')
   } finally {
     await browser.close()

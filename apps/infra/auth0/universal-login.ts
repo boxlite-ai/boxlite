@@ -72,6 +72,7 @@ export type BrandingChange = ThemeChange | TenantChange | PromptChange
 export interface PreparedBranding {
   target: BrandingTarget
   changes: BrandingChange[]
+  enrolled: boolean
   checks: string[]
   sourceDigest: string
   remoteDigest: string
@@ -341,15 +342,26 @@ function prepareTenant(raw: JsonObject, target: BrandingTarget) {
 function validatePromptText(prompt: string, text: JsonObject) {
   if (Object.keys(text).length === 0) throw new Error(`the ${prompt} prompt document is empty`)
   for (const [screen, screenText] of Object.entries(text)) {
-    if (!screen.trim() || !isObject(screenText) || Object.keys(screenText).length === 0) {
+    if (!PROMPT_PART_PATTERN.test(screen) || !isObject(screenText) || Object.keys(screenText).length === 0) {
       throw new Error(`the ${prompt} prompt has an invalid '${screen}' screen`)
     }
     for (const [key, value] of Object.entries(screenText)) {
-      if (!key.trim() || typeof value !== 'string' || !value.trim()) {
+      if (!PROMPT_PART_PATTERN.test(key) || typeof value !== 'string' || !value.trim() || /[<>]/.test(value)) {
         throw new Error(`the ${prompt} prompt has invalid text '${screen}.${key}'`)
       }
     }
   }
+}
+
+// Auth0 PUT replaces every screen for a prompt and language.
+export function mergePromptText(current: JsonObject, overrides: JsonObject) {
+  const merged = { ...current }
+  for (const [screen, fields] of Object.entries(overrides)) {
+    const existing = current[screen] ?? {}
+    if (!isObject(existing) || !isObject(fields)) throw new Error('invalid Auth0 prompt screen')
+    merged[screen] = { ...existing, ...fields }
+  }
+  return merged
 }
 
 export class FileBrandingSource implements BrandingSource {
@@ -406,7 +418,7 @@ export class FileBrandingSource implements BrandingSource {
   }
 }
 
-async function readBoundedBody(response: Response, url: string, maxBytes: number) {
+async function readBoundedBody(response: Response, url: string, maxBytes: number, prefix: string) {
   const declaredLength = Number(response.headers.get('content-length'))
   if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     await response.body?.cancel()
@@ -431,8 +443,7 @@ async function readBoundedBody(response: Response, url: string, maxBytes: number
     reader.releaseLock()
   }
   if (!length) throw new Error(`the Universal Login asset ${url} returned an empty body`)
-  const prefix = /-([a-f0-9]{8})\.(?:woff2|png)$/.exec(url)?.[1]
-  if (prefix && !hash.digest('hex').startsWith(prefix)) throw new Error(`asset digest mismatch for ${url}`)
+  if (!hash.digest('hex').startsWith(prefix)) throw new Error(`asset digest mismatch for ${url}`)
 }
 
 const ASSET_CONTENT_TYPES: Record<string, string> = { '.png': 'image/png', '.woff2': 'font/woff2' }
@@ -511,6 +522,10 @@ export class HttpBrandingVerifier implements BrandingVerifier {
   }
 
   private async verifyAsset(target: BrandingTarget, url: string, signal?: AbortSignal) {
+    const path = url.slice(target.stackOrigin.length)
+    const prefix = /^\/auth0\/[\w-]+-([a-f0-9]{8})\.(?:woff2|png)$/.exec(path)?.[1]
+    if (!url.startsWith(target.stackOrigin) || !prefix)
+      throw new Error('expected a versioned asset on the selected dashboard')
     let response: Response
     try {
       response = await this.fetch(url, {
@@ -543,7 +558,7 @@ export class HttpBrandingVerifier implements BrandingVerifier {
       await response.body?.cancel()
       throw cause
     }
-    await readBoundedBody(response, url, this.maxAssetBytes)
+    await readBoundedBody(response, url, this.maxAssetBytes, prefix)
   }
 }
 
@@ -607,10 +622,10 @@ function remoteDigest(remote: RemoteBranding, desired: LoadedBranding) {
   ])
 }
 
-function changesFor(remote: RemoteBranding, desired: LoadedBranding): BrandingChange[] {
+function changesFor(remote: RemoteBranding, desired: LoadedBranding, enrolled: boolean): BrandingChange[] {
   const changes: BrandingChange[] = []
   const managedTheme = projectManagedTheme(remote.theme, desired.theme)
-  if (remote.theme === null || !isDeepStrictEqual(managedTheme, desired.theme)) {
+  if (!enrolled && (remote.theme === null || !isDeepStrictEqual(managedTheme, desired.theme))) {
     const id = themeId(remote.theme)
     changes.push({
       kind: 'theme',
@@ -625,16 +640,18 @@ function changesFor(remote: RemoteBranding, desired: LoadedBranding): BrandingCh
   if (!isDeepStrictEqual(managedTenant, desired.tenant)) {
     changes.push({ kind: 'tenant', resource: 'tenant', before: managedTenant, after: desired.tenant })
   }
+  if (enrolled) return changes
   for (const prompt of desired.prompts) {
     const before = remote.prompts.get(promptKey(prompt.prompt, prompt.language)) ?? {}
-    if (!isDeepStrictEqual(before, prompt.text)) {
+    const after = mergePromptText(before, prompt.text)
+    if (!isDeepStrictEqual(before, after)) {
       changes.push({
         kind: 'prompt',
         resource: promptResource(prompt.prompt, prompt.language),
         prompt: prompt.prompt,
         language: prompt.language,
         before,
-        after: prompt.text,
+        after,
       })
     }
   }
@@ -663,10 +680,12 @@ export class UniversalLoginBranding {
     const desired = await this.source.load(stage)
     const checks = await this.verifier.verify(desired.target, desired.assetUrls, signal)
     const remote = await readRemote(this.gateway, desired, signal)
+    const enrolled = ['dev', 'prod'].includes(desired.target.stage) && remote.theme?.displayName === 'boxlite-console'
     return {
+      enrolled,
       target: desired.target,
       checks,
-      changes: changesFor(remote, desired),
+      changes: changesFor(remote, desired, enrolled),
       sourceDigest: desired.sourceDigest,
       remoteDigest: remoteDigest(remote, desired),
     }

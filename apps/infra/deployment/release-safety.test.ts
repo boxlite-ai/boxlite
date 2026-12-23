@@ -1634,85 +1634,6 @@ test('release deployment consumes one published version for both components', ()
   )
 })
 
-test('product API releases require Auth0 setup before deployment and hosted login before acceptance', () => {
-  const steps: any[] = load(readFileSync(join(REPO_ROOT, '.github/workflows/mdeploy-all.yml'), 'utf8')).jobs.plan.steps
-  const checkout = steps.find((step) => step.id === 'branding_source')
-  const preflight = steps.find((step) => step.id === 'branding_preflight')
-  const [deploy, sync, probe, verify, restore, applied] = steps.slice(steps.findIndex((step) => step.id === 'released'))
-  assert.ok(steps.indexOf(checkout) < steps.indexOf(preflight))
-  assert.ok(steps.indexOf(preflight) < steps.findIndex((step) => step.id === 'release_env'))
-  assert.equal(deploy.if, "needs.resolve.outputs.version != ''")
-  assert.equal(applied.id, 'applied')
-  const eligible = (inputs = {}, ref = 'refs/heads/main') =>
-    Boolean(
-      workflowExpression(checkout.if, {
-        inputs: { stage: 'dev', apply: true, components: 'api+runner', release_sha: 'abc', ...inputs },
-        github: { ref },
-        needs: { resolve: { outputs: { sha: 'abc' } } },
-      }),
-    )
-  assert.ok(eligible() && eligible({ stage: 'prod' }) && eligible({ components: 'api' }))
-  for (const inputs of [{ stage: 'stage' }, { apply: false }, { components: 'runner' }, { release_sha: '' }, { release_sha: 'other' }]) {
-    assert.equal(eligible(inputs), false, JSON.stringify(inputs))
-  }
-  assert.equal(eligible({}, 'refs/heads/topic'), false)
-  assert.equal(checkout.with.path, 'branding-source')
-  assert.equal(checkout.with.ref, '${{ needs.resolve.outputs.sha }}')
-  assert.equal(checkout.with['persist-credentials'], false)
-  assert.match(checkout.with['sparse-checkout'], /\/apps\/dashboard\/console-theme\.json/)
-  assert.match(checkout.with['sparse-checkout'], /\/branding\/prompts\/en\/\*\.json/)
-  assert.equal(preflight.if, "steps.branding_source.outcome == 'success'")
-  assert.equal(sync.if, "steps.released.outcome == 'success' && steps.branding_preflight.outcome == 'success'")
-  assert.equal(probe.if, "steps.branding_apply.outcome == 'success'")
-  assert.equal(verify.if, "steps.hosted_login.outcome == 'success'")
-  assert.equal(probe.run, 'node --import tsx auth0/tests/hosted-login.ts')
-  assert.ok(!probe['continue-on-error'])
-  assert.equal(probe['working-directory'], 'candidate-source/apps/infra')
-  for (const [step, operation] of [[preflight, 'preflight'], [sync, 'apply'], [verify, 'verify'], [restore, 'restore']]) {
-    assert.equal(step['working-directory'], 'candidate-source/apps/infra')
-    assert.ok(step.run.endsWith('node --conditions=development --import tsx auth0/release-branding.ts --' + operation))
-    assert.deepEqual(step.env, sync.env)
-    assert.ok(!step['continue-on-error'])
-  }
-  assert.equal(sync.env.RELEASE_SHA, '${{ needs.resolve.outputs.sha }}')
-  assert.equal(sync.env.EXPECTED_DIGEST, '${{ steps.dev_acceptance.outputs.branding }}')
-  assert.equal(sync.env.AUTH0_BRANDING_CLIENT_SECRET, '${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}')
-  assert.deepEqual(
-    steps.filter((step) => step.env?.AUTH0_BRANDING_CLIENT_SECRET),
-    [preflight, sync, verify, restore],
-  )
-  const secrets = { AUTH0_BRANDING_TEST_EMAIL: 'test', AUTH0_BRANDING_TEST_PASSWORD: 'password' }
-  const missingCredentials = spawnSync('bash', ['-c', preflight.run], {
-    env: { HAVE_TEST_CREDENTIALS: 'false' }, encoding: 'utf8',
-  })
-  assert.equal(missingCredentials.status, 1)
-  assert.match(missingCredentials.stdout, /Missing dev login test credentials/)
-  for (const key of Object.keys(secrets)) assert.deepEqual(steps.filter((step) => step.env?.[key]), [probe])
-  for (const stage of ['dev', 'prod']) {
-    const inputs = { stage }
-    assert.equal(workflowExpression(preflight.env.HAVE_TEST_CREDENTIALS, { inputs, secrets }), true)
-    for (const key of Object.keys(secrets) as (keyof typeof secrets)[]) {
-      assert.equal(workflowExpression(probe.env[key], { inputs, secrets }), stage === 'dev' ? secrets[key] : '')
-      const missing = { ...secrets, [key]: '' }
-      assert.equal(workflowExpression(preflight.env.HAVE_TEST_CREDENTIALS, { inputs, secrets: missing }), stage !== 'dev')
-    }
-  }
-  for (const apply of ['success', 'failure', 'skipped']) {
-    for (const outcome of ['success', 'failure', 'skipped', 'cancelled']) {
-      const steps = { branding_apply: { outcome: apply }, branding_verified: { outcome } }
-      assert.equal(workflowExpression(restore.if, { steps, always: () => true }), apply === 'success' && outcome !== 'success')
-    }
-  }
-  const callers = load(readFileSync(join(REPO_ROOT, '.github/workflows/mbuild-release.yml'), 'utf8')).jobs
-  for (const stage of ['dev', 'prod']) {
-    const forwarded = callers[stage].secrets
-    assert.equal(forwarded.AUTH0_BRANDING_CLIENT_SECRET, sync.env.AUTH0_BRANDING_CLIENT_SECRET)
-    for (const key of Object.keys(secrets)) {
-      assert.equal(forwarded[key], stage === 'dev' ? '${{ secrets.' + key + ' }}' : undefined)
-    }
-  }
-})
-
 test('the deployment workflows cap the token they hand their jobs', () => {
   // CodeQL actions/missing-workflow-permissions: without a top-level block a job inherits the
   // repository default, which can be write. Scoped to the workflows this change owns — ten
@@ -1899,7 +1820,13 @@ test('every workflow that selects a deployment Environment does so from an allow
       // Automatic plugin publication has one fixed credential environment.
       // Reusable deploy workflows inherit an allowlisted stage from their callers.
       const byHand = workflow.on?.workflow_dispatch !== undefined
-      if (workflow.on?.workflow_run !== undefined) {
+      if (entry === 'auth0-branding.yml') {
+        assert.ok(jobName === 'dev' || jobName === 'prod', `${where} is not an approved branding stage`)
+        assert.equal(environment, jobName, `${where} must use its own Environment`)
+        assert.equal(job.env.STAGE, environment)
+        assert.equal(job.needs, jobName === 'dev' ? 'check' : 'dev')
+        assert.equal(job.steps[0].with.ref, '${{ github.sha }}')
+      } else if (workflow.on?.workflow_run !== undefined) {
         assert.deepEqual(Object.keys(workflow.on), ['workflow_run'], `${where} can also be triggered outside its builder`)
         assert.equal(entry, 'publish-plugins.yml', `${where} is not an allowed automatic publisher`)
         assert.equal(environment, 'boxlite-plugin-ghcr', `${where} must use the fixed plugin environment`)
@@ -1938,14 +1865,8 @@ test('every workflow that selects a deployment Environment does so from an allow
 
   assert.deepEqual(
     [...swept].sort(),
-    // mdeploy-all.yml is the one rollout path: it applies the stack and stages
-    // a runner itself, because a second job on one Environment is a second
-    // wait on its reviewers — which is why mdeploy.yml and mrunner.yml are
-    // gone. mbuild.yml is its commit line and mbuild-release.yml its release
-    // line. Listed here deliberately: the point of pinning the set is that a
-    // seventh deploy workflow is a reviewed addition rather than one that
-    // appeared.
-    ['build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
+    // Adding another workflow with access to a deployment Environment requires review.
+    ['auth0-branding.yml', 'build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
     'the swept set no longer matches the deployment workflows',
   )
 })

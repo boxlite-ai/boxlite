@@ -2,12 +2,11 @@
 // Copyright (c) 2026 BoxLite AI
 
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { syncBranding } from '../release-branding.js'
+import { checkAssets, syncBranding } from '../sync-branding.js'
 import { formStyles } from '../form-styles.js'
 import { pageTemplate } from '../page-template.js'
 import { FileBrandingSource, prepareTheme, type JsonObject } from '../universal-login.js'
@@ -26,8 +25,11 @@ function tenant(stage: 'dev' | 'prod' = 'dev') {
     STAGE: stage,
     GITHUB_RUN_ID: '187',
     GITHUB_RUN_ATTEMPT: '1',
-    RELEASE_SHA: 'a'.repeat(40),
-    EXPECTED_DIGEST: '',
+    GITHUB_SHA: 'a'.repeat(40),
+    GITHUB_REF: 'refs/heads/main',
+    VERIFIED_DEV_SHA: 'a'.repeat(40),
+    AUTH0_BRANDING_TEST_EMAIL: stage === 'dev' ? 'test@example.test' : '',
+    AUTH0_BRANDING_TEST_PASSWORD: stage === 'dev' ? 'example-only' : '',
     AUTH0_BRANDING_CLIENT_ID: 'test-client',
     AUTH0_BRANDING_CLIENT_SECRET: 'test-secret',
     AUTH0_VERIFICATION_FORM_ID: 'ap_verify',
@@ -48,18 +50,15 @@ function tenant(stage: 'dev' | 'prod' = 'dev') {
   if (stage === 'prod') resources[pagePath] = { body: pageTemplate(previous), extra: true }
   const documents = new Map<string, string>()
   const archive = {
-    async read(key: string) {
-      const data = documents.get(key)
-      if (!data) throw new Error('revision unavailable')
-      return data
-    },
     async create(key: string, data: string) {
+      if (faults.archive && key.endsWith('verified.json')) throw new Error('could not save verification')
       if (documents.has(key)) throw new Error('immutable archive')
       documents.set(key, data)
     },
   }
   const writes: { path: string; patch: JsonObject }[] = []
-  const faults = { badAsset: false, wrongIssuer: false, drift: false, ignore: '', fail: '', lost: '' }
+  const controller = new AbortController()
+  const faults = { archive: false, badAsset: false, wrongIssuer: false, drift: false, ignore: '', fail: '', lost: '' }
   const http: typeof fetch = async (input, init) => {
     const url = new URL(String(input))
     assert.equal(init?.redirect, 'error')
@@ -123,35 +122,36 @@ function tenant(stage: 'dev' | 'prod' = 'dev') {
     writes,
     faults,
     documents,
-    run: (mode: Parameters<typeof syncBranding>[3] = '--apply', source = read) =>
-      syncBranding(env, source, http, mode, archive),
+    controller,
+    http,
+    preview: () => syncBranding(env, http),
+    run: (verify: (env: NodeJS.ProcessEnv, theme: JsonObject) => Promise<void> = async () => {}) =>
+      syncBranding(env, http, { archive, verify, signal: controller.signal }),
   }
 }
 
 const login = '/api/v2/prompts/login-id/custom-text/en'
 
 test('production requires an existing owned page before any branding changes', async () => {
-  const { run, resources, documents, writes } = tenant('prod')
+  const { run, preview, resources, documents, writes } = tenant('prod')
   resources[pagePath].body = String(resources[pagePath].body).replace('BoxLite', 'edited')
-  await assert.rejects(run('--preflight'), /unmanaged Auth0 page/)
+  await assert.rejects(preview(), /unmanaged Auth0 page/)
   await assert.rejects(run(), /unmanaged Auth0 page/)
   delete resources[pagePath]
-  await assert.rejects(run('--preflight'), /HTTP 404/)
+  await assert.rejects(preview(), /HTTP 404/)
   await assert.rejects(run(), /HTTP 404/)
   assert.deepEqual(writes, [])
   assert.equal(documents.size, 0)
 })
 
-test('the theme, Forms, English prompts and production page follow one release revision', async () => {
+test('the theme, Forms, English prompts and production page follow one trusted checkout', async () => {
   for (const stage of ['dev', 'prod'] as const) {
-    const { env, run, writes, resources, documents } = tenant(stage)
+    const { env, run, preview, writes, resources, documents } = tenant(stage)
     resources[login] = {
       'login-id': { title: 'Earlier', invitationTitle: 'Join this team' },
       another: { greeting: 'Hello' },
     }
-    env.EXPECTED_DIGEST = await run('--preflight')
-    assert.match(env.EXPECTED_DIGEST, /^sha256:[a-f0-9]{64}$/)
-    await run('--preview')
+    await preview()
     assert.equal(writes.length, 0)
     assert.equal(documents.size, 0)
     await run()
@@ -179,55 +179,27 @@ test('the theme, Forms, English prompts and production page follow one release r
       },
       another: { greeting: 'Hello' },
     })
-    assert.deepEqual([...documents.keys()], ['auth0-branding/' + stage + '/187-1/before.json'])
-    await run('--verify')
+    const snapshot = documents.get('auth0-branding/' + stage + '/187-1/before.json')
+    assert.ok(snapshot)
+    assert.deepEqual(JSON.parse(snapshot).resources[0].after, theme)
     const verified = documents.get('auth0-branding/' + stage + '/187-1/verified.json')
     assert.ok(verified)
-    assert.equal(JSON.parse(verified).release.sha, env.RELEASE_SHA)
+    assert.equal(JSON.parse(verified).revision.sha, env.GITHUB_SHA)
     if (stage === 'prod') {
       const patch = { template: pageTemplate(theme) }
       assert.deepEqual(writes.at(-1), { path: pagePath, patch })
       assert.deepEqual(JSON.parse(verified).resources.at(-1), {
         path: pagePath,
-        write: pagePath,
-        before: patch,
-        after: patch,
+        value: patch,
       })
     }
     for (const value of documents.values()) assert.doesNotMatch(value, /test-secret|nodes|test-client|Bearer/)
     await assert.rejects(run(), /immutable archive/)
     env.GITHUB_RUN_ATTEMPT = '2'
     await run()
-    await run('--verify')
     assert.equal(writes.length, 3 + prompts.length + Number(stage === 'prod'))
     assert.equal(documents.size, 4)
   }
-})
-
-test('both stages bind trusted markup and release data to the same digest', async () => {
-  const dev = tenant(),
-    prod = tenant('prod')
-  const markup = read('apps/infra/auth0/branding/page.html')
-  const fields = ['page-template', createHash('sha256').update(markup).digest('hex')]
-  const release = (path: string) => {
-    assert.doesNotMatch(path, /\.html$/)
-    return read(path)
-  }
-  prod.env.EXPECTED_DIGEST = await dev.run('--preflight', (path) => {
-    const contents = release(path)
-    fields.push(path, contents)
-    return contents
-  })
-  const expected = createHash('sha256')
-    .update(fields.join('\0') + '\0')
-    .digest('hex')
-  assert.equal(prod.env.EXPECTED_DIGEST, 'sha256:' + expected)
-  assert.equal(await prod.run('--preflight', release), prod.env.EXPECTED_DIGEST)
-  await assert.rejects(
-    prod.run('--apply', (path) => read(path) + '\n'),
-    /digest mismatch/,
-  )
-  assert.equal(prod.writes.length, 0)
 })
 
 test('unsupported dashboard colors and oversized Form CSS fail before deployment', async () => {
@@ -279,65 +251,21 @@ for (const stage of ['dev', 'prod'] as const) {
     const { run, resources, writes, documents } = tenant(stage)
     const original = structuredClone(resources[themePath])
     const page = resources[pagePath]?.body
-    await run()
-    await run('--restore')
+    await assert.rejects(
+      run(async () => {
+        throw new Error('hosted failure')
+      }),
+      /hosted failure/,
+    )
     assert.deepEqual(resources[themePath], original)
     assert.deepEqual(resources[login], {})
     assert.equal(resources[pagePath]?.body, page)
     const count = writes.length
-    await run('--restore')
+    await assert.rejects(run(), /immutable archive/)
     assert.equal(writes.length, count)
     assert.equal(documents.size, 1)
   })
 }
-
-test('an unowned archived page blocks verification and recovery before any writes', async () => {
-  const { run, documents, writes } = tenant('prod')
-  await run()
-  const [key, data] = [...documents.entries()][0]
-  const revision = JSON.parse(data)
-  revision.resources.at(-1).before.template = '<html>third party</html>'
-  documents.set(key, JSON.stringify(revision))
-  const count = writes.length
-  await assert.rejects(run('--verify'), /wrong branding snapshot/)
-  await assert.rejects(run('--restore'), /wrong branding snapshot/)
-  assert.equal(writes.length, count)
-  assert.equal(documents.size, 1)
-})
-
-test('recovery preserves external template edits and restores other resources', async () => {
-  const { run, resources, documents } = tenant('prod')
-  await run()
-  resources[pagePath].body = '<html>external change</html>'
-  await assert.rejects(run('--verify'), /unmanaged Auth0 page/)
-  await assert.rejects(run('--restore'), /recovery for .*templates\/universal-login/)
-  assert.equal(resources[pagePath].body, '<html>external change</html>')
-  assert.deepEqual(resources[linkPath].style, { css: '' })
-  assert.equal(documents.size, 1)
-})
-
-test('drift cannot be verified or overwritten and recovery continues on other resources', async () => {
-  const { run, resources, documents } = tenant()
-  await run()
-  resources[login] = { 'login-id': { title: 'An external change' } }
-  await assert.rejects(run('--verify'), /state changed/)
-  await assert.rejects(run('--restore'), /recovery for .*login-id/)
-  assert.deepEqual(resources[login], { 'login-id': { title: 'An external change' } })
-  assert.deepEqual(resources[linkPath].style, { css: '' })
-  assert.equal(documents.size, 1)
-})
-
-test('a snapshot cannot be replayed with a different release identity or target', async () => {
-  const { run, resources, env, writes } = tenant()
-  await run()
-  const count = writes.length
-  env.RELEASE_SHA = 'c'.repeat(40)
-  await assert.rejects(run('--restore'), /wrong branding snapshot/)
-  env.RELEASE_SHA = 'a'.repeat(40)
-  resources[themePath].themeId = 'thm_other'
-  await assert.rejects(run('--restore'), /wrong branding snapshot/)
-  assert.equal(writes.length, count)
-})
 
 test('ownership requires the digest to match the exact CSS', async () => {
   const { run, resources, env, writes } = tenant()
@@ -350,21 +278,112 @@ test('ownership requires the digest to match the exact CSS', async () => {
   assert.equal(writes.length, count)
 })
 
-test('extra writable fields in an archived Form cannot reach Auth0', async () => {
-  const { run, documents, writes } = tenant()
-  await run()
-  const [key, data] = [...documents.entries()][0]
-  const revision = JSON.parse(data)
-  revision.resources[1].before.nodes = []
-  documents.set(key, JSON.stringify(revision))
-  const count = writes.length
-  await assert.rejects(run('--restore'), /invalid branding snapshot/)
-  assert.equal(writes.length, count)
+test('a replaced default theme cannot prevent independent prompt and Form recovery', async () => {
+  const { resources, run, writes } = tenant()
+  await assert.rejects(
+    run(async () => {
+      resources[themePath].themeId = 'replacement'
+      throw new Error('hosted failure')
+    }),
+    /recovery for .*themes\/default/,
+  )
+  assert.deepEqual(resources[login], {})
+  assert.deepEqual(resources[verifyPath].style, { css: '' })
+  assert.equal(resources[themePath].themeId, 'replacement')
+  assert.equal(writes.filter((w) => w.path.includes('themes')).length, 1)
 })
 
-test('a production deployment needs the dev digest before reading live resources', async () => {
-  const { env, run, writes } = tenant('prod')
-  Object.assign(env, { GITHUB_ACTIONS: 'true' })
-  await assert.rejects(run('--preflight'), /missing approved dev branding digest/)
-  assert.equal(writes.length, 0)
+test('recovery preserves external template edits and restores other resources', async () => {
+  const { run, resources, documents } = tenant('prod')
+  await assert.rejects(
+    run(async () => {
+      resources[pagePath].body = '<html>external change</html>'
+    }),
+    /recovery for .*templates\/universal-login/,
+  )
+  assert.equal(resources[pagePath].body, '<html>external change</html>')
+  assert.deepEqual(resources[linkPath].style, { css: '' })
+  assert.equal(documents.size, 1)
+})
+
+test('drift during verification blocks success and does not block independent recovery', async () => {
+  const { run, resources, documents } = tenant()
+  await assert.rejects(
+    run(async () => {
+      resources[login] = { 'login-id': { title: 'An external change' } }
+    }),
+    /recovery for .*login-id/,
+  )
+  assert.deepEqual(resources[login], { 'login-id': { title: 'An external change' } })
+  assert.deepEqual(resources[linkPath].style, { css: '' })
+  assert.equal(documents.size, 1)
+})
+
+test('cancelling after a write restores only attempted resources in reverse order', async () => {
+  const { run, controller, writes, resources, documents } = tenant()
+  const original = structuredClone(resources[themePath])
+  await assert.rejects(
+    run(async () => controller.abort()),
+    /abort/i,
+  )
+  const paths = writes.map((w) => w.path)
+  assert.deepEqual(paths.slice(paths.length / 2), paths.slice(0, paths.length / 2).reverse())
+  assert.deepEqual(resources[themePath], original)
+  assert.equal(documents.size, 1)
+})
+
+test('a failed verification record rolls back without reading prior snapshots', async () => {
+  const { run, resources, documents, faults } = tenant()
+  faults.archive = true
+  const original = structuredClone(resources[themePath])
+  await assert.rejects(run(), /could not save verification/)
+  assert.deepEqual(resources[themePath], original)
+  assert.equal(documents.size, 1)
+})
+
+test('even an unchanged tenant needs a verified login and stable readback', async () => {
+  const { run, env, writes, resources, documents } = tenant()
+  await run()
+  const count = writes.length
+  env.GITHUB_RUN_ATTEMPT = '2'
+  await assert.rejects(
+    run(async () => {
+      resources[login] = { 'login-id': { title: 'A later change' } }
+    }),
+    /state changed during hosted verification/,
+  )
+  assert.equal(writes.length, count)
+  assert.equal(documents.size, 3)
+})
+
+test('invalid workflow identity, missing dev proof and unsafe credentials stop before writes', async () => {
+  for (const override of [
+    { GITHUB_REF: 'refs/heads/feature' },
+    { GITHUB_SHA: 'HEAD' },
+    { GITHUB_RUN_ATTEMPT: '0' },
+    { GITHUB_RUN_ID: '../other' },
+    { VERIFIED_DEV_SHA: '' },
+    { VERIFIED_DEV_SHA: 'b'.repeat(40) },
+    { AUTH0_BRANDING_TEST_EMAIL: 'dev@example.test' },
+    { AUTH0_BRANDING_TEST_PASSWORD: 'unexpected' },
+    { DEBUG: '*' },
+  ]) {
+    const { run, env, documents, writes } = tenant('prod')
+    Object.assign(env, override)
+    await assert.rejects(run(), /identity|dev verification|credentials|debug logging/)
+    assert.deepEqual(writes, [])
+    assert.equal(documents.size, 0)
+  }
+  const dev = tenant()
+  dev.env.AUTH0_BRANDING_TEST_EMAIL = ''
+  await assert.rejects(dev.run(), /credentials/)
+  assert.deepEqual(dev.writes, [])
+})
+
+test('public asset checks need no client and reject missing assets or unsupported stages', async () => {
+  const { http, faults } = tenant()
+  await checkAssets('dev', http)
+  faults.badAsset = true
+  await assert.rejects(checkAssets('dev', http), /digest mismatch/)
+  await assert.rejects(checkAssets('stage', http), /invalid branding stage/)
 })

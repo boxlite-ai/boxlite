@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -139,13 +139,41 @@ async function checkAutofill(page, field, colors) {
   await session.detach()
 }
 
-// Compare the same text and fill to the real Console action, independent of platform font rasterization.
+// A fractional page position changes glyph rasterization even when the crop is rounded.
+// Snap the whole control for the capture, preserving the label's position within it.
 async function action(locator) {
-  const box = await locator.boundingBox()
-  const clip = { x: Math.round(box.x + box.width / 2) - 60, y: Math.round(box.y) + 4, width: 120, height: 40 }
-  const pixels = await locator.page().screenshot({ clip })
-  const radius = await locator.evaluate((el) => getComputedStyle(el).borderRadius)
-  return { geometry: { radius, width: box.width, height: box.height }, pixels }
+  const { geometry, clip, style } = await locator.evaluate(async (el) => {
+    await document.fonts.ready
+    const { x, y, width, height } = el.getBoundingClientRect()
+    const radius = getComputedStyle(el).borderRadius
+    const style = el.getAttribute('style')
+    el.style.position = 'relative'
+    el.style.left = Math.round(x) - x + 'px'
+    el.style.top = Math.round(y) - y + 'px'
+    const clip = { x: Math.round(x) + Math.round(width / 2) - 60, y: Math.round(y) + 4, width: 120, height: 40 }
+    return { geometry: { radius, width, height }, clip, style }
+  })
+  try {
+    return { geometry, pixels: await locator.page().screenshot({ clip, scale: 'css' }) }
+  } finally {
+    await locator.evaluate((el, style) => {
+      if (style === null) el.removeAttribute('style')
+      else el.style.cssText = style
+    }, style)
+  }
+}
+
+function assertActionMatches(actual, expected, name) {
+  try {
+    assert.deepEqual(actual.geometry, expected.geometry, name)
+    assert.ok(actual.pixels.equals(expected.pixels), `${name} must match the Console pixels`)
+  } catch (error) {
+    const output = join(apps, '../target/dashboard-quality')
+    mkdirSync(output, { recursive: true })
+    writeFileSync(join(output, 'auth0-expected.png'), expected.pixels)
+    writeFileSync(join(output, 'auth0-actual.png'), actual.pixels)
+    throw error
+  }
 }
 
 test('the production layout keeps tall prompts readable on phones, desktop and RTL pages', async (t) => {
@@ -214,12 +242,26 @@ test('Forms match the rendered Console at phone and desktop widths', async (t) =
     await button.evaluate((el) => {
       el.textContent = 'Continue'
     })
-    await page.evaluate(() => document.fonts.ready)
     const expected = await action(button)
     const colors = await consoleColors(page)
     const body = await button.evaluate((el) => parseFloat(getComputedStyle(el).fontSize))
     const heading = await page.getByRole('heading').evaluate((el) => getComputedStyle(el).fontSize)
     const radius = await page.getByRole('main').evaluate((el) => getComputedStyle(el).borderRadius)
+    if (width === 320) {
+      await button.evaluate((el) => {
+        el.parentElement.style.position = 'relative'
+        el.parentElement.style.left = '0.5px'
+        el.parentElement.style.top = '0.25px'
+      })
+      const shifted = await action(button)
+      assertActionMatches(shifted, expected, 'Fractional page placement')
+      await button.evaluate((el) => {
+        el.style.fontWeight = '400'
+      })
+      const lighter = await action(button)
+      assert.deepEqual(lighter.geometry, expected.geometry)
+      assert.ok(!lighter.pixels.equals(expected.pixels), 'A lighter label must change the pixels')
+    }
     for (const graph of [verification, linking]) {
       await page.goto('about:blank')
       await renderForm(page, graph)
@@ -233,8 +275,7 @@ test('Forms match the rendered Console at phone and desktop widths', async (t) =
       )
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width)
       const actual = await action(page.getByRole('button', { name: 'Continue' }))
-      assert.ok(actual.pixels.equals(expected.pixels), `${graph.name} at ${width}px must match the Console pixels`)
-      assert.deepEqual(actual.geometry, expected.geometry)
+      assertActionMatches(actual, expected, `${graph.name} at ${width}px`)
       await field.fill(graph === linking ? 'sample' : '123456')
       await checkAutofill(page, field, colors)
       await field.evaluate((el) => el.setAttribute('aria-invalid', 'true'))
@@ -264,8 +305,7 @@ test('Forms match the rendered Console at phone and desktop widths', async (t) =
         await page.evaluate(() => window.showCode())
         assert.equal(await field.isHidden(), true)
         const code = await action(page.getByRole('button', { name: 'Continue' }))
-        assert.deepEqual(code.geometry, expected.geometry)
-        assert.ok(code.pixels.equals(expected.pixels), 'Link by code must match the Console pixels')
+        assertActionMatches(code, expected, `Link by code at ${width}px`)
         await checkAccessibility(page, 'Link by code')
       }
     }

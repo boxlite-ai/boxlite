@@ -6,16 +6,18 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { chromium, type Browser } from 'playwright-core'
+import loginPrompt from '../branding/prompts/en/login-id.json' with { type: 'json' }
+import passwordPrompt from '../branding/prompts/en/login-password.json' with { type: 'json' }
+import signupPrompt from '../branding/prompts/en/signup-id.json' with { type: 'json' }
 import targets from '../targets.json' with { type: 'json' }
 import { verifyHostedLogin } from './hosted-login.js'
 import { pageTemplate } from '../page-template.js'
-import { FileBrandingSource } from '../universal-login.js'
+import { FileBrandingSource, type JsonObject } from '../universal-login.js'
 
-const read = (path: string) => readFileSync(join(import.meta.dirname, '../../../..', path), 'utf8')
 let browser: Browser
 before(async () => {
   browser = await chromium.launch({
-    executablePath: chromium.executablePath(),
+    ...(process.env.AUTH0_FIXTURE_CHROME ? { channel: 'chrome' } : { executablePath: chromium.executablePath() }),
     args: ['--host-resolver-rules=MAP * ~NOTFOUND'],
   })
 })
@@ -45,31 +47,41 @@ async function exercise(env: NodeJS.ProcessEnv, fault = '', error?: string) {
     fetch('${apiOrigin}/users/me').then(() => document.querySelector('header').hidden=false)
   </script><header aria-label="Application navigation" hidden>Console</header>`
   const { theme } = await new FileBrandingSource().load(stage)
+  const colors = theme.colors as JsonObject
+  const widget = theme.widget as JsonObject
+  const font = (theme.fonts as JsonObject).font_url
+  const background = (theme.page_background as JsonObject).background_color
+  const radius = (theme.borders as JsonObject).button_border_radius
+  const signIn = loginPrompt['login-id']
+  const signUp = signupPrompt['signup-id']
+  const text = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   const prompt = (path: string) => {
-    const title =
-      path === signup ? 'Create your BoxLite account' : path === login ? 'Sign in to BoxLite' : 'Enter your password'
-    const button = path === password ? 'Sign in' : 'Continue with email'
+    const copy = path === signup ? signUp : path === login ? signIn : passwordPrompt['login-password']
+    const title = text(copy.title) + (fault === 'copy' ? ' (stale)' : '')
+    const button = text(copy.buttonText)
     const override = fault === 'form' && path === password ? 'formaction="https://other.test/"' : ''
     const head = `<style>
-      @font-face{font-family:Scout;src:url(${stackOrigin}/auth0/manrope-8c2def02.woff2)}
-      body{font-family:Scout;background:#081725}main{background:#112739}
+      @font-face{font-family:Scout;src:url(${font})}
+      body{font-family:Scout;background:${background}}main{background:${colors.widget_background}}
       ${fault === 'overflow' ? 'form{min-width:400px}' : ''}
-      button{background:${fault === 'color' ? 'white' : '#98E2FC'};color:#062033;border-radius:8px}
+      button{background:${fault === 'color' ? 'transparent' : colors.primary_button};color:${colors.primary_button_label};border-radius:${radius}px}
     </style>`
-    const logo = stage === 'dev' ? `<img src="${stackOrigin}/auth0/scout-774b20cf.png" height="48">` : ''
-    const widget = `<main>${logo}
+    const logo = stage === 'dev' ? `<img src="${widget.logo_url}" height="${widget.logo_height}">` : ''
+    const markup = `<main>${logo}
     <h1>${title}</h1><form method="post" action="${path}">
       <button name="action" value="default" aria-hidden="true" tabindex="-1" style="opacity:0">${button}</button>
       <input name="${path === password ? 'password' : 'username'}" type="${path === password ? 'password' : 'text'}">
       <button name="action" value="default" ${override}>${button}</button></form>
-    <a href="${signup}">Create an account</a><a href="${login}">Sign in</a></main>`
+    <a href="${signup}">${text(signIn.signupActionLinkText)}</a><a href="${login}">${text(signUp.loginActionLinkText)}</a></main>`
     if (stage === 'prod' && fault !== 'missing page') {
-      const template = pageTemplate(theme).replace('{%- auth0:head -%}', head).replace('{%- auth0:widget -%}', widget)
+      const template = pageTemplate(theme)
+        .replace('{%- auth0:head -%}', () => head)
+        .replace('{%- auth0:widget -%}', () => markup)
       if (fault === 'stale' || (fault === 'propagating' && !pauses.length))
         return template.replace(/BoxLite [a-f0-9]{64}/, 'BoxLite ' + '0'.repeat(64))
       return template
     }
-    return '<!doctype html>' + head + widget
+    return '<!doctype html>' + head + markup
   }
   try {
     await page.route('**/*', async (route) => {
@@ -102,7 +114,7 @@ async function exercise(env: NodeJS.ProcessEnv, fault = '', error?: string) {
           },
         })
       }
-      if (origin === stackOrigin && ['/auth0/scout-774b20cf.png', '/auth0/manrope-8c2def02.woff2'].includes(pathname))
+      if (origin === stackOrigin && [widget.logo_url, font].includes(request.url()))
         return route.fulfill({
           headers: { 'access-control-allow-origin': issuer },
           body: readFileSync(join(import.meta.dirname, '../../../dashboard/public', pathname)),
@@ -110,7 +122,7 @@ async function exercise(env: NodeJS.ProcessEnv, fault = '', error?: string) {
         })
       return route.abort()
     })
-    const result = verifyHostedLogin(page, env, read, async (ms: number) => {
+    const result = verifyHostedLogin(page, env, theme, async (ms: number) => {
       pauses.push(ms)
     })
     if (error) await assert.rejects(result, { message: 'Hosted login failed at ' + error })
@@ -137,9 +149,10 @@ test('production checks both public prompts without credentials or submissions',
   assert.deepEqual((await exercise({ STAGE: 'prod' }, 'propagating')).posts, [])
   assert.deepEqual(await exercise({ ...dev, STAGE: 'prod' }, '', 'configuration'), { posts: [], sessions: 0 })
 })
-test('missing dev credentials and unexpected hosted colors fail before submission', async () => {
+test('missing dev credentials, unexpected colors and stale copy fail before submission', async () => {
   assert.deepEqual((await exercise({ STAGE: 'dev' }, '', 'configuration')).posts, [])
   assert.deepEqual((await exercise(dev, 'color', 'hosted sign-in')).posts, [])
+  assert.deepEqual((await exercise(dev, 'copy', 'hosted sign-in')).posts, [])
 })
 for (const fault of ['issuer', 'form']) {
   test('never sends a password to a different ' + fault, async () => {

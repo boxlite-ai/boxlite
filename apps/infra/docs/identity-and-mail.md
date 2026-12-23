@@ -467,36 +467,47 @@ and identity-provider verification/reset messages independently.
 An invitation email links to `<DASHBOARD_URL>/dashboard/user/invitations?id=<invitation>`, so set
 `DASHBOARD_URL` to the console's origin, not to a path under it.
 
-## Release branding
+## Independent branding updates
 
-Every full product release checks Auth0 before deploying the API. After the
-deployment serves the Console, the workflow updates the default theme, two
-Form styles and the [managed English prompts](../auth0/branding/prompts/en).
+The [Auth0 branding workflow](../../../.github/workflows/auth0-branding.yml)
+runs when branding inputs change on `main`. Select **Run workflow** on
+`main` to request the same checks and approvals manually.
 
-Production also wraps Auth0's widget in a [Liquid page](../auth0/branding/page.html)
-with a separate BoxLite header and a side panel on wide screens. The production
-theme hides the widget logo. Dev keeps Auth0's layout and the themed Scout
-logo without calling the template endpoint.
+After a successful main release the workflow checks for pending changes.
+Package publication, cloud E2E and API deployment proceed independently.
+If a new font or logo is missing, the branding check fails before requesting
+environment approval.
 
-The [screen inventory](../auth0/branding/README.md#screen-coverage) describes
-what inherits the theme and what needs separate setup.
+Publish the assets and dispatch again or wait for the next release.
+The retry compares the watched paths with the last main run whose production
+job succeeded. A failed deployment stays pending, and a manual run always checks both stages.
 
 ```text
-Release inputs → check stage configuration → deploy API → verify public assets
-  → save prior values → update differences → read back → browser check
-  → verify again → save verified values → record dev acceptance
+main change, retry or dispatch → check assets and production fixture
+  → approve dev → apply and verify a returning user
+  → approve production → apply and verify both public pages
 ```
 
-The deployment workflow supplies trusted code, Liquid markup and [tenant origins](../auth0/targets.json).
-It reads only the named data files from the resolved release commit. Both stages
-include the trusted template revision in the branding digest.
+Use the same commit for the workflow, theme, templates and
+[English prompts](../auth0/branding/prompts/en). A new job checks that the
+watched files still match main after approval. Only one branding run writes at a time.
 
-Tag publication alone, previews, standalone deployments and Runner-only changes leave Auth0 unchanged.
+Keep operators and provisioning jobs out of the same resources during a run.
+
+Production wraps Auth0's widget in a [Liquid page](../auth0/branding/page.html)
+with a separate BoxLite header and a side panel on wide screens. The production
+theme hides the widget logo. Dev keeps the native layout and themed Scout logo.
+
+A passing dev session proves the redirect and login flow. The production
+fixture exercises the template before approval, and the production browser
+checks its interaction with Auth0's actual markup after the update.
+See [screen coverage](../auth0/branding/README.md#screen-coverage) for separate surfaces.
 
 ### Set up each environment once
 
-Configure both GitHub Environments before releasing. Missing settings fail the
-job before API deployment. Each stage uses its own client and its own Forms.
+Configure each protected GitHub Environment with its own application, Forms,
+cloud identity and private storage access. Require approval and restrict
+deployment to `main`.
 
 1. In production, [enroll the page template](#enroll-the-production-page-template) first.
    Provision the default `boxlite-console` theme and tenant logo using
@@ -525,19 +536,19 @@ After the first Console build serves `/auth-error.html`, set the
 [Auth0 Custom Error Page URL](https://support.auth0.com/center/s/article/Default-error-page-does-not-support-localization)
 to that path on the matching dashboard origin. Check the page before switching.
 
-Later builds update it with the Console. This keeps tenant administration outside the release client.
+Later builds update it with the Console. This keeps tenant administration outside the branding client.
 
 ### Enroll the production page template
 
 Use New Universal Login with a verified custom domain and a plan that supports
 [page templates](https://auth0.com/docs/customize/login-pages/universal-login/customize-templates).
-Confirm the Console serves the reviewed branding assets. Pause releases and
+Confirm the Console serves the reviewed branding assets. Pause the branding workflow and
 other branding edits until you verify the page.
 
 Use an operator session with [`read:branding`](https://auth0.com/docs/api/management/v2/branding/get-universal-login),
 [`update:branding`](https://auth0.com/docs/api/management/v2/branding/put-universal-login)
 and [`delete:branding`](https://auth0.com/docs/api/management/v2/branding/delete-universal-login)
-for first-install recovery. Keep delete access out of the release client.
+for first-install recovery. Keep delete access out of the branding client.
 
 From a trusted checkout in `apps/infra`, save the original theme and template
 state in a private directory outside the checkout. Keep the theme unchanged
@@ -605,85 +616,76 @@ grep -q 'inexistent_templates_universal_login' "${snapshot:?}/page.err" &&
 
 Expect the original template-specific 404. Reopen the Console in a fresh
 private window and verify that sign-in and signup use the previous layout
-and working controls before resuming releases.
+and working controls before resuming branding updates.
 
-Releases require a final BoxLite comment containing the SHA-256 of the
-preceding markup. A missing page or mismatched stamp stops production preflight
-before deployment. Releases never create or delete a template.
+The workflow requires a final BoxLite comment containing the SHA-256 of
+the preceding markup. A missing page or mismatched stamp stops the production
+update before writes. Only the operator can create or delete a template.
 
 ### Promotion checks
 
-The browser opens a fresh Console session and checks the hosted sign-in and
-registration screens. In dev it follows the redirect back, checks the expected
-account and reloads to confirm the session.
+The browser opens a fresh Console session and checks hosted sign-in and
+registration. In dev it follows the redirect back, checks the expected
+account and reloads to confirm the session. Production requires the same
+commit that passed dev.
 
-Production checks the public page's version stamp. If Auth0 serves a previous
-template, the browser retries after 5, 15, 30 and 45 seconds before failing.
+The public production check sends no credentials. It checks the page stamp,
+BoxLite mark, widget, colors, font and button position. It verifies the form
+fits a 320 px phone and the illustration only appears on desktop.
 
-The browser checks the visible BoxLite
-mark and the widget's placement inside the template. It checks that the form
-fits a 320 px phone and the illustration only appears on desktop. The
-production check stops before entering credentials.
-
-The dev job emits a receipt after readback and archival. The production job checks
-the workflow run, deployment attempt, candidate ID and digest, tag and commit before
-and after approval. Preflight compares the SHA-256 of the ordered branding inputs to dev.
-
-The receipt travels through the direct job outputs of the trusted release workflow.
-An E2E waiver still requires a successful dev login. A partial release
-or a version missing the branding inputs cannot produce that proof.
+If Auth0 serves a previous template, the browser retries after 5, 15, 30
+and 45 seconds. An unexpected challenge, different page or stale version
+fails the check.
 
 ### Verify and recover
 
-For a read-only preview, use a trusted checkout at the deployed commit with the
-client credentials and Form IDs in the environment. From `apps/infra`, run
+For a read-only preview, use a clean checkout of the reviewed commit with
+the stage client credentials and Form IDs in the environment. From
+`apps/infra`, run
 
 ```bash
-STAGE=dev node --conditions=development --import tsx auth0/release-branding.ts --preview
+STAGE=dev node --conditions=development --import tsx auth0/sync-branding.ts --preview
 ```
 
-Use `STAGE=prod` to include the production page. The preview reads committed
-data at `HEAD` unless `RELEASE_SHA` is set.
-
-Expect `Would update` for each
-difference. The release merges owned text fields into the current English
-overrides because Auth0 replaces a whole prompt document on PUT.
+Use `STAGE=prod` to include the production page. Expect `Would update` for each
+difference. Run with `--assets` to check both stages without credentials.
 
 Each attempt creates private, write-once objects under
 `auth0-branding/<stage>/<run-id>-<attempt>/` in the GCP state bucket or AWS
-stage artifact bucket. Keep both the current and previous verified revisions.
+stage artifact bucket. Match the tenant, commit, run and attempt when
+investigating a failure.
 
-- `before.json` records the prior and intended theme, Form CSS, prompt text
-  and, in production, the complete stamped template.
-  It includes the tenant, resource paths, run, attempt, commit and input digest.
-- `verified.json` records the readback after the browser passes. A failed
-  verification leaves earlier verified objects in place.
+- `before.json` records prior and intended values for the theme, Form CSS,
+  English prompts and production template. It excludes Form graphs.
+- `verified.json` records the final readback after the browser passes.
 
-On failure the job attempts to undo its writes in reverse order. It skips values
-already restored and reports external changes or failed restores. Inspect those
-resources before retrying.
+The job checks each resource before writing and reads every write back.
+On failure it visits attempted writes in reverse order, including those
+whose responses were lost. It skips restored values and reverses only
+changes that still match the attempted update.
 
-Recovery rejects an archived page with an invalid
-stamp and preserves any live template that differs from the attempted update.
-Each template write requires an exact readback.
+The job reports conflicts and continues checking other resources, even if
+the default theme changed. A hard stop can interrupt recovery. Auth0 has
+no transaction across these resources.
 
-The API may already serve the new dashboard.
+1. Pause competing edits. Inspect the failed attempt's private snapshot and
+   compare live resources with both the prior and intended values.
+2. Resolve intervening edits with their owners. Check the public pages and
+   preview a clean checkout of the current approved revision.
+3. To finish the change, dispatch the workflow on `main`. For a planned rollback,
+   revert the branding inputs on `main` and verify the resulting workflow.
+   Never replay an older snapshot against a later update.
 
-If a runner stops mid-update, use the failed release checkout, matching stage
-credentials and the deployment identity. With its `GITHUB_RUN_ID`,
-`GITHUB_RUN_ATTEMPT` and `RELEASE_SHA` exported, run the same command with
-`--restore` and then `--preview`. This reads that attempt's prior values and
-checks each live value before writing.
-
-For a planned rollback, compare the previous `verified.json` with the current
-attempt's prior values. Resolve any drift before restoring. Check the
-[asset rollback steps](../auth0/branding/README.md#dashboard-rollback) before
-rolling back the dashboard image.
+Before rolling back the dashboard, [check its assets and error page](../auth0/branding/README.md#dashboard-rollback).
 
 ## Universal Login branding
 
-Use this separate manual procedure to provision the theme or update the
-tenant image and prompt copy. It leaves the Form styles and page template untouched.
+Use this command for initial provisioning and tenant image changes. Once
+dev or production has the `boxlite-console` theme, the command only manages
+the tenant image.
+
+Use the [protected workflow](#independent-branding-updates)
+for theme, Form, page and English prompt changes.
 
 Deploy the dashboard assets first, then preview the reviewed stage target:
 
@@ -692,19 +694,17 @@ npm run auth0:universal-login -- preview --stage dev
 npm run auth0:universal-login -- apply --stage dev
 ```
 
-The command verifies live stack identity, media types and public CORS before writes. Its target
-catalog is separate from the mstage declaration; update/review the intended tenant and origins before
-using it for a new stage. Each target names its `apiOrigin`, where the identity check reads
-`/api/config`: prod serves the API at `api.boxlite.ai`, not under its dashboard host, so the origin
-cannot be derived from `stackOrigin`.
+The command verifies live stack identity, media types and public CORS before writes.
+Review the target catalog separately from mstage before adding a new stage.
+The identity check reads `/api/config` from each target's `apiOrigin` because
+production serves its API at `api.boxlite.ai`.
 
-The command manages the theme, tenant image and prompt text. The
-[production template](../auth0/branding/README.md#production-page-layout)
+The [production template](../auth0/branding/README.md#production-page-layout)
 controls placement around the Auth0 widget. The [branding guide](../auth0/branding/README.md)
 records hashes, licenses and update steps.
 
-Prompt text lives in `auth0/branding/prompts/<language>/<prompt>.json`, one Auth0 prompt per file;
-keys starting with `_` are comments the command never sends.
+Prompt text lives in `auth0/branding/prompts/<language>/<prompt>.json`, one Auth0 prompt per file.
+Keys starting with `_` are comments the command never sends.
 
 Identifier First serves `login-id` and `signup-id`. Turning it off selects `login` and `signup`.
 Each pair shares a heading and uses a button label for its own action.
@@ -718,8 +718,9 @@ Login and signup prompts use account instructions without promising welcome cred
 The checked-in verification and password-reset emails likewise contain no credit offer.
 Billing owns credit grants.
 
-Full releases synchronize the managed English prompts. The manual command replaces the listed
-prompt documents in full, so review any other overrides before applying it.
+Auth0 replaces an entire prompt and language on PUT. Both paths merge
+the checked-in fields with the live document to preserve other overrides.
+Removing a field from the source stops managing it and leaves its live value in place.
 
 The copy renders on the stage's Auth0 domain (`auth.dev.boxlite.ai` for dev), not the dashboard
 origin, and only to a visitor without an Auth0 session. After `apply`, run `preview` again: it reads
