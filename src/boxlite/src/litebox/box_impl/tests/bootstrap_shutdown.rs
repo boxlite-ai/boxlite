@@ -154,7 +154,7 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
     ) -> Result<Response<boxlite_shared::GuestInitResponse>, Status> {
         Ok(Response::new(boxlite_shared::GuestInitResponse {
             result: Some(boxlite_shared::guest_init_response::Result::Success(
-                boxlite_shared::GuestInitSuccess {},
+                boxlite_shared::GuestInitSuccess::default(),
             )),
         }))
     }

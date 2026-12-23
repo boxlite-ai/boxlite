@@ -71,7 +71,10 @@ func TestOutboundPolicySharedContract(t *testing.T) {
 	}
 	for _, example := range fixture.Cases {
 		t.Run(example.ID, func(t *testing.T) {
-			tap := startNetwork(t, []string{"initial.example.org"})
+			cfg := dualConfig()
+			cfg.AllowNet = []string{"initial.example.org"}
+			tap := startNetworkWith(t, cfg)
+			confirmLink(t, tap, cfg.IPv6, http.StatusNoContent)
 			readPolicy := func() outboundPolicy {
 				t.Helper()
 				response := httptest.NewRecorder()

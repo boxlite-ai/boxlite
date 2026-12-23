@@ -72,6 +72,8 @@ pub(crate) mod cgroup;
 #[cfg(target_os = "linux")]
 pub(crate) mod credentials;
 #[cfg(target_os = "linux")]
+pub(crate) mod detached;
+#[cfg(target_os = "linux")]
 pub mod landlock;
 #[cfg(target_os = "linux")]
 pub mod seccomp;
@@ -699,6 +701,7 @@ pub struct Jailer<S: Sandbox> {
     pub(crate) layout: BoxFilesystemLayout,
     pub(crate) shim_cache_dir: Option<PathBuf>,
     pub(crate) staged_shim: StagedShim,
+    network_launch: Option<String>,
     /// FDs to preserve through pre_exec: each (source_fd, target_fd) is dup2'd
     /// before FD cleanup. Used for watchdog pipe inheritance across fork.
     pub(crate) preserved_fds: Vec<(std::os::fd::RawFd, i32)>,
@@ -905,6 +908,11 @@ impl<S: Sandbox> Jailer<S> {
 
         // Start with a bare command. Sandbox.apply() modifies it in-place.
         let mut cmd = Command::new(&effective_binary);
+        let key = crate::net::gvproxy::link::SHIM_LINK;
+        cmd.env_remove(key);
+        if let Some(launch) = &self.network_launch {
+            cmd.env(key, launch);
+        }
         cmd.args(args);
         Ok((ctx, cmd))
     }

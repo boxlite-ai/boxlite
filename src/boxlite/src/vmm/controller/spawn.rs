@@ -246,6 +246,7 @@ pub struct ShimSpawner<'a> {
     box_id: &'a str,
     options: &'a BoxOptions,
     nested_virtualization: bool,
+    network_launch: Option<String>,
     volume_access: Vec<PathAccess>,
     extra_ro_paths: Vec<PathBuf>,
 }
@@ -265,6 +266,7 @@ impl<'a> ShimSpawner<'a> {
             box_id,
             options,
             nested_virtualization: false,
+            network_launch: None,
             volume_access: Vec::new(),
             extra_ro_paths: Vec::new(),
         }
@@ -309,6 +311,11 @@ impl<'a> ShimSpawner<'a> {
     /// it is about to serialize, which is the authority on what the shim runs.
     pub fn with_nested_virtualization(mut self, enabled: bool) -> Self {
         self.nested_virtualization = enabled;
+        self
+    }
+
+    pub(crate) fn with_network_launch(mut self, launch: Option<String>) -> Self {
+        self.network_launch = launch;
         self
     }
 
@@ -381,6 +388,7 @@ impl<'a> ShimSpawner<'a> {
                 NetworkSpec::Enabled { .. }
             ))
             .with_detach(detach)
+            .with_network_launch(self.network_launch.clone())
             .with_staged_shim(self.staged_shim.clone());
 
         if let Some(dir) = &self.shim_cache_dir {
@@ -716,6 +724,11 @@ impl<'a> ShimSpawner<'a> {
         // Non-sensitive process marker used by recovery to validate shim PIDs
         // without putting the full InstanceSpec back into /proc/<pid>/cmdline.
         cmd.env("BOXLITE_BOX_ID", self.box_id);
+        let key = crate::net::gvproxy::link::SHIM_LINK;
+        cmd.env_remove(key);
+        if let Some(launch) = &self.network_launch {
+            cmd.env(key, launch);
+        }
 
         // Pass debugging environment variables to subprocess
         if let Ok(rust_log) = std::env::var("RUST_LOG") {
@@ -889,6 +902,46 @@ mod tests {
         // No CLI args — config is sent via stdin pipe
         // Just verify the spawner was created without error
         assert_eq!(spawner.box_id, "test-box");
+    }
+
+    #[test]
+    fn unmanaged_jailer_clears_inherited_network_launch() {
+        let layout = test_layout();
+        let options = BoxOptions::default();
+        let spawner = ShimSpawner::new(Path::new("/bin/true"), &layout, "test-box", &options);
+        let jailer = spawner.jailer_builder(false).build().unwrap();
+        let cmd = jailer.try_command(Path::new("/bin/true"), &[]).unwrap();
+        let key = crate::net::gvproxy::link::SHIM_LINK;
+        let args: Vec<_> = cmd.get_args().collect();
+        if args.iter().any(|arg| *arg == "--clearenv") {
+            assert!(!args.windows(2).any(|w| w[0] == "--setenv" && w[1] == key));
+        } else {
+            assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
+        }
+    }
+
+    #[test]
+    fn managed_network_reaches_jailer_command() {
+        let layout = test_layout();
+        let options = BoxOptions::default();
+        let key = crate::net::gvproxy::link::SHIM_LINK;
+        let spawner = ShimSpawner::new(Path::new("/bin/true"), &layout, "test-box", &options)
+            .with_network_launch(Some("managed-launch".into()));
+        let jailer = spawner.jailer_builder(false).build().unwrap();
+        let cmd = jailer.try_command(Path::new("/bin/true"), &[]).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        if let Some(i) = args.iter().position(|arg| *arg == "--clearenv") {
+            assert!(
+                args[i..]
+                    .windows(3)
+                    .any(|w| w[0] == "--setenv" && w[1] == key && w[2] == "managed-launch")
+            );
+        } else {
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == key && v == Some("managed-launch".as_ref()))
+            );
+        }
     }
 
     #[test]

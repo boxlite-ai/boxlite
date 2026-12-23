@@ -12,7 +12,7 @@ async fn recovered_shims_publish_exit_codes_with_and_without_a_box_handle() {
             .spawn()
             .unwrap();
         let pid = shim.id().unwrap();
-        write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+        record_test_shim(&layout, pid);
         let exit_file = layout.container_exit_file(config.container.id.as_str());
         first
             .box_manager
@@ -83,7 +83,7 @@ fn recover_detached() -> (
     let pid = child.id().unwrap();
     let config = test_box_config_in_layout(true, &first);
     let layout = first.layout.box_layout(config.id.as_str(), false).unwrap();
-    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    record_test_shim(&layout, pid);
     let exit = layout.container_exit_file(config.container.id.as_str());
     std::fs::create_dir_all(exit.parent().unwrap()).unwrap();
     boxlite_shared::layout::ExitRecord { exit_code: 7 }
@@ -251,7 +251,7 @@ async fn recovered_exit_does_not_wait_for_a_reused_pid() {
         .spawn()
         .unwrap();
     let pid = shim.id().unwrap();
-    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    record_test_shim(&layout, pid);
     runtime
         .box_manager
         .add_box(&config, &running_state(pid))
@@ -280,18 +280,26 @@ async fn recovered_exit_does_not_wait_for_a_reused_pid() {
     .await
     .unwrap();
     drop(shim);
-    // Redirect OS lookups while keeping the original database run and verified start time.
+    // Model PID reuse consistently: all stored identities refer to the same
+    // numeric PID with the old start time. Only the OS sees the newer process.
+    let reused = crate::util::PidRecord {
+        pid: replacement.id().unwrap(),
+        ..record
+    };
+    crate::util::PidFileWriter::at(&layout.pid_file_path())
+        .unwrap()
+        .write_shim(&crate::util::ShimPidRecord::with_runtime_port_control(
+            reused,
+        ))
+        .unwrap();
+    {
+        let mut state = bx.state.write();
+        state.pid = Some(reused.pid);
+        runtime.box_manager.save_box(&config.id, &state).unwrap();
+    }
     runtime
         .watchers
-        .arm(
-            &bx,
-            &bx.state.read(),
-            None,
-            Some(crate::util::PidRecord {
-                pid: replacement.id().unwrap(),
-                ..record
-            }),
-        )
+        .arm(&bx, &bx.state.read(), None, Some(reused))
         .unwrap();
     wait_until(|| !runtime.watchers.is_watching(&config.id)).await;
     let row = runtime.list_info().await.unwrap().pop().unwrap();

@@ -1,0 +1,2 @@
+# Unified diff context lines prefix unchanged Go tabs and blank lines with a space.
+gvisor-tap-vsock.patch whitespace=-space-before-tab,-blank-at-eof

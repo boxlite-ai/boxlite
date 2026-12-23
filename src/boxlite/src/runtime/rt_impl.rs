@@ -3735,6 +3735,31 @@ impl Drop for RuntimeImpl {
 // TESTS
 // ============================================================================
 
+/// Detached sandbox verification checks both mount points and the launch identity.
+#[cfg(test)]
+pub(crate) fn record_test_shim(layout: &BoxFilesystemLayout, pid: u32) {
+    std::fs::create_dir_all(layout.tmp_dir()).unwrap();
+    std::fs::create_dir_all(layout.logs_dir()).unwrap();
+    let start = crate::util::process_start_time(pid).unwrap();
+    crate::util::PidFileWriter::at(&layout.pid_file_path())
+        .unwrap()
+        .write_shim(&crate::util::ShimPidRecord::from_parts(pid, Some(start)))
+        .unwrap();
+}
+
+/// Leave the identity of a real, reaped child for stop after a failed attach.
+#[cfg(test)]
+pub(crate) fn record_exited_shim(layout: &BoxFilesystemLayout) -> u32 {
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    record_test_shim(layout, pid);
+    assert!(child.wait().unwrap().success());
+    pid
+}
+
 #[cfg(test)]
 mod tests {
     mod vm_cleanup;
