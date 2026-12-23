@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { DataSource, EntityManager } from 'typeorm'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../box/constants/box.constants'
 import { Box } from '../../box/entities/box.entity'
+import { Runner } from '../../box/entities/runner.entity'
 import { BoxLastActivity } from '../../box/entities/box-last-activity.entity'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxState } from '../../box/enums/box-state.enum'
@@ -63,6 +64,10 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
     const entity = new Box('test-region', `box-${randomUUID().slice(0, 8)}`)
     entity.organizationId = organizationId
     entity.osUser = 'fixture'
+    if (organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+      const runner = new Runner({ region: entity.region, name: randomUUID(), apiKey: randomUUID(), apiVersion: '2' })
+      entity.runnerId = (await dataSource.getRepository(Runner).save(runner)).id
+    }
     entity.labels = {}
     entity.createdAt = new Date(createdAt)
     return (await boxes.insert(entity)).id
@@ -100,7 +105,15 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
     dataSource = await new DataSource({
       ...connection,
       database: databaseName,
-      entities: [Organization, OrganizationInvitation, OrganizationRole, OrganizationUser, Box, BoxLastActivity],
+      entities: [
+        Organization,
+        OrganizationInvitation,
+        OrganizationRole,
+        OrganizationUser,
+        Box,
+        BoxLastActivity,
+        Runner,
+      ],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: true,

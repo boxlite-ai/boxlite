@@ -954,7 +954,12 @@ impl BoxImpl {
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> BoxliteResult<()> {
-        match self.with_operation(self.stop_inner(deadline)).await {
+        let result = async {
+            let op_guard = Arc::new(self.enter_operation().await?);
+            self.stop_inner_with_guard(deadline, Some(op_guard)).await
+        }
+        .await;
+        match result {
             Err(BoxliteError::NotFound(_))
                 if (self.auto_removed.load(Ordering::Acquire)
                     || (self.shutdown_token.is_cancelled()
@@ -967,7 +972,37 @@ impl BoxImpl {
         }
     }
 
+    #[cfg(test)]
     async fn stop_inner(&self, deadline: Option<tokio::time::Instant>) -> BoxliteResult<()> {
+        self.stop_inner_with_guard(deadline, None).await
+    }
+
+    async fn stop_inner_with_guard(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        op_guard: Option<Arc<crate::lock::OwnedLockGuard>>,
+    ) -> BoxliteResult<()> {
+        /// Keeps box and runtime locks plus the pending-rollback count held
+        /// until a detached stop worker returns from `stop_with_timeout`.
+        ///
+        /// Field drop order is significant:
+        /// 1. Release the per-box lifecycle lock first.
+        /// 2. Release the runtime home lock second.
+        /// 3. Decrement the pending-rollback count last so
+        ///    `drain_pending_rollbacks()` only returns after both locks are
+        ///    released (matching `CleanupPayload`).
+        struct StopWorkerGuard {
+            _op_guard: Option<Arc<crate::lock::OwnedLockGuard>>,
+            _runtime_lock: Arc<crate::runtime::lock::RuntimeLock>,
+            _pending_rollback: crate::runtime::rt_impl::PendingRollbackGuard,
+        }
+
+        let make_stop_guard = || StopWorkerGuard {
+            _op_guard: op_guard.as_ref().map(Arc::clone),
+            _runtime_lock: Arc::clone(&self.runtime._runtime_lock),
+            _pending_rollback: self.runtime.begin_rollback(),
+        };
+
         let t0 = Instant::now();
 
         let (status, state_pid, run) = {
@@ -1093,9 +1128,13 @@ impl BoxImpl {
                 // process signals nothing and keeps the original exit record.
                 let remaining = remaining.map(|left| left.saturating_sub(started.elapsed()));
                 if flushed {
-                    live.vm.stop_after_guest(remaining).await?;
+                    live.vm
+                        .stop_after_guest_with_guard(remaining, make_stop_guard())
+                        .await?;
                 } else {
-                    live.vm.stop_by_signal(remaining).await?;
+                    live.vm
+                        .stop_by_signal_with_guard(remaining, make_stop_guard())
+                        .await?;
                 }
                 stopped_by_handler = true;
             }
@@ -1108,7 +1147,8 @@ impl BoxImpl {
                 engine: self.config.engine_kind,
                 process,
             });
-            vm.stop_by_signal(remaining).await?;
+            vm.stop_by_signal_with_guard(remaining, make_stop_guard())
+                .await?;
             match crate::util::PidFileReader::at(self.layout.pid_file_path())
                 .inspect_for_pid(state_pid)
             {
@@ -1122,10 +1162,24 @@ impl BoxImpl {
                 }
             }
             stopped_by_handler = true;
-        } else if status == BoxStatus::Paused {
+        } else if status == BoxStatus::Paused
+            && !(cfg!(target_os = "linux") && self.config.options.advanced.security.jailer_enabled)
+        {
             // Reap any surviving detached sandbox process tree by box ID
             // without signalling a potentially reused bare PID.
             crate::jailer::reap_box(self.id());
+        }
+        // Always drain and verify the cgroup process tree before committing
+        // `Stopped` for a paused jailed Linux box, including after stopping a
+        // verified `non_running_shim` PID.
+        if status == BoxStatus::Paused
+            && cfg!(target_os = "linux")
+            && self.config.options.advanced.security.jailer_enabled
+        {
+            let timeout = deadline
+                .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(Duration::from_secs(5));
+            crate::jailer::reap_box_and_verify_empty_if_available(self.id(), timeout).await?;
         }
         // If the shim is gone (attach found nothing to attach to, or a
         // non-Running shim is provably exited / PID-reused), fall through to
@@ -2082,6 +2136,62 @@ pub(crate) struct CapturedFullCheckpoint {
     pub(crate) outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
 }
 
+/// Reject full checkpoint export when active hot mounts are present.
+/// Engines without hot-mount support (`VmmError::Unsupported`) are allowed;
+/// all other errors fail closed.
+pub(super) fn ensure_no_active_mounts(
+    result: crate::vmm::VmmResult<Vec<crate::vmm::ControlMount>>,
+) -> BoxliteResult<()> {
+    match result {
+        Ok(mounts) if mounts.is_empty() => Ok(()),
+        Ok(mounts) => Err(BoxliteError::Unsupported(format!(
+            "full memory checkpoint export is not supported while {} active hot mount(s) are \
+             attached; unmount them before exporting",
+            mounts.len()
+        ))),
+        Err(crate::vmm::VmmError::Unsupported(_)) => Ok(()),
+        Err(err) => Err(BoxliteError::from(err)),
+    }
+}
+
+fn fence_box_paused(
+    box_id: &BoxID,
+    state: &RwLock<BoxState>,
+    runtime: &crate::runtime::rt_impl::RuntimeImpl,
+) -> bool {
+    let mut guard = state.write();
+    let mut snapshot = guard.clone();
+    snapshot.force_status(BoxStatus::Paused);
+    if let Err(error) = runtime.box_manager.save_box(box_id, &snapshot) {
+        tracing::error!(
+            box_id = %box_id,
+            %error,
+            "failed to persist paused fence after checkpoint resume failure; keeping previous in-memory state"
+        );
+        return false;
+    }
+    *guard = snapshot;
+    true
+}
+
+fn paused_fence_error(error: BoxliteError, box_id: &BoxID, fence_persisted: bool) -> BoxliteError {
+    let note = if fence_persisted {
+        format!(
+            "box {box_id} remains fenced as paused because VM resume failed; call stop() to clean up"
+        )
+    } else {
+        format!(
+            "VM resume failed and persisting paused state for box {box_id} also failed; call stop() to clean up"
+        )
+    };
+    match error {
+        BoxliteError::Engine(msg) => BoxliteError::Engine(format!("{msg}; {note}")),
+        BoxliteError::InvalidState(msg) => BoxliteError::InvalidState(format!("{msg}; {note}")),
+        BoxliteError::Stopped(msg) => BoxliteError::Stopped(format!("{msg}; {note}")),
+        other => BoxliteError::InvalidState(format!("{other}; {note}")),
+    }
+}
+
 impl BoxImpl {
     /// Capture a full (disk + state + memory) checkpoint of this running box
     /// into an isolated runtime staging directory.
@@ -2163,6 +2273,7 @@ impl BoxImpl {
             BoxliteError::Unsupported("checkpoint disk generation unavailable".into())
         })?;
         self.ensure_container_started(live).await?;
+        ensure_no_active_mounts(live.vm.list_mounts().await)?;
         let options = self.options_for_copy().await?;
         let container_id = self.config.container.id.as_str().to_owned();
         let engine = self.config.engine_kind.as_checkpoint_engine_id();
@@ -2170,6 +2281,8 @@ impl BoxImpl {
         let vm = live.vm.clone();
         let runtime = self.runtime.clone();
         let layout = self.layout.clone();
+        let box_id = self.id().clone();
+        let state = Arc::clone(&self.state);
         let cancel = self.shutdown_token.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
 
@@ -2182,14 +2295,32 @@ impl BoxImpl {
             let staging_dir = tempfile::Builder::new()
                 .prefix("export-ckpt-")
                 .tempdir_in(runtime.layout.temp_dir())?;
+            let resume_failed = AtomicBool::new(false);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                disks.capture(&layout, pid, staging_dir.path(), &cancel)
+                disks.capture(&layout, pid, staging_dir.path(), &cancel, &resume_failed)
             }));
+
+            let vm_left_paused = resume_failed.load(Ordering::Acquire);
+            let fence_persisted = if vm_left_paused {
+                fence_box_paused(&box_id, &state, &runtime)
+            } else {
+                false
+            };
 
             // Pause/resume can reset host vsock connections.
             // Reset the cached H2 channel so subsequent RPCs on this handle reconnect.
             tokio::runtime::Handle::current().block_on(guest.reset());
-            result.map_err(|_| BoxliteError::Engine("checkpoint worker panicked".into()))??;
+            let result = match result {
+                Ok(inner) => inner,
+                Err(_) => Err(BoxliteError::Engine("checkpoint worker panicked".into())),
+            };
+            if vm_left_paused {
+                let error = result.err().unwrap_or_else(|| {
+                    BoxliteError::Engine("VM resume failed after checkpoint capture".into())
+                });
+                return Err(paused_fence_error(error, &box_id, fence_persisted));
+            }
+            result?;
 
             let disk_path = staging_dir.path().join(disk_filenames::CONTAINER_DISK);
             let state_path = staging_dir.path().join(STATE_FILENAME);
@@ -3882,6 +4013,57 @@ mod tests {
         );
 
         drop((litebox, child));
+    }
+
+    fn with_save_box_failure<T>(bx: &BoxImpl, f: impl FnOnce() -> T) -> T {
+        let conn =
+            rusqlite::Connection::open(bx.runtime.layout.db_dir().join("boxlite.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_box_state_update BEFORE UPDATE ON box_state \
+             BEGIN SELECT RAISE(ABORT, 'injected save failure'); END;",
+        )
+        .unwrap();
+        let result = f();
+        conn.execute_batch("DROP TRIGGER fail_box_state_update;")
+            .unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn fence_box_paused_does_not_mutate_memory_when_db_save_fails() {
+        let gate = Arc::new(StartGate::default());
+        let fixture = running_box_for_start_test(gate).await;
+        let bx = &fixture.box_impl;
+        let before = bx.state.read().clone();
+        let db_before = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+
+        let fence_persisted =
+            with_save_box_failure(bx, || fence_box_paused(bx.id(), &bx.state, &bx.runtime));
+        assert!(!fence_persisted);
+
+        let after = bx.state.read().clone();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.pid, before.pid);
+        assert_eq!(after.started_at, before.started_at);
+        let db_after = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+        assert_eq!(db_after.status, db_before.status);
+        assert_eq!(db_after.pid, db_before.pid);
+        assert_eq!(db_after.started_at, db_before.started_at);
+
+        let unpersisted_err = paused_fence_error(
+            BoxliteError::Engine("resume failed".into()),
+            bx.id(),
+            fence_persisted,
+        );
+        let unpersisted_msg = unpersisted_err.to_string();
+        assert!(!unpersisted_msg.contains("remains fenced as paused"));
+        assert!(unpersisted_msg.contains("persisting paused state"));
+        assert!(unpersisted_msg.contains("also failed"));
+
+        let persisted_err =
+            paused_fence_error(BoxliteError::Engine("resume failed".into()), bx.id(), true);
+        let persisted_msg = persisted_err.to_string();
+        assert!(persisted_msg.contains("remains fenced as paused"));
     }
 }
 

@@ -95,7 +95,7 @@ func (s *SchemeArchiveStore) Remove(ctx context.Context, arcPath string) error {
 	return store.Remove(ctx, arcPath)
 }
 
-// S3ArchiveStore keeps migration archives as objects in a single S3 bucket.
+// S3ArchiveStore stores archives using the configured S3 transport.
 type S3ArchiveStore struct {
 	client *minio.Client
 	bucket string
@@ -114,7 +114,7 @@ type S3ArchiveStoreConfig struct {
 
 func NewS3ArchiveStore(cfg S3ArchiveStoreConfig) (*S3ArchiveStore, error) {
 	if cfg.Bucket == "" {
-		return nil, fmt.Errorf("migration archive bucket is required (AWS_DEFAULT_BUCKET)")
+		return nil, fmt.Errorf("S3 archive bucket is required (AWS_DEFAULT_BUCKET)")
 	}
 
 	endpoint, secure, err := s3Endpoint(cfg.EndpointUrl, cfg.Region)
@@ -195,11 +195,7 @@ func (s *S3ArchiveStore) Remove(ctx context.Context, arcPath string) error {
 	return nil
 }
 
-// resolveArcPath splits the control plane's arcPath into the bucket and key to
-// act on. A bare key goes to the bucket this runner is configured with; an
-// s3://<bucket>/<key> URI lets the control plane name a bucket the runner does
-// not have configured, which is what lets one migration span two runners whose
-// own buckets differ.
+// A bare key uses the configured bucket. An explicit S3 URI supplies its own.
 func (s *S3ArchiveStore) resolveArcPath(arcPath string) (string, string, error) {
 	if arcPath == "" {
 		return "", "", fmt.Errorf("arcPath must not be empty")

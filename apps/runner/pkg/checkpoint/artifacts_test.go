@@ -113,6 +113,104 @@ func (*transferStore) Download(context.Context, string, string) error {
 }
 func (*transferStore) Remove(context.Context, string) error { return errors.New("remove not expected") }
 
+type migrationStore struct {
+	transferStore
+	removed []string
+}
+
+func (s *migrationStore) Remove(_ context.Context, key string) error {
+	s.removed = append(s.removed, key)
+	delete(s.uploaded, key)
+	return nil
+}
+
+func TestMigrationRetirementRetriesLocalCleanupBehindFence(t *testing.T) {
+	ctx := t.Context()
+	artifacts := Artifacts{Root: t.TempDir()}
+	store := &migrationStore{}
+	ref := reference()
+	record := mustExport(t, artifacts, ref, captureBytes(t.Name()))
+	if _, err := artifacts.Upload(ctx, record, store); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(artifacts.Root, ref.CheckpointID, ref.ExportJobID)
+	archive := filepath.Join(dir, "archive.boxlite")
+	if err := os.Remove(archive); err != nil {
+		t.Fatal(err)
+	}
+	// A nonempty directory blocks unlink even when tests run as root.
+	child := filepath.Join(archive, "busy")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifacts.RetireMigration(ctx, ref, store, false); err == nil {
+		t.Fatal("reported successful retirement with the local archive still present")
+	}
+	if _, ok := store.uploaded[ref.ArcPath]; ok {
+		t.Error("remote archive was not retired")
+	}
+	if _, err := artifacts.Export(ctx, ref, noCapture(t)); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("failed cleanup permitted another export: %v", err)
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifacts.RetireMigration(ctx, ref, store, false); err != nil {
+		t.Fatalf("cleanup retry: %v", err)
+	}
+	if _, err := os.Lstat(archive); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("archive survived retirement: %v", err)
+	}
+}
+
+func TestMigrationRetirementFencesUploadsAndCleansInterruptedCapture(t *testing.T) {
+	ctx := t.Context()
+	artifacts := Artifacts{Root: filepath.Join(t.TempDir(), "runner[blue")}
+	store := &migrationStore{}
+	ref := reference()
+	if _, err := artifacts.RetireMigration(ctx, Reference{}, store, false); err == nil {
+		t.Fatal("accepted a missing capture identity")
+	}
+	if _, err := artifacts.RetireMigration(ctx, ref, store, true); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("discard without a receipt: %v", err)
+	}
+	record := mustExport(t, artifacts, ref, captureBytes(t.Name()))
+	if _, err := artifacts.RetireMigration(ctx, ref, store, true); err == nil || len(store.removed) != 0 {
+		t.Fatalf("discard accepted a capture without a native identity: %v, %v", store.removed, err)
+	}
+	if _, err := artifacts.Upload(ctx, record, store); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(artifacts.Root, ref.CheckpointID, ref.ExportJobID)
+	stage := filepath.Join(dir, ".export-interrupted")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "retired"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifacts.RetireMigration(ctx, ref, store, false); err == nil || len(store.removed) != 0 {
+		t.Fatalf("remote cleanup preceded a durable fence: %v, %v", store.removed, err)
+	}
+	if err := os.Remove(filepath.Join(dir, "retired")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifacts.RetireMigration(ctx, ref, store, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{stage, filepath.Join(dir, "archive.boxlite")} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("local capture survived rollback: %s, %v", path, err)
+		}
+	}
+	if _, err := artifacts.Upload(ctx, record, store); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("delayed upload: %v", err)
+	}
+	if len(store.uploaded) != 0 || len(store.removed) != 1 || store.removed[0] != ref.ArcPath {
+		t.Fatalf("unexpected remote cleanup: %v, %v", store.removed, store.uploaded)
+	}
+}
+
 func TestCheckpointArtifactReplayDoesNotReadTheSource(t *testing.T) {
 	artifacts := Artifacts{Root: t.TempDir()}
 	ref := reference()

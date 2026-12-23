@@ -592,6 +592,160 @@ test('API updates require a consistent installed Runner across all fleet zones',
   }
 })
 
+function checkpointOutputs(resources: Checkpoint, name: string) {
+  const { outputs } = resourceNamed(resources, name)
+  assert.ok(outputs, `Missing checkpoint outputs for ${name}`)
+  return outputs
+}
+
+function apiPromotion() {
+  const runner = { ...runnerPins, tag: 'v1.2.3', sha: 'a'.repeat(40) }
+  const pins = { tag: 'v1.2.4', sha: 'b'.repeat(40), images: allImages, runner }
+  const stageEnvironment = { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'test', BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins) }
+  const installed = resolveRunnerBinary({ environment: { ...stageEnvironment, VERSION: runner.tag }, configRoot: config.root })
+  const a = region + '-a', b = region + '-b'
+  const runnerZones = new Map([['Runner', a], ['Runner-runner-2', b]])
+  const resources = runnerState(2, false, { installed, runnerZones })
+  const hosts = resources.filter(r => r.type.endsWith('/instance:Instance')).map(({ inputs, outputs }, index) => {
+    assert.ok(outputs?.name && inputs?.zone && inputs.labels, 'Expected a named Runner with a zone and labels')
+    const id = String(100 + index)
+    outputs.instanceId = id
+    return { id, name: outputs.name, labels: { ...inputs.labels }, zone: inputs.zone, status: 'RUNNING' }
+  })
+  const assignments = resources.filter(r => r.type.endsWith('/osPolicyAssignment:OsPolicyAssignment')).map(({ inputs, outputs }) => {
+    assert.ok(outputs?.name && outputs.revisionId && inputs?.instanceFilter, 'Expected a scoped Runner policy revision')
+    return { ...structuredClone(inputs), name: outputs.name, revisionId: outputs.revisionId }
+  })
+  const [canary, peer] = hosts
+  const [canaryPolicy, fleetPolicy] = assignments
+  assert.ok(canary && peer && canaryPolicy && fleetPolicy, 'Expected two Runner hosts and two policies')
+  const events: string[] = []
+  const logs: string[] = []
+  const state = { resources, hosts, assignments, events, logs, pins, afterConfig() {}, afterFleetReport() {},
+    canaryTime: Date.now(), canaryState: 'COMPLIANT' }
+  const runGcloud = (command: string, args: string[]) => {
+    assert.equal(command, 'gcloud')
+    const ok = (value: unknown) => ({ ok: true, status: 0, stderr: '', stdout: typeof value === 'string' ? value : JSON.stringify(value) })
+    if (args[1] === 'instances') return ok(hosts)
+    if (args[1] === 'regions') return ok({ zones: [a, b] })
+    const zone = args.find(arg => arg.startsWith('--location='))?.slice('--location='.length)
+    assert.ok(zone, 'Missing policy location')
+    const local = assignments.filter(policy => policy.location === zone)
+    if (args[3] === 'list') return ok(local.map(({ name }) => ({ name })))
+    const policy = local.find(p => p.name === args[4])
+    assert.ok(policy, `Missing policy ${args[4]} in ${zone}`)
+    if (args[2] === 'os-policy-assignments') return ok(args.includes('--format=json') ? policy : policy.revisionId)
+    assert.equal(args[2], 'os-policy-assignment-reports')
+    const isCanary = zone === a
+    if (!isCanary) state.afterFleetReport()
+    return ok({ osPolicyAssignment: '/' + policy.name + '@' + policy.revisionId,
+      updateTime: new Date(isCanary ? state.canaryTime : Date.now()).toISOString(),
+      osPolicyCompliances: [{ osPolicyId: 'runner-enrolled-binary', complianceState: isCanary ? state.canaryState : 'COMPLIANT' }] })
+  }
+  const deploy = () => pulumiDeploy({
+    components: 'api', intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
+    stageEnvironment: { ...stageEnvironment, BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins) },
+    log: line => logs.push(line), runGcloud,
+    lookupPolicyRevision: (name, location) => assignments.find(p => p.name === name && p.location === location)?.revisionId ?? '',
+    waitForCompliance: request => {
+      assert.deepEqual(request.release, { tag: runner.tag, pins: { ...runnerPins, sha: runner.sha } })
+      assert.equal(request.targets.length, 1)
+      const result = waitForPolicyCompliance({ ...request, run: runGcloud, sleep() {}, deadlineSeconds: 30 })
+      events.push('verified')
+      return result
+    },
+    programWith: ({ installedRunner }) => async () => {
+      events.push('apply')
+      assert.deepEqual(installedRunner, { kind: 'release', version: '1.2.3' })
+      return {}
+    },
+    createStackWith: async ({ program }) => ({
+      exportStack: async () => ({ deployment: { resources: [...apiState(), ...state.resources] } }),
+      info: async () => undefined,
+      setAllConfig: async () => { events.push('config'); state.afterConfig() },
+      up: program, preview: program, destroy: program, refresh: program,
+    }),
+  })
+  return { state, deploy, canary, peer, canaryPolicy, fleetPolicy }
+}
+
+test('scoped API promotion verifies the released fleet before Pulumi writes', async () => {
+  const { state, deploy } = apiPromotion()
+  state.pins.runner.tag = 'v1.2.4'
+  await assert.rejects(deploy(), /Invalid release candidate pins/)
+  state.pins.runner.tag = 'v1.2.3'
+  assert.equal(await deploy(), 0, state.logs.join('\n'))
+  assert.deepEqual(state.events, ['verified', 'verified', 'config', 'apply'])
+})
+
+test('promotion reconciles live GCE hosts and assignments with the checkpoint before configuration', async t => {
+  for (const change of ['extra host', 'missing host', 'new instance', 'wrong label', 'wrong zone', 'missing policy', 'orphan policy', 'filter', 'live revision']) {
+    await t.test(change, async () => {
+      const { state, deploy, canary, peer, canaryPolicy, fleetPolicy } = apiPromotion()
+      const { hosts, assignments, events } = state
+      switch (change) {
+        case 'extra host': hosts.push({ ...canary, name: canary.name + '-extra' }); break
+        case 'missing host': hosts.pop(); break
+        case 'new instance': canary.id = '999'; break
+        case 'wrong label': canary.labels['boxlite-runner'] = 'other'; break
+        case 'wrong zone': peer.zone = canary.zone; break
+        case 'missing policy': assignments.pop(); break
+        case 'orphan policy': assignments.push({ ...fleetPolicy, location: canary.zone }); break
+        case 'filter': canaryPolicy.instanceFilter = { ...canaryPolicy.instanceFilter, all: true }; break
+        case 'live revision': canaryPolicy.revisionId = 'outside'; break
+      }
+      await assert.rejects(deploy(), /fleet|assignments?|revision|policy|digests/i)
+      assert.deepEqual(events, [])
+    })
+  }
+})
+
+test('the last batch cannot mask a changed canary report', async t => {
+  for (const change of ['stale', 'noncompliant']) await t.test(change, async () => {
+    const { state, deploy } = apiPromotion()
+    state.afterFleetReport = () => {
+      if (change === 'stale') state.canaryTime -= 91 * 60_000
+      else state.canaryState = 'NON_COMPLIANT'
+    }
+    await assert.rejects(deploy(), /compliant|stale|expired/i)
+    assert.ok(!state.events.includes('config'))
+  })
+})
+
+test('the API program checks the same release, hosts and policy revisions again', async t => {
+  for (const change of ['different release', 'changed checkpoint and live revision', 'live revision', 'extra host', 'replaced host', 'new zone']) {
+    await t.test(change, async () => {
+      const { state, deploy, canary, peer, canaryPolicy, fleetPolicy } = apiPromotion()
+      state.afterConfig = () => {
+        const { hosts, resources } = state
+        if (change === 'different release') {
+          for (const policy of resources.filter(r => r.name.startsWith('RunnerBinary'))) {
+            assert.ok(policy.inputs)
+            policy.inputs.description = 'BoxLite runner binary 1.2.4'
+          }
+        } else if (change === 'extra host') hosts.push({ ...canary, name: canary.name + '-extra' })
+        else if (change === 'replaced host') {
+          canary.id = '999'
+          checkpointOutputs(resources, 'Runner').instanceId = canary.id
+        } else if (change === 'new zone') {
+          const next = canary.zone
+          peer.zone = next
+          fleetPolicy.location = next
+          state.resources = runnerState(2, false, { runnerZones: new Map([['Runner', next], ['Runner-runner-2', next]]) })
+          checkpointOutputs(state.resources, 'Runner').instanceId = canary.id
+          checkpointOutputs(state.resources, 'Runner-runner-2').instanceId = peer.id
+        } else {
+          canaryPolicy.revisionId = 'changed'
+          if (change !== 'live revision') checkpointOutputs(resources, 'RunnerBinary').revisionId = 'changed'
+        }
+      }
+      assert.equal(await deploy(), 1, state.logs.join('\n'))
+      assert.deepEqual(state.events, ['verified', 'verified', 'config'])
+      assert.match(state.logs.join('\n'), /revision|fleet|changed|Invalid release candidate pins/i)
+    })
+  }
+})
+
 test('AWS adapter refuses a scoped request before identity resolution or SST spawn', async () => {
   const target = awsTarget({
     config,

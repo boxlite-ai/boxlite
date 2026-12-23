@@ -82,6 +82,10 @@ PRODUCT RELEASE (version PR merged)     start-product-release → tag merged com
                                                                               ├─▶ crates.io
                                                                               └─▶ verify public C SDK downloads → Go tag
 
+PUBLISH API (dispatch from main)         mbuild-release → publish service images to GHCR → dev approval
+                                        → mdeploy-all checks production Runner and clients → deploy pair to dev → cloud E2E pass or approved waiver
+                                        → prod approval → recheck production Runner → deploy API to prod
+
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
                                         repair ──▶ Release files (recover missing files from manifest) ──▶ package registry or Go module tag
                                         build-only ──▶ artifacts from the selected source
@@ -124,10 +128,11 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `deploy-infra.yml` | dispatch | — | Builds and deploys one commit to a stage. Retained legacy AWS path |
 | `deploy-release.yml` | dispatch | — | Deploys already-published artifacts for one `X.Y.Z`. Compiles nothing. Retained legacy AWS path |
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
+| [`auth0-branding.yml`](auth0-branding.yml) | main branding changes, dispatch, published main release | — | [Compares production Auth0 with main](../../apps/infra/docs/identity-and-mail.md#independent-branding-updates). Only changes need a dev browser preview and production approval. |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
 | `start-product-release.yml` | merged PR to main | — | Tags the verified merge commit, creates the GitHub draft, notifies #release and dispatches publication. |
-| `mbuild-release.yml` | dispatch | — | Owns product builds, GHCR publication, dev acceptance, draft attachment, package publication and approved prod deployment. Also dispatches individual component builds and publications. |
+| `mbuild-release.yml` | dispatch | — | Owns full release and component publication. [`publish-api`](../../apps/infra/docs/release.md#publish-api) tests service images against the production Runner release before a scoped production deployment. |
 | `e2e-local.yml` | push, `pull_request_target`, dispatch | — | VM-based tests on a self-hosted GCP VM runner. Needs `/dev/kvm`; PRs need the `e2e-local` label |
 | `build-box-images.yml` | PR, push, dispatch | — | Builds changed flavors for both arches; shared inputs and manual runs build every flavor |
 | `release-box-images.yml` | `apps/box-images/v*` tag, dispatch | — | Publishes the curated box image flavors to GHCR |
@@ -455,9 +460,9 @@ Each Node/platform smoke job downloads that build's `dist` and imports it beside
 After the matrix passes, the packaging job collects the staged npm tarballs for release.
 
 Linux x64 runs each full Go suite once with the default device permissions. It defers the named native metadata, configured-box SSH usage and runner SIGTERM tests to a KVM step.
-That step also runs the Runner checkpoint ownership and native disk transfer tests with `boxlite_integration`.
+That step also runs the Runner checkpoint ownership, cross-Runner disk transfer, Agent mount and rollback tests with `boxlite_integration`.
 It reuses the Go build, adds its results to the SDK and runner coverage profiles, and restores the original device permissions.
-The native SDK job enables `boxlite_runner` for `make coverage:go:checkpoint` so the same restore tests measure the Go bridge and the Rust implementation.
+The native SDK job enables `boxlite_runner` for `make coverage:go:checkpoint` so the restore and mount tests measure the Go bridge and the Rust implementation.
 The SSH usage drain must return an empty batch without starting the box.
 Go vet and golangci-lint then reuse its native SDK build.
 Go module-download caches hash the repository's nested `go.mod` and `go.sum` files;
@@ -674,6 +679,9 @@ review their independent `stage`/`source_stage` choices and capability checks as
 
 The current [deployment runbook](../../apps/infra/docs/deployment.md) owns setup and apply instructions.
 The release callback reads `BACKOFFICE_ADMIN_API_URL` from the deployment GitHub Environment. See [release environment preparation](../../apps/infra/docs/release.md#prepare-the-environment-for-preview-or-apply) for its format and failure policy.
+
+For [publish-api](../../apps/infra/docs/release.md#publish-api), set `PROD_BACKOFFICE_ADMIN_API_URL` only on the dev Environment.
+Each approved job checks the production Runner using dev's dedicated variable or prod's own `BACKOFFICE_ADMIN_API_URL`.
 Stage declarations travel through `BOXLITE_MSTAGE_BOXLITE_APP_CONFIG` on the matching GitHub Environment;
 [setup-infra](../actions/setup-infra/action.yml) restores the ignored `.mstage.config.json` for each job.
 

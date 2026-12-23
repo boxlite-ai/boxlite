@@ -122,6 +122,7 @@ help:
 	@echo "    make test:apps:infra:auth0  - Typecheck infra and test Auth0 configuration and login policies locally"
 	@echo "    make test:apps:infra-local  - Test local-stack startup without VMs"
 	@echo "    make test:apps:dashboard    - Run Dashboard tests (FILTER=<pattern>)"
+	@echo "    make test:apps:dashboard:auth0 - Check Auth0 Forms and sign-in flows in a local browser"
 	@echo "    make test:apps:dashboard:quality - Run browser, accessibility and Lighthouse checks"
 
 	@echo "    make test:apps:ci-listener  - Run shared CI state contracts (optional local PostgreSQL)"

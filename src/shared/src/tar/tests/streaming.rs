@@ -172,7 +172,7 @@ fn cancelled_unpack_skips_buffered_directories() {
         io::Cursor::new(bytes),
         &dest,
         &default_unpack(true),
-        None,
+        Host(&dest),
         &move |path| {
             if path == Path::new("dir_b") {
                 cancel_on_last.store(true, Ordering::Release);

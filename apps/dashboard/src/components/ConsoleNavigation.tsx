@@ -33,6 +33,7 @@ import { OrganizationSwitcher } from './OrganizationExperience'
 import { useMatchMedia } from '@/hooks/useMatchMedia'
 import { readSidebarExpanded, saveSidebarExpanded } from '@/lib/sidebar'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { useWebhookAccess } from '@/hooks/useWebhookAccess'
 import { accountSwitchPath } from '@/lib/auth-session'
 import { cn } from '@/lib/utils'
 import {
@@ -109,6 +110,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
   const [switchAccountOpen, setSwitchAccountOpen] = useState(false)
 
   const { selectedOrganization, authenticatedUserHasPermission } = useSelectedOrganization()
+  const { organizationId: webhookOrganization } = useWebhookAccess()
   const canReadAuditLogs = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS)
 
   const accountName = user?.profile.name?.trim() || user?.profile.email?.trim() || ''
@@ -126,10 +128,9 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
     { label: 'Domains', path: RoutePath.DOMAINS, icon: 'domain' },
     { label: 'Secrets', path: RoutePath.SECRETS, icon: 'secret' },
   ]
-  const management: Destination[] = [
-    { label: 'API Keys', path: RoutePath.KEYS, icon: 'key' },
-    { label: 'Billing', path: RoutePath.BILLING, icon: 'billing' },
-  ]
+  const management: Destination[] = [{ label: 'API Keys', path: RoutePath.KEYS, icon: 'key' }]
+  if (webhookOrganization) management.push({ label: 'Webhooks', path: RoutePath.WEBHOOKS, icon: 'webhook' })
+  management.push({ label: 'Billing', path: RoutePath.BILLING, icon: 'billing' })
   if (selectedOrganization) management.push({ label: 'Organization', path: RoutePath.SETTINGS, icon: 'organization' })
   if (canReadAuditLogs) management.push({ label: 'Audit', path: RoutePath.AUDIT, icon: 'audit' })
   const groups: { label: string; items: Destination[] }[] = [

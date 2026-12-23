@@ -203,3 +203,9 @@ async def test_sdk_execution_inventory_and_recovered_handles(box):
         await second.stdin().send_input(b"go\n")
         assert (await second.wait()).exit_code == 0
         assert ids.isdisjoint(item.execution_id for item in await sessions.list())
+
+
+async def test_provider_kill_unknown_execution(box, e2e_auth):
+    path = f"boxes/{box.id}/executions/{uuid.uuid4()}"
+    assert (await api(e2e_auth, "DELETE", path)).status == 404
+    assert (await box.exec_sync("true")).exit_code == 0

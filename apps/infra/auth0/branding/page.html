@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="{{locale}}" dir="{{dir | default: 'auto'}}">
+<head>
+  {%- auth0:head -%}
+  <meta name="referrer" content="no-referrer">
+  <style>
+    body#bl { margin:0; color:@@body_text@@; background:@@background_color@@; }
+    #bl-page { display:grid; grid-template-columns:minmax(460px, 46%) 1fr; min-height:100vh; min-height:100svh; }
+    #bl-entry { background:@@widget_background@@; min-width:0; display:flex; flex-direction:column; }
+    #bl-brand, #bl-links { display:flex; align-items:center; padding:32px clamp(24px,4vw,72px); }
+    #bl-brand { gap:10px; color:@@body_text@@; font:700 23px/1 system-ui,sans-serif; letter-spacing:-.045em; }
+    #bl-prompt { margin:auto; width:100%; min-width:0; max-width:400px; display:grid;
+      grid-template-columns:minmax(0,1fr); justify-items:center; }
+    #bl-prompt main { display:block; width:100%; min-height:0; padding:0; }
+    #bl-prompt :is(section, div) { max-width:100%; }
+    #bl-prompt h1 { font-size:clamp(26px,2vw,32px); line-height:1.18; letter-spacing:-.035em; }
+    /*@@SANS@@*/
+    #bl-links { gap:24px; font:13px/24px system-ui,sans-serif; }
+    #bl-links a { color:@@input_labels_placeholders@@; text-underline-offset:4px; }
+    #bl-links a:hover, #bl-links a:focus-visible { color:@@primary_button@@; text-decoration:underline; }
+    #bl-scene { position:relative; overflow:hidden; display:grid; place-items:center; color:@@primary_button@@;
+      background:radial-gradient(ellipse at center, #12374b, transparent 66%), @@background_color@@; }
+    #bl-scene svg { position:absolute; width:100%; height:100%; overflow:visible; }
+    @media(max-width:900px) {
+      #bl-page { display:flex; flex-direction:column; }
+      #bl-entry { flex:1; }
+      #bl-scene { display:none; }
+      #bl-brand, #bl-links { padding-block:20px; }
+    }
+  </style>
+</head>
+<body id="bl">
+  <div id="bl-page">
+    <div id="bl-entry">
+      <div id="bl-brand">
+        <svg width="38" height="42" viewBox="-35 -38 70 76" fill="none" aria-hidden="true">
+          <path d="M0-36 31-18V18L0 36-31 18V-18Z M-31-18 0 0 31-18M0 0V36" stroke="currentColor" stroke-width="2"/>
+          <path d="M0-18 16-9V9L0 18-16 9V-9Z" fill="#062d42" stroke="#2dcfff" stroke-width="2"/>
+          <path d="M0-18 16-9 0 0-16-9Z" fill="#2dcfff"/>
+          <path d="M-6 4v4M6 4v4" stroke="#2dcfff" stroke-width="4" stroke-linecap="round"/>
+        </svg>
+        BoxLite
+      </div>
+      <div id="bl-prompt">{%- auth0:widget -%}</div>
+      <div id="bl-links">
+        <a href="https://boxlite.ai/legal/terms" target="_blank" rel="noopener noreferrer">Terms</a>
+        <a href="https://boxlite.ai/legal/privacy" target="_blank" rel="noopener noreferrer">Privacy</a>
+      </div>
+    </div>
+    <div id="bl-scene" aria-hidden="true">
+      <svg viewBox="-360 -410 720 820" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <pattern id="bl-grid" width="88" height="50" patternUnits="userSpaceOnUse">
+            <path d="M0 0 88 50M0 50 88 0" stroke="currentColor" stroke-opacity=".1"/>
+          </pattern>
+          <linearGradient id="bl-top" x2="1" y2=".7">
+            <stop stop-color="#65e6ff"/><stop offset="1" stop-color="#1277a7"/>
+          </linearGradient>
+          <linearGradient id="bl-side" x2="0" y2="1">
+            <stop stop-color="#1496c5"/><stop offset="1" stop-color="#07304b"/>
+          </linearGradient>
+          <radialGradient id="bl-glow">
+            <stop stop-color="#13caff" stop-opacity=".44"/><stop offset="1" stop-color="#13caff" stop-opacity="0"/>
+          </radialGradient>
+          <g id="bl-deck" stroke-linejoin="round">
+            <path d="M-176 0 0-100 176 0 0 100Z" fill="#0d3047" stroke="#4887a0"/>
+            <path d="M-176 0 0 100 176 0V22L0 122-176 22Z" fill="#091d2d" stroke="#397593"/>
+            <path d="M-154 0 0-87.5 154 0 0 87.5Z" fill="url(#bl-grid)" stroke="#316785"/>
+            <path d="M-156 22l28 16m8 4 8 4" stroke="#49d9ff" stroke-width="4" stroke-linecap="round"/>
+            <path d="M110 48l48-27" stroke="#28516a" stroke-width="5" stroke-dasharray="2 4"/>
+          </g>
+          <g id="bl-cross" stroke="currentColor"><path d="M-6 0H6M0-6V6"/></g>
+        </defs>
+        <path d="M-600-600H600V600H-600Z" fill="url(#bl-grid)"/>
+        <g opacity=".5" stroke="#69cae7">
+          <path d="M-352 0 0-200 352 0 0 200ZM0-400V400" stroke-dasharray="4 7"/>
+          <path d="M-352-200 352 200M-352 200 352-200"/>
+          <use href="#bl-cross" x="-264" y="-150"/><use href="#bl-cross" x="264" y="150"/>
+          <use href="#bl-cross" x="-264" y="150"/><use href="#bl-cross" x="264" y="-150"/>
+        </g>
+        <ellipse cy="150" rx="270" ry="160" fill="url(#bl-glow)"/>
+        <use href="#bl-deck" y="120"/><use href="#bl-deck" y="70"/>
+        <path d="M-176 70V-130L0-230 176-130V70M0-230V-30" stroke="currentColor" stroke-dasharray="4 5" opacity=".65"/>
+        <ellipse cy="40" rx="195" ry="108" fill="url(#bl-glow)"/>
+        <g stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+          <path d="M0-138 88-88 0-38-88-88Z" fill="url(#bl-top)"/>
+          <path d="M-88-88 0-38V62L-88 12Z" fill="url(#bl-side)"/>
+          <path d="M88-88 0-38V62L88 12Z" fill="#09547c"/>
+          <path d="M-176-130 0-30 176-130M0-30V170" stroke-width="1.5"/>
+        </g>
+        <path d="M-34-15V4M34-15V4" stroke="#93f6ff" stroke-width="15" stroke-linecap="round"/>
+        <g fill="currentColor"><circle cx="-176" cy="-130" r="3"/><circle cx="176" cy="-130" r="3"/><circle cy="-230" r="3"/><circle cy="170" r="3"/></g>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

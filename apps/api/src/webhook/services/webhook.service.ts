@@ -32,6 +32,7 @@ async function retryApplicationConflict<T>(request: () => Promise<T>): Promise<T
 export class WebhookService implements OnModuleInit {
   private readonly logger = new Logger(WebhookService.name)
   private svix: Svix | null = null
+  private callbackClient: Svix | null = null
 
   constructor(
     private readonly configService: TypedConfigService,
@@ -45,7 +46,8 @@ export class WebhookService implements OnModuleInit {
       return
     }
     const serverUrl = this.configService.get('webhook.serverUrl')
-    this.svix = new Svix(token, serverUrl ? { serverUrl } : {})
+    this.svix = new Svix(token, { serverUrl: serverUrl || undefined })
+    this.callbackClient = new Svix(token, { serverUrl: serverUrl || undefined, requestTimeout: 8000 })
     this.logger.log('Svix webhook service initialized')
   }
 
@@ -53,19 +55,21 @@ export class WebhookService implements OnModuleInit {
     return this.svix !== null
   }
 
-  private requireSvix(): Svix {
-    if (!this.svix) {
+  getCallbackClient(): Svix {
+    return this.requireSvix(this.callbackClient)
+  }
+
+  private requireSvix(client = this.svix): Svix {
+    if (!client) {
       throw new ServiceUnavailableException({
         code: 'webhooks_disabled',
         message: 'Webhooks are disabled on this deployment.',
       })
     }
-    return this.svix
+    return client
   }
 
-  // Compatibility for clients that request application metadata separately.
-  async getOrCreateApplication(organization: Organization): Promise<ApplicationOut> {
-    const svix = this.requireSvix()
+  async getOrCreateApplication(organization: Organization, svix = this.requireSvix()): Promise<ApplicationOut> {
     return retryApplicationConflict(() => svix.application.getOrCreate(applicationFor(organization)))
   }
 

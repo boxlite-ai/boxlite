@@ -4,7 +4,7 @@
 
 @font-face {
   font-family: 'Manrope';
-  src: url('/fonts/Manrope.woff2') format('woff2');
+  src: url('/auth0/manrope-8c2def02.woff2') format('woff2');
   font-weight: 300 800;
   font-display: swap;
 }
@@ -233,8 +233,7 @@ body {
   }
 
   body {
-    @apply bg-background font-sans text-foreground;
-    font-size: 13px;
+    @apply bg-background font-sans text-foreground text-body;
     line-height: 1.45;
   }
 

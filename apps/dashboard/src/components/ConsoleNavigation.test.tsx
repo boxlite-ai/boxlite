@@ -11,7 +11,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { ConsoleNavigation } from './ConsoleNavigation'
 import { BoxFiltersControl } from './BoxTable/BoxFiltersControl'
 
-vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
+vi.mock('@/hooks/useConfig', () => ({
+  useConfig: () => ({ billingApiUrl: '/billing', webhooksEnabled: organizationState.webhooksEnabled }),
+}))
 vi.mock('@/hooks/queries/billingQueries', () => ({
   useOwnerWalletQuery: () => ({ isSuccess: true, data: { ongoingBalanceCents: 1234 } }),
   useOwnerPlanQuery: () => ({ isSuccess: true, data: null }),
@@ -47,6 +49,7 @@ const organizationState = vi.hoisted(() => {
   return {
     personal,
     role: 'member',
+    webhooksEnabled: true,
     organizations: [personal],
     onSelectOrganization: vi.fn(async () => true),
     permissions: new Set<string>(['read:apps', 'read:audit_logs']),
@@ -55,6 +58,7 @@ const organizationState = vi.hoisted(() => {
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: organizationState.personal,
+    organizationMembersStatus: 'ready',
     authenticatedUserOrganizationMember: { role: organizationState.role },
     onSelectOrganization: organizationState.onSelectOrganization,
     authenticatedUserHasPermission: (permission: string) => organizationState.permissions.has(permission),
@@ -88,6 +92,7 @@ describe('ConsoleNavigation primary navigation', () => {
   beforeEach(() => {
     compact = false
     organizationState.role = 'member'
+    organizationState.webhooksEnabled = true
     localStorage.clear()
     authState.profile = { sub: 'user-a', name: 'BoxLite User', email: 'user@example.com', picture: '' }
   })
@@ -203,6 +208,25 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(profileAvatar().getAttribute('aria-hidden')).toBe('true')
   })
 
+  it('places Webhooks immediately after API Keys for an owner', () => {
+    organizationState.role = 'owner'
+    renderRoute('/dashboard/webhooks')
+    const current = document.querySelector('nav [aria-current="page"]')
+    expect(current?.textContent).toBe('Webhooks')
+    expect(current?.previousElementSibling?.textContent).toBe('API Keys')
+    expect(current?.nextElementSibling?.getAttribute('href')).toBe('/dashboard/billing')
+  })
+
+  it.each([
+    ['member', true],
+    ['owner', false],
+  ] as const)('hides Webhooks for %s when enabled is %s', (role, enabled) => {
+    organizationState.role = role
+    organizationState.webhooksEnabled = enabled
+    renderRoute('/dashboard/audit')
+    expect(document.querySelector('a[href="/dashboard/webhooks"]')).toBeNull()
+  })
+
   it.each([
     ['Resources', '/dashboard/checkpoints', 'Checkpoints'],
     ['Resources', '/dashboard/images/registries', 'Private registries'],
@@ -249,14 +273,16 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(new Set(destinations).size).toBe(destinations.length)
   })
 
-  it('puts API Keys and the owner balance in the drawer without duplicate header links', async () => {
+  it('groups Webhooks with API Keys in the drawer even without Audit access', async () => {
     organizationState.role = 'owner'
+    organizationState.permissions.clear()
     await openDrawer()
-    for (const path of ['keys', 'billing']) {
+    for (const path of ['keys', 'webhooks', 'billing']) {
       const links = document.querySelectorAll(`a[href="/dashboard/${path}"]`)
       expect(links).toHaveLength(1)
       expect(links[0].closest('[role="group"]')?.getAttribute('aria-label')).toBe('Management')
     }
+    expect(document.querySelector('nav a[href="/dashboard/keys"]')?.nextElementSibling?.textContent).toBe('Webhooks')
     expect(document.querySelector('nav a[href="/dashboard/billing"]')?.textContent).toContain('$12.34 left')
   })
 

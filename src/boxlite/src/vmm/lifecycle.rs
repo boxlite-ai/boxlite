@@ -21,6 +21,7 @@ inventory::collect!(VmRegistration);
 pub(crate) struct VmRun {
     instance: Box<dyn VmInstance>,
     socket: PathBuf,
+    tmp_dir: PathBuf,
     kind: VmmKind,
     controls: Controls,
 }
@@ -48,11 +49,12 @@ impl VmRun {
             .into());
         }
         spec.validate_capabilities()?;
-        let socket = resolve_vmm_paths(&spec)?.vmm_socket_path;
+        let paths = resolve_vmm_paths(&spec)?;
         Ok(Self {
             kind: factory.kind,
             instance: (factory.create)(spec)?,
-            socket,
+            socket: paths.vmm_socket_path,
+            tmp_dir: paths.box_tmp_dir,
             controls: Controls::default(),
         })
     }
@@ -64,7 +66,7 @@ impl VmRun {
     pub(crate) fn run(self) -> VmmResult<VmExitReason> {
         let state = self.controls.0.clone();
         self.instance.run(RunContext::new(move |control| {
-            Controls::register(&state, control, &self.socket, self.kind)
+            Controls::register(&state, control, &self.socket, &self.tmp_dir, self.kind)
         }))
     }
 }
@@ -114,6 +116,7 @@ impl Controls {
         shared: &Arc<Mutex<State>>,
         control: Arc<dyn VmControl>,
         socket: &Path,
+        tmp_dir: &Path,
         kind: VmmKind,
     ) -> VmmResult<()> {
         {
@@ -127,9 +130,11 @@ impl Controls {
             };
         }
         let state = Arc::downgrade(shared);
-        let server = serve_control(socket, kind, move || match &*state.upgrade()?.lock() {
-            State::Ready { control, .. } => Some(control.clone()),
-            _ => None,
+        let server = serve_control(socket, tmp_dir, kind, move || {
+            match &*state.upgrade()?.lock() {
+                State::Ready { control, .. } => Some(control.clone()),
+                _ => None,
+            }
         })
         .inspect_err(|error| {
             tracing::warn!(%error, path = %socket.display(), "VMM control socket unavailable");

@@ -129,13 +129,14 @@ func (l *TargetLease) Retire() error {
 }
 
 type restoreRecord struct {
-	Retired       bool           `json:"retired,omitempty"`
-	Version       int            `json:"version"`
-	Request       RestoreRequest `json:"request"`
-	Stage         string         `json:"stage"`
-	PredecessorID string         `json:"predecessorId,omitempty"`
-	AcceptedID    string         `json:"acceptedId,omitempty"`
-	PublishedID   string         `json:"publishedId,omitempty"`
+	Retired       bool              `json:"retired,omitempty"`
+	Version       int               `json:"version"`
+	Request       RestoreRequest    `json:"request"`
+	Stage         string            `json:"stage"`
+	PredecessorID string            `json:"predecessorId,omitempty"`
+	AcceptedID    string            `json:"acceptedId,omitempty"`
+	PublishedID   string            `json:"publishedId,omitempty"`
+	RollbackIDs   map[string]string `json:"rollbackIds,omitempty"`
 }
 
 // Resolve reads one atomically published journal without reacquiring a target
@@ -209,6 +210,69 @@ func (l *TargetLease) NativeTargets() ([]string, error) {
 		ids = append(ids, l.target)
 	}
 	return ids, nil
+}
+
+// CancelMigration binds cleanup to a native ID in the same journal write
+// that fences late imports. Only an interrupted import can own a name
+// without an accepted ID.
+func (l *TargetLease) CancelMigration(req RestoreRequest, lookup func() (string, error)) (string, error) {
+	if err := req.validate(); err != nil {
+		return "", err
+	}
+	if req.Target != l.target || req.Mode != "create" || req.OperationID != req.Archive.CheckpointID {
+		return "", fmt.Errorf("invalid migration cancellation")
+	}
+	record, err := l.read()
+	if err != nil {
+		return "", err
+	}
+	key := fmt.Sprintf("%s/%d", req.OperationID, req.Sequence)
+	if record != nil {
+		// A newer operation may have replaced the active request between retries.
+		if id := record.RollbackIDs[key]; id != "" {
+			return id, nil
+		}
+		if record.Retired || record.Request.Sequence > req.Sequence {
+			return "", nil
+		}
+		sameSequence := record.Request.Sequence == req.Sequence
+		sameOperation := record.Request.OperationID == req.OperationID
+		if sameSequence != sameOperation {
+			return "", fmt.Errorf("conflicting migration sequence")
+		}
+	}
+	if record == nil || record.Request.Sequence < req.Sequence {
+		fence := restoreRecord{Version: 1, Request: req, Stage: "invalidated"}
+		if record != nil {
+			fence.PublishedID = record.PublishedID
+			fence.RollbackIDs = record.RollbackIDs
+		}
+		return "", l.write(fence)
+	}
+	id := record.AcceptedID
+	if id == "" && record.Stage == "importing" {
+		id, err = lookup()
+		if err != nil {
+			return "", err
+		}
+	}
+	if id != "" {
+		if record.RollbackIDs == nil {
+			record.RollbackIDs = make(map[string]string)
+		}
+		record.RollbackIDs[key] = id
+	}
+	record.Stage = "invalidated"
+	return id, l.write(*record)
+}
+
+func (l *TargetLease) FinishMigrationRollback(req RestoreRequest) error {
+	record, err := l.read()
+	if err != nil || record == nil {
+		return err
+	}
+	delete(record.RollbackIDs, fmt.Sprintf("%s/%d", req.OperationID, req.Sequence))
+	return l.write(*record)
 }
 
 // ReturnKey separates a replacement create or import from the checkpoint it supersedes.

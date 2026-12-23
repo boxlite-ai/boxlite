@@ -782,3 +782,46 @@
 .box-workspace > .resource-content:has(.box-split) {
   min-height: 145px;
 }
+
+.box-bulk,
+.box-bulk-buttons,
+.box-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.box-bulk {
+  flex-wrap: wrap;
+  padding: 5px 20px;
+  border-bottom: 1px solid var(--rule);
+  font-size: 12px;
+}
+.box-bulk > :first-child {
+  margin-right: auto;
+}
+.box-check {
+  flex: none;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 28px;
+  cursor: pointer;
+}
+@media (pointer: coarse) {
+  .box-bulk button:not([role='checkbox']),
+  .box-check {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+@container boxes (max-width:480px) {
+  .box-bulk {
+    padding-inline: 10px;
+  }
+  .box-bulk-buttons {
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+  }
+  .box-bulk-buttons > button {
+    flex: 1;
+  }
+}

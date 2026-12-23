@@ -6,7 +6,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import LandingPage from '../LandingPage'
-import { markJustLoggedOut } from '@/lib/auth-session'
+import { markJustLoggedOut, prepareSignIn } from '@/lib/auth-session'
 import { ApiProvider } from '@/providers/ApiProvider'
 
 const config = vi.hoisted(() => ({ legal: undefined as { tosUrl: string; privacyUrl: string } | undefined }))
@@ -17,8 +17,10 @@ const auth = vi.hoisted(() => ({
   removeUser: vi.fn(),
   isAuthenticated: false,
   isLoading: false,
-  error: undefined as undefined | { innerError: { error: string } },
-  user: undefined as undefined | { profile: { sub: string } },
+  error: undefined as
+    | undefined
+    | { source?: string; innerError: { error: string; error_description?: string; form?: unknown } },
+  user: undefined as undefined | { profile: { sub: string }; access_token?: string },
   activeNavigator: undefined as string | undefined,
 }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => auth }))
@@ -27,6 +29,7 @@ let root: Root
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   sessionStorage.clear()
+  window.history.replaceState({}, '', '/')
   config.legal = undefined
   auth.activeNavigator = undefined
   auth.user = undefined
@@ -42,6 +45,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   container.remove()
+  vi.unstubAllGlobals()
 })
 const mount = async (strict = false, path = '/') => {
   const page = (
@@ -55,25 +59,18 @@ const click = async () => {
   await act(async () => container.querySelector('button')!.click())
 }
 
-it('shows the hosted legal notice before starting sign-in', async () => {
+it('starts hosted sign-in once when registration requires legal acceptance', async () => {
   config.legal = { tosUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' }
   await mount(true)
-  expect(auth.signinRedirect).not.toHaveBeenCalled()
-  expect(container.querySelector('button')?.textContent).toBe('Continue to BoxLite')
-  expect([...container.querySelectorAll('a')].map((link) => link.href)).toEqual([
-    config.legal.tosUrl,
-    config.legal.privacyUrl,
-  ])
-  await click()
-  expect(auth.signinRedirect).toHaveBeenCalledTimes(1)
+  expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: '/dashboard' } })
+  expect(container.querySelector('button')).toBeNull()
 })
 
-it('shows the hosted legal notice on a protected deep link and preserves the destination', async () => {
-  const destination = '/dashboard/keys?source=welcome#tokens'
-  config.legal = { tosUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' }
+const invitation = '/dashboard/user/invitations?id=inv-123#accept'
+async function renderInvitation() {
   await act(async () =>
     root.render(
-      <MemoryRouter initialEntries={[destination]}>
+      <MemoryRouter initialEntries={[invitation]}>
         <Routes>
           <Route path="/" element={<LandingPage />} />
           <Route
@@ -88,39 +85,105 @@ it('shows the hosted legal notice on a protected deep link and preserves the des
       </MemoryRouter>,
     ),
   )
-  expect(auth.signinRedirect).not.toHaveBeenCalled()
-  expect(container.textContent).toContain('Review the Terms of Service and Privacy Policy before continuing.')
+}
+
+it('opens hosted authentication directly for an invitation with legal settings without showing a choice', async () => {
+  config.legal = { tosUrl: 'https://example.com/terms', privacyUrl: 'https://example.com/privacy' }
+  await renderInvitation()
+  expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: invitation } })
   expect(container.textContent).not.toContain('Protected data')
-  await click()
-  expect(auth.signinRedirect).toHaveBeenCalledWith({ state: { returnTo: destination } })
+  expect(container.querySelector('button')).toBeNull()
+
+  auth.activeNavigator = 'signinRedirect'
+  auth.isLoading = true
+  await renderInvitation()
+  await act(async () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false })))
+  auth.activeNavigator = undefined
+  auth.isLoading = false
+  await renderInvitation()
+  expect(container.querySelector('button')).toBeNull()
+
+  expect(container.textContent).not.toContain('Protected data')
+  expect(auth.signinRedirect).toHaveBeenCalledOnce()
+})
+
+it('shows a signed-in invitation only after session loading finishes', async () => {
+  auth.user = { profile: { sub: 'member' }, access_token: 'member-token' }
+  auth.isAuthenticated = true
+  auth.isLoading = true
+  await renderInvitation()
+  expect(container.textContent).not.toContain('Protected data')
+
+  auth.isLoading = false
+  await renderInvitation()
+  expect(container.textContent).toContain('Protected data')
+  expect(auth.signinRedirect).not.toHaveBeenCalled()
+})
+
+it('uses the current invitation instead of a previous destination after logout', async () => {
+  markJustLoggedOut('/dashboard/keys')
+  await renderInvitation()
+  expect(container.textContent).not.toContain('Protected data')
+  expect(container.querySelector('button')).toBeNull()
+  expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ prompt: 'login', state: { returnTo: invitation } })
 })
 
 describe('account entry regression', () => {
-  it('keeps explicit logout manual through StrictMode and a fresh mount', async () => {
+  it('waits for an explicit retry if automatic sign-in throws during StrictMode replay', async () => {
+    auth.signinRedirect.mockImplementationOnce(() => {
+      throw new Error('offline')
+    })
+    await mount(true)
+    expect(auth.signinRedirect).toHaveBeenCalledOnce()
+    expect(container.querySelector('[role="alert"]')).not.toBeNull()
+    await click()
+    expect(auth.signinRedirect).toHaveBeenCalledTimes(2)
+  })
+
+  it('opens hosted login directly on a new visit after logout, even in StrictMode', async () => {
     markJustLoggedOut()
     await mount(true)
+    expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ prompt: 'login', state: { returnTo: '/dashboard' } })
+    expect(container.querySelector('button')).toBeNull()
+  })
+  it.each(['1', '{'])('requires provider login for an older or damaged sign-out record (%s)', async (raw) => {
+    sessionStorage.setItem('boxlite-just-logged-out', raw)
+    await mount(true)
+    expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ prompt: 'login', state: { returnTo: '/dashboard' } })
+    expect(container.querySelector('button')).toBeNull()
+  })
+  it('takes a signed-in visitor past an abandoned request without showing a retry', async () => {
+    prepareSignIn('/dashboard/keys')
+    auth.isAuthenticated = true
+    await act(async () =>
+      root.render(
+        <MemoryRouter>
+          <Routes>
+            <Route path="/" element={<LandingPage />} />
+            <Route path="/dashboard" element={<p>Workspace</p>} />
+          </Routes>
+        </MemoryRouter>,
+      ),
+    )
+    expect(container.textContent).toBe('Workspace')
     expect(auth.signinRedirect).not.toHaveBeenCalled()
-    act(() => root.unmount())
-    root = createRoot(container)
-    await mount()
-    expect(auth.signinRedirect).not.toHaveBeenCalled()
-    expect(container.querySelector('button')).not.toBeNull()
+  })
+  it('ignores an abandoned destination on a fresh Console visit', async () => {
+    prepareSignIn('/dashboard/keys')
+    await mount(true)
+    expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: '/dashboard' } })
   })
   it('replaces pending actions with loading and prevents duplicate requests', async () => {
-    markJustLoggedOut()
     auth.signinRedirect.mockReturnValue(new Promise(() => undefined))
     await mount()
-    await click()
     expect(container.querySelector('button')).toBeNull()
     expect(container.textContent).toContain('Loading')
     expect(container.textContent).not.toContain('Opening sign-in')
     expect(auth.signinRedirect).toHaveBeenCalledTimes(1)
   })
   it('allows retry after the OIDC wrapper returns null on failure', async () => {
-    markJustLoggedOut()
     auth.signinRedirect.mockResolvedValue(null)
     await mount()
-    await click()
     expect(container.querySelector('[role="alert"]')).not.toBeNull()
     await click()
     expect(auth.signinRedirect).toHaveBeenCalledTimes(2)
@@ -143,49 +206,72 @@ describe('account entry refinement', () => {
     expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: '/dashboard?referral-code=' } })
   })
   it('allows normal sign-in without forcing account selection', async () => {
-    markJustLoggedOut()
+    auth.error = { innerError: { error: 'login_required' } }
     await mount()
     await click()
     expect(auth.signinRedirect).toHaveBeenCalledWith({ state: { returnTo: '/dashboard' } })
   })
   it('requests account selection only through explicit account switching', async () => {
-    markJustLoggedOut()
+    auth.error = { innerError: { error: 'login_required' } }
     await mount()
     const button = [...container.querySelectorAll('button')].find((item) => item.textContent === 'Use another account')!
     await act(async () => button.click())
     expect(auth.signinRedirect).toHaveBeenCalledWith({ prompt: 'login', state: { returnTo: '/dashboard' } })
   })
-  it('returns silently to manual entry after cancellation', async () => {
-    markJustLoggedOut()
-    auth.error = { innerError: { error: 'access_denied' } }
+  it.each([undefined, 'User did not authorize the request'])(
+    'goes home once on cancellation (%s)',
+    async (description) => {
+      const replace = vi.fn()
+      vi.stubGlobal('location', Object.assign(new URL('https://app.boxlite.ai/'), { replace }))
+      prepareSignIn(invitation)
+      auth.error = { source: 'signinCallback', innerError: { error: 'access_denied', error_description: description } }
+      await mount(true)
+      expect(replace).toHaveBeenCalledExactlyOnceWith('https://boxlite.ai/')
+      expect(container.querySelector('button, [role="alert"]')).toBeNull()
+      expect(auth.signinRedirect).not.toHaveBeenCalled()
+    },
+  )
+  it.each([
+    ['signinCallback', 'account blocked'],
+    ['signinRedirect', undefined],
+    ['renewSilent', undefined],
+  ])('keeps a real denial visible for %s', async (source, description) => {
+    const replace = vi.fn()
+    vi.stubGlobal('location', Object.assign(new URL('https://app.boxlite.ai/'), { replace }))
+    auth.error = { source, innerError: { error: 'access_denied', error_description: description } }
     await mount()
-    expect(container.textContent).not.toContain('cancelled')
-    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.querySelector('main h1')?.textContent).toBe('Sign in to BoxLite')
+    expect(container.querySelector('main img[alt=""][aria-hidden="true"]')).not.toBeNull()
+    expect(container.querySelector('img[alt="BoxLite"]')).toBeNull()
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('couldn’t sign you in')
+    expect([...container.querySelectorAll('button')].map((button) => button.textContent)).toEqual([
+      'Sign in',
+      'Use another account',
+    ])
+    expect(replace).not.toHaveBeenCalled()
     expect(auth.signinRedirect).not.toHaveBeenCalled()
   })
 })
 
 describe('account entry recovery coverage', () => {
-  it('preserves the full destination when recovering from an authentication error', async () => {
-    const destination = '/dashboard/user/invitations?id=inv-123#accept'
+  it.each([true, false])('preserves the invitation on authentication errors with stale intent = %s', async (stale) => {
+    if (stale) markJustLoggedOut('/dashboard/keys')
     auth.error = { innerError: { error: 'login_required' } }
-    await mount(false, destination)
+    await mount(false, invitation)
     expect(auth.signinRedirect).not.toHaveBeenCalled()
     await click()
-    expect(auth.signinRedirect).toHaveBeenCalledWith({ state: { returnTo: destination } })
+    expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({ state: { returnTo: invitation } })
   })
   it('recovers when the redirect rejects and permits a retry', async () => {
-    markJustLoggedOut()
     auth.signinRedirect.mockRejectedValueOnce(new Error('offline'))
     await mount()
-    await click()
     expect(container.querySelector('[role="alert"]')).not.toBeNull()
     expect(container.querySelector('button')!.disabled).toBe(false)
     await click()
     expect(auth.signinRedirect).toHaveBeenCalledTimes(2)
   })
   it('clears a stale identity before opening hosted authentication', async () => {
-    markJustLoggedOut()
+    auth.error = { innerError: { error: 'login_required' } }
     auth.user = { profile: { sub: 'old-user' } }
     let removalsAtRedirect = 0
     auth.signinRedirect.mockImplementation(async () => {
@@ -195,6 +281,24 @@ describe('account entry recovery coverage', () => {
     await click()
     expect(removalsAtRedirect).toBe(1)
     expect(auth.signinRedirect).toHaveBeenCalledTimes(1)
+  })
+  it('keeps token exchange failures visible when access is denied', async () => {
+    auth.error = { source: 'signinCallback', innerError: { error: 'access_denied', form: new URLSearchParams() } }
+    await mount()
+    expect(container.textContent).toContain('We couldn’t sign you in')
+    expect(auth.signinRedirect).not.toHaveBeenCalled()
+  })
+  it('shows a storage error instead of starting an automatic sign-in with unreadable state', async () => {
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('blocked')
+    })
+    try {
+      await mount(true)
+      expect(auth.signinRedirect).not.toHaveBeenCalled()
+      expect(container.textContent).toContain('We couldn’t sign you in')
+    } finally {
+      read.mockRestore()
+    }
   })
   it('keeps actions disabled while checking the session', async () => {
     markJustLoggedOut()
@@ -224,9 +328,7 @@ it('shows loading on the first automatic sign-in render, before effects run', ()
   expect(html).not.toContain('Sign in to BoxLite')
 })
 it('keeps loading after a successful redirect request until document navigation', async () => {
-  markJustLoggedOut()
   await mount()
-  await click()
   expect(container.textContent).toContain('Loading')
   expect(container.querySelector('button')).toBeNull()
 })
@@ -236,17 +338,4 @@ it('shows loading while the identity provider navigator is active', async () => 
   expect(container.textContent).toContain('Loading')
   expect(container.querySelector('button')).toBeNull()
   expect(auth.signinRedirect).not.toHaveBeenCalled()
-})
-
-// Browser back can restore the document without remounting React.
-it('restores manual entry from the back-forward cache after a successful redirect', async () => {
-  markJustLoggedOut()
-  await mount()
-  await click()
-  expect(container.textContent).toContain('Loading')
-  await act(async () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
-  expect(container.textContent).toContain('Sign in to BoxLite')
-  expect(auth.signinRedirect).toHaveBeenCalledTimes(1)
-  await click()
-  expect(auth.signinRedirect).toHaveBeenCalledTimes(2)
 })

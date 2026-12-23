@@ -141,6 +141,7 @@ flowchart LR
     subgraph tenancy["Tenancy · access · audit"]
         t_org["organization"]
         t_orguser["organization_user"]
+        t_callback["organization_webhook"]
         t_role["organization_role"]
         t_invite["organization_invitation"]
         t_assign["organization_role_assignment"]
@@ -175,6 +176,7 @@ flowchart LR
     end
 
     t_orguser ==>|"organizationId"| t_org
+    t_callback ==>|"organizationId"| t_org
     t_role ==>|"organizationId"| t_org
     t_invite ==>|"organizationId"| t_org
     t_assign ==>|"organizationId, userId"| t_orguser
@@ -230,6 +232,7 @@ referred pointing at an id that no longer resolves.
 | From                                     | Column(s)                    | To                             | Enforcement | On delete |
 | ---------------------------------------- | ---------------------------- | ------------------------------ | ----------- | --------- |
 | `organization_user`                      | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
+| `organization_webhook`                   | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_role`                      | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_invitation`                | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_role_assignment`           | `organizationId`, `userId`   | `organization_user` (PK)       | foreign key | `CASCADE` |
@@ -259,7 +262,7 @@ referred pointing at an id that no longer resolves.
 | `box`                                    | `region`                     | `region.id`                    | application | holds the id, not the name |
 | `box`                                    | `runnerId`, `prevRunnerId`   | `runner.id`                    | application | nulled on destroy/archive |
 | `box`                                    | `volumes[].volumeId`         | `volume.id`                    | application | jsonb array, GIN-indexed |
-| `box_migration`                          | `runnerId`                   | `runner.id`                    | application | the migration's second runner |
+| `box_migration`                          | `runnerId`                   | `runner.id`                    | application | the pinned import target |
 | `runner`                                 | `region`                     | `region.id`                    | application | — |
 | `job`                                    | `runnerId`                   | `runner.id`                    | application | — |
 | `job`                                    | `resourceType`, `resourceId` | `box.id`                       | application | polymorphic across resource types |
@@ -321,6 +324,14 @@ state inline.
 
 The partial index `organization_referred_by_organization_idx` covers organizations with
 a non-null `referredByOrganizationId`. Deleting the inviter preserves the recorded ID.
+
+### `organization_webhook`
+
+One optional [callback](../../../../apps/api/src/webhook/README.md#organization-callback)
+per organization. The primary key is `organizationId`. The API encrypts `url`
+and `appliedUrl` and records the Svix endpoint ID, revision, synchronization status,
+retry count and last error code. A partial index on non-null `nextRetryAt` speeds
+up retry scans. Svix holds the signing secret.
 
 ### `organization_activation_facts`
 
@@ -1008,28 +1019,31 @@ any row has `kind = 'full'`.
 
 ### `box_migration`
 
-A box in flight between runners, one row per box being moved. The row _is_ the
-migration: it appears when the marker claims a parked box and is deleted once
-the box is no longer migrating, so "not migrating" has a single representation
-and the table stays the size of the work in flight rather than the size of the
-fleet.
+Each Box has at most one drain migration. A new claim on a previously migrated
+Box starts a fresh operation.
 
-| Column      | Type                | Notes                                                                                                   |
-| ----------- | ------------------- | ------------------------------------------------------------------------------------------------------- |
-| `boxId`     | `character varying` | primary key, FK → `box.id`                                                                              |
-| `state`     | `enum`              | `pending_export` \| `pending_import` \| `pending_discard_exported` \| `pending_rollback` \| `completed` |
-| `arcPath`   | `character varying` | default `''`; object key of the archive, empty means none to reclaim                                    |
-| `runnerId`  | `uuid`              | nullable; the migration's second runner                                                                 |
-| `updatedAt` | `timestamptz`       | a copy of `box.updatedAt`                                                                               |
+The marker copies the source timestamp inside
+PostgreSQL. The API checks it under the Box lock before committing ownership.
 
-`updatedAt` is the interlock. Every migration step copies `box.updatedAt`
-while holding the box row, so equality reads as "nothing outside the migration
-has touched this box". A write from anywhere else moves `box.updatedAt` past
-the copy and breaks the equality, which is the signal to roll back. The column
-type deliberately matches `box.updatedAt`: narrower precision would round the
-copy and fail the comparison it exists for.
+| Column | Meaning |
+| --- | --- |
+| `boxId`, `updatedAt` | Box primary key and captured source timestamp |
+| `operationId`, `sourceRunnerId`, `runnerId` | Unique migration, original source and pinned target |
+| `exportJobId`, `arcPath`, `archive` | Export job, assigned GCS object and verified disk metadata |
+| `activeJobId`, `targetSequence` | Durable job to replay and restore sequence shared with checkpoint recovery |
+| `state`, `blockReason`, `checkedAt` | Current phase, reason for waiting and last scheduling check |
 
-**Index:** `(state)`.
+The API advances from export to import to source discard. A destination
+preparation job owns only the Box's BACKUP slot. It cannot claim
+`runnerId`, `activeJobId` or `targetSequence`.
+
+Rollback removes the candidate and archive before releasing the row.
+A rejected source retains its failed `exportJobId` with an empty `arcPath`
+in `pending_export` after cleanup. The API keeps the reason visible until
+the Box changes or drain ends.
+
+A completed move retains its row until the Box is reclaimed or marked
+again. Physical Box deletion and Runner retirement wait for outstanding cleanup.
 
 ### `tunnel`
 

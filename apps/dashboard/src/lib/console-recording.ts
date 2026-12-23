@@ -128,6 +128,7 @@ export function startConsoleRecording(
     api_host: relay,
     flags_api_host: relay,
     request_headers: relayHeaders(token),
+    request_batching: true,
     disable_session_recording: !recording,
     capture_exceptions: reportsAllowed && { capture_unhandled_errors: true, capture_unhandled_rejections: true },
   })
@@ -146,6 +147,7 @@ export function stopConsoleRecording(posthog: PostHog, host: string) {
     api_host: host,
     flags_api_host: host,
     request_headers: {},
+    request_batching: false,
     disable_session_recording: true,
     capture_exceptions: false,
   })

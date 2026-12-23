@@ -42,7 +42,7 @@ import {
   readOnboardingProgress,
   type OnboardingProgress,
 } from '@/lib/onboarding-progress'
-import { pluralize } from '@/lib/utils'
+import { type BoxBulkAction, supportsBulkAction } from '@/lib/utils/box'
 import {
   OrganizationRolePermissionsEnum,
   OrganizationUserRoleEnum,
@@ -51,7 +51,7 @@ import {
   BoxState,
 } from '@boxlite-ai/api-client'
 import { QueryKey, useQuery, useQueryClient } from '@tanstack/react-query'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { useNavigate } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -472,145 +472,63 @@ const Boxes: React.FC = () => {
     }
   }
 
-  // todo(rpavlini): we should refactor this and move to react-query mutations
-  const executeBulkAction = useCallback(
-    async ({
-      ids,
-      actionName,
-      optimisticState,
-      apiCall,
-      toastMessages,
-    }: {
-      ids: string[]
-      actionName: string
-      optimisticState: BoxState
-      apiCall: (id: string) => Promise<unknown>
-      toastMessages: {
-        successTitle: string
-        errorTitle: string
-        warningTitle: string
-        canceledTitle: string
-      }
-    }) => {
-      await cancelQueryRefetches(queryKey)
+  const [bulkRunning, setBulkRunning] = useState(false)
+  const activeBatch = useRef<AbortController | null>(null)
+  const scope = JSON.stringify([userId, queryKey])
+  const canWrite = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
+  const canDelete = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_BOXES)
+  // The current request may already have reached the server. Stop only the unsent tail.
+  useLayoutEffect(() => () => activeBatch.current?.abort(), [scope, canWrite, canDelete])
+  const locked = useRef(pageUnconfirmed)
+  useLayoutEffect(() => {
+    locked.current = pageUnconfirmed
+  }, [pageUnconfirmed])
 
-      const previousStatesById = new Map((boxesData?.items ?? []).map((box) => [box.id, box.state]))
+  async function executeBulkAction(action: BoxBulkAction, ids: string[]) {
+    const org = selectedOrganization?.id
+    if (!org || pageUnconfirmed || activeBatch.current || !ids.length || !(action === 'Delete' ? canDelete : canWrite))
+      return
 
-      let isCancelled = false
-      let processedCount = 0
-      let successCount = 0
-      let failureCount = 0
-      const successfulIds: string[] = []
-
-      const totalLabel = pluralize(ids.length, 'box', 'boxes')
-      const onCancel = () => {
-        isCancelled = true
-      }
-
-      const bulkToast = createBulkActionToast(`${actionName} 0 of ${totalLabel}.`, {
-        action: { label: 'Cancel', onClick: onCancel },
-      })
-
-      try {
-        for (const id of ids) {
-          if (isCancelled) break
-
-          processedCount += 1
-          bulkToast.loading(`${actionName} ${processedCount} of ${totalLabel}.`, {
-            action: { label: 'Cancel', onClick: onCancel },
-          })
-
-          setBoxIsLoading((prev) => ({ ...prev, [id]: true }))
-          setBoxStateIsTransitioning((prev) => ({ ...prev, [id]: true }))
-          performBoxStateOptimisticUpdate(id, optimisticState)
-
-          try {
-            await apiCall(id)
-            successCount += 1
-            successfulIds.push(id)
-          } catch (error) {
-            failureCount += 1
-            revertBoxStateOptimisticUpdate(id, previousStatesById.get(id))
-            console.error(`${actionName} box failed`, id, error)
-          } finally {
-            setBoxIsLoading((prev) => ({ ...prev, [id]: false }))
-            setTimeout(() => {
-              setBoxStateIsTransitioning((prev) => ({ ...prev, [id]: false }))
-            }, 2000)
-          }
+    const batch = new AbortController()
+    activeBatch.current = batch
+    setBulkRunning(true)
+    const pending = Object.fromEntries(ids.map((id) => [id, true]))
+    setBoxIsLoading((prev) => ({ ...prev, ...pending }))
+    const progress = createBulkActionToast(action, ids.length, () => batch.abort())
+    const operations = {
+      Start: { state: BoxState.STARTING, send: startBoxViaBoxApi },
+      Stop: { state: BoxState.STOPPING, send: stopBoxViaBoxApi },
+      Delete: { state: BoxState.DESTROYING, send: deleteBoxViaBoxApi },
+    }
+    const operation = operations[action]
+    try {
+      await queryClient.cancelQueries({ queryKey })
+      for (const id of ids) {
+        if (batch.signal.aborted || locked.current) break
+        const box = queryClient.getQueryData<{ items: Box[] }>(queryKey)?.items.find((item) => item.id === id)
+        if (!box || !supportsBulkAction(box, action)) continue
+        progress.sending()
+        performBoxStateOptimisticUpdate(id, operation.state)
+        try {
+          await operation.send(api, org, id)
+          progress.accepted()
+          if (action === 'Delete') removeBoxFromCache(id)
+        } catch (error) {
+          revertBoxStateOptimisticUpdate(id, box.state)
+          progress.failed(getBoxDisplayName(box), error)
         }
-
-        await markAllBoxQueriesAsStale()
-        bulkToast.result({ successCount, failureCount }, toastMessages)
-      } catch (error) {
-        console.error(`${actionName} boxes failed`, error)
-        bulkToast.error(`${actionName} boxes failed.`)
       }
-
-      return { successCount, failureCount, successfulIds }
-    },
-    [
-      cancelQueryRefetches,
-      queryKey,
-      boxesData?.items,
-      performBoxStateOptimisticUpdate,
-      revertBoxStateOptimisticUpdate,
-      removeBoxFromCache,
-      markAllBoxQueriesAsStale,
-    ],
-  )
-
-  const handleBulkStart = (ids: string[]) =>
-    executeBulkAction({
-      ids,
-      actionName: 'Starting',
-      optimisticState: BoxState.STARTING,
-      apiCall: (id) => {
-        if (!selectedOrganization?.id) throw new Error('Missing organization')
-        return startBoxViaBoxApi(api, selectedOrganization.id, id)
-      },
-      toastMessages: {
-        successTitle: `${pluralize(ids.length, 'box', 'boxes')} started.`,
-        errorTitle: `Failed to start ${pluralize(ids.length, 'box', 'boxes')}.`,
-        warningTitle: 'Failed to start some boxes.',
-        canceledTitle: 'Start canceled.',
-      },
-    })
-
-  const handleBulkStop = (ids: string[]) =>
-    executeBulkAction({
-      ids,
-      actionName: 'Stopping',
-      optimisticState: BoxState.STOPPING,
-      apiCall: (id) => {
-        if (!selectedOrganization?.id) throw new Error('Missing organization')
-        return stopBoxViaBoxApi(api, selectedOrganization.id, id)
-      },
-      toastMessages: {
-        successTitle: `${pluralize(ids.length, 'box', 'boxes')} stopped.`,
-        errorTitle: `Failed to stop ${pluralize(ids.length, 'box', 'boxes')}.`,
-        warningTitle: 'Failed to stop some boxes.',
-        canceledTitle: 'Stop canceled.',
-      },
-    })
-
-  const handleBulkDelete = async (ids: string[]) => {
-    const result = await executeBulkAction({
-      ids,
-      actionName: 'Deleting',
-      optimisticState: BoxState.DESTROYING,
-      apiCall: (id) => {
-        if (!selectedOrganization?.id) throw new Error('Missing organization')
-        return deleteBoxViaBoxApi(api, selectedOrganization.id, id)
-      },
-      toastMessages: {
-        successTitle: `${pluralize(ids.length, 'box', 'boxes')} deleted.`,
-        errorTitle: `Failed to delete ${pluralize(ids.length, 'box', 'boxes')}.`,
-        warningTitle: 'Failed to delete some boxes.',
-        canceledTitle: 'Delete canceled.',
-      },
-    })
-    result.successfulIds.forEach(removeBoxFromCache)
+    } finally {
+      activeBatch.current = null
+      setBulkRunning(false)
+      setBoxIsLoading((prev) => {
+        const next = { ...prev }
+        for (const id of ids) delete next[id]
+        return next
+      })
+      progress.finish()
+      await markAllBoxQueriesAsStale()
+    }
   }
 
   // Only the fresh, unfiltered organization total can route an empty workspace to Quickstart.
@@ -719,9 +637,10 @@ const Boxes: React.FC = () => {
             setBoxToDelete(id)
             setShowDeleteDialog(true)
           }}
-          handleBulkDelete={handleBulkDelete}
-          handleBulkStart={handleBulkStart}
-          handleBulkStop={handleBulkStop}
+          bulkRunning={bulkRunning}
+          handleBulkDelete={(ids) => executeBulkAction('Delete', ids)}
+          handleBulkStart={(ids) => executeBulkAction('Start', ids)}
+          handleBulkStop={(ids) => executeBulkAction('Stop', ids)}
           data={boxesData?.items ?? []}
           isPageFetching={!boxesData || boxesDataIsPlaceholderData}
           isPageLocked={pageUnconfirmed}

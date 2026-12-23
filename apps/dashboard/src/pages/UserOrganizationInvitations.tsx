@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { LoadingStatus } from '@/components/LoadingStatus'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
 import { RoutePath } from '@/enums/RoutePath'
 import { useApi } from '@/hooks/useApi'
@@ -16,7 +17,6 @@ import { toast } from 'sonner'
 
 const MEMBER_PAGE = `${RoutePath.SETTINGS}?tab=member`
 
-// Keep the delivered email URL, but no longer expose a personal invitation list.
 const UserOrganizationInvitations: React.FC = () => {
   const { organizationsApi } = useApi()
   const { refreshOrganizations } = useOrganizations()
@@ -64,13 +64,14 @@ const UserOrganizationInvitations: React.FC = () => {
 
   if (!invitationId) return <Navigate to={MEMBER_PAGE} replace />
 
+  if (status === 'joining') return <LoadingStatus title="Joining organization…" offerHelp />
+
   return (
     <PageLayout>
       <PageHeader>
         <PageTitle>Join organization</PageTitle>
       </PageHeader>
       <PageContent>
-        {status === 'joining' && <p role="status">Joining organization...</p>}
         {status === 'failed' && (
           <p role="alert" className="text-body text-destructive">
             Unable to join using this invitation. Sign in with the invited email address, or ask the organization owner

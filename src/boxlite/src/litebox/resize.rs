@@ -165,6 +165,7 @@ fn unconfirmed_resize(error: VmmError) -> BoxliteError {
             "shim has no disk control channel; restart with the current runtime".into(),
         ),
         VmmError::Unsupported(reason) => BoxliteError::Unsupported(reason.into()),
+        VmmError::PauseCancelled(reason) => unknown(reason),
         // The device stopped before or during the growth.
         VmmError::Runtime(BoxliteError::Engine(reason)) => BoxliteError::Engine(format!(
             "disk resize completion is unknown: {reason}; query allocation or retry the target"

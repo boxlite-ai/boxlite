@@ -15,6 +15,7 @@ use std::fs::{self, File};
 use std::io::Seek;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
@@ -296,6 +297,7 @@ impl RunningDisks {
         pid: u32,
         staging: &Path,
         cancel: &CancellationToken,
+        resume_failed: &AtomicBool,
     ) -> BoxliteResult<()> {
         let check = || {
             if cancel.is_cancelled() {
@@ -311,7 +313,8 @@ impl RunningDisks {
         let mut guard = ResumeGuard {
             socket_path: socket_path.clone(),
             slot_dir: slot_dir.clone(),
-            resumed: false,
+            state: ResumeState::Pending,
+            resume_failed,
         };
         pause(&socket_path, &mut guard)?;
         check()?;
@@ -339,8 +342,11 @@ impl RunningDisks {
         copy(&self.disks.vda, &top)?;
         copy(&self.disks.vdb, &staging.join(GUEST_ROOTFS_FILENAME))?;
         check()?;
+        // Mark failed before sending so Drop cleans the capture slot without
+        // blocking on a second 120s Resume RPC if this call fails or panics.
+        guard.state = ResumeState::Failed;
         expect(&socket_path, VmCommand::Resume, VmReply::Resumed)?;
-        guard.resumed = true;
+        guard.state = ResumeState::Done;
         remove_capture_dir_ignore_not_found(&slot_dir)?;
         check()?;
         // Copy from the descriptors opened while paused so any later path change
@@ -367,6 +373,13 @@ fn copy(mut src: &File, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn control_error_to_boxlite(error: ControlError) -> BoxliteError {
+    match error {
+        ControlError::InvalidState(msg) => BoxliteError::InvalidState(msg),
+        other => BoxliteError::Engine(other.to_string()),
+    }
+}
+
 fn send(socket: &Path, command: VmCommand) -> BoxliteResult<VmReply> {
     match vmm_socket::exchange(
         socket,
@@ -376,11 +389,11 @@ fn send(socket: &Path, command: VmCommand) -> BoxliteResult<VmReply> {
     )? {
         Ok(ControlReply::Vm(reply)) => Ok(reply),
         Ok(_) => Err(invalid()),
-        Err(error) => Err(BoxliteError::Engine(error.to_string())),
+        Err(error) => Err(control_error_to_boxlite(error)),
     }
 }
 
-fn pause(socket: &Path, guard: &mut ResumeGuard) -> BoxliteResult<()> {
+fn pause(socket: &Path, guard: &mut ResumeGuard<'_>) -> BoxliteResult<()> {
     match vmm_socket::exchange(
         socket,
         ControlOp::Vm {
@@ -394,12 +407,14 @@ fn pause(socket: &Path, guard: &mut ResumeGuard) -> BoxliteResult<()> {
         Err(error) => {
             if matches!(
                 error,
-                ControlError::Unsupported(_) | ControlError::InvalidInput(_)
+                ControlError::Unsupported(_)
+                    | ControlError::InvalidInput(_)
+                    | ControlError::PauseCancelled(_)
             ) {
                 // These rejections happen before the VM enters the paused state.
-                guard.resumed = true;
+                guard.state = ResumeState::Done;
             }
-            Err(BoxliteError::Engine(error.to_string()))
+            Err(control_error_to_boxlite(error))
         }
     }
 }
@@ -411,28 +426,46 @@ fn expect(socket: &Path, command: VmCommand, expected: VmReply) -> BoxliteResult
     Ok(())
 }
 
-struct ResumeGuard {
-    socket_path: PathBuf,
-    slot_dir: PathBuf,
-    resumed: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeState {
+    Pending,
+    Failed,
+    Done,
 }
 
-impl Drop for ResumeGuard {
+struct ResumeGuard<'a> {
+    socket_path: PathBuf,
+    slot_dir: PathBuf,
+    state: ResumeState,
+    resume_failed: &'a AtomicBool,
+}
+
+impl Drop for ResumeGuard<'_> {
     fn drop(&mut self) {
-        if !self.resumed {
-            if let Err(error) = send(&self.socket_path, VmCommand::Resume) {
-                tracing::warn!(
-                    %error,
-                    "failed to best-effort resume VM after checkpoint interruption"
-                );
+        if self.state == ResumeState::Done {
+            return;
+        }
+        if self.state == ResumeState::Pending {
+            // Mark failed before sending so a panic inside Resume still fences the box.
+            self.resume_failed.store(true, Ordering::Release);
+            match expect(&self.socket_path, VmCommand::Resume, VmReply::Resumed) {
+                Ok(()) => self.resume_failed.store(false, Ordering::Release),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "failed to best-effort resume VM after checkpoint interruption"
+                    );
+                }
             }
-            if let Err(error) = remove_capture_dir_ignore_not_found(&self.slot_dir) {
-                tracing::warn!(
-                    %error,
-                    path = %self.slot_dir.display(),
-                    "failed to clean up checkpoint capture directory"
-                );
-            }
+        } else {
+            self.resume_failed.store(true, Ordering::Release);
+        }
+        if let Err(error) = remove_capture_dir_ignore_not_found(&self.slot_dir) {
+            tracing::warn!(
+                %error,
+                path = %self.slot_dir.display(),
+                "failed to clean up checkpoint capture directory"
+            );
         }
     }
 }

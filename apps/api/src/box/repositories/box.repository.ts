@@ -9,6 +9,7 @@ import { performance } from 'node:perf_hooks'
 import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
+import { Runner } from '../entities/runner.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
@@ -46,6 +47,16 @@ import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 // acquire a lock.
 const PG_LOCK_TIMEOUT_CODE = '55P03'
 const PG_FOREIGN_KEY_VIOLATION_CODE = '23503'
+
+// Both stop and the parked sweep copy the exact PostgreSQL timestamp.
+// Only a completed operation can be replaced by another drain.
+const OPEN_MIGRATIONS = `
+  INSERT INTO box_migration ("boxId", state, "sourceRunnerId", "updatedAt")
+  SELECT id, '${BoxMigrationState.PENDING_EXPORT}', "runnerId", "updatedAt" FROM migration_source
+  ON CONFLICT ("boxId") DO UPDATE SET state = EXCLUDED.state, "updatedAt" = EXCLUDED."updatedAt",
+    "sourceRunnerId" = EXCLUDED."sourceRunnerId", "operationId" = gen_random_uuid(), "runnerId" = NULL,
+    "activeJobId" = NULL, "exportJobId" = NULL, archive = NULL, "arcPath" = '', "targetSequence" = 0, "blockReason" = NULL
+  WHERE box_migration.state = '${BoxMigrationState.COMPLETED}' RETURNING "boxId"`
 
 // Cap how long the proxy auto-start UPDATE waits to acquire the box row's
 // write lock. Concurrent start/stop/sync go through updateWhere(), which holds
@@ -88,8 +99,14 @@ export const BOX_CREATION_LIMIT_EXCLUDED_STATES = [
   BoxState.ARCHIVED,
 ]
 
+class DrainStartConflict extends ConflictException {
+  constructor() {
+    super('Box is on a draining runner. Retry after migration or drain cancellation.')
+  }
+}
+
 // A box the migration marker may claim, with the stamp its claim copies.
-type ParkedBox = { id: string; updatedAt: Date }
+type ParkedBox = { id: string }
 
 // Columns the box table renames away from its property names. RETURNING
 // answers in database column names, so these travel under their column keys
@@ -391,7 +408,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     // A bare insert needs neither callbacks nor the registry credential lock, so
     // the row and its activity marker go in as one statement and one round trip.
     const combinedInsert = onPersist === undefined && initialize === undefined && afterInsert === undefined
-    if (combinedInsert && maxCreatedBoxes === undefined && this.requiresRegistryCredentialLock(box)) {
+    if (combinedInsert && box.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+      if (maxCreatedBoxes !== undefined || this.requiresRegistryCredentialLock(box)) throw new BoxConflictError()
+      await this.insertPoolBox(box)
+    } else if (combinedInsert && maxCreatedBoxes === undefined && this.requiresRegistryCredentialLock(box)) {
       // A speculative create with a proxy-routed image still needs the
       // credential guarantee; fold it into a single autocommit statement
       // (insertBoxWithCredentialLock) instead of paying a transaction.
@@ -482,20 +502,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     )
   }
 
-  // A proxy-routed image needs the organization's credential present for as
-  // long as the Box it authors is invisible: deletion must fail while the
-  // statement runs, and a credential deleted between resolve and insert must
-  // not create the Box. Folding the shared lock, the Box row and its activity
-  // marker into one autocommit statement keeps both guarantees while holding
-  // the lock only for the statement's own duration — the speculative create
-  // previously paid a four-round-trip transaction for the same guarantee.
-  // bool_or consumes all candidates before insertion. Stopping at the first
-  // match could leave the more specific credential unlocked during deletion.
-  // The prefix test mirrors matchingCredential(): a credential prefix is ''
-  // or ends in '/' (enforced by registry_credential_prefix_shape), so
-  // starts_with() is the exact SQL counterpart of String.startsWith and
-  // cannot be widened by wildcard characters in a prefix.
-  private async insertBoxWithCredentialLock(box: Box): Promise<void> {
+  // Turn the single-row INSERT into a SELECT so a failed admission check
+  // writes neither a Box nor its activity marker.
+  private async gatedBoxInsert(box: Box) {
     const manager = this.dataSource.manager
     const [insert, parameters] = await manager
       .createQueryBuilder()
@@ -554,6 +563,40 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       return `$${gatedParameters.length}`
     })
     const gatedInsert = `${insert.slice(0, valuesAt)} SELECT ${selectValues.join(', ')}`
+    return { gatedInsert, gatedParameters }
+  }
+
+  private async insertPoolBox(box: Box): Promise<void> {
+    const { gatedInsert, gatedParameters } = await this.gatedBoxInsert(box)
+    const rows = await this.dataSource.manager.query(
+      `WITH stock AS (
+        ${gatedInsert}
+        WHERE EXISTS (SELECT 1 FROM runner WHERE id = $${gatedParameters.length + 1} AND NOT draining AND NOT unschedulable)
+        RETURNING id, "createdAt"
+      )
+      INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+      SELECT id, "createdAt" FROM stock RETURNING "boxId"`,
+      [...gatedParameters, box.runnerId],
+    )
+    if (!rows.length) throw new BoxConflictError()
+  }
+
+  // A proxy-routed image needs the organization's credential present for as
+  // long as the Box it authors is invisible: deletion must fail while the
+  // statement runs, and a credential deleted between resolve and insert must
+  // not create the Box. Folding the shared lock, the Box row and its activity
+  // marker into one autocommit statement keeps both guarantees while holding
+  // the lock only for the statement's own duration — the speculative create
+  // previously paid a four-round-trip transaction for the same guarantee.
+  // bool_or consumes all candidates before insertion. Stopping at the first
+  // match could leave the more specific credential unlocked during deletion.
+  // The prefix test mirrors matchingCredential(): a credential prefix is ''
+  // or ends in '/' (enforced by registry_credential_prefix_shape), so
+  // starts_with() is the exact SQL counterpart of String.startsWith and
+  // cannot be widened by wildcard characters in a prefix.
+  private async insertBoxWithCredentialLock(box: Box): Promise<void> {
+    const manager = this.dataSource.manager
+    const { gatedInsert, gatedParameters } = await this.gatedBoxInsert(box)
     const { host, repository } = parseImageRef(upstreamRefOf(box.image))
     const credentialPath = `${repository}/`
     const [orgParam, hostParam, pathParam] = [
@@ -701,7 +744,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         for (const key of Object.keys(setValues)) {
           if (setValues[key] === undefined) delete setValues[key]
         }
-        const result = await entityManager
+        const update = entityManager
           .createQueryBuilder()
           .update(Box)
           .set({ ...setValues, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL } as never)
@@ -712,8 +755,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
             pending: whereLifecycle?.pending ?? previousBox.pending,
             organizationId: whereOrganizationId ?? previousBox.organizationId,
           })
-          .returning(EXEC_SNAPSHOT_PROJECTION)
-          .execute()
+        if (whereOrganizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+          update.andWhere(
+            '"runnerId" = :poolRunner AND EXISTS (SELECT 1 FROM runner WHERE id = :poolRunner AND NOT draining AND NOT unschedulable)',
+            { poolRunner: previousBox.runnerId },
+          )
+        }
+        const result = await update.returning(EXEC_SNAPSHOT_PROJECTION).execute()
         if (!result.affected) {
           throw new BoxConflictError()
         }
@@ -963,13 +1011,17 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     )
   }
 
-  async requestDestroy(box: Box): Promise<Box> {
+  async requestDestroy(box: Box, poolRunnerId?: string): Promise<Box> {
     const previousBox = { ...box }
     Object.assign(box, Box.getSoftDeleteUpdate(box))
     box.assertValid()
     const invariantChanges = box.enforceInvariants()
     const runnerRelease = invariantChanges.runnerId === null ? ', "runnerId" = NULL' : ''
 
+    const poolGuard = poolRunnerId
+      ? `AND "organizationId" = $7 AND "runnerId" = $8 AND "desiredState" <> $3
+         AND EXISTS (SELECT 1 FROM runner WHERE id = $8 AND (draining OR unschedulable))`
+      : ''
     const destroyed = await this.manager.query(
       `WITH destroyed AS (
          UPDATE box
@@ -980,13 +1032,22 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
          WHERE id = $1
            AND state = $4
            AND pending = $5
+           ${poolGuard}
          RETURNING id, "runnerId", "updatedAt"
        ), credentials AS (
          DELETE FROM secret_credential
          WHERE box_id IN (SELECT id FROM destroyed)
        )
        SELECT id, "runnerId", "updatedAt" FROM destroyed`,
-      [box.id, box.name, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending, box.pending],
+      [
+        box.id,
+        box.name,
+        BoxDesiredState.DESTROYED,
+        previousBox.state,
+        previousBox.pending,
+        box.pending,
+        ...(poolRunnerId ? [BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, poolRunnerId] : []),
+      ],
     )
     if (destroyed.length !== 1) throw new BoxConflictError()
     box.runnerId = destroyed[0].runnerId
@@ -1017,11 +1078,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       lockTimeoutMs?: number
       ownsLock?: () => Promise<boolean>
       cause?: BoxStateCause
+      onLocked?: (manager: EntityManager, current: Box) => Promise<void>
     },
   ): Promise<Box> {
     const { updateData, whereCondition, lockTimeoutMs } = params
 
-    const [updatedBox, previousBox] = await this.manager.transaction(async (entityManager) => {
+    const [updatedBox, previousBox, openedMigration] = await this.manager.transaction(async (entityManager) => {
       if (lockTimeoutMs !== undefined) {
         await entityManager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
       }
@@ -1042,6 +1104,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         throw new BoxConflictError()
       }
 
+      if (
+        box.state === BoxState.STOPPED &&
+        updateData.desiredState === BoxDesiredState.STARTED &&
+        (await this.isDraining(entityManager, box.runnerId))
+      )
+        throw new DrainStartConflict()
+      await params.onLocked?.(entityManager, box)
       const previousBox = { ...box }
 
       Object.assign(box, updateData)
@@ -1072,13 +1141,34 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }
 
-      return [box, previousBox] as const
+      const stopped =
+        previousBox.state !== BoxState.STOPPED &&
+        box.state === BoxState.STOPPED &&
+        box.desiredState === BoxDesiredState.STOPPED &&
+        !box.pending
+      const opened =
+        stopped &&
+        box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION &&
+        (await this.isDraining(entityManager, box.runnerId)) &&
+        (await this.openMigrations(entityManager, [box])) > 0
+      return [box, previousBox, opened] as const
     })
 
+    if (openedMigration) this.eventEmitter.emit(BoxEvents.MIGRATION_OPENED, id)
     await this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)
     this.emitUpdateEvents(updatedBox, previousBox, params.cause)
     await this.afterBoxWrite(updatedBox, previousBox)
     return updatedBox
+  }
+
+  private async isDraining(manager: EntityManager, runnerId?: string | null): Promise<boolean> {
+    if (!runnerId) return false
+    const runner = await manager.findOne(Runner, {
+      select: { draining: true },
+      where: { id: runnerId },
+      lock: { mode: 'pessimistic_read' },
+    })
+    return !!runner?.draining
   }
 
   /**
@@ -1114,6 +1204,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
         const raw = (result.raw as Box[])[0]
         if (!raw) return null
+        // Check the owner returned by the locked write, including a concurrent
+        // switch to B. Throwing rolls back the proxy intent and its timestamp.
+        if (await this.isDraining(entityManager, raw.runnerId)) throw new DrainStartConflict()
 
         // RETURNING * yields a plain pg row; hydrate it into a real Box so the
         // value honors the Promise<Box> contract and downstream consumers (the
@@ -1134,7 +1227,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       // Lock wait exceeded lock_timeout: the row is being started/stopped
       // concurrently, so we lost the race. No-op — same semantics as a zero-row
       // match. Any other DB error propagates for the caller to handle.
-      if ((err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
+      if (err instanceof DrainStartConflict || (err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
         return null
       }
       throw err
@@ -1198,8 +1291,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     return entityManager
       .createQueryBuilder(Box, 'box')
       .select('box.id', 'id')
-      .addSelect('box.updatedAt', 'updatedAt')
       .where('box.runnerId IN (:...runnerIds)', { runnerIds })
+      .andWhere({ organizationId: Not(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) })
       .andWhere('box.state = :state', { state: BoxState.STOPPED })
       .andWhere('box.desiredState = :desiredState', { desiredState: BoxDesiredState.STOPPED })
       .andWhere('box.pending = false')
@@ -1222,34 +1315,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * @returns How many boxes got a migration — the rows the guard let through.
    */
   private async openMigrations(entityManager: EntityManager, parked: ParkedBox[]): Promise<number> {
-    // ON CONFLICT names the row already there by the table's own name, and the
-    // guard is written against that name by hand: an object-form condition is
-    // built against the builder's alias for the target instead, which is the
-    // entity's table path — under a non-default schema that is quoted whole,
-    // as "schema.box_migration", a table no clause of the statement has.
-    const conflictTarget = entityManager.connection.getMetadata(BoxMigration).tableName
-
-    const claimed = await entityManager
-      .createQueryBuilder()
-      .insert()
-      .into(BoxMigration)
-      .values(
-        parked.map(({ id, updatedAt }) => ({
-          boxId: id,
-          state: BoxMigrationState.PENDING_EXPORT,
-          updatedAt,
-        })),
-      )
-      .orUpdate(['state', 'updatedAt'], ['boxId'], {
-        overwriteCondition: {
-          where: `"${conflictTarget}"."state" = :claimable`,
-          parameters: { claimable: BoxMigrationState.COMPLETED },
-        },
-      })
-      .returning('"boxId"')
-      .execute()
-
-    return (claimed.raw as Array<{ boxId: string }>).length
+    const rows: Array<{ boxId: string }> = await entityManager.query(
+      `WITH migration_source AS (SELECT id, "runnerId", "updatedAt" FROM box WHERE id = ANY($1))
+       ${OPEN_MIGRATIONS}`,
+      [parked.map((box) => box.id)],
+    )
+    return rows.length
   }
 
   async completeCreateBox(boxId: string, runnerId: string, updateData: Partial<Box>): Promise<Box | null> {
@@ -1484,7 +1555,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   }
 
   private async updateWithLastActivity(
-    previousBox: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'organizationId'>,
+    previousBox: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'organizationId' | 'runnerId'>,
     updateData: Partial<Box>,
     box: Box,
   ): Promise<void> {
@@ -1504,7 +1575,22 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         organizationId: previousBox.organizationId,
       })
       .returning(EXEC_SNAPSHOT_PROJECTION)
+    const stopped =
+      previousBox.state !== BoxState.STOPPED &&
+      box.state === BoxState.STOPPED &&
+      box.desiredState === BoxDesiredState.STOPPED &&
+      !box.pending
+    if (stopped) update.andWhere('"runnerId" IS NOT DISTINCT FROM :source', { source: previousBox.runnerId ?? null })
     const [updateStatement, parameters] = update.getQueryAndParameters()
+    const checkDrain = stopped && previousBox.runnerId && box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION
+    // Read the new stamp from RETURNING. A drain begun after the statement
+    // snapshot is covered by the parked sweep and the start-side guard.
+    const migration = checkDrain
+      ? `, migration_source AS (
+         SELECT b.id, b."runnerId", b."updatedAt" FROM updated_box b
+         JOIN runner r ON r.id = b."runnerId" WHERE r.draining
+       ), opened AS (${OPEN_MIGRATIONS})`
+      : ''
     const rows = (await this.manager.query(
       `WITH updated_box AS (${updateStatement}), activity AS (
          INSERT INTO box_last_activity ("boxId", "lastActivityAt")
@@ -1512,13 +1598,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
          ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
          RETURNING "boxId"
        )
-       SELECT updated_box.* FROM updated_box`,
+       ${migration}
+       SELECT updated_box.*${checkDrain ? ', EXISTS(SELECT 1 FROM opened) AS opened' : ''} FROM updated_box`,
       parameters,
-    )) as Array<Partial<Box>>
+    )) as Array<Partial<Box> & { opened?: boolean }>
     if (rows.length === 0) throw new BoxConflictError()
-    // Same write-through contract as the admission branch: the row as of this
-    // write is the authoritative projection for the caller's in-memory entity.
-    Object.assign(box, rows[0])
+    const { opened, ...stamped } = rows[0]
+    Object.assign(box, stamped)
+    if (opened) this.eventEmitter.emit(BoxEvents.MIGRATION_OPENED, box.id)
   }
 
   /**

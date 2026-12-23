@@ -5,6 +5,7 @@ package boxlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -13,7 +14,78 @@ import (
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 )
 
+func checkpointImage(info *boxlite.BoxInfo) (string, error) {
+	digest := ""
+	if info.ResolvedImage != nil {
+		digest = info.ResolvedImage.ManifestDigest
+	}
+	return checkpoint.PinImage(info.Image, digest)
+}
+
+// Bind the image and mount checks to a single native identity.
+func (c *Client) runningImage(ctx context.Context, id string) (string, string, error) {
+	info, err := c.nativeBoxInfo(ctx, id)
+	if err != nil {
+		return "", "", err
+	}
+	if info.State != boxlite.StateRunning {
+		return "", "", fmt.Errorf("migration source is not running")
+	}
+	pinned, err := checkpointImage(info)
+	if err != nil {
+		return "", info.ID, nil
+	}
+	return pinned, info.ID, nil
+}
+
+func (c *Client) MigrationSource(ctx context.Context, id string) (string, string, error) {
+	pin, native, err := c.runningImage(ctx, id)
+	if err != nil || pin == "" {
+		return "", "", err
+	}
+	required, err := c.migrationRequiresAgents(ctx, native)
+	if errors.Is(err, checkpoint.ErrMigrationMounts) {
+		return "", "unsupported", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if required {
+		return pin, "required", nil
+	}
+	return pin, "none", nil
+}
+
+func (c *Client) migrationRequiresAgents(ctx context.Context, native string) (bool, error) {
+	box, err := c.runtime.Get(ctx, native)
+	if err != nil {
+		return false, err
+	}
+	defer box.Close()
+	binds, err := c.exportedMigrationBinds(ctx, box)
+	return len(binds) > 0, err
+}
+
+func (c *Client) exportedMigrationBinds(ctx context.Context, box *boxlite.Box) ([]migrationBind, error) {
+	options, err := box.Mount().RunnerExportMounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if options["volumes"] == nil || options["mounts"] == nil {
+		return nil, fmt.Errorf("missing export mount configuration")
+	}
+	return c.migrationBinds(options)
+}
+
+func (c *Client) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {
+	return c.captureCheckpoint(ctx, id, dir, checkpoint.KindDisk, true)
+}
+
 func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error) {
+	return c.captureCheckpoint(ctx, boxId, destDir, kind, false)
+}
+
+func (c *Client) captureCheckpoint(ctx context.Context, boxId, destDir, kind string, migration bool) (checkpoint.CaptureResult, error) {
 	requiredState, options := boxlite.StateStopped, boxlite.ExportOptions{}
 	switch kind {
 	case "", checkpoint.KindDisk:
@@ -35,19 +107,22 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 	if info.State != requiredState {
 		return checkpoint.CaptureResult{}, fmt.Errorf("checkpoint source must be %s (got %s)", requiredState, info.State)
 	}
-	digest := ""
-	if info.ResolvedImage != nil {
-		digest = info.ResolvedImage.ManifestDigest
-	}
-	pinned, err := checkpoint.PinImage(info.Image, digest)
+	pinned, err := checkpointImage(info)
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
+	}
+	var requiresAgents bool
+	if migration {
+		requiresAgents, err = c.migrationRequiresAgents(ctx, info.ID)
+		if err != nil {
+			return checkpoint.CaptureResult{}, err
+		}
 	}
 	archive, err := c.exportBoxWithOptions(ctx, boxId, destDir, options)
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
-	result := checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: pinned}
+	result := checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: pinned, SourceNativeID: info.ID, RequiresAgents: requiresAgents}
 	if options.IncludeMemory {
 		result.MemorySizeBytes, err = readExportedCheckpointMemorySizeBytes(destDir, archive)
 		if err != nil {
@@ -166,13 +241,9 @@ func (c *Client) checkPublicName(ctx context.Context, lease *checkpoint.TargetLe
 	return nil
 }
 
-// ImportBox restores an archive as a stopped box named after the control
-// plane's box id, which is how every other runner call addresses it.
-//
-// An IMPORT_BOX job can be redelivered — the runner can restart between the
-// import finishing and the job being marked COMPLETED — and importing twice
-// would leave a second box holding the same disk. A box that is already present
-// therefore satisfies the job.
+// ImportBox opens an archive under its native name. A caller requesting an
+// existing name gets the existing Box. Migration uses RestoreCheckpoint to
+// validate operation ownership before publishing a candidate.
 func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error {
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
 	if err != nil {

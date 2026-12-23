@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BoxliteError } from '@/api/errors'
 import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { TabIcon } from '@/components/ui/TabIcon'
 import { AsciiButton } from '@/components/ascii'
@@ -16,7 +15,7 @@ import { useConfig } from '@/hooks/useConfig'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { queryKeys } from '@/hooks/queries/queryKeys'
-import { prepareSignIn } from '@/lib/auth-session'
+import { openHostedSignIn, prepareSignIn } from '@/lib/auth-session'
 import { handleApiError } from '@/lib/error-handling'
 import { REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
@@ -31,7 +30,7 @@ import {
 } from '@phosphor-icons/react'
 import { useQuery } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
-import { ArrowUpRight, Check, Copy } from '@/components/ui/icon'
+import { Check, Copy } from '@/components/ui/icon'
 import { Button } from '@/components/ui/button'
 import React, { useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
@@ -166,7 +165,7 @@ function ReferralLoadError({ error, retry }: { error: Error; retry: () => void }
   function signInAgain() {
     const returnTo = location.pathname + location.search + location.hash
     prepareSignIn(returnTo)
-    void signinRedirect({ state: { returnTo } })
+    void openHostedSignIn(signinRedirect, returnTo)
   }
 
   return (
@@ -360,96 +359,9 @@ const OrganizationGeneral: React.FC = () => {
   )
 }
 
-function WebhookSettings({ organizationId }: { organizationId: string }) {
-  const { webhooksApi } = useApi()
-  const pendingTab = React.useRef<Window | null>(null)
-  const [opening, setOpening] = useState(false)
-  const [error, setError] = useState<'blocked' | 'disabled' | 'forbidden' | 'failed' | null>(null)
-
-  useEffect(() => {
-    return () => {
-      pendingTab.current?.close()
-      pendingTab.current = null
-    }
-  }, [])
-
-  async function openPortal() {
-    if (pendingTab.current) return
-    // Open during the click so the browser allows the tab while we fetch a single-use link.
-    const tab = window.open('about:blank', '_blank')
-    if (!tab) {
-      setError('blocked')
-      return
-    }
-    pendingTab.current = tab
-    setOpening(true)
-    setError(null)
-    try {
-      tab.opener = null
-      const { data } = await webhooksApi.webhookControllerGetAppPortalAccess(organizationId)
-      if (pendingTab.current !== tab || tab.closed) return
-      const url = new URL(data.url)
-      if (url.protocol !== 'https:') throw new Error('Invalid portal URL')
-      tab.location.replace(url.href)
-    } catch (cause) {
-      tab.close()
-      if (cause instanceof BoxliteError && cause.statusCode === 403) setError('forbidden')
-      else if (cause instanceof BoxliteError && cause.code === 'webhooks_disabled') setError('disabled')
-      else setError('failed')
-    } finally {
-      pendingTab.current = null
-      setOpening(false)
-    }
-  }
-
-  if (error === 'disabled' || error === 'forbidden') {
-    return (
-      <p role="alert" className="text-meta text-muted-foreground">
-        {error === 'forbidden'
-          ? 'You no longer have access to manage webhooks.'
-          : 'Webhooks are disabled on this deployment.'}
-      </p>
-    )
-  }
-
-  return (
-    <section aria-labelledby="webhook" className="rounded-surface border border-border p-5">
-      <h2 id="webhook" className="text-em font-semibold">
-        Webhook
-      </h2>
-      <div className="mt-4 flex flex-col items-start justify-between gap-4 sm:flex-row">
-        <div>
-          <h3 className="text-body font-semibold">Event subscriptions</h3>
-          <p className="mt-1 max-w-lg text-meta text-muted-foreground">
-            Manage endpoints, choose which Box and volume events to receive, and review delivery attempts.
-          </p>
-        </div>
-        <Button type="button" variant="outline" onClick={openPortal} disabled={opening} aria-busy={opening}>
-          {opening ? 'Opening…' : 'Open Svix Portal'}
-          <ArrowUpRight aria-hidden />
-          <span className="sr-only"> in a new tab</span>
-        </Button>
-      </div>
-      {error && (
-        <p role="alert" className="mt-2 text-meta text-destructive">
-          {error === 'blocked'
-            ? 'Allow pop-ups for this site and try again.'
-            : 'Could not open the Svix portal. Please try again.'}
-        </p>
-      )}
-    </section>
-  )
-}
-
 const OrganizationSettings: React.FC = () => {
   usePageTitle('Organization')
-  const { webhooksEnabled } = useConfig()
-  const { selectedOrganization, authenticatedUserOrganizationMember, organizationMembersStatus } =
-    useSelectedOrganization()
-  const canManageWebhooks =
-    webhooksEnabled === true &&
-    organizationMembersStatus === 'ready' &&
-    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const { selectedOrganization } = useSelectedOrganization()
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedTab = searchParams.get('tab')
   const tab = selectedTab === 'member' || selectedTab === 'settings' ? selectedTab : 'general'
@@ -492,9 +404,6 @@ const OrganizationSettings: React.FC = () => {
         </TabsContent>
         <TabsContent value="settings" className="space-y-5 pt-6">
           <ProductAnalyticsSettings />
-          {canManageWebhooks && (
-            <WebhookSettings key={selectedOrganization.id} organizationId={selectedOrganization.id} />
-          )}
         </TabsContent>
         <TabsContent value="member" className="pt-6">
           <OrganizationMembers key={selectedOrganization.id} />

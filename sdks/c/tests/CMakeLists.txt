@@ -47,6 +47,7 @@ set(TEST_TARGETS
     test_registries
     test_ssh
     test_ssh_integration
+    test_full_checkpoint_integration
     test_sync_exec
 )
 
@@ -105,6 +106,7 @@ set_tests_properties(test_ssh PROPERTIES LABELS "unit")
 set_tests_properties(test_sync_exec PROPERTIES LABELS "unit")
 
 set_tests_properties(test_ssh_integration PROPERTIES LABELS "integration" TIMEOUT 900)
+set_tests_properties(test_full_checkpoint_integration PROPERTIES LABELS "integration" TIMEOUT 900)
 
 message(STATUS "BoxLite C Tests Configuration:")
 message(STATUS "  Include dir: ${BOXLITE_INCLUDE_DIR}")

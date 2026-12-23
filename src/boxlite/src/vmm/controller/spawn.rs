@@ -420,6 +420,7 @@ impl<'a> ShimSpawner<'a> {
     fn spawn_child(
         &self,
         jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        require_cgroup: bool,
     ) -> BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)> {
         #[cfg(target_os = "linux")]
         self.apply_cpu_quota()?;
@@ -429,11 +430,16 @@ impl<'a> ShimSpawner<'a> {
         let stderr_file = self.create_stderr_file()?;
 
         #[cfg(target_os = "linux")]
-        if let Some(spawned) = self.try_spawn_no_fork_child(jail, no_args, &stderr_file)? {
+        if let Some(spawned) =
+            self.try_spawn_no_fork_child(jail, no_args, &stderr_file, require_cgroup)?
+        {
             return Ok(spawned);
         }
 
-        self.spawn_command_child(jail.try_command(self.binary_path, no_args)?, stderr_file)
+        self.spawn_command_child(
+            jail.try_command_with_cgroup(self.binary_path, no_args, require_cgroup)?,
+            stderr_file,
+        )
     }
 
     fn finish_spawn(
@@ -443,7 +449,7 @@ impl<'a> ShimSpawner<'a> {
         child_setup: Option<watchdog::ChildSetup>,
         config_json: &str,
     ) -> BoxliteResult<SpawnedShim> {
-        let (mut guard, stdin) = self.spawn_child(jail)?;
+        let (mut guard, stdin) = self.spawn_child(jail, false)?;
         if let Some(stdin) = stdin {
             self.write_config_stdin(&mut guard, stdin, config_json)?;
         }
@@ -537,10 +543,11 @@ impl<'a> ShimSpawner<'a> {
         detach: bool,
         permit: Option<BeforeWrite<'_>>,
     ) -> BoxliteResult<SpawnedShim> {
+        let require_cgroup = permit.is_some() && self.options.advanced.security.jailer_enabled;
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
         let prepare = async {
-            jail.prepare_async().await?;
-            self.spawn_child(&jail)
+            jail.prepare_async(require_cgroup).await?;
+            self.spawn_child(&jail, require_cgroup)
         };
         self.finish_spawn_async(prepare, keepalive, child_setup, config_json, permit)
             .await
@@ -552,8 +559,10 @@ impl<'a> ShimSpawner<'a> {
         jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
         args: &[String],
         stderr_file: &std::fs::File,
+        require_cgroup: bool,
     ) -> BoxliteResult<Option<(ChildGuard, Option<ChildStdinHandle>)>> {
-        let Some(mut plan) = jail.build_linux_spawn_plan(self.binary_path, args)? else {
+        let Some(mut plan) = jail.build_linux_spawn_plan(self.binary_path, args, require_cgroup)?
+        else {
             return Ok(None);
         };
         self.configure_env(&mut plan.cmd);

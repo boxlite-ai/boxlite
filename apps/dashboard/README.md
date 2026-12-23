@@ -86,11 +86,31 @@ The production build uses a separate directory and excludes the mock worker.
 Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters, reload, Back and automated accessibility.
 It also checks Box selection, audit history, terminal sizing and returning to the list.
 
+The [inspector focus checks](scripts/tests/box-focus.mjs) delay mock replies while the dashboard polls normally.
+They track the original **Start** button because a poll can replace it before Playwright checks whether it disappeared.
+
+| Before the poll | While the list reply is pending | After the reply |
+| --- | --- | --- |
+| Focus **Terminal** | Chromium blurs the disabled button | Focus returns to that exact button |
+| Focus **Terminal** | Visit search and leave it | Focus stays off **Terminal** |
+| Focus **Next Box** on **batch-worker** | Go Back to **web-api**, then Forward to **batch-worker** | Focus stays on the page body even though the same button is available |
+| Start **batch-worker** | Keep the start request pending | **Start** stays disabled and does not reclaim focus when the operation finishes |
+| Start **batch-worker** and focus **Next Box** | Keep the start request pending | **Next Box** regains focus and keeps it when the operation finishes |
+| Start **batch-worker** and focus **Next Box** | Finish Start first and verify the inspector stays locked | **Next Box** regains focus and **Start** becomes available |
+
 At 360px tall, Playwright checks scrolling, reopening after reload and resizing across 1024px.
 It also checks Escape, focus return and accessibility in the open drawer at 375px and 1023px wide.
 
 At 375px, it waits for populated Checkpoints, Images, registries, image details, Quickstart, Applet, members and invitations before running axe.
+
 At 320px, it checks both Audit views, Applet details, provider sign-in, billing usage and history, and the profile menu.
+
+At the same width, it checks sign-in failures, account-switch failures and the static sign-in error page.
+The error page must ignore query text, load without scripts and expose a keyboard-accessible return link.
+
+Run `make test:apps:dashboard:auth0` to check the [production layout](../infra/auth0/branding/README.md#production-page-layout)
+with tall, narrow and right-to-left prompts, the styled Forms and a login flow with intercepted browser traffic.
+The [branding workflow](../infra/docs/identity-and-mail.md#independent-branding-updates) checks the deployed identity provider.
 
 Check the public frame before access, then verify the selected tabs, keyboard scrolling and action names against the rendered page.
 [Dashboard Tests](../../.github/workflows/README.md#dashboard-browser-checks) also enforces Lighthouse budgets.
@@ -101,6 +121,35 @@ Lighthouse launches Chrome with `--disable-dev-shm-usage` to use temporary files
 Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
 
 These lab checks use a returning mock user. They cannot establish live authentication, API latency or complete accessibility.
+
+### Console startup
+
+The browser can download the public frame while the bootstrap script clears the GitHub callback URL.
+Only then can the frame run. Its static dependencies stay separate from the application and optional routes.
+
+```text
+HTML ─┬─ bootstrap → clear callback ─┐
+      └─ preload frame ─────────────┴─ render public frame ─┬─ read public configuration ─┐
+                                                          └─ load application ─────────┴─ check access → Boxes
+```
+
+On a cold visit to `/dashboard/boxes` in production, check the Network panel.
+The frame should download once and the configuration request should start before the main script finishes.
+
+The configuration provider shares the pending or cached result.
+Registration can refresh it.
+Mock builds wait for the service worker before requesting configuration.
+
+Keep the bootstrap group first in [Vite](vite.config.mts). Rolldown assigns shared dependencies to the first matching group.
+Keep application helpers out of bootstrap so URL cleanup runs independently.
+
+The browser checks allow 25 startup scripts before interaction.
+The static sign-in error page must work without any scripts or module preloads.
+Returning from hosted sign-in with Back skips the configuration read and goes home.
+
+Compare the five Lighthouse reports per device, including the `boxlite-fleet-ready` mark for populated rows.
+That mark records browser time in the trace.
+Lighthouse simulates paint times separately.
 
 ## Create Box sizing
 
@@ -224,15 +273,23 @@ No separate console login, cookie client or production mock backend is required.
 
 ## New-account registration
 
-When the API publishes `legal` in `/api/config`, the console shows the Terms of
-Service and Privacy Policy links before starting sign-in. After OIDC sign-in,
-the console checks `GET /users/me` before loading organization features.
+Fresh visits start hosted sign-in directly, including when `/api/config` publishes
+`legal`. The registration form shows the Terms of Service and Privacy Policy.
+
+| Entry | Console and provider sequence | Destination |
+| --- | --- | --- |
+| Fresh visit | Hosted sign-in → Console checks `GET /users/me` | Requested page after organization checks |
+| Registration required | Refresh configuration → show terms → submit acceptance | Resume the same request |
+| Back or Cancel during hosted sign-in | Discard the pending destination → replace the current history entry | BoxLite homepage |
+| Sign-in failed | Show the error → retry or choose another account | Resume the validated local link |
+
 A `registration_required` response refreshes the API configuration and opens
 the registration form at the current URL, including in a tab opened before
 the API enabled the requirement. Ordinary sign-in uses the account check without
 a second configuration request. Removing an invalid referral checks the account
-again before loading organization features. If a required configuration refresh
-stalls for ten seconds, select **Try again** to retry.
+again before loading organization features.
+
+If a required configuration refresh stalls for ten seconds, select **Try again** to retry.
 
 New users must tick the checkbox before submitting. The console sends the
 versions shown on the form, and a version mismatch refreshes the links and
@@ -328,11 +385,14 @@ Server events use the same OIDC subject as their distinct ID, so they join that 
 
 For identity, `before_send` passes only `$identify`, `$create_alias` and `$groupidentify`. They keep route-template URLs, `$set` and the `$initial_utm_*` fields of `$set_once`.
 
-Requests go through the first-party `/ingest` on the Console's own origin (see the [API proxy](../api/README.md#first-party-posthog-proxy)). Ad blockers that drop the PostHog host then keep the link.
+Identity requests start on the Console's first-party [`/ingest` proxy](../api/README.md#first-party-posthog-proxy). Ad blockers that drop the PostHog host then keep the link.
+The SDK sends the website alias immediately because queued requests retain their destination but use the headers active at dispatch.
+The Console enables batching only while using the authenticated relay.
 
 When upgrading posthog-js, check that both proxies preserve the SDK's `/flags/?v=4` requests.
 The [delivery test](src/lib/tests/posthog-delivery.test.tsx) intercepts real SDK requests for identity, redacted errors and opt-out.
-It checks that only the organization relay receives the member's bearer token.
+It checks that the initial identity and alias requests carry no bearer token.
+The proxy strips credentials before forwarding, including on retries after a host switch.
 
 The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 
@@ -364,6 +424,12 @@ PostHog project settings control replay availability, sampling and minimum durat
 The Console loads the error reporter only after a fresh `reportsEnabled: true` decision.
 It submits pending [signup attribution](../api/README.md#signup-attribution) separately after a fresh `signupEnabled: true` decision.
 
+The Console disables PostHog’s beacon transport because `sendBeacon` cannot carry the [relay](../api/README.md#console-recordings-relay) headers on page exit.
+For example, a final error batch needs both the current bearer token and the redacted format marker.
+
+The SDK uses fetch with keepalive for small batches when available. Larger batches can exceed the browser’s shared keepalive budget and may be lost.
+The [delivery test](src/lib/tests/posthog-delivery.test.tsx) checks both headers after a token refresh while replay and error batches are queued.
+
 ```text
 Signed-in member → organization preference
                    ├─ usage off or read failed → no capture or attribution
@@ -391,16 +457,51 @@ An organization switch, token loss, sign-out or disabling both features clears r
 
 ### Webhook
 
-The Dashboard shows this section only after it confirms you own the selected
+The Dashboard shows this page only after it confirms you own the selected
 organization and the API reports `webhooksEnabled: true` in `GET /api/config`.
 For self-hosted deployments,
 [configure Svix on the API](../api/src/webhook/README.md#configuration)
 and reload the Dashboard.
 
-Under **Organization → Settings → Webhook**, select **Open Svix Portal** to
-manage endpoints and review delivery attempts for the selected organization.
-Each click requests a fresh single-use link and opens the portal in a new tab.
-If the session expires, open the portal again from Settings.
+Open **Management → Webhooks** directly below **API Keys** in the sidebar or drawer.
+Enter or replace the public HTTPS callback URL and select **Save**.
+This single address receives the organization’s Box and Volume events.
+
+While the change syncs, the previous address may still receive deliveries.
+**Configured** means BoxLite has confirmed the saved address.
+To verify signatures, select **Show** and store the signing secret securely on your receiver.
+
+| Action | What happens |
+| --- | --- |
+| **Test** | Sends a new signed `svix.ping` message, even when you have a failed event open. |
+| **Check again** | Looks up the same test after a timeout. Results expire after five minutes or a callback change. |
+| **Refresh** | Fetches recent messages without sending a test. The list also refreshes after a test. |
+
+The spinner stays visible and **Test** stays disabled while the Dashboard waits 1.5 seconds between checks for pending results or HTTP 503.
+Results include the HTTP status and duration when available.
+Delivery may succeed even if confirmation times out after 30 seconds.
+
+Below **Signing secret**, **Recent messages** lists up to ten messages for
+this endpoint, newest first. Each row shows the event, local time and delivery
+status. When available, the resource ID and state change help distinguish
+events for the same Box or Volume.
+
+Select **Failed** to see only failed deliveries among the messages shown by **All**.
+Expand a row with a click, Enter or Space to copy its message ID or the resource ID when available.
+
+For example, two `box.state.updated` messages can share a Box ID.
+Use the message ID to find one transition in your receiver logs.
+
+Editing the callback URL keeps the same endpoint, so earlier rows may refer
+to a previous destination. Removing the callback and saving a new one starts
+a separate history.
+
+To stop deliveries, select the red trash icon beside **Save**, then
+choose **Confirm removal**. **Cancel** keeps the callback active.
+
+If existing subscriptions require review, contact support before editing them.
+See the [callback API](../api/src/webhook/README.md#organization-callback) for
+sync states and test limits.
 
 ## Managed checkpoints
 
@@ -834,16 +935,41 @@ prompt is pasted into someone's shell, not into this app.
 
 ## Selection follows the action, not the row count
 
-A table's checkbox column exists to arm a bulk action, so a row that no bulk
-action can touch is not selectable. `VolumeTable` is the worked example: delete
-is its only bulk action, so `enableRowSelection` asks
-`isVolumeDeletable(row.original)` and the checkbox renders disabled for volumes
-already deleted or on their way out.
+Check a Box in List or Card view, or choose **Select page** to check every eligible Box on this page.
+Use Tab and Space to toggle a checkbox. Inspecting a Box leaves the checkboxes alone.
 
-Gating only the count instead — leaving the row selectable and filtering later —
-produces a toast that offers "Delete 0" and a confirmation for "these 0 selected
-volumes". If a new bulk action arrives with a different eligibility rule, the
-predicate becomes the union of them; it must never go back to a bare boolean.
+| Action | Eligible Boxes | Required permission |
+| --- | --- | --- |
+| **Start** | Stopped | Write Boxes |
+| **Stop** | Running | Write Boxes |
+| **Delete** | Available for deletion | Delete Boxes |
+
+A Box needs at least one available action to be selectable. Busy Boxes and those being deleted cannot be checked.
+
+Each button counts its own targets. With both permissions, checking one running and one stopped Box offers **Start 1**, **Stop 1** and **Delete 2**.
+
+**Delete** lists the names for confirmation. Deletion permanently removes each listed Box and everything on its disk.
+
+A refresh locks actions until it succeeds. If the deletion list changes, review the names again.
+
+**Clear** unchecks all Boxes. Changing the filter, page, page size or organization also clears the selection.
+
+Submitting an action clears its targets and sends one request at a time.
+For example, select two stopped Boxes named `batch` and `worker`.
+
+| Step | Operator or server | Dashboard |
+| --- | --- | --- |
+| 1 | Choose **Start 2** | Sends the request for `batch` and queues `worker` |
+| 2 | Choose **Cancel** before the reply | Waits for the request already sent |
+| 3 | The server accepts the request for `batch` | Skips `worker` and reports one accepted, zero failed and one skipped |
+
+Leaving the page or switching organization also stops the queue.
+If a refresh still locks the list when a request finishes, the dashboard skips the remaining requests.
+Review the refreshed list before retrying.
+
+The result counts requests accepted, failed and skipped. Failed requests include the Box name and a reason.
+
+Acceptance means the server received the request. Check each Box’s status to follow the operation.
 
 ## Empty-state presentation
 
@@ -987,8 +1113,8 @@ permissions**. Other members start with **All available permissions**.
 Every preset excludes webhook management.
 
 Only owners can select **Adjust permissions → Webhooks → Manage webhooks**
-to grant `write:webhooks`. The key can manage endpoints and signing secrets,
-replay deliveries and subscribe to organization-wide Box and Volume events
+to grant `write:webhooks`. The key can manage the callback, reveal the signing secret,
+send tests and subscribe to organization-wide Box and Volume events
 even without `read:volumes`. To issue a dedicated webhook key, clear the other
 permissions. See [webhook management access](../api/src/webhook/README.md#webhook-management-access).
 
@@ -1358,15 +1484,24 @@ Usage on Images and Domains wraps as needed. Private registries supports local f
 
 Billing pagers retain Previous on a failed later page with unknown totals. Cached Images refresh failures identify the retained rows as previously loaded data. Unknown invoice statuses preserve the upstream text. Create Box pricing and validation scroll inside the body while header and action footer remain visible.
 
-The signed-out landing state shares the registration entry header and top-aligned,
-left-aligned content layout, a semantic heading,
-and a primary Sign in action with a secondary Use another account recovery action.
-The compact authentication variant has a 360px inner content width.
-An explicit logout remains manual across reloads and Back until authentication succeeds.
-Ordinary unauthenticated visits and expired-session recovery start hosted sign-in once;
-cancellation or failure leaves the same retryable entry screen.
+### Sign in to BoxLite
+
+Fresh visits and expired sessions start hosted sign-in directly.
+The registration form shows the Terms of Service and Privacy Policy when required.
+
+Reopening the Console in the same tab after signing out goes directly to the
+provider with `prompt=login`. Back and Cancel discard the destination but keep
+that login requirement until sign-in succeeds.
+
+Only a sign-in error shows the recovery card, which is up to 400px wide.
+A decorative Scout sits above the heading. The card shows the error and
+offers **Sign in** or **Use another account**.
 
 ## Console navigation
+
+The `/docs` and `/slack` shortcuts open the documentation and community in
+the current tab. Each replaces the shortcut in browser history with its fixed
+destination, so Back returns to the referring page.
 
 At 1024px wide and above, the sidebar opens by default at any window height.
 In short windows, the links scroll independently while the sidebar toggle and profile stay visible.
@@ -1389,7 +1524,7 @@ Opening the drawer preserves your desktop preference.
 | Boxes | Inventory and Quickstart for an empty organization |
 | Resources | Checkpoints, Images, Private registries, Volumes, Domains and Secrets |
 | Applications | CI and Applet |
-| Management | API Keys, Billing, Organization when selected, and Audit with read permission |
+| Management | API Keys, Webhooks for owners when enabled, Billing, Organization when selected, and Audit with read permission |
 
 Use Tab and Shift+Tab to move between links. Escape closes the drawer and returns focus to **Show sidebar**.
 The current destination keeps its route highlight, including on nested pages.
@@ -1857,7 +1992,7 @@ Grouped inputs and textareas inherit their InputGroup surface and focus ring; th
 
 ### Content tabs and template filters
 
-Image views, SDK example languages and Webhook views use the shared underline
+Image views and SDK example languages use the shared underline
 tabs and semantic icons. Template categories remain compact selected choices,
 with category icons and wrapping at constrained widths. Selecting a language
 still changes only the displayed example; selecting an Image view preserves its
@@ -1922,9 +2057,15 @@ continue running. This conservative route warning is not general form-dirty trac
 list-page modal editors already block access to the header.
 
 A failed membership request or session write leaves the current context intact and
-shows a retryable error. Failed invitation entry can be retried through the header.
-Email verification waits for organization selection and does not replay the token
-when React effects rerun. GitHub CI authorization callbacks save the authenticated
+shows a retryable error. After a successful email action, the Console replaces
+the completed link in browser history.
+
+| Link | Console sequence | Recovery |
+| --- | --- | --- |
+| Verify email | Verify once → select organization → open Billing and announce **Email verified** | Open Billing manually if verification or selection fails |
+| Join organization | Accept once → refresh memberships → select organization → open Members | Check the invited address if acceptance fails. If only selection fails, use the organization switcher |
+
+GitHub CI authorization callbacks save the authenticated
 user’s organization session before returning to Connects, including attempts started
 before the session selection rollout. Storage failure keeps a retry action on the callback.
 
@@ -1958,9 +2099,27 @@ On narrow screens, the static **Name or ID** and **Filter** labels occupy the sa
 Search terms, account details, organization names and interactive controls wait for access checks.
 
 Hosted sign-in, registration checks, sign-out and account switching use the same delayed status.
-After five seconds in an entry wait, **Contact support** becomes available. Returning through the browser's back/forward cache restores manual entry.
+After five seconds in an entry wait, **Contact support** becomes available.
 
-Verification, organization selection and failure recovery remain interactive pages.
+Press **Back** from hosted sign-in or cancel at the provider to return to
+[the BoxLite homepage](https://boxlite.ai/). The Console discards the pending
+destination and sends no callback parameters or referrer to the homepage.
+
+The Console marks the history entry that starts sign-in. A cached page checks
+that mark on `pageshow` with `persisted` set. A new document checks it during
+history traversal before starting authentication.
+
+The Console recognizes cancellation after the provider library validates the
+callback. It treats `access_denied` with no description or with
+`User did not authorize the request` as cancellation. Other descriptions,
+invalid state and token exchange failures leave an error visible.
+
+When restoring a saved organization, the public frame stays visible until
+membership is confirmed. If access cannot be confirmed, choose an organization.
+Invitations, email verification, App permissions and details use delayed status
+in the workspace.
+
+GitHub authorization keeps **Back to Connects** available while the request runs.
 Account checks retain their request timeouts, and admitted Console sessions stay
 mounted during background refreshes.
 
@@ -1978,19 +2137,30 @@ retry without claiming success. If provider logout fails after local clear, it
 reports that BoxLite is signed out and offers account choice. Browser Back never
 replays an account-switch URL. No global Google/GitHub logout is requested.
 
-Authentication-error recovery preserves the full local destination, including query
-parameters and fragments, even without saved intent. For example, an invitation
-link retains its invitation ID after retrying sign-in. The destination still passes
-through the same local-route validation.
+| Action | Sequence | Result |
+| --- | --- | --- |
+| Sign out on `https://app.boxlite.ai` | Console clears session → provider returns opaque state to Console root → OIDC client validates pending logout | Open `https://boxlite.ai/` without a query, fragment or referrer |
+| Unmatched logout callback | Stay in the Console and report the failed confirmation | Retry sign-out |
+| Switch account | Clear local session → provider receives `prompt=login` → validate account and membership | Resume the requested page |
 
-Interactive intent is stored per tab until a successful callback. Read operations
-do not consume it, and unsuccessful redirects retain a usable Sign in
-button. Sign in uses ordinary provider authentication. Use another account requests `prompt=login`; account switching is optional rather than a mandatory step. Cancelling returns quietly to manual entry. Only local Console return destinations are accepted; the GitHub recovery route
+The homepage replaces the logout callback in browser history. The Console keeps its
+`no-referrer` policy throughout sign-out.
+
+When sign-in fails, the Console waits for **Sign in** or **Use another account**.
+For example, retrying `/dashboard/user/invitations?id=123#accept` keeps both the
+invitation ID and `#accept`. A protected link takes precedence over any older
+destination in that tab.
+
+**Sign in** retries ordinary provider authentication. **Use another account**
+requests `prompt=login`.
+
+Only local Console return destinations are accepted. The GitHub recovery route
 retains its path without callback credentials. OIDC callback parameters and logout
-routes are not used as return destinations. Explicit account exits also discard
-pending GitHub connection metadata; ordinary reauthentication preserves it. Silent renewal
-and ordinary reload preserve the current organization. Authentication document
-navigation resets connections and in-memory state before another identity enters.
+routes are excluded from return destinations.
+
+Explicit account exits discard pending GitHub connection metadata, while ordinary
+reauthentication preserves it. Silent renewal and ordinary reload preserve the current
+organization. Authentication resets connections and in-memory state before another identity enters.
 
 The hosted identity provider owns the login page. `prompt=login` requests
 reauthentication. This opens the provider login instead of a Console-owned account

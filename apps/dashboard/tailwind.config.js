@@ -6,11 +6,13 @@
 const { createGlobPatternsForDependencies } = require('@nx/react/tailwind')
 const { join } = require('path')
 const plugin = require('tailwindcss/plugin')
+const pixels = require('./console-theme.json')
 
 /** @type {import('tailwindcss').Config} */
 module.exports = {
   darkMode: ['class'],
   content: [
+    join(__dirname, 'auth-error.html'),
     join(__dirname, '{src,pages,components,app}/**/*!(*.spec).{ts,tsx,html}'),
     ...createGlobPatternsForDependencies(__dirname),
   ],
@@ -33,16 +35,16 @@ module.exports = {
         // tall, which pushed every row below it onto a fractional pixel and blurred 1px rules.
         label: ['10px', { lineHeight: '1.2', letterSpacing: '0.12em' }],
         meta: ['12px', { lineHeight: '18px' }],
-        body: ['13px', { lineHeight: '20px' }],
+        body: [`${pixels.body}px`, { lineHeight: '20px' }],
         em: ['15px', { lineHeight: '1.4' }],
-        section: ['20px', { lineHeight: '1.25', letterSpacing: '-0.01em' }],
+        section: [`${pixels.section}px`, { lineHeight: '1.25', letterSpacing: '-0.01em' }],
         page: ['26px', { lineHeight: '32px', letterSpacing: '-0.045em' }],
       },
       borderRadius: {
         // Keep legacy utility sizes flat. Named roles opt controls and surfaces into the shared geometry.
         inset: '4px',
-        control: '8px',
-        surface: '12px',
+        control: `${pixels.control}px`,
+        surface: `${pixels.surface}px`,
         none: '0',
         sm: '0',
         md: '0',

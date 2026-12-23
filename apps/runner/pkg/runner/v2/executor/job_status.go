@@ -35,9 +35,14 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 		}
 
 		requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, response, err := e.client.JobsAPI.UpdateJobStatus(requestCtx, job.GetId()).UpdateJobStatus(*update).Execute()
+		persisted, response, err := e.client.JobsAPI.UpdateJobStatus(requestCtx, job.GetId()).UpdateJobStatus(*update).Execute()
 		cancel()
 		if err == nil {
+			if job.Type == apiclient.JOBTYPE_EXPORT_BOX && update.Status == apiclient.JOBSTATUS_COMPLETED &&
+				(persisted == nil || persisted.Id != job.Id || persisted.Type != job.Type || persisted.Status != update.Status ||
+					persisted.ResourceType != job.ResourceType || persisted.ResourceId != job.ResourceId) {
+				return fmt.Errorf("API did not confirm migration export %s", job.Id)
+			}
 			return nil
 		}
 		if ctx.Err() != nil {

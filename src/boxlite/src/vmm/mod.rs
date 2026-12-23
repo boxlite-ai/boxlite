@@ -158,11 +158,18 @@ impl VmmKind {
 
     /// Host checkpoint platform identifier when this engine supports full
     /// memory checkpoints on the current host, or `None` otherwise.
-    ///
-    /// Fail-closed until engine checkpoint wiring is enabled in a later PR.
     pub(crate) fn memory_checkpoint_platform(self) -> Option<&'static str> {
-        let _ = self;
-        None
+        if self == Self::Native
+            && cfg!(all(
+                feature = "native",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))
+        {
+            Some("linux-x86_64-kvm")
+        } else {
+            None
+        }
     }
 
     /// Validate that full memory checkpoint (`action` = `"export"` or `"restore"`)

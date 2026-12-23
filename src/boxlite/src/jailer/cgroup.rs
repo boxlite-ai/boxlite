@@ -34,6 +34,7 @@ use super::common;
 use super::error::JailerError;
 use crate::runtime::advanced_options::ResourceLimits;
 use crate::runtime::id::BoxID;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::fs;
@@ -206,6 +207,54 @@ pub(super) fn try_kill_cgroup(box_id: &BoxID) -> io::Result<bool> {
 /// absent, `cgroup.kill` is unsupported, or writing failed.
 pub(super) fn kill_cgroup(box_id: &BoxID) -> bool {
     try_kill_cgroup(box_id).unwrap_or(false)
+}
+
+/// Verify a per-box cgroup directory has no live processes in `cgroup.procs`.
+///
+/// Missing directory means no leftover cgroup/process tree (`Ok(())`). A
+/// non-directory, symlink, unreadable directory, or directory missing
+/// `cgroup.procs` fails closed with `BoxliteError::Engine`; a non-empty
+/// `cgroup.procs` fails closed with `BoxliteError::InvalidState`.
+pub(super) fn verify_cgroup_dir_empty(cgroup_dir: &Path) -> BoxliteResult<()> {
+    match fs::symlink_metadata(cgroup_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(BoxliteError::Engine(format!(
+                "cgroup path {} is not a directory",
+                cgroup_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(BoxliteError::Engine(format!(
+                "failed to inspect cgroup {}: {err}",
+                cgroup_dir.display()
+            )));
+        }
+    }
+
+    let procs_path = cgroup_dir.join("cgroup.procs");
+    let contents = fs::read_to_string(&procs_path).map_err(|err| {
+        BoxliteError::Engine(format!("failed to read {}: {err}", procs_path.display()))
+    })?;
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    Err(BoxliteError::InvalidState(format!(
+        "cgroup {} still has live processes: {trimmed}",
+        cgroup_dir.display()
+    )))
+}
+
+/// Verify cgroup v2 is available and the box's cgroup has no live processes.
+pub(super) fn verify_box_cgroup_empty(box_id: &BoxID) -> BoxliteResult<()> {
+    if !is_cgroup_v2_available() {
+        return Err(BoxliteError::Unsupported(
+            super::JAILED_RESTORE_UNSUPPORTED.into(),
+        ));
+    }
+    verify_cgroup_dir_empty(&cgroup_path(box_id.as_str()))
 }
 
 /// Failure classification for sandbox cgroup setup.
@@ -1893,6 +1942,54 @@ mod tests {
         assert!(matches!(
             err,
             CgroupSetupError::Unavailable(JailerError::Cgroup(_))
+        ));
+    }
+
+    #[test]
+    fn verify_cgroup_dir_empty_handles_all_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Missing directory means no leftover process tree.
+        let missing = root.path().join("missing");
+        verify_cgroup_dir_empty(&missing).unwrap();
+
+        // Empty cgroup.procs and whitespace-only cgroup.procs are empty.
+        let empty = root.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        fs::write(empty.join("cgroup.procs"), "").unwrap();
+        verify_cgroup_dir_empty(&empty).unwrap();
+        fs::write(empty.join("cgroup.procs"), " \n\t\n").unwrap();
+        verify_cgroup_dir_empty(&empty).unwrap();
+
+        // Non-empty cgroup.procs fails with InvalidState.
+        fs::write(empty.join("cgroup.procs"), "1234\n").unwrap();
+        let err = verify_cgroup_dir_empty(&empty).unwrap_err();
+        assert!(matches!(err, BoxliteError::InvalidState(_)));
+        assert!(err.to_string().contains("1234"));
+
+        // Existing directory missing cgroup.procs fails closed with Engine.
+        let no_procs = root.path().join("no-procs");
+        fs::create_dir(&no_procs).unwrap();
+        assert!(matches!(
+            verify_cgroup_dir_empty(&no_procs).unwrap_err(),
+            BoxliteError::Engine(_)
+        ));
+
+        // Regular file at cgroup path fails closed with Engine.
+        let file = root.path().join("not-a-dir");
+        fs::write(&file, "").unwrap();
+        assert!(matches!(
+            verify_cgroup_dir_empty(&file).unwrap_err(),
+            BoxliteError::Engine(_)
+        ));
+
+        // Symlink to an empty directory fails closed with Engine.
+        let link = root.path().join("symlink");
+        fs::write(empty.join("cgroup.procs"), "").unwrap();
+        std::os::unix::fs::symlink(&empty, &link).unwrap();
+        assert!(matches!(
+            verify_cgroup_dir_empty(&link).unwrap_err(),
+            BoxliteError::Engine(_)
         ));
     }
 }

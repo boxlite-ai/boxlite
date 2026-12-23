@@ -4,7 +4,17 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Controller, Post, Get, Body, Param, UseGuards, HttpStatus, NotFoundException } from '@nestjs/common'
+import {
+  Controller,
+  Post,
+  Get,
+  Body,
+  Param,
+  UseGuards,
+  HttpStatus,
+  NotFoundException,
+  ForbiddenException,
+} from '@nestjs/common'
 import { ApiTags, ApiOperation, ApiParam, ApiResponse, ApiBearerAuth, ApiHeader } from '@nestjs/swagger'
 import { WebhookService } from '../services/webhook.service'
 import { WebhookManagementGuard } from '../guards/webhook-management.guard'
@@ -43,10 +53,10 @@ export class WebhookController {
   constructor(private readonly webhookService: WebhookService) {}
 
   @Post('organizations/:organizationId/app-portal-access')
-  @UseGuards(WebhookManagementGuard)
-  @ApiResponse(webhookAccessDenied)
+  @RequiredSystemRole(SystemRole.ADMIN)
+  @ApiResponse({ status: 403, description: 'Requires a system administrator API key' })
   @ApiParam({ name: 'organizationId', type: String })
-  @ApiOperation({ summary: 'Get Svix Consumer App Portal access for an organization' })
+  @ApiOperation({ summary: 'Get portal access with a system administrator API key' })
   @ApiResponse({
     status: HttpStatus.OK,
     description: 'App Portal access generated successfully',
@@ -54,6 +64,7 @@ export class WebhookController {
   })
   @ApiResponse(webhooksDisabled)
   async getAppPortalAccess(@AuthContext() auth: OrganizationAuthContext): Promise<WebhookAppPortalAccessDto> {
+    if (!auth.apiKey) throw new ForbiddenException('Requires a system administrator API key')
     return this.webhookService.getAppPortalAccess(auth.organization)
   }
 

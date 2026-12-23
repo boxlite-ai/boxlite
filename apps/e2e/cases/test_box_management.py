@@ -165,3 +165,40 @@ async def test_codebox_script_reads_guest_file(rt, tmp_path):
         output = await client.run("print(open('/tmp/result', 'w').write(str(6 * 7)))")
         assert output.strip() == "2"
         assert (await client.run_script(str(script))).strip() == "42"
+
+
+async def test_provider_code_after_timeout(rt):
+    async with started_client(rt, boxlite.CodeBox, image="python") as client:
+        output = await client.run(
+            "import time; print('started', flush=True); time.sleep(30); print('late')",
+            timeout=2,
+        )
+        assert output.splitlines() == ["started"]
+        assert (await client.run("print(6 * 7)")).strip() == "42"
+
+
+async def test_provider_reconnect(rt, image, e2e_auth):
+    name = e2e_box_name()
+    original = await rt.create(boxlite.BoxOptions(image=image), name=name)
+    try:
+        await wait_for_box_state(rt, original.id, "running")
+        by_name = await rt.get(name)
+        by_id = await rt.get(original.id)
+        assert by_name.id == by_id.id == original.id
+        result = await by_id.exec_sync("printenv", ["BOXLITE_BOX_ID"])
+        assert result.exit_code == 0 and result.stdout.strip() == original.id
+
+        for status in ["running", "stopped"]:
+            query = {"status": status, "pageSize": 100}
+            ids = set()
+            while True:
+                response = await api(e2e_auth, "GET", "boxes?" + urlencode(query))
+                assert response.status == 200
+                page = json.loads(response.body)
+                ids.update(item["box_id"] for item in page["boxes"])
+                if not page.get("next_page_token"):
+                    break
+                query["pageToken"] = page["next_page_token"]
+            assert (original.id in ids) == (status == "running")
+    finally:
+        await remove_box(rt, original.id)

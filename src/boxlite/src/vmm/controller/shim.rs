@@ -753,11 +753,13 @@ impl ShimController {
         if config.checkpoint_restore.is_some() {
             self.engine_type
                 .validate_memory_checkpoint("restore", config.nested_virtualization)?;
-            // A launcher's PID is not proof of exit for a wrapped process tree.
-            if permit.is_none() || self.options.advanced.security.jailer_enabled {
+            if permit.is_none() {
                 return Err(BoxliteError::Unsupported(
                     "restore requires a direct, authorized launch".into(),
                 ));
+            }
+            if self.options.advanced.security.jailer_enabled {
+                crate::jailer::verify_jailed_restore_ready(&self.box_id)?;
             }
         } else if permit.is_some() {
             return Err(BoxliteError::InvalidState(
