@@ -1,0 +1,161 @@
+"""Isolated kind, temporary PostgreSQL and a loopback Compute Engine endpoint."""
+import contextlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+class GCE(BaseHTTPRequestHandler):
+    posts = []
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path)
+        if not path.path.endswith("/regions/us-east5/instances/bulkInsert"):
+            return self.send_error(404)
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.posts.append((urllib.parse.parse_qs(path.query)["requestId"][0], body))
+        # Persist and drop the response. Returning a failure response would
+        # not exercise a lost receipt.
+        self.close_connection = True
+
+    def do_GET(self):
+        uri = urllib.parse.urlsplit(self.path)
+        path = uri.path
+        if path.endswith("release-candidate.json"):
+            raw = (FIXTURES / "release-candidate.json").read_bytes()
+        elif path.endswith("instanceTemplates/next-dev-v1"):
+            raw = (FIXTURES / "template.json").read_bytes().replace(b"cp-dev-runner@", b"cp-local-ha-runner@")
+        elif "/images/" in path:
+            image = "1234" if path.endswith("runner-v1") else "1235"
+            raw = json.dumps(dict(id=image, status="READY", diskSizeGb="20")).encode()
+        elif self.posts and "/aggregated/" in path:
+            request, body = self.posts[0]
+            zone = "zones/us-east5-a"
+            base = f"projects/example-next/{zone}"
+            if path.endswith("instances"):
+                def vm(index):
+                    name = f"next-ha-{index:04}"
+                    return dict(name=name, id=str(index), zone=zone, status="RUNNING",
+                                selfLink=f"{base}/instances/{name}", machineType="n4-standard-32",
+                                labels=body["instanceProperties"]["labels"], labelFingerprint="etag",
+                                disks=[dict(deviceName=n, autoDelete=n == "boot", source=f"{base}/disks/{name}-{n}")
+                                       for n in ("boot", "data")])
+                page = dict(instances=[vm(i) for i in range(1, 13)])
+            elif request in uri.query:
+                op = dict(clientOperationId=request, operationType="bulkInsert", operationGroupId="101",
+                          region="regions/us-east5", name="op-1")
+                page = dict(operations=[op])
+            else:
+                page = dict(operations=[
+                    dict(operationType="insert", status="DONE", operationGroupId="101",
+                         targetLink=f"{base}/instances/next-ha-{i:04}",
+                         error=dict(errors=[dict(code="ZONE_RESOURCE_POOL_EXHAUSTED")]))
+                    for i in range(13, 21)])
+            raw = json.dumps({"items": {zone: page}}).encode()
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def ready(check):
+    for _ in range(150):
+        if check():
+            return
+        time.sleep(0.2)
+    raise TimeoutError("local service did not become ready")
+
+
+def check():
+    missing = [cmd for cmd in ("docker", "kind", "kubectl") if not shutil.which(cmd)]
+    if missing:
+        raise SystemExit(f"missing required tools: {', '.join(missing)}")
+    if os.getenv("DOCKER_HOST", "unix://").split(":")[0] != "unix":
+        raise SystemExit("requires a local Docker socket")
+    host = run("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}",
+               capture_output=True).stdout.strip()
+    if not host.startswith("unix://"):
+        raise SystemExit("refusing a remote Docker context")
+    run("docker", "info", stdout=subprocess.DEVNULL)
+    name = "scaler-ha-" + secrets.token_hex(6)
+    evidence = Path("target/cp-local") / name
+    evidence.mkdir(parents=True)
+    with contextlib.ExitStack() as cleanup:
+        tmp = cleanup.enter_context(tempfile.TemporaryDirectory())
+        kube = str(Path(tmp) / "kubeconfig")
+        cleanup.callback(run, "kind", "delete", "cluster", "--name", name, "--kubeconfig", kube)
+        run("kind", "create", "cluster", "--name", name, "--kubeconfig", kube, "--wait", "90s")
+        kube_cmd = ["kubectl", "--kubeconfig", kube, "--context", f"kind-{name}"]
+        run(*kube_cmd, "create", "namespace", "cp-local-ha")
+        lease = {"kind": "Lease", "apiVersion": "coordination.k8s.io/v1",
+                 "metadata": {"name": "autoscaler-next", "namespace": "cp-local-ha"}, "spec": {}}
+        run(*kube_cmd, "create", "-f", "-", input=json.dumps(lease))
+        proxy_port = port()
+        proxy = subprocess.Popen([*kube_cmd, "proxy", "--address", "127.0.0.1",
+                                  "--port", str(proxy_port)])
+        cleanup.callback(proxy.wait, timeout=10)
+        cleanup.callback(proxy.terminate)
+        def listening():
+            with socket.socket() as s:
+                return s.connect_ex(("127.0.0.1", proxy_port)) == 0
+        ready(listening)
+        password = secrets.token_hex(24)
+        run("docker", "run", "--rm", "--name", name, "-d", "-p", "127.0.0.1::5432",
+            "-e", "POSTGRES_USER=cp", "-e", "POSTGRES_DB=scaler_ha",
+            "-e", "POSTGRES_PASSWORD", "postgres:16",
+            env=dict(os.environ, POSTGRES_PASSWORD=password))
+        cleanup.callback(run, "docker", "stop", name)
+        pg_port = run("docker", "port", name, "5432", capture_output=True).stdout.strip().split(":")[-1]
+        ready(lambda: subprocess.run(["docker", "exec", name, "pg_isready", "-h", "127.0.0.1",
+                                      "-U", "cp", "-d", "scaler_ha"], capture_output=True).returncode == 0)
+        gce = cleanup.enter_context(HTTPServer(("127.0.0.1", 0), GCE))
+        worker = threading.Thread(target=gce.serve_forever)
+        worker.start()
+        cleanup.callback(worker.join)
+        cleanup.callback(gce.shutdown)
+        env = dict(os.environ,
+                   CP_HA_DATABASE=f"postgres://cp:{password}@127.0.0.1:{pg_port}/scaler_ha",
+                   CP_HA_PROXY=f"http://127.0.0.1:{proxy_port}",
+                   CP_HA_GCE=f"http://127.0.0.1:{gce.server_port}",
+                   CP_HA_ADMIN=f"127.0.0.1:{port()}",
+                   CP_SCALER_READ_TOKEN=secrets.token_hex(32),
+                   CP_SCALER_OPS_TOKEN=secrets.token_hex(32),
+                   CP_SCALER_RELEASE_TOKEN=secrets.token_hex(32))
+        result = subprocess.run(["make", "cp-test", "CRATE=cp-autoscaler",
+                                 "CP_TEST_ARGS=--test ha -- --ignored --nocapture"],
+                                env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        log = result.stdout.replace(password, "[redacted]")
+        print(log)
+        (evidence / "ha.log").write_text(log)
+        (evidence / "submissions.json").write_text(json.dumps(GCE.posts, indent=2))
+        result.check_returncode()
+        if len(GCE.posts) != 1 or GCE.posts[0][1]["count"] != "20":
+            raise AssertionError("expected exactly one bulk submission for 20 hosts")
+        print(f"one submission for {GCE.posts[0][0]}, evidence {evidence}")
+
+
+if __name__ == "__main__":
+    check()

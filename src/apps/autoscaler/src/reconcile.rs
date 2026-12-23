@@ -1,0 +1,429 @@
+//! Keep all external I/O outside SQL transactions. Only the actor winning
+//! the transition from an unsent plan can start a cloud mutation.
+mod create;
+mod retire;
+mod verify;
+
+use crate::{
+    Result, Sample, admin,
+    drain::{Api, Intent, Stage, Target},
+    gcp::{Batch, Budget, Failure, Receipt, Vm},
+    leader_election::Grant,
+    plan_store::{NewPlan, Plan, Snapshot},
+    policy::{Decision, Engine, Input, Limits, Pending},
+    service::{Runtime, now},
+    valkey_source::Reading,
+};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+pub(crate) struct Verifier(pub watch::Receiver<Runtime>);
+
+pub(crate) struct Observation {
+    reading: Reading,
+    machines: Vec<Vm>,
+    at: u64,
+}
+
+impl Observation {
+    async fn fetch(rt: &Runtime) -> Result<Self> {
+        let pods = rt.pods.list(&rt.store.env).await?;
+        let at = now();
+        let source = rt.source();
+        let (reading, machines) = tokio::try_join!(
+            source.sample(&pods, &rt.settings.slices, at),
+            rt.cloud.inventory()
+        )?;
+        if reading.config != rt.settings.pool || rt.pods.list(&rt.store.env).await? != pods {
+            return Err("configuration or Pod list changed during read".into());
+        }
+        Ok(Self {
+            reading,
+            machines,
+            at,
+        })
+    }
+    fn fresh(&self) -> Result<()> {
+        let t = now();
+        if t < self.at || t - self.at >= 5000 {
+            return Err("observation expired".into());
+        }
+        Ok(())
+    }
+    fn index(&self) -> HashMap<&str, &Sample> {
+        self.reading
+            .samples
+            .iter()
+            .map(|h| (h.0.vm_instance_id.as_str(), h))
+            .collect()
+    }
+}
+
+fn bounds(rt: &Runtime) -> (u32, u32) {
+    let cfg = &rt.settings.pool;
+    let r = &cfg.regions[0];
+    (
+        cfg.min_instances.max(r.min_instances),
+        cfg.max_instances.min(r.max_instances),
+    )
+}
+
+struct Frozen {
+    candidate: crate::gcp::Candidate,
+    project: String,
+    count: u32,
+}
+
+impl Frozen {
+    fn check(&self, vm: &Vm, count: u32) -> Result<()> {
+        if self.candidate.zone != vm.zone
+            || self.candidate.machine != vm.machine
+            || self.project != vm.project
+            || count > self.count
+        {
+            return Err("VM differs from frozen batch".into());
+        }
+        Ok(())
+    }
+}
+
+async fn load_history(
+    rt: &Runtime,
+    obs: &Observation,
+    frozen: &mut HashMap<String, Frozen>,
+    delivered_only: bool,
+) -> Result<()> {
+    let present: HashSet<_> = obs.machines.iter().map(|vm| vm.plan_id.as_str()).collect();
+    frozen.retain(|id, _| present.contains(id.as_str()));
+    let missing: Vec<_> = present
+        .iter()
+        .filter(|id| !frozen.contains_key(**id))
+        .map(|id| id.to_string())
+        .collect();
+    for p in rt.store.histories(&missing).await? {
+        let spec = batch(&p)?;
+        if spec.pool_id != rt.store.pool_id
+            || spec.region != rt.store.region
+            || p.spec.action != "create"
+            || !(p.status == "delivered" || (!delivered_only && p.status == "submitting"))
+        {
+            return Err("VM conflicts with plan".into());
+        }
+        let count = if p.status == "delivered" {
+            u32::try_from(
+                p.summary["delivered"]
+                    .as_u64()
+                    .ok_or("missing delivery count")?,
+            )?
+            .min(spec.count)
+        } else {
+            spec.count
+        };
+        frozen.insert(
+            spec.plan_id,
+            Frozen {
+                candidate: spec.candidate,
+                project: spec.project,
+                count,
+            },
+        );
+    }
+    let mut counts = HashMap::<&str, u32>::new();
+    for vm in &obs.machines {
+        let count = counts.entry(&vm.plan_id).or_default();
+        *count = count.checked_add(1).ok_or("instance count overflow")?;
+        frozen
+            .get(&vm.plan_id)
+            .ok_or("unrecognized VM plan")?
+            .check(vm, *count)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct Controller {
+    engine: Engine,
+    version: u64,
+    quota: Option<Budget>,
+    stock: HashMap<(String, String), u64>,
+    frozen: HashMap<String, Frozen>,
+    halted: bool,
+}
+
+impl Controller {
+    pub async fn observe(&mut self, rt: &Runtime) -> Result<Observation> {
+        let r = Observation::fetch(rt).await;
+        if r.is_err() {
+            self.engine.interrupted()
+        }
+        r
+    }
+    pub async fn step(
+        &mut self,
+        rt: &Runtime,
+        leader: Option<&Grant>,
+        obs: Observation,
+    ) -> Result<()> {
+        if self.version != rt.settings.pool.config_version {
+            *self = Self {
+                engine: Engine::with_reserve_ratio(rt.settings.reserve_ratio)?,
+                version: rt.settings.pool.config_version,
+                ..Default::default()
+            };
+        }
+        let result = self.reconcile(rt, leader, &obs).await;
+        if result.is_err() {
+            self.engine.interrupted()
+        }
+        result
+    }
+
+    async fn reconcile(
+        &mut self,
+        rt: &Runtime,
+        leader: Option<&Grant>,
+        obs: &Observation,
+    ) -> Result<()> {
+        let mut state = rt.store.snapshot().await?;
+        if let Some(g) = leader {
+            g.check()?;
+            // Settle outstanding effects even when registration has disappeared.
+            for plan in &state.plans {
+                match (plan.spec.action.as_str(), plan.status.as_str()) {
+                    ("create" | "grow_disk", "planned") => {
+                        // No transition to submitting, so this intent never left the DB.
+                        rt.store
+                            .advance(g, plan, "cancelled", json!({"reason":"recompute"}))
+                            .await?;
+                    }
+                    ("create", "submitting") => self.check_delivery(rt, g, obs, plan).await?,
+                    ("grow_disk", "submitting") => Self::check_growth(rt, g, obs, plan).await?,
+                    ("drain", "deleting") => Self::check_delete(rt, g, plan).await?,
+                    _ => {}
+                }
+            }
+            if state.control.pause_state == "pausing" {
+                rt.store.complete_pause(g).await?;
+            }
+            if state.has_inflight() || state.control.pause_state == "pausing" {
+                state = rt.store.snapshot().await?
+            }
+        }
+
+        // A new pool has no monitoring samples yet. Keep the read-only
+        // management endpoint available for first binding after a full,
+        // consistent empty inventory. Every mutation still checks quota.
+        if state.control.stable_candidate_tag.is_none() {
+            if !obs.machines.is_empty() || !obs.reading.samples.is_empty() || state.has_inflight() {
+                return Err("unbound pool has active hosts or unresolved plans".into());
+            }
+            return obs.fresh();
+        }
+        let mut limits = Self::limits(rt, &state, obs).await?;
+        let idx = obs.index();
+        let mut pending = Vec::new();
+        let mut charged = vec![];
+        let mut known = HashSet::new();
+        for plan in state.plans.iter().filter(|p| p.spec.action == "create") {
+            let b = batch(plan)?;
+            let mut visible = 0u32;
+            let mut ready = 0u32;
+            for vm in obs.machines.iter().filter(|vm| vm.plan_id == b.plan_id) {
+                known.insert(vm.id.as_str());
+                visible += 1;
+                if let Some((i, s, l)) = idx.get(vm.id.as_str()).copied()
+                    && i.matches_binary(&b.binary_digest)
+                    && i.can_create(s, l, obs.at)
+                    && s.accepting_start
+                {
+                    ready += 1;
+                }
+            }
+            let failed = plan.summary["failed"].as_u64().unwrap_or(0);
+            let requested = b
+                .count
+                .checked_sub(u32::try_from(failed)?)
+                .ok_or("invalid failure count")?;
+            let unseen = requested
+                .checked_sub(visible)
+                .ok_or("inconsistent plan inventory")?;
+            limits.unseen = limits
+                .unseen
+                .checked_add(unseen)
+                .ok_or("too many in-flight VMs")?;
+            if unseen > 0 {
+                charged.push((b.candidate.clone(), unseen))
+            }
+            let count = requested - ready;
+            if count > 0 {
+                let on_time = if plan.spec.expires_at_ms.is_some_and(|end| end > obs.at) {
+                    count
+                } else {
+                    0
+                };
+                pending.push(Pending {
+                    physical: b.candidate.physical,
+                    capabilities: b.candidate.capabilities,
+                    count,
+                    on_time,
+                });
+            }
+        }
+        for vm in &obs.machines {
+            if !idx.contains_key(vm.id.as_str()) && !known.contains(vm.id.as_str()) {
+                return Err("VM missing registration outside a known delivery".into());
+            }
+        }
+        let vms: HashMap<_, _> = obs.machines.iter().map(|v| (v.id.as_str(), v)).collect();
+        for (i, _, _) in &obs.reading.samples {
+            let vm = vms
+                .get(i.vm_instance_id.as_str())
+                .ok_or("registration without VM")?;
+            if vm.zone != i.zone || vm.status != "RUNNING" || vm.project != i.project_id {
+                return Err("registration disagrees with VM".into());
+            }
+        }
+        // A handoff must not trust labels alone, even for out-of-date machine types.
+        // Pauses and cancellations must not depend on a successful quota
+        // sample. No expansion or retirement is authorized while paused.
+        let mut budget = if state.control.pause_state != "active" {
+            load_history(rt, obs, &mut self.frozen, false).await?;
+            Budget {
+                candidates: Vec::new(),
+                remaining: Default::default(),
+                sampled_ms: obs.at,
+            }
+        } else {
+            self.budget(rt, obs, &charged).await?
+        };
+        let disk = Self::growth_candidate(rt, obs, &state, &budget);
+        limits.grow_disk = disk.is_some();
+        let d = self
+            .engine
+            .decide(Input {
+                now_ms: obs.at,
+                region: &rt.store.region,
+                samples: &obs.reading.samples,
+                grants: &obs.reading.grants,
+                waiting: &obs.reading.waiting,
+                limits,
+                budget: &budget,
+                pending: &pending,
+            })
+            .await?;
+        rt.telemetry
+            .start(cp_common::telemetry::Stage::Scale, None)
+            .gauge(d.floor_shortfall.into());
+        eprintln!(
+            "pool={} version={} decision={}",
+            rt.store.pool_id,
+            self.version,
+            serde_json::to_string(&d)?
+        );
+        let Some(g) = leader else { return Ok(()) };
+        g.check()?;
+        obs.fresh()?;
+        let drains: Vec<_> = state
+            .plans
+            .iter()
+            .filter(|p| p.spec.action == "drain")
+            .collect();
+        if !drains.is_empty() {
+            for plan in drains {
+                self.retire(rt, g, obs, &state, &d, plan).await?;
+            }
+            return Ok(());
+        }
+        if limits.paused || self.halted || state.plans.iter().any(|p| p.spec.action == "grow_disk")
+        {
+            return Ok(());
+        }
+        if let Some(vm) = disk
+            && d.grow_bytes > 0
+        {
+            return self.grow(rt, g, obs, &state, vm, d.grow_bytes).await;
+        }
+        if d.add.iter().any(|n| *n > 0) && rt.settings.pool.regions[0].allow_scale_out {
+            // Verify all dimensions before authorizing the first batch.
+            let mut total = limits
+                .existing
+                .checked_add(limits.unseen)
+                .ok_or("occupancy overflow")?;
+            for (c, n) in budget.candidates.clone().iter().zip(&d.add) {
+                if *n > 0 {
+                    budget.reserve(c, *n)?;
+                    total = total.checked_add(*n).ok_or("capacity overflow")?
+                }
+            }
+            if total > limits.max {
+                return Err("solver exceeded pool limit".into());
+            }
+            self.expand(rt, g, obs, state, budget, d.add).await?;
+        } else if let Some(id) = d.drain.first()
+            && !limits.pause_in
+            && !state.has_inflight()
+        {
+            let plan_id = Uuid::new_v4().to_string();
+            let target = Target::new(&plan_id, &vms[id.as_str()].name, &idx[id.as_str()].0)?;
+            let mut spec = serde_json::to_value(target)?;
+            spec["automatic"] = json!(true);
+            rt.store
+                .create(
+                    g,
+                    &state,
+                    &NewPlan {
+                        plan_id,
+                        request_id: Uuid::new_v4().to_string(),
+                        action: "drain".into(),
+                        target_count: 1,
+                        config_version: self.version,
+                        request_spec: spec,
+                        expires_at_ms: None,
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn limits(rt: &Runtime, state: &Snapshot, obs: &Observation) -> Result<Limits> {
+        let (min, max) = bounds(rt);
+        let (last_ready_ms, reclaimed) = rt.store.recent(obs.at).await?;
+        let recovering = state
+            .plans
+            .iter()
+            .filter(|p| p.spec.action == "drain")
+            .count()
+            .try_into()?;
+        Ok(Limits {
+            min,
+            max,
+            existing: obs.machines.len().try_into()?,
+            floor: state.manual("floor", obs.at).unwrap_or(0),
+            takeover: state.manual("takeover", obs.at),
+            paused: rt.settings.mode == "observe"
+                || state.control.pause_state != "active"
+                || state.control.stable_candidate_tag.is_none(),
+            pause_in: state.control.scale_in_suspended || rt.settings.mode != "auto",
+            recovering,
+            reclaimed,
+            last_ready_ms,
+            unknown: state.plans.iter().any(|p| p.spec.action == "grow_disk"),
+            ..Limits::default()
+        })
+    }
+}
+
+fn batch(plan: &Plan) -> Result<Batch> {
+    let b: Batch = serde_json::from_value(plan.spec.request_spec.clone())?;
+    if b.plan_id != plan.spec.plan_id
+        || b.request_id != plan.spec.request_id
+        || b.count != plan.spec.target_count
+        || b.config_version != plan.spec.config_version
+    {
+        return Err("batch differs from stored plan".into());
+    }
+    Ok(b)
+}

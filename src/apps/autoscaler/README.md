@@ -1,4 +1,53 @@
-# New-pool scaling example
+# Next-pool Autoscaler
+
+`autoscaler-next` runs as two replicas in namespace `cp-ENV`. The service
+requires the incrementally migrated database, the initialized pool row, an
+existing `autoscaler-next` Kubernetes Lease and Workload Identity. The example
+below is independent of this service.
+
+## Service and clients
+
+Build with `make cp-build CRATE=cp-autoscaler`. The deployment job mounts a
+JSON file at `CP_SCALER_CONFIG`. Set `CP_ENV`, `POD_UID`, `CP_DATABASE_URL`,
+`CP_VALKEY_URL`, `CP_API_TOKEN`, `CP_SCALER_PEERS` and three distinct
+`CP_SCALER_{READ,OPS,RELEASE}_TOKEN` credentials. Use a private network for
+port 8081. Health routes on port 8080 are `/live`, `/ready`, `/leader` and
+`/config-version`. Both replicas sample the pool. Only the Lease holder with
+the matching database term can authorize writes. SIGTERM and SIGINT stop
+admission and allow bounded shutdown.
+
+A new configuration takes effect after a full directory and inventory read.
+The same version must carry the same settings. Newer versions cannot change
+environment, network origins or project. Start in observe mode with no stable
+pointer, then use the [release job](../deploy/README.md) to bind a verified
+empty pool. The `scale_out` mode permits expansion and `auto` additionally
+permits safe retirement. Both require the regional launch flag for creation.
+Multiple machine types use the embedded GLOP model with Python and OR-Tools.
+Every result, including the fallback allocation, must pass integer capacity,
+placement, budget and price checks.
+
+Set `CP_SCALER_URL`, `CP_REGION` and the role-specific `CP_SCALER_TOKEN` in a
+private operations shell. Examples of read-only commands follow.
+
+```sh
+cp-scaler status --env dev
+cp-scaler status --env dev --request-id "$REQUEST_ID"
+```
+
+Operations accepts `reserve --count N`, `scale --count N`, `auto`,
+`suspend-scale-in`, `resume-scale-in` and `drain --runner ID`. Supply
+`--env ENV --request-id UUID --reason TEXT` and optional `--ttl 30m` for
+temporary changes. The release credential owns `pause`, `renew`,
+`set-stable` and `resume`. A timed-out mutation requires a receipt lookup
+using the original request ID. Expired pauses stay in force.
+
+On takeover, reconcile any submitting, growing or deleting plans before
+authorizing new work. Unknown outcomes keep their reservations. Unsent
+intents may be cancelled and recomputed. A pending delete requires evidence
+about the original instance, disk and credentials. A lost stop or resume
+acknowledgment requires a matching API fence and fresh Runner evidence.
+
+## Fixed-time example
 
 Run `make cp-autoscaler` without endpoint variables for the fixed-time example.
 The clock enters `effective` and `assess` as milliseconds. Replace the
@@ -43,13 +92,11 @@ crash between the database insert and the POST.
 
 ## Simulation boundaries
 
-`src/handoff.rs` models namespace, pool, pod identity and a unique term per
+`examples/handoff_local/handoff.rs` models namespace, pool, pod identity and a unique term per
 acquisition. The in-memory Lease serializes transitions within this example.
 Legacy and next use separate holders and cannot renew each other's terms.
 Only the current next leader can submit or mark delivery. The database update
-also checks the saved identity, status and revision. There is no PostgreSQL
-lease table. A real distributed deployment would need Kubernetes election,
-renewal and loss handling.
+also checks the saved identity, status and revision. The service uses Kubernetes election and a database writer term. The example uses an in-memory election.
 
 `Cloud` in the same module is the replaceable interface. Its only implementation
 uses `cp-http` with the listener it binds to `127.0.0.1:0`. The listener retains
