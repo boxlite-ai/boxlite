@@ -60,7 +60,7 @@ async fn server(
 
 async fn run(home: &std::path::Path, args: &[&str], success: bool) -> Value {
     let mut command = tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
-    command.env_clear();
+    command.env_clear().env("BOXLITE_TELEMETRY", "off");
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }

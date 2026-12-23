@@ -173,7 +173,7 @@ Commands without shared options omit the global section.
 |----------|---------|-------------|
 | `BOXLITE_HOME` | `--home` | Runtime data, credentials, and context preferences; equivalent to `--home` |
 | `BOXLITE_REST_URL` | `--url` | REST server endpoint; equivalent to `--url` |
-| `BOXLITE_TELEMETRY_URL` | local reporting | Full HTTP or HTTPS receiver URL. Overrides `endpoint` in the home's `telemetry.json`. |
+| `BOXLITE_TELEMETRY_URL` | local reporting | Full HTTP or HTTPS receiver URL. Overrides `endpoint` in the user's telemetry `config.json`. |
 | `BOXLITE_API_KEY` | REST runtime | Long-lived API key sent as `Authorization: Bearer`. Overrides any stored credentials. |
 | `BOXLITE_CONTEXT` | context selection | Override the saved current context |
 | `BOXLITE_PROFILE` | context selection | Legacy fallback when `BOXLITE_CONTEXT` is unset or empty |
@@ -938,18 +938,19 @@ Output fields: `version`, `homeDir`, `virtualization` (`available` or `unavailab
 ### `boxlite telemetry`
 
 Manage [local usage reporting](../../concepts/telemetry.md) without starting a runtime or
-contacting a server. Reporting is enabled by default. The user preference covers CLI and SDK calls across homes and backends.
-A disabled home also suppresses reporting. Choose the home with the usual `--home`, `BOXLITE_HOME` or
-`--config` options.
+contacting a server. Reporting is enabled by default.
+
+The user preference covers CLI and SDK calls across homes and backends.
+Runtime options `--home`, `BOXLITE_HOME` and `--config` have no effect on these commands.
 
 | Command | Effect |
 | --- | --- |
-| `boxlite telemetry status` | Show the interval and reporting status, including any environment override that disables reporting. SDK process switches are private to each process. |
-| `boxlite telemetry disable` | Disable reporting for this user and home and remove pending batches. |
-| `boxlite telemetry enable` | Enable reporting for this user and home if the process permits it. |
+| `boxlite telemetry status` | Show effective status, disable reason, user telemetry directory, receiver URL and source, and interval. |
+| `boxlite telemetry disable` | Disable reporting for this user and clear pending data while keeping the UUID. |
+| `boxlite telemetry enable` | Enable the user preference. Environment and process opt-outs still apply. |
 
 To [choose the receiver](../../concepts/telemetry.md#choose-the-receiver), set
-`BOXLITE_TELEMETRY_URL` or save an `endpoint` in `telemetry.json`. Supply a full URL with its
+`BOXLITE_TELEMETRY_URL` or save an `endpoint` in the user telemetry directory’s `config.json`. Supply a full URL with its
 path. The default uses HTTPS. Use HTTP only for trusted local debugging because it sends
 events in cleartext. The environment takes precedence. An unreadable file or an invalid
 effective URL pauses reporting and makes `status` return an error.

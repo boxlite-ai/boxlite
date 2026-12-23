@@ -6,7 +6,7 @@ use super::{
 };
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{collections::BTreeMap, io};
 
 // A different executable may upload this slot later in the day.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,8 +65,15 @@ impl Context {
 pub(super) struct Schedule {
     day: NaiveDate,
     slots: Vec<Slot>,
+    periods: BTreeMap<String, Period>,
+    #[serde(skip)]
     interval: u8,
-    pub next: DateTime<Utc>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Period {
+    next: DateTime<Utc>,
+    interval: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -85,40 +92,63 @@ impl State {
     pub fn cancel_unclaimed(&self) -> io::Result<()> {
         if let Some(mut schedule) = state::read::<Schedule>(&self.root.join("schedule.json"))? {
             schedule.slots.retain(|slot| slot.attempted);
+            schedule.periods.clear();
             schedule.store(self)?;
         }
         Ok(())
     }
 
     pub fn schedule(&self, now: DateTime<Utc>, hours: u8) -> io::Result<Schedule> {
-        let old = state::read::<Schedule>(&self.root.join("schedule.json"))?;
-        if let Some(old) = old {
-            if old.day > now.date_naive() {
-                return Err(io::Error::other("UTC clock moved backwards"));
-            }
-            if old.day == now.date_naive() {
-                return Ok(old);
-            }
+        let mut schedule = state::read::<Schedule>(&self.root.join("schedule.json"))?
+            .unwrap_or_else(|| Schedule {
+                day: now.date_naive(),
+                slots: Vec::new(),
+                periods: BTreeMap::new(),
+                interval: hours,
+            });
+        if schedule.day > now.date_naive() {
+            return Err(io::Error::other("UTC clock moved backwards"));
         }
-        Ok(Schedule {
-            day: now.date_naive(),
-            slots: Vec::new(),
-            interval: hours,
-            next: now + Duration::hours(hours.into()),
-        })
+        if schedule.day < now.date_naive() {
+            schedule.day = now.date_naive();
+            schedule.slots.clear();
+        }
+        schedule.interval = hours;
+        Ok(schedule)
     }
 }
 
 impl Schedule {
+    pub fn deadline(&self, endpoint: &str) -> Option<DateTime<Utc>> {
+        let period = self.periods.get(&digest(endpoint.as_bytes()))?;
+        // Rebase an interval override on the last claim, never on a new client.
+        Some(period.next + Duration::hours(i64::from(self.interval) - i64::from(period.interval)))
+    }
+
+    fn advance(&mut self, now: DateTime<Utc>, endpoint: &str) {
+        self.periods.insert(
+            digest(endpoint.as_bytes()),
+            Period {
+                next: now + Duration::hours(self.interval.into()),
+                interval: self.interval,
+            },
+        );
+    }
+
     pub fn register(
         &mut self,
         state: &State,
         endpoint: &str,
         context: &Context,
         target: &Target,
+        now: DateTime<Utc>,
+        active: bool,
     ) -> io::Result<()> {
-        if self.known(context) {
-            return Ok(());
+        if self.deadline(endpoint).is_none() {
+            self.advance(now, endpoint);
+        }
+        if !active || self.known(context) {
+            return self.store(state);
         }
         self.slots.push(Slot {
             context: context.clone(),
@@ -160,7 +190,9 @@ impl Schedule {
                 target: slot.target.clone(),
             }));
         }
-        (!self.slots.is_empty() && self.next <= now).then_some(Due::Periodic)
+        self.deadline(endpoint)
+            .filter(|next| *next <= now)
+            .map(|_| Due::Periodic)
     }
 
     pub fn claim(
@@ -172,16 +204,16 @@ impl Schedule {
         let Some(task) = self.due(now, endpoint) else {
             return Ok(None);
         };
-        match &task {
-            Due::First(active) => {
-                let slot = self
-                    .slots
-                    .iter_mut()
-                    .find(|s| s.context.first_key() == active.context.first_key())
-                    .ok_or_else(|| io::Error::other("unknown first use"))?;
-                slot.attempted = true;
-            }
-            Due::Periodic => self.next = now + Duration::hours(self.interval.into()),
+        if let Due::First(active) = &task {
+            let slot = self
+                .slots
+                .iter_mut()
+                .find(|s| s.context.first_key() == active.context.first_key())
+                .ok_or_else(|| io::Error::other("unknown first use"))?;
+            slot.attempted = true;
+        }
+        if self.deadline(endpoint).is_some_and(|next| next <= now) {
+            self.advance(now, endpoint);
         }
         self.store(state)?;
         Ok(Some(task))
@@ -197,7 +229,7 @@ mod tests {
     use super::*;
     use crate::telemetry::{Sdk, usage::counts::Backend};
     #[test]
-    fn one_first_per_client_and_backend_and_one_shared_timer() {
+    fn one_first_per_client_and_backend_and_one_shared_deadline() {
         let tmp = tempfile::tempdir().unwrap();
         let state = State::acquire(&tmp.path().join("root")).unwrap();
         let now = DateTime::UNIX_EPOCH;
@@ -206,7 +238,7 @@ mod tests {
             for backend in [Backend::Local, Backend::SelfHosted, Backend::Cloud] {
                 let context = Context::new(sdk, backend).unwrap();
                 schedule
-                    .register(&state, "one", &context, &Target::current())
+                    .register(&state, "one", &context, &Target::current(), now, true)
                     .unwrap();
                 assert!(schedule.unclaimed(&context, "one"));
                 assert!(schedule.due(now, "two").is_none());
@@ -215,7 +247,7 @@ mod tests {
                     Some(Due::First(active)) if active.context == context
                 ));
                 schedule
-                    .register(&state, "one", &context, &Target::current())
+                    .register(&state, "one", &context, &Target::current(), now, true)
                     .unwrap();
                 assert!(!schedule.unclaimed(&context, "one"));
             }
@@ -236,8 +268,43 @@ mod tests {
             "one",
             &Context::new(Sdk::Python, Backend::Cloud).unwrap(),
             &Target::current(),
+            tomorrow,
+            true,
         )
         .unwrap();
         assert!(matches!(next.due(tomorrow, "one"), Some(Due::First(_))));
+    }
+
+    #[test]
+    fn midnight_only_resets_daily_activity_and_endpoints_do_not_consume_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::acquire(&tmp.path().join("root")).unwrap();
+        let now = DateTime::UNIX_EPOCH + Duration::hours(23);
+        let pair = Context::new(Sdk::Go, Backend::Local).unwrap();
+        let mut schedule = state.schedule(now, 24).unwrap();
+        for name in ["one", "two"] {
+            schedule
+                .register(&state, name, &pair, &Target::current(), now, true)
+                .unwrap();
+        }
+        assert!(matches!(
+            schedule.claim(&state, now, "one").unwrap(),
+            Some(Due::First(_))
+        ));
+        assert!(schedule.due(now, "two").is_none());
+        let midnight = now + Duration::hours(1);
+        let next = state.schedule(midnight, 24).unwrap();
+        assert!(!next.known(&pair));
+        assert!(next.due(midnight, "one").is_none());
+        let later = now + Duration::hours(24);
+        let mut next = state.schedule(later, 24).unwrap();
+        assert!(matches!(
+            next.claim(&state, later, "one").unwrap(),
+            Some(Due::Periodic)
+        ));
+        let next = state.schedule(later, 24).unwrap();
+        assert!(next.due(later, "one").is_none());
+        assert!(matches!(next.due(later, "two"), Some(Due::Periodic)));
+        assert!(!next.known(&pair));
     }
 }

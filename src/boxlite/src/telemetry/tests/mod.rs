@@ -8,20 +8,24 @@ fn environment_controls_override_saved_settings_before_storage() {
     if let Ok(name) = std::env::var(CHILD) {
         let dir = tempdir().unwrap();
         let home = dir.path();
+        let state = usage::directory().unwrap();
+        std::fs::create_dir_all(&state).unwrap();
         std::fs::write(
-            home.join("telemetry.json"),
+            state.join("config.json"),
             r#"{"enabled":true,"interval":"3h"}"#,
         )
         .unwrap();
-        let config = settings(home).unwrap();
+        let config = settings().unwrap();
         assert_eq!(config.disabled_by, Some(name.as_str()));
         assert_eq!(config.interval_hours, 6);
-        let collector = Telemetry(usage::Usage::test(home, Sdk::Python));
-        collector.record(Kind::Create, Some(&BoxIDMint::mint()), true, None);
-        assert_eq!(std::fs::read_dir(home).unwrap().count(), 1);
+        let client = Telemetry(usage::Usage::test(home, Sdk::Python));
+        client.record(Kind::Create, Some(&BoxIDMint::mint()), true, None);
+        assert!(!home.join("test-state").exists());
+        assert_eq!(std::fs::read_dir(state).unwrap().count(), 1);
         return;
     }
     for (name, value) in [("DO_NOT_TRACK", "1"), ("BOXLITE_TELEMETRY", "off")] {
+        let user = tempdir().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -30,6 +34,8 @@ fn environment_controls_override_saved_settings_before_storage() {
             .env_remove("BOXLITE_TELEMETRY")
             .env_remove("DO_NOT_TRACK")
             .env(name, value)
+            .env("HOME", user.path())
+            .env("XDG_STATE_HOME", user.path())
             .env(CHILD, name)
             .env("BOXLITE_TELEMETRY_INTERVAL", "6h")
             .status()

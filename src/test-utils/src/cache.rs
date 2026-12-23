@@ -226,7 +226,7 @@ impl SharedResources {
     fn warm_on_thread(&self, warm_home: &Path) {
         eprintln!("[test] Warming image cache...");
         let home = warm_home.to_path_buf();
-        boxlite::telemetry::set_preference(&home, false).expect("disable warmup reporting");
+        boxlite::set_telemetry_enabled(false);
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {

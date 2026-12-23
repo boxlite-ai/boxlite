@@ -2354,7 +2354,7 @@ enum BoxliteErrorCode boxlite_rest_runtime_new_with_options(const CBoxliteRestOp
                                                             CBoxliteError *out_error);
 
 // Control client usage reporting for this process. Zero disables reporting.
-// A nonzero value enables it only where the home preference permits it.
+// A nonzero value respects user and environment opt-outs.
 void boxlite_set_telemetry_enabled(int enabled);
 
 const char *boxlite_version(void);

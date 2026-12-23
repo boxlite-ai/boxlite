@@ -34,10 +34,15 @@ fn main() {
         process::exit(0);
     }
 
-    if !matches!(
-        cli.command,
-        cli::Commands::App(_) | cli::Commands::Api(_) | cli::Commands::Telemetry(_)
-    ) {
+    if let cli::Commands::Telemetry(action) = cli.command {
+        if let Err(error) = commands::telemetry::execute(action) {
+            eprintln!("Error: {error:#}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if !matches!(cli.command, cli::Commands::App(_) | cli::Commands::Api(_)) {
         cli.global.experimental_features = match cli::experimental_features_from_env() {
             Ok(features) => features,
             Err(error) => {
@@ -166,9 +171,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
         cli::Commands::Images(args) => commands::images::execute(args, &global).await.map(|_| 0),
         cli::Commands::Inspect(args) => commands::inspect::execute(args, &global).await.map(|_| 0),
         cli::Commands::Cp(args) => commands::cp::execute(args, &global).await.map(|_| 0),
-        cli::Commands::Telemetry(action) => {
-            commands::telemetry::execute(action, &global).map(|_| 0)
-        }
+        cli::Commands::Telemetry(_) => unreachable!("telemetry commands already dispatched"),
         cli::Commands::Info(args) => commands::info::execute(args, &global).await.map(|_| 0),
         cli::Commands::Logs(args) => commands::logs::execute(args, &global).await.map(|_| 0),
         cli::Commands::Stats(args) => commands::stats::execute(args, &global).await.map(|_| 0),
@@ -366,9 +369,7 @@ fn show_usage_notice(cli: &Cli) {
     {
         return;
     }
-    if let Ok(opts) = cli.global.resolve_runtime_options()
-        && boxlite::telemetry::usage::claim_notice(&opts.home_dir).unwrap_or(false)
-    {
+    if boxlite::telemetry::usage::claim_notice().unwrap_or(false) {
         eprintln!("{}", commands::telemetry::NOTICE);
     }
 }

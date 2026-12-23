@@ -113,10 +113,7 @@ impl BoxliteRuntime {
     /// - Filesystem initialization fails
     /// - Image API initialization fails
     pub fn new(options: BoxliteOptions) -> BoxliteResult<Self> {
-        let local = LocalRuntime(RuntimeImpl::new(options.clone())?);
-        let mut runtime = Self::from_local(local);
-        runtime.usage = crate::telemetry::usage::Usage::new(&options.home_dir, Sdk::Rust, None);
-        Ok(runtime)
+        Ok(Self::from_local(LocalRuntime(RuntimeImpl::new(options)?)))
     }
 
     pub(crate) fn new_with_experimental_features(
@@ -127,10 +124,7 @@ impl BoxliteRuntime {
         let local = LocalRuntime(RuntimeImpl::new_with_experimental_features(
             options, features, sdk,
         )?);
-        let usage = crate::telemetry::usage::Usage::new(local.0.layout.home_dir(), sdk, None);
-        let mut runtime = Self::from_local(local);
-        runtime.usage = usage;
-        Ok(runtime)
+        Ok(Self::from_local(local))
     }
 
     /// Build a local runtime without host validation, for tests on hosts without
@@ -150,18 +144,19 @@ impl BoxliteRuntime {
         Ok(Self::from_local(LocalRuntime(RuntimeImpl::initialize(
             options,
             features,
-            |_| Default::default(),
+            Default::default(),
         )?)))
     }
 
     pub(super) fn from_local(local: LocalRuntime) -> Self {
         #[cfg(test)]
         let local_impl = Some(Arc::clone(&local.0));
+        let usage = local.0.telemetry.0.clone();
         let backend_arc = Arc::new(local);
         let image_backend = Arc::clone(&backend_arc) as Arc<dyn ImageBackend>;
         let volume_backend = Arc::clone(&backend_arc) as Arc<dyn VolumeBackend>;
         Self {
-            usage: Default::default(),
+            usage,
             backend: backend_arc,
             checkpoint_backend: None,
             image_backend,
@@ -208,10 +203,10 @@ impl BoxliteRuntime {
         config: crate::rest::options::BoxliteRestOptions,
         sdk: Sdk,
     ) -> BoxliteResult<Self> {
-        let usage = crate::telemetry::usage::Usage::new(
-            &BoxliteOptions::default().home_dir,
+        let usage = crate::telemetry::usage::Usage::remote_client(
             sdk,
-            Some(&config.url),
+            &config.url,
+            config.path_prefix.as_deref(),
         );
         let rest_runtime = Arc::new(RestRuntime::new(&config)?);
         let auth_backend = Arc::clone(&rest_runtime) as Arc<dyn crate::runtime::auth::AuthBackend>;
@@ -816,7 +811,7 @@ mod tests {
                 ..Default::default()
             },
             ExperimentalFeatures::default(),
-            |path| receiver.start(path, Sdk::Python),
+            receiver.start(home.path(), Sdk::Python),
         )
         .unwrap();
         BoxliteRuntime::from_local(LocalRuntime(local))

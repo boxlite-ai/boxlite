@@ -590,9 +590,8 @@ impl RuntimeImpl {
         sdk: Sdk,
     ) -> BoxliteResult<SharedRuntimeImpl> {
         let _sys = crate::system_check::SystemCheck::run()?;
-        Self::initialize(options, experimental_features, |home| {
-            Telemetry::new(home, sdk)
-        })
+        let usage = crate::telemetry::usage::Usage::local(sdk, &options.home_dir);
+        Self::initialize(options, experimental_features, Telemetry(usage))
     }
 
     /// Build a runtime without host validation, so unit tests also run on hosts
@@ -600,9 +599,11 @@ impl RuntimeImpl {
     /// not exercise VM or hypervisor operations.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_for_test(options: BoxliteOptions) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize(options, ExperimentalFeatures::default(), |_| {
-            Telemetry::default()
-        })
+        Self::initialize(
+            options,
+            ExperimentalFeatures::default(),
+            Telemetry::default(),
+        )
     }
 
     /// Like [`Self::new_for_test`], with explicit experimental opt-ins.
@@ -611,13 +612,13 @@ impl RuntimeImpl {
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
     ) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize(options, experimental_features, |_| Telemetry::default())
+        Self::initialize(options, experimental_features, Telemetry::default())
     }
 
     pub(super) fn initialize(
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
-        telemetry: impl FnOnce(&std::path::Path) -> Telemetry,
+        telemetry: Telemetry,
     ) -> BoxliteResult<SharedRuntimeImpl> {
         // Validate Early: Check preconditions before expensive work
         if !options.home_dir.is_absolute() {
@@ -751,7 +752,7 @@ impl RuntimeImpl {
             box_manager,
             local_volume_store,
             image_manager,
-            telemetry: telemetry(layout.home_dir()),
+            telemetry,
             layout,
             image_disk_mgr,
             guest_rootfs_mgr,

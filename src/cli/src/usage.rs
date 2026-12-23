@@ -36,16 +36,19 @@ pub fn feature(path: &[&str], matches: &ArgMatches) -> Option<String> {
 }
 
 pub fn record(global: &GlobalFlags, key: &str) {
-    let Ok(options) = global.resolve_runtime_options() else {
-        return;
-    };
-    let Ok(remote) = global.selected_rest_options() else {
-        return;
-    };
-    let url = remote.as_ref().map(|opts| opts.url.as_str()).or_else(|| {
-        (key.starts_with("cli.app.") || key == "cli.api").then_some("https://api.boxlite.ai")
-    });
-    Usage::new(&options.home_dir, Sdk::Cli, url).count(&[key]);
+    // Reuse the selected backend without opening a credential store or loading runtime options.
+    let profile = global
+        .selected_context
+        .as_ref()
+        .and_then(|selected| selected.profile.as_ref());
+    let url = global
+        .url
+        .as_deref()
+        .or_else(|| profile.map(|p| p.url.as_str()))
+        .or_else(|| {
+            (key.starts_with("cli.app.") || key == "cli.api").then_some("https://api.boxlite.ai")
+        });
+    Usage::new(Sdk::Cli, url).count(&[key]);
 }
 
 #[cfg(test)]

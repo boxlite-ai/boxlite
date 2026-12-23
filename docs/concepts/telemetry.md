@@ -13,16 +13,25 @@ network exit at upload time. A backfill retains its original operation dates.
 
 ## Choose the scope
 
-Set `BOXLITE_TELEMETRY=off` or `DO_NOT_TRACK=1` before starting the process
-to disable reporting, including retries. Neither the CLI nor an SDK can
-override these variables by enabling reporting.
+One OS user shares a [telemetry directory](#user-state), UUID, schedule and pending data across
+the CLI and all SDKs. Local, self-hosted and Cloud clients use the same settings.
+Runtime options such as `--home`, `--config` and `BOXLITE_HOME` do not select a telemetry directory.
 
-`BOXLITE_TELEMETRY_INTERVAL` overrides the `interval` setting. Use
-whole hours from `1h` to `24h`. Invalid values fall back to `24h`.
+```text
+CLI preferences ──► config.json ──► client ──► local user state
+                        │                          │
+                        └────────► uploader ◄──────┘
+```
 
-The CLI writes a shared user preference and updates the selected home.
-Disabling clears unconfirmed usage. These commands work offline,
-even when another process holds the runtime lock.
+Reporting requires all three controls to allow it.
+
+| Control | How to disable | Scope |
+| --- | --- | --- |
+| Environment | `BOXLITE_TELEMETRY=off` or `DO_NOT_TRACK=1` | Processes inheriting the variable |
+| User | `boxlite telemetry disable` | All clients sharing this user directory |
+| SDK | The process switch below | Existing and future runtimes in this process |
+
+The commands work offline without opening a runtime, reading runtime configuration or taking the runtime lock.
 
 ```sh
 boxlite telemetry status
@@ -30,16 +39,30 @@ boxlite telemetry disable
 boxlite telemetry enable
 ```
 
-`status` shows the reporting interval and whether reporting is enabled. If an
-environment variable disables reporting, it names that variable. Otherwise it
-also shows the home and effective receiver URL. See [Usage protocol v1](#usage-protocol-v1)
-for example requests.
+`status` prints the effective state, any disable reason, the user directory, receiver URL and source, and interval.
 
-If `telemetry.json` is missing, the home allows reporting. An unreadable or
-invalid file pauses reporting. The sender checks configuration again before transfer.
+`disable` clears unconfirmed data and keeps the user UUID. `enable` changes only the saved user preference.
+Neither command saves environment overrides.
+
+The CLI updates `config.json` atomically. Missing fields and a missing file use the defaults below.
+An unreadable or malformed configuration pauses reporting, and `status` returns an error.
+
+Use only these three fields.
+
+```json
+{
+  "enabled": true,
+  "endpoint": "https://telemetry.boxlite.ai/v1/sdk-usage",
+  "interval": "24h"
+}
+```
+
+`BOXLITE_TELEMETRY_INTERVAL` overrides `interval`. Use whole hours from `1h` to `24h`.
+
+An invalid environment interval falls back to `24h`. An invalid saved interval pauses reporting.
 
 Each SDK also has a synchronous switch for the current process. It applies to existing and future
-local runtimes, including the default runtime used by `SimpleBox`.
+runtimes, including the default runtime used by `SimpleBox`.
 
 | SDK | Disable | Enable |
 | --- | --- | --- |
@@ -49,10 +72,12 @@ local runtimes, including the default runtime used by `SimpleBox`.
 | Rust | `boxlite::set_telemetry_enabled(false)` | `boxlite::set_telemetry_enabled(true)` |
 | C | `boxlite_set_telemetry_enabled(0)` | `boxlite_set_telemetry_enabled(1)` |
 
-Both settings must allow reporting. The SDK switch defaults to enabled when the process starts
-and never writes a preference. The process switch stops new collection and launches. A detached sender
-already running can finish its request. Re-enabling can resume previously queued events that are still
-valid. Activities during the pause are skipped.
+The SDK switch defaults to enabled and never writes a preference.
+Disabling it stops new records and upload launches in this process.
+
+Work already started can finish. Other clients can continue to use the
+shared queue. Re-enabling checks the schedule on the next record and
+skips activities during the pause.
 
 ## Choose the receiver
 
@@ -61,7 +86,7 @@ The CLI, local and remote SDKs use the first configured destination in this orde
 | Priority | Source | Scope |
 | --- | --- | --- |
 | 1 | `BOXLITE_TELEMETRY_URL` | Processes with this environment variable |
-| 2 | `endpoint` in `<home>/telemetry.json` | All processes using that BoxLite home |
+| 2 | `endpoint` in the user telemetry directory’s `config.json` | All clients sharing that directory |
 | 3 | `https://telemetry.boxlite.ai/v1/sdk-usage` | Default when both overrides are absent |
 
 The client checks reporting settings before recording and sending. To change the receiver for
@@ -74,7 +99,7 @@ boxlite telemetry status
 
 The output includes `Endpoint: https://reports.example.org/v1/sdk-usage (BOXLITE_TELEMETRY_URL)`.
 
-For a persistent setting, edit `telemetry.json` in the home printed by `boxlite telemetry status`.
+For a persistent setting, edit `config.json` in the directory printed by `boxlite telemetry status`.
 
 ```json
 {
@@ -98,8 +123,8 @@ export BOXLITE_TELEMETRY_URL=http://127.0.0.1:4318/v1/sdk-usage
 boxlite telemetry status
 ```
 
-Run `unset BOXLITE_TELEMETRY_URL` to use the home setting in new runtimes. Remove the
-`endpoint` field to restore the default receiver for the home.
+Run `unset BOXLITE_TELEMETRY_URL` to use the saved user setting. Remove the
+`endpoint` field to restore the default receiver for the user.
 
 An endpoint alone leaves reporting enabled by default. `enable` and `disable` preserve the saved
 URL. Both reporting switches still apply. `BOXLITE_REST_URL` only selects a REST server.
@@ -257,14 +282,23 @@ increment registered counters atomically. The sender reads each counter
 atomically, so a call that changes several counters can straddle two
 snapshots. The next upload covers any increments after each counter was read.
 
-A client can reuse a mapping for up to one second. Each call checks
-preferences, the receiver, the user state directory, the UTC day and
-whether the mapped file still exists. The periodic deadline also expires
-the cache. Disabling collection unlinks the mapped files.
+Each producer can reuse its counter mapping for up to one second. Each call
+checks the reporting controls, destination and UTC day. Counter writes also
+check the mapping's link count.
+
+The periodic deadline expires the cache.
+Disabling collection from the CLI unlinks pending files.
 
 The trace journal uses a private random seed to derive a stable Box
-reference within a resource namespace. Incomplete JSONL lines are skipped
-during recovery. The client caps each active segment at 16 MiB.
+reference within a resource namespace. Clients append to one `active.jsonl` per
+destination and UTC day, capped at 16 MiB.
+
+Each writer locks the file and
+checks that it still names the active journal before appending. The sender
+seals it as `sealed.jsonl`.
+
+Later writes go to a new active journal while
+the sender processes the sealed file. Recovery skips incomplete lines.
 
 At UTC midnight the next write selects a new series. Pending days remain
 eligible regardless of time offline. Each `delta-*.mmap` file has a random
@@ -291,25 +325,50 @@ The uploader claims the daily slot before HTTP. A failed attempt leaves
 the counts available for later delivery. The receiver can recover the
 pair's activity from these counts.
 
+### Shared scheduling
+
+Each client checks whether an upload is due when recording usage. Clients
+share a persisted deadline and use short leases to avoid redundant launches.
+
+Creating a runtime adds no timer thread. If a deadline passes during idle
+time, delivery waits for the next record, even if the process stays open.
+
+```text
+SDKs and CLI ──► mmap counters and JSONL
+      │                       │
+      └─► schedule.json       │
+              │               │
+              └─► Uploader ◄──┘
+                     │
+                     └─► HTTP receiver
+```
+
+The schedule keeps a deadline per destination digest, separate from daily
+activity. For example, first use at 23:00 UTC sets a 24-hour deadline at
+23:00 the following day. Midnight resets only the daily activity slots.
+
+If the deadline coincides with first use, the sender sends the daily marker
+first, then includes today's increments in separate data requests.
+
+The next client checks the persisted deadline and catches up once, even
+after several idle days. The next period starts when the sender claims it.
+Changing the interval recalculates the deadline from the same starting time.
+
 ### What happens before a call returns
 
-Each enabled client checks its reporting settings and writes a bounded
-record to a local Unix socket. One detached collector serves concurrent
-clients with the same user state, destination and interval. The socket
-lives inside the private user directory. Clients lock the open directory
-briefly to elect one process to bind the socket. A separate `writers.lock`
-lets a preference change pause local writes independently of startup.
-The BoxLite home path stays local and lets the collector recheck settings.
+Each enabled client writes to the local user directory on the calling
+thread. Contention and slow storage can affect the call's latency.
 
-The collector drains complete records even after clients exit. It uses
-the caller's UTC timestamp, updates mmap counters, appends JSONL and
-starts the HTTP sender. After the last connection closes it waits briefly
-for new clients, then removes the socket and exits. A successful local
-write does not guarantee persistence if the collector or machine crashes.
+Clients
+derive a namespace from the local resource directory or the remote URL and
+routing prefix. They apply a user-specific salt to the Box reference before
+appending it. These paths and routing values stay local.
 
-If the local connection fails, the client tries to record directly.
-This can take longer on a busy or slow filesystem. The sender syncs
-its claim before HTTP and saves acknowledgements separately.
+The client starts a detached sender when needed and uses a short-lived
+thread to wait for that child. The calling thread does not wait for HTTP.
+
+Local writes are best effort across a crash. The sender syncs its claim
+before HTTP and saves acknowledgements separately.
 
 The sender checks the destination and opt-out again before sending.
 Redirects and automatic HTTP retries are disabled. A timeout, lost
@@ -350,6 +409,17 @@ Option keys describe input presence, selected modes and enabled policies.
 Several bindings materialize defaults before calling Rust. These counters
 cannot distinguish explicit defaults from identical implicit values.
 Repeated mounts of the same kind increment a single counter per create.
+
+## Test isolation
+
+Make test and coverage targets export `BOXLITE_TELEMETRY=off`. CLI fixtures
+that clear the environment restore this opt-out.
+
+Rust library unit tests
+compile out normal producers and use explicit temporary writers. Telemetry
+integration tests run their clients with isolated user directories and
+loopback receivers. When running other tests directly, set
+`BOXLITE_TELEMETRY=off` in the test environment.
 
 ## Measuring the cost of recording
 

@@ -1,166 +1,166 @@
 use super::{
-    Origin, Usage,
-    collector::Record,
-    counts, launcher,
-    schedule::Due,
+    Origin, Usage, counts, launcher,
+    schedule::{Due, Schedule},
     state::{self, State},
-    upload,
 };
 use crate::{
     BoxID,
-    telemetry::{Kind, Trigger, event::Event},
+    telemetry::{Kind, Trigger, config, event::Event},
 };
 use chrono::Utc;
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::Path, sync::atomic::Ordering};
 use uuid::Uuid;
 
 pub(super) struct Series {
-    root: PathBuf,
     endpoint: String,
+    generation: u64,
     until: chrono::DateTime<Utc>,
     day: chrono::NaiveDate,
     page: counts::Page,
 }
 
+enum Record<'a> {
+    Count(chrono::DateTime<Utc>, &'a [&'a str]),
+    Trace(Event),
+}
+
 impl Origin {
-    pub(super) fn root(&self) -> io::Result<PathBuf> {
-        #[cfg(test)]
-        return Ok(self.root.clone());
-        #[cfg(not(test))]
-        state::directory()
-    }
-
-    pub(super) fn writer(
-        home: PathBuf,
-        context: counts::Context,
-        target: super::schedule::Target,
-    ) -> Self {
-        Self {
-            #[cfg(test)]
-            root: home.join("test-state"),
-            home,
-            context,
-            target,
-            namespace: String::new(),
-            timer: Default::default(),
-            series: Default::default(),
-        }
-    }
-
-    fn submit(&self, record: Record) -> io::Result<Option<u8>> {
-        let Some(settings) = upload::allowed(&self.home)? else {
-            return Ok(None);
+    fn submit(&self, record: Record) -> io::Result<()> {
+        let Some(settings) = config::allowed(&self.root)? else {
+            return Ok(());
         };
-        if cfg!(test) || self.enqueue(&settings, &record).is_err() {
-            self.persist(&settings, &record)?;
+        let schedule = {
+            let mut cache = self.series.try_lock().ok();
+            self.persist(
+                &settings,
+                &record,
+                cache.as_deref_mut().unwrap_or(&mut None),
+            )?
+        };
+        if !cfg!(test)
+            && let Some(schedule) = schedule
+        {
+            dispatch(&self.root, &settings, &schedule, &self.context)?;
         }
-        Ok(Some(settings.interval_hours))
+        Ok(())
     }
 
-    fn count(&self, keys: &[&str]) -> io::Result<Option<u8>> {
-        self.submit(Record::Count(
-            Utc::now(),
-            keys.iter().map(|key| key.to_string()).collect(),
-        ))
-    }
-
-    pub(super) fn persist(
+    fn persist(
         &self,
-        settings: &crate::telemetry::Settings,
+        settings: &config::Settings,
         record: &Record,
-    ) -> io::Result<()> {
+        cache: &mut Option<Series>,
+    ) -> io::Result<Option<Schedule>> {
         let (now, keys) = match record {
-            Record::Count(now, keys) => (*now, keys.iter().map(String::as_str).collect::<Vec<_>>()),
+            Record::Count(now, keys) => (*now, *keys),
+            Record::Trace(event) => (event.timestamp, [].as_slice()),
+        };
+        let endpoint = settings.endpoint.as_str();
+        // An opt-out invalidates old cached deadlines even after re-enabling.
+        let generation = crate::telemetry::GENERATION.load(Ordering::Relaxed);
+        if !keys.is_empty()
+            && let Some(series) = cache.as_ref()
+            && series.generation == generation
+            && series.endpoint == endpoint
+            && series.day == now.date_naive()
+            && now < series.until
+            && series.page.cached_increment(keys)?
+        {
+            return Ok(None);
+        }
+        let state = State::producer(&self.root)?;
+        if !still_allowed(&self.root, settings)? {
+            return Ok(None);
+        }
+        let page = match record {
             Record::Trace(event) => {
-                let state = State::producer(&self.root()?)?;
-                if super::user_enabled()? == Some(false) {
-                    return Ok(());
-                }
                 state.identity()?;
                 let mut event = event.clone();
                 if let Some(id) = event.box_ref {
                     event.box_ref = Some(state.reference("client", &id.to_string())?);
                 }
-                return state.append(settings.endpoint.as_str(), &self.context, event);
+                state.append(endpoint, &self.context, event)?;
+                None
+            }
+            Record::Count(..) => {
+                Some(state.increment(endpoint, now.date_naive(), &self.context, keys)?)
             }
         };
-        let endpoint = settings.endpoint.as_str();
-        let root = self.root()?;
-        if !keys.is_empty()
-            && let Ok(cache) = self.series.try_lock()
-            && let Some(series) = cache.as_ref()
-            && series.root == root
-            && series.endpoint == endpoint
-            && series.day == now.date_naive()
-            && now < series.until
-            && series.page.cached_increment(&keys)?
-        {
-            return Ok(());
-        }
-        let state = State::producer(&root)?;
-        if super::user_enabled()? == Some(false) {
-            return Ok(());
-        }
-        let page = if keys.is_empty() {
-            None
-        } else {
-            Some(state.increment(endpoint, now.date_naive(), &self.context, &keys)?)
-        };
-        let mut schedule = state.schedule(now, settings.interval_hours)?;
         let active = keys.iter().any(|key| counts::active(key));
-        if active && !schedule.known(&self.context) {
-            // Only one producer registers this pair. Other producers have
-            // already recorded their counts and can return immediately.
-            let election = state::open_private(
-                &state
-                    .root
-                    .join(format!("{}.lock", self.context.first_lease())),
-            )?;
+        let mut schedule = state.schedule(now, settings.interval_hours)?;
+        if schedule.deadline(endpoint).is_none() || (active && !schedule.known(&self.context)) {
+            // Only one producer needs to register a given pair and destination.
+            let key = if active {
+                self.context.first_lease()
+            } else {
+                "initial".into()
+            };
+            let path = state.root.join(format!(
+                "register-{key}-{}.lock",
+                counts::digest(endpoint.as_bytes())
+            ));
+            let election = state::open_private(&path)?;
             if election.try_lock().is_err() {
-                return Ok(());
+                return Ok(Some(schedule));
             }
             let _guard = state.lock_schedule()?;
             schedule = state.schedule(now, settings.interval_hours)?;
-            schedule.register(&state, endpoint, &self.context, &self.target)?;
+            if schedule.deadline(endpoint).is_none() || (active && !schedule.known(&self.context)) {
+                schedule.register(&state, endpoint, &self.context, &self.target, now, active)?;
+            }
         }
         if let Some(page) = page
             && schedule.known(&self.context)
-            && let Ok(mut cached) = self.series.try_lock()
+            && let Some(next) = schedule.deadline(endpoint)
         {
-            *cached = Some(Series {
+            *cache = Some(Series {
                 page,
-                root,
+                generation,
                 endpoint: endpoint.into(),
                 day: now.date_naive(),
-                until: schedule.next.min(now + chrono::Duration::seconds(1)),
+                until: next.min(now + chrono::Duration::seconds(1)),
             });
         }
-        if let Some(task) = schedule.due(now, endpoint)
-            && !cfg!(test)
-        {
-            let name = match task {
-                Due::First(_) if schedule.unclaimed(&self.context, endpoint) => {
-                    self.context.first_lease()
-                }
-                Due::First(active) => active.context.first_lease(),
-                Due::Periodic => "periodic".into(),
-            };
-            let lease = state.root.join(&name);
-            let guard = state::open_private(&state.root.join(format!("{name}.lock")))?;
-            if guard.try_lock().is_ok()
-                && state::read::<i64>(&lease)?.is_none_or(|last| {
-                    last.div_euclid(86400) != now.timestamp().div_euclid(86400)
-                        || now.timestamp() - last >= 10
-                })
-            {
-                state::replace(&lease, &now.timestamp())?;
-                drop(state);
-                drop(guard);
-                launcher::start(&self.home, None)?;
-            }
-        }
-        Ok(())
+        Ok(Some(schedule))
     }
+}
+
+fn still_allowed(root: &Path, settings: &config::Settings) -> io::Result<bool> {
+    Ok(config::allowed(root)?.is_some_and(|current| {
+        current.endpoint == settings.endpoint && current.interval_hours == settings.interval_hours
+    }))
+}
+
+// Short processes share a lease for each due upload.
+fn dispatch(
+    root: &Path,
+    settings: &config::Settings,
+    schedule: &Schedule,
+    context: &counts::Context,
+) -> io::Result<()> {
+    let endpoint = settings.endpoint.as_str();
+    let now = Utc::now();
+    let Some(task) = schedule.due(now, endpoint) else {
+        return Ok(());
+    };
+    let name = match task {
+        Due::First(_) if schedule.unclaimed(context, endpoint) => context.first_lease(),
+        Due::First(active) => active.context.first_lease(),
+        Due::Periodic => format!("periodic-{}", counts::digest(endpoint.as_bytes())),
+    };
+    let lease = root.join(&name);
+    let guard = state::open_private(&root.join(format!("{name}.lock")))?;
+    if guard.try_lock().is_ok()
+        && state::read::<i64>(&lease)?.is_none_or(|last| {
+            last.div_euclid(86400) != now.timestamp().div_euclid(86400)
+                || now.timestamp() - last >= 10
+        })
+        && still_allowed(root, settings)?
+    {
+        state::replace(&lease, &now.timestamp())?;
+        launcher::start()?;
+    }
+    Ok(())
 }
 
 impl Usage {
@@ -190,31 +190,12 @@ impl Usage {
         let Some(origin) = &self.0 else {
             return;
         };
-        match origin.count(keys) {
-            Ok(Some(hours)) if hours < 24 && !cfg!(test) => {
-                origin.timer.get_or_init(|| {
-                    let weak = Arc::downgrade(origin);
-                    if std::thread::Builder::new()
-                        .name("boxlite-usage-clock".into())
-                        .spawn(move || {
-                            loop {
-                                std::thread::sleep(Duration::from_secs(60));
-                                let Some(origin) = weak.upgrade() else {
-                                    break;
-                                };
-                                if origin.count(&[]).is_err() {
-                                    tracing::debug!("telemetry timer skipped");
-                                }
-                            }
-                        })
-                        .is_err()
-                    {
-                        tracing::debug!("telemetry timer unavailable");
-                    }
-                });
-            }
-            Err(_) => tracing::debug!("usage not recorded"),
-            _ => {}
+        if keys.is_empty() || !config::process_allowed() {
+            return;
+        }
+        let record = Record::Count(Utc::now(), keys);
+        if origin.submit(record).is_err() {
+            tracing::debug!("usage not recorded");
         }
     }
 
@@ -228,6 +209,9 @@ impl Usage {
         let Some(origin) = &self.0 else {
             return;
         };
+        if !config::process_allowed() {
+            return;
+        }
         use sha2::{Digest, Sha256};
         let digest = Sha256::new()
             .chain_update(origin.namespace.as_bytes())
@@ -245,7 +229,12 @@ impl Usage {
 
     #[cfg(test)]
     pub(crate) fn test(home: &std::path::Path, sdk: crate::telemetry::Sdk) -> Self {
-        Self::origin(home, sdk, None)
+        Self::origin(
+            home.join("test-state"),
+            sdk,
+            None,
+            home.as_os_str().as_encoded_bytes(),
+        )
     }
 }
 
@@ -254,6 +243,35 @@ mod tests {
     use super::*;
     use crate::telemetry::{ENDPOINT, Sdk};
     use futures::StreamExt;
+    #[test]
+    fn telemetry_namespaces_isolate_the_same_id_in_one_user_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let id = crate::BoxIDMint::mint();
+        for scope in ["/private/one", "/private/two", "/private/one"] {
+            let usage = Usage::origin(root.clone(), Sdk::Rust, None, scope.as_bytes());
+            usage.trace(Kind::Create, &id, true, None);
+        }
+        let state = State::acquire(&root).unwrap();
+        let journal = state
+            .day_dir(ENDPOINT, Utc::now().date_naive())
+            .join("active.jsonl");
+        let data = std::fs::read_to_string(journal).unwrap();
+        assert!(!data.contains("/private/"));
+        assert!(!data.contains(id.as_str()));
+        let refs: Vec<_> = data
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["box_ref"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0], refs[2]);
+        assert_ne!(refs[0], refs[1]);
+    }
 
     #[tokio::test]
     async fn streamed_download_counts_only_clean_eof_once() {
@@ -284,15 +302,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let usage = Usage::test(tmp.path(), Sdk::Rust);
         let root = tmp.path().join("test-state");
-        usage.count(&["execution.start"]);
+        let settings = config::allowed(&root).unwrap().unwrap();
+        let mut cache = None;
+        let mut increment = || {
+            let record = Record::Count(Utc::now(), &["execution.start"]);
+            usage
+                .0
+                .as_ref()
+                .unwrap()
+                .persist(&settings, &record, &mut cache)
+                .unwrap();
+            assert!(cache.is_some());
+        };
+        increment();
         let state = State::acquire(&root).unwrap();
         let before = state.identity().unwrap();
         {
             let _pause = state.pause_writers().unwrap();
             std::fs::remove_dir_all(root.join("pending")).unwrap();
         }
-        usage.count(&["execution.start"]);
-        usage.count(&["execution.start"]);
+        increment();
+        increment();
         let batch = state.pending(ENDPOINT, Utc::now().date_naive()).unwrap();
         assert_eq!(batch.series[0].counts["execution.start"], 2);
         assert_eq!(state.identity().unwrap(), before);

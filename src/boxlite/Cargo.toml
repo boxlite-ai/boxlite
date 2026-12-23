@@ -38,7 +38,6 @@ test-support = []                                            # Expose internal c
 runner-internal = []                                         # Private Runner bridge in boxlite-c
 
 [dependencies]
-socket2 = "0.6"
 boxlite-shared.workspace = true
 boxlite-vmm = { workspace = true, optional = true }
 

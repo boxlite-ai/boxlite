@@ -74,7 +74,7 @@ impl PerTestBoxHome {
     pub fn isolated_in(base: &str) -> Self {
         let temp = TempDir::new_in(base).expect("create temp dir");
         let path = temp.path().to_path_buf();
-        boxlite::telemetry::set_preference(&path, false).expect("disable test reporting");
+        boxlite::set_telemetry_enabled(false);
         Self {
             path,
             _temp: temp,

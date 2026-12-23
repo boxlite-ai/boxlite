@@ -77,7 +77,7 @@ pub(super) fn save(path: &Path, record: &impl Serialize) -> io::Result<()> {
 }
 
 impl State {
-    pub(super) fn prepare(root: &Path) -> io::Result<File> {
+    fn prepare(root: &Path) -> io::Result<()> {
         let open = || {
             OpenOptions::new()
                 .read(true)
@@ -99,7 +99,7 @@ impl State {
         if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(dir)
+        Ok(())
     }
 
     pub fn producer(root: &Path) -> io::Result<Self> {

@@ -1,4 +1,3 @@
-use crate::cli::GlobalFlags;
 use anyhow::Context;
 use boxlite::telemetry;
 
@@ -13,44 +12,38 @@ pub const NOTICE: &str = concat!(
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {
-    /// Enable reporting for this user and selected home
+    /// Enable reporting for this user
     Enable,
     /// Disable reporting across this user’s CLI and SDKs
     Disable,
-    /// Show the home preference, effective endpoint and their sources
+    /// Show effective settings and the user telemetry directory
     Status,
 }
 
-pub fn execute(action: Action, global: &GlobalFlags) -> anyhow::Result<()> {
-    let home = global.resolve_runtime_options()?.home_dir;
-    anyhow::ensure!(home.is_absolute(), "home_dir must be an absolute path");
-    let (enabled, endpoint) = if matches!(action, Action::Status) {
-        let settings =
-            telemetry::settings(&home).context("Telemetry paused (invalid configuration)")?;
-        if telemetry::usage::directory().is_ok_and(|dir| dir.join("dropped").is_file()) {
-            println!("Usage gap detected (storage limit or lock timeout)");
-        }
-        println!("Usage interval: {}h", settings.interval_hours);
-        if let Some(reason) = settings.disabled_by {
-            println!("Telemetry: disabled ({reason})");
-            return Ok(());
-        }
-        (settings.enabled, Some((settings.endpoint, settings.source)))
-    } else {
+pub fn execute(action: Action) -> anyhow::Result<()> {
+    let dir = telemetry::usage::directory()?;
+    if !matches!(action, Action::Status) {
         let enabled = matches!(action, Action::Enable);
-        telemetry::set_preference(&home, enabled)
-            .and_then(|_| telemetry::usage::set_user_preference(enabled))
-            .with_context(|| format!("saving telemetry preference in {}", home.display()))?;
-        (Some(enabled), None)
-    };
-    println!("Home: {}", home.display());
-    match enabled {
-        None => println!("Telemetry: enabled (default)"),
-        Some(true) => println!("Telemetry: enabled (user setting)"),
-        Some(false) => println!("Telemetry: disabled (user setting)"),
+        telemetry::usage::set_user_preference(enabled)
+            .with_context(|| format!("saving telemetry preference in {}", dir.display()))?;
+        let choice = if enabled { "enabled" } else { "disabled" };
+        println!("Telemetry preference: {choice} (user setting)");
+        return Ok(());
     }
-    if let Some((url, source)) = endpoint {
-        println!("Endpoint: {url} ({source})");
+    println!("Telemetry directory: {}", dir.display());
+    let settings = telemetry::settings()
+        .context("Telemetry: disabled (invalid configuration, reporting paused)")?;
+    if let Some(reason) = settings.disabled_by {
+        println!("Telemetry: disabled ({reason})");
+    } else if settings.enabled.is_some() {
+        println!("Telemetry: enabled (user setting)");
+    } else {
+        println!("Telemetry: enabled (default)");
+    }
+    println!("Endpoint: {} ({})", settings.endpoint, settings.source);
+    println!("Usage interval: {}h", settings.interval_hours);
+    if dir.join("dropped").is_file() {
+        println!("Usage gap detected (storage limit or lock timeout)");
     }
     Ok(())
 }

@@ -1,7 +1,5 @@
 //! User-scoped daily usage, independent of the runtime's BoxLite home.
 mod budget;
-mod collector;
-pub use collector::collect;
 mod counts;
 mod events;
 mod launcher;
@@ -23,7 +21,8 @@ impl std::fmt::Debug for Usage {
 pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
     let state = state::State::acquire(&directory()?)?;
     let _pause = state.pause_writers()?;
-    state::save(&state.root.join("enabled.json"), &enabled)?;
+    let preference = config::updated(&state.root, enabled)?;
+    state::save(&state.root.join(config::FILE), &preference)?;
     let pending = state.root.join("pending");
     if !enabled {
         if pending.try_exists()? {
@@ -38,19 +37,13 @@ pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(super) fn user_enabled() -> std::io::Result<Option<bool>> {
-    if cfg!(test) {
-        return Ok(None);
-    }
-    state::read(&directory()?.join("enabled.json"))
-}
-
 /// Claim a notice only for an interactive, enabled CLI invocation.
-pub fn claim_notice(home: &Path) -> std::io::Result<bool> {
-    if upload::allowed(home)?.is_none() {
+pub fn claim_notice() -> std::io::Result<bool> {
+    let root = directory()?;
+    if config::allowed(&root)?.is_none() {
         return Ok(false);
     }
-    let state = state::State::producer(&directory()?)?;
+    let state = state::State::producer(&root)?;
     let path = state.root.join("notice.json");
     let notice = state::open_private(&state.root.join("notice.lock"))?;
     if notice.try_lock().is_err() || state::read::<u8>(&path)? == Some(4) {
@@ -60,7 +53,7 @@ pub fn claim_notice(home: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-use super::Sdk;
+use super::{Sdk, config};
 pub use counts::Backend;
 use counts::Context;
 use std::{
@@ -72,25 +65,45 @@ use std::{
 pub struct Usage(Option<Arc<Origin>>);
 
 struct Origin {
-    home: PathBuf,
+    root: PathBuf,
     context: Context,
     target: schedule::Target,
     namespace: String,
-    timer: std::sync::OnceLock<()>,
     series: std::sync::Mutex<Option<record::Series>>,
-    #[cfg(test)]
-    root: PathBuf,
 }
 
 impl Usage {
-    pub fn new(home: &Path, sdk: Sdk, url: Option<&str>) -> Self {
+    /// Count-only clients, including CLI commands, need no Box namespace.
+    pub fn new(sdk: Sdk, url: Option<&str>) -> Self {
+        Self::scoped(sdk, url, &[])
+    }
+
+    // Resource paths and routing slots only contribute to the local Box digest.
+    pub(crate) fn local(sdk: Sdk, resources: &Path) -> Self {
+        Self::scoped(sdk, None, resources.as_os_str().as_encoded_bytes())
+    }
+
+    #[cfg(feature = "rest")]
+    pub(crate) fn remote_client(sdk: Sdk, url: &str, prefix: Option<&str>) -> Self {
+        let mut scope = url.as_bytes().to_vec();
+        if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+            scope.push(0);
+            scope.extend_from_slice(prefix.as_bytes());
+        }
+        Self::scoped(sdk, Some(url), &scope)
+    }
+
+    fn scoped(sdk: Sdk, url: Option<&str>, resources: &[u8]) -> Self {
         if cfg!(test) {
             return Self::default();
         }
-        Self::origin(home, sdk, url)
+        let Ok(root) = directory() else {
+            return Self::default();
+        };
+        Self::origin(root, sdk, url, resources)
     }
 
-    fn origin(home: &Path, sdk: Sdk, url: Option<&str>) -> Self {
+    fn origin(root: PathBuf, sdk: Sdk, url: Option<&str>, resources: &[u8]) -> Self {
         let backend = match url {
             None => Backend::Local,
             Some(raw) => match reqwest::Url::parse(raw) {
@@ -103,17 +116,11 @@ impl Usage {
         };
         Self(Context::new(sdk, backend).map(|context| {
             Arc::new(Origin {
-                target: schedule::Target::current(),
-                timer: Default::default(),
+                namespace: counts::digest(resources),
                 series: Default::default(),
-                #[cfg(test)]
-                root: home.join("test-state"),
+                root,
                 context,
-                home: home.into(),
-                namespace: counts::digest(
-                    url.map(str::as_bytes)
-                        .unwrap_or_else(|| home.as_os_str().as_encoded_bytes()),
-                ),
+                target: schedule::Target::current(),
             })
         }))
     }
@@ -133,12 +140,12 @@ mod origin_tests {
             ),
             (Some("http://api.boxlite.ai"), Backend::SelfHosted),
         ] {
-            let origin = Usage::origin(Path::new("/tmp"), Sdk::Go, url).0.unwrap();
+            let origin = Usage::origin("/tmp".into(), Sdk::Go, url, &[]).0.unwrap();
             assert_eq!(origin.context.backend, backend);
             assert_eq!(origin.context.sdk, Some(Sdk::Go));
         }
         assert!(
-            Usage::origin(Path::new("/tmp"), Sdk::Serve, None)
+            Usage::origin("/tmp".into(), Sdk::Serve, None, &[])
                 .0
                 .is_none()
         );

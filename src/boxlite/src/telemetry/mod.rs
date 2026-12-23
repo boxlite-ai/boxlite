@@ -11,26 +11,25 @@ mod tests;
 pub mod usage;
 
 use crate::BoxID;
-pub use config::{Settings, preference, set_preference, settings};
+pub use config::{Settings, settings};
 pub(crate) use event::{Kind, Trigger};
 pub use http::ENDPOINT;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::LazyLock};
-use tokio::sync::watch;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use usage::Usage;
 
 const USAGE_VERSION: u8 = 1;
-static PROCESS: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(true).0);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static PROCESS: AtomicBool = AtomicBool::new(true);
 
 /// Enable or disable client usage reporting for this process, including existing
-/// runtimes. A disabled home preference still takes precedence. Call before
+/// runtimes. User and environment opt-outs take precedence. Call before
 /// creating a runtime to opt out for the entire process.
 pub fn set_telemetry_enabled(enabled: bool) {
-    PROCESS.send_if_modified(|current| {
-        let changed = *current != enabled;
-        *current = enabled;
-        changed
-    });
+    PROCESS.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Binding entry point, never inferred from process names or arguments.
@@ -51,9 +50,6 @@ pub enum Sdk {
 pub(crate) struct Telemetry(pub(crate) Usage);
 
 impl Telemetry {
-    pub(crate) fn new(home: &Path, sdk: Sdk) -> Self {
-        Self(Usage::new(home, sdk, None))
-    }
     pub(crate) fn record(
         &self,
         kind: Kind,

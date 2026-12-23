@@ -93,7 +93,7 @@ pub struct BoxliteImageRegistry {
 }
 
 /// Control client usage reporting for this process. Zero disables reporting.
-/// A nonzero value enables it only where the home preference permits it.
+/// A nonzero value respects user and environment opt-outs.
 #[unsafe(no_mangle)]
 pub extern "C" fn boxlite_set_telemetry_enabled(enabled: c_int) {
     boxlite::set_telemetry_enabled(enabled != 0);

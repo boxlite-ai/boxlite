@@ -1,6 +1,9 @@
 //! Read the actual journal written by test runtimes without sending HTTP.
 use super::*;
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 #[derive(Default)]
 pub(crate) struct Receiver {

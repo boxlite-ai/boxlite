@@ -58,7 +58,7 @@ use crate::ssh::{PySshAccount, PySshCaConfig, PySshConfig, PySshHandle, PySshSta
 use crate::volumes::{PyVolumeHandle, PyVolumeInfo};
 use pyo3::prelude::*;
 
-/// Control client usage reporting for this process. A disabled home stays disabled.
+/// Control client usage reporting for this process. User and environment opt-outs take precedence.
 #[pyfunction]
 fn set_telemetry_enabled(enabled: bool) {
     boxlite::set_telemetry_enabled(enabled);

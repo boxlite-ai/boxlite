@@ -695,6 +695,12 @@ where
         return Err(irrelevant_global_error(&mut parser, &command_path, option));
     }
 
+    // Accept global runtime flags in scripts, but never resolve or validate
+    // a runtime for user-level telemetry controls.
+    if command_path.first() == Some(&"telemetry") {
+        return Cli::from_arg_matches_mut(&mut matches);
+    }
+
     if let Some(home) = matches.get_one::<PathBuf>("home")
         && scope.allows(GlobalOption::Home)
         && !home.is_absolute()
