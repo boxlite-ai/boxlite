@@ -26,7 +26,7 @@ impl Budget {
     /// The caller charges hourly cost separately for every live instance.
     pub fn deduct_lag(&mut self, vm: &Vm, c: &Candidate) {
         for (key, amount) in &c.charges {
-            let delayed = key == "vpc" || key.contains('/');
+            let delayed = matches!(key.as_str(), "vpc" | "cpu" | "gib") || key.contains('/');
             let horizon = self
                 .sampled_ms
                 .saturating_sub(if delayed { 300_000 } else { 0 });
@@ -83,20 +83,27 @@ impl Budget {
 }
 
 fn quota(resource: &Value, key: &str) -> Result<u64> {
-    let entry = array(&resource["quotas"])?
-        .iter()
-        .find(|q| {
-            q["metric"]
-                .as_str()
-                .is_some_and(|m| m.replace('-', "_") == key)
-        })
-        .ok_or_else(|| format!("missing {key} quota"))?;
+    compute_quota(resource, key)?.ok_or_else(|| format!("missing {key} quota").into())
+}
+
+// An absent Compute metric can be served by Cloud Quotas. A malformed
+// Compute reading must still fail closed.
+fn compute_quota(resource: &Value, key: &str) -> Result<Option<u64>> {
+    let Some(entry) = array(&resource["quotas"])?.iter().find(|q| {
+        q["metric"]
+            .as_str()
+            .is_some_and(|m| m.replace('-', "_") == key)
+    }) else {
+        return Ok(None);
+    };
     let read = |v: &Value| {
         v.as_f64()
             .filter(|n| n.is_finite() && *n >= 0.0)
             .ok_or("invalid quota sample")
     };
-    Ok((read(&entry["limit"])?.floor() - read(&entry["usage"])?.ceil()).max(0.) as u64)
+    Ok(Some(
+        (read(&entry["limit"])?.floor() - read(&entry["usage"])?.ceil()).max(0.) as u64,
+    ))
 }
 
 // N1/E2 and M4/M4N each draw from one shared CPU quota.
@@ -127,14 +134,16 @@ fn dimension<'a>(
                 .unwrap_or_default()
                 .replace('-', "_")
                 .to_ascii_lowercase();
-            if suffix != metric
-                && !(metric.starts_with("hdb_")
-                    && info["metricDisplayName"].as_str().is_some_and(|display| {
-                        display.starts_with("Hyperdisk Balanced ")
-                            && display
-                                .to_ascii_lowercase()
-                                .contains(metric.rsplit('_').next().unwrap_or_default())
-                    }))
+            // Storage pool quotas have similar display names but cannot
+            // fund individual disks. Match only stable metric identifiers.
+            let canonical = match metric {
+                "hdb_total_iops" => "hyperdisk_balanced_total_provisioned_iops",
+                "hdb_total_throughput" => "hyperdisk_balanced_total_provisioned_throughput",
+                "hdb_total_gb" => "hyperdisk_balanced_total_storage",
+                other => other,
+            };
+            if !id.starts_with("compute.googleapis.com/")
+                || (suffix != metric && suffix != canonical)
             {
                 continue;
             }
@@ -210,6 +219,20 @@ impl Cloud {
             }
         }
         observed.ok_or_else(|| "unknown quota usage".into())
+    }
+
+    async fn allocation(
+        &self,
+        infos: &[Value],
+        key: &str,
+        location: &str,
+        now_ms: u64,
+    ) -> Result<u64> {
+        let (metric, limit) = dimension(infos, key, location, None)?;
+        let filter = format!(
+            "metric.type = \"serviceruntime.googleapis.com/quota/allocation/usage\" AND resource.type = \"consumer_quota\" AND resource.labels.location = \"{location}\" AND metric.labels.quota_metric = \"{metric}\""
+        );
+        Ok(limit.saturating_sub(self.usage(filter, now_ms).await?))
     }
 
     async fn shape(&self, m: &Machine) -> Result<Option<Candidate>> {
@@ -295,14 +318,32 @@ impl Cloud {
                 "metric.type = \"compute.googleapis.com/quota/instances_per_vpc_network/{kind}\" AND resource.labels.network_id = \"{network_id}\""
             )
         };
-        let (limit, used) = tokio::try_join!(
+        let (limit, used, cpu, gib) = tokio::try_join!(
             self.usage(vpc_filter("limit"), now_ms),
-            self.usage(vpc_filter("usage"), now_ms)
+            self.usage(vpc_filter("usage"), now_ms),
+            async {
+                match compute_quota(&project, "CPUS_ALL_REGIONS")? {
+                    Some(left) => Ok(left),
+                    None => {
+                        self.allocation(&infos, "cpus_all_regions", "global", now_ms)
+                            .await
+                    }
+                }
+            },
+            async {
+                match compute_quota(&region, "HDB_TOTAL_GB")? {
+                    Some(left) => Ok(left),
+                    None => {
+                        self.allocation(&infos, "hdb_total_gb", &c.region, now_ms)
+                            .await
+                    }
+                }
+            }
         )?;
         let mut remaining = BTreeMap::from([
             ("vm".to_string(), quota(&region, "INSTANCES")?),
-            ("cpu".into(), quota(&project, "CPUS_ALL_REGIONS")?),
-            ("gib".into(), quota(&region, "HDB_TOTAL_GB")?),
+            ("cpu".into(), cpu),
+            ("gib".into(), gib),
             ("ip".into(), number(&ips["totalFreeIp"])?),
             ("vpc".into(), limit.saturating_sub(used)),
             ("cost".into(), c.hourly_budget_micros),
@@ -345,13 +386,15 @@ impl Cloud {
                 if remaining.contains_key(&key) {
                     continue;
                 }
-                let (metric, limit) =
-                    dimension(&infos, &format!("hdb_total_{kind}"), &candidate.zone, None)?;
-                let filter = format!(
-                    "metric.type = \"serviceruntime.googleapis.com/quota/allocation/usage\" AND resource.type = \"consumer_quota\" AND resource.labels.location = \"{}\" AND metric.labels.quota_metric = \"{metric}\"",
-                    candidate.zone
-                );
-                remaining.insert(key, limit.saturating_sub(self.usage(filter, now_ms).await?));
+                let left = self
+                    .allocation(
+                        &infos,
+                        &format!("hdb_total_{kind}"),
+                        &candidate.zone,
+                        now_ms,
+                    )
+                    .await?;
+                remaining.insert(key, left);
             }
         }
         for (k, safety) in &c.safety {

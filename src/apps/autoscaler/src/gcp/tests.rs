@@ -66,6 +66,130 @@ fn cloud() -> Cloud {
     cloud
 }
 
+fn dimensional_cloud(missing: Option<&'static str>) -> Cloud {
+    let mut c = cloud();
+    let original = c.transport.mock.take().unwrap();
+    c.transport.mock = Some(Arc::new(move |method, path, query, body| {
+        let mut response: Value = serde_json::from_slice(&original(method, path, query, body)?)?;
+        if let Some(quotas) = response["quotas"].as_array_mut() {
+            quotas.retain(|q| {
+                !matches!(
+                    q["metric"].as_str(),
+                    Some("CPUS_ALL_REGIONS" | "HDB_TOTAL_GB")
+                )
+            });
+        }
+        if path.ends_with("quotaInfos") {
+            let infos = response["quotaInfos"].as_array_mut().unwrap();
+            infos.retain(|q| q["metric"] == "compute.googleapis.com/cpus_per_vm_family");
+            for (metric, locations, value) in [
+                ("cpus_all_regions", vec!["global"], "3000"),
+                (
+                    "hyperdisk_balanced_total_storage",
+                    vec!["us-east5"],
+                    "40960",
+                ),
+                (
+                    "hyperdisk_balanced_storage_pools_advanced_iops",
+                    vec!["us-east5-a", "us-east5-b"],
+                    "1",
+                ),
+                (
+                    "hyperdisk_balanced_total_provisioned_iops",
+                    vec!["us-east5-a", "us-east5-b"],
+                    "6000000",
+                ),
+                (
+                    "hyperdisk_balanced_total_provisioned_throughput",
+                    vec!["us-east5-a", "us-east5-b"],
+                    "2000000",
+                ),
+            ] {
+                let display = if metric.contains("storage_pools") {
+                    "Hyperdisk Balanced Storage Pools Advanced IOPS"
+                } else {
+                    metric
+                };
+                infos.push(json!({
+                    "metric": format!("compute.googleapis.com/{metric}"),
+                    "metricDisplayName": display,
+                    "dimensionsInfos": [{"applicableLocations":locations,"details":{"value":value}}]
+                }));
+            }
+        }
+        if path.ends_with("timeSeries") {
+            let filter = query[0].1;
+            if missing.is_some_and(|m| filter.contains(m)) {
+                return Ok(serde_json::to_vec(&json!({}))?);
+            }
+            if filter.contains("cpus_all_regions") {
+                assert!(filter.contains("resource.labels.location = \"global\""));
+                response["timeSeries"][0]["points"][0]["value"]["int64Value"] = json!("100");
+            }
+            if filter.contains("hyperdisk_balanced_total_storage") {
+                assert!(filter.contains("resource.labels.location = \"us-east5\""));
+                response["timeSeries"][0]["points"][0]["value"]["int64Value"] = json!("4096");
+            }
+        }
+        Ok(serde_json::to_vec(&response)?)
+    }));
+    c
+}
+
+#[tokio::test]
+async fn cloud_quotas_require_usage_and_never_charge_storage_pool_limits() {
+    let b = dimensional_cloud(None).capacity(NOW).await.unwrap();
+    assert_eq!(b.remaining["cpu"], 2900);
+    assert_eq!(b.remaining["gib"], 36864);
+    assert_eq!(b.remaining["iops/us-east5-a"], 6000000);
+    assert_eq!(b.remaining["throughput/us-east5-b"], 2000000);
+    for metric in [
+        "cpus_all_regions",
+        "hyperdisk_balanced_total_storage",
+        "hyperdisk_balanced_total_provisioned_iops",
+    ] {
+        assert!(dimensional_cloud(Some(metric)).capacity(NOW).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn stale_regional_storage_sample_blocks_the_entire_decision() {
+    let mut c = dimensional_cloud(None);
+    let orig = c.transport.mock.take().unwrap();
+    c.transport.mock = Some(Arc::new(move |method, path, q, body| {
+        let raw = orig(method, path, q, body)?;
+        if path.ends_with("timeSeries") && q[0].1.contains("hyperdisk_balanced_total_storage") {
+            let mut data: Value = serde_json::from_slice(&raw)?;
+            data["timeSeries"][0]["points"][0]["interval"]["endTime"] =
+                json!("2027-01-15T07:54:59Z");
+            return Ok(serde_json::to_vec(&data)?);
+        }
+        Ok(raw)
+    }));
+    assert!(
+        c.capacity(NOW)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stale")
+    );
+}
+
+#[tokio::test]
+async fn invalid_compute_usage_never_falls_back_to_another_allowance() {
+    let mut c = dimensional_cloud(None);
+    let orig = c.transport.mock.take().unwrap();
+    c.transport.mock = Some(Arc::new(move |method, path, q, b| {
+        if path.ends_with("/example-next") {
+            return Ok(serde_json::to_vec(
+                &json!({"quotas":[{"metric":"CPUS_ALL_REGIONS","limit":100,"usage":-1}]}),
+            )?);
+        }
+        orig(method, path, q, b)
+    }));
+    assert!(c.capacity(NOW).await.is_err());
+}
+
 async fn batch(c: &Cloud) -> Batch {
     let release = c.prepare(TAG, SHA.trim()).await.unwrap();
     let candidate = c.capacity(NOW).await.unwrap().candidates.remove(1);
