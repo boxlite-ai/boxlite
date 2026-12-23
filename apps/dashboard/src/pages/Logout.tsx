@@ -7,7 +7,7 @@ import { AsciiButton } from '@/components/ascii'
 import { AccountEntryLayout } from '@/components/SetupLayout'
 import { RoutePath } from '@/enums/RoutePath'
 import { queryKeys } from '@/hooks/queries/queryKeys'
-import { logoutRequest, markJustLoggedOut, prepareSignIn, safeReturnTo } from '@/lib/auth-session'
+import { logoutRequest, markJustLoggedOut, openHostedSignIn, prepareSignIn, safeReturnTo } from '@/lib/auth-session'
 import { useQueryClient } from '@tanstack/react-query'
 import { usePostHog } from 'posthog-js/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -48,7 +48,7 @@ const Logout = () => {
       // Back and reload must land on a stable page, never replay an account-exit action.
       window.history.replaceState({}, '', RoutePath.LANDING)
       const result: unknown = request.switching
-        ? await signinRedirect({ prompt: 'login', state: { returnTo: request.returnTo } })
+        ? await openHostedSignIn(signinRedirect, request.returnTo, 'login')
         : await signoutRedirect(logoutRequest(request.idToken))
       if (result === null) setFailure(true)
     } catch {
@@ -64,7 +64,7 @@ const Logout = () => {
   }, [isLoading, leaveAccount, request, user])
 
   if (!failure) return <LoadingFallback />
-  if (cleared && request.switching) return <LandingPage />
+  if (cleared && request.switching) return <LandingPage switchFailed />
   return (
     <AccountEntryLayout
       size="compact"

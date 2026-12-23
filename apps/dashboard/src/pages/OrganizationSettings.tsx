@@ -15,7 +15,7 @@ import { useConfig } from '@/hooks/useConfig'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { queryKeys } from '@/hooks/queries/queryKeys'
-import { prepareSignIn } from '@/lib/auth-session'
+import { openHostedSignIn, prepareSignIn } from '@/lib/auth-session'
 import { handleApiError } from '@/lib/error-handling'
 import { REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
@@ -165,7 +165,7 @@ function ReferralLoadError({ error, retry }: { error: Error; retry: () => void }
   function signInAgain() {
     const returnTo = location.pathname + location.search + location.hash
     prepareSignIn(returnTo)
-    void signinRedirect({ state: { returnTo } })
+    void openHostedSignIn(signinRedirect, returnTo)
   }
 
   return (

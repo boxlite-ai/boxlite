@@ -105,7 +105,7 @@ At 375px, it waits for populated Checkpoints, Images, registries, image details,
 
 At 320px, it checks both Audit views, Applet details, provider sign-in, billing usage and history, and the profile menu.
 
-It checks the signed-out card, account-switch error and static sign-in error page at this width too.
+At the same width, it checks sign-in failures, account-switch failures and the static sign-in error page.
 The error page must ignore query text, load without scripts and expose a keyboard-accessible return link.
 
 Run `make test:apps:dashboard:auth0` to check the [production layout](../infra/auth0/branding/README.md#production-page-layout)
@@ -251,7 +251,8 @@ Fresh visits start hosted sign-in directly, including when `/api/config` publish
 | --- | --- | --- |
 | Fresh visit | Hosted sign-in → Console checks `GET /users/me` | Requested page after organization checks |
 | Registration required | Refresh configuration → show terms → submit acceptance | Resume the same request |
-| Sign-in cancelled or interrupted | Stop automatic sign-in → offer retry or account choice | Preserve the validated local link |
+| Back or Cancel during hosted sign-in | Discard the pending destination → replace the current history entry | BoxLite homepage |
+| Sign-in failed | Show the error → retry or choose another account | Resume the validated local link |
 
 A `registration_required` response refreshes the API configuration and opens
 the registration form at the current URL, including in a tab opened before
@@ -1426,12 +1427,13 @@ Billing pagers retain Previous on a failed later page with unknown totals. Cache
 Fresh visits and expired sessions start hosted sign-in directly.
 The registration form shows the Terms of Service and Privacy Policy when required.
 
-Cancellation, failed authentication or returning to the Console after sign-out
-shows a recovery card up to 400px wide. A decorative Scout sits above the heading.
-Choose **Sign in** or **Use another account**.
+Reopening the Console in the same tab after signing out goes directly to the
+provider with `prompt=login`. Back and Cancel discard the destination but keep
+that login requirement until sign-in succeeds.
 
-Cancellation returns quietly, while a failed attempt shows an error above the actions.
-Reload and Back keep the manual choice.
+Only a sign-in error shows the recovery card, which is up to 400px wide.
+A decorative Scout sits above the heading. The card shows the error and
+offers **Sign in** or **Use another account**.
 
 ## Console navigation
 
@@ -2037,10 +2039,18 @@ Search terms, account details, organization names and interactive controls wait 
 Hosted sign-in, registration checks, sign-out and account switching use the same delayed status.
 After five seconds in an entry wait, **Contact support** becomes available.
 
-If you press **Back** from hosted sign-in, the Console offers **Sign in** again,
-even when the browser restores a cached page. It waits for your click before
-starting another request. A protected link takes precedence over an older
-destination saved in the same tab.
+Press **Back** from hosted sign-in or cancel at the provider to return to
+[the BoxLite homepage](https://boxlite.ai/). The Console discards the pending
+destination and sends no callback parameters or referrer to the homepage.
+
+The Console marks the history entry that starts sign-in. A cached page checks
+that mark on `pageshow` with `persisted` set. A new document checks it during
+history traversal before starting authentication.
+
+The Console recognizes cancellation after the provider library validates the
+callback. It treats `access_denied` with no description or with
+`User did not authorize the request` as cancellation. Other descriptions,
+invalid state and token exchange failures leave an error visible.
 
 When restoring a saved organization, the public frame stays visible until
 membership is confirmed. If access cannot be confirmed, choose an organization.
@@ -2068,24 +2078,27 @@ replays an account-switch URL. No global Google/GitHub logout is requested.
 | Action | Sequence | Result |
 | --- | --- | --- |
 | Sign out on `https://app.boxlite.ai` | Console clears session → provider returns opaque state to Console root → OIDC client validates pending logout | Open `https://boxlite.ai/` without a query, fragment or referrer |
-| Unmatched return or another deployment | Console keeps automatic sign-in paused | Local sign-in action |
+| Unmatched logout callback | Stay in the Console and report the failed confirmation | Retry sign-out |
 | Switch account | Clear local session → provider receives `prompt=login` → validate account and membership | Resume the requested page |
 
 The homepage replaces the logout callback in browser history. The Console keeps its
 `no-referrer` policy throughout sign-out.
 
-Retrying after Back or an authentication error preserves the validated local path,
-query and fragment. For example, opening `/dashboard/user/invitations?id=123#accept`
-and retrying sign-in keeps both the invitation ID and `#accept`.
+When sign-in fails, the Console waits for **Sign in** or **Use another account**.
+For example, retrying `/dashboard/user/invitations?id=123#accept` keeps both the
+invitation ID and `#accept`. A protected link takes precedence over any older
+destination in that tab.
 
-Interactive intent is stored per tab until a successful callback. Read operations
-do not consume it, and unsuccessful redirects retain a usable Sign in
-button. Sign in uses ordinary provider authentication. Use another account requests `prompt=login`; account switching is optional rather than a mandatory step. Cancelling returns quietly to manual entry. Only local Console return destinations are accepted; the GitHub recovery route
+**Sign in** retries ordinary provider authentication. **Use another account**
+requests `prompt=login`.
+
+Only local Console return destinations are accepted. The GitHub recovery route
 retains its path without callback credentials. OIDC callback parameters and logout
-routes are not used as return destinations. Explicit account exits also discard
-pending GitHub connection metadata; ordinary reauthentication preserves it. Silent renewal
-and ordinary reload preserve the current organization. Authentication document
-navigation resets connections and in-memory state before another identity enters.
+routes are excluded from return destinations.
+
+Explicit account exits discard pending GitHub connection metadata, while ordinary
+reauthentication preserves it. Silent renewal and ordinary reload preserve the current
+organization. Authentication resets connections and in-memory state before another identity enters.
 
 The hosted identity provider owns the login page. `prompt=login` requests
 reauthentication. This opens the provider login instead of a Console-owned account

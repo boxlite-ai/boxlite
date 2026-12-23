@@ -107,7 +107,7 @@ describe('account exit regression', () => {
     expect(container.textContent).toContain('your sign-in provider may still have an active session')
     expect(container.textContent).toContain('Sign in')
   })
-  it('does not automatically sign in from a protected URL after explicit logout', async () => {
+  it('requires hosted login before reentering a protected URL after explicit logout', async () => {
     markJustLoggedOut()
     auth.user = undefined
     auth.isAuthenticated = false
@@ -117,7 +117,10 @@ describe('account exit regression', () => {
         <div>Protected data</div>
       </ApiProvider>,
     )
-    expect(auth.signinRedirect).not.toHaveBeenCalled()
+    expect(auth.signinRedirect).toHaveBeenCalledExactlyOnceWith({
+      prompt: 'login',
+      state: { returnTo: '/dashboard/keys' },
+    })
     expect(container.textContent).not.toContain('Protected data')
   })
 })
