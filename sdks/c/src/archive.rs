@@ -8,6 +8,7 @@ use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use boxlite::runtime::options::BoxOptions;
 use boxlite::{BoxArchive, BoxliteError, ExportOptions};
 use tokio::runtime::Runtime as TokioRuntime;
 
@@ -96,7 +97,30 @@ pub unsafe extern "C" fn boxlite_box_export_with_options(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    unsafe { export_box(handle, dest, options, cb, user_data, out_error) }
+    unsafe { export_box(handle, dest, options, false, cb, user_data, out_error) }
+}
+
+/// # Safety
+/// The handle, path and callback follow the same rules as boxlite_box_export.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_export(
+    handle: *mut CBoxHandle,
+    dest: *const c_char,
+    cb: CBoxExportCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        export_box(
+            handle,
+            dest,
+            std::ptr::null(),
+            true,
+            cb,
+            user_data,
+            out_error,
+        )
+    }
 }
 
 /// Submit a trusted archive import.
@@ -134,6 +158,7 @@ unsafe fn export_box(
     handle: *mut BoxHandle,
     dest: *const c_char,
     options: *const CExportOptions,
+    migration: bool,
     cb: CBoxExportCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -160,10 +185,12 @@ unsafe fn export_box(
         let user_data = user_data as usize;
 
         handle_ref.tokio_rt.spawn(async move {
-            let result = lite
-                .export(ExportOptions { include_memory }, &dest)
-                .await
-                .and_then(|archive| archive_path_to_c_string(archive.path()));
+            let result = if migration {
+                lite.runner_export(&dest).await
+            } else {
+                lite.export(ExportOptions { include_memory }, &dest).await
+            }
+            .and_then(|archive| archive_path_to_c_string(archive.path()));
             push_event(
                 &queue,
                 RuntimeEvent::BoxExport {
@@ -199,13 +226,15 @@ pub(crate) unsafe fn runner_key(
 
 /// # Safety
 /// Same contract as boxlite_runtime_import. The trusted Runner must also
-/// provide a readable, NUL-terminated operation key during submission.
+/// provide a readable, NUL-terminated operation key during submission. A
+/// non-null bindings pointer is borrowed only for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_internal_runner_restore(
     runtime: *mut CBoxliteRuntime,
     path: *const c_char,
     name: *const c_char,
     key: *const c_char,
+    bindings: *const crate::CBoxliteOptions,
     cb: CRuntimeImportCb,
     data: *mut c_void,
     error: *mut CBoxliteError,
@@ -214,7 +243,28 @@ pub unsafe extern "C" fn boxlite_internal_runner_restore(
         Ok(key) => key,
         Err(code) => return code,
     };
-    unsafe { import_box(runtime, path, name, Some(origin), cb, data, error) }
+    let bindings = match unsafe { bindings.as_ref() }
+        .map(|b| BoxOptions::try_from(b.options.clone()))
+        .transpose()
+    {
+        Ok(options) => options,
+        Err(err) => {
+            let code = error_to_code(&err);
+            unsafe { write_error(error, err) };
+            return code;
+        }
+    };
+    unsafe {
+        import_box(
+            runtime,
+            path,
+            name,
+            Some((origin, bindings)),
+            cb,
+            data,
+            error,
+        )
+    }
 }
 
 /// # Safety
@@ -237,7 +287,7 @@ unsafe fn import_box(
     runtime: *mut RuntimeHandle,
     archive_path: *const c_char,
     name_or_null: *const c_char,
-    restore_key: Option<String>,
+    restore: Option<(String, Option<BoxOptions>)>,
     cb: CRuntimeImportCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -280,8 +330,10 @@ unsafe fn import_box(
             let _runtime_drop_guard = TokioRuntimeDropGuard::new(task_tokio_rt);
             // Local runtimes intentionally trust caller-managed archives. A
             // REST server applies its own untrusted-upload policy server-side.
-            let archive = match restore_key {
-                Some(key) => BoxArchive::for_runner_restore(archive_path, key),
+            let archive = match restore {
+                Some((key, bindings)) => {
+                    BoxArchive::for_runner_restore(archive_path, key, bindings)
+                }
                 None => BoxArchive::new(archive_path),
             };
             let result = runtime.import_box(archive, name).await.map(|handle| {
@@ -740,6 +792,7 @@ mod tests {
                 c"archive.boxlite".as_ptr(),
                 c"candidate".as_ptr(),
                 c"".as_ptr(),
+                ptr::null(),
                 Some(noop_import_cb),
                 ptr::null_mut(),
                 &mut error,

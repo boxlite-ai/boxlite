@@ -100,7 +100,7 @@ func (e *Executor) importCheckpoint(ctx context.Context, job *apiclient.Job) (an
 	if err := e.parsePayload(job.Payload, &request); err != nil {
 		return nil, err
 	}
-	if job.ResourceType != "BOX" || request.Target != job.ResourceId {
+	if job.ResourceType != "BOX" || request.Target != job.ResourceId || request.Bindings != nil || request.Archive.SourceNativeID != "" {
 		return nil, fmt.Errorf("checkpoint import must own the target BOX job slot")
 	}
 	artifacts, err := e.checkpointSetup(request.Archive.ArcPath)

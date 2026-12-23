@@ -130,6 +130,14 @@ impl ImageManager {
         Ok(self.image_object(image_ref, manifest).await)
     }
 
+    #[cfg(feature = "runner-internal")]
+    pub(crate) async fn cached_restart_pin(
+        &self,
+        image_ref: &str,
+    ) -> BoxliteResult<Option<String>> {
+        self.store.cached_restart_pin(image_ref).await
+    }
+
     /// Resolve an image reference against its registry, even when it is cached.
     ///
     /// The cache is keyed by the ref string, so a tag answers with whatever it

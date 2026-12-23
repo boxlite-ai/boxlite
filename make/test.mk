@@ -880,8 +880,8 @@ test\:apps\:runner: dev\:go
 	@cd apps/runner && $(GO_DEV_ENV) go test -tags $(GO_DEV_TAGS),boxlite_runner $(GOTEST_RACE) ./... $(GOTEST_FILTER)
 
 PHONY_TARGETS += test\:integration\:runner test\:integration\:runner\:agents
-test\:integration\:runner: dev\:go
-	@cd apps/runner && $(GO_DEV_ENV) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
+test\:integration\:runner: dev\:go $(if $(WITH_LOCAL_REGISTRY),_local-registry)
+	@cd apps/runner && $(GO_DEV_ENV) $(WITH_LOCAL_REGISTRY) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
 
 test\:integration\:runner\:agents: dev\:go $(if $(WITH_LOCAL_REGISTRY),_local-registry)
 	@test -f "$$BOXLITE_TEST_OPENCODE_BINARY" || { echo "Set BOXLITE_TEST_OPENCODE_BINARY to the guest OpenCode 2.2.2 executable" >&2; exit 1; }

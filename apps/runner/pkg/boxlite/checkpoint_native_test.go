@@ -10,12 +10,14 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -855,7 +857,7 @@ func TestMigrationDiscardWithKeylessRecovery(t *testing.T) {
 	capture := func() checkpoint.Artifact {
 		ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
 		archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-			return a.ExportMigration(ctx, target, dir)
+			return a.ExportMigration(ctx, target, dir, nil)
 		})
 		if err != nil || archive.SourceNativeID != native {
 			t.Fatalf("expected original disk: %+v %v", archive, err)
@@ -920,7 +922,7 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: publicID, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
 	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		return a.ExportMigration(ctx, publicID, dir)
+		return a.ExportMigration(ctx, publicID, dir, nil)
 	})
 	if err != nil || archive.SourceNativeID != native {
 		t.Fatalf("capture: %+v %v", archive, err)
@@ -1037,10 +1039,25 @@ func migrationDiskDigest(t *testing.T, archive []byte) string {
 	}
 }
 
+func migrationGuestImage() string {
+	registry := os.Getenv("BOXLITE_TEST_REGISTRY")
+	if registry == "" {
+		registry = "docker.io"
+	}
+	return registry + "/library/alpine:3.21"
+}
+
 func migrationRunner(t *testing.T) *Client {
 	t.Helper()
+	if volumeMountBasePathOverride == "" {
+		useVolumeMountBasePath(t, t.TempDir())
+	}
 	home := t.TempDir()
-	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	opts := []sdk.RuntimeOption{sdk.WithHomeDir(home)}
+	if host := os.Getenv("BOXLITE_TEST_REGISTRY"); host != "" {
+		opts = append(opts, sdk.WithImageRegistry(sdk.ImageRegistry{Host: host, Transport: sdk.RegistryTransportHTTP, Search: true}))
+	}
+	rt, err := sdk.NewRuntime(opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1252,7 +1269,7 @@ func TestMigrationAgentBinding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			options, err := bx.Mount().RunnerExportMounts(ctx)
+			options, err := bx.RunnerMigrationSource(ctx)
 			bx.Close()
 			if err != nil {
 				t.Fatal(err)
@@ -1302,17 +1319,21 @@ func TestMigrationDirectAgentSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bx.Close()
-	if required, err := c.migrationRequiresAgents(ctx, bx.ID()); err != nil || !required {
-		t.Fatalf("direct Agent mount rejected at source: required=%v, err=%v", required, err)
+	fields, err := bx.RunnerMigrationSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binds, err := c.checkMigrationBindings(fields, nil, targetDisk); err != nil || len(binds) != 1 {
+		t.Fatalf("direct Agent mount rejected at source: binds=%v, err=%v", binds, err)
 	}
 	recovery := nativeCheckpointRecovery{client: c, migration: true}
-	if err := recovery.verifyMigrationCandidate(ctx, bx); err == nil || !strings.Contains(err.Error(), "differ from the archive") {
+	if err := recovery.verifyMigrationCandidate(ctx, bx, false); err == nil || !strings.Contains(err.Error(), "differ from the archive") {
 		t.Fatalf("replay accepted a bind absent from the archive: %v", err)
 	}
 	if err := bx.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := recovery.verifyMigrationCandidate(ctx, bx); err == nil {
+	if err := recovery.verifyMigrationCandidate(ctx, bx, false); err == nil {
 		t.Fatal("replay treated an unreadable mount list as empty")
 	}
 }
@@ -1330,7 +1351,7 @@ func TestDrainPreflightSourceMounts(t *testing.T) {
 	c.testAgentRoot = root
 	release := installOpenCodeFixture(t, root)
 	id := uuid.NewString()
-	bx, err := c.runtime.Create(ctx, "docker.io/library/alpine:3.21", sdk.WithName(id),
+	bx, err := c.runtime.Create(ctx, migrationGuestImage(), sdk.WithName(id),
 		sdk.WithCmd("sleep", "240"), sdk.WithAutoRemove(false), sdk.WithBindMountReadOnly(release, openCodeTarget))
 	if err != nil {
 		t.Fatal(err)
@@ -1340,13 +1361,9 @@ func TestDrainPreflightSourceMounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bx.Stop(ctx)
-	pin, _, err := c.runningImage(ctx, id)
-	if err != nil || pin == "" {
-		t.Fatalf("expected a pinnable disk, got %q, %v", pin, err)
-	}
-	approved, mounts, err := c.MigrationSource(ctx, id)
-	if err != nil || approved != "" || mounts != "unsupported" {
-		t.Errorf("OpenCode alone allowed past preflight: approved=%q mounts=%q err=%v", approved, mounts, err)
+	check, err := c.MigrationSource(ctx, id, nil)
+	if err != nil || check.PinnedImage != "" || check.AgentMounts != "unsupported" {
+		t.Errorf("OpenCode alone allowed past preflight: %+v err=%v", check, err)
 	}
 	info, err := bx.Info(ctx)
 	if err != nil || info.State != sdk.StateRunning {
@@ -1355,7 +1372,7 @@ func TestDrainPreflightSourceMounts(t *testing.T) {
 	if err := bx.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ExportMigration(ctx, id, t.TempDir()); err == nil || !strings.Contains(err.Error(), "mount") {
+	if _, err := c.ExportMigration(ctx, id, t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), "mount") {
 		t.Fatalf("unsupported stopped source allowed to export: %v", err)
 	}
 }
@@ -1366,6 +1383,391 @@ func TestDrainGuestFileRoundTrip(t *testing.T) {
 	}
 	for _, layout := range []string{"direct", "bundle", "separate releases"} {
 		t.Run(layout, func(t *testing.T) { drainGuestFileRoundTrip(t, layout) })
+	}
+}
+
+func TestCheckpointNativePlatformEnvironment(t *testing.T) {
+	for _, migrate := range []bool{false, true} {
+		for _, endpoint := range []string{"", "https://collector.example/v1"} {
+			t.Run(fmt.Sprintf("migration=%v/otel=%v", migrate, endpoint != ""), func(t *testing.T) {
+				ctx := t.Context()
+				client := migrationRunner(t)
+				id, sourceID, op := uuid.NewString(), uuid.NewString(), uuid.NewString()
+				fixture := checkpointSourceFixture(t, "example.invalid/app@sha256:"+strings.Repeat("b", 64))
+				path, err := prepareImportArchive(fixture.Path, func(raw []byte) ([]byte, error) {
+					var manifest map[string]any
+					if err := json.Unmarshal(raw, &manifest); err != nil {
+						return nil, err
+					}
+					manifest["box_options"].(map[string]any)["env"] = [][2]string{
+						{"APP_MODE", "keep"}, {"BOXLITE_BOX_ID", "old"}, {"BOXLITE_ORGANIZATION_ID", "old"},
+						{"BOXLITE_REGION_ID", "old"}, {"BOXLITE_OTEL_ENDPOINT", "old"},
+						{"BOXLITE_TRACEPARENT", "stale"}, {"BOXLITE_TRACESTATE", "stale"},
+					}
+					return json.Marshal(manifest)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				native := ""
+				if migrate {
+					sourceID = id
+					native = "original"
+				}
+				env := map[string]string{"BOXLITE_BOX_ID": id, "BOXLITE_ORGANIZATION_ID": "org", "BOXLITE_REGION_ID": "region"}
+				if endpoint != "" {
+					env["BOXLITE_OTEL_ENDPOINT"] = endpoint
+				}
+				req := checkpoint.RestoreRequest{OperationID: op, Sequence: 1, Target: id, Mode: "create", PlatformEnv: env,
+					Archive: checkpoint.Artifact{Reference: checkpoint.Reference{CheckpointID: op, SourceBoxID: sourceID,
+						ExportJobID: uuid.NewString(), ArcPath: "gs://bucket/archive.boxlite"}, SourceNativeID: native,
+						PinnedImage: fixture.PinnedImage, SHA256: checkpointDigest(data), SizeBytes: int64(len(data))}}
+				_, err = client.RestoreCheckpoint(ctx, req, uuid.NewString(), checkpoint.Artifacts{Root: t.TempDir()}, &nativeArchiveStore{data: data})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := client.ExportBox(ctx, id, t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var saved struct {
+					Options struct {
+						Env [][2]string `json:"env"`
+					} `json:"box_options"`
+				}
+				if err := json.Unmarshal(migrationManifest(t, result), &saved); err != nil {
+					t.Fatal(err)
+				}
+				got := map[string]string{}
+				for _, pair := range saved.Options.Env {
+					got[pair[0]] = pair[1]
+				}
+				if len(got) != len(env)+1 || len(got) != len(saved.Options.Env) || got["APP_MODE"] != "keep" {
+					t.Fatalf("unexpected native environment: %#v", got)
+				}
+				for key, value := range env {
+					if got[key] != value {
+						t.Errorf("incorrect %s: %q", key, got[key])
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMigrationProtectsNativeSecret(t *testing.T) {
+	ctx := t.Context()
+	a := migrationRunner(t)
+	id := uuid.NewString()
+	secret := dto.SecretDTO{Name: "key", Value: uuid.NewString(), Hosts: []string{"example.test"},
+		Headers: map[string]string{"Authorization": "Bearer {value}"}, Placeholder: "guest-placeholder"}
+	source := checkpointSourceFixture(t, "app@sha256:"+strings.Repeat("c", 64))
+	path, err := prepareImportArchive(source.Path, func(raw []byte) ([]byte, error) {
+		var manifest map[string]any
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			return nil, err
+		}
+		manifest["box_options"].(map[string]any)["secrets"] = []dto.SecretDTO{secret}
+		return json.Marshal(manifest)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bx, err := a.runtime.Import(ctx, path, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	bindings := &checkpoint.MigrationBindings{SecretNames: []string{secret.Name}}
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
+	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
+	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+		capture, err := a.ExportMigration(ctx, id, dir, bindings)
+		if err == nil && bytes.Contains(migrationManifest(t, capture.ArchivePath), []byte(secret.Value)) {
+			t.Fatal("native secret reached the migration archive")
+		}
+		return capture, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &migrationArchiveStore{}
+	if _, err := artifacts.Upload(ctx, archive, store); err != nil {
+		t.Fatal(err)
+	}
+	b := migrationRunner(t)
+	req := checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Mode: "create", Target: id, Archive: archive, Bindings: bindings, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+	work := checkpoint.Artifacts{Root: filepath.Join(b.homeDir, "work", "checkpoints")}
+	if _, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store); err == nil {
+		t.Fatal("accepted a migration without the required secret")
+	}
+	issued := secret
+	issued.Value = uuid.NewString()
+	req.Secrets = []dto.SecretDTO{issued}
+	first, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store)
+	if err != nil || retry != first {
+		t.Fatalf("could not replay accepted secret import: %v", err)
+	}
+	journal, err := os.ReadFile(filepath.Join(b.checkpointOperations().Root, checkpointDigest([]byte(id))+".json"))
+	if err != nil || bytes.Contains(journal, []byte(issued.Value)) || bytes.Contains(journal, []byte(secret.Value)) {
+		t.Fatal("restore journal missing or contains secret material")
+	}
+	dest, err := b.runtime.Get(ctx, first.NativeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.Close()
+	ordinary, err := dest.Export(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := migrationManifest(t, ordinary)
+	if !bytes.Contains(manifest, []byte(issued.Value)) || bytes.Contains(manifest, []byte(secret.Value)) {
+		t.Fatal("target did not use its authorized secret")
+	}
+}
+
+func migrationManifest(t *testing.T, path string) []byte {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	input, closeReader, err := checkpointArchiveReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeReader()
+	_, data, err := readCheckpointManifest(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestDrainVolumeRoundTrip(t *testing.T) {
+	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
+		t.Skip("requires a virtualization-capable host")
+	}
+	for _, backend := range []string{volumeBackendGCS, volumeBackendS3} {
+		t.Run(backend, func(t *testing.T) { drainVolumeRoundTrip(t, backend) })
+	}
+}
+
+func drainVolumeRoundTrip(t *testing.T, backend string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	a, b := migrationRunner(t), migrationRunner(t)
+	id := uuid.NewString()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	useVolumeMountBasePath(t, base)
+	path := os.Getenv("PATH")
+	installFakeMountpoint(t, 0)
+	t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+path)
+	installFakeFindmnt(t, "10.0.0.7:/vol1")
+	for _, c := range []*Client{a, b} {
+		c.volumeBackend = backend
+		c.volumeMutexes = make(map[string]*sync.Mutex)
+		c.testProbeRunner = func(context.Context, string) (bool, error) { return true, nil }
+	}
+	sub, writable := "team", "reports/jan"
+	volumes := []dto.VolumeDTO{
+		{VolumeId: uuid.NewString(), MountPath: "/models", ReadOnly: true, Subpath: &sub},
+		{VolumeId: uuid.NewString(), MountPath: "/shared", Filestore: &dto.FilestoreRef{Instance: "ml", Server: "10.0.0.7", Export: "/vol1"}},
+		{VolumeId: uuid.NewString(), MountPath: "/reports", Subpath: &writable},
+	}
+	root := filepath.Join(base, volumeMountPrefix+volumes[0].VolumeId)
+	nfs := filepath.Join(base, filestoreMountPrefix+"ml")
+	legacyRoot := filepath.Join(base, volumeMountPrefix+volumes[2].VolumeId)
+	for _, dir := range []string{filepath.Join(root, sub), filepath.Join(nfs, volumes[1].VolumeId), filepath.Join(legacyRoot, writable)} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{filepath.Join(root, sub, "input"), filepath.Join(root, "outside"), filepath.Join(legacyRoot, "outside")} {
+		if err := os.WriteFile(file, []byte("read-only"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mounts, err := a.getVolumeMounts(ctx, id, volumes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bx, err := a.runtime.Create(ctx, migrationGuestImage(), sdk.WithName(id), sdk.WithAutoRemove(false),
+		sdk.WithCmd("sleep", "240"), bindMountOption(mounts[0]), bindMountOption(mounts[1]),
+		sdk.WithBindMount(filepath.Join(legacyRoot, writable), "/reports"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	if err := bx.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := bx.Exec(ctx, "sh", "-c", "printf disk >/sentinel && printf source >/shared/output && printf old >/reports/file"); err != nil || out.ExitCode != 0 {
+		t.Fatalf("source write failed: %+v %v", out, err)
+	}
+	if err := bx.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
+	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
+	bindings := &checkpoint.MigrationBindings{Volumes: volumes, VolumeBackend: backend}
+	fields, err := bx.RunnerMigrationSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.checkMigrationBindings(fields, bindings, targetDisk); !errors.Is(err, checkpoint.ErrMigrationMounts) {
+		t.Fatal("target accepted a legacy joined host path")
+	}
+	for _, change := range []string{"volume", "read only", "guest", "subpath", "instance", "foreign backend", "extra", "missing", "secret", "escape", "other directory", "writable parent", "legacy as readonly", "legacy traversal"} {
+		altered := *bindings
+		altered.Volumes = append([]dto.VolumeDTO(nil), volumes...)
+		v := &altered.Volumes[0]
+		switch change {
+		case "volume":
+			v.VolumeId = uuid.NewString()
+		case "read only":
+			v.ReadOnly = false
+		case "guest":
+			v.MountPath = "/other"
+		case "subpath":
+			v.Subpath = nil
+		case "instance":
+			altered.Volumes[1].Filestore = &dto.FilestoreRef{Instance: "other", Server: "10.0.0.7", Export: "/vol1"}
+		case "foreign backend":
+			altered.VolumeBackend = "other"
+		case "extra":
+			altered.Volumes = append(altered.Volumes, *v)
+		case "missing":
+			altered.Volumes = altered.Volumes[1:]
+		case "secret":
+			altered.SecretNames = []string{"unexpected"}
+		case "escape":
+			v.VolumeId = "../escape"
+		case "other directory":
+			other := "reports/feb"
+			altered.Volumes[2].Subpath = &other
+		case "writable parent":
+			altered.Volumes[2].Subpath = nil
+		case "legacy as readonly":
+			altered.Volumes[2].ReadOnly = true
+		case "legacy traversal":
+			// filepath.Join would turn this back into the authorized path.
+			path := "reports/private/../jan"
+			altered.Volumes[2].Subpath = &path
+		}
+		if _, err := a.checkMigrationBindings(fields, &altered, sourceDisk); !errors.Is(err, checkpoint.ErrMigrationMounts) {
+			t.Errorf("accepted wrong binding %s: %v", change, err)
+		}
+	}
+	record, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+		capture, err := a.ExportMigration(ctx, id, dir, bindings)
+		if err == nil && bytes.Contains(migrationManifest(t, capture.ArchivePath), []byte(base)) {
+			t.Error("source mount root leaked into the archive")
+		}
+		return capture, err
+	})
+	if err != nil {
+		t.Fatalf("refused managed source mounts: %v", err)
+	}
+	store := &migrationArchiveStore{}
+	if _, err := artifacts.Upload(ctx, record, store); err != nil {
+		t.Fatal(err)
+	}
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{root, nfs, legacyRoot} {
+		if err := os.Rename(dir, filepath.Join(other, filepath.Base(dir))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	useVolumeMountBasePath(t, other)
+	req := checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Mode: "create", Target: id, Archive: record, Bindings: bindings, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+	work := checkpoint.Artifacts{Root: filepath.Join(b.homeDir, "work", "checkpoints")}
+	if _, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store); err != nil {
+		t.Fatal(err)
+	}
+	again, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store)
+	if err != nil || again.NativeID == "" {
+		t.Fatalf("could not verify existing candidate: %v", err)
+	}
+	start := func(vols []dto.VolumeDTO) error {
+		raw, err := json.Marshal(vols)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = b.Start(ctx, id, nil, map[string]string{"volumes": string(raw)})
+		return err
+	}
+	wrong := append([]dto.VolumeDTO(nil), volumes...)
+	wrong[0].ReadOnly = false
+	if start(nil) == nil || start(wrong) == nil {
+		t.Fatal("start allowed missing or changed volume metadata")
+	}
+	b.testProbeRunner = func(context.Context, string) (bool, error) { return false, fmt.Errorf("object store unavailable") }
+	if _, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store); err == nil {
+		t.Fatal("replayed success with a missing volume")
+	}
+	if start(volumes) == nil {
+		t.Fatal("start ignored a failed volume probe")
+	}
+	b.testProbeRunner = func(context.Context, string) (bool, error) { return true, nil }
+	if err := start(volumes); err != nil {
+		t.Fatal(err)
+	}
+	dest, err := b.getOrFetchBox(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.Close()
+	out, err := dest.Exec(ctx, "sh", "-c", "cat /sentinel /models/input /shared/output /reports/file && test ! -e /models/outside && test ! -e /reports/outside && ! touch /models/forbidden && printf dest >>/shared/output && printf new >>/reports/file")
+	if err != nil || out.ExitCode != 0 || out.Stdout != "diskread-onlysourceold" {
+		t.Fatalf("destination mounts: %+v %v", out, err)
+	}
+	if err := dest.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	neighbor := uuid.NewString()
+	shared, err := b.getVolumeMounts(ctx, neighbor, volumes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.recordBoxVolumeMounts(ctx, neighbor, shared); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CancelMigration(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CancelMigration(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	for owner, count := range map[string]int{id: 0, neighbor: len(volumes)} {
+		record, err := b.readBoxVolumeMountRecord(owner)
+		if err != nil || len(record.Entries) != count {
+			t.Fatalf("volume references for %s: %v %v", owner, record, err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(other, filepath.Base(nfs), volumes[1].VolumeId, "output"))
+	if err != nil || string(data) != "sourcedest" {
+		t.Fatalf("shared write lost: %s %v", data, err)
+	}
+	data, err = os.ReadFile(filepath.Join(other, filepath.Base(legacyRoot), writable, "file"))
+	if err != nil || string(data) != "oldnew" {
+		t.Fatalf("lost subpath data: %s %v", data, err)
 	}
 }
 
@@ -1401,7 +1803,7 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 		writeAgentFixture(t, openCode, "opencode")
 		opts = append(opts, sdk.WithBindMountReadOnly(codex, codexTarget), sdk.WithBindMountReadOnly(openCode, openCodeTarget))
 	}
-	bx, err := a.runtime.Create(ctx, "docker.io/library/alpine:3.21", opts...)
+	bx, err := a.runtime.Create(ctx, migrationGuestImage(), opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1410,7 +1812,8 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 		t.Fatal(err)
 	}
 	value := uuid.NewString()
-	verified, mounts, err := a.MigrationSource(ctx, id)
+	check, err := a.MigrationSource(ctx, id, nil)
+	verified, mounts := check.PinnedImage, check.AgentMounts
 	if err != nil || !strings.Contains(verified, "@sha256:") {
 		t.Fatalf("running source was not pinnable: %q %v", verified, err)
 	}
@@ -1427,7 +1830,7 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://local-fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
 	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
 	rec, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		return a.ExportMigration(ctx, id, dir)
+		return a.ExportMigration(ctx, id, dir, nil)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1445,22 +1848,42 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 		t.Fatal(err)
 	}
 	legacy := migrationRunner(t)
+	legacy.testAgentRoot = root
 	imported, err := legacy.runtime.Import(ctx, plain, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer imported.Close()
+	if _, err := legacy.ExportMigration(ctx, id, t.TempDir(), nil); !errors.Is(err, checkpoint.ErrImageDigest) {
+		t.Fatalf("tag-only disk without local restart configuration: %v", err)
+	}
 	if err := imported.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if pin, _, err := legacy.MigrationSource(ctx, id); err != nil || pin != "" {
-		t.Fatalf("legacy source unexpectedly pinnable: %q %v", pin, err)
+	source, err := legacy.MigrationSource(ctx, id, nil)
+	if err != nil || source.PinnedImage != verified || !source.CachedRestart {
+		t.Errorf("cached restart pin = %+v, want %q: %v", source, verified, err)
+	}
+	for _, stale := range []checkpoint.DrainStop{
+		{Source: check}, // Same public ID and contents, different native disk.
+		{Source: source, ExpiresAt: time.Now().Add(-time.Minute).UnixMilli()},
+	} {
+		if err := legacy.StopForMigration(ctx, id, stale); !errors.Is(err, checkpoint.ErrDrainChanged) {
+			t.Fatalf("accepted stale stop: %v", err)
+		}
 	}
 	if result, err := imported.Exec(ctx, "cat", "/drain-proof"); err != nil || result.ExitCode != 0 || result.Stdout != value {
 		t.Fatalf("preflight interrupted the live source: %+v %v", result, err)
 	}
-	if err := imported.Stop(ctx); err != nil {
+	if err := legacy.StopForMigration(ctx, id, checkpoint.DrainStop{Source: source}); err != nil {
 		t.Fatal(err)
+	}
+	artifacts = checkpoint.Artifacts{Root: filepath.Join(legacy.homeDir, "work", "checkpoints")}
+	rec, err = artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+		return legacy.ExportMigration(ctx, id, dir, nil)
+	})
+	if err != nil || rec.SourceNativeID != imported.ID() || rec.PinnedImage != verified {
+		t.Fatalf("stopped source lost its cached restart image: %+v %v", rec, err)
 	}
 	// Simulate B's filesystem at the same installation path, with different inodes.
 	if err := os.RemoveAll(filepath.Join(root, agentTarget)); err != nil {
@@ -1499,5 +1922,8 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 	}
 	if err := dest.Stop(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if again, err := b.ExportMigration(ctx, id, t.TempDir(), nil); err != nil || again.PinnedImage != rec.PinnedImage {
+		t.Fatalf("second migration lost the image pin: %+v %v", again, err)
 	}
 }

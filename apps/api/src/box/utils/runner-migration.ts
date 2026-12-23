@@ -1,7 +1,9 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { isDeepStrictEqual } from 'node:util'
 import { DataSource, EntityManager } from 'typeorm'
+import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { Job } from '../entities/job.entity'
 import { JobStatus } from '../enums/job-status.enum'
 import { ResourceType } from '../enums/resource-type.enum'
@@ -11,9 +13,16 @@ import { Runner } from '../entities/runner.entity'
 import { JobType } from '../enums/job-type.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { memoryGiBOf } from './memory-allocation'
+import { checkpointPlatformEnv } from './checkpoint-archive'
+import type { MigrationBindings } from './migration-bindings'
+import {
+  requiresVolumeMountOptions,
+  runnerSupportsVolumeMountOptions,
+  VOLUME_MOUNT_OPTIONS_CAPABILITY,
+} from './runner-volume-mount-options'
 
 export const DRAIN_AFTER_SECONDS = 72 * 60 * 60
-export const MIGRATION_CAPABILITY = 'checkpoint-migration'
+export const MIGRATION_CAPABILITY = 'checkpoint-migration-v2'
 export const migrationJobs = new Set<JobType>([
   JobType.EXPORT_BOX,
   JobType.IMPORT_BOX,
@@ -21,6 +30,24 @@ export const migrationJobs = new Set<JobType>([
   JobType.ROLLBACK_IMPORT_BOX,
   JobType.DISCARD_EXPORTED_BOX,
 ])
+
+export function canRunMigrationJob(job: Job, capabilities: string[]): boolean {
+  if (
+    !migrationJobs.has(job.type) &&
+    (job.type !== JobType.STOP_BOX || job.getPayload()?.reason !== PlatformReason.RUNNER_DRAIN)
+  )
+    return true
+  const volumes = job.payload && job.getPayload<{ bindings?: MigrationBindings }>()?.bindings?.volumes
+  return (
+    capabilities.includes(MIGRATION_CAPABILITY) &&
+    (!volumes ||
+      volumes.every(
+        (v) =>
+          (!v.filestore || capabilities.includes('filestore')) &&
+          (!v.readOnly || capabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)),
+      ))
+  )
+}
 
 export function supportsMigration(runner: Runner | null): boolean {
   return (
@@ -31,24 +58,31 @@ export function supportsMigration(runner: Runner | null): boolean {
 }
 
 export function exportBlockReason(box: Box, source: Runner, prefix?: string): string | null {
-  if (box.volumes?.length && box.secrets?.length) return 'Box has attached volumes and secrets'
-  if (box.volumes?.length) return 'Box has attached volumes'
-  if (box.secrets?.length) return 'Box has secrets'
   if (!prefix) return 'Checkpoint archive storage is not configured'
-  if (!supportsMigration(source)) return CAPTURE_BLOCK
+  if (!supportsMigration(source) || !supportsBindings(box, source)) return CAPTURE_BLOCK
   return null
 }
 
 export const CAPTURE_BLOCK = 'Source runner cannot capture a migration'
 export const MOUNT_BLOCK = 'Unsupported source mounts for migration'
-export const IMAGE_BLOCK = 'Cannot pin the original image digest for migration'
-const AGENT_CHECK = 'Checking destination Agent tools for migration'
-export const AGENT_BLOCK = 'Destination Agent tools unavailable. Waiting to retry'
+export const IMAGE_BLOCK =
+  'Missing image digest and verified local restart configuration. Restore the source image cache'
+const AGENT_CHECK = 'Checking destination Agent tools, volumes, secrets and restart image'
+export const AGENT_BLOCK = 'Destination Agent tools, volumes, secrets or restart image unavailable. Waiting to retry'
 
-export type SourceCheck = 'checking' | 'blocked' | 'mounts' | 'ready' | { retryAt: number } | { agentsFor: string }
+export type SourceCheck =
+  | 'checking'
+  | 'blocked'
+  | 'mounts'
+  | { retryAt: number }
+  | {
+      source: { sourceNativeId: string; pinnedImage: string; agentMounts: string; cachedRestart: boolean }
+      bindings?: MigrationBindings
+      agentsFor?: string
+    }
 
 const AGENT_READY_MS = 3 * 60_000
-const PROBE_RETRY_MS = 5 * 60_000
+export const PROBE_RETRY_MS = 5 * 60_000
 
 type AgentTarget =
   | { state: 'ready'; id: string; expiresAt: number; reason: string }
@@ -95,6 +129,7 @@ export async function migrationAgentTarget(
   boxId: string,
   candidates: string[],
   sourceJobId: string,
+  bindings?: MigrationBindings,
 ): Promise<AgentTarget> {
   const checks = await manager
     .createQueryBuilder(Job, 'j')
@@ -116,7 +151,11 @@ export async function migrationAgentTarget(
       pending = true
       continue
     }
-    if (!job || job.getPayload()?.checkAgentsFor !== sourceJobId) {
+    if (
+      !job ||
+      job.getPayload()?.checkAgentsFor !== sourceJobId ||
+      !isDeepStrictEqual(job.getPayload()?.bindings, bindings)
+    ) {
       untested ??= id
       continue
     }
@@ -159,14 +198,33 @@ export async function migrationImageChecks(manager: EntityManager, boxes: Box[])
       results.set(box.id, 'checking')
       continue
     }
-    if (job.getPayload()?.checkImageAt !== box.updatedAt.toISOString()) continue
-    const { pinnedImage: pin, agentMounts } = job.getResultMetadata() ?? {}
+    if (
+      job.getPayload()?.checkImageAt !== box.updatedAt.toISOString() ||
+      job.getPayload()?.capability !== MIGRATION_CAPABILITY
+    )
+      continue
+    const { pinnedImage: pin, agentMounts, cachedRestart, sourceNativeId } = job.getResultMetadata() ?? {}
     const failure = { retryAt: job.completedAt.getTime() + PROBE_RETRY_MS }
     if (job.status !== JobStatus.COMPLETED || typeof pin !== 'string') results.set(box.id, failure)
     else if (agentMounts === 'unsupported') results.set(box.id, 'mounts')
-    else if (!/^.+@sha256:[0-9a-f]{64}$/.test(pin)) results.set(box.id, 'blocked')
-    else if (agentMounts === 'required') results.set(box.id, { agentsFor: job.id })
-    else results.set(box.id, agentMounts === 'none' ? 'ready' : failure)
+    else if (!/^.+@sha256:[0-9a-f]{64}$/.test(pin)) {
+      if (Date.now() < failure.retryAt) results.set(box.id, 'blocked')
+    } else if (
+      (agentMounts !== 'none' && agentMounts !== 'required') ||
+      typeof sourceNativeId !== 'string' ||
+      !sourceNativeId
+    ) {
+      results.set(box.id, failure)
+    } else {
+      results.set(box.id, {
+        source: { sourceNativeId, pinnedImage: pin, agentMounts, cachedRestart: cachedRestart === true },
+        bindings: job.getPayload()?.bindings,
+        agentsFor:
+          agentMounts === 'required' || cachedRestart || box.volumes?.length || box.secrets?.length
+            ? job.id
+            : undefined,
+      })
+    }
   }
   return results
 }
@@ -182,10 +240,18 @@ export function migrationTargets(box: Box) {
   }
 }
 
+function supportsBindings(box: Box, runner: Runner): boolean {
+  return (
+    (!requiresVolumeMountOptions(box.volumes) || runnerSupportsVolumeMountOptions(runner)) &&
+    (!box.volumes?.some((v) => v.filestore) || !!runner.capabilities?.includes('filestore'))
+  )
+}
+
 export function canReceive(box: Box, runner: Runner | null): boolean {
   return (
     !!runner &&
     supportsMigration(runner) &&
+    supportsBindings(box, runner) &&
     !runner.unschedulable &&
     !runner.draining &&
     runner.id !== box.runnerId &&
@@ -217,17 +283,16 @@ export async function lockMigration(manager: EntityManager, boxId: string, onLoc
 }
 
 export function restoreRequest(m: BoxMigration, box: Box) {
+  if (!m.archive) throw new Error('A migration target requires a captured archive')
+  const { bindings, platformEnv, ...archive } = m.archive
   return {
     operationId: m.operationId,
     targetSequence: m.targetSequence,
     targetBoxId: box.id,
     mode: 'create',
-    archive: m.archive,
+    archive,
+    bindings,
     kind: 'disk',
-    platformEnv: {
-      BOXLITE_BOX_ID: box.id,
-      BOXLITE_ORGANIZATION_ID: box.organizationId,
-      BOXLITE_REGION_ID: box.region,
-    },
+    platformEnv: platformEnv ?? checkpointPlatformEnv(box),
   }
 }

@@ -7,6 +7,7 @@ import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { Box } from './box.entity'
 import type { CheckpointArchive } from './checkpoint.entity'
+import type { MigrationBindings } from '../utils/migration-bindings'
 
 @Entity('box_migration')
 @Index('box_migration_state_idx', ['state'])
@@ -22,7 +23,13 @@ export class BoxMigration {
   @Column({ type: 'uuid', nullable: true }) activeJobId: string | null
   @Column({ type: 'int', default: 0 }) targetSequence = 0
   @Column({ type: 'jsonb', nullable: true }) archive:
-    | (CheckpointArchive & { sourceNativeId: string; requiresAgents?: boolean })
+    | (CheckpointArchive & {
+        sourceNativeId: string
+        requiresAgents?: boolean
+        cachedRestart?: boolean
+        bindings?: MigrationBindings
+        platformEnv?: Record<string, string>
+      })
     | null
   @Column({ type: 'varchar', nullable: true }) blockReason: string | null
   @Column({ type: 'timestamptz', default: () => 'now()' }) checkedAt: Date

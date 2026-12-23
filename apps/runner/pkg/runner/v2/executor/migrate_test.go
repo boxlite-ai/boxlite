@@ -308,7 +308,7 @@ func migrationJob(t *testing.T, typ apiclient.JobType, payload any) *apiclient.J
 	return job
 }
 
-func (b *checkpointBackend) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {
+func (b *checkpointBackend) ExportMigration(ctx context.Context, id, dir string, _ *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error) {
 	return b.ExportCheckpoint(ctx, id, dir, checkpoint.KindDisk)
 }
 
@@ -402,6 +402,81 @@ func TestMigrationImportPassesOriginalBoxAndOperationToCheckpointRestore(t *test
 	}
 }
 
+func TestMigrationSecretsReachOnlyAuthorizedNativeImport(t *testing.T) {
+	for _, scenario := range []string{"inline", "credential", "wrong box", "wrong name", "missing credential", "mixed delivery", "probe", "recovery"} {
+		t.Run(scenario, func(t *testing.T) {
+			h, backend, _ := checkpointHarness(t)
+			id := uuid.NewString()
+			useServer := scenario != "inline"
+			payload := struct {
+				checkpoint.RestoreRequest
+				Inline     []dto.SecretDTO   `json:"secrets,omitempty"`
+				Credential map[string]string `json:"secretCredential,omitempty"`
+				Check      string            `json:"checkAgentsFor,omitempty"`
+			}{
+				RestoreRequest: checkpoint.RestoreRequest{
+					OperationID: id, Sequence: 1, Target: testBoxId, Mode: "create",
+					Bindings: &checkpoint.MigrationBindings{SecretNames: []string{"B", "A"}, SecretServer: useServer},
+					Archive: checkpoint.Artifact{SourceNativeID: "native", Reference: checkpoint.Reference{
+						CheckpointID: id, SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/one.boxlite",
+					}},
+				},
+			}
+			if useServer && scenario != "missing credential" {
+				payload.Credential = map[string]string{"token": credentialMarker}
+			}
+			if !useServer || scenario == "mixed delivery" {
+				payload.Inline = returnedSecrets()
+			}
+			if scenario == "probe" {
+				payload.Check = id
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]string
+				if r.Header.Get("Authorization") != "Bearer "+identityMarker || json.NewDecoder(r.Body).Decode(&body) != nil || body["credential"] != credentialMarker {
+					t.Error("migration identity or credential missing")
+				}
+				if scenario != "credential" && scenario != "wrong box" && scenario != "wrong name" {
+					t.Error("unexpected credential exchange")
+				}
+				box := testBoxId
+				secrets := returnedSecrets()
+				if scenario == "wrong box" {
+					box = "other"
+				}
+				if scenario == "wrong name" {
+					secrets[0].Name = "unexpected"
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"box_id": box, "secrets": secrets})
+			}))
+			defer server.Close()
+			fetcher := newSecretFetcher(server.URL, "gcp_iit")
+			fetcher.metadata = metadataFunc(func(context.Context, string) (string, error) { return identityMarker, nil })
+			h.executor.secretFetcher = fetcher
+			called := false
+			backend.restore = func(_ context.Context, r checkpoint.RestoreRequest, _ string, _ checkpoint.Artifacts, _ storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+				called = true
+				data, _ := json.Marshal(r)
+				if len(r.Secrets) != 2 || r.Secrets[0].Value != "VALUE_B_MARKER" || r.Secrets[1].Value != "VALUE_A_MARKER" ||
+					strings.Contains(string(data), "MARKER") {
+					t.Error("wrong ephemeral values or journal leakage")
+				}
+				return checkpoint.RestoreResult{OperationID: id, Sequence: 1, NativeID: "dest"}, nil
+			}
+			ctx := t.Context()
+			if scenario == "recovery" {
+				ctx = context.WithValue(ctx, startupRecoveryKey{}, true)
+			}
+			job := migrationJob(t, apiclient.JOBTYPE_IMPORT_BOX, payload)
+			result, err := h.executor.importBox(ctx, job)
+			allowed := scenario == "credential" || scenario == "inline"
+			if called != allowed || (err == nil) != allowed || job.Payload != nil || strings.Contains(fmt.Sprint(result, err), "MARKER") {
+				t.Fatalf("unsafe import or result, called=%v allowed=%v error=%v", called, allowed, err != nil)
+			}
+		})
+	}
+}
+
 func TestMigrationImportFailureReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -480,7 +555,8 @@ func TestMigrationRejectsInvalidJobsBeforeSideEffects(t *testing.T) {
 			}
 			reject := func(job *apiclient.Job, reason string) {
 				t.Helper()
-				if _, err := h.executor.executeJob(t.Context(), job); err == nil || !strings.Contains(err.Error(), reason) {
+				attempt := *job
+				if _, err := h.executor.executeJob(t.Context(), &attempt); err == nil || !strings.Contains(err.Error(), reason) {
 					t.Fatalf("expected %q, got %v", reason, err)
 				}
 				if calls := h.calls.snapshot(); len(calls) != 0 {

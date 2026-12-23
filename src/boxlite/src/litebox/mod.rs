@@ -85,6 +85,46 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
+    #[cfg(feature = "runner-internal")]
+    fn migration_box(&self) -> BoxliteResult<Arc<box_impl::BoxImpl>> {
+        Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+            .map_err(|_| BoxliteError::Unsupported("migration requires a local box".into()))
+    }
+
+    /// Inspect the effective mount declarations without exporting secret values.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn runner_migration_source(&self) -> BoxliteResult<serde_json::Value> {
+        let local = self.migration_box()?;
+        let options = local.options_for_copy().await?;
+        let mut fields = serde_json::json!({
+            "volumes": options.volumes,
+            "mounts": options.mounts,
+            "secretNames": options.secrets.iter().map(|s| &s.name).collect::<Vec<_>>(),
+        });
+        if let crate::runtime::options::RootfsSpec::Image(image) = &options.rootfs
+            && !image.contains('@')
+            && local.info().resolved_image.is_none()
+            && let Some(pin) = local
+                .runtime
+                .image_manager
+                .cached_restart_pin(image)
+                .await?
+        {
+            fields["cachedRestartPin"] = pin.into();
+        }
+        Ok(fields)
+    }
+
+    /// Export only portable disk state for the Runner that owns this Box.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn runner_export(&self, dest: &std::path::Path) -> BoxliteResult<BoxArchive> {
+        self.migration_box()?.export_disk(dest, true).await
+    }
+
     /// Check host-only restore provenance against this exact native identity.
     #[cfg(feature = "runner-internal")]
     #[doc(hidden)]

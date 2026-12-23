@@ -822,7 +822,10 @@ permission, and reads require organization membership under the Box read policy.
 Checkpoint operations stay outside the MCP OAuth allowlist, like export/import.
 The `checkpoints` collection name is reserved and cannot be claimed as an application subdomain.
 
-Both kinds require a source on a ready v2 runner, without volumes or secrets.
+Both public checkpoint kinds require a source on a ready v2 runner without
+volumes or secrets. [Runner drain](../../docs/contributing/architecture/platform/api.md#drain-a-runner)
+can reauthorize external bindings for a migration that keeps the same Box ID.
+A new Box created from a checkpoint cannot inherit those bindings.
 A source state mismatch returns HTTP 409 with `code: "invalid_state"`.
 Checkpoint capture does not automatically stop the source. Creating a checkpoint
 holds the source's `BOX` job slot until native export completes. The completion
@@ -846,6 +849,14 @@ field returns `400`. Requests without `checkpoint_id` are unchanged.
 The existing scheduler selects a compatible ready v2 runner; creation skips the
 warm pool. Box admission, the import operation and its job commit together, so
 quota, name conflicts or a checkpoint deleted during admission leave no job.
+
+Checkpoint creation of a new Box and same-Box migration both set
+`BOXLITE_BOX_ID`, `BOXLITE_ORGANIZATION_ID` and `BOXLITE_REGION_ID` from
+the destination Box. The API includes `BOXLITE_OTEL_ENDPOINT` only when
+`BOX_OTEL_ENDPOINT_URL` is configured. Restore replaces the archived
+platform variables, drops the previous trace parent and trace state, and
+keeps ordinary environment variables. Retries use the values selected
+for that operation.
 
 `DELETE /api/v1/checkpoints/{id-or-name}` requires Box write permission and
 returns 204 after object and metadata deletion. It refuses active capture and

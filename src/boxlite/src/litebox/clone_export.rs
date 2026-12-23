@@ -256,9 +256,24 @@ impl BoxImpl {
         if options.include_memory {
             return self.export_full_checkpoint(dest).await;
         }
+        self.export_disk(dest, false).await
+    }
 
+    pub(super) async fn export_disk(
+        &self,
+        dest: &std::path::Path,
+        migration: bool,
+    ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
         let t0 = Instant::now();
         self.with_disk_admission(async {
+            if migration {
+                self.ensure_disk_mutable()?;
+                if self.info().status != BoxStatus::Stopped {
+                    return Err(BoxliteError::InvalidState(
+                        "migration requires a stopped box".into(),
+                    ));
+                }
+            }
             let box_home = self.config.box_home.clone();
             let runtime_layout = self.runtime.layout.clone();
 
@@ -279,7 +294,14 @@ impl BoxImpl {
             // Phase 2: Checksum + manifest + archive run with VM resumed.
             // These only read static temp files, no disk consistency needed.
             let config_name = self.config.name.clone();
-            let config_options = self.options_for_copy().await?;
+            let mut config_options = self.options_for_copy().await?;
+            if migration {
+                // The target rebuilds these from its own authorization. Never
+                // serialize even a temporary copy of the source credentials.
+                config_options.secrets.clear();
+                config_options.volumes.clear();
+                config_options.mounts.clear();
+            }
             let box_id_str = self.id().to_string();
             let dest = dest.to_path_buf();
 

@@ -53,6 +53,7 @@ type Artifact struct {
 	Reference
 	SourceNativeID  string `json:"sourceNativeId,omitempty"`
 	RequiresAgents  bool   `json:"requiresAgents,omitempty"`
+	CachedRestart   bool   `json:"cachedRestart,omitempty"`
 	SizeBytes       int64  `json:"sizeBytes"`
 	SHA256          string `json:"sha256"`
 	PinnedImage     string `json:"pinnedImage"`
@@ -75,7 +76,7 @@ func referencesEqual(a, b Reference) bool {
 }
 
 func artifactsEqual(a, b Artifact) bool {
-	if a.RequiresAgents != b.RequiresAgents || a.SourceNativeID != b.SourceNativeID || !referencesEqual(a.Reference, b.Reference) || a.SizeBytes != b.SizeBytes || a.SHA256 != b.SHA256 || a.PinnedImage != b.PinnedImage {
+	if a.CachedRestart != b.CachedRestart || a.RequiresAgents != b.RequiresAgents || a.SourceNativeID != b.SourceNativeID || !referencesEqual(a.Reference, b.Reference) || a.SizeBytes != b.SizeBytes || a.SHA256 != b.SHA256 || a.PinnedImage != b.PinnedImage {
 		return false
 	}
 	if a.MemorySizeBytes == nil || b.MemorySizeBytes == nil {
@@ -88,6 +89,7 @@ type Artifacts struct{ Root string }
 
 type CaptureResult struct {
 	RequiresAgents  bool
+	CachedRestart   bool
 	SourceNativeID  string
 	ArchivePath     string
 	PinnedImage     string
@@ -172,7 +174,7 @@ func (a Artifacts) Export(ctx context.Context, ref Reference, capture Capture) (
 	if err != nil {
 		return Artifact{}, err
 	}
-	record := Artifact{Reference: ref, RequiresAgents: result.RequiresAgents, SourceNativeID: result.SourceNativeID, SizeBytes: size, SHA256: digest, PinnedImage: image, MemorySizeBytes: result.MemorySizeBytes}
+	record := Artifact{Reference: ref, RequiresAgents: result.RequiresAgents, CachedRestart: result.CachedRestart, SourceNativeID: result.SourceNativeID, SizeBytes: size, SHA256: digest, PinnedImage: image, MemorySizeBytes: result.MemorySizeBytes}
 	if size == 0 {
 		return Artifact{}, fmt.Errorf("checkpoint archive is empty")
 	}

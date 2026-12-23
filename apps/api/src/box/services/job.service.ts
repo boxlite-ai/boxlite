@@ -19,7 +19,7 @@ import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
-import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
+import { canRunMigrationJob } from '../utils/runner-migration'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -28,6 +28,7 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
+import { migrationSecretDelivery } from './secret-credential.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
@@ -1132,7 +1133,7 @@ export class JobService implements OnModuleDestroy {
     const declaresMountOptions = declaredCapabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)
     const eligibleJobs = pending.filter(
       (job) =>
-        (!migrationJobs.has(job.type) || declaredCapabilities.includes(MIGRATION_CAPABILITY)) &&
+        canRunMigrationJob(job, declaredCapabilities) &&
         (job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions),
     )
     if (eligibleJobs.length < pending.length) {
@@ -1175,7 +1176,11 @@ export class JobService implements OnModuleDestroy {
       job.status = JobStatus.IN_PROGRESS
       job.startedAt = now
       job.updatedAt = now
-      claimedJobs.push(new JobDto(job))
+      const delivery = new JobDto(job)
+      if (job.type === JobType.IMPORT_BOX && job.payload) {
+        delivery.payload = await migrationSecretDelivery(this.jobRepository.manager, job)
+      }
+      claimedJobs.push(delivery)
     }
 
     if (claimedJobs.length > 0) {

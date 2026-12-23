@@ -556,6 +556,26 @@ impl ImageStore {
         self.resolve(image_ref, CacheUse::First).await
     }
 
+    /// A miss on the first candidate would contact its registry before trying
+    /// another registry. Only a local hit proves what an offline restart uses.
+    #[cfg(any(feature = "runner-internal", test))]
+    pub(super) async fn cached_restart_pin(
+        &self,
+        image_ref: &str,
+    ) -> BoxliteResult<Option<String>> {
+        let Some(reference) = super::ReferenceIter::new(image_ref, &self.registries)
+            .map_err(|e| BoxliteError::Storage(format!("invalid image reference: {e}")))?
+            .next()
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .cached_manifest(&reference, &reference.whole())
+            .await?
+            .filter(|m| m.verified_config.is_some())
+            .map(|m| digest_key(&reference, &m)))
+    }
+
     /// Resolve an image against its registry even when it is cached, keeping
     /// the cached copy for when the registry gives no answer.
     ///
@@ -3630,11 +3650,30 @@ pub(super) mod tests {
             .await
             .expect("the ref is still cached");
         assert_eq!(by_ref.manifest_digest, first.manifest_digest);
+        assert_eq!(
+            store.cached_restart_pin(&image_ref).await.unwrap(),
+            Some(format!("127.0.0.1:1/acme/app@{}", first.manifest_digest))
+        );
         let by_digest = store
             .pull(&format!("127.0.0.1:1/acme/app@{newer_digest}"))
             .await
             .expect("the newer build is found by its digest");
         assert_eq!(by_digest.manifest_digest, newer_digest);
+    }
+
+    #[tokio::test]
+    async fn cached_restart_pin_never_resolves_a_missing_tag_from_the_registry() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let host = server.local_addr().unwrap().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _, _) = store_with_cached_image(&dir, &host).await;
+        let missing = format!("{host}/acme/app:missing");
+        assert_eq!(store.cached_restart_pin(&missing).await.unwrap(), None);
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]

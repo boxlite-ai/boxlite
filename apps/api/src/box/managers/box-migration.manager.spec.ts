@@ -31,7 +31,7 @@ function sourceBox() {
     id: 'a',
     draining: true,
     state: RunnerState.READY,
-    capabilities: ['checkpoint-migration'],
+    capabilities: ['checkpoint-migration-v2'],
   })
   const builder = { innerJoin: () => builder, where: () => builder, getExists: async () => true }
   const em = {
@@ -51,7 +51,14 @@ function sourceBox() {
   const receiver = { handleJobCompletion: jest.fn() }
   const config = { get: jest.fn(() => 'gs://test-bucket/captures/') }
   const runners = { findAvailableRunners: jest.fn(async () => []) }
-  const manager = new BoxMigrationManager(db as any, runners as any, jobs as any, receiver as any, config as any)
+  const manager = new BoxMigrationManager(
+    db as any,
+    runners as any,
+    jobs as any,
+    receiver as any,
+    config as any,
+    {} as any,
+  )
   return { manager, box, m, source, config, jobs, em, receiver }
 }
 

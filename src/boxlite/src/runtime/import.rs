@@ -84,7 +84,22 @@ async fn import_box_inner(
     .await
     .map_err(|e| BoxliteError::Internal(format!("Import extraction task panicked: {}", e)))??;
 
-    let options = options_from_manifest(&manifest, import_policy)?;
+    let mut options = options_from_manifest(&manifest, import_policy)?;
+    if let Some((volumes, secrets)) = archive.runner_bindings {
+        if !options.secrets.is_empty()
+            || !options.mounts.is_empty()
+            || !matches!(manifest, ImportedManifest::Disk(_))
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "migration requires a disk without external bindings".into(),
+            ));
+        }
+        // The Runner has already replaced the allowlisted Agent directory.
+        options.volumes.extend(volumes);
+        options.secrets = secrets;
+        options.validate_secrets()?;
+        options.sanitize()?;
+    }
 
     let memory_checkpoint = match &manifest {
         ImportedManifest::Disk(_) => None,
