@@ -139,6 +139,9 @@ It needs read access to GCE instances, regional zones, OS Config assignments and
 The inventory check stops if the checkpoint lacks a canary assignment or GCE lists a zone without a name.
 Running instance names, IDs, zones, Runner labels, assignment filters and live revisions must match the Pulumi checkpoint.
 
+Each batch can use a different kernel and health port. The deployer checks that the validation and enforcement scripts agree on both settings.
+It uses the verified settings to reconstruct and compare the complete validator for that batch.
+
 Each assignment must use a recognized validator that checks the running executable at `/proc/<pid>/exe` against the installed binary digest and the pinned release.
 The check accepts the final validator from a [manual GCP rollback](runners.md#upgrade-or-roll-back-a-release) when its commit and both digests match the selected Runner.
 It rejects interim policies and validators that resolve a version at runtime.

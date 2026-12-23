@@ -24,7 +24,7 @@ import { spawnSync } from 'node:child_process'
 import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import type { ReleaseRunner } from '../stack/runner-registry.ts'
 import { releaseArtifactFor } from '../stack/runner-binary.ts'
-import { RUNNER_PORT } from '../stack/runners.ts'
+import { publishedPolicyKernel } from '../stack/runner-kernel.ts'
 import { ON_HOST, renderPolicyScripts } from '../stack/runner-upgrade.ts'
 import { matchesRunnerFilter, type RunnerFilter } from './gcp-runner-inventory.ts'
 
@@ -278,19 +278,22 @@ function pinnedBinaryPolicy({ run, project, zone, assignment, revision, release,
   const policy: LiveAssignment = JSON.parse(result.stdout)
   const binary = only(policy.osPolicies?.filter(({ id }) => id === ENROLLED_RUNNER_POLICY || id === 'runner-binary'))
   const group = only(binary?.resourceGroups)
-  const validate = only(group?.resources?.filter(({ id }) => id === 'swap-binary'))?.exec?.validate
-  const target = {
-    identity, port: RUNNER_PORT, requireServingVersion: binary?.id === ENROLLED_RUNNER_POLICY,
-    binary: { ...releaseArtifactFor(release), source: 'release' as const, identity },
-  }
-  const variants = [{}, { waitForStartup: true }, { waitForStartup: true, allowDowngrade: true }]
+  const exec = only(group?.resources?.filter(({ id }) => id === 'swap-binary'))?.exec
+  const validate = exec?.validate
+  const invalid = () => new Error(`Live Runner policy ${assignment} does not verify the selected ${release.tag} digests`)
   if (!release.pins || release.tag !== 'v' + identity || policy.revisionId !== revision ||
       (labels && !matchesRunnerFilter(policy.instanceFilter, labels)) ||
       binary?.mode !== 'ENFORCEMENT' || group?.inventoryFilters?.length || validate?.interpreter !== 'NONE' ||
-      validate.file || validate.args?.length ||
-      !variants.some(options => validate.script === renderPolicyScripts({ ...target, ...options }).validate)) {
-    throw new Error(`Live Runner policy ${assignment} does not verify the selected ${release.tag} digests`)
+      validate.file || validate.args?.length) throw invalid()
+
+  // A manual update preserves each batch's kernel and health port in both scripts.
+  const target = {
+    ...publishedPolicyKernel(assignment, exec),
+    identity, requireServingVersion: binary.id === ENROLLED_RUNNER_POLICY,
+    binary: { ...releaseArtifactFor(release), source: 'release' as const, identity },
   }
+  const variants = [{}, { waitForStartup: true }, { waitForStartup: true, allowDowngrade: true }]
+  if (!variants.some(options => validate.script === renderPolicyScripts({ ...target, ...options }).validate)) throw invalid()
   return binary.id
 }
 

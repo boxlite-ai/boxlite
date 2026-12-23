@@ -529,6 +529,10 @@ test('API promotion recognizes only the completed rollback with the accepted pin
   const environment = { BOXLITE_RELEASE_DIGESTS: JSON.stringify(receipt) }
   await drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], cloud, 'gcp', true, environment)
   assert.deepEqual(reads, [], 'retain the supplied release pins')
+  checkRollbackReports(calls, cloud, receipt)
+})
+
+function checkRollbackReports(calls: string[][], cloud: RunCommand, receipt: ReturnType<typeof rollbackRelease>['receipt']) {
   const release = { tag: receipt.tag, pins: { sha: receipt.sha, ...receipt.runner } }
   const final = calls.filter(call => call[1] === 'confirm')
   assert.equal(final.length, 2)
@@ -537,10 +541,7 @@ test('API promotion recognizes only the completed rollback with the accepted pin
     assert.ok(assignment && zone)
     const pending = calls.find(call => call[1] === 'up' && call[2] === assignment)
     assert.ok(pending)
-    function check(policy: string[], change = (script: string) => script) {
-      const { osPolicies } = publishedPolicy(policy)
-      const validate = osPolicies[0].resourceGroups[0].resources.at(-1).exec.validate
-      validate.script = change(validate.script)
+    function check(osPolicies: unknown) {
       verifyReleaseReports([{
         assignment, zone, targets: ['host'], project: 'test', revision: 'new-revision',
         release, identity: '1.2.1', osPolicies: 'binary', sleep() {}, log() {},
@@ -552,12 +553,20 @@ test('API promotion recognizes only the completed rollback with the accepted pin
         },
       }])
     }
-    check(update)
-    assert.throws(() => check(pending), /does not verify/)
-    for (const value of [receipt.sha, receipt.runner.manifest, receipt.runner.archive, '/proc/$pid/exe'])
-      assert.throws(() => check(update, script => script.replaceAll(value, 'changed')), /does not verify/)
+    check(publishedPolicy(update).osPolicies)
+    assert.throws(() => check(publishedPolicy(pending).osPolicies), /does not verify/)
+    for (const value of [receipt.sha, receipt.runner.manifest, receipt.runner.archive, '/proc/$pid/exe']) {
+      const { osPolicies } = publishedPolicy(update)
+      const validate = osPolicies[0].resourceGroups[0].resources.at(-1).exec.validate
+      validate.script = validate.script.replaceAll(value, 'changed')
+      assert.throws(() => check(osPolicies), /does not verify/)
+    }
+    const { osPolicies } = publishedPolicy(update)
+    const enforce = osPolicies[0].resourceGroups[0].resources.at(-1).exec.enforce
+    enforce.script = enforce.script.replace(/KERNEL_HEALTH='[^']+'/g, "KERNEL_HEALTH='http://127.0.0.1:5001/'")
+    assert.throws(() => check(osPolicies), /kernel/i)
   }
-})
+}
 
 test('an unavailable or mismatched rollback release stops before any Pulumi operation', async t => {
   const receipt = {
@@ -590,7 +599,7 @@ test('an unavailable or mismatched rollback release stops before any Pulumi oper
 
 for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kernel', 'validator health override', 'enforcer health override'] as const) {
   test(`manual rollback preflights each batch's kernel: ${scenario}`, async t => {
-    rollbackRelease(t)
+    const { receipt } = rollbackRelease(t)
     const calls: string[][] = []
     const cloud = gcpFleet(calls)
     const installed = resolveRunnerBinary({ configRoot: new URL('../..', import.meta.url).pathname, environment: { VERSION: '1.2.3' } })
@@ -631,6 +640,7 @@ for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kerne
       assert.ok(swap.enforce.script.includes(expected.enforce), 'enforcer must retain its deployed kernel')
       assert.match(swap.enforce.script, /TARGET="1\.2\.1"/)
     }
+    checkRollbackReports(calls, cloud, receipt)
   })
 }
 

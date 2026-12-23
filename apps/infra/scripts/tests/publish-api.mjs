@@ -473,8 +473,12 @@ test('the API image keeps its tag while the deployment script and OS Config chec
     assert.throws(() => resolve({ BOXLITE_RELEASE_DIGESTS: JSON.stringify({ ...manifest, runner: { ...runner, sha: '' } }) }), /Invalid/)
     const scripts = renderPolicyScripts({ binary, identity: binary.identity, port: 3003, requireServingVersion: true })
     const check = ({ revision = 'a', reported = 'a', validate = scripts.validate, age = 10, failedHost } = {}) => {
+      const exec = {
+        validate: { interpreter: 'NONE', script: validate },
+        enforce: { interpreter: 'NONE', script: scripts.enforce },
+      }
       const policy = { revisionId: revision, osPolicies: [{ id: 'runner-enrolled-binary', mode: 'ENFORCEMENT',
-        resourceGroups: [{ resources: [{ id: 'swap-binary', exec: { validate: { interpreter: 'NONE', script: validate } } }] }] }] }
+        resourceGroups: [{ resources: [{ id: 'swap-binary', exec }] }] }] }
       return waitForPolicyCompliance({
         targets: ['first', 'second'], identity: binary.identity, project: 'project', zone: 'zone', revision: 'a',
         assignment: 'fleet', osPolicies: 'binary', release: binary.release, deadlineSeconds: 30, log() {}, sleep() {},
