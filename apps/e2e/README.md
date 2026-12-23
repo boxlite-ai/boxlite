@@ -63,11 +63,17 @@ HTTP archive early exercises transport cleanup. Raw SDK file streaming
 remains untested.
 
 Run `make test:e2e FILTER=provider_stream_completion` to check command output.
-The 48-row case requires both streams to arrive intact. The 512-row bursts
-can overrun the guest's shared 1 MiB buffer. Each stream must match the
-expected bytes in order, allowing only gaps of the exact size reported by
-that stream's `[boxlite]` notices. Both UTF-8 tails and the exit code must
-survive. This gives partial coverage of OpenSandbox's lossless stream test.
+The 48-row case requires both streams to arrive intact. For 512-row bursts,
+the Runner keeps the last 256 KiB of each stream before the client attaches.
+A late attachment can therefore miss a prefix, even part of a row.
+
+The test accepts a missing prefix only if at least 256 KiB arrived on that
+stream. The guest's shared 1 MiB buffer can also overflow. The test checks
+the retained bytes in order and accounts for each complete `[boxlite]`
+drop notice, even when the replay starts inside an earlier notice.
+
+Both UTF-8 tails and the exit code must match. This gives partial coverage
+of OpenSandbox's lossless stream test.
 
 ### Managed volume subpath failures
 

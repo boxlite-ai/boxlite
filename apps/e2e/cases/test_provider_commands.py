@@ -113,11 +113,33 @@ async def test_provider_nonzero(box):
     assert await completed(execution) == ("hello", "warning", 7)
 
 
+def _leading_notice_fragment(stream, received):
+    # Rows use LF. A leading partial CRLF line can only be the end of a
+    # guest notice cut by the replay window, possibly inside its byte count.
+    fragment = re.match(rb"(?:[^\r\n]*\r)?\n", received)
+    if not fragment or received.startswith(b"["):
+        return 0
+    normalized = re.sub(rb"[0-9]+ bytes\r\n$", b"1 bytes\r\n", fragment[0])
+    assert f"[boxlite] {stream} output dropped 1 bytes\r\n".encode().endswith(normalized)
+    return fragment.end()
+
+
 def _assert_burst(stream, received, expected):
-    # A guest eviction can split a line. Only an explicit notice advances the byte offset.
     notice = rb"\[boxlite\] " + stream.encode() + rb" output dropped ([1-9][0-9]*) bytes\r\n"
-    start = offset = 0
-    for gap in re.finditer(notice, received):
+    gaps = list(re.finditer(notice, received))
+    # Each guest notice stands in for the bytes it reports. Anchor the
+    # retained output at EOF so a late attach can start partway through a row.
+    accounted = len(received) + sum(int(gap[1]) - len(gap[0]) for gap in gaps)
+    offset = len(expected) - accounted
+    assert offset >= 0, (stream, offset)
+    start = 0
+    if offset:
+        # Runner's streamBus evicts the prefix only after its backlog fills.
+        assert len(received) >= 256 * 1024, (stream, len(received))
+        start = _leading_notice_fragment(stream, received)
+        offset += start
+
+    for gap in gaps:
         data = received[start:gap.start()]
         assert expected.startswith(data, offset), (stream, offset)
         offset += len(data) + int(gap[1])
@@ -151,8 +173,9 @@ sys.exit(int(sys.argv[1]))
         ("stderr", stderr, "err", "y", "stderr-tail-世界"),
     ]:
         assert output.endswith(tail), name
-        received = output.removesuffix(tail).encode()
-        expected = "".join(f"{prefix}-{i:04d}-" + char * 4096 + "\n" for i in range(rows)).encode()
+        received = output.encode()
+        body = "".join(f"{prefix}-{i:04d}-" + char * 4096 + "\n" for i in range(rows))
+        expected = (body + tail).encode()
         if scenario == "within-buffer":
             assert received == expected, name
         else:
