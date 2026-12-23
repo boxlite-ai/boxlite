@@ -9,7 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
+import platform
 import re
 import secrets
 import shlex
@@ -22,6 +22,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 E2E = ROOT / "apps/e2e"
@@ -103,7 +104,58 @@ def compose(args, env, *, capture=False):
     return output
 
 
-def base_env():
+def _readable_kernel_file(candidate: str | Path | None) -> Path | None:
+    if not candidate:
+        return None
+    text = str(candidate).strip()
+    if not text:
+        return None
+    path = Path(text)
+    if path.is_file() and os.access(path, os.R_OK):
+        return path
+    return None
+
+
+def resolve_memory_checkpoint_env(
+    env: dict[str, str],
+    *,
+    platform_name: str | None = None,
+    machine: str | None = None,
+    root: Path | None = None,
+    require_native_kernel: bool = True,
+) -> dict[str, str]:
+    """Derive memory checkpoint, VMM, and kernel settings for the local stack."""
+    platform_name = sys.platform if platform_name is None else platform_name
+    machine = platform.machine() if machine is None else machine
+    root = ROOT if root is None else root
+    requested_vmm = env.get("BOXLITE_VMM", "").strip().lower()
+    requested_memory = env.get("MEMORY_CHECKPOINTS_ENABLED", "").strip().lower()
+    candidates = (
+        env.get("BOXLITE_KERNEL_PATH"),
+        env.get("VMM_KERNEL"),
+        root / "target/vmm/boot/x86_64/vmlinux",
+    )
+    kernel = next((p for c in candidates if (p := _readable_kernel_file(c)) is not None), None)
+    if require_native_kernel and requested_vmm == "native" and kernel is None:
+        raise Failure(
+            "BOXLITE_VMM=native requires a readable kernel file; "
+            "set BOXLITE_KERNEL_PATH or VMM_KERNEL, or run make vmm:boot"
+        )
+    is_linux_x86_64 = platform_name == "linux" and machine in ("x86_64", "amd64")
+    if is_linux_x86_64 and kernel is not None and requested_vmm in ("", "native") and requested_memory != "false":
+        return {
+            "MEMORY_CHECKPOINTS_ENABLED": "true",
+            "BOXLITE_VMM": "native",
+            "BOXLITE_KERNEL_PATH": str(kernel.resolve()),
+            "BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS": "1",
+        }
+    result = {"MEMORY_CHECKPOINTS_ENABLED": "false", "BOXLITE_VMM": requested_vmm or "libkrun"}
+    if result["BOXLITE_VMM"] == "native" and kernel is not None:
+        result["BOXLITE_KERNEL_PATH"] = str(kernel.resolve())
+    return result
+
+
+def base_env(*, require_native_kernel: bool = True):
     env = dict(os.environ)
     credentials = load_credentials()
     for key in ("BOXLITE_API_KEY", "BOXLITE_E2E_SKIP_PATH_VERIFY", "BOXLITE_DEPS_STUB"):
@@ -178,6 +230,7 @@ def base_env():
         "SVIX_AUTH_TOKEN": "", "KAFKA_ENABLED": "false", "INCIDENT_IO_ENABLED": "false",
         "CERT_PATH": "", "CERT_KEY_PATH": "", "ENABLE_TLS": "false",
     })
+    env.update(resolve_memory_checkpoint_env(env, require_native_kernel=require_native_kernel))
     env.setdefault("BOXLITE_E2E_AUTH", "api-key")
     env["PATH"] = f"{ROOT / '.venv-e2e/bin'}:{ROOT / 'target/debug'}:{env.get('PATH', '')}"
     env["PYTHONPATH"] = f"{E2E / 'lib'}:{env.get('PYTHONPATH', '')}"
@@ -956,7 +1009,7 @@ def main(argv=None):
             doctor(dict(os.environ))
         else:
             with stack_lock(reserve=args.command in ("setup", "up", "run")):
-                env = base_env()
+                env = base_env(require_native_kernel=args.command in ("setup", "up", "run"))
                 if args.command == "down":
                     down(env)
                 elif args.command == "status":

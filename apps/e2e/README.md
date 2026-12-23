@@ -92,12 +92,25 @@ the error message.
 
 ### Managed checkpoints
 
-`cases/test_checkpoints.py` exercises stopped-source export and upload, source deletion and
-creating a Box from the checkpoint through the SDK and actual guests.
-Guest reads verify immutable disk contents and inherited environment values.
-Deleting the checkpoint must leave the created Box usable.
+`cases/test_checkpoints.py` exercises both disk and full memory checkpoint flows through
+the SDK and actual guests:
 
-Stop requests are asynchronous: the case waits for the source to report `stopped`
+- Disk checkpoints (`test_checkpoint_archive_survives_source_deletion_and_creates_boxes`) stop the
+  source before capture, verify immutable disk contents, rewritten `BOXLITE_BOX_ID`, and inherited
+  environment values, and delete the archive without breaking the restored Box.
+- Full memory checkpoints (`test_full_memory_checkpoint_survives_source_deletion_and_restores_live_state`)
+  capture a running source Box directly with `CheckpointOptions(kind="full")`, verify tmpfs RAM
+  state, disk state, live background process PID continuity, post-restore tick advancement, and
+  post-capture immutability after mutating and deleting the source Box. Because live memory restore
+  skips `ContainerRootfsTask` and `GuestInitTask`, restored `exec` calls retain the captured
+  `Container.env` (including the source `BOXLITE_BOX_ID`) rather than cold-init manifest rewrites.
+  When `GET /v1/config` reports `memory_checkpoints_enabled=false`, the test fails if
+  `BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS=1` and skips otherwise so older cloud stages remain green.
+  When `GET /admin/runners` returns HTTP 200 and includes runner `capabilities`, it also asserts
+  `"memory_checkpoint"` on both source and destination Runners; non-admin HTTP 401/403 keys do not
+  block cloud runs.
+
+Stop requests are asynchronous: the disk case waits for the source to report `stopped`
 before capture. Source deletion and teardown wait for absence by stable Box ID,
 since deletion admission renames a Box before destruction finishes. Cleanup retries
 only the state-change conflict, bounds each Box removal to 30 seconds, and reports
@@ -106,21 +119,31 @@ other errors while continuing the remaining cleanup.
 Checkpoint creates leave lifecycle options unset instead of receiving the harness
 defaults again. The source receives the suite's 300-second `auto_stop` and
 600-second `auto_delete` policy before capture; the restored Box must inherit both,
-which the case verifies through the API-backed SDK metadata.
+which the cases verify through the API-backed SDK metadata.
 
-Run against an API/runner built from this branch with checkpoint storage enabled:
+Run the managed REST checkpoint suite locally, against a remote API, or run the local KVM
+native/CLI full checkpoint suites:
 
 ```bash
 make test:e2e E2E_ARGS=cases/test_checkpoints.py
+make test:rest:e2e FILTER=checkpoints
+make test:integration:checkpoint
 ```
 
-The managed local stack provides this storage. `local.py` runs a `fake-gcs-server`
-Compose service (`gcs`, bound to `127.0.0.1:34444` and kept in the `gcs` volume),
-creates its `boxlite-e2e-checkpoints` bucket, and configures the API and runner as a
-deployed stage: `CHECKPOINTS_ENABLED=true`,
+The managed local stack provides checkpoint storage and automatic memory checkpoint activation.
+`local.py` runs a `fake-gcs-server` Compose service (`gcs`, bound to `127.0.0.1:34444` and kept in
+the `gcs` volume), creates its `boxlite-e2e-checkpoints` bucket, and configures the API and runner
+as a deployed stage: `CHECKPOINTS_ENABLED=true`,
 `CHECKPOINT_ARCHIVE_PREFIX=gs://boxlite-e2e-checkpoints/checkpoints/`, and
-`STORAGE_EMULATOR_HOST` pointing at that service. The case then runs real guests
-against emulated object storage.
+`STORAGE_EMULATOR_HOST` pointing at that service. On `linux/x86_64`, when a readable native VMM
+kernel exists (checked in order: `BOXLITE_KERNEL_PATH`, `VMM_KERNEL`,
+`target/vmm/boot/x86_64/vmlinux`) and neither `BOXLITE_VMM=libkrun` nor
+`MEMORY_CHECKPOINTS_ENABLED=false` is explicitly set, `local.py` also injects
+`MEMORY_CHECKPOINTS_ENABLED=true`, `BOXLITE_VMM=native`, `BOXLITE_KERNEL_PATH=<resolved>`, and
+`BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS=1`. Explicitly setting `BOXLITE_VMM=native` without a
+readable kernel fails fast on `setup`/`up`/`run` (not on `down`/`status`, so cleanup stays
+runnable). Non-`linux/x86_64` or kernel-less hosts keep `MEMORY_CHECKPOINTS_ENABLED=false` and
+default `BOXLITE_VMM` to `libkrun` when unspecified.
 
 Use the existing environment/profile authentication described below. The case
 requires `capabilities.checkpoints_enabled=true`; absence fails before creating

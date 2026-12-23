@@ -151,6 +151,152 @@ async def placement(box):
     return runner, body
 
 
+async def assert_runner_has_capability(runner_id, capability):
+    status, runners = await asyncio.to_thread(request_json, "GET", "/admin/runners")
+    if status in {401, 403}:
+        return
+    assert status == 200 and isinstance(runners, list), (
+        f"GET /admin/runners failed with HTTP {status}"
+    )
+    match = next(
+        (row for row in runners if isinstance(row, dict) and row.get("id") == runner_id),
+        None,
+    )
+    assert match is not None, f"Runner {runner_id} missing from GET /admin/runners"
+    if "capabilities" not in match:
+        # Current AdminRunnerDto/RunnerDto omits capabilities; server-side scheduling,
+        # export, and restore still enforce requiredCapability='memory_checkpoint'.
+        return
+    capabilities = match.get("capabilities") or []
+    assert capability in capabilities, (
+        f"Runner {runner_id} missing capability {capability!r}: {capabilities}"
+    )
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(300)
+async def test_full_memory_checkpoint_survives_source_deletion_and_restores_live_state(
+    rt, image, checkpoint_resources
+):
+    status, config = await asyncio.to_thread(request_json, "GET", "/v1/config")
+    capabilities = (config or {}).get("capabilities", {}) if status == 200 else {}
+    assert (
+        status == 200 and capabilities.get("checkpoints_enabled") is True
+    ), "Deploy this branch's API/runner and configure checkpoint storage before running this case"
+    memory_enabled = capabilities.get("memory_checkpoints_enabled") is True
+    if not memory_enabled:
+        if os.getenv("BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS") == "1":
+            assert memory_enabled, (
+                "memory_checkpoints_enabled must be true when "
+                "BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS=1"
+            )
+        pytest.skip("memory_checkpoints_enabled is false on GET /v1/config")
+
+    names, owned = checkpoint_resources
+    owned.update(names.values())
+    marker = uuid.uuid4().hex
+    ram_marker = f"ram-{uuid.uuid4().hex}"
+    source = await rt.create(
+        boxlite.BoxOptions(
+            image=image, cpus=1, memory_mib=512,
+            env=[("CHECKPOINT_E2E", marker)],
+        ),
+        name=names["source"],
+    )
+    source_runner, _ = await placement(source)
+    await assert_runner_has_capability(source_runner, "memory_checkpoint")
+
+    setup = (
+        "set -eu; "
+        "awk '$2 == \"/dev/shm\" && $3 == \"tmpfs\" { ok=1 } END { exit !ok }' /proc/mounts; "
+        "mkdir -p /workspace; "
+        "printf '%s' \"$CHECKPOINT_E2E\" > /workspace/full-checkpoint-disk.txt; sync; "
+        f"printf '%s' '{ram_marker}' > /dev/shm/full-checkpoint-ram.txt; "
+        "nohup sh -c 'i=0; while true; do "
+        "i=$((i+1)); echo \"$i\" > /dev/shm/full-checkpoint-tick.txt.tmp && "
+        "mv /dev/shm/full-checkpoint-tick.txt.tmp /dev/shm/full-checkpoint-tick.txt; "
+        "sleep 0.2; done' </dev/null >/dev/null 2>&1 & echo $!"
+    )
+    pid = int((await shell(source, setup)).strip())
+    wait_tick = (
+        "i=0; while [ \"$i\" -lt 50 ]; do "
+        "if [ -s /dev/shm/full-checkpoint-tick.txt ]; then "
+        "tick=$(cat /dev/shm/full-checkpoint-tick.txt); "
+        "if [ \"$tick\" -ge 2 ]; then printf '%s' \"$tick\"; exit 0; fi; "
+        "fi; i=$((i+1)); sleep 0.1; done; exit 1"
+    )
+    pre_tick = int((await shell(source, wait_tick)).strip())
+    assert pre_tick >= 2
+    await shell(source, f"kill -0 {pid}")
+
+    # Full memory checkpoints capture running guests directly without stopping them.
+    checkpoint = await rt.checkpoints.create(
+        source.id, names["archive"], options=boxlite.CheckpointOptions(kind="full")
+    )
+    checkpoint = await ready_checkpoint(rt.checkpoints, checkpoint.id)
+    assert checkpoint.kind == "full"
+    assert checkpoint.state == "ready"
+    assert checkpoint.size_bytes > 0
+    listed = [item for item in await rt.checkpoints.list() if item.id == checkpoint.id]
+    assert len(listed) == 1
+
+    # Tamper both disk and RAM on the live source to prove immutable snapshot isolation.
+    await shell(
+        source,
+        "printf changed-after-capture > /workspace/full-checkpoint-disk.txt && sync && "
+        "printf changed-after-capture > /dev/shm/full-checkpoint-ram.txt",
+    )
+    await remove_box(rt, source.id)
+    assert (await rt.checkpoints.get(checkpoint.id)).state == "ready"
+
+    copy = await rt.create(
+        boxlite.BoxOptions(checkpoint=checkpoint.id), name=names["copy"]
+    )
+    assert copy.id != source.id
+    copy_info = await rt.get_info(copy.id)
+    assert copy_info is not None
+    assert copy_info.auto_stop == E2E_AUTO_STOP_SECONDS
+    assert copy_info.auto_delete == E2E_AUTO_DELETE_SECONDS
+    copy_runner, _ = await placement(copy)
+    await assert_runner_has_capability(copy_runner, "memory_checkpoint")
+
+    # Full memory restore skips ContainerRootfsTask and GuestInitTask and resumes
+    # guest RAM directly, so exec retains the captured Container.env (including
+    # the source BOXLITE_BOX_ID) rather than cold-init manifest rewrites.
+    read_captured = (
+        "printf '%s\\n%s\\n%s\\n%s' "
+        "\"$CHECKPOINT_E2E\" \"$BOXLITE_BOX_ID\" "
+        "\"$(cat /workspace/full-checkpoint-disk.txt)\" "
+        "\"$(cat /dev/shm/full-checkpoint-ram.txt)\""
+    )
+    assert await shell(copy, read_captured) == (
+        f"{marker}\n{source.id}\n{marker}\n{ram_marker}"
+    )
+
+    await shell(copy, f"kill -0 {pid}")
+    # Sample a post-restore baseline so advancement proves the process keeps ticking after resume.
+    restored_tick = int((await shell(copy, "cat /dev/shm/full-checkpoint-tick.txt")).strip())
+    assert restored_tick >= pre_tick
+    advance_tick = (
+        "i=0; while [ \"$i\" -lt 50 ]; do "
+        "tick=$(cat /dev/shm/full-checkpoint-tick.txt); "
+        f"if [ \"$tick\" -gt {restored_tick} ]; then printf '%s' \"$tick\"; exit 0; fi; "
+        "i=$((i+1)); sleep 0.1; done; exit 1"
+    )
+    assert int((await shell(copy, advance_tick)).strip()) > restored_tick
+
+    await rt.checkpoints.remove(checkpoint.id)
+    with pytest.raises(boxlite.NotFoundError):
+        await rt.checkpoints.get(checkpoint.id)
+    assert await shell(
+        copy,
+        f"kill -0 {pid} && printf '%s\\n%s' "
+        "\"$(cat /workspace/full-checkpoint-disk.txt)\" "
+        "\"$(cat /dev/shm/full-checkpoint-ram.txt)\"",
+    ) == f"{marker}\n{ram_marker}"
+
+
 async def managed_runner(box):
     runner, _ = await placement(box)
     await shell(box, """
