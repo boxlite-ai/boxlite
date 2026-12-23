@@ -65,20 +65,13 @@ const HIDDEN_DASHBOARD_ROUTES = [
   RoutePath.WEBHOOK_ENDPOINT_DETAILS,
 ]
 
-// Simple redirection components for external URLs
-const DocsRedirect = () => {
-  React.useEffect(() => {
-    window.open(BOXLITE_DOCS_URL, '_blank')
-    window.location.href = RoutePath.DASHBOARD
-  }, [])
-  return null
-}
-
-const SlackRedirect = () => {
-  React.useEffect(() => {
-    window.open(BOXLITE_SLACK_URL, '_blank')
-    window.location.href = RoutePath.DASHBOARD
-  }, [])
+function ExternalRedirect({ href }: { href: typeof BOXLITE_DOCS_URL | typeof BOXLITE_SLACK_URL }) {
+  const started = React.useRef(false)
+  useEffect(() => {
+    if (started.current) return
+    started.current = true
+    window.location.replace(href)
+  }, [href])
   return null
 }
 
@@ -124,8 +117,8 @@ function App() {
       />
       <Route path={RoutePath.LOGOUT} element={<Logout />} />
       <Route path={RoutePath.REDEEM} element={<Redeem />} />
-      <Route path={RoutePath.DOCS} element={<DocsRedirect />} />
-      <Route path={RoutePath.SLACK} element={<SlackRedirect />} />
+      <Route path={RoutePath.DOCS} element={<ExternalRedirect href={BOXLITE_DOCS_URL} />} />
+      <Route path={RoutePath.SLACK} element={<ExternalRedirect href={BOXLITE_SLACK_URL} />} />
       <Route
         path={RoutePath.DASHBOARD}
         element={

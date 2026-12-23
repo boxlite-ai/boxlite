@@ -140,6 +140,14 @@ describe('review regressions: UserOrganizationInvitations', () => {
     })
   }
 
+  it('keeps the invitation in progress without a separate page heading', async () => {
+    organizationsApi.acceptOrganizationInvitation.mockReturnValueOnce(new Promise(() => {}))
+    await renderInvitations('/dashboard/user/invitations?id=inv-1', true)
+    expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledOnce()
+    expect(document.querySelector('[role=status]')).not.toBeNull()
+    expect(document.querySelector('h1')).toBeNull()
+  })
+
   it('preloads only the selected organization without replacing membership metadata', async () => {
     organizationsApi.listOrganizations.mockReset().mockResolvedValue({
       data: [

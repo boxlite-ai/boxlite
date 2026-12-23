@@ -22,7 +22,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [failed, setFailed] = useState(false)
   const redirecting = useRef(false)
-  const requiresManualSignIn = Boolean(getSignInIntent() || config.legal)
+  const requiresManualSignIn = Boolean(getSignInIntent())
   const apiRef = useRef<ApiClient | null>(null)
   const [isApiReady, setIsApiReady] = useState(false)
 

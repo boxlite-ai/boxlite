@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { LoadingStatus } from '@/components/LoadingStatus'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -25,7 +26,6 @@ import {
   Globe,
   LayoutDashboard,
   MoreVertical,
-  RefreshCw,
   ShieldCheck,
   type LucideIcon,
 } from '@/components/ui/icon'
@@ -305,9 +305,7 @@ function AppDetails() {
           </button>
         </div>
       ) : isLoading || !app ? (
-        <div className="flex flex-1 items-center justify-center gap-2 font-sans text-muted-foreground">
-          <RefreshCw className="size-4 animate-spin" /> Loading app…
-        </div>
+        <LoadingStatus title="Loading app…" offerHelp />
       ) : (
         <>
           <Header
