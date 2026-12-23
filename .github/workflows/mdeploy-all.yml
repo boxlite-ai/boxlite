@@ -21,6 +21,7 @@ on:
       candidate_digest: { required: false, type: string }
       registry_digests: { required: false, type: string }
       release_sha: { required: true, type: string }
+      use_production_runner: { required: false, type: boolean, default: false }
       runner_version: { required: false, type: string }
       allow_e2e_override: { required: false, type: boolean, default: false }
       e2e_waived: { required: false, type: boolean, default: false }
@@ -37,13 +38,16 @@ on:
     outputs:
       candidate_id:
         description: Immutable Actions artifact containing the deployment candidate
-        value: ${{ jobs.resolve.outputs.candidate_id }}
+        value: ${{ jobs.plan.outputs.candidate_id }}
       candidate_digest:
         description: SHA-256 of the deployment candidate manifest
-        value: ${{ jobs.resolve.outputs.candidate_digest }}
+        value: ${{ jobs.plan.outputs.candidate_digest }}
       registry_digests:
         description: Verified image and Runner digests used by dev
-        value: ${{ jobs.resolve.outputs.registry_digests }}
+        value: ${{ jobs.plan.outputs.registry_digests }}
+      runner_version:
+        description: Production Runner release selected for dev acceptance
+        value: ${{ jobs.plan.outputs.runner_version }}
       accepted_attempt:
         description: Attempt that produced passing cloud acceptance evidence
         value: ${{ jobs.e2e.outputs.release_result == 'success' && jobs.e2e.outputs.e2e_attempt || '' }}
@@ -138,7 +142,7 @@ jobs:
   # would cost an approval before the run could tell the operator their ref was
   # a typo.
   resolve:
-    name: ${{ inputs.release_sha && inputs.stage == 'dev' && format('Verify digests and prepare dev deployment {0}', inputs.ref) || format('resolve {0}', inputs.ref || github.sha) }}
+    name: ${{ inputs.release_sha && inputs.stage == 'dev' && !inputs.use_production_runner && format('Verify digests and prepare dev deployment {0}', inputs.ref) || format('resolve {0}', inputs.ref || github.sha) }}
     # Dev and stage can exercise candidate workflow branches. Other stages
     # retain the main-only guard; release refs are checked separately below.
     if: ${{ github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage' }}
@@ -417,12 +421,13 @@ jobs:
           printf 'Selector `%s` · infrastructure `%s`\n' "$SELECTOR" "$sha" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Validate release caller and published commit
-        if: inputs.runner_version || github.workflow_ref != format('{0}/.github/workflows/mdeploy-all.yml@{1}', github.repository, github.ref)
+        if: inputs.use_production_runner || inputs.runner_version || github.workflow_ref != format('{0}/.github/workflows/mdeploy-all.yml@{1}', github.repository, github.ref)
         env:
           RELEASE_SHA: ${{ inputs.release_sha }}
           RESOLVED: ${{ steps.tag.outputs.sha }}
           VERSION: ${{ steps.classify.outputs.version }}
           STAGE: ${{ inputs.stage }}
+          USE_PRODUCTION_RUNNER: ${{ inputs.use_production_runner }}
           RUNNER_VERSION: ${{ inputs.runner_version }}
           COMPONENTS: ${{ inputs.components }}
           OVERRIDE: ${{ inputs.allow_e2e_override || inputs.e2e_waived }}
@@ -431,43 +436,44 @@ jobs:
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/mbuild-release.yml@refs/heads/main" &&
              "$GITHUB_REF" == refs/heads/main && -n "$VERSION" && "$RELEASE_SHA" == "$RESOLVED" ]] ||
             { echo '::error::Release caller or published commit mismatch'; exit 1; }
-          if [[ -n "${RUNNER_VERSION:-}" ]]; then
+          if [[ "${USE_PRODUCTION_RUNNER:-}" == true ]]; then
+            [[ "$STAGE/$COMPONENTS" == dev/api+runner && -z "${RUNNER_VERSION:-}" && "$OVERRIDE" == false ]] ||
+              { echo '::error::Select the live production Runner only for dev acceptance'; exit 1; }
+          elif [[ -n "${RUNNER_VERSION:-}" ]]; then
             [[ "$RUNNER_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$OVERRIDE" == false &&
-               ( "$STAGE/$COMPONENTS" == dev/api+runner || "$STAGE/$COMPONENTS" == prod/api ) ]] ||
-              { echo '::error::Expected a stable Runner release, dev acceptance and scoped production API deployment'; exit 1; }
+               "$STAGE/$COMPONENTS" == prod/api ]] ||
+              { echo '::error::Only the production API deployment can use the Runner accepted in dev'; exit 1; }
           fi
-          case "$STAGE" in
-            dev) ;;
-            prod)
-              gh api "repos/$GITHUB_REPOSITORY/environments/prod" | jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and (.reviewers | length) > 0)' >/dev/null
-              ;;
-            *) exit 1 ;;
-          esac
+          [[ "$STAGE" == dev || "$STAGE" == prod ]] || exit 1
+          if [[ "$STAGE" == prod || "${USE_PRODUCTION_RUNNER:-}" == true ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/environments/$STAGE" |
+              jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and (.reviewers | length) > 0)' >/dev/null ||
+              { echo "::error::The $STAGE release requires configured reviewers"; exit 1; }
+          fi
 
       - name: Download release digest records
-        if: inputs.release_sha && inputs.stage == 'dev'
+        if: &full-dev inputs.release_sha && inputs.stage == 'dev' && !inputs.use_production_runner
         uses: actions/download-artifact@v4
-        with:
+        with: &digest-records
           pattern: 'ghcr-*'
           path: staged
       - name: Verify deployment image and Runner digests
-        if: inputs.release_sha && inputs.stage == 'dev'
+        if: *full-dev
         id: stage
         env:
           SHA: ${{ steps.tag.outputs.sha }}
           TAG: ${{ steps.classify.outputs.version }}
           IMAGES: ${{ inputs.release_images }}
-          RUNNER_VERSION: ${{ inputs.runner_version }}
-        run: |
+        run: &stage-deployment |
           set -euo pipefail
           digest=$(node apps/infra/scripts/release-candidate.mjs deployment)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "pins=$(jq -c '{tag,sha,images,runner}' candidate/release-candidate.json)" >> "$GITHUB_OUTPUT"
       - name: Save the deployment candidate
-        if: inputs.release_sha && inputs.stage == 'dev'
+        if: *full-dev
         uses: actions/upload-artifact@v4
         id: upload
-        with:
+        with: &deployment-candidate
           name: deployment-candidate-${{ github.run_attempt }}
           compression-level: 0
           if-no-files-found: error
@@ -568,6 +574,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       deployment_attempt: ${{ steps.applied.outputs.attempt }}
+      candidate_id: ${{ steps.upload.outputs.artifact-id || needs.resolve.outputs.candidate_id }}
+      candidate_digest: ${{ steps.stage.outputs.digest || needs.resolve.outputs.candidate_digest }}
+      registry_digests: &release-pins ${{ steps.stage.outputs.pins || needs.resolve.outputs.registry_digests }}
+      runner_version: ${{ steps.runner.outputs.tag }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -630,7 +640,7 @@ jobs:
           echo "$output" >> "$GITHUB_OUTPUT"
 
       - name: Check component deployment support
-        if: inputs.runner_version || inputs.components != 'api+runner' || steps.config.outputs.kind == 'artifact-registry'
+        if: inputs.use_production_runner || inputs.runner_version || inputs.components != 'api+runner' || steps.config.outputs.kind == 'artifact-registry'
         working-directory: candidate-source/apps/infra
         env:
           COMPONENTS: ${{ inputs.components }}
@@ -649,12 +659,52 @@ jobs:
           elif [[ "$CONFIRMED" == true ]]; then args+=(--confirm); fi
           node_modules/.bin/tsx --conditions=development "$GITHUB_WORKSPACE/apps/infra/scripts/check-mdeploy-scope.mjs" "${args[@]}"
 
+      - name: Check the production Runner after approval
+        id: runner
+        if: &production-runner inputs.use_production_runner || inputs.runner_version != ''
+        uses: actions/github-script@v8
+        env:
+          ADMIN_URL: ${{ vars[inputs.stage == 'dev' && 'PROD_BACKOFFICE_ADMIN_API_URL' || 'BACKOFFICE_ADMIN_API_URL'] }}
+          RUNNER_VERSION: ${{ inputs.runner_version }}
+          PINS: ${{ needs.resolve.outputs.registry_digests }}
+        with:
+          script: |
+            const scripts = require('node:url').pathToFileURL(process.env.GITHUB_WORKSPACE + '/apps/infra/scripts/')
+            const { productionRunnerTag } = await import(new URL('release-environment.mjs', scripts))
+            const { ADMIN_URL, RUNNER_VERSION, PINS } = process.env
+            const tag = await productionRunnerTag(ADMIN_URL, core.getIDToken)
+            if (RUNNER_VERSION) {
+              if (tag !== RUNNER_VERSION) throw new Error('Production Runner changed since dev acceptance')
+              const { publishedRunner } = await import(new URL('release-candidate.mjs', scripts))
+              require('node:assert/strict').deepEqual(await publishedRunner(tag), JSON.parse(PINS).runner)
+            }
+            core.setOutput('tag', tag)
+
+      - name: Download service image digest records
+        if: inputs.use_production_runner
+        uses: actions/download-artifact@v4
+        with: *digest-records
+      - name: Verify the selected Runner, clients and service images
+        if: inputs.use_production_runner
+        id: stage
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          TAG: ${{ needs.resolve.outputs.version }}
+          IMAGES: ${{ inputs.release_images }}
+          RUNNER_VERSION: ${{ steps.runner.outputs.tag }}
+        run: *stage-deployment
+      - name: Save the deployment candidate
+        if: inputs.use_production_runner
+        uses: actions/upload-artifact@v4
+        id: upload
+        with: *deployment-candidate
+
       - name: Check required release image digests
         id: release_images
         if: needs.resolve.outputs.version != '' && inputs.components != 'runner'
         working-directory: candidate-source/apps/infra
         env:
-          BOXLITE_RELEASE_DIGESTS: ${{ needs.resolve.outputs.registry_digests }}
+          BOXLITE_RELEASE_DIGESTS: *release-pins
           VERSION: ${{ needs.resolve.outputs.version }}
           SHA: ${{ needs.resolve.outputs.sha }}
           STAGE: ${{ inputs.stage }}
@@ -666,34 +716,16 @@ jobs:
           if [[ "$COMPONENTS" == api ]]; then args+=(--artifact "$COMPONENTS"); fi
           npm run --silent mbuild import-release -- "${args[@]}" --check-manifest
 
-      - name: Recheck the selected Runner after approval
-        if: inputs.runner_version
-        uses: actions/github-script@v8
-        env:
-          ADMIN_URL: ${{ vars.PROD_BACKOFFICE_ADMIN_API_URL }}
-          STAGE: ${{ inputs.stage }}
-          RUNNER_VERSION: ${{ inputs.runner_version }}
-          PINS: ${{ needs.resolve.outputs.registry_digests }}
-        with:
-          script: |
-            const scripts = require('node:url').pathToFileURL(process.env.GITHUB_WORKSPACE + '/apps/infra/scripts/')
-            const { productionRunnerTag } = await import(new URL('release-environment.mjs', scripts))
-            const { publishedRunner } = await import(new URL('release-candidate.mjs', scripts))
-            const { ADMIN_URL, STAGE, RUNNER_VERSION, PINS } = process.env
-            if (STAGE === 'prod' && await productionRunnerTag(ADMIN_URL, core.getIDToken) !== RUNNER_VERSION)
-              throw new Error('Production Runner changed since dev acceptance')
-            require('node:assert/strict').deepEqual(await publishedRunner(RUNNER_VERSION), JSON.parse(PINS).runner)
-
       - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
-        if: inputs.runner_version
+        if: *production-runner
         with:
           version: 1.3.6
       - name: Verify both release tags in GHCR before preparing the stage
-        if: inputs.runner_version
+        if: *production-runner
         env:
-          PINS: ${{ needs.resolve.outputs.registry_digests }}
+          PINS: *release-pins
           IMAGE_TAG: ${{ needs.resolve.outputs.image_tag }}
-          RUNNER_VERSION: ${{ inputs.runner_version }}
+          RUNNER_VERSION: ${{ steps.runner.outputs.tag }}
         run: |
           set -euo pipefail
           jq -e '.runner' <<<"$PINS" > runner.json
@@ -783,7 +815,7 @@ jobs:
           STAGE: ${{ inputs.stage }}
           COMPONENTS: ${{ matrix.component == 'release' && inputs.components || matrix.component }}
           API_ONLY: ${{ inputs.components == 'api' }}
-          RUNNER_VERSION: ${{ inputs.runner_version }}
+          RUNNER_VERSION: ${{ steps.runner.outputs.tag }}
           GHCR_REPOSITORY: ${{ github.repository }}
         run: |
           set -Eeuo pipefail
@@ -885,9 +917,9 @@ jobs:
           stage: ${{ inputs.stage }}
           sha: ${{ needs.resolve.outputs.sha }}
           version: ${{ needs.resolve.outputs.version }}
-          runner-version: ${{ inputs.runner_version }}
+          runner-version: ${{ steps.runner.outputs.tag }}
           image-tag: ${{ needs.resolve.outputs.image_tag }}
-          registry-digests: ${{ needs.resolve.outputs.registry_digests }}
+          registry-digests: *release-pins
           line: ${{ needs.resolve.outputs.line }}
           components: ${{ inputs.components }}
           api-route: ${{ steps.plan.outputs.api }}
@@ -1003,8 +1035,8 @@ jobs:
       ref: ${{ github.sha }}
       release_sha: ${{ needs.resolve.outputs.sha }}
       tag: ${{ inputs.ref }}
-      candidate_id: ${{ needs.resolve.outputs.candidate_id }}
-      candidate_digest: ${{ needs.resolve.outputs.candidate_digest }}
+      candidate_id: ${{ needs.plan.outputs.candidate_id }}
+      candidate_digest: ${{ needs.plan.outputs.candidate_digest }}
       allow_e2e_override: ${{ inputs.allow_e2e_override }}
       deployment_attempt: ${{ needs.plan.outputs.deployment_attempt }}
     secrets:

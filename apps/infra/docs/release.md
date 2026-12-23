@@ -101,8 +101,9 @@ The automatic version PR workflow still selects `publish` and requests both prod
 For example, if the API tag is `v0.17.4` and production reports Runner `0.17.3`, the run follows this path.
 
 ```text
-Check Runner v0.17.3 and Linux clients → build missing v0.17.4 service images in GHCR
-  → dev approval → API v0.17.4 + Runner v0.17.3 → cloud E2E using v0.17.3 clients
+Build missing v0.17.4 service images in GHCR
+  → dev approval → look up Runner v0.17.3 and verify its Linux clients
+  → deploy API v0.17.4 + Runner v0.17.3 to dev → cloud E2E using v0.17.3 clients
   → prod approval → recheck the pair → update API v0.17.4 and retain the installed Runner
 ```
 
@@ -112,18 +113,23 @@ On GCP, the production API deployment includes the bundled Console, App Worker a
 
 #### Prerequisites and failure handling
 
-1. Set the repository variable `PROD_BACKOFFICE_ADMIN_API_URL` to the production HTTPS admin base including `/api/admin`.
-   The preflight job runs before Environment approval. It sends a GitHub OIDC bearer with audience `urn:boxlite:backoffice:prod:runner-version` to `GET /v1/release/runner-version` below that base.
+Configure required reviewers on both the dev and prod GitHub Environments.
+Set `PROD_BACKOFFICE_ADMIN_API_URL` only on dev to the same HTTPS base as prod's `BACKOFFICE_ADMIN_API_URL`, including `/api/admin`.
+Keep dev's own `BACKOFFICE_ADMIN_API_URL` pointed at its deployment callback.
+
+1. After dev approval, `mdeploy-all` calls `GET /v1/release/runner-version` on the production admin base.
+   It sends a GitHub OIDC bearer with audience `urn:boxlite:backoffice:prod:runner-version`.
 2. The service must verify the main `mbuild-release.yml` caller, including its local `mdeploy-all.yml` job, and return a single recent production version.
    A valid response looks like `{"stage":"prod","runnerVersion":"0.17.3"}`. Missing, mixed or stale production evidence must fail the lookup.
-3. Preflight verifies the public Runner release manifest, tag commit, GHCR archive and uploaded Linux x64 clients.
+3. Before preparing dev, the job verifies the public Runner release manifest, tag commit, GHCR archive and uploaded Linux x64 clients.
    These comprise the CLI, C SDK, CPython 3.12 wheel and both Node tarballs. E2E verifies downloaded bytes against their recorded SHA-256 digests.
-4. The reusable deployment workflow accepts `runner_version` only on the release call from main.
-   Both sides require stable tags and matching GHCR digests. Deployment never builds missing artifacts.
+4. Dev records both stable tags and their digests for E2E and production.
+   Missing releases or clients stop deployment before the environment callback. The service images may already exist in GHCR.
 5. The dev deployment, passing cloud E2E and acceptance receipt must share one run attempt. A waiver cannot authorize promotion.
    To repeat E2E, rerun the dev deployment and its dependent jobs together.
 6. A production-only retry can reuse a matching receipt.
-   After each production approval, the workflow checks the production version and release digests again.
+   After each production approval, `mdeploy-all` uses prod's `BACKOFFICE_ADMIN_API_URL` to check the accepted `runner_version` again.
+   A version or digest mismatch stops the API deployment.
 
 #### Verify the GCP Runner fleet
 

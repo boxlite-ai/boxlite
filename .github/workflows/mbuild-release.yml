@@ -213,53 +213,6 @@ jobs:
           WHEEL_IDENTIFIERS: ${{ runner.temp }}/wheel-ids
         run: node apps/infra/scripts/release-build-plan.mjs
 
-  api-preflight:
-    name: Verify production Runner and published clients
-    needs: resolve
-    if: github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'api'
-    runs-on: ubuntu-latest
-    permissions: { contents: read, id-token: write }
-    outputs:
-      tag: ${{ steps.runner.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/github-script@v8
-        id: runner
-        env:
-          ADMIN_URL: ${{ vars.PROD_BACKOFFICE_ADMIN_API_URL }}
-        with:
-          script: |
-            const scripts = require('node:url').pathToFileURL(process.env.GITHUB_WORKSPACE + '/apps/infra/scripts/')
-            const { productionRunnerTag } = await import(new URL('release-environment.mjs', scripts))
-            const { publishedRunner } = await import(new URL('release-candidate.mjs', scripts))
-            const runner = await publishedRunner(await productionRunnerTag(process.env.ADMIN_URL, core.getIDToken))
-            require('node:fs').writeFileSync('runner.json', JSON.stringify(runner))
-            core.setOutput('tag', runner.tag)
-            core.setOutput('sha', runner.sha)
-      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
-        with:
-          version: 1.3.6
-      - name: Verify the public Runner and record this run's selection
-        env:
-          TAG: ${{ steps.runner.outputs.tag }}
-          SHA: ${{ steps.runner.outputs.sha }}
-          API_SHA: ${{ needs.resolve.outputs.sha }}
-        run: |
-          set -euo pipefail
-          bash .github/actions/release-build-cache/verify-runner.sh "$TAG" "$SHA"
-          jq -n --arg sha "$API_SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
-            '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ghcr-runner
-          overwrite: true
-          if-no-files-found: error
-          path: |
-            runner.json
-            producer.json
-
   reuse:
     name: Restore Linux x64 and Runner
     needs: resolve
@@ -499,11 +452,10 @@ jobs:
       group: mbuild-release-ghcr-${{ matrix.artifact }}-${{ inputs.tag }}
       queue: max
     name: publish ${{ inputs.tag }} · ${{ matrix.artifact }}
-    needs: [resolve, api-preflight]
+    needs: resolve
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&
-      (inputs.command == 'publish' || (needs.resolve.outputs.mode == 'api' &&
-      needs.api-preflight.result == 'success' && needs.api-preflight.outputs.tag != '')) }}
+      (inputs.command == 'publish' || needs.resolve.outputs.mode == 'api') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -794,12 +746,12 @@ jobs:
 
   dev:
     name: Dev deployment and acceptance
-    needs: [resolve, api-preflight, publish, publish-runner, build-runtime, build-c, build-wheels, build-node]
+    needs: [resolve, publish, publish-runner, build-runtime, build-c, build-wheels, build-node]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' && needs.publish.result == 'success' &&
       ((needs.resolve.outputs.mode == 'release' && needs.publish-runner.result == 'success' && needs.build-runtime.result == 'success' &&
       needs.build-c.result == 'success' && needs.build-wheels.result == 'success' && needs.build-node.result == 'success') ||
-      (needs.resolve.outputs.mode == 'api' && needs.api-preflight.result == 'success' && needs.api-preflight.outputs.tag != '')) }}
+      needs.resolve.outputs.mode == 'api') }}
     permissions: &rollout-permissions
       contents: read
       actions: read
@@ -810,7 +762,7 @@ jobs:
     with:
       stage: dev
       allow_e2e_override: ${{ needs.resolve.outputs.mode == 'release' }}
-      runner_version: ${{ needs.api-preflight.outputs.tag }}
+      use_production_runner: ${{ needs.resolve.outputs.mode == 'api' }}
       ref: ${{ inputs.tag }}
       release_sha: ${{ needs.resolve.outputs.sha }}
       release_images: ${{ needs.resolve.outputs.artifacts }}
@@ -1343,12 +1295,12 @@ jobs:
 
   prod:
     name: Production deployment
-    needs: [resolve, api-preflight, dev, e2e-override, verify]
+    needs: [resolve, dev, e2e-override, verify]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.verify.result == 'success' && needs.dev.result == 'success' &&
       ((needs.resolve.outputs.mode == 'release' && (needs.dev.outputs.accepted_attempt != '' ||
       (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != ''))) ||
-      (needs.resolve.outputs.mode == 'api' && needs.api-preflight.result == 'success' && needs.api-preflight.outputs.tag != '' &&
+      (needs.resolve.outputs.mode == 'api' && needs.dev.outputs.runner_version != '' &&
       needs.dev.outputs.e2e_result == 'success' && needs.dev.outputs.accepted_attempt != '' &&
       needs.dev.outputs.deployment_attempt == needs.dev.outputs.e2e_attempt &&
       needs.dev.outputs.e2e_attempt == needs.dev.outputs.accepted_attempt)) }}
@@ -1363,7 +1315,7 @@ jobs:
       registry_digests: ${{ needs.dev.outputs.registry_digests }}
       accepted_attempt: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
       e2e_waived: ${{ needs.e2e-override.result == 'success' }}
-      runner_version: ${{ needs.api-preflight.outputs.tag }}
+      runner_version: ${{ needs.dev.outputs.runner_version }}
       components: ${{ needs.resolve.outputs.mode == 'api' && 'api' || 'api+runner' }}
       apply: true
       confirm: true
@@ -1372,7 +1324,7 @@ jobs:
 
   report:
     name: Report release failure
-    needs: [resolve, api-preflight, reuse, reuse-other, build-runtime, build-runtime-other, build-wheels, build-wheels-other, build-node, build-node-other, build-c, build-c-other, build-go, build-go-other, build-runner-binary, package-runtime, package-node, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, verify, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
+    needs: [resolve, reuse, reuse-other, build-runtime, build-runtime-other, build-wheels, build-wheels-other, build-node, build-node-other, build-c, build-c-other, build-go, build-go-other, build-runner-binary, package-runtime, package-node, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, verify, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
     if: ${{ always() && (!inputs['build-only'] || needs.resolve.outputs.version_failed == 'true') && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       contents: read

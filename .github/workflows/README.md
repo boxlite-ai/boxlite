@@ -82,8 +82,9 @@ PRODUCT RELEASE (version PR merged)     start-product-release → tag merged com
                                                                               ├─▶ crates.io
                                                                               └─▶ verify public C SDK downloads → Go tag
 
-PUBLISH API (dispatch from main)         mbuild-release → verify production Runner and clients → publish service images to GHCR
-                                        → dev API + production Runner release → cloud E2E pass → approved prod API deployment
+PUBLISH API (dispatch from main)         mbuild-release → publish service images to GHCR → dev approval
+                                        → mdeploy-all checks production Runner and clients → deploy pair to dev → cloud E2E pass
+                                        → prod approval → recheck production Runner → deploy API to prod
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
                                         repair ──▶ Release files (recover missing files from manifest) ──▶ package registry or Go module tag
@@ -677,6 +678,9 @@ review their independent `stage`/`source_stage` choices and capability checks as
 
 The current [deployment runbook](../../apps/infra/docs/deployment.md) owns setup and apply instructions.
 The release callback reads `BACKOFFICE_ADMIN_API_URL` from the deployment GitHub Environment. See [release environment preparation](../../apps/infra/docs/release.md#prepare-the-environment-for-preview-or-apply) for its format and failure policy.
+
+For [publish-api](../../apps/infra/docs/release.md#publish-api), set `PROD_BACKOFFICE_ADMIN_API_URL` only on the dev Environment.
+Each approved job checks the production Runner using dev's dedicated variable or prod's own `BACKOFFICE_ADMIN_API_URL`.
 Stage declarations travel through `BOXLITE_MSTAGE_BOXLITE_APP_CONFIG` on the matching GitHub Environment;
 [setup-infra](../actions/setup-infra/action.yml) restores the ignored `.mstage.config.json` for each job.
 

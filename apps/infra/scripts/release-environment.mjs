@@ -22,7 +22,7 @@ function adminBase(url) {
 
 export async function productionRunnerTag(adminApiUrl, getIDToken, request = fetch) {
   const base = adminBase(adminApiUrl)
-  if (!base) throw new Error('PROD_BACKOFFICE_ADMIN_API_URL must be an HTTPS admin API base')
+  if (!base) throw new Error('The selected GitHub Environment must supply an HTTPS admin API base for the production Runner lookup')
   const token = await getIDToken('urn:boxlite:backoffice:prod:runner-version')
   if (!token) throw new Error('Missing Runner lookup OIDC token')
   const response = await request(base + '/v1/release/runner-version', {

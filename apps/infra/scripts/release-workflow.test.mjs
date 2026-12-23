@@ -591,7 +591,7 @@ test('component repairs snapshot the public Release and package publishers stay 
 
 test('completed builds unlock dev and dev acceptance independently unlocks prod and publication', () => {
   const jobs = release.jobs
-  assert.deepEqual(jobs.dev.needs, ['resolve', 'api-preflight', 'publish', 'publish-runner', 'build-runtime', 'build-c', 'build-wheels', 'build-node'], 'dev requires all client and registry producers')
+  assert.deepEqual(jobs.dev.needs, ['resolve', 'publish', 'publish-runner', 'build-runtime', 'build-c', 'build-wheels', 'build-node'], 'dev requires all client and registry producers')
   assert.equal(jobs.check, undefined)
   const prepare = rollout.jobs.resolve
   const validate = prepare.steps.findIndex((step) => step.run?.includes('release-candidate.mjs deployment'))
@@ -602,19 +602,20 @@ test('completed builds unlock dev and dev acceptance independently unlocks prod 
   for (const index of [download, validate, upload]) {
     const stageCandidate = new Function('inputs', 'return ' + prepare.steps[index].if)
     assert.ok(stageCandidate({ stage: 'dev', release_sha: 'release-commit' }))
+    assert.ok(!stageCandidate({ stage: 'dev', release_sha: 'release-commit', use_production_runner: true }))
     assert.ok(!stageCandidate({ stage: 'prod', release_sha: 'release-commit' }))
     assert.ok(!stageCandidate({ stage: 'dev' }))
   }
   for (const key of ['candidate_id', 'candidate_digest', 'registry_digests']) {
-    assert.equal(rollout.on.workflow_call.outputs[key].value, '$' + '{{ jobs.resolve.outputs.' + key + ' }}')
+    assert.equal(rollout.on.workflow_call.outputs[key].value, '$' + '{{ jobs.plan.outputs.' + key + ' }}')
     assert.equal(jobs.prod.with[key], '$' + '{{ needs.dev.outputs.' + key + ' }}')
   }
   for (const key of ['candidate_id', 'candidate_digest']) {
-    assert.equal(rollout.jobs.e2e.with[key], '$' + '{{ needs.resolve.outputs.' + key + ' }}')
+    assert.equal(rollout.jobs.e2e.with[key], '$' + '{{ needs.plan.outputs.' + key + ' }}')
   }
   assert.equal(jobs.dev.with.release_images, '$' + '{{ needs.resolve.outputs.artifacts }}')
   assert.equal(prepare.steps[validate].env.IMAGES, '$' + '{{ inputs.release_images }}')
-  assert.deepEqual(jobs.prod.needs, ['resolve', 'api-preflight', 'dev', 'e2e-override', 'verify'])
+  assert.deepEqual(jobs.prod.needs, ['resolve', 'dev', 'e2e-override', 'verify'])
   assert.ok(jobs.attach.needs.includes('verify'))
   assert.ok(jobs.report.needs.includes('verify'))
   assert.ok(jobs.attach.needs.includes('dev'))
@@ -927,7 +928,7 @@ test('Linux, other platforms and image lookup start from independent release lan
     assert.ok(ancestors('build-' + component + '-other').has('reuse-other'))
     assert.ok(!ancestors('build-' + component + '-other').has('reuse'))
   }
-  assert.deepEqual([...ancestors('publish')], ['resolve', 'api-preflight'])
+  assert.deepEqual([...ancestors('publish')], ['resolve'])
   assert.ok(!ancestors('dev').has('reuse-other'))
   const testJob = readWorkflow('build-node').jobs.test
   assert.equal(evaluate(testJob.if.replace('!cancelled()', 'true'), { needs: { config: { result: 'success', outputs: { 'build-platforms': '[]' } },

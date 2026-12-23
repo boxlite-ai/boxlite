@@ -229,11 +229,12 @@ async function stage(mode, component) {
       assert.match(entry.digest, digestPattern)
       images[image] = entry.digest
     }
-    const runner = await readJson(join(await origin('ghcr-runner'), 'runner.json'))
+    let runner
     if (deploymentOnly && process.env.RUNNER_VERSION) {
       assert.ok(images.api && !images.runner, 'Expected API service images without a Runner image')
-      assert.deepEqual(runner, await publishedRunner(process.env.RUNNER_VERSION), 'Runner release changed after preflight')
+      runner = await publishedRunner(process.env.RUNNER_VERSION)
     } else {
+      runner = await readJson(join(await origin('ghcr-runner'), 'runner.json'))
       assert.equal(runner.tag, undefined, 'Unexpected independent Runner release')
     }
     assert.match(runner.manifest, digestPattern)

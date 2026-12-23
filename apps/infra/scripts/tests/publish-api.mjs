@@ -30,12 +30,103 @@ const evaluate = (expression, context) => {
   return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate()
 }
 
+test('only approved release deployments can look up the production Runner', t => {
+  const { env } = fixture(t)
+  const lookups = [build, deploy].flatMap(workflow => Object.values(workflow.jobs).flatMap(job =>
+    (job.steps ?? []).filter(step => step.with?.script?.includes('productionRunnerTag')).map(step => ({ job, step }))))
+  for (const { job } of lookups) assert.ok(job === deploy.jobs.plan, 'Runner lookup outside the approved release deployment')
+  assert.equal(lookups.length, 1)
+  const [{ job, step }] = lookups
+  assert.equal(job.permissions['id-token'], 'write')
+  assert.ok(job.steps.indexOf(step) < job.steps.findIndex(s => s.id === 'release_env'))
+  const vars = { PROD_BACKOFFICE_ADMIN_API_URL: env.ADMIN_URL, BACKOFFICE_ADMIN_API_URL: 'https://stage.example.org/api/admin' }
+  for (const stage of ['dev', 'prod']) {
+    const inputs = { stage, use_production_runner: stage === 'dev', runner_version: stage === 'prod' ? env.RUNNER_VERSION : '' }
+    assert.equal(evaluate(job.environment, { inputs }).coerceString(), stage)
+    assert.equal(evaluate('!!(' + step.if + ')', { inputs }).coerceString(), 'true')
+    const url = evaluate(step.env.ADMIN_URL, { vars, inputs }).coerceString()
+    assert.equal(url, stage === 'dev' ? vars.PROD_BACKOFFICE_ADMIN_API_URL : vars.BACKOFFICE_ADMIN_API_URL)
+    const missing = stage === 'dev' ? { BACKOFFICE_ADMIN_API_URL: env.ADMIN_URL } : { PROD_BACKOFFICE_ADMIN_API_URL: env.ADMIN_URL }
+    assert.equal(evaluate(step.env.ADMIN_URL, { vars: missing, inputs }).coerceString(), '')
+    for (const ordinary of [{ stage }, { stage, use_production_runner: false, runner_version: '' }])
+      assert.equal(evaluate('!!(' + step.if + ')', { inputs: ordinary }).coerceString(), 'false')
+  }
+})
+
+test('the automatic Runner selection requires configured dev reviewers', t => {
+  const { shell, env, tool, ok } = fixture(t)
+  const guard = deploy.jobs.resolve.steps.find(s => s.name === 'Validate release caller and published commit')
+  const input = {
+    GITHUB_WORKFLOW_REF: env.GITHUB_REPOSITORY + '/.github/workflows/mbuild-release.yml@refs/heads/main',
+    GITHUB_REF: 'refs/heads/main', VERSION: env.TAG, RELEASE_SHA: env.SHA, RESOLVED: env.SHA,
+    STAGE: 'dev', COMPONENTS: 'api+runner', USE_PRODUCTION_RUNNER: 'true', RUNNER_VERSION: '', OVERRIDE: 'false',
+  }
+  tool('gh', `[[ "$*" == "api repos/$GITHUB_REPOSITORY/environments/dev" ]]
+    echo "$REVIEWERS"`)
+  assert.notEqual(shell(guard, { ...input, REVIEWERS: '{"protection_rules":[]}' }).status, 0, 'dev reviewers missing')
+  ok(shell(guard, { ...input, REVIEWERS: '{"protection_rules":[{"type":"required_reviewers","reviewers":[{}]}]}' }))
+})
+
+test('selecting the production Runner rejects unsupported dev stages before the lookup', t => {
+  const { shell } = fixture(t)
+  const { steps } = deploy.jobs.plan
+  const support = steps.find(s => s.name === 'Check component deployment support')
+  const inputs = { stage: 'dev', use_production_runner: true, components: 'api+runner', runner_version: '' }
+  const ctx = { inputs, steps: { config: { outputs: { kind: 'ecr' } } } }
+  assert.equal(evaluate(support.if, ctx).coerceString(), 'true', 'publish-api must check component support on AWS')
+  assert.match(shell(support, { COMPONENTS: inputs.components, STAGE: inputs.stage, KIND: 'ecr' }).stdout, /AWS\/SST/)
+  assert.ok(steps.indexOf(support) < steps.findIndex(s => s.with?.script?.includes('productionRunnerTag')))
+})
+
+test('the approved dev candidate supplies the deployment, E2E and production pins', () => {
+  const { plan } = deploy.jobs
+  const { steps } = plan
+  const buildCandidate = steps.findIndex(s => s.run?.includes('release-candidate.mjs deployment'))
+  const lookup = steps.findIndex(s => s.with?.script?.includes('productionRunnerTag'))
+  const upload = steps.findIndex(s => s.with?.name?.startsWith('deployment-candidate-'))
+  const verifyImages = steps.findIndex(s => s.id === 'release_images')
+  const download = steps.findIndex(s => s.with?.pattern === 'ghcr-*')
+  assert.ok(lookup >= 0 && download >= 0 && lookup < buildCandidate && download < buildCandidate &&
+    buildCandidate < upload && upload < verifyImages, 'dev must pin the approved Runner before checking and applying images')
+  const apply = steps.find(s => s.uses === './.github/actions/mdeploy')
+  const ghcr = steps.find(s => s.run?.includes('verify-runner.sh'))
+  for (const selected of [true, false]) {
+    const inputs = { stage: 'dev', use_production_runner: selected, release_sha: 'a'.repeat(40), release_images: '["api"]' }
+    const resolved = { sha: inputs.release_sha, version: 'v0.17.4' }
+    if (!selected) Object.assign(resolved, { candidate_id: '12', candidate_digest: 'full', registry_digests: 'full-pins' })
+    const ctx = { inputs, needs: { resolve: { outputs: resolved } }, steps: selected ? {
+      runner: { outputs: { tag: 'v0.17.3' } }, stage: { outputs: { digest: 'api', pins: 'api-pins' } },
+      upload: { outputs: { 'artifact-id': '34' } },
+    } : {} }
+    const value = expr => evaluate(expr, ctx).coerceString()
+    for (const index of [download, buildCandidate, upload])
+      assert.equal(value(steps[index].if), String(selected))
+    if (selected) {
+      const stage = steps[buildCandidate].env
+      assert.equal(value(stage.RUNNER_VERSION), 'v0.17.3')
+      assert.equal(value(stage.SHA), inputs.release_sha)
+      assert.equal(value(stage.TAG), resolved.version)
+      assert.equal(value(stage.IMAGES), inputs.release_images)
+      assert.equal(value(ghcr.env.RUNNER_VERSION), 'v0.17.3')
+      assert.equal(value(ghcr.env.PINS), 'api-pins')
+    }
+    assert.equal(value(plan.outputs.candidate_id), selected ? '34' : '12')
+    assert.equal(value(plan.outputs.candidate_digest), selected ? 'api' : 'full')
+    for (const expr of [plan.outputs.registry_digests, steps[verifyImages].env.BOXLITE_RELEASE_DIGESTS, apply.with['registry-digests']])
+      assert.equal(value(expr), selected ? 'api-pins' : 'full-pins')
+    for (const expr of [apply.with['runner-version'], plan.outputs.runner_version, steps.find(s => s.id === 'plan').env.RUNNER_VERSION])
+      assert.equal(value(expr), selected ? 'v0.17.3' : '')
+  }
+  assert.equal(deploy.on.workflow_call.outputs.runner_version.value, '${{ jobs.plan.outputs.runner_version }}')
+})
+
 test('publish-api requires a tag and its only producers are service images', () => {
   const inputs = build.on.workflow_dispatch.inputs
   assert.equal(inputs.command.default, 'publish')
   assert.ok(inputs.command.options.includes('publish-api'))
   assert.equal(inputs['api-only'], undefined)
   assert.equal(deploy.on.workflow_dispatch.inputs.runner_version, undefined)
+  assert.equal(deploy.on.workflow_dispatch.inputs.use_production_runner, undefined)
   assert.equal(deploy.on.workflow_call.inputs.runner_version.type, 'string')
   assert.throws(() => selectRelease('publish-api', true, ''), /build-only/)
   assert.throws(() => selectRelease('publish-api', false, 'main'), /stable tag/)
@@ -62,8 +153,8 @@ test('publish-api requires a tag and its only producers are service images', () 
       if (active) enabled.push(id)
       const outputs = {}
       if (id === 'resolve') Object.assign(outputs, selection, { builds: JSON.stringify(selection.builds) })
-      if (id === 'api-preflight' && active) outputs.tag = runnerTag
       if (id === 'dev') Object.assign(outputs, {
+        runner_version: command === 'publish-api' ? runnerTag : '',
         deployment_attempt: '1', accepted_attempt: verdict === 'success' ? '1' : '',
         e2e_attempt: '1', e2e_result: verdict, failure_evidence_id: '42',
       })
@@ -72,12 +163,12 @@ test('publish-api requires a tag and its only producers are service images', () 
     return { enabled, needs }
   }
   const api = run('publish-api')
-  assert.deepEqual(api.enabled, ['resolve', 'api-preflight', 'publish', 'dev', 'verify', 'prod'])
-  assert.deepEqual(run('publish-api', '', 'success', '').enabled, ['resolve', 'api-preflight'])
-  for (const id of ['api-preflight', 'publish', 'dev', 'verify']) {
+  assert.deepEqual(api.enabled, ['resolve', 'publish', 'dev', 'verify', 'prod'])
+  assert.ok(!run('publish-api', '', 'success', '').enabled.includes('prod'))
+  for (const id of ['publish', 'dev', 'verify']) {
     const { enabled } = run('publish-api', id)
     assert.ok(!enabled.includes('prod'), id)
-    if (id === 'api-preflight') assert.ok(!enabled.includes('publish'))
+    if (id === 'publish') assert.ok(!enabled.includes('dev'))
   }
   const failed = run('publish-api', '', 'failure')
   assert.ok(!failed.enabled.includes('prod') && !failed.enabled.includes('request-e2e-override'))
@@ -89,8 +180,9 @@ test('publish-api requires a tag and its only producers are service images', () 
   for (const [context, scope, override, tag] of [[api, 'api', 'false', 'v1.2.3'], [full, 'api+runner', 'true', '']]) {
     assert.equal(evaluate(build.jobs.prod.with.components, context).coerceString(), scope)
     assert.equal(evaluate(build.jobs.dev.with.allow_e2e_override, context).coerceString(), override)
-    for (const stage of ['dev', 'prod'])
-      assert.equal(evaluate(build.jobs[stage].with.runner_version, context).coerceString(), tag)
+    assert.equal(evaluate(build.jobs.dev.with.use_production_runner, context).coerceString(), String(!!tag))
+    assert.equal(build.jobs.dev.with.runner_version, undefined)
+    assert.equal(evaluate(build.jobs.prod.with.runner_version, context).coerceString(), tag)
   }
 })
 
@@ -100,8 +192,7 @@ test('publish-api binds deployment, cloud E2E and acceptance while allowing a la
   const decide = (deployment, tested, accepted, mode = 'api') => {
     const context = { github: { ref: 'refs/heads/main', run_attempt: '3' }, needs: {
       resolve: { outputs: { mode } }, verify: { result: 'success' },
-      'api-preflight': { result: 'success', outputs: { tag: 'v0.17.3' } },
-      dev: { result: 'success', outputs: { deployment_attempt: deployment, e2e_attempt: tested,
+      dev: { result: 'success', outputs: { runner_version: 'v0.17.3', deployment_attempt: deployment, e2e_attempt: tested,
         accepted_attempt: accepted, e2e_result: 'success' } },
     } }
     const env = Object.fromEntries(Object.entries(verify.env).map(([key, expr]) =>
@@ -213,16 +304,21 @@ test('release-only inputs reject manual or commit callers and never invoke eithe
   }
   const plan = deploy.jobs.plan.steps.find(step => step.id === 'plan')
   for (const [stage, components] of [['dev', 'api+runner'], ['prod', 'api']]) {
-    const input = { ...base, STAGE: stage, COMPONENTS: components }
+    const input = { ...base, STAGE: stage, COMPONENTS: components,
+      USE_PRODUCTION_RUNNER: String(stage === 'dev'), RUNNER_VERSION: stage === 'dev' ? '' : env.RUNNER_VERSION }
     ok(shell(guard, input))
-    ok(shell(plan, { ...input, LINE: 'release', IMAGE_TAG: env.TAG + '-' + env.SHA }))
+    ok(shell(plan, { ...input, RUNNER_VERSION: env.RUNNER_VERSION, LINE: 'release', IMAGE_TAG: env.TAG + '-' + env.SHA }))
     assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'api=release-import\nrunner=skip\n')
   }
   for (const changes of [
-    { VERSION: '' }, { RELEASE_SHA: env.RUNNER_SHA }, { RUNNER_VERSION: env.RUNNER_SHA }, { RUNNER_VERSION: 'v1.02.3' },
-    { RUNNER_VERSION: 'v0.17.3-beta' }, { STAGE: 'prod' }, { COMPONENTS: 'api' }, { OVERRIDE: 'true' },
+    { VERSION: '' }, { RELEASE_SHA: env.RUNNER_SHA }, { RUNNER_VERSION: env.RUNNER_VERSION },
+    { STAGE: 'prod' }, { COMPONENTS: 'api' }, { OVERRIDE: 'true' },
     { GITHUB_REF: 'refs/heads/test' }, { GITHUB_WORKFLOW_REF: base.GITHUB_WORKFLOW_REF.replace('mbuild-release', 'mdeploy-all') },
-  ]) assert.notEqual(shell(guard, { ...base, ...changes }).status, 0, JSON.stringify(changes))
+  ]) assert.notEqual(shell(guard, { ...base, USE_PRODUCTION_RUNNER: 'true', RUNNER_VERSION: '', ...changes }).status, 0, JSON.stringify(changes))
+  for (const changes of [
+    { RUNNER_VERSION: env.RUNNER_SHA }, { RUNNER_VERSION: 'v1.02.3' }, { RUNNER_VERSION: 'v0.17.3-beta' },
+    { COMPONENTS: 'api+runner' }, { STAGE: 'dev', COMPONENTS: 'api+runner' }, { OVERRIDE: 'true' },
+  ]) assert.notEqual(shell(guard, { ...base, STAGE: 'prod', COMPONENTS: 'api', ...changes }).status, 0, JSON.stringify(changes))
 })
 
 test('published Runner selection binds old clients to a new API without rebuilding or accepting other bytes', t => {
@@ -262,48 +358,53 @@ test('published Runner selection binds old clients to a new API without rebuildi
     'run download 42 '*) mkdir -p "\${@: -1}"; cp acceptance.json "\${@: -1}/" ;;
     *) echo "Unexpected gh call $*" >&2; exit 2 ;;
   esac`)
-  const preflight = build.jobs['api-preflight'].steps.find(step => step.id === 'runner')
-  assert.match(ok(script(preflight)), /tag=v0\.17\.3/)
-  const selected = read('runner.json')
-  assert.deepEqual(selected.clients, Object.fromEntries(clients.map(key => [key, digest(key)])))
-  assert.match(script(preflight, { RUNNER_SHA: env.SHA }).stderr, /tag moved/)
-  for (const flag of ['draft', 'prerelease']) {
-    write('release', { id: 8, tag_name: record.tag, draft: false, prerelease: false, [flag]: true })
-    assert.match(script(preflight).stderr, /published stable/)
-  }
-  write('release', { id: 8, tag_name: record.tag, draft: false, prerelease: false })
-  for (const missing of assets) {
-    write('assets', [assets.filter(asset => asset !== missing)])
-    assert.match(script(preflight).stderr, /Missing or incomplete/, missing.name)
-  }
-  for (const invalid of [{ size: 0 }, { size: '1' }, { state: 'new' }, { digest: [assets[0].digest] }]) {
-    write('assets', [[{ ...assets[0], ...invalid }, ...assets.slice(1)]])
-    assert.match(script(preflight).stderr, /Missing or incomplete/)
-  }
-  write('assets', [[{ ...assets[0], digest: digest('other') }, ...assets.slice(1)]])
-  assert.match(script(preflight).stderr, /digest mismatch/)
-  write('assets', [assets])
-
   const index = []
-  for (const name of ['api', 'proxy', 'runner']) {
+  for (const name of ['api', 'proxy']) {
     const group = 'ghcr-' + name
     mkdirSync(join(cwd, 'staged', group), { recursive: true })
     index.push({ name: group, id: index.length + 1, expired: false })
     write('staged/' + group + '/producer.json', { sha: env.SHA, run: 42, attempt: 1 })
-    if (name !== 'runner') write('staged/' + group + '/image.json', [{ artifact: name, digest: digest(name) }])
+    write('staged/' + group + '/image.json', [{ artifact: name, digest: digest(name) }])
   }
   write('index', [{ artifacts: index }])
-  write('staged/ghcr-runner/runner.json', { ...selected, archive: digest('replaced') })
-  assert.match(candidate('deployment', { RELEASE_ASSET_DIR: 'other' }).stderr, /changed after preflight/)
-  write('staged/ghcr-runner/runner.json', selected)
-  const fingerprint = ok(candidate('deployment'))
+  const approval = deploy.jobs.plan.steps.find(step => step.with?.script?.includes('productionRunnerTag'))
+  const dev = { STAGE: 'dev', RUNNER_VERSION: '', PINS: '' }
+  assert.match(script(approval, { ...dev, ADMIN_URL: '' }).stderr, /HTTPS/, 'missing dev environment configuration')
+  assert.match(ok(script(approval, { ...dev, LIVE_VERSION: '0.17.4' })), /tag=v0\.17\.4/)
+  const version = ok(script(approval, dev)).split('=')[1]
+  assert.equal(version, record.tag)
+  const fingerprint = ok(candidate('deployment', { RUNNER_VERSION: version }))
   const deployed = read('candidate/release-candidate.json')
+  const selected = deployed.runner
+  assert.deepEqual(selected, { ...pins, tag: version, sha: env.RUNNER_SHA,
+    clients: Object.fromEntries(clients.map(key => [key, digest(key)])) })
+  const preflight = (extra = {}) => candidate('deployment', {
+    RUNNER_VERSION: version, RELEASE_ASSET_DIR: join(mkdtempSync(join(cwd, 'check-')), 'candidate'), ...extra,
+  })
+  assert.match(preflight({ RUNNER_SHA: env.SHA }).stderr, /tag moved/)
+  for (const flag of ['draft', 'prerelease']) {
+    write('release', { id: 8, tag_name: record.tag, draft: false, prerelease: false, [flag]: true })
+    assert.match(preflight().stderr, /published stable/)
+  }
+  write('release', { id: 8, tag_name: record.tag, draft: false, prerelease: false })
+  for (const missing of assets) {
+    write('assets', [assets.filter(asset => asset !== missing)])
+    assert.match(preflight().stderr, /Missing or incomplete/, missing.name)
+  }
+  for (const invalid of [{ size: 0 }, { size: '1' }, { state: 'new' }, { digest: [assets[0].digest] }]) {
+    write('assets', [[{ ...assets[0], ...invalid }, ...assets.slice(1)]])
+    assert.match(preflight().stderr, /Missing or incomplete/)
+  }
+  write('assets', [[{ ...assets[0], digest: digest('other') }, ...assets.slice(1)]])
+  assert.match(preflight().stderr, /digest mismatch/)
+  write('assets', [assets])
   const registry = { tag: env.TAG, sha: env.SHA, runner: selected, images: { api: digest('api'), proxy: digest('proxy') } }
   for (const key of Object.keys(registry)) assert.deepEqual(deployed[key], registry[key])
   const PINS = JSON.stringify(registry)
-  const approval = deploy.jobs.plan.steps.find(step => step.name === 'Recheck the selected Runner after approval')
   ok(script(approval, { STAGE: 'prod', PINS }))
   assert.match(script(approval, { STAGE: 'prod', PINS, LIVE_VERSION: '0.17.4' }).stderr, /changed since dev/)
+  const replaced = { ...registry, runner: { ...selected, archive: digest('replaced') } }
+  assert.notEqual(script(approval, { STAGE: 'prod', PINS: JSON.stringify(replaced) }).status, 0)
 
   const clientsStep = e2e.steps.find(step => step.id === 'clients')
   assert.notEqual(shell(clientsStep, { DEPLOYMENT_ATTEMPT: '1' }).status, 0, 'E2E-only retry against shared dev')
@@ -345,7 +446,8 @@ test('the API image keeps its tag while the deployment script and OS Config chec
   const { env, shell, ok } = fixture(t)
   const address = action.runs.steps.find(step => step.name === 'Address what this deploy installs')
   const caller = deploy.jobs.plan.steps.find(step => step.uses === './.github/actions/mdeploy')
-  const version = evaluate(caller.with['runner-version'], { inputs: { runner_version: env.RUNNER_VERSION } }).coerceString()
+  const version = evaluate(caller.with['runner-version'], { inputs: { runner_version: '' },
+    steps: { runner: { outputs: { tag: env.RUNNER_VERSION } } } }).coerceString()
   const inputs = { version: env.TAG, 'runner-version': version }
   const runner = { tag: env.RUNNER_VERSION, sha: env.RUNNER_SHA, manifest: digest('manifest'), archive: digest('archive') }
   const manifest = { tag: env.TAG, sha: env.SHA, runner }
