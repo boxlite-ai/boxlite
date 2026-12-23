@@ -14,12 +14,10 @@ url.workspace = true
 [dev-dependencies]
 boxlite-rest.workspace = true
 cp-api.workspace = true
-cp-audit.workspace = true
 cp-common.workspace = true
 cp-contracts.workspace = true
 cp-database.workspace = true
 cp-http.workspace = true
-cp-pubsub.workspace = true
 cp-rpc.workspace = true
 cp-runner.workspace = true
 cp-valkey.workspace = true

@@ -76,7 +76,6 @@ def read_endpoints(path):
         "CP_DATABASE_URL": r"postgres://cp:[a-f0-9]{32}@127[.]0[.]0[.]1:[0-9]+/cp",
         "CP_VALKEY_URL": r"redis://127[.]0[.]0[.]1:[0-9]+",
         "CP_REDIS_URL": r"redis://127[.]0[.]0[.]1:[0-9]+",
-        "PUBSUB_EMULATOR_HOST": r"127[.]0[.]0[.]1:[0-9]+",
         "CP_OTLP_URL": r"http://127[.]0[.]0[.]1:[0-9]+",
         "CP_OTLP_SINK_PORT": r"[0-9]+",
     }
@@ -189,10 +188,6 @@ class Project:
             endpoints["CP_OTLP_CLICKHOUSE_URL"] = f"http://{LOOPBACK}:{collector}"
             endpoints.update(CP_CLICKHOUSE_URL=url, CP_CLICKHOUSE_USER="cp_test",
                              CP_CLICKHOUSE_PASSWORD=password)
-        if "pubsub" in components:
-            host = f"{LOOPBACK}:{self.port('pubsub', 8085)}"
-            await_ready("pubsub", lambda: check_http(f"http://{host}/v1/projects/cp-local/topics"))
-            endpoints["PUBSUB_EMULATOR_HOST"] = host
         if "collector" in components:
             port = self.port("collector", 4318)
             await_ready("collector", lambda: socket.create_connection((LOOPBACK, port), 2).close() is None)
@@ -218,10 +213,10 @@ class Project:
             raise RuntimeError("Active project lacks dependencies for this group")
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("GOOGLE_", "CLOUDSDK_", "GCP_", "PG", "CP_", "OTEL_"))
-               and key not in {"DATABASE_URL", "REDIS_URL", "PUBSUB_EMULATOR_HOST", "MAKEFLAGS", "MAKEOVERRIDES"}}
+               and key not in {"DATABASE_URL", "REDIS_URL", "MAKEFLAGS", "MAKEOVERRIDES"}}
         endpoints = read_endpoints(self.settings)
         required = {"db": "CP_DATABASE_URL", "valkey": "CP_VALKEY_URL", "redis": "CP_REDIS_URL",
-                    "pubsub": "PUBSUB_EMULATOR_HOST", "collector": "CP_OTLP_URL",
+                    "collector": "CP_OTLP_URL",
                     "clickhouse": "CP_CLICKHOUSE_URL"}
         if any(required[c] not in endpoints for c in groups):
             raise RuntimeError("Incomplete local endpoint settings")
@@ -267,8 +262,6 @@ class Project:
             for test in ("admission", "alignment", "commerce"):
                 integration_test("api", test, {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
             integration_test("integration-tests", "sdk_runner_flow", {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
-        if "pubsub" in groups:
-            integration_test("pubsub", "emulator")
         if GROUP in ("all", "runner"):
             integration_test("runner", "clients")
         for example in ("runner", "autoscaler", "telemetry", "api"):

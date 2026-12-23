@@ -52,11 +52,11 @@ make cp-local-up CP_GROUP=runner && make cp-integration CP_GROUP=runner
 make cp-local-down CP_GROUP=runner
 ```
 
-The harness supplies the isolated Envoy endpoint and Pub/Sub emulator to
+The harness supplies the isolated Envoy endpoint to
 `tests/clients.rs`. The test starts a simulated Box through tarpc and SQLite,
 writes and reads the Runner snapshot and auto-stop deadline, and verifies
 that the API's ledger was untouched. It also round-trips an artifact through
-a local GCS protocol server and records a usage event before acknowledging it.
+a local GCS protocol server. The compatibility field `pending_exec_events` stays zero.
 The test needs no cloud credentials.
 
 Run `make cp-telemetry` to verify per-item trace propagation. The Runner

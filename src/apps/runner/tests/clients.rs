@@ -1,27 +1,23 @@
 //! Run with `make cp-local-check CP_GROUP=runner`. The harness supplies loopback
-//! CP_VALKEY_URL (Envoy) and PUBSUB_EMULATOR_HOST. To repeat on a running stack,
+//! CP_VALKEY_URL (Envoy). To repeat on a running stack,
 //! use `make cp-integration CP_GROUP=runner`, then `make cp-local-down`.
 //!
-//! One SQLite-backed startup produces a snapshot, an idle deadline, a simulated
-//! runtime artifact and a usage observation. The API and physical sample are
-//! synthetic. Only the snapshot and the local auto-stop index are writable here.
-//! A separate consumer durably records the event before acknowledging delivery.
-//! Neither cloud service is contacted. The GCS JSON server is local to this test.
+//! One SQLite-backed startup produces a snapshot, an idle deadline and a simulated
+//! runtime artifact. The API and physical sample are synthetic.
+//! Only the snapshot and the local auto-stop index are writable here.
+//! The GCS JSON server is local to this test.
 
 #[path = "../../crates/clients/http/tests/support/mod.rs"]
 mod support;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cp_common::telemetry::Stage;
 use cp_contracts::{
-    events::{BusinessEvent, Fact},
     redis::{Fields, HashRecord, Key},
     rpc::{Item, ReservationRef, RunnerResult},
     runner::RunnerSnapshot,
     samples::{self, ORG, State},
 };
 use cp_http::Client as Http;
-use cp_pubsub::{Batch, Client as PubSub, Message};
 use cp_rpc::Pool;
 use cp_runner::{
     Runner, Settings,
@@ -31,8 +27,7 @@ use cp_valkey::{Effect, Valkey};
 use prost::Message as _;
 use redis::{cmd, from_redis_value};
 use reqwest::Method;
-use std::{env, io::Cursor, net::SocketAddr, path::Path, sync::Mutex, time::Duration};
-use tokio::{io::AsyncWriteExt, time::timeout};
+use std::{env, io::Cursor, net::SocketAddr, sync::Mutex};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -140,69 +135,10 @@ async fn artifact(result: &RunnerResult) -> Result<()> {
     Ok(())
 }
 
-async fn send_usage(host: SocketAddr, event: &BusinessEvent, consumer_path: &Path) -> Result<()> {
-    let http = Http::local(&format!("http://{host}"), Default::default())?;
-    let project = "cp-local";
-    let topic = format!("usage-{}", event.event_id);
-    let subscription = format!("consumer-{}", event.event_id);
-    let topic_path = ["v1", "projects", project, "topics", &topic];
-    let sub_path = ["v1", "projects", project, "subscriptions", &subscription];
-    let sub = serde_json::json!({"topic":format!("projects/{project}/topics/{topic}")});
-    for (path, body) in [
-        (&topic_path, "{}".to_string()),
-        (&sub_path, sub.to_string()),
-    ] {
-        let _: serde_json::Value = http
-            .send(
-                Method::PUT,
-                path,
-                &[],
-                Some((body.into(), "application/json")),
-                Stage::Http,
-            )
-            .await?
-            .json()
-            .await?;
-    }
-    let client = PubSub::new(http.clone(), project, Batch::default())?;
-    let message = Message {
-        event_id: event.event_id.clone(),
-        data: serde_json::to_vec(event)?,
-    };
-    let receipt = client
-        .publish(&topic, &[message])
-        .await
-        .pop()
-        .ok_or("missing publication")??;
-    assert!(!receipt.is_empty());
-    let delivery = timeout(Duration::from_secs(20), async {
-        loop {
-            if let Some(item) = client.pull(&subscription).await?.pop() {
-                return Ok::<_, cp_common::error::Error>(item);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-    assert_eq!(delivery.message.event_id, event.event_id);
-    assert_eq!(BusinessEvent::decode(&delivery.message.data)?, *event);
-    let mut file = tokio::fs::File::create_new(consumer_path).await?;
-    file.write_all(&delivery.message.data).await?;
-    file.sync_all().await?;
-    client.ack(delivery).await?;
-    for path in [&sub_path, &topic_path] {
-        http.send(Method::DELETE, path, &[], None, Stage::Http)
-            .await?;
-    }
-    client.close().await?;
-    Ok(())
-}
-
 #[tokio::test]
-#[ignore = "requires isolated Envoy + Valkey Cluster and official Pub/Sub emulator"]
+#[ignore = "requires isolated Envoy + Valkey Cluster"]
 async fn runner_clients_preserve_independent_confirmations() -> Result<()> {
     let envoy = loopback("CP_VALKEY_URL", "redis://")?;
-    let broker = loopback("PUBSUB_EMULATOR_HOST", "")?;
     let home = tempfile::tempdir()?;
     let id = Uuid::new_v4().to_string();
     let runner = Runner::open(
@@ -229,7 +165,7 @@ async fn runner_clients_preserve_independent_confirmations() -> Result<()> {
     sample.event_seq = progress.event_seq;
     sample.acked_seq = progress.acked_seq;
     sample.sampled_through = progress.event_seq;
-    sample.pending_exec_events = 1;
+    assert_eq!(sample.pending_exec_events, 0);
 
     let cache = Valkey::connect(&format!("redis://{envoy}"), &Default::default()).await?;
     let publisher = Heartbeat::new("local", &id, sample.host_epoch)?;
@@ -253,25 +189,9 @@ async fn runner_clients_preserve_independent_confirmations() -> Result<()> {
     assert!(from_redis_value::<u64>(&replies[0])? > 0);
     assert!(publisher.flush(&cache, &sample).await?);
     artifact(&started).await?;
-    let usage = BusinessEvent {
-        version: 1,
-        event_id: Uuid::new_v4().to_string(),
-        org_id: started.org_id,
-        operation_id: started.operation_id,
-        occurred_at_ms: now,
-        fact: Fact::Usage {
-            instance_id: started.instance_id.ok_or("missing instance")?,
-            run_epoch,
-            resources: sample.usage,
-            duration_ms: 1,
-        },
-    };
-    send_usage(broker, &usage, &home.path().join("consumed.json")).await?;
-    // Pub/Sub success advances only the heartbeat. It cannot acknowledge the
-    // SQLite capacity event, extend a physical sample or create the API ledger.
+    // Artifact transfer cannot acknowledge SQLite capacity events.
     assert_eq!(runner.progress().await?.acked_seq, 0);
     let old = sample.clone();
-    sample.pending_exec_events = 0;
     sample.heartbeat_seq += 1;
     sample.heartbeat_at_ms += 1;
     sample.heartbeat_valid_until_ms += 1;

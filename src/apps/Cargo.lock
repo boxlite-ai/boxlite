@@ -688,7 +688,6 @@ dependencies = [
  "cp-contracts",
  "cp-database",
  "cp-http",
- "cp-pubsub",
  "cp-rpc",
  "cp-valkey",
  "futures",
@@ -702,33 +701,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
  "tower 0.5.3",
  "tracing",
  "url",
- "uuid",
-]
-
-[[package]]
-name = "cp-audit"
-version = "0.17.3"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "chrono",
- "cp-common",
- "cp-contracts",
- "cp-http",
- "cp-pubsub",
- "http-body-util",
- "hyper",
- "hyper-util",
- "reqwest",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
  "uuid",
 ]
 
@@ -760,13 +739,11 @@ dependencies = [
  "bytes",
  "clickhouse",
  "cp-api",
- "cp-audit",
  "cp-commerce",
  "cp-common",
  "cp-contracts",
  "cp-database",
  "cp-http",
- "cp-pubsub",
  "cp-rpc",
  "cp-runner",
  "cp-storage",
@@ -871,12 +848,10 @@ dependencies = [
  "chrono",
  "clickhouse",
  "cp-api",
- "cp-audit",
  "cp-common",
  "cp-contracts",
  "cp-database",
  "cp-http",
- "cp-pubsub",
  "cp-rpc",
  "cp-runner",
  "cp-valkey",
@@ -891,24 +866,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
- "uuid",
-]
-
-[[package]]
-name = "cp-pubsub"
-version = "0.17.3"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "cp-common",
- "cp-http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
  "uuid",
 ]
 
@@ -933,7 +890,6 @@ dependencies = [
  "cp-common",
  "cp-contracts",
  "cp-http",
- "cp-pubsub",
  "cp-rpc",
  "cp-storage",
  "cp-valkey",

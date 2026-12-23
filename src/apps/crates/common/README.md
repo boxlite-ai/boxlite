@@ -55,7 +55,7 @@ recover independently. Call `exporter.shutdown(timeout).await` after draining.
 
 The only metric label is `outcome`. Each resource has a bounded `service.name`.
 All measurements are gauges. Operation IDs, command text, tokens and arbitrary
-tenant input are excluded. Keep audit, billing and usage messages on Pub/Sub.
+tenant input are excluded. The API writes audit JSON to stdout. Commerce receives usage separately.
 
 | Metric | Unit | Collection site |
 | --- | --- | --- |
@@ -68,7 +68,6 @@ tenant input are excluded. Keep audit, billing and usage messages on Pub/Sub.
 | cp.start.duration | ms | Runtime startup |
 | cp.commit.duration | ms | Lifecycle transaction |
 | cp.replay.duration | ms | Original-result retrieval |
-| cp.publish.duration, cp.pull.duration | ms | Pub/Sub publish, consume and settlement |
 | cp.upload.duration, cp.download.duration | ms | Storage HTTP requests |
 | cp.message.backlog | messages | Pending outbox records |
 | cp.cpu.used, cp.memory.used, cp.disk.used | millicores, MiB, bytes | Valid host samples |

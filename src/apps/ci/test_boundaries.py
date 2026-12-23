@@ -10,8 +10,8 @@ class Boundaries(unittest.TestCase):
                          {"cp-rpc", "redis"})
         self.assertEqual(violations("cp-common", {"cp-api", "cp-runner"}),
                          {"cp-api", "cp-runner"})
-        self.assertEqual(violations("cp-autoscaler", {"cp-storage", "cp-pubsub"}),
-                         {"cp-storage", "cp-pubsub"})
+        self.assertEqual(violations("cp-autoscaler", {"cp-storage"}),
+                         {"cp-storage"})
 
     def test_only_runner_can_link_runtime_in_production(self):
         self.assertEqual(violations("cp-api", {"cp-http", "boxlite"}), {"boxlite"})
@@ -28,7 +28,7 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(violations(client, {"cp-api", "cp-http", "cp-common"}), {"cp-api"})
 
     def test_clickhouse_is_only_for_test_and_benchmark_queries(self):
-        for package in ("cp-api", "cp-runner", "cp-audit", "cp-common", "cp-http"):
+        for package in ("cp-api", "cp-runner", "cp-common", "cp-http"):
             self.assertEqual(violations(package, {"clickhouse"}), {"clickhouse"})
 
     def test_allows_shared_library_composition(self):

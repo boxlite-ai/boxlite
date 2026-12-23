@@ -8,9 +8,6 @@
 //!
 //! * `cloud_roundtrip gcs cp-batch-<uuid-v4>` creates pool.bin once in a
 //!   globally named test bucket, then verifies metadata, CRC32C and bytes.
-//! * `cloud_roundtrip pubsub <project-id> cp-batch-<uuid-v4>` uses a topic and
-//!   an empty pull subscription with the same name. It publishes 12 records
-//!   and acknowledges only matching deliveries. Use no other consumers.
 //!
 //! Use fresh resources for each run. This program neither creates nor deletes
 //! infrastructure. Clean up the dedicated resources after the check. After an
@@ -18,10 +15,8 @@
 
 use cp_common::error::Kind;
 use cp_http::{Client as Http, Config, Credentials};
-use cp_pubsub::{Batch, Client as Broker, Message};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
     env,
     io::{self, BufRead, IsTerminal, Read},
     sync::{
@@ -33,16 +28,10 @@ use std::{
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str =
-    "cloud_roundtrip gcs cp-batch-<uuid-v4> | pubsub <project-id> cp-batch-<uuid-v4>";
+const USAGE: &str = "cloud_roundtrip gcs cp-batch-<uuid-v4>";
 const MAX_TOKEN: usize = 16 * 1024;
 
-enum Target<'a> {
-    Gcs(&'a str),
-    PubSub(&'a str, &'a str),
-}
-
-fn target<'a>(args: &'a [String], opt_in: Option<&str>) -> Result<Target<'a>> {
+fn target<'a>(args: &'a [String], opt_in: Option<&str>) -> Result<&'a str> {
     if opt_in != Some("1") {
         return Err("explicit CP_CLOUD_ROUNDTRIP=1 required".into());
     }
@@ -56,18 +45,7 @@ fn target<'a>(args: &'a [String], opt_in: Option<&str>) -> Result<Target<'a>> {
         return Err(USAGE.into());
     }
     match args {
-        [mode, _] if mode == "gcs" => Ok(Target::Gcs(name)),
-        [mode, project, _]
-            if mode == "pubsub"
-                && (6..=30).contains(&project.len())
-                && project.starts_with(|c: char| c.is_ascii_lowercase())
-                && !project.ends_with('-')
-                && project
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
-        {
-            Ok(Target::PubSub(project, name))
-        }
+        [mode, _] if mode == "gcs" => Ok(name),
         _ => Err(USAGE.into()),
     }
 }
@@ -195,84 +173,7 @@ async fn storage(http: Http, bucket: &str, samples: &mut Samples) -> Result<Valu
     Ok(json!({"mode":"gcs","bytes":bytes.len(),"crc_verified":true,"concurrency_rejection":true}))
 }
 
-async fn messaging(
-    http: Http,
-    project: &str,
-    name: &str,
-    calls: &AtomicUsize,
-    samples: &mut Samples,
-) -> Result<Value> {
-    let subscription: Value = http
-        .get(&["v1", "projects", project, "subscriptions", name])
-        .await?
-        .json()
-        .await?;
-    if subscription["topic"] != format!("projects/{project}/topics/{name}") {
-        return Err("subscription does not point to the dedicated topic".into());
-    }
-    let client = Broker::new(
-        http,
-        project,
-        Batch {
-            max_messages: 5,
-            max_bytes: 1_048_576,
-            max_wait: Duration::from_secs(1),
-        },
-    )?;
-    let run = Uuid::new_v4();
-    let messages: Vec<_> = (0..12)
-        .map(|i| Message {
-            event_id: format!("{run}-{i}"),
-            data: vec![i; 128],
-        })
-        .collect();
-    let mut pending: HashMap<_, _> = messages
-        .iter()
-        .map(|m| (m.event_id.as_str(), m.data.as_slice()))
-        .collect();
-    let before = calls.load(Ordering::Relaxed);
-    let receipts = client
-        .publish(name, &messages)
-        .await
-        .into_iter()
-        .collect::<std::result::Result<HashSet<_>, _>>()?;
-    let publishes = calls.load(Ordering::Relaxed) - before;
-    if receipts.len() != 12 || publishes != 3 {
-        return Err("expected three batches with twelve unique receipts".into());
-    }
-    samples.observe(tcp_tuple());
-    let mut pulls = Vec::new();
-    while !pending.is_empty() && pulls.len() < 16 {
-        let batch = client.pull(name).await?;
-        samples.observe(tcp_tuple());
-        pulls.push(batch.len());
-        for delivery in &batch {
-            if pending.remove(delivery.message.event_id.as_str())
-                != Some(delivery.message.data.as_slice())
-            {
-                return Err(
-                    "unexpected or duplicate delivery, leaving batch unacknowledged".into(),
-                );
-            }
-        }
-        for delivery in batch {
-            client.ack(delivery).await?;
-            samples.observe(tcp_tuple());
-        }
-    }
-    if !pending.is_empty() || !pulls.iter().any(|n| *n > 1) {
-        return Err("batch delivery not verified".into());
-    }
-    client.close().await?;
-    if !matches!(client.pull(name).await,Err(e) if e.kind()==Kind::Rejected) {
-        return Err("closed broker accepted work".into());
-    }
-    Ok(
-        json!({"mode":"pubsub","publishes":publishes,"receipts":receipts.len(),"pulls":pulls,"acknowledged":12}),
-    )
-}
-
-async fn probe(target: Target<'_>, token: String) -> Result<()> {
+async fn probe(bucket: &str, token: String) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let credentials: Credentials = Arc::new(move || {
@@ -285,20 +186,11 @@ async fn probe(target: Target<'_>, token: String) -> Result<()> {
         ..Default::default()
     };
     let mut samples = Samples::default();
-    let mut report = match target {
-        Target::Gcs(bucket) => {
-            let http = Http::authenticated("https://storage.googleapis.com", config, credentials)?;
-            let result = storage(http, bucket, &mut samples).await?;
-            if calls.load(Ordering::Relaxed) != 8 {
-                return Err("unexpected GCS request count".into());
-            }
-            result
-        }
-        Target::PubSub(project, name) => {
-            let http = Http::authenticated("https://pubsub.googleapis.com", config, credentials)?;
-            messaging(http, project, name, &calls, &mut samples).await?
-        }
-    };
+    let http = Http::authenticated("https://storage.googleapis.com", config, credentials)?;
+    let mut report = storage(http, bucket, &mut samples).await?;
+    if calls.load(Ordering::Relaxed) != 8 {
+        return Err("unexpected GCS request count".into());
+    }
     report["tcp_tuple"] = json!(samples.status());
     report["socket_samples"] = json!(samples.count);
     report["credential_calls"] = json!(calls.load(Ordering::Relaxed));
@@ -333,7 +225,7 @@ mod tests {
         let args = ["gcs".into(), name.clone()];
         assert!(target(&args, None).is_err());
         assert!(target(&args, Some("true")).is_err());
-        assert!(matches!(target(&args, Some("1")), Ok(Target::Gcs(_))));
+        assert_eq!(target(&args, Some("1")).unwrap(), name);
         for bad in [
             String::new(),
             name.to_uppercase(),
@@ -342,15 +234,6 @@ mod tests {
         ] {
             assert!(target(&["gcs".into(), bad], Some("1")).is_err());
         }
-    }
-
-    #[test]
-    fn pubsub_requires_an_explicit_project() {
-        let name = format!("cp-batch-{}", Uuid::new_v4());
-        let args = ["pubsub".into(), "test-project".into(), name.clone()];
-        assert!(matches!(target(&args, Some("1")), Ok(Target::PubSub(..))));
-        assert!(target(&["pubsub".into(), name.clone()], Some("1")).is_err());
-        assert!(target(&["pubsub".into(), "bad/path".into(), name], Some("1")).is_err());
     }
 
     #[test]

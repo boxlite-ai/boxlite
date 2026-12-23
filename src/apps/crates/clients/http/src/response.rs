@@ -92,7 +92,7 @@ impl Response {
     }
 
     pub async fn json<T: DeserializeOwned>(mut self) -> Result<T, Error> {
-        // Bound metadata and Pub/Sub envelopes. Bulk objects use chunk instead.
+        // Bound JSON responses. Bulk objects use chunk instead.
         const MAX_BYTES: usize = 16 * 1024 * 1024;
         let mut data = vec![];
         while let Some(part) = self.chunk().await? {

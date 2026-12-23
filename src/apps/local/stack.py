@@ -11,18 +11,16 @@ IMAGES = {
     "redis": "redis:8.2.1-alpine",
     "proxy": "envoyproxy/envoy:v1.35.3",
     "collector": "otel/opentelemetry-collector-contrib:0.132.2",
-    "pubsub": "gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:ddf9865dc8322104d50cf7b59988ca53c08c0953cee082d0536f35df51a90d38",
 }
 GROUPS = {
-    "all": {"db", "valkey", "redis", "collector", "pubsub", "clickhouse"},
-    "api": {"db", "valkey", "pubsub", "clickhouse"},
+    "all": {"db", "valkey", "redis", "collector", "clickhouse"},
+    "api": {"db", "valkey", "clickhouse"},
     "clickhouse": {"clickhouse"},
-    "runner": {"valkey", "pubsub"},
+    "runner": {"valkey"},
     "autoscaler": {"db", "valkey"},
     "telemetry": {"collector"},
     "database": {"db"},
     "valkey": {"valkey", "redis"},
-    "pubsub": {"pubsub"},
 }
 
 
@@ -69,14 +67,6 @@ def compose_spec(group, password, sink_port, seeds):
         services[f"{backend}-proxy"] = service(
             "proxy", 6379, entrypoint=["envoy"],
             command=["--concurrency", "2", "--config-yaml", config],
-        )
-    if "pubsub" in components:
-        services["pubsub"] = service(
-            "pubsub", 8085,
-            entrypoint=["gcloud", "beta", "emulators", "pubsub", "start"],
-            command=["--project=cp-local", "--host-port=0.0.0.0:8085", "--quiet"],
-            environment={"CLOUDSDK_CORE_DISABLE_USAGE_REPORTING": "true",
-                         "CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK": "true"},
         )
     if "collector" in components:
         collector_config = (HERE.parent / "crates/common/examples/collector.yaml").read_text()

@@ -96,7 +96,8 @@ async fn rust_rest_client_creates_executes_and_stops() -> TestResult {
 async fn admission_limits_auth_and_canonical_request_hash() -> TestResult {
     let backend = TestApi::default();
     let waiting = backend.waiting.clone();
-    let server = HttpServer::bind(
+    let log = tempfile::NamedTempFile::new()?;
+    let server = HttpServer::bind_with_audit(
         ([127, 0, 0, 1], 0).into(),
         Limits {
             requests: 1,
@@ -105,6 +106,7 @@ async fn admission_limits_auth_and_canonical_request_hash() -> TestResult {
             ..Default::default()
         },
         backend,
+        log.reopen()?,
     )
     .await?;
     let url = format!("http://{}/v1/boxes", server.addr());
@@ -156,6 +158,36 @@ async fn admission_limits_auth_and_canonical_request_hash() -> TestResult {
     assert_eq!(blocked.await??.status(), 504);
     assert_eq!(post().json(&json!({})).send().await?.status(), 201);
     server.shutdown().await?;
+    let raw = std::fs::read_to_string(log.path())?;
+    assert!(!raw.contains("alpine") && !raw.contains("ubuntu") && !raw.contains(key));
+    let rows = raw
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 8);
+    assert!(
+        rows.iter()
+            .any(|r| r["http_status"] == 401 && r["outcome"] == "denied")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["http_status"] == 429 && r["outcome"] == "rejected")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["http_status"] == 504 && r["outcome"] == "unknown")
+    );
+    let success: Vec<_> = rows
+        .iter()
+        .filter(|r| r["operation_id"] == response["operation"])
+        .collect();
+    assert_eq!(success.len(), 2);
+    assert_ne!(success[0]["event_id"], success[1]["event_id"]);
+    assert!(
+        success.iter().all(|r| r["http_status"] == 201
+            && r["org_id"] == "org"
+            && r["box_id"] == "K7mQ2xP9aB1c")
+    );
     Ok(())
 }
 

@@ -24,7 +24,7 @@ Use `make cp-test CRATE=cp-contracts` to select one package.
 
 ## Pick an entry point
 
-| Consumer | Standalone command | Observable result |
+| Component | Standalone command | Observable result |
 | --- | --- | --- |
 | [API](api/README.md) | `make cp-local-up CP_GROUP=api && make cp-api` | Rust REST create, exec and stop. A failed launch returns 503. Retry and replacement API checks keep one row per operation. |
 | [Runner](runner/README.md) | `make cp-runner` | One success, one failure, byte-exact replay after restart and four confirmed capacity events |
@@ -50,14 +50,12 @@ for a Runner. Keep lifecycle SQL and admission Lua in the API.
 | [PostgreSQL](crates/clients/database/src/lib.rs) | `Database::connect`, `begin`, `commit`, `close` and the [migration](migrations/0001_control_plane.sql) |
 | [Valkey](crates/clients/valkey/src/lib.rs) | `Valkey::connect` to Envoy, bounded pipelines, same-slot Lua and rotation |
 | [HTTP](crates/clients/http/README.md) | Shared reqwest client for outbound services |
-| [Pub/Sub](crates/clients/pubsub/README.md) | Explicit authentication, publish, pull and acknowledgement |
 | [Storage](crates/clients/storage/README.md) | Conditional GCS writes and verified streamed reads |
 | [Commerce](crates/clients/commerce/README.md) | Authenticated reads, period uploads and full snapshots. API owns cache and quota policy. |
 
 See the [check matrix](ci/README.md) and [benchmark instructions](bench/README.md).
 The integration suite covers the public boundaries. A production scheduler,
-inventory reconciliation, real identity checks, durable business event
-consumers and native VM qualification require separate work.
+inventory reconciliation, real identity checks, background usage reporting and native VM qualification require separate work.
 
 ## Source layout
 
@@ -71,7 +69,6 @@ single-file directories specified by the control-plane contracts and in
 | [Database](crates/clients/database/src/) | [Pool settings](crates/clients/database/src/config.rs), [pool lifecycle](crates/clients/database/src/pool.rs), [transactions](crates/clients/database/src/transaction.rs), [batch policy](crates/clients/database/src/batch.rs) |
 | [Valkey](crates/clients/valkey/src/) | `config.rs`, `pool.rs`, `command.rs`, `error.rs` |
 | [HTTP](crates/clients/http/src/) | `config.rs`, `client.rs`, `response.rs` |
-| [Pub/Sub](crates/clients/pubsub/src/) | `client.rs`, `publish.rs`, `subscription.rs` |
 | [Storage](crates/clients/storage/src/) | `client.rs`, `metadata.rs` |
 | [Commerce](crates/clients/commerce/src/) | `client.rs`, `plans.rs`, `billing.rs`, `usage.rs`, `referral.rs` |
 
@@ -83,12 +80,12 @@ single-file directories specified by the control-plane contracts and in
 | API and Runner | [Pool::connection and Server::bind](crates/rpc/README.md) | [Two versions in separate processes](ci/peers/README.md) |
 | API | [Commerce::new and shared cache](api/COMMERCE.md) | [Cached entitlements and quota versions](api/tests/commerce.rs) |
 | API | [Lifecycle writer](api/src/backend/lifecycle/writer.rs) | [Late acknowledgement and partial conflicts](api/tests/lifecycle_batch.rs) |
-| API and audit worker | [PendingAudit](api/AUDIT.md) and [Cloud Logging](consumers/audit/README.md) | [Broker redelivery after a failed log write](tests/tests/audit.rs) |
+| API | [Structured stdout audit](api/AUDIT.md) | [Request correlation, denial and timeout](api/tests/http.rs) |
 | Runner | [Heartbeat, storage and usage publication](runner/README.md) | [Real adapters on local endpoints](runner/tests/clients.rs) |
 | Telemetry producer | [Telemetry::init](crates/common/README.md) | [OTLP Collector to local ClickHouse](tests/tests/collector.rs) |
 | Integration tests | [Telemetry queries](tests/src/telemetry.rs) | [Read back a trace from an SDK creation](tests/tests/sdk_runner_flow.rs) |
 
-The nine libraries own shared protocols, transport and process primitives.
+The eight libraries own shared protocols, transport and process primitives.
 The service modules own credentials policy, business requests and lifecycle
-decisions. The audit worker is a separate consumer. Inject a credential
+decisions. Inject a credential
 provider when constructing clients and stop work before closing their pools.
