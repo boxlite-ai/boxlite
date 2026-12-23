@@ -124,6 +124,7 @@ help:
 	@echo "    make test:apps:infra-local  - Test local-stack startup without VMs"
 	@echo "    make test:apps:dashboard    - Run Dashboard tests (FILTER=<pattern>)"
 	@echo "    make test:apps:dashboard:auth0 - Check Auth0 Forms and sign-in flows in a local browser"
+	@echo "    make test:apps:dashboard:live - Check the live Console (DEVICE=mobile or desktop, default both)"
 	@echo "    make test:apps:dashboard:quality - Run browser, accessibility and Lighthouse checks"
 	@echo "    make test:apps:dashboard:production - Check production dashboard packaging and sign-in in Chromium"
 

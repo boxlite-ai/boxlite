@@ -27,6 +27,10 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Open **Quickstart** in the profile menu |
 
+Choose **Copy name** to copy a Box name without opening the Box.
+Each successful copy keeps the check mark visible for 1.3 seconds, even when you copy the same name again.
+Closing the view cancels its pending reset.
+
 Copy the URL to share your view with a teammate in the same organization.
 The link includes the search text, statuses, sort, page, page size and layout.
 It opens the overview without starting a shell.
@@ -74,6 +78,31 @@ Compare the [original inventory](review-assets/box-filters/before.png) with [car
 
 To check keyboard focus, tab to **Next Box** and wait for a refresh.
 Compare the [missing focus ring](review-assets/inspector-focus/before.png) with the [restored focus ring](review-assets/inspector-focus/after.png).
+
+## Production dashboard checks
+
+With Google Chrome installed, run the [live checks](../../.github/workflows/README.md#production-dashboard-checks) from the repository root.
+
+```sh
+make test:apps:dashboard:live
+make test:apps:dashboard:live DEVICE=mobile
+```
+
+The first command checks both mobile and desktop. The second isolates mobile. Each device replaces its directory under `target/dashboard-production/`.
+
+An anonymous browser opens `/dashboard/boxes` and follows the **Continue to BoxLite** prompt when present.
+It checks for an authorization request to `auth.boxlite.ai` and closes without entering credentials or saving the login journey.
+
+Three fresh Chrome sessions then open `https://app.boxlite.ai/ci/dashboard-shell`.
+This intentionally unmatched path loads the production bundle and configuration without redirecting to hosted sign-in.
+
+The server must serve the app successfully. The Console must render its **404** heading and **Go to Dashboard** button at that address.
+Each run must provide every metric for the requested device.
+
+Inspect the HTML and JSON reports for individual runs and `summary.json` for the medians and budget warnings.
+These checks cover public entry only. They cannot verify authenticated access to Boxes.
+
+The `landmark-one-main` warning points to the [page-not-found screen](src/pages/NotFound.tsx), which lacks a main landmark.
 
 ## Dashboard quality checks
 

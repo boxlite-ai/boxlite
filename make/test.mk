@@ -868,6 +868,10 @@ PHONY_TARGETS += test\:apps\:dashboard\:auth0 test\:apps\:dashboard\:quality tes
 test\:apps\:dashboard\:auth0: _ensure-apps-deps
 	@cd apps && node --import tsx --test dashboard/scripts/tests/auth0.test.mjs infra/auth0/tests/hosted-login.spec.ts
 
+PHONY_TARGETS += test\:apps\:dashboard\:live
+test\:apps\:dashboard\:live: _ensure-apps-deps
+	@cd apps && node dashboard/scripts/production.mjs
+
 test\:apps\:dashboard\:quality:
 	@$(MAKE) test:apps:dashboard:auth0
 	@cd apps && node --test dashboard/scripts/tests/lighthouse.test.mjs

@@ -359,11 +359,59 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
-function e2eExpression(value: string, context: Record<string, unknown>) {
+function workflowExpression(value: string, context: Record<string, unknown>) {
   const expression = value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
   const ast = new Parser(new Lexer(expression).lex().tokens, Object.keys(context), []).parse()
   return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
 }
+
+test('dashboard CI selects build inputs and keeps live checks separate from PRs', () => {
+  const steps = workflow('test.yml').jobs.dashboard.steps
+  assert.ok(!steps.some((step: any) => step.run?.includes('make test:apps:dashboard:live')))
+  for (const path of ['.github/workflows/dashboard-production.yml', 'make/test.mk', 'apps/libs/analytics-api-client/src/index.ts']) {
+    assert.ok(testSuites([path]).includes('dashboard'))
+    assert.ok(acceptsFiles('test.yml', 'push', [path]))
+  }
+  const live = workflow('dashboard-production.yml')
+  assert.deepEqual(Object.keys(live.on).sort(), ['schedule', 'workflow_call', 'workflow_dispatch'])
+  assert.deepEqual(live.permissions, { contents: 'read' })
+  const job = live.jobs.lighthouse
+  assert.equal(job['continue-on-error'], true)
+  assert.equal(job.strategy['fail-fast'], false)
+  assert.deepEqual(job.strategy.matrix.device, ['mobile', 'desktop'])
+  assert.ok(job.steps.some((step: any) => step.run === 'make test:apps:dashboard:live' && step.env.DEVICE === '${{ matrix.device }}'))
+})
+
+test('live dashboard runs only follow a successful tagged production API apply', () => {
+  const jobs = workflow('mdeploy-all.yml').jobs
+  const caller = jobs['dashboard-production']
+  assert.deepEqual(caller.needs, ['resolve', 'plan'])
+  assert.deepEqual(caller.permissions, { contents: 'read' })
+  assert.equal(caller.secrets, undefined)
+  assert.equal(caller.uses, './.github/workflows/dashboard-production.yml')
+  const main = { repository: 'boxlite-ai/boxlite', ref: 'refs/heads/main' }
+  const eligible = (inputs = {}, result = 'success', version = '1.0.0') =>
+    workflowExpression(caller.if, {
+      inputs: { stage: 'prod', apply: true, components: 'api+runner', ...inputs },
+      needs: { resolve: { outputs: { version } }, plan: { result } },
+    })
+  assert.equal(eligible(), 'true')
+  assert.equal(eligible({ components: 'api' }), 'true')
+  for (const inputs of [{ stage: 'dev' }, { stage: 'stage' }, { apply: false }, { components: 'runner' }]) {
+    assert.equal(eligible(inputs), 'false')
+  }
+  for (const result of ['failure', 'skipped', 'cancelled']) assert.equal(eligible({}, result), 'false')
+  assert.equal(eligible({}, 'success', ''), 'false')
+  const live = workflow('dashboard-production.yml').jobs.lighthouse
+  const branch = { ...main, ref: 'refs/heads/other' }
+  const inputs = { stage: 'prod' }
+  assert.equal(workflowExpression(jobs.resolve.if, { inputs, github: main }), 'true')
+  assert.equal(workflowExpression(jobs.resolve.if, { inputs, github: branch }), 'false')
+  assert.equal(workflowExpression(live.if, { github: main }), 'true')
+  for (const github of [{ ...main, repository: 'fork/boxlite' }, branch]) {
+    assert.equal(workflowExpression(live.if, { github }), 'false')
+  }
+})
 
 test('E2E local queues multiple runs without cancelling the active run', () => {
   const { concurrency } = workflow('e2e-local.yml')
@@ -374,7 +422,7 @@ test('E2E local queues multiple runs without cancelling the active run', () => {
 test('E2E local reserves the VM queue for eligible events', () => {
   const group = workflow('e2e-local.yml').concurrency.group
   const repository = 'owner/boxlite'
-  const queue = (event_name: string, event = {}) => e2eExpression(group, { github: { event_name, repository, event } })
+  const queue = (event_name: string, event = {}) => workflowExpression(group, { github: { event_name, repository, event } })
   const pr = (repo: string, labeled: boolean, added?: string) => queue('pull_request_target', {
     action: added ? 'labeled' : 'synchronize', label: { name: added },
     pull_request: { head: { repo: { full_name: repo } }, labels: labeled ? [{ name: 'e2e-local' }] : [] },
@@ -390,7 +438,7 @@ test('E2E local reserves the VM queue for eligible events', () => {
 
 test('E2E local requires a selected suite and a current PR revision before VM startup', () => {
   const jobs = workflow('e2e-local.yml').jobs
-  const start = (event_name: string, outputs: object) => e2eExpression(jobs['start-runner'].if, {
+  const start = (event_name: string, outputs: object) => workflowExpression(jobs['start-runner'].if, {
     github: { event_name }, needs: { 'should-run': { outputs: { run: 'true', ...outputs } } },
   })
   const revision = 'a'.repeat(40)
@@ -456,7 +504,7 @@ test('E2E local only starts for the still-approved PR revision', t => {
   assert.equal(tests['cache-mode'], 'read')
   const recheck = gate.steps.find((step: any) => step.id === 'recheck')
   assert.ok(gate.steps.indexOf(recheck) > gate.steps.findIndex((step: any) => step.id === 'paths'))
-  const shouldRecheck = (event_name: string, outcome: string) => e2eExpression(recheck.if, {
+  const shouldRecheck = (event_name: string, outcome: string) => workflowExpression(recheck.if, {
     github: { event_name }, steps: { paths: { outcome } },
   })
   assert.equal(shouldRecheck('pull_request_target', 'success'), 'true')
