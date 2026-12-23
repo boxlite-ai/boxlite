@@ -1069,6 +1069,8 @@ An empty, repeated or unsupported `lookup` returns `400`.
 
 Omitting the selector keeps ID-then-name resolution. The selector participates
 in request replay, so changing it requires a new idempotency key.
+With the same key and input, the server rechecks a malformed selector (`400`)
+or a missing strict target (`404`) rejected before dispatch.
 
 After accepting Start, the server checks readiness against the admitted ID.
 If that Box disappears, a different Box with a matching name cannot supply

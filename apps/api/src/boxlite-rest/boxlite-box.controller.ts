@@ -24,6 +24,7 @@ import {
   Logger,
   Req,
   BadRequestException,
+  NotFoundException,
   Optional,
   HttpException,
 } from '@nestjs/common'
@@ -571,8 +572,12 @@ export class BoxliteBoxController {
 
   private lifecycleTarget(boxId: string, organizationId: string, lookup: unknown) {
     if (lookup === undefined) return this.boxService.findOneByIdOrName(boxId, organizationId)
-    if (lookup !== 'id') throw new BadRequestException('lookup must be id when provided')
-    return this.boxService.findLifecycleBoxById(boxId, organizationId)
+    if (lookup !== 'id') throw noEffect(new BadRequestException('lookup must be id when provided'))
+    return this.boxService.findLifecycleBoxById(boxId, organizationId).catch((error: unknown) => {
+      // Only a lookup miss proves the lifecycle request has not reached dispatch.
+      if (error instanceof NotFoundException) throw noEffect(error)
+      throw error
+    })
   }
 
   @Delete(':boxId')
