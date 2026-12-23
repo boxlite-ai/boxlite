@@ -27,6 +27,10 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Open **Quickstart** in the profile menu |
 
+Choose **Copy name** to copy a Box name without opening the Box.
+Each successful copy keeps the check mark visible for 1.3 seconds, even when you copy the same name again.
+Closing the view cancels its pending reset.
+
 Copy the URL to share your view with a teammate in the same organization.
 The link includes the search text, statuses, sort, page, page size and layout.
 It opens the overview without starting a shell.
