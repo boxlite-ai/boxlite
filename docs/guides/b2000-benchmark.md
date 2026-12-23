@@ -40,9 +40,9 @@ not repeated here.
 
 ## The benchmark host
 
-The single runner is pinned to `n4d-standard-96` — 96 vCPU with 384 GiB, so the resident memory
-budget for 2000 boxes is measured against real headroom instead of the 192 GiB of the
-`n4d-highcpu` shape — via `B2000_MACHINE` in
+The single runner is pinned to `n4-highmem-96` — 96 vCPU with 768 GiB, so the resident memory
+budget for 2000 boxes clears the measured agent-runtime residency (~150–205 MiB per box, which
+overflows the 384 GiB of the `n4d-standard` shape) — via `B2000_MACHINE` in
 [`apps/infra/mdeploy/stack/providers/gcp/runner-zones.ts`](../../apps/infra/mdeploy/stack/providers/gcp/runner-zones.ts).
 GCE ignores `machineType` on an already-created runner, so a recorded runner with a different type
 stops the deploy instead of silently benchmarking stale hardware; the old host has to leave the
