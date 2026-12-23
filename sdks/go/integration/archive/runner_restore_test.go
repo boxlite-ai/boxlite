@@ -76,7 +76,7 @@ func TestCheckpointNativeRunnerOwnership(t *testing.T) {
 	}
 }
 
-func TestCheckpointNativeRunnerExportMounts(t *testing.T) {
+func TestCheckpointNativeRunnerMigrationSource(t *testing.T) {
 	ctx := t.Context()
 	rt, err := boxlite.NewRuntime(boxlite.WithHomeDir(t.TempDir()))
 	if err != nil {
@@ -89,7 +89,7 @@ func TestCheckpointNativeRunnerExportMounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bx.Close()
-	fields, err := bx.Mount().RunnerExportMounts(ctx)
+	fields, err := bx.RunnerMigrationSource(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestCheckpointNativeRunnerExportMounts(t *testing.T) {
 	if len(binds) != 1 || binds[0].Host != host || binds[0].Guest != "/opt/tools" || !binds[0].ReadOnly {
 		t.Fatalf("export changed the read-only bind: %+v", binds)
 	}
-	if len(fields) != 2 || string(fields["mounts"]) != "[]" {
+	if len(fields) != 3 || string(fields["mounts"]) != "[]" || string(fields["secretNames"]) != "[]" {
 		t.Fatalf("unexpected export fields: %v", fields)
 	}
 }

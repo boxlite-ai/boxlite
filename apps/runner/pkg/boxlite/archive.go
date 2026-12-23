@@ -67,7 +67,7 @@ func (c *Client) migrationRequiresAgents(ctx context.Context, native string) (bo
 }
 
 func (c *Client) exportedMigrationBinds(ctx context.Context, box *boxlite.Box) ([]migrationBind, error) {
-	options, err := box.Mount().RunnerExportMounts(ctx)
+	options, err := box.RunnerMigrationSource(ctx)
 	if err != nil {
 		return nil, err
 	}

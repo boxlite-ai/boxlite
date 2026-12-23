@@ -1,0 +1,31 @@
+//go:build boxlite_runner
+
+package boxlite
+
+/*
+#include "bridge.h"
+extern enum BoxliteErrorCode boxlite_internal_runner_migration_source(
+    CBoxHandle*, CBoxMountCb, void*, CBoxliteError*);
+extern enum BoxliteErrorCode boxlite_internal_runner_export(
+    CBoxHandle*, const char*, CBoxExportCb, void*, CBoxliteError*);
+*/
+import "C"
+import (
+	"context"
+	"encoding/json"
+	"unsafe"
+)
+
+// RunnerMigrationSource inspects bindings and the local restart pin without starting the Box.
+func (b *Box) RunnerMigrationSource(ctx context.Context) (map[string]json.RawMessage, error) {
+	return callMounts[map[string]json.RawMessage](ctx, b, func(box *C.CBoxHandle, data unsafe.Pointer, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_internal_runner_migration_source(box, C.cbMount(), data, cerr)
+	})
+}
+
+// RunnerExport excludes host bindings and secret material from the disk transfer.
+func (b *Box) RunnerExport(ctx context.Context, dest string) (string, error) {
+	return b.exportArchive(ctx, dest, func(box *C.CBoxHandle, path *C.char, data unsafe.Pointer, out *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_internal_runner_export(box, path, C.cbBoxExport(), data, out)
+	})
+}
