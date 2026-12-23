@@ -146,19 +146,30 @@ impl BoxStore {
 
     /// Load box state by ID.
     pub fn load_state(&self, box_id: &str) -> BoxliteResult<Option<BoxState>> {
+        let json = db_err!(self.state_json(&self.db.conn(), box_id))?;
+        Self::parse_state(json)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn try_load_state(&self, box_id: &str) -> BoxliteResult<BoxState> {
+        let json = self
+            .db
+            .try_operation(|conn| self.state_json(conn, box_id))?;
+        Self::parse_state(json)?.ok_or_else(|| BoxliteError::NotFound(box_id.to_owned()))
+    }
+
+    fn state_json(&self, conn: &Connection, box_id: &str) -> rusqlite::Result<Option<String>> {
         #[cfg(any(test, feature = "test-support"))]
         self.state_reads.fetch_add(1, Ordering::Relaxed);
-        let conn = self.db.conn();
+        conn.query_row(
+            "SELECT json FROM box_state WHERE id = ?1",
+            [box_id],
+            |row| row.get(0),
+        )
+        .optional()
+    }
 
-        let json: Option<String> = db_err!(
-            conn.query_row(
-                "SELECT json FROM box_state WHERE id = ?1",
-                params![box_id],
-                |row| row.get(0),
-            )
-            .optional()
-        )?;
-
+    fn parse_state(json: Option<String>) -> BoxliteResult<Option<BoxState>> {
         match json {
             Some(j) => {
                 let state: BoxState = serde_json::from_str(&j).map_err(|e| {
@@ -267,6 +278,7 @@ impl BoxStore {
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.memory_resize', json_extract(json, '$.memory_resize'), \
+                 '$.cpu_allocation', json_extract(json, '$.cpu_allocation'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
              WHERE id = ?4",
             params![state.status.as_str(), state.pid, json, box_id, mounts],
@@ -327,6 +339,26 @@ impl BoxStore {
             |row| row.get(0),
         ))?;
         Self::parse_memory_resize(body)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_cpu_resize(
+        &self,
+        box_id: &str,
+        pid: u32,
+        allocation: crate::runtime::cpu_count::CpuCount,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json,'$.cpu_allocation',?1)
+                 WHERE id=?2 AND pid=?3 AND status='running'",
+                params![allocation.cores(), box_id, pid],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState("CPU resize run changed".into()));
+        }
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -270,6 +270,31 @@ impl GuestInterface {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn cpu_resources(
+        &mut self,
+        id: &str,
+        online_count: u32,
+        quota_us: u64,
+    ) -> BoxliteResult<()> {
+        let response = self
+            .client
+            .cpu_resources(boxlite_shared::CpuResourcesRequest {
+                container_id: id.into(),
+                online_count,
+                quota_us,
+            })
+            .await
+            .map_err(|err| BoxliteError::Engine(format!("guest CPU resize failed: {err}")))?
+            .into_inner();
+        if !response.online.into_iter().eq(0..online_count) {
+            return Err(BoxliteError::Engine(
+                "guest did not confirm the requested CPUs".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Fill the container root disk after the kernel observes its new capacity.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) async fn resize_filesystem(&mut self, minimum_bytes: u64) -> BoxliteResult<()> {
@@ -458,6 +483,12 @@ mod tests {
             ) -> Result<Response<boxlite_shared::SyncClockResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn cpu_resources(
+                &self,
+                _: Request<boxlite_shared::CpuResourcesRequest>,
+            ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn set_online_cpus(
                 &self,
                 _: Request<boxlite_shared::SetOnlineCpusRequest>,
@@ -608,6 +639,12 @@ mod tests {
                 &self,
                 _: Request<boxlite_shared::SyncClockRequest>,
             ) -> Result<Response<boxlite_shared::SyncClockResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn cpu_resources(
+                &self,
+                _: Request<boxlite_shared::CpuResourcesRequest>,
+            ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn set_online_cpus(

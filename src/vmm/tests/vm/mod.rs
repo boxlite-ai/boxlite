@@ -2477,6 +2477,10 @@ mod vcpu_control {
             control.enqueue_vcpu_resize(2),
             Err(Error::VcpuResizeBusy)
         ));
+        assert!(matches!(
+            control.granted_vcpus(),
+            Err(Error::VcpuResizeBusy)
+        ));
         control.stop();
         release.send(()).unwrap();
         assert_eq!(
@@ -2485,6 +2489,7 @@ mod vcpu_control {
         );
         task.join().unwrap();
         assert!(entries.lock().unwrap().is_empty());
+        assert!(matches!(control.granted_vcpus(), Err(Error::VmNotRunning)));
     }
 
     #[test]
@@ -2514,7 +2519,9 @@ mod vcpu_control {
     #[test]
     fn grants_bind_the_lowest_first_and_revokes_park_the_highest_first() {
         let vm = Running::start(1, 3);
+        assert_eq!(vm.control.granted_vcpus().unwrap(), 1);
         assert_eq!(vm.control.set_online_vcpus(3).unwrap(), 3);
+        assert_eq!(vm.control.granted_vcpus().unwrap(), 3);
         vm.wait_entered(1);
         vm.wait_entered(2);
         let grants: Vec<_> = vm
@@ -2529,6 +2536,7 @@ mod vcpu_control {
 
         let before = parks(&vm.calls()).len();
         assert_eq!(vm.control.set_online_vcpus(2).unwrap(), 2);
+        assert_eq!(vm.control.granted_vcpus().unwrap(), 2);
         assert_eq!(vm.control.set_online_vcpus(1).unwrap(), 1);
         assert_eq!(parks(&vm.calls())[before..], [2, 1]);
         // A revoked vCPU can be granted again.
@@ -2586,6 +2594,10 @@ mod vcpu_control {
             let vm = Running::start_with(backend.with_cpu_pause(pause), boot, max);
             let answer = vm.request(target);
             entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                vm.control.granted_vcpus(),
+                Err(Error::VcpuResizeBusy)
+            ));
             vm.stop.stop();
             let result = answer.recv_timeout(Duration::from_secs(2));
             assert_eq!(vm.control.status(), crate::VmStatus::Stopping);

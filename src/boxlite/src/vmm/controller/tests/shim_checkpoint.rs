@@ -30,6 +30,7 @@ fn make_test_spec(
         nested_virtualization: false,
         cpus: Some(2),
         memory_mib: Some(512),
+        max_cpus: None,
         hotplug_mib: 0,
         kernel: None,
         fs_shares: Default::default(),
@@ -299,6 +300,8 @@ fn vm_contract_capabilities_describe_wired_operations() {
     assert_eq!(native.hot_mounts, supported && cfg!(feature = "native"));
     assert_eq!(native.dynamic_memory, supported);
     assert!(!krun.dynamic_memory);
+    assert_eq!(native.dynamic_vcpus, supported);
+    assert!(!krun.dynamic_vcpus);
     assert_eq!(
         native.checkpoint_export,
         supported && cfg!(feature = "native")
@@ -308,9 +311,6 @@ fn vm_contract_capabilities_describe_wired_operations() {
         supported && cfg!(feature = "native")
     );
     assert!(!krun.checkpoint_export && !krun.checkpoint_restore);
-    for caps in [native, krun] {
-        assert!(!caps.dynamic_vcpus);
-    }
     assert_eq!(
         VmHandle::engine_capabilities(VmmKind::Firecracker),
         EngineCapabilities::default()

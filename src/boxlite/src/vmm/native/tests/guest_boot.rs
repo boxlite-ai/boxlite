@@ -98,8 +98,8 @@ async fn a_rust_caller_resizes_vcpus_with_the_real_guest_agent() {
         format!("unix://{}", test_box.layout.socket_path().display()),
     ];
 
-    let mut config = build_config(&spec).unwrap();
-    config.max_vcpus = 4;
+    spec.max_cpus = Some(4);
+    let config = build_config(&spec).unwrap();
     let console = fs::File::create(test_box.layout.console_output_path()).unwrap();
     let mut vm = boxlite_vmm::Vm::new(config, Box::new(console)).unwrap();
     let control = vm.control();

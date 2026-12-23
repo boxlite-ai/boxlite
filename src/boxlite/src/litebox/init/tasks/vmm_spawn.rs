@@ -448,7 +448,9 @@ async fn build_config(
     if let Some(container_image_config) = container_image_config {
         warn_unpublished_exposed_ports(container_image_config, options);
     }
-    warn_cpus_beyond_guest_kernel(options);
+    if options.advanced.vmm.unwrap_or_default() != crate::vmm::VmmKind::Native {
+        warn_cpus_beyond_guest_kernel(options);
+    }
     let network_backend =
         build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
@@ -466,6 +468,7 @@ async fn build_config(
         nested_virtualization: options.advanced.nested_virtualization,
         // VM resources
         cpus: options.cpu_count()?.map(|cpu| cpu.vcpus()),
+        max_cpus: options.max_cpus,
         memory_mib: options.memory_mib,
         hotplug_mib: options.native_hotplug_mib(*engine_kind),
         kernel: prepared_kernel.clone(),

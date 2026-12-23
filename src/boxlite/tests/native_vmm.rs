@@ -144,6 +144,59 @@ async fn shell_output(bx: &LiteBox, script: &str) -> String {
     output
 }
 
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with KVM, VMM_KERNEL and a native runtime"]
+async fn online_cpu_resize_survives_restart() {
+    let home = PerTestBoxHome::new_in("/tmp");
+    let runtime = native_runtime(&home);
+    let mut options = common::alpine_opts();
+    options.cpus = Some(1.0);
+    options.max_cpus = Some(4);
+    options.detach = true;
+    options.advanced.security.jailer_enabled = false;
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new(std::env::var_os("VMM_KERNEL").unwrap()).with_format(KernelFormat::Elf),
+    );
+    options.advanced.vmm = Some(VmmKind::Native);
+    let bx = runtime.create(options, None).await.unwrap();
+    bx.start().await.unwrap();
+    let online = "cat /sys/devices/system/cpu/online";
+    assert_eq!(shell_output(&bx, online).await.trim(), "0");
+    // Make resize the first operation on a fresh handle to the running VM.
+    let id = bx.id().to_string();
+    drop(bx);
+    drop(runtime);
+    let runtime = native_runtime(&home);
+    let bx = runtime.get(&id).await.unwrap().unwrap();
+    for (cores, ids) in [(4.0, "0-3"), (2.0, "0-1")] {
+        let result = bx
+            .resize(ResizeOptions {
+                cpus: Some(cores),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.cpus.unwrap().cores(), cores);
+        assert_eq!(shell_output(&bx, online).await.trim(), ids);
+    }
+    bx.stop().await.unwrap();
+    drop(bx);
+    let restarted = runtime.get(&id).await.unwrap().unwrap();
+    restarted.start().await.unwrap();
+    assert_eq!(shell_output(&restarted, online).await.trim(), "0-1");
+    let result = restarted
+        .resize(ResizeOptions {
+            cpus: Some(4.0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.max_cpus, 4);
+    assert_eq!(shell_output(&restarted, online).await.trim(), "0-3");
+    restarted.stop().await.unwrap();
+}
+
 async fn root_capacity_kib(bx: &LiteBox) -> u64 {
     shell_output(bx, "df -Pk / | awk 'NR==2 {print $2}'")
         .await

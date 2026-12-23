@@ -159,6 +159,20 @@ impl VmControl for NativeControl {
         Ok(())
     }
 
+    fn vcpu_status(&self) -> VmmResult<crate::vmm::VcpuStatus> {
+        Ok(crate::vmm::VcpuStatus {
+            target: self.vm.granted_vcpus().map_err(map_vmm_error)?.into(),
+            online: None,
+        })
+    }
+
+    fn set_vcpu_count(&self, count: u32, _timeout: Duration) -> VmmResult<()> {
+        let count = u8::try_from(count)
+            .map_err(|_| BoxliteError::InvalidArgument("invalid vCPU target".into()))?;
+        self.vm.set_online_vcpus(count).map_err(map_vmm_error)?;
+        Ok(())
+    }
+
     fn resize_disk(&self, block_id: &str, bytes: u64, timeout: Duration) -> VmmResult<u64> {
         self.vm
             .resize_disk(block_id, bytes, timeout)
@@ -319,8 +333,7 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
     let vcpu_count = spec.cpus.unwrap_or(DEFAULT_CPUS);
     Ok(VmConfig {
         vcpu_count,
-        // The runtime does not resize native boxes yet, so every vCPU runs.
-        max_vcpus: vcpu_count,
+        max_vcpus: spec.max_cpus.unwrap_or(vcpu_count),
         nested_virtualization: spec.nested_virtualization,
         memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
         kernel: kernel.path.clone(),

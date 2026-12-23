@@ -124,6 +124,11 @@ impl<'de> Deserialize<'de> for ArchiveManifest {
                 raw.version
             )));
         }
+        if let Some(options) = &raw.box_options
+            && options.max_cpus.is_some()
+        {
+            options.validate_cpus().map_err(serde::de::Error::custom)?;
+        }
         Ok(Self {
             version: raw.version,
             box_name: raw.box_name,

@@ -125,6 +125,11 @@ two independent formats and version namespaces:
      | `6` | Fractional CPUs |
      | `7` | Managed/typed mounts |
 
+   - `box_options` stores the last committed `cpus` and the optional `max_cpus`
+     without changing the archive version. After a resize, the copy records the
+     original ceiling even if it was implicit. Older readers can ignore
+     `max_cpus` and lose that ceiling when they re-export the box.
+
    - Future disk-only versions (`>= 8`) use `"format": "disk"` and
      `"format_version": <n>` without top-level `"version"` or
      `"memory_checkpoint"`, so older importers fail closed due to the missing
