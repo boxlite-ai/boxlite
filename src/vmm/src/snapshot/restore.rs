@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use boxlite_hypervisor::{KvmVm, X86Vm};
+use boxlite_hypervisor::{KvmVm, X86CpuidEntry, X86Vm};
 use vm_memory::GuestAddress;
 
 use super::{
@@ -124,16 +124,32 @@ fn prepare_kvm(
     vcpus: &[VcpuRecord],
 ) -> Result<impl FnOnce() -> boxlite_hypervisor::Result<KvmVm> + use<>> {
     let prepared = KvmVm::prepare()?;
-    let supported_cpuid = prepared.supported_cpuid();
+    let available_slots = prepared.memory_slots_after(ranges.iter().map(|&(_, size)| size));
+    validate_kvm_restore_caps(
+        ranges,
+        hotplug,
+        vcpus,
+        prepared.supported_cpuid(),
+        available_slots,
+    )?;
+    Ok(move || KvmVm::from_prepared(prepared))
+}
+
+pub(super) fn validate_kvm_restore_caps(
+    ranges: &[(GuestAddress, usize)],
+    hotplug: Option<&HotplugSnapshot>,
+    vcpus: &[VcpuRecord],
+    supported_cpuid: &[X86CpuidEntry],
+    available_slots: usize,
+) -> Result<()> {
     let caps = X86MemoryCaps::from_cpuid(supported_cpuid).map_err(Error::HostMemoryCapability)?;
     check_gpa_limit(ranges, caps.physical_end)?;
     check_snapshot_cpu_compat(vcpus, supported_cpuid).map_err(Error::Snapshot)?;
     if let Some(snapshot) = hotplug {
-        let available_slots = prepared.memory_slots_after(ranges.iter().map(|&(_, size)| size));
         HotplugWindow::validate_restored(snapshot, ranges, caps.physical_end, available_slots)
             .map_err(Error::Snapshot)?;
     }
-    Ok(move || KvmVm::from_prepared(prepared))
+    Ok(())
 }
 
 pub(super) fn check_gpa_limit(ranges: &[(GuestAddress, usize)], physical_end: u64) -> Result<()> {

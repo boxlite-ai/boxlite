@@ -36,6 +36,8 @@ const LEAF_XSAVE: u32 = 0xd;
 const LEAF_TOPOLOGY_V2: u32 = 0x1f;
 const LEAF_AMD_ADDRESS_SIZES: u32 = 0x8000_0008;
 const LEAF_AMD_TOPOLOGY: u32 = 0x8000_001e;
+#[cfg(any(test, target_os = "linux"))]
+const LEAF_AMD_EXT_FEATURES_2: u32 = 0x8000_0021;
 
 /// Fixed size of Linux's legacy `struct kvm_xsave` buffer in bytes.
 #[cfg(any(test, target_os = "linux"))]
@@ -336,6 +338,7 @@ pub(crate) fn check_snapshot_vcpu_compat(
     let host_leaf_7_1 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 1)?;
     let host_leaf_7_2 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 2)?;
     let host_leaf_ext = cpuid_leaf_subleaf(host_supported, LEAF_EXT_FEATURES, 0)?;
+    let host_leaf_amd_ext2 = cpuid_leaf_subleaf(host_supported, LEAF_AMD_EXT_FEATURES_2, 0)?;
     let host_leaf_xsave = cpuid_leaf_subleaf(host_supported, LEAF_XSAVE, 0)?;
     let host_leaf_xsave_1 = cpuid_leaf_subleaf(host_supported, LEAF_XSAVE, 1)?;
 
@@ -396,6 +399,17 @@ pub(crate) fn check_snapshot_vcpu_compat(
                         "EDX",
                         entry.edx,
                         host_edx,
+                    )?;
+                }
+                LEAF_AMD_EXT_FEATURES_2 => {
+                    let host_eax = host_leaf_amd_ext2.map_or(0, |h| h.eax);
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_AMD_EXT_FEATURES_2,
+                        0,
+                        "EAX",
+                        entry.eax,
+                        host_eax,
                     )?;
                 }
                 LEAF_XSAVE => {
@@ -461,6 +475,15 @@ pub(crate) fn check_snapshot_vcpu_compat(
                     check_register_subset(vcpu_id, LEAF_XSAVE, 1, "EAX", entry.eax, host_eax)?;
                     check_register_subset(vcpu_id, LEAF_XSAVE, 1, "ECX", entry.ecx, host_ecx)?;
                     check_register_subset(vcpu_id, LEAF_XSAVE, 1, "EDX", entry.edx, host_edx)?;
+                }
+                (LEAF_FEATURES | LEAF_EXT_FEATURES | LEAF_AMD_EXT_FEATURES_2, _) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "vCPU {vcpu_id} snapshot has unexpected non-zero subleaf {} for CPUID leaf {:#x}",
+                            entry.subleaf, entry.leaf
+                        ),
+                    ));
                 }
                 _ => {}
             }

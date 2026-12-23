@@ -754,3 +754,100 @@ fn snapshot_cpu_compat_checks_nonzero_subleaves() {
     assert!(msg.contains("conflicting"), "{msg}");
     assert!(msg.contains("leaf 0x7 subleaf 1"), "{msg}");
 }
+
+#[test]
+fn snapshot_cpu_compat_checks_amd_ext_features_2_eax() {
+    const LEAF_AMD_EXT2: u32 = 0x8000_0021;
+    const HOST_BITS: u32 = (1 << 0) | (1 << 2);
+    const NULL_SEL_CLR_BASE: u32 = 1 << 6; // EAX bit 6 (bit 8 is AUTOIBRS)
+    assert_eq!(NULL_SEL_CLR_BASE & HOST_BITS, 0);
+
+    let mut host_with_ext2 = host_compat_amd();
+    host_with_ext2.push(entry(LEAF_AMD_EXT2, [HOST_BITS, 0, 0, 0]));
+
+    // 1. Matching 0x8000_0021 EAX and a strict subset pass.
+    let snap_matching = host_with_ext2.clone();
+    check_snapshot_vcpu_compat(0, &snap_matching, 1024, &host_with_ext2).unwrap();
+
+    let mut snap_subset = host_with_ext2.clone();
+    snap_subset
+        .iter_mut()
+        .find(|e| e.leaf == LEAF_AMD_EXT2)
+        .unwrap()
+        .eax = 1 << 0;
+    check_snapshot_vcpu_compat(0, &snap_subset, 1024, &host_with_ext2).unwrap();
+
+    // 2. Host has 0x8000_0021 but lacks a requested bit.
+    let mut snap_missing_bit = host_with_ext2.clone();
+    snap_missing_bit
+        .iter_mut()
+        .find(|e| e.leaf == LEAF_AMD_EXT2)
+        .unwrap()
+        .eax |= NULL_SEL_CLR_BASE;
+    let err = check_snapshot_vcpu_compat(1, &snap_missing_bit, 1024, &host_with_ext2).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("vCPU 1"), "{msg}");
+    assert!(msg.contains("leaf 0x80000021 subleaf 0 EAX"), "{msg}");
+    assert!(msg.contains("missing 0x40"), "{msg}");
+
+    // 3. Host omits 0x8000_0021: snapshot eax == 0 passes, eax != 0 fails closed.
+    let host_without_ext2 = host_compat_amd();
+    let mut snap_zero = host_without_ext2.clone();
+    snap_zero.push(entry(LEAF_AMD_EXT2, [0, 0, 0, 0]));
+    check_snapshot_vcpu_compat(0, &snap_zero, 1024, &host_without_ext2).unwrap();
+
+    let mut snap_nonzero = host_without_ext2.clone();
+    snap_nonzero.push(entry(LEAF_AMD_EXT2, [NULL_SEL_CLR_BASE, 0, 0, 0]));
+    let err = check_snapshot_vcpu_compat(2, &snap_nonzero, 1024, &host_without_ext2).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("vCPU 2"), "{msg}");
+    assert!(msg.contains("leaf 0x80000021 subleaf 0 EAX"), "{msg}");
+    assert!(msg.contains("missing 0x40"), "{msg}");
+
+    // 4. Conflicting duplicate host 0x8000_0021 entries are rejected.
+    let mut conflicting_host = host_with_ext2.clone();
+    conflicting_host.push(entry(
+        LEAF_AMD_EXT2,
+        [HOST_BITS | NULL_SEL_CLR_BASE, 0, 0, 0],
+    ));
+    let err = check_snapshot_vcpu_compat(0, &snap_matching, 1024, &conflicting_host).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("conflicting"), "{msg}");
+    assert!(msg.contains("leaf 0x80000021 subleaf 0"), "{msg}");
+
+    // 5. Non-zero significant subleaves are rejected on non-indexed leaves
+    // regardless of whether the host advertises the leaf or EAX is zero.
+    for (host, leaf, leaf_str, bits) in [
+        (
+            &host_with_ext2,
+            LEAF_AMD_EXT2,
+            "0x80000021",
+            NULL_SEL_CLR_BASE,
+        ),
+        (
+            &host_without_ext2,
+            LEAF_AMD_EXT2,
+            "0x80000021",
+            NULL_SEL_CLR_BASE,
+        ),
+        (&host_without_ext2, LEAF_AMD_EXT2, "0x80000021", 0),
+        (&host_with_ext2, 1, "0x1", 0),
+        (&host_with_ext2, 0x8000_0001, "0x80000001", 0),
+    ] {
+        let mut snap = host.clone();
+        snap.push(subleaf_entry(leaf, 1, [bits, 0, 0, 0]));
+        let err = check_snapshot_vcpu_compat(3, &snap, 1024, host).unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{msg}");
+        assert!(msg.contains("vCPU 3"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "unexpected non-zero subleaf 1 for CPUID leaf {leaf_str}"
+            )),
+            "{msg}"
+        );
+    }
+}

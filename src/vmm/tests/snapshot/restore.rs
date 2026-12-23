@@ -3740,9 +3740,7 @@ fn kvm_linux_virtio_mem_snapshot_restore_and_grow_shrink() {
 fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
     use boxlite_hypervisor::kvm_cpuid_entry2;
 
-    use crate::{
-        cpu_features::check_snapshot_cpu_compat, snapshot::restore::from_header_with_devices,
-    };
+    use crate::snapshot::restore::{from_header_with_devices, validate_kvm_restore_caps};
 
     const KVM_CPUID_FLAG_SIGNIFCANT_INDEX: u32 = 1 << 0;
 
@@ -3801,6 +3799,7 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
         host_entry(1, 0, false, [0x000a_06a4, 0, 0x76da_3203, 0x078b_fbff]),
         host_entry(7, 0, true, [0, 0x1234, 0x20, 0x08]),
         host_entry(0xd, 0, true, [0xe7, 0xa88, 0x1000, 0]),
+        host_entry(0x8000_0008, 0, false, [0x3030, 0, 0, 0]),
     ];
 
     let matching_kvm_cpuid = |vendor: &[u8; 12]| {
@@ -3876,8 +3875,8 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
             ram_loaded.store(true, Ordering::SeqCst);
             Ok((GuestRam::new(ranges)?, None))
         },
-        |_, _, vcpus| {
-            check_snapshot_cpu_compat(vcpus, &host_supported).map_err(Error::Snapshot)?;
+        |ranges, hotplug, vcpus| {
+            validate_kvm_restore_caps(ranges, hotplug, vcpus, &host_supported, 16)?;
             Ok(|| Ok(MockVm::new()))
         },
         None,
@@ -3911,6 +3910,20 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
         .cpuid
         .push(kvm_entry(7, 1, 0, [0, 1 << 17, 0, 0]));
 
+    let mut bad_amd_ext2 = make_valid();
+    bad_amd_ext2.vcpus[1]
+        .state
+        .cpuid
+        .push(kvm_entry(0x8000_0021, 0, 0, [1 << 6, 0, 0, 0])); // NULL_SEL_CLR_BASE
+
+    let mut bad_amd_ext2_subleaf = make_valid();
+    bad_amd_ext2_subleaf.vcpus[1].state.cpuid.push(kvm_entry(
+        0x8000_0021,
+        1,
+        KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+        [1 << 6, 0, 0, 0], // NULL_SEL_CLR_BASE
+    ));
+
     let mut empty_xsave = make_valid();
     empty_xsave.vcpus[1].state.xsave.clear();
 
@@ -3926,6 +3939,16 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
             "leaf 0x7 subleaf 1",
         ),
         (bad_leaf7_unflagged, io::ErrorKind::Unsupported, "0x20000"),
+        (
+            bad_amd_ext2,
+            io::ErrorKind::Unsupported,
+            "leaf 0x80000021 subleaf 0 EAX",
+        ),
+        (
+            bad_amd_ext2_subleaf,
+            io::ErrorKind::InvalidData,
+            "unexpected non-zero subleaf 1 for CPUID leaf 0x80000021",
+        ),
         (empty_xsave, io::ErrorKind::InvalidData, "0 bytes"),
         (bad_xsave, io::ErrorKind::Unsupported, "4100"),
     ] {
@@ -3937,8 +3960,8 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
             &mut reader,
             None,
             |_, _, _, _| panic!("load_ram ran after CPU compatibility failure"),
-            |_, _, vcpus| {
-                check_snapshot_cpu_compat(vcpus, &host_supported).map_err(Error::Snapshot)?;
+            |ranges, hotplug, vcpus| {
+                validate_kvm_restore_caps(ranges, hotplug, vcpus, &host_supported, 16)?;
                 Ok(|| Ok(MockVm::new()))
             },
             None,
