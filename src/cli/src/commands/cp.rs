@@ -323,6 +323,24 @@ mod tests {
         }
     }
 
+    /// The `.` rule applies to every operand, so a local box whose name
+    /// starts with `.` reads as a host path and `cp` cannot address it.
+    #[test]
+    fn a_dot_prefixed_box_reference_is_a_host_path() {
+        match parse_direction(".hidden:/etc/hosts", "mybox:/etc").unwrap() {
+            Direction::HostToBox {
+                host,
+                box_name,
+                box_path,
+            } => {
+                assert_eq!(host.as_os_str(), ".hidden:/etc/hosts");
+                assert_eq!(box_name, "mybox");
+                assert_eq!(box_path, "/etc");
+            }
+            _ => panic!("wrong direction"),
+        }
+    }
+
     #[test]
     fn reject_box_to_box() {
         assert!(parse_direction("a:/x", "b:/y").is_err());
