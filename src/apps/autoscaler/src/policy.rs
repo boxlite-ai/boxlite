@@ -30,6 +30,8 @@ pub struct Limits {
     pub reclaimed: u32,
     /// Confirmed Hyperdisk growth is possible within the delivery deadline.
     pub grow_disk: bool,
+    /// Restrict an isolated test run to one new VM after the previous step settles.
+    pub single_step: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -290,6 +292,15 @@ impl Engine {
         }
         if l.paused || grow_bytes > 0 || !window.scale_out_due {
             problem.slots = 0;
+        }
+        if l.single_step {
+            let settled = !l.unknown
+                && pending.is_empty()
+                && l.unseen == 0
+                && l.recovering == 0
+                && fleet.ready == l.existing
+                && (l.last_ready_ms == 0 || now_ms.saturating_sub(l.last_ready_ms) >= 15_000);
+            problem.slots = problem.slots.min(u32::from(settled));
         }
         let (plan, method) = problem.solve().await?;
         Ok(Decision {

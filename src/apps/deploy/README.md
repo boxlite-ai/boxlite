@@ -111,8 +111,11 @@ replace another channel's API or Autoscaler. Retire test workloads and
 remove test credentials under a separate change before switching channels.
 
 Use [the ultra example](jobs/mstage.ultra.example.json) for
-`CP_MSTAGE_JSON`. It disables creation, caps the mock pool at two and
-starts in observe mode. Replace example evidence before enabling writes.
+`CP_MSTAGE_JSON`. It disables creation, caps the mock pool at four and
+starts in observe mode. Add at most one VM per step, after the previous
+delivery is ready for 15 seconds and no request is unresolved. Keep the
+next step disabled if identity, quota or funding is uncertain. Replace
+example evidence before enabling writes.
 Only the ultra mock bucket permits `testScaleIn: true`. Omit it for
 ordinary windows. Deploy dependencies on demand. Migration reads only
 AlloyDB, Envoy reads GKE and Valkey, and region publication reads GKE,

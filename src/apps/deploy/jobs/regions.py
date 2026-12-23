@@ -10,6 +10,7 @@ from release.rollout import options as rollout
 ROOT = Path(__file__).resolve().parents[4]
 MSTAGE = ROOT / "apps/infra/.mstage.config.json"
 MAX_SAFE = 2**53 - 1
+ULTRA_MOCK_MAX_INSTANCES = 4
 
 # The shared reader accepts exactly one region and metadata. Reject stale
 # field sets and policy revisions before publishing any new values.
@@ -141,8 +142,8 @@ def validate_scope(settings):
     if settings.get("test_scale_in") and not re.fullmatch(MOCK_BUCKET, cloud["bucket"]):
         raise ValueError("testScaleIn requires an ultra mock bucket")
     if cloud["bucket"].startswith("ultra-mock-") and min(
-            settings["pool"]["max_instances"], settings["pool"]["regions"][0]["max_instances"]) > 2:
-        raise ValueError("mock pool exceeds two hosts")
+            settings["pool"]["max_instances"], settings["pool"]["regions"][0]["max_instances"]) > ULTRA_MOCK_MAX_INSTANCES:
+        raise ValueError(f"mock pool exceeds {ULTRA_MOCK_MAX_INSTANCES} hosts")
     for key, role, protocol in (("api", "api", "https"), ("envoy", "envoy", "redis"),
                                 ("otlp", "otel", "http")):
         endpoint(cloud["endpoints"][key], role, "ultra", protocol)

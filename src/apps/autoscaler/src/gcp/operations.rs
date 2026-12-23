@@ -195,7 +195,7 @@ impl Cloud {
                 || ["networkInterfaces", "serviceAccounts", "tags"]
                     .iter()
                     .any(|key| properties.get(key).is_some())
-                || self.config.is_mock_pool() && batch.count > 2
+                || self.config.is_mock_pool() && batch.count != 1
             {
                 return Err("ultra request overrides protected deployment inputs".into());
             }

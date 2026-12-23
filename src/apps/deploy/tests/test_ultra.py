@@ -64,6 +64,8 @@ class Ultra(TestCase):
         cfg = regions.compile_pool("ultra", deploy, stacks(), 7)
         self.assertEqual(cfg["mode"], "observe")
         self.assertTrue(cfg["test_scale_in"])
+        self.assertEqual(cfg["pool"]["max_instances"], 4)
+        self.assertEqual(cfg["pool"]["regions"][0]["max_instances"], 4)
         self.assertEqual(cfg["gcp"]["pool_id"], "ultra-us-east5-next")
         for env in ("dev", "stage", "prod"):
             with self.assertRaises(ValueError):
@@ -75,8 +77,8 @@ class Ultra(TestCase):
         pool.pop("testScaleIn")
         self.assertFalse(regions.compile_pool("ultra", deploy, regular, 8)["test_scale_in"])
         self.assertFalse(regions.compile_pool("ultra", deploy, stacks(), 8)["test_scale_in"])
-        pool["maxInstances"] = pool["regions"][0]["maxInstances"] = 3
-        with self.assertRaisesRegex(ValueError, "two hosts"):
+        pool["maxInstances"] = pool["regions"][0]["maxInstances"] = 5
+        with self.assertRaisesRegex(ValueError, "4 hosts"):
             regions.compile_pool("ultra", deploy, stacks(), 9)
 
     def test_ultra_artifacts_never_cross_channels(self):

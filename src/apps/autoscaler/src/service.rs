@@ -62,7 +62,9 @@ impl Validate for Settings {
                 self.gcp.environment.as_str(),
                 "dev" | "stage" | "prod" | "local" | "ultra"
             )
-            || (self.gcp.is_mock_pool() && self.pool.max_instances.min(region.max_instances) > 2)
+            || (self.gcp.is_mock_pool()
+                && self.pool.max_instances.min(region.max_instances)
+                    > cp_contracts::config::ULTRA_MOCK_MAX_INSTANCES)
             || !matches!(self.mode.as_str(), "observe" | "scale_out" | "auto")
             || self.slices.is_empty()
             || self.slices.len() > 256

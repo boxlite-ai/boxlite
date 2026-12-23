@@ -300,6 +300,7 @@ impl Release {
             || vm_prefix(&c.environment, plan_id).len() + 4 > 63
             || uuid::Uuid::parse_str(request_id)?.is_nil()
             || !(1..=5000).contains(&count)
+            || c.is_mock_pool() && count != 1
             || !c.machines.iter().any(|m| {
                 m.machine == candidate.machine
                     && m.zone == candidate.zone
