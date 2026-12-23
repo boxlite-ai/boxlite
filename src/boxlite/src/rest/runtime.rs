@@ -380,6 +380,11 @@ impl<S> crate::CreateBoxOptions<S> {
     fn sanitize_remote(&self) -> BoxliteResult<()> {
         // The server validates CPU quota support on its execution host.
         self.cpu_count()?;
+        if self.max_cpus.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "max_cpus is only supported by the local runtime".into(),
+            ));
+        }
         self.advanced.validate_privileged_capability_conflict()?;
         if !self.ports.is_empty() {
             return Err(BoxliteError::Unsupported(

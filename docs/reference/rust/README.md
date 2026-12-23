@@ -495,6 +495,12 @@ kernel, set `BoxOptions.max_cpus` at creation to reserve capacity up to 64.
 The default is the initial CPU allocation rounded up. Larger reservations
 increase startup and snapshot costs.
 
+Omit `max_cpus` for remote boxes. The Rust REST runtime rejects an explicit
+value with `Unsupported` before `create` or `get_or_create` sends a request.
+
+Parked vCPUs prevent [full checkpoint export](#exportoptions). Disk-only
+exports and clones still work.
+
 For example, a box with `cpus: Some(1.5)` and `max_cpus: Some(4)` starts with
 two online vCPUs. Use one absolute target per call on a running container.
 
@@ -601,10 +607,16 @@ Other engines and remote backends return `Unsupported`; this API is not exposed 
 
 `ExportOptions::default()` exports disks only. Set `include_memory: true` or
 use `ExportOptions::full()` to request a full checkpoint. Local full export
-requires a running box and reconnects to a detached VM if needed. It does not
-start an inactive box. The current VMM checkpoint hook is a placeholder and
-returns `Unsupported`. REST export also returns `Unsupported` for full
-checkpoints without sending a request.
+requires a running Native Linux x86_64 box and the original VM launch handle.
+
+Every configured vCPU must have a worker when the VMM pauses. For example,
+`cpus: Some(1.0)` and `max_cpus: Some(2)` leave the second vCPU parked.
+Full export returns `InvalidState` in this state, including after shrinking
+back to one vCPU.
+
+Support for exporting with parked vCPUs is deferred.
+
+REST full export returns `Unsupported` without sending a request.
 
 `ArchiveManifest` is the disk-only manifest type (it does not carry a
 `memory_checkpoint` field). `FullCheckpointManifest`
