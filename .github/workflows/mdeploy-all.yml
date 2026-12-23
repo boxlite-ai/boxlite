@@ -5,11 +5,16 @@ name: mdeploy-all
 # touches. The ref is shown as typed, because its shape is what decided the
 # rest — `v1.2.3`, `#1570` and a SHA each read as the line they select.
 #
-# The title is rendered before any job starts, so it can only use `inputs`.
-# `resolve` writes the same thing in words, once it has read them.
+# Backoffice validates the public username before dispatch. The title is
+# rendered before jobs run, so also exclude emails, markup and escaped controls here.
 run-name: >-
   ${{ inputs.apply && 'deploy' || 'preview' }} ${{ inputs.stage }} ·
-  ${{ inputs.ref || github.sha }} · ${{ inputs.components }}${{ inputs.requested_by != '' && inputs.request_id != '' && format(' · @{0} · {1}', inputs.requested_by, inputs.request_id) || '' }}
+  ${{ inputs.ref || github.sha }} · ${{ inputs.components }}${{
+  github.actor == 'boxlite-backoffice-deployments[bot]' && inputs.requested_by &&
+  !contains(inputs.requested_by, '@') && !contains(inputs.requested_by, ' ') &&
+  !contains(inputs.requested_by, '<') && !contains(inputs.requested_by, '>') &&
+  !contains(inputs.requested_by, '·') && !contains(toJSON(inputs.requested_by), '\') &&
+  format(' · @{0}', inputs.requested_by) || '' }}
 
 on:
   workflow_call:
@@ -64,11 +69,7 @@ on:
   workflow_dispatch:
     inputs:
       requested_by:
-        description: Public GitHub username of the requester
-        required: false
-        type: string
-      request_id:
-        description: Opaque request ID for run attribution
+        description: Backoffice public username without @. Leave blank for manual runs.
         required: false
         type: string
       # A choice rather than free text: this value selects the deployment
@@ -523,6 +524,7 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL }}
           DEPLOY_ENVIRONMENT: ${{ inputs.stage }}
+          DEPLOY_REQUESTED_BY: ${{ inputs.requested_by }}
           APPROVAL_PHASE: ${{ steps.classify.outputs.version != '' && 'Release deployment approval' || 'Commit preparation approval' }}
         run: node apps/infra/scripts/release-pipeline.mjs approval
 
@@ -532,6 +534,7 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           DEPLOY_ENVIRONMENT: ${{ inputs.stage }}
+          DEPLOY_REQUESTED_BY: ${{ inputs.requested_by }}
           APPROVAL_PHASE: Release deployment approval
           E2E_WAIVED: ${{ inputs.e2e_waived }}
           ACCEPTED_TAG: ${{ inputs.stage == 'prod' && inputs.accepted_attempt && inputs.ref || '' }}
@@ -857,6 +860,7 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL }}
           DEPLOY_ENVIRONMENT: ${{ inputs.stage }}
+          DEPLOY_REQUESTED_BY: ${{ inputs.requested_by }}
           APPROVAL_PHASE: Commit deployment approval
         run: node apps/infra/scripts/release-pipeline.mjs approval
 
@@ -920,12 +924,14 @@ jobs:
         if: inputs.release_sha || inputs.stage == 'prod'
         continue-on-error: true
         env:
+          DEPLOY_REQUESTED_BY: ${{ inputs.requested_by }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: node apps/infra/scripts/release-pipeline.mjs result
       - name: Send standalone dev or stage deployment outcome
         if: ${{ !inputs.release_sha && inputs.stage != 'prod' }}
         continue-on-error: true
         env:
+          DEPLOY_REQUESTED_BY: ${{ inputs.requested_by }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL }}
         run: node apps/infra/scripts/release-pipeline.mjs result
 
