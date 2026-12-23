@@ -51,23 +51,14 @@ impl BoxManager {
 
     /// Add a new box to the database.
     pub fn add_box(&self, config: &BoxConfig, state: &BoxState) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, None)
+        self.add_box_with_origin(config, state, None)
     }
 
-    pub(crate) fn add_clone_box(
+    pub(crate) fn add_box_with_origin(
         &self,
         config: &BoxConfig,
         state: &BoxState,
-        base_disk_id: &crate::BaseDiskID,
-    ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, Some(base_disk_id))
-    }
-
-    fn add_box_impl(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
-        base_disk_id: Option<&crate::BaseDiskID>,
+        origin: Option<crate::db::BoxOrigin<'_>>,
     ) -> BoxliteResult<()> {
         // Check name uniqueness if name is set
         if let Some(name) = &config.name
@@ -87,8 +78,8 @@ impl BoxManager {
             )));
         }
 
-        if let Some(base_disk_id) = base_disk_id {
-            self.store.save_clone(config, state, base_disk_id)?;
+        if origin.is_some() {
+            self.store.save_with_origin(config, state, origin)?;
         } else {
             self.store.save(config, state)?;
         }
@@ -124,59 +115,22 @@ impl BoxManager {
 
     /// Only an exact name can reserve a name or identify a box for reuse.
     pub(crate) fn box_by_name(&self, name: &str) -> BoxliteResult<Option<(BoxConfig, BoxState)>> {
-        Ok(self
-            .store
-            .list_all()?
-            .into_iter()
-            .find(|(config, _)| config.name.as_deref() == Some(name)))
+        self.store.load_by_name(name)
     }
 
     /// Look up a box by exact ID, then exact name, then unambiguous ID prefix.
     pub fn lookup_box(&self, id_or_name: &str) -> BoxliteResult<Option<(BoxConfig, BoxState)>> {
-        // First try exact ID match
-        if let Some(result) = self.store.load(id_or_name)? {
-            return Ok(Some(result));
-        }
-
-        // Try name match
-        let all = self.store.list_all()?;
-
-        // Exact name match
-        for (config, state) in &all {
-            if config.name.as_deref() == Some(id_or_name) {
-                return Ok(Some((config.clone(), state.clone())));
-            }
-        }
-
-        // ID prefix match
-        let matches: Vec<_> = all
-            .iter()
-            .filter(|(config, _)| config.id.starts_with(id_or_name))
-            .collect();
-
-        match matches.len() {
-            0 => Ok(None),
-            1 => Ok(Some((matches[0].0.clone(), matches[0].1.clone()))),
-            _ => Err(BoxliteError::InvalidArgument(format!(
-                "multiple boxes match prefix '{}': {:?}",
-                id_or_name,
-                matches
-                    .iter()
-                    .map(|(c, _)| c.id.as_str())
-                    .collect::<Vec<_>>()
-            ))),
-        }
+        self.store.lookup(id_or_name)
     }
 
     /// Lookup a box ID by ID prefix or name.
     pub fn lookup_box_id(&self, id_or_name: &str) -> BoxliteResult<Option<BoxID>> {
-        self.lookup_box(id_or_name)
-            .map(|opt| opt.map(|(config, _)| config.id))
+        self.store.lookup_id(id_or_name)
     }
 
     /// Check if a box exists by exact ID.
     pub fn has_box(&self, id: &BoxID) -> BoxliteResult<bool> {
-        self.store.load(id.as_str()).map(|opt| opt.is_some())
+        self.store.exists(id.as_str())
     }
 
     /// Get all boxes.
@@ -205,6 +159,41 @@ impl BoxManager {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn memory_resize(
+        &self,
+        id: &BoxID,
+    ) -> BoxliteResult<Option<super::state::MemoryResizeState>> {
+        self.store.memory_resize(id.as_str())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn memory_resize_for_startup(
+        &self,
+        id: &BoxID,
+    ) -> BoxliteResult<Option<super::state::MemoryResizeState>> {
+        self.store.memory_resize_for_startup(id.as_str())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn save_memory_resize(
+        &self,
+        id: &BoxID,
+        state: super::state::MemoryResizeState,
+    ) -> BoxliteResult<()> {
+        self.store.update_memory_resize(id.as_str(), state)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn save_memory_resize_for_startup(
+        &self,
+        id: &BoxID,
+        state: super::state::MemoryResizeState,
+    ) -> BoxliteResult<()> {
+        self.store
+            .update_memory_resize_for_startup(id.as_str(), state)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn save_disk_size(&self, id: &BoxID, disk_size_gb: u64) -> BoxliteResult<()> {
         self.store.update_disk_size(id.as_str(), disk_size_gb)
     }
@@ -227,6 +216,23 @@ impl BoxManager {
         self.store
             .load_state(id.as_str())?
             .ok_or_else(|| BoxliteError::NotFound(id.to_string()))
+    }
+
+    /// Atomically consume a pending memory checkpoint restore latch and bind
+    /// it to `shim_pid`.
+    pub fn consume_memory_restore(&self, id: &BoxID, shim_pid: u32) -> BoxliteResult<BoxState> {
+        self.store.consume_memory_restore(id.as_str(), shim_pid)
+    }
+
+    /// Mark a box's container rootfs disk as initialized without modifying
+    /// lifecycle columns (`status`, `pid`).
+    pub fn mark_rootfs_initialized(
+        &self,
+        id: &BoxID,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        self.store
+            .mark_rootfs_initialized(id.as_str(), resolved_image)
     }
 
     // ========================================================================
@@ -498,5 +504,131 @@ mod tests {
         let loaded_state = manager.update_box(&config.id).unwrap();
         assert_eq!(loaded_state.status, BoxStatus::Running);
         assert_eq!(loaded_state.pid, Some(12345));
+    }
+
+    #[test]
+    fn test_lookup_and_add_do_not_scan_unrelated_rows() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+        let manager = BoxManager::new(BoxStore::new(db));
+
+        const UNRELATED_ID: &str = "01HJK4TNRPQSXYZ8WM6NCVT9R1";
+        const TARGET_ID: &str = "02HJK4TNRPQSXYZ8WM6NCVT9R2";
+        const FRESH_ID: &str = "03HJK4TNRPQSXYZ8WM6NCVT9R3";
+        const DUP_ID: &str = "04HJK4TNRPQSXYZ8WM6NCVT9R4";
+        const CASE_DIFF_ID: &str = "05HJK4TNRPQSXYZ8WM6NCVT9R5";
+
+        let mut unrelated = create_test_config(UNRELATED_ID);
+        unrelated.name = Some("unrelated".to_string());
+        manager.add_box(&unrelated, &BoxState::new()).unwrap();
+
+        let mut target = create_test_config(TARGET_ID);
+        target.name = Some("target".to_string());
+        manager.add_box(&target, &BoxState::new()).unwrap();
+
+        // Corrupt the unrelated row's JSON; any full-table scan will fail to deserialize it.
+        manager
+            .db()
+            .conn()
+            .execute(
+                "UPDATE box_config SET json = 'not-valid-json' WHERE id = ?1",
+                [UNRELATED_ID],
+            )
+            .unwrap();
+
+        let found_by_name = manager.box_by_name("target").unwrap().unwrap();
+        assert_eq!(found_by_name.0.id.as_str(), TARGET_ID);
+        assert!(manager.box_by_name("missing").unwrap().is_none());
+        assert!(manager.box_by_name(TARGET_ID).unwrap().is_none());
+        assert!(manager.box_by_name("02HJK").unwrap().is_none());
+
+        let found = manager.lookup_box("target").unwrap().unwrap();
+        assert_eq!(found.0.id.as_str(), TARGET_ID);
+
+        assert!(manager.lookup_box("missing").unwrap().is_none());
+
+        let found_id = manager.lookup_box_id("target").unwrap().unwrap();
+        assert_eq!(found_id.as_str(), TARGET_ID);
+
+        let found_prefix = manager.lookup_box("02HJK").unwrap().unwrap();
+        assert_eq!(found_prefix.0.id.as_str(), TARGET_ID);
+
+        let mut fresh = create_test_config(FRESH_ID);
+        fresh.name = Some("fresh".to_string());
+        manager.add_box(&fresh, &BoxState::new()).unwrap();
+
+        let mut duplicate = create_test_config(DUP_ID);
+        duplicate.name = Some("target".to_string());
+        let dup_err = manager.add_box(&duplicate, &BoxState::new()).unwrap_err();
+        assert!(
+            matches!(dup_err, BoxliteError::InvalidState(_)),
+            "expected InvalidState for duplicate name, got {dup_err:?}"
+        );
+
+        let mut case_diff = create_test_config(CASE_DIFF_ID);
+        case_diff.name = Some("Target".to_string());
+        manager.add_box(&case_diff, &BoxState::new()).unwrap();
+
+        // Accessing the corrupted row itself still fails when loading JSON, while
+        // ID-only and existence checks bypass JSON deserialization.
+        let corrupt_by_name_err = manager.box_by_name("unrelated").unwrap_err();
+        assert!(
+            matches!(corrupt_by_name_err, BoxliteError::Database(_)),
+            "expected Database error for corrupted row JSON in box_by_name, got {corrupt_by_name_err:?}"
+        );
+        let corrupt_err = manager.lookup_box("unrelated").unwrap_err();
+        assert!(
+            matches!(corrupt_err, BoxliteError::Database(_)),
+            "expected Database error for corrupted row JSON, got {corrupt_err:?}"
+        );
+        let unrelated_id = BoxID::parse(UNRELATED_ID).unwrap();
+        assert_eq!(
+            manager.lookup_box_id("unrelated").unwrap().as_ref(),
+            Some(&unrelated_id)
+        );
+        assert!(manager.has_box(&unrelated_id).unwrap());
+    }
+
+    #[test]
+    fn test_bulk_named_box_creation_and_lookup_scalability() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+        let manager = BoxManager::new(BoxStore::new(db));
+
+        let count = 1000usize;
+        let mut expected_ids = Vec::with_capacity(count);
+        let state = BoxState::new();
+
+        let start = std::time::Instant::now();
+        for i in 0..count {
+            let name = format!("bench-box-{i:04}");
+            // Simulate create_inner's pre-check followed by add_box_impl.
+            assert!(manager.box_by_name(&name).unwrap().is_none());
+
+            let id = BoxID::parse(&format!("01HJK4TNRPQSXYZ8WM6NCV{i:04}")).unwrap();
+            let mut config = create_test_config(id.as_str());
+            config.name = Some(name);
+            manager.add_box(&config, &state).unwrap();
+            expected_ids.push(id);
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "bulk {count} named boxes lookup+add elapsed: {}ms",
+            elapsed.as_millis()
+        );
+
+        assert_eq!(
+            manager.lookup_box("bench-box-0000").unwrap().unwrap().0.id,
+            expected_ids[0]
+        );
+        assert_eq!(
+            manager.lookup_box("bench-box-0500").unwrap().unwrap().0.id,
+            expected_ids[500]
+        );
+        assert_eq!(
+            manager.lookup_box("bench-box-0999").unwrap().unwrap().0.id,
+            expected_ids[999]
+        );
+        assert!(manager.lookup_box("bench-box-missing").unwrap().is_none());
     }
 }

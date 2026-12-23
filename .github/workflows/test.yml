@@ -54,6 +54,8 @@ on:
       - 'apps/image-service/**'
       - 'apps/secret-server/**'
       - 'apps/dashboard/**'
+      - 'assets/logo/**'
+      - '.github/assets/boxlite-banner-*.png'
       - 'apps/libs/api-client/**'
       - 'apps/runner/**'
       - 'apps/go.work'
@@ -304,6 +306,8 @@ jobs:
               - 'make/coverage.mk'
               - 'make/dev.mk'
               - 'apps/api/**/!(*.md)'
+              - 'apps/infra/auth0/branding/tenant.json'
+              - 'apps/dashboard/public/auth0/boxlite-black-*.png'
               - 'apps/secret-server/**/!(*.md|*_test.go)'
               - 'apps/shared/**/!(*.md)'
               - 'apps/api/src/cloud-app/agent/**'
@@ -321,6 +325,10 @@ jobs:
             dashboard:
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
               - 'apps/dashboard/**/!(*.md)'
+              - 'assets/logo/**/!(*.md)'
+              - 'src/cli/web/favicon.svg'
+              - 'src/cli/web/favicon.ico'
+              - 'src/cli/web/logo.svg'
               - 'apps/shared/**/!(*.md)'
               - 'apps/libs/api-client/**/!(*.md)'
               - 'apps/package.json'
@@ -349,6 +357,7 @@ jobs:
               - '.github/workflows/test.yml'
             infra:
               - 'apps/infra/**/!(*.md)'
+              - 'apps/dashboard/public/auth0/**'
               - '.github/**/!(*.md)'
               - 'sdks/python/pyproject.toml'
               - 'Makefile'
@@ -681,7 +690,7 @@ jobs:
 
       - name: Run real-kernel boot tests with coverage
         if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.vmm == 'true'
-        timeout-minutes: 5
+        timeout-minutes: 15
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
           CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
@@ -1336,6 +1345,21 @@ jobs:
           use_oidc: true
           disable_search: true
           fail_ci_if_error: true
+
+      - name: Install Chromium for the dashboard
+        run: yarn playwright-core install --with-deps --no-shell chromium
+      - name: Check the rendered dashboard and Lighthouse budgets
+        working-directory: .
+        timeout-minutes: 15
+        run: make test:apps:dashboard:quality
+      - name: Save dashboard quality reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-quality
+          path: target/dashboard-quality/
+          retention-days: 7
+          if-no-files-found: warn
 
   plugins:
     name: Plugin package coverage

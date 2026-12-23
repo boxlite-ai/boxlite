@@ -242,7 +242,7 @@ export function StatusMark({ tone, children }: { tone: keyof typeof STATUS_COLOR
 
 /** Bordered panel — the standard container for a section's content. */
 export function Panel({ className, children }: { className?: string; children: ReactNode }) {
-  return <div className={cn('border border-border bg-card', className)}>{children}</div>
+  return <div className={cn('rounded-surface border border-border bg-card', className)}>{children}</div>
 }
 
 /**

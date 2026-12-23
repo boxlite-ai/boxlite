@@ -50,8 +50,12 @@ class PackageTests(unittest.TestCase):
         archive = package.build(output, self.root)
         with zipfile.ZipFile(archive) as zipped:
             server = json.loads(zipped.read('mcp.json'))['mcpServers']['boxlite']
-            self.assertEqual(server.get('extensions', {}).get('com.openai', {}).get('auth'),
-                             {'type': 'oauth', 'client': {'mode': 'cimd'}})
+            self.assertEqual(server['extensions']['com.openai']['auth'], {
+                'type': 'oauth',
+                'authorizationUrl': 'https://auth.boxlite.ai/authorize',
+                'tokenUrl': 'https://auth.boxlite.ai/oauth/token',
+                'client': {'mode': 'cimd'},
+            })
             self.assertNotIn('hooks/transfer.js', zipped.namelist())
             self.assertIn('plugin.json', zipped.namelist())
             self.assertIn('skills/boxlite/SKILL.md', zipped.namelist())

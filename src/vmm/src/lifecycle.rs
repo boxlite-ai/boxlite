@@ -15,6 +15,7 @@ use std::{path::Path, sync::mpsc};
 use crate::{
     bus::NamedDeviceSnapshot,
     chipset::Chipset,
+    hotplug::HotplugSnapshot,
     snapshot::{
         export::Request,
         state::{MachineState, VcpuRecord},
@@ -63,6 +64,7 @@ enum Command {
         request: Request,
         platform: Box<X86VmState>,
         devices: Vec<NamedDeviceSnapshot>,
+        hotplug: Option<HotplugSnapshot>,
         replies: Vec<Result<VcpuRecord>>,
     },
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -78,6 +80,14 @@ pub(crate) enum DriveAction {
     ResumeDevices(u64),
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartupPhase {
+    Configuring,
+    Detaching,
+    Checkpoint,
+}
+
 #[derive(Debug)]
 struct LifecycleState {
     status: VmStatus,
@@ -89,7 +99,7 @@ struct LifecycleState {
     epoch: u64,
     completed_epoch: u64,
     #[cfg(target_arch = "x86_64")]
-    startup_complete: bool,
+    startup: StartupPhase,
     #[cfg(target_arch = "x86_64")]
     cpu_resize_closed: bool,
     #[cfg(any(test, target_arch = "x86_64"))]
@@ -175,7 +185,7 @@ impl Lifecycle {
                 epoch: 0,
                 completed_epoch: 0,
                 #[cfg(target_arch = "x86_64")]
-                startup_complete: false,
+                startup: StartupPhase::Configuring,
                 #[cfg(target_arch = "x86_64")]
                 cpu_resize_closed: false,
                 #[cfg(any(test, target_arch = "x86_64"))]
@@ -312,6 +322,10 @@ impl Lifecycle {
                     Ok(devices) => devices,
                     Err(error) => return Some((request, Err(error))),
                 };
+                let hotplug = match chipset.hotplug_state() {
+                    Ok(hotplug) => hotplug,
+                    Err(error) => return Some((request, Err(error))),
+                };
                 let platform = match host.save_state() {
                     Ok(platform) => platform,
                     Err(error) => return Some((request, Err(error.into()))),
@@ -325,6 +339,7 @@ impl Lifecycle {
                     request,
                     platform: Box::new(platform),
                     devices,
+                    hotplug,
                     replies: Vec::with_capacity(count),
                 });
                 self.changed.notify_all();
@@ -333,6 +348,7 @@ impl Lifecycle {
                 request,
                 platform,
                 devices,
+                hotplug,
                 replies,
                 ..
             }) if replies.len() == count => {
@@ -347,6 +363,7 @@ impl Lifecycle {
                             vcpus,
                             platform,
                             devices,
+                            hotplug,
                         });
                 return Some((request, machine));
             }
@@ -417,7 +434,10 @@ impl Lifecycle {
                 ControlReason::InvalidState,
             ));
         }
-        if !state.startup_complete || state.status == VmStatus::Pausing || state.command.is_some() {
+        if state.startup != StartupPhase::Checkpoint
+            || state.status == VmStatus::Pausing
+            || state.command.is_some()
+        {
             return Err(Error::VcpuResizeBusy);
         }
         state.command = Some(Command::Resize(request));
@@ -452,16 +472,30 @@ impl Lifecycle {
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn startup_complete(&self) -> bool {
-        self.state().startup_complete
+    pub(crate) fn startup_phase(&self) -> StartupPhase {
+        self.state().startup
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn wait_for_startup(&self) -> bool {
+    pub(crate) fn release_surplus(&self) {
+        let mut state = self.state();
+        if !state.is_terminal() {
+            state.startup = StartupPhase::Detaching;
+            self.changed.notify_all();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn wait_for_startup(&self, surplus: bool) -> bool {
         let state = self
             .changed
             .wait_while(self.state(), |state| {
-                !state.is_terminal() && !state.startup_complete
+                !state.is_terminal()
+                    && match state.startup {
+                        StartupPhase::Configuring => true,
+                        StartupPhase::Detaching => !surplus,
+                        StartupPhase::Checkpoint => false,
+                    }
             })
             .unwrap_or_else(PoisonError::into_inner);
         !state.is_terminal()
@@ -476,7 +510,7 @@ impl Lifecycle {
         if let Some(epoch) = state.take_pause() {
             state.start_pause(epoch);
         }
-        state.startup_complete = true;
+        state.startup = StartupPhase::Checkpoint;
         self.changed.notify_all();
     }
 

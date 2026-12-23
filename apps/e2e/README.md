@@ -17,9 +17,11 @@ gh workflow run e2e-cloud.yml -f stage=dev -f tag=v0.13.1
 ```
 
 Tests still come from the selected checkout and target the selected deployed
-stage. On dev, C/Go domain drivers link the released C library; Go SDK source
-comes from the release tag. The Rust domain driver compiles against that tag's
-Rust SDK, so dev still has some Rust compilation. All driver source programs
+stage. On dev, the C domain driver and both Go drivers (`domain-go` and `box-go`)
+link the released C library. Go SDK source comes from the release tag.
+Cargo builds `domain-rust` and `exists-rust` against the tagged Rust SDK.
+When adding a driver, update the release build and the command and output
+checks in `tests/scripts/test_e2e_release.py` together. All driver source programs
 come from the test checkout, preserving current acceptance coverage. A release
 that lacks APIs required by current tests fails those tests or driver builds.
 Prod retains its Python-only smoke selection. This input changes client versions;
@@ -132,9 +134,12 @@ BOXLITE_E2E_PROFILE=p2 BOXLITE_E2E_FOREIGN_PROFILE=p1 \
 | The shared secret is gone | The same child can still run a command and keeps its environment free of Secret placeholders and original values. |
 
 The verifier, child, and referring Boxes have unique names and bounded
-lifetimes. Teardown runs on failure and waits for destruction before retiring
-the named secret. GET requests retry one transport failure. Guest output and
-response bodies stay out of assertion messages.
+lifetimes. The service fixture alone deletes the verifier. If creation fails
+before returning an ID, it looks up the unique name unless creation reported
+a name conflict. Teardown waits for the referring Boxes to disappear before
+retiring the named secret. Direct REST cleanup allows 45 seconds per Box.
+GET requests retry one transport failure. Guest output and response bodies
+stay out of assertion messages.
 
 For direct private-row checks, run `test_named_secret_lifecycle` on a disposable
 deployment. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with read access
@@ -635,6 +640,105 @@ denied-write assertions must pass; credential metadata alone is not acceptance.
 time, no quota probing, no deliberate error storms. Mark a new case
 `@pytest.mark.smoke` only if it stays inside that budget.
 
+### Box API coverage on dev and stage
+
+Run focused cases from the repository root with the E2E Python environment
+active and an isolated dev profile configured as described above.
+
+```bash
+BOXLITE_E2E_SKIP_PATH_VERIFY=1 make test:rest:e2e AUTH=api-key FILTER='test_box_observations or test_reattach_live_execution or test_checkpoint_inventory_tracks_archive'
+```
+
+The tests create and remove real Boxes. Keep them outside the production
+smoke selection. The path verification flag skips the local runner journal
+check when the runner is remote.
+
+| Case | What the test observes |
+| --- | --- |
+| `test_box_exists_by_id_and_name` | HEAD returns 204 by ID and name, then 404 after deletion. A successful GET cannot satisfy this check. |
+| `test_archived_box_usage_survives_delete` | The guest starts in the requested directory. The test waits up to 135 seconds for the minute-based archive job and compares allocations before and after deletion. |
+| `test_live_execution_inventory_and_status` | Two commands wait on stdin while the test compares the live list with individual execution status and exit codes. Listing a stopped Box must leave it stopped. |
+| `test_reattach_live_execution` | The first WebSocket closes while the command waits. A new SDK attachment receives the subsequent output and exit status. |
+| `test_checkpoint_inventory_tracks_archive` | The SDK lists a ready archive exactly once and omits it after removal. The separate restore test verifies the contents of a copy. |
+
+The CLI cases use the same organization as the REST fixture. Set
+`BOXLITE_E2E_CLI` to the absolute path of the CLI if it is outside PATH.
+Login and logout run in a temporary credential home.
+
+The dev workflow builds the Go and Rust Box drivers alongside the domain clients.
+Run it against an isolated dev profile with API-key authentication.
+
+```bash
+BOXLITE_DEPS_STUB=1 make build:e2e:drivers SETUP_DONE=1
+BOXLITE_E2E_GO_BOX=1 BOXLITE_E2E_RUST_EXISTS=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 make test:rest:e2e AUTH=api-key FILTER='test_go_box_api or test_rust_box_exists or test_sdk_execution_inventory or test_checkpoint_inventory'
+```
+
+The Go driver checks command output, nonzero exits, interrupted uploads
+and byte-for-byte recovery of a streamed tar member. The Python fixture
+owns Box creation and cleanup. Stage runs omit both native Box drivers.
+
+The Rust driver calls `BoxliteRuntime::exists` by ID and name while a Box
+is running, stopped and deleted. The SDK accepts both 200 and 204 for
+an existing Box. Keep the separate HTTP assertion for the required 204.
+
+The Python SDK inventory test recovers live and completed executions.
+It checks the original output reader and the recovered exit code while
+a second session stays live. The checkpoint inventory test compares
+archive sizes and checks that deleting the source preserves the archive.
+
+The fractional CPU check compares the requested quota with the REST
+response after a restart and the guest's visible processor count.
+Host cgroup enforcement requires the separate local acceptance test.
+CodeBox uses its Python image because it invokes `/usr/local/bin/python`.
+A ready disk checkpoint verifies capture. Restoring a copy also requires
+the source's mounted agent bundle on the destination Runner.
+
+The SSH cases need OpenSSH and ssh-keygen. They generate temporary keys,
+configure a listener and check the saved host identity after re-enabling it.
+CLI controls are checked against SDK status. Both the default launcher
+and an explicit ProxyCommand must return guest output and exit code 7.
+
+On Ubuntu dev CI, `BOXLITE_E2E_SSH_INSTALL=1` enables the alias login test.
+It uses libnss-wrapper to give the installer and OpenSSH the same temporary
+account home. The test checks that the alias works and a handwritten Host
+entry survives. Without the wrapper, the separate rejection case checks
+that a mismatched HOME fails before writing SSH configuration.
+
+The Exec wake tests write a marker, stop the Box and wait for the stopped
+state. They send one or three simultaneous synchronous HTTP Exec requests
+without an explicit start. Each response must carry the persisted marker,
+its own request tag and a zero guest exit code. Both cases check the final
+running state and remove the Box.
+
+Run `test_domain_first_claim` serially in an isolated organization with a
+free platform slot. Reserve `test-65535.<domain_suffix>` for this case.
+It skips an already held name. After a successful claim it checks that the
+domain is unbound and consumes one slot. Teardown checks ownership and
+binding again before calling
+`DELETE /organizations/{organizationId}/managed-domains/{hostname}`
+relative to the API base. A lost claim response, HTTP 408 or server error
+triggers inventory checks for a late claim. The original claim still fails
+and the test never repeats the POST.
+
+Cleanup makes up to six inventory checks within 45 seconds. It retries
+transport failures, HTTP 408, 429 and 5xx responses. Each delete attempt
+requires a fresh listing of the exact unbound platform name. After a 204
+or 404, the test only reads until the name disappears and quota returns
+to baseline. If interrupted or cleanup times out, inspect the reserved
+name before rerunning.
+
+The separate reclaim test reuses the dedicated, already held
+`BOXLITE_E2E_DOMAIN`. It checks ownership and the platform suffix before
+repeating the claim. Never supply a customer hostname.
+
+Agent control error cases need no model credential. For live OpenCode
+controls, set `BOXLITE_E2E_AGENT_SECRET` to the **name** of an organization
+secret supplying OPENAI_API_KEY. This opts into billable model calls.
+The test answers a free-text question, checks the resulting file, sends
+steering input, interrupts a running turn and starts another turn.
+A steering receipt confirms acceptance only. Inspect skipped cases in
+the JUnit report separately from successful calls.
+
 ### What a green run does not cover
 
 Two limits worth knowing before reading a green dev run as proof:
@@ -665,19 +769,25 @@ infra-local and browser setup, is in [network-coverage.md](network-coverage.md).
 A stage running an older server can fail this matrix; validate against the
 current infra-local source and record the deployed revision separately.
 
-`test_cli_run_foreground_streams_command_output` is marked the same conditional
-way for a different reason. `boxlite run
-<image> <cmd>` without `-d` is create → WS `/boxes/{id}/attach` → `POST
-/start`, and on a cloud stage that upgrade comes back a bare 503 whose body
-(`upstream connect error or disconnect/reset before headers`) is an envelope
-the API never writes — so it is the load balancing in front of the API that
-refuses, though which hop is not established. Every other CLI case detaches,
-so nothing else touched that socket and the failure was invisible to a green
-suite. A local stack has no load balancer in front of `boxlite-api` on `:3000`
-(its `:3001` proxy serves box previews, not API ingress), so the mark applies
-only when the stage host is remote; what a local stack does with the attached
-form has not been tested. The create lands before the 503, so the case names
-its box and removes it by name in `finally` — the id is never printed.
+`test_cli_run_foreground_streams_command_output` carries an unconditional
+`strict=True` `xfail` with stage-specific reasons. Foreground `boxlite run
+<image> <cmd>` (without `-d`) executes create → WS `/boxes/{id}/attach` →
+`POST /start`, whereas every other CLI case detaches. Unlike `boxlite serve`,
+which leaves created boxes `Configured` and prepares the container for
+pre-start main attach, the managed stack fails this sequence in both modes:
+
+- On a remote cloud stage, the load balancing in front of the API refuses the
+  WS `/boxes/{id}/attach` upgrade with a bare 503 (`upstream connect error or
+  disconnect/reset before headers`), an envelope the API never writes.
+- On the local managed stack (`boxlite-api` on `:3000`, with no API load
+  balancer), `POST /boxes` auto-starts the box before WS `/boxes/{id}/attach`
+  arrives; `apps/runner`'s `AttachMain` only attaches to a live main session
+  in guest inventory and returns 404 (`execution not found`) for a short
+  command that already exited.
+
+Because `POST /boxes` succeeds before attach fails in both environments, the
+case names its box and removes it by name in `finally` — the ID is never
+printed.
 
 ### Boxes must not outlive their run
 
@@ -687,7 +797,17 @@ what killed the last dev run before this was fixed — run 30787280531: 53
 failures, every one `Organization quota exceeded: disk limit exceeded (max
 512GB)`.
 
-Two things keep that from recurring:
+Use `box_cleanup.remove_box(rt, key)` for teardown. It resolves an owned name
+to an ID, requests forced deletion and checks that the ID disappears. Cleanup
+retries DELETE for a pending state change (409, or 400 on older deployments).
+When the API accepts deletion or explicitly reports that this Box is already
+being deleted, cleanup only polls for absence. Other conflicts fail immediately.
+The default limits are three transient errors and 30 seconds. SimpleBox and CodeBox
+cases choose a random name before startup so a partial start can be cleaned
+up even when the SDK cannot expose the ID. A name conflict leaves the existing
+Box alone.
+
+Two safeguards also cover interrupted runs:
 
 - `conftest.bound_box_lifetime` fills in `auto_stop` / `auto_delete` on every
   box created through the SDK, and `conftest.with_bounded_lifetime` names and

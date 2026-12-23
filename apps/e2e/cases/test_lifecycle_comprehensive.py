@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import asyncio
 
-import boxlite
 import pytest
-
+from box_cleanup import remove_box
 from conftest import drain, wait_for_box_state, wait_until_unlisted
 
+import boxlite
 
 # ── stop / start preserves data ────────────────────────────────────
 
@@ -227,3 +227,22 @@ async def test_remove_already_removed_returns_not_found(rt, image):
     await rt.remove(b.id, force=True)
     with pytest.raises(Exception):
         await rt.remove(b.id, force=True)
+
+
+async def test_fractional_cpu_survives_restart(rt, image):
+    box = await rt.create(boxlite.BoxOptions(image=image, cpus=0.5, auto_remove=False))
+    try:
+        assert (await rt.get_info(box.id)).cpus == 0.5
+        await box.stop()
+        await wait_for_box_state(rt, box.id, "stopped")
+        restarted = await rt.get(box.id)
+        await restarted.start()
+        info = await wait_for_box_state(rt, box.id, "running")
+        assert info.cpus == 0.5
+        assert next(b for b in await rt.list_info() if b.id == box.id).cpus == 0.5
+        probe = await restarted.exec("nproc", [])
+        stdout, stderr = await drain(probe)
+        assert (await asyncio.wait_for(probe.wait(), 15)).exit_code == 0, stderr
+        assert int(stdout) == 1
+    finally:
+        await remove_box(rt, box.id)

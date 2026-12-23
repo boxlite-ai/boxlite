@@ -8,11 +8,10 @@ struct Reporting;
 impl VmControl for Reporting {
     fn memory_status(&self, _: Duration) -> VmmResult<MemoryStatus> {
         Ok(MemoryStatus {
-            boot_mib: 512,
-            max_mib: 2048,
-            target_mib: 1024,
-            plugged_mib: Some(768),
-            mapped_mib: None,
+            requested_mib: 512,
+            plugged_mib: 256,
+            mapped_mib: 384,
+            retained_empty_mib: 128,
         })
     }
 }
@@ -47,13 +46,14 @@ fn vm_contract_all_controls_are_optional() {
     unsupported(vm.memory_status(timeout));
     unsupported(vm.set_vcpu_count(2, timeout));
     unsupported(vm.vcpu_status());
-    unsupported(vm.save_checkpoint(&CheckpointTarget("checkpoint".into())));
+    unsupported(vm.save_checkpoint(&CheckpointTarget::in_dir("checkpoint")));
     let reporting: &dyn VmControl = &Reporting;
     unsupported(reporting.stop());
     let status = reporting.memory_status(timeout).unwrap();
-    assert_eq!(status.target_mib, 1024);
-    assert_eq!(status.plugged_mib, Some(768));
-    assert_eq!(status.mapped_mib, None);
+    assert_eq!(status.requested_mib, 512);
+    assert_eq!(status.plugged_mib, 256);
+    assert_eq!(status.mapped_mib, 384);
+    assert_eq!(status.retained_empty_mib, 128);
 }
 
 use std::sync::mpsc;
@@ -234,7 +234,7 @@ async fn vm_contract_start_and_reconnect() {
     unsupported(vm.set_vcpu_count(2, timeout).await);
     unsupported(vm.vcpu_status().await);
     unsupported(
-        vm.save_checkpoint(&CheckpointTarget(dir.path().to_owned()), timeout)
+        vm.save_checkpoint(&CheckpointTarget::in_dir(dir.path()), timeout)
             .await,
     );
     unsupported(vm.resize_disk(4096, timeout).await);

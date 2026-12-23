@@ -140,10 +140,8 @@ impl RunnerRegistry {
         let id = spec.container_id.clone();
         let result = self.create_init(spec, fds);
         match &result {
-            // The guest console marker identifies the launch path even when
-            // boot timing is disabled.
             Ok(Spawned { pid, .. }) => {
-                eprintln!("[zygote] init build: container_id={id} pid={pid}")
+                tracing::debug!(container_id = %id, %pid, "[zygote] init build");
             }
             Err(
                 RunError::Failed(error)
@@ -229,6 +227,12 @@ impl RunnerRegistry {
         }
     }
 
+    pub(super) fn set_memory_max(&mut self, id: &str, bytes: u64) -> Result<(), RunError> {
+        self.drain_stale_cgroups();
+        let entry = self.entries.get(id).map(|entry| entry.cgroup.as_ref());
+        set_entry_memory_max(entry, id, bytes, cgroup::Cgroup::set_memory_max)
+    }
+
     pub(super) fn remove(&mut self, id: &str) -> io::Result<()> {
         self.drain_stale_cgroups();
         let result = self.signal(id, true);
@@ -248,5 +252,60 @@ impl Drop for RunnerRegistry {
         for id in self.entries.keys() {
             let _ = self.signal(id, true);
         }
+    }
+}
+
+fn set_entry_memory_max<C>(
+    entry: Option<Option<&C>>,
+    id: &str,
+    bytes: u64,
+    write: impl FnOnce(&C, u64) -> io::Result<()>,
+) -> Result<(), RunError> {
+    let cgroup = entry
+        .ok_or_else(|| RunError::Failed(format!("container {id} not found")))?
+        .ok_or_else(|| {
+            RunError::Failed(format!("container {id} has no cgroup to update memory.max"))
+        })?;
+    write(cgroup, bytes)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn set_entry_memory_max_handles_missing_no_cgroup_and_active_cgroup() {
+        // Unknown container returns RunError::Failed("container ... not found").
+        let missing = set_entry_memory_max::<()>(None, "ghost", 1024, |_, _| Ok(()));
+        assert!(matches!(
+            missing,
+            Err(RunError::Failed(ref msg)) if msg.contains("not found")
+        ));
+
+        // Container without a cgroup returns RunError::Failed containing "has no cgroup".
+        let no_cgroup = set_entry_memory_max::<()>(Some(None), "no-cg", 1024, |_, _| Ok(()));
+        assert!(matches!(
+            no_cgroup,
+            Err(RunError::Failed(ref msg)) if msg.contains("has no cgroup")
+        ));
+
+        // Container with a cgroup delegates to the writer and propagates IO errors.
+        let written = Cell::new(None);
+        let ok = set_entry_memory_max(Some(Some(&written)), "with-cg", 2048, |slot, bytes| {
+            slot.set(Some(bytes));
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert_eq!(written.get(), Some(2048));
+
+        let io_err = set_entry_memory_max(Some(Some(&written)), "with-cg", 4096, |_, _| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        });
+        assert!(matches!(
+            io_err,
+            Err(RunError::Failed(ref msg)) if msg.contains("denied")
+        ));
     }
 }

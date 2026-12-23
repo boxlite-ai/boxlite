@@ -152,7 +152,7 @@ describe('Checkpoint inventory', () => {
     expect(document.body.textContent).toContain('No checkpoints match your filter')
     await click('Clear filter')
     expect((document.querySelector('[aria-label="Filter checkpoints"]') as HTMLInputElement).value).toBe('')
-    expect(document.querySelector('[aria-label="Create Box from base"]')).not.toBeNull()
+    expect(document.querySelector('[aria-label="New Box from base"]')).not.toBeNull()
   })
 
   it('explains an invalid capture name without changing optional naming or submit validation', async () => {
@@ -173,7 +173,7 @@ describe('Checkpoint inventory', () => {
 
   it('explains an invalid Box name without submitting an import', async () => {
     await render()
-    await click('Create Box from base')
+    await click('New Box from base')
     input('Box name', 'invalid name')
     await settle()
     const field = document.querySelector('[aria-label="Box name"]')!
@@ -378,9 +378,7 @@ describe('Checkpoint inventory', () => {
       await vi.advanceTimersByTimeAsync(5001)
     })
     expect(state.api.listCheckpoints).toHaveBeenCalledTimes(2)
-    expect((document.querySelector('[aria-label="Create Box from building"]') as HTMLButtonElement).disabled).toBe(
-      false,
-    )
+    expect((document.querySelector('[aria-label="New Box from building"]') as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('captures without execution overrides and sends the selected organization', async () => {
@@ -395,7 +393,7 @@ describe('Checkpoint inventory', () => {
 
   it('creates a new Box with only the saved checkpoint and optional name', async () => {
     await render()
-    await click('Create Box from base')
+    await click('New Box from base')
     input('Box name', 'worker')
     await submit()
     expect(state.api.createBoxFromCheckpoint).toHaveBeenCalledWith('org-1', 'checkpoint-1', 'worker')
@@ -411,7 +409,7 @@ describe('Checkpoint inventory', () => {
       }),
     )
     await render()
-    await click('Create Box from base')
+    await click('New Box from base')
     await submit()
     expect(document.querySelector('a[href="/dashboard/boxes/accepted-box"]')).not.toBeNull()
     expect(document.querySelector<HTMLButtonElement>('form button[type="submit"]')!.disabled).toBe(true)
@@ -457,7 +455,7 @@ describe('Checkpoint inventory', () => {
         }),
     )
     await render()
-    await click('Create Box from base')
+    await click('New Box from base')
     await submit()
     state.org = 'org-2'
     state.api.listCheckpoints.mockResolvedValue([])

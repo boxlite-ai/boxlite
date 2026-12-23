@@ -1,31 +1,46 @@
-# Native VMM engine (RC)
+# Native VMM engine
 
 The native engine runs a box on BoxLite's own VMM (`boxlite-vmm`) instead of
-libkrun. It is a release-candidate feature for the VMM milestones: disabled by
-default, Linux x86_64 only, supported only by the local runtime, and it may
-change without the compatibility guarantees of BoxLite's stable CLI and Rust
-API. It has no CLI flag yet.
-
-The experimental integration attaches virtio-blk, reporting balloon, vsock,
-aggregate virtio-fs, Linux gvproxy networking and virtio-console. It boots the
-pinned kernel and guest root, receives the guest ready notification and can
-initialize and execute an Alpine box. Unsupported requests fail explicitly:
-missing/non-ELF kernels, a virtio-fs root, checkpoint restore and datagram
+the default `libkrun` engine. It currently targets Linux x86_64 and supports
+virtio-blk, reporting balloon, vsock, aggregate virtio-fs, Linux gvproxy
+networking, and virtio-console. Unsupported requests fail explicitly:
+missing or non-ELF kernels, a virtio-fs root, checkpoint restore, and datagram
 network backends.
 
-The engine takes its kernel from the custom-kernel RC until the runtime bundles
-one: build it with `make vmm:boot` and pass `target/vmm/boot/x86_64/vmlinux`.
-Opt in to both capabilities for every process that creates, starts, or restarts
-the box. The library does not read `BOXLITE_EXPERIMENTAL`:
+Selecting a VMM (`libkrun` or `native`) is a formal local-runtime option on
+`create` and `run`. Because the native VMM does not bundle a kernel yet,
+passing a kernel via `--kernel` or `advanced.kernel` requires the
+`custom-kernel` RC feature (build the pinned kernel with `make vmm:boot` and
+pass `target/vmm/boot/x86_64/vmlinux`). Runtime directory mounts (`boxlite mount`
+/ `box.mount()`) require a Linux x86_64 native box without `CAP_SYS_ADMIN`.
+
+## Selecting the VMM
+
+### CLI
+
+```bash
+BOXLITE_EXPERIMENTAL=custom-kernel boxlite run \
+  --vmm native \
+  --kernel /absolute/path/to/vmlinux \
+  --kernel-format elf \
+  --rm alpine:latest echo hello
+
+boxlite inspect -f '{{.Vmm}}' <box-id>
+```
+
+Use `--vmm libkrun` to request libkrun explicitly, or omit `--vmm` to keep
+the default (`libkrun`). `--vmm` is supported by the local runtime only and
+cannot be combined with `--checkpoint`.
+
+### Rust
 
 ```rust
 use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
-use boxlite::experimental::{native_vmm, ExperimentalFeature, RuntimeBuilder};
-use boxlite::{BoxOptions, BoxliteOptions};
+use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
+use boxlite::{BoxOptions, BoxliteOptions, VmmKind};
 
 let runtime = RuntimeBuilder::new(BoxliteOptions::default())
     .enable(ExperimentalFeature::CustomKernel)
-    .enable(ExperimentalFeature::NativeVmm)
     .build()?;
 
 let mut options = BoxOptions::default();
@@ -33,25 +48,36 @@ custom_kernel::configure(
     &mut options,
     KernelOptions::new("/absolute/path/to/vmlinux").with_format(KernelFormat::Elf),
 );
-native_vmm::configure(&mut options);
+options.advanced.vmm = Some(VmmKind::Native);
 
 let box_ = runtime.create(options, None).await?;
+assert_eq!(box_.info().await?.vmm, Some(VmmKind::Native));
 ```
 
-The engine choice is persisted with the box and rechecked on every start, so a
-later start needs the same opt-in. It is immutable for an existing box:
-`get_or_create` refuses to reuse a box that runs on another engine, and a
-request without an engine asks for the default Libkrun engine, so it does not
-reuse a native box either. The REST
-runtime rejects the option, and a REST server rejects uploaded archives that
-carry it.
+### SDKs
+
+Every SDK selects the VMM on `AdvancedBoxOptions` (`"libkrun"` or `"native"`,
+unset for default) for local runtimes and exposes the persisted VMM on `BoxInfo`
+(empty / unset for REST boxes):
+
+- **Python**: `BoxOptions(image="alpine:latest", advanced=AdvancedBoxOptions(vmm="native"))`, read via `info.vmm` (`None` over REST).
+- **Node/TS**: `{ image: "alpine:latest", advanced: { vmm: "native" } }` (`BoxVmm = "libkrun" | "native"`), read via `info.vmm` (`undefined` over REST).
+- **Go**: `advanced.SetVmm(boxlite.VmmNative)` (or `boxlite.VmmLibkrun`), read via `info.Vmm` (`""` over REST).
+- **C**: `boxlite_advanced_options_set_vmm(advanced, "native", &error)`, read via `info->vmm` (`NULL` over REST).
+
+The VMM choice is persisted with the box and is immutable after creation:
+`get_or_create` refuses to reuse a box running on a different VMM, and a
+request without a `vmm` asks for the default `libkrun` VMM, so it does not
+reuse a native box either. The REST runtime rejects `advanced.vmm` (`Unsupported`),
+and uploaded archives containing `advanced.vmm` are rejected on REST import.
 
 ## Nested KVM
 
 On Linux x86_64, rebuild the kernel with `make vmm:boot:host`.
-Enable `ExperimentalFeature::NestedVirtualization` alongside the two features
-above and keep these permissions on restart. Before creating the box, call
-`boxlite::experimental::nested_virtualization::configure(&mut options)`.
+Enable `ExperimentalFeature::NestedVirtualization` alongside
+`ExperimentalFeature::CustomKernel` and keep these permissions on restart.
+Before creating the box, set `options.advanced.vmm = Some(VmmKind::Native)`
+and call `boxlite::experimental::nested_virtualization::configure(&mut options)`.
 
 The host must enable nested KVM and expose VMX or SVM in its supported guest
 CPUID. Build KVM and the matching vendor driver into the guest kernel.

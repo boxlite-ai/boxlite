@@ -12,6 +12,8 @@ import { extendTailwindMerge } from 'tailwind-merge'
 // so a component's default `text-section` survives the merge and wins the cascade.
 const twMerge = extendTailwindMerge({
   extend: {
+    // A joined control can override the shared radius with rounded-none.
+    theme: { radius: ['inset', 'control', 'surface'] },
     classGroups: {
       'font-size': [{ text: ['label', 'meta', 'body', 'em', 'section', 'page'] }],
     },

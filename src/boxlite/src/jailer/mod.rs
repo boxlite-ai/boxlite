@@ -111,6 +111,25 @@ pub(crate) fn reap_box(_box_id: &crate::runtime::id::BoxID) -> bool {
     false
 }
 
+/// Reap any OS processes still belonging to a box's sandbox, propagating
+/// unexpected `cgroup.kill` write failures.
+///
+/// Returns `Ok(true)` when the kill file was written, `Ok(false)` when no
+/// cgroup exists, `cgroup.kill` is unsupported on this host, or the platform
+/// has no host-side sandbox process tree to reap, and `Err(e)` when writing
+/// `cgroup.kill` fails for any other reason (for example `EACCES`, `EPERM`,
+/// `EIO`, `EROFS`, or `EISDIR`).
+#[cfg(target_os = "linux")]
+pub(crate) fn try_reap_box(box_id: &crate::runtime::id::BoxID) -> std::io::Result<bool> {
+    cgroup::try_kill_cgroup(box_id)
+}
+
+/// See the Linux variant. No host-side sandbox process tree to reap here.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn try_reap_box(_box_id: &crate::runtime::id::BoxID) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 // Volume specification (convenience re-export)
 pub use crate::runtime::options::VolumeSpec;
 use crate::runtime::options::{MountSpec, MountType};
@@ -831,7 +850,7 @@ impl<S: Sandbox> Jailer<S> {
                     .map(|name| sockets.real_dir().join(name));
                 std::iter::once(binding).chain(real)
             };
-            let mut bind = vec![sockets.box_sock()];
+            let mut bind = vec![sockets.box_sock(), sockets.vmm_sock()];
             let mut connect = vec![sockets.ready_sock()];
             if self.network_backend_enabled {
                 bind.extend([
@@ -1774,6 +1793,8 @@ mod tests {
                 "net.sock",
                 "net.sock-krun.sock",
                 "net.sock-krun.sock",
+                "vmm.sock",
+                "vmm.sock",
             ]
         );
         assert_eq!(
@@ -1853,7 +1874,7 @@ mod tests {
 
         assert_eq!(
             socket_names(&ctx.unix_sockets.bind),
-            ["box.sock", "box.sock"]
+            ["box.sock", "box.sock", "vmm.sock", "vmm.sock"]
         );
         assert_eq!(
             socket_names(&ctx.unix_sockets.connect),
@@ -2035,6 +2056,89 @@ mod tests {
         assert!(
             !marker.exists(),
             "fail-closed command must not execute the target binary"
+        );
+    }
+
+    #[test]
+    fn x86_64_seccomp_vmm_profiles_allow_checkpoint_and_socket_syscalls() {
+        let profiles = [
+            (
+                "x86_64-unknown-linux-gnu.json",
+                include_str!("../../resources/seccomp/x86_64-unknown-linux-gnu.json"),
+            ),
+            (
+                "x86_64-unknown-linux-musl.json",
+                include_str!("../../resources/seccomp/x86_64-unknown-linux-musl.json"),
+            ),
+        ];
+        let required = [
+            "fchmodat",
+            "renameat2",
+            "rmdir",
+            "ftruncate",
+            "lseek",
+            "pread64",
+            "pwrite64",
+            "fsync",
+            "bind",
+            "listen",
+            "accept4",
+            "mmap",
+            "madvise",
+            "unlinkat",
+        ];
+
+        for (name, raw) in profiles {
+            let doc: serde_json::Value =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name}: invalid json: {e}"));
+            let filter = doc["vmm"]["filter"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}: missing vmm.filter array"));
+
+            for syscall in required {
+                assert!(
+                    filter.iter().any(|entry| entry["syscall"] == syscall),
+                    "{name}: vmm.filter missing required syscall {syscall}"
+                );
+            }
+
+            assert!(
+                !filter.iter().any(|entry| entry["syscall"] == "faccessat"),
+                "{name}: vmm.filter must not allow unconstrained faccessat"
+            );
+
+            let faccessat2_rules: Vec<_> = filter
+                .iter()
+                .filter(|entry| entry["syscall"] == "faccessat2")
+                .collect();
+            assert!(
+                !faccessat2_rules.is_empty(),
+                "{name}: vmm.filter missing AT_EACCESS-bounded faccessat2 rule"
+            );
+            for rule in faccessat2_rules {
+                let args = rule["args"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{name}: faccessat2 rule must retain args bounds"));
+                for condition in [
+                    serde_json::json!({"index": 3, "type": "dword", "op": "eq", "val": 512}),
+                    serde_json::json!({"index": 2, "type": "dword", "op": "le", "val": 7}),
+                ] {
+                    assert!(
+                        args.contains(&condition),
+                        "{name}: faccessat2 rule missing bound {condition}: {rule}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_reap_box_absent_returns_ok_false() {
+        let box_id =
+            crate::runtime::id::BoxID::parse("nonexistentbox000000000000").expect("valid box id");
+        assert!(
+            !try_reap_box(&box_id).expect("absent box must return Ok(false)"),
+            "try_reap_box must return Ok(false) when no box cgroup exists"
         );
     }
 }

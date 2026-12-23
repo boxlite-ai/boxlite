@@ -103,16 +103,23 @@ fn checked_handle(
     }
 }
 
-/// Reopens and verifies a non-root inode, returning the reopened object's
-/// actual host identity key so aggregate and backend stay aligned.
-fn reopen_node(node: &NodeState, backend: &PassthroughFs) -> io::Result<InodeAltKey> {
+/// Reopens a non-root inode, returning the reopened object's actual host
+/// identity key so aggregate and backend stay aligned. Unless `rebind_root` is
+/// set, the reopened object must match the saved `(dev, ino)` and file handle.
+fn reopen_node(
+    node: &NodeState,
+    backend: &PassthroughFs,
+    rebind_root: bool,
+) -> io::Result<InodeAltKey> {
     let NodeLocation::Path(path) = &node.location else {
         return Err(mismatch("saved without a path".into()));
     };
     let file = backend.open_beneath(path)?;
     let key = InodeAltKey::of(&file)?;
-    let handle = checked_handle(&node.handle, || file_handle(&file))?;
-    verify(node, key.parts(), handle)?;
+    if !rebind_root {
+        let handle = checked_handle(&node.handle, || file_handle(&file))?;
+        verify(node, key.parts(), handle)?;
+    }
     // One backend lookup belongs to the aggregate until its last Node reference drops.
     backend.restore_inode(node.local, file, key.clone(), node.lookups + 1)?;
     Ok(key)
@@ -280,10 +287,19 @@ impl AggregateFs {
     /// Builds the aggregate that `saved` describes over the directories the
     /// caller supplies, one per export.
     ///
-    /// Export roots must match. Unrecoverable children and handles retain their
-    /// guest numbers and return ESTALE until the guest drops its references.
-    /// A failed restore drops the unpublished aggregate.
-    pub(crate) fn restore(saved: &FsState, directories: Vec<RestoreExport>) -> io::Result<Self> {
+    /// When `rebind_root` is false, export roots and live children must match
+    /// their saved `(dev, ino)` and file handle. When `rebind_root` is true,
+    /// export roots and reopened children bind to their new host `(dev, ino,
+    /// mnt_id)` keys while preserving guest inode numbers; saved identities are
+    /// not pre-populated so source-box keys cannot collide or linger.
+    /// Unrecoverable children and handles retain their guest numbers and return
+    /// ESTALE until the guest drops its references. A failed restore drops the
+    /// unpublished aggregate.
+    pub(crate) fn restore(
+        saved: &FsState,
+        directories: Vec<RestoreExport>,
+        rebind_root: bool,
+    ) -> io::Result<Self> {
         let mut fs = Self::new(Vec::new())?;
         // The aggregate is not published yet, so nothing else can reach either table.
         let registry = fs.registry.get_mut().unwrap();
@@ -335,8 +351,10 @@ impl AggregateFs {
                 .ok()
                 .map(|index| &saved.nodes[index])
                 .ok_or_else(|| mismatch(format!("export {} has no root node", entry.name)))?;
-            let handle = checked_handle(&root.handle, || backend.root_handle())?;
-            verify(root, backend.root_key(), handle)?;
+            if !rebind_root {
+                let handle = checked_handle(&root.handle, || backend.root_handle())?;
+                verify(root, backend.root_key(), handle)?;
+            }
             let export = Arc::new(Export {
                 name: CString::new(entry.name.clone()).map_err(|_| errno(libc::EINVAL))?,
                 root: entry.root,
@@ -348,21 +366,28 @@ impl AggregateFs {
             registry.exports.insert(entry.root, export);
         }
         // A visible inode number outlives its node, so the identities travel on their own.
+        // Rebinding skips pre-populating source-box keys so old `(dev, ino, mnt_id)`
+        // entries cannot collide with reused keys or linger as orphans.
         let mut saved_keys = BTreeMap::new();
-        for identity in &saved.identities {
-            let key = InodeAltKey::from_parts((identity.dev, identity.ino, identity.mount_id));
-            saved_keys.insert(identity.identity, key.clone());
-            state
-                .identities
-                .insert((identity.export_root, key), identity.identity);
+        if !rebind_root {
+            for identity in &saved.identities {
+                let key = InodeAltKey::from_parts((identity.dev, identity.ino, identity.mount_id));
+                saved_keys.insert(identity.identity, key.clone());
+                state
+                    .identities
+                    .insert((identity.export_root, key), identity.identity);
+            }
         }
-        for node in saved
+        let mut rebound_host_inodes = BTreeMap::new();
+        let non_root_nodes: Vec<&NodeState> = saved
             .nodes
             .iter()
             .filter(|node| !registry.exports.contains_key(&node.node))
-        {
+            .collect();
+        let mut reopened = Vec::with_capacity(non_root_nodes.len());
+        for node in non_root_nodes {
             let export = &registry.exports[&node.export_root];
-            let stale = match reopen_node(node, &export.backend) {
+            let stale = match reopen_node(node, &export.backend, rebind_root) {
                 Ok(key) => {
                     state.local_ids.insert((export.root, node.local), node.node);
                     let saved_key = saved_keys.remove(&node.identity);
@@ -374,6 +399,10 @@ impl AggregateFs {
                         && *old.get() == node.identity
                     {
                         old.remove();
+                    }
+                    if rebind_root {
+                        let (dev, ino, _) = key.parts();
+                        rebound_host_inodes.insert((export.root, node.identity), (dev, ino));
                     }
                     // Record the reopened object's actual `(dev, ino, mnt_id)` so
                     // aggregate and backend identity lookups always agree.
@@ -388,6 +417,21 @@ impl AggregateFs {
                     })
                 }
             };
+            reopened.push((node, stale));
+        }
+        // A stale node and its rebound live replacement share one guest identity;
+        // keep their saved `(dev, ino)` aligned regardless of node order so a
+        // subsequent `export_state` -> `state::encode` passes `check_nodes`.
+        for (node, mut stale) in reopened {
+            let export = &registry.exports[&node.export_root];
+            if rebind_root
+                && let Some(stale) = stale.as_mut()
+                && let Some(&(dev, ino)) =
+                    rebound_host_inodes.get(&(node.export_root, node.identity))
+            {
+                stale.dev = dev;
+                stale.ino = ino;
+            }
             state.nodes.insert(
                 node.node,
                 NodeRecord {

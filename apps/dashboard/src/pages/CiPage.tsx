@@ -15,14 +15,11 @@ export default function CiPage({ tab }: { tab: 'runners' | 'connects' }) {
   const { selectedOrganization } = useSelectedOrganization()
   if (!selectedOrganization) return null
   return (
-    <div className="page-container flex h-[var(--app-content-height,calc(100svh_-_60px))] min-h-0 flex-col pt-5 lg:pt-[26px]">
-      <div className="resource-page-header">
-        <h1 className="font-display text-page font-semibold text-foreground">CI</h1>
-        <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-body leading-relaxed text-muted-foreground">
-          <p>Run GitHub Actions on BoxLite.</p>
-          <CiJobSetup key={selectedOrganization.id} label="How to run a job" />
-        </div>
-      </div>
+    <div className="page-container resource-inventory">
+      <header className="resource-page-header">
+        <h1 className="resource-title">CI</h1>
+        <CiJobSetup key={selectedOrganization.id} label="How to run a job" />
+      </header>
       <Tabs
         value={tab}
         onValueChange={(value) => navigate(value === 'connects' ? RoutePath.CI_CONNECTS : RoutePath.CI)}

@@ -206,6 +206,23 @@ func TestCheckpointClientRestorePropagatesInvalidAdmission(t *testing.T) {
 	}
 }
 
+func TestCheckpointDestroyWithoutHistorySkipsLookup(t *testing.T) {
+	useVolumeMountBasePath(t, t.TempDir())
+	var deletes atomic.Int32
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != "/v1/boxes/public" || r.URL.Query().Get("force") != "true" {
+			t.Errorf("unexpected runtime request: %s %s", r.Method, r.URL)
+			http.Error(w, "lookup unavailable", http.StatusConflict)
+			return
+		}
+		deletes.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	if err := client.Destroy(t.Context(), "public"); err != nil || deletes.Load() != 1 {
+		t.Fatalf("Destroy returned %v, got %d forced deletes, want one", err, deletes.Load())
+	}
+}
+
 func TestCheckpointClientLifecycleUsesNativeRESTUnderTargetLease(t *testing.T) {
 	for _, action := range []string{"start", "stop", "export"} {
 		for _, scenario := range []string{"success", "lookup-error", "native-error"} {
@@ -301,7 +318,7 @@ func TestCheckpointNativeAdapterLookupAndRemoval(t *testing.T) {
 				_, _ = io.WriteString(w, checkpointWireBox("native-target", "target", "stopped", "alpine:latest"))
 			})
 			native := nativeCheckpointRecovery{client: client, target: "target"}
-			info, err := native.Lookup(t.Context(), "target")
+			info, err := native.Lookup(t.Context(), "target", "")
 			switch status {
 			case http.StatusOK:
 				if err != nil || info == nil || info.ID != "native-target" || info.State != "stopped" {
@@ -371,7 +388,7 @@ func TestCheckpointNativeAdapterImport(t *testing.T) {
 			client.testAgentRoot = root
 			path := legacyAgentArchive(t, root)
 			native := nativeCheckpointRecovery{client: client, target: "target"}
-			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
+			source := &checkpoint.DownloadedArchive{Path: path, RestoreKey: "target/1/op", Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
 			id, err := native.Import(t.Context(), source, map[string]string{"BOXLITE_BOX_ID": "target"}, "checkpoint-test")
 			if fail {
 				if err == nil {
@@ -488,7 +505,7 @@ func TestLegacyAgentImportRequiresDestinationInstallation(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"missing"}}`)
 	})
 	client.testAgentRoot = t.TempDir()
-	source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
+	source := &checkpoint.DownloadedArchive{Path: path, RestoreKey: "target/1/op", Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
 	recovery := nativeCheckpointRecovery{client: client, target: "target"}
 	for _, kind := range []string{"migration", "checkpoint"} {
 		t.Run(kind, func(t *testing.T) {

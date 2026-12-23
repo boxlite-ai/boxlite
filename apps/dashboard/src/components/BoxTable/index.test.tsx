@@ -9,14 +9,19 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Box, BoxDesiredState, BoxProgressPhase, BoxState } from '@boxlite-ai/api-client'
 import { BoxTable } from './index'
+import { BoxBrowser } from './BoxBrowser'
 import { type BoxTableProps } from './types'
 import { toast } from 'sonner'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn() } }))
+vi.mock('@/hooks/useRegions', () => ({ useRegions: () => ({ getRegionName: () => 'US West' }) }))
+vi.mock('@/hooks/useBoxMetrics', () => ({ useBoxMetrics: () => ({}) }))
+
+const access = vi.hoisted(() => ({ canMutate: true }))
 
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
-    authenticatedUserHasPermission: () => true,
+    authenticatedUserHasPermission: () => access.canMutate,
   }),
 }))
 
@@ -75,7 +80,6 @@ const baseProps: BoxTableProps = {
   data: Array.from({ length: 25 }, (_, index) => makeBox(`${index + 1}`)),
   boxIsLoading: {},
   boxStateIsTransitioning: {},
-  loading: false,
   handleStart: vi.fn(),
   handleStop: vi.fn(),
   handleDelete: vi.fn(),
@@ -105,6 +109,7 @@ describe('BoxTable pagination controls', () => {
   })
 
   afterEach(() => {
+    access.canMutate = true
     act(() => {
       root?.unmount()
     })
@@ -131,7 +136,6 @@ describe('BoxTable pagination controls', () => {
 
   it.each([
     ['Start', BoxState.STOPPED, 'handleStart'],
-    ['Stop', BoxState.STARTED, 'handleStop'],
     ['Recover', BoxState.ERROR, 'handleRecover'],
   ] as const)('dispatches %s for the selected box without opening its row', (label, state, handler) => {
     const box = { ...makeBox('action-target'), state, recoverable: true }
@@ -157,7 +161,7 @@ describe('BoxTable pagination controls', () => {
 
   it.each(['metaKey', 'ctrlKey', 'shiftKey', 'altKey'])('preserves native detail navigation for %s', (modifier) => {
     const props = renderBoxTable({ data: [makeBox('native')] })
-    const link = document.querySelector<HTMLAnchorElement>('a[href="/dashboard/boxes/native"]')!
+    const link = getRequiredElement<HTMLAnchorElement>('a[href="/dashboard/boxes/native"]')
     const event = new MouseEvent('click', { bubbles: true, cancelable: true, [modifier]: true })
     act(() => link.dispatchEvent(event))
     expect(event.defaultPrevented).toBe(false)
@@ -166,17 +170,41 @@ describe('BoxTable pagination controls', () => {
 
   it('keeps detail links native when no row callback is provided', () => {
     renderBoxTable({ data: [makeBox('native')], onRowClick: undefined })
-    const link = document.querySelector<HTMLAnchorElement>('a[href="/dashboard/boxes/native"]')!
+    const link = getRequiredElement<HTMLAnchorElement>('a[href="/dashboard/boxes/native"]')
     const event = new MouseEvent('click', { bubbles: true, cancelable: true })
     act(() => link.dispatchEvent(event))
     expect(event.defaultPrevented).toBe(false)
   })
 
-  it.each(['Enter', ' '])('keeps %s on a nested copy button out of card navigation', (key) => {
+  it('links only idle running Boxes to their own Terminal on both layouts', () => {
+    const running = { ...makeBox('running'), state: BoxState.STARTED }
+    renderBoxTable({
+      data: [running, makeBox('stopped'), { ...running, id: 'busy' }],
+      boxIsLoading: { busy: true },
+    })
+    const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[title="Open terminal in a new tab"]'))
+    expect(links.map((link) => link.getAttribute('href'))).toEqual(Array(2).fill('/dashboard/boxes/running/terminal'))
+  })
+
+  it('omits mutation controls for read-only members and preserves the Terminal link', () => {
+    access.canMutate = false
+    renderBoxTable({ data: [makeBox('stopped'), { ...makeBox('running'), state: BoxState.STARTED }] })
+    expect(document.querySelector('button[title="Start"],button[title="More"]')).toBeNull()
+    expect(document.querySelectorAll('a[title="Open terminal in a new tab"]')).toHaveLength(2)
+  })
+
+  it('keeps compact Box actions outside the navigation control', () => {
+    renderBoxTable({ data: [makeBox('sample')] })
+    const cards = getRequiredElement('[aria-label="Box cards"]')
+    const copy = cards.querySelector('button[title="Copy name"]')!
+    expect(copy.parentElement?.closest('button, a, [role="button"]')).toBeNull()
+  })
+
+  it.each(['Enter', ' '])('keeps %s on the copy button out of card navigation', (key) => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
     const props = renderBoxTable({ data: [makeBox('keyboard')] })
-    const card = document.querySelector<HTMLElement>('div[role="button"]')!
+    const card = getRequiredElement('[aria-label="Box cards"]')
     const copy = card.querySelector<HTMLButtonElement>('button[title="Copy name"]')!
     const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
     act(() => {
@@ -189,7 +217,8 @@ describe('BoxTable pagination controls', () => {
     act(() => copy.click())
     expect(writeText).toHaveBeenCalledWith('box-keyboard')
     expect(props.onRowClick).not.toHaveBeenCalled()
-    act(() => card.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })))
+    const open = getRequiredElement<HTMLButtonElement>('[aria-label="Box cards"] button[title="box-keyboard"]')
+    act(() => open.click())
     expect(props.onRowClick).toHaveBeenCalledTimes(1)
   })
 
@@ -208,14 +237,187 @@ describe('BoxTable pagination controls', () => {
     expect(props.handleRecover).not.toHaveBeenCalled()
   })
 
+  function focusBody() {
+    // jsdom ignores blur() on disabled buttons. Simulate Chromium moving focus to the body.
+    document.body.tabIndex = -1
+    document.body.focus()
+    document.body.removeAttribute('tabindex')
+    expect(document.activeElement).toBe(document.body)
+  }
+
+  const running = ['a', 'b', 'c'].map((id) => ({
+    ...makeBox(id),
+    state: BoxState.STARTED,
+    desiredState: BoxDesiredState.STARTED,
+  }))
+
+  function renderInspector(overrides: Partial<BoxTableProps> = {}) {
+    root ??= createRoot(document.body.appendChild(document.createElement('div')))
+    act(() => {
+      root?.render(
+        <BoxBrowser
+          {...baseProps}
+          data={running}
+          selectedId="a"
+          view="list"
+          listFallback={null}
+          onSelectionChange={vi.fn()}
+          {...overrides}
+        />,
+      )
+    })
+  }
+
+  function interruptFocus(button: HTMLButtonElement, overrides: Partial<BoxTableProps> = { isPageLocked: true }) {
+    button.focus()
+    expect(document.activeElement).toBe(button)
+    renderInspector(overrides)
+    expect(button.disabled).toBe(true)
+    focusBody()
+  }
+
+  it.each(['Next Box', 'Terminal', 'Stop'])(
+    'returns inspector focus to %s only for the same Box and control',
+    (name) => {
+      renderInspector()
+      const button = [...document.querySelectorAll<HTMLButtonElement>('aside button')].find(
+        (item) => (item.getAttribute('aria-label') ?? item.textContent) === name,
+      )
+      if (!button) throw new Error(`Missing inspector button: ${name}`)
+      interruptFocus(button)
+      renderInspector()
+      expect(document.activeElement).toBe(button)
+
+      interruptFocus(button)
+      const search = document.body.appendChild(document.createElement('input'))
+      search.focus()
+      search.blur()
+      renderInspector()
+      expect(document.activeElement).toBe(document.body)
+
+      interruptFocus(button)
+      renderInspector({ isPageLocked: true, selectedId: 'b' })
+      renderInspector({ selectedId: 'b' })
+      expect(document.querySelector('aside h2')?.textContent).toBe('box-b')
+      expect(button.isConnected && !button.disabled).toBe(true)
+      expect(document.activeElement).toBe(document.body)
+    },
+  )
+
+  it('discards inspector focus when reordering leaves Next Box disabled', () => {
+    renderInspector()
+    const next = getRequiredElement<HTMLButtonElement>('aside [aria-label="Next Box"]')
+    interruptFocus(next)
+    const focus = vi.spyOn(next, 'focus')
+    renderInspector({ data: [...running].reverse() })
+    expect(next.disabled).toBe(true)
+    expect(focus).not.toHaveBeenCalled()
+    focus.mockRestore()
+    expect(document.activeElement).toBe(document.body)
+    renderInspector()
+    expect(next.disabled).toBe(false)
+    interruptFocus(next)
+    renderInspector()
+    expect(document.activeElement).toBe(next)
+  })
+
+  it('restores inspector focus after polling but never after a Box operation alone', () => {
+    renderInspector()
+    const stop = getRequiredElement<HTMLButtonElement>('aside .box-panel-actions button:last-child')
+    expect(stop.textContent).toBe('Stop')
+    for (const key of ['boxIsLoading', 'boxStateIsTransitioning'] as const) {
+      interruptFocus(stop, { [key]: { a: true } })
+      const focus = vi.spyOn(stop, 'focus')
+      renderInspector()
+      expect(focus).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(document.body)
+      focus.mockRestore()
+    }
+    interruptFocus(stop)
+    renderInspector()
+    expect(document.activeElement).toBe(stop)
+    interruptFocus(stop)
+    renderInspector({ data: [makeBox('a')] })
+    expect(stop.isConnected).toBe(false)
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('returns focus after a poll unless the user focused another control', () => {
+    const props = renderBoxTable({ data: [makeBox('polling')], view: 'list' })
+    const trigger = getRequiredElement<HTMLButtonElement>('table [aria-label^="Actions for "]')
+    const search = document.body.appendChild(document.createElement('input'))
+    trigger.focus()
+    act(() => root?.render(<BoxTable {...props} isPageLocked />))
+    focusBody()
+    act(() => root?.render(<BoxTable {...props} />))
+    expect(document.activeElement).toBe(trigger)
+    act(() => root?.render(<BoxTable {...props} isPageLocked />))
+    search.focus()
+    act(() => root?.render(<BoxTable {...props} />))
+    expect(document.activeElement).toBe(search)
+  })
+
+  it('cancels focus restoration if the user visits search and leaves it during a poll', () => {
+    const props = renderBoxTable({ data: [makeBox('polling')], view: 'list' })
+    const trigger = getRequiredElement<HTMLButtonElement>('table [aria-label^="Actions for "]')
+    const search = document.body.appendChild(document.createElement('input'))
+    trigger.focus()
+    act(() => root?.render(<BoxTable {...props} isPageLocked />))
+    search.focus()
+    expect(document.activeElement).toBe(search)
+    search.blur()
+    expect(document.activeElement).toBe(document.body)
+    act(() => root?.render(<BoxTable {...props} />))
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('keeps an open actions menu mounted and blocks stale actions until refresh finishes', async () => {
+    const box = { ...makeBox('polling'), state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
+    const props = renderBoxTable({ data: [box], view: 'list' })
+    const trigger = getRequiredElement<HTMLButtonElement>('table [aria-label^="Actions for "]')
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+    })
+    const stop = getRequiredElement<HTMLElement>('[role="menuitem"]')
+    expect(stop.textContent?.trim()).toBe('Stop')
+    await act(async () => root?.render(<BoxTable {...props} isPageLocked />))
+    expect(trigger.isConnected).toBe(true)
+    expect(stop.isConnected).toBe(true)
+    expect(stop.getAttribute('aria-disabled')).toBe('true')
+    act(() => stop.click())
+    expect(props.handleStop).not.toHaveBeenCalled()
+    await act(async () => root?.render(<BoxTable {...props} />))
+    expect(stop.isConnected).toBe(true)
+    await act(async () => stop.click())
+    expect(props.handleStop).toHaveBeenCalledWith(box.id)
+  })
+
+  it.each(['tr', '.box-card'])('stops from the selected %s menu without opening details', async (selector) => {
+    const box = { ...makeBox('target'), state: BoxState.STARTED }
+    const props = renderBoxTable({ data: [box] })
+    expect(document.querySelector('button[title="Stop"]')).toBeNull()
+    await act(async () => {
+      getRequiredElement(selector + ' [aria-label="Actions for box-target"]').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0 }),
+      )
+    })
+    const stop = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent?.trim() === 'Stop',
+    )
+    if (!stop) throw new Error('Stop is missing from the Box menu')
+    await act(async () => stop.click())
+    expect(props.handleStop).toHaveBeenCalledWith(box.id)
+    expect(props.onRowClick).not.toHaveBeenCalled()
+  })
+
   it('opens checkpoint capture for the selected Box from More without opening its row', async () => {
     const box = { ...makeBox('capture-source'), desiredState: BoxDesiredState.STOPPED }
     const onCreateCheckpoint = vi.fn()
     const props = renderBoxTable({ data: [box], onCreateCheckpoint })
     await act(async () => {
-      document
-        .querySelector('[aria-label="More"]')!
-        .dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+      getRequiredElement('[aria-label^="Actions for "]').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0 }),
+      )
     })
     const action = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
       (item) => item.textContent?.trim() === 'Checkpoint',
@@ -230,9 +432,9 @@ describe('BoxTable pagination controls', () => {
     const box = { ...makeBox('busy-source'), desiredState: BoxDesiredState.STARTED }
     renderBoxTable({ data: [box], onCreateCheckpoint: vi.fn() })
     await act(async () => {
-      document
-        .querySelector('[aria-label="More"]')!
-        .dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+      getRequiredElement('[aria-label^="Actions for "]').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0 }),
+      )
     })
     expect(
       Array.from(document.querySelectorAll('[role="menuitem"]')).some(
@@ -246,10 +448,10 @@ describe('BoxTable pagination controls', () => {
     renderBoxTable({ onRowClick, data: [makeBox('1')] })
 
     // Desktop row and mobile card both carry the row-navigation click handler.
-    const clickTargets = Array.from(document.querySelectorAll<HTMLElement>('div.cursor-pointer'))
-    expect(clickTargets.length).toBeGreaterThan(0)
+    const clickTargets = Array.from(document.querySelectorAll<HTMLElement>('div.cursor-pointer, tr.cursor-pointer'))
+    expect(clickTargets).toHaveLength(2)
 
-    const nameEl = Array.from(document.querySelectorAll('span')).find((el) => el.textContent === 'box-1')
+    const nameEl = document.querySelector('[aria-label="Box cards"] button[title="box-1"]')
     if (!nameEl) throw new Error('Missing box name element')
 
     // Simulate the tail end of a drag-to-copy: text is selected when the
@@ -328,6 +530,11 @@ describe('BoxTable pagination controls', () => {
 
     await act(async () => completeCopy())
     expect(button.querySelector('.lucide-check')).not.toBeNull()
+  })
+
+  it.each([25, 50])('keeps single-page size controls only to reset a custom size of %i', (pageSize) => {
+    renderBoxTable({ pageCount: 1, pagination: { pageIndex: 0, pageSize } })
+    expect(!!document.querySelector('select[aria-label="Rows per page"]')).toBe(pageSize !== 25)
   })
 
   it('lets the user choose how many boxes are shown per page', () => {

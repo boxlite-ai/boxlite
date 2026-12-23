@@ -90,8 +90,8 @@ export function getTargetLabel(log: AuditLog): string | undefined {
 type AuditResult = 'Succeeded' | 'Failed' | 'Unknown'
 
 const RESULT_CLASS_NAMES: Record<AuditResult, string> = {
-  Succeeded: 'text-green-600 dark:text-green-400',
-  Failed: 'text-red-600 dark:text-red-400',
+  Succeeded: 'text-success-foreground',
+  Failed: 'text-destructive-foreground',
   Unknown: 'text-muted-foreground',
 }
 

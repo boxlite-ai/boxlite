@@ -230,7 +230,6 @@ try {
   await sleep(2500)
   const baseStore = {
     'boxlite-theme': 'dark',
-    'boxlite-navigation-expanded': 'false',
     'desktop-review-empty': '0',
     'desktop-review-empty-members': '0',
   }
@@ -253,10 +252,7 @@ try {
       await setStorage({ 'boxlite-theme': 'light' })
       await open(url)
       await record(`${name}@light`)
-      await setStorage({ 'boxlite-theme': 'dark', 'boxlite-navigation-expanded': 'true' })
-      await open(url)
-      await record(`${name}@expanded`)
-      await setStorage({ 'boxlite-navigation-expanded': 'false' })
+      await setStorage({ 'boxlite-theme': 'dark' })
       for (const [w, h] of [
         [1024, 768],
         [768, 1024],

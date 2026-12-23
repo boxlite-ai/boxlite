@@ -963,7 +963,7 @@ fn fs_device_restore_rejects_diverged_queue_cursors() {
         Arc::clone(&guest.memory).into(),
     )
     .unwrap();
-    let mut restored = Fs::restoring("boxlite", Vec::new()).unwrap();
+    let mut restored = Fs::restoring("boxlite", Vec::new(), false).unwrap();
     assert_eq!(
         restored.restore_state(
             saved.device,
@@ -981,4 +981,100 @@ fn fs_device_restore_rejects_diverged_queue_cursors() {
         ))
     );
     assert!(!restored.filesystem().is_frozen());
+}
+
+#[test]
+fn fs_device_restoring_forwards_rebind_root() {
+    use std::io;
+    use std::os::unix::fs::FileExt;
+
+    use crate::virtio::fs::{
+        RestoreExport,
+        filesystem::{Context, FileSystem, ZeroCopyWriter},
+    };
+
+    struct Output(Vec<u8>);
+    impl io::Write for Output {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl ZeroCopyWriter for Output {
+        fn write_from(&mut self, file: &fs::File, count: usize, off: u64) -> io::Result<usize> {
+            let mut buf = vec![0; count];
+            let read = file.read_at(&mut buf, off)?;
+            buf.truncate(read);
+            self.0.extend_from_slice(&buf);
+            Ok(read)
+        }
+    }
+
+    let src = Directory::new();
+    fs::write(src.0.join("note"), b"source").unwrap();
+    let mut guest = Guest::new(vec![src.share("shared", false)]);
+    guest.init();
+    let root = guest.lookup(ROOT_ID, b"shared\0");
+    let note = guest.lookup(root, b"note\0");
+    let handle = guest.open(note, libc::O_RDONLY);
+    guest.device.quiesce().unwrap();
+    let saved = guest.device.save_state().unwrap();
+    let states: Vec<_> = saved.queues.into_iter().map(Into::into).collect();
+
+    let dst = Directory::new();
+    fs::write(dst.0.join("note"), b"rebound").unwrap();
+
+    let make_ctx = || {
+        let queues = VirtQueues::restore(
+            &states,
+            &[SIZE, SIZE],
+            false,
+            false,
+            Arc::clone(&guest.memory).into(),
+        )
+        .unwrap();
+        RestoreContext {
+            memory: Arc::clone(&guest.memory).into(),
+            queues,
+            interrupt: guest.interrupt.clone(),
+            events: Arc::new(Registrar),
+            waker: Arc::new(|| {}),
+            sender: EventLoop::new().unwrap().sender(),
+        }
+    };
+    let make_exports = || {
+        vec![RestoreExport {
+            name: "shared".into(),
+            directory: fs::File::open(&dst.0).unwrap(),
+            read_only: false,
+        }]
+    };
+
+    let mut strict = Fs::restoring("boxlite", make_exports(), false).unwrap();
+    assert_eq!(
+        strict.restore_state(saved.device.clone(), make_ctx()),
+        Err(DeviceError::Unsupported("virtio-fs restore_state"))
+    );
+    assert!(!strict.filesystem().is_frozen());
+
+    let mut rebound = Fs::restoring("boxlite", make_exports(), true).unwrap();
+    rebound.restore_state(saved.device, make_ctx()).unwrap();
+    rebound.resume().unwrap();
+
+    let mut output = Output(Vec::new());
+    let ctx = Context {
+        // SAFETY: querying the process identity has no memory effects.
+        uid: unsafe { libc::geteuid() },
+        // SAFETY: querying the process identity has no memory effects.
+        gid: unsafe { libc::getegid() },
+        pid: 0,
+    };
+    rebound
+        .filesystem()
+        .read(ctx, note, handle, &mut output, 64, 0, None, 0)
+        .unwrap();
+    assert_eq!(output.0, b"rebound");
 }

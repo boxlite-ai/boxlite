@@ -45,9 +45,9 @@ function SegBars() {
 /** Stands in until a billing service is deployed — nothing below it can load without one. */
 function BillingComingSoon() {
   return (
-    <div className="flex min-h-[var(--app-content-height,calc(100svh_-_60px))] items-center justify-center px-6 py-14 lg:px-[40px]">
+    <div className="page-container flex min-h-[var(--app-content-height,calc(100svh_-_64px))] items-center justify-center py-14">
       <div className="w-full max-w-[560px] text-center" style={{ animation: 'stat-in 0.5s ease both' }}>
-        <h1 className="mb-3 text-page font-semibold leading-tight tracking-[-0.5px]">Billing is on the way</h1>
+        <h1 className="resource-title mb-3">Billing is on the way</h1>
         <p className="mx-auto mb-2 max-w-[440px] text-body leading-relaxed text-muted-foreground">
           BoxLite is <span className="text-foreground">free while we finish metering</span>. Nothing is charged today —
           run as many boxes as you need.
@@ -56,7 +56,7 @@ function BillingComingSoon() {
           When billing launches, usage will be metered across four dimensions:
         </p>
 
-        <div className="mb-[34px] grid grid-cols-4 gap-[10px]">
+        <div className="mb-[34px] grid grid-cols-2 gap-[10px] sm:grid-cols-4">
           {DIMENSIONS.map(({ icon: Icon, name, unit }) => (
             <div
               key={name}
@@ -113,16 +113,19 @@ function Billing() {
     <SubscriptionCancellationProvider>
       <Tabs value={tab} onValueChange={setTab} className="w-full gap-0">
         <div className="page-container">
-          <div className="pt-6">
-            <h1 className="resource-title">Billing</h1>
-            <p className="mt-2 text-body leading-relaxed text-muted-foreground">
-              Track resource usage, manage your plan, and top up your balance.
-            </p>
+          <div className="pt-4 md:pt-[23px]">
+            <header className="resource-page-header">
+              <h1 className="resource-title">Billing</h1>
+            </header>
             <div className="mt-4 w-full empty:hidden">
               <BalanceLowBanner onGoToWallet={() => setTab('wallet')} />
             </div>
             <div className="mt-5 flex items-center gap-3">
-              <TabsList variant="underline" aria-label="Billing views" className="min-w-0 flex-1 gap-3 sm:gap-6">
+              <TabsList
+                variant="underline"
+                aria-label="Billing views"
+                className="min-w-0 flex-1 gap-3 sm:gap-6 max-[380px]:[&_.tab-icon]:hidden"
+              >
                 <TabsTrigger data-console-action="view_billing_overview" value="overview">
                   <TabIcon name="overview" />
                   Overview

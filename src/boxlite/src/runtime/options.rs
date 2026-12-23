@@ -376,6 +376,18 @@ mod registry_options_tests {
     }
 }
 
+pub(crate) const DEFAULT_MEMORY_CEILING_MULTIPLIER: u32 = 8;
+pub(crate) const DEFAULT_MEMORY_CEILING_CAP_MIB: u32 = 32 * 1024;
+pub(crate) const MEMORY_RESIZE_INCREMENT_MIB: u32 = 128;
+
+pub(crate) fn default_hotplug_mib(boot_mib: u32) -> u32 {
+    let target_ceiling = boot_mib
+        .saturating_mul(DEFAULT_MEMORY_CEILING_MULTIPLIER)
+        .min(DEFAULT_MEMORY_CEILING_CAP_MIB);
+    let raw_hotplug = target_ceiling.saturating_sub(boot_mib);
+    (raw_hotplug / MEMORY_RESIZE_INCREMENT_MIB) * MEMORY_RESIZE_INCREMENT_MIB
+}
+
 /// Box options with inline secret values. Use [`BoxOptions::with_secret_reference`] to
 /// include hosted organization secrets when creating a box.
 pub type BoxOptions = CreateBoxOptions<Vec<Secret>>;
@@ -770,6 +782,30 @@ impl<S> CreateBoxOptions<S> {
         }
     }
 
+    pub(crate) fn native_hotplug_mib(&self, engine: crate::vmm::VmmKind) -> u32 {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || engine != crate::vmm::VmmKind::Native
+        {
+            return 0;
+        }
+        let boot_mib = self
+            .memory_mib
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+        default_hotplug_mib(boot_mib)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn default_memory_ceiling_mib(&self, engine: crate::vmm::VmmKind) -> Option<u32> {
+        let hotplug_mib = self.native_hotplug_mib(engine);
+        if hotplug_mib == 0 {
+            return None;
+        }
+        let boot_mib = self
+            .memory_mib
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+        Some(boot_mib + hotplug_mib)
+    }
+
     #[allow(deprecated)]
     fn split_secrets<T: Default>(self) -> (CreateBoxOptions<T>, S) {
         (
@@ -897,6 +933,9 @@ impl<S> CreateBoxOptions<S> {
         self.advanced.validate_privileged_capability_conflict()?;
         if let Some(capabilities) = self.advanced.capabilities() {
             capabilities.validate()?;
+        }
+        if let Some(vmm) = self.advanced.vmm {
+            vmm.validate_selectable()?;
         }
 
         if matches!(self.network, NetworkSpec::Disabled) && !self.ports.is_empty() {
@@ -1854,6 +1893,7 @@ pub(crate) enum ArchiveImportPolicy {
 pub struct BoxArchive {
     path: PathBuf,
     import_policy: ArchiveImportPolicy,
+    pub(crate) restore_key: Option<String>,
 }
 
 impl BoxArchive {
@@ -1866,6 +1906,7 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::Trusted,
+            restore_key: None,
         }
     }
 
@@ -1880,12 +1921,23 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::UntrustedRemote,
+            restore_key: None,
         }
     }
 
     /// Path to the archive file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Bind a trusted local Runner import to its restore operation.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub fn for_runner_restore(path: impl Into<PathBuf>, key: String) -> Self {
+        Self {
+            restore_key: Some(key),
+            ..Self::new(path)
+        }
     }
 
     pub(crate) fn import_policy(&self) -> ArchiveImportPolicy {
@@ -1900,7 +1952,10 @@ pub struct SnapshotOptions {}
 /// Options for exporting a box archive. The default exports disks only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportOptions {
-    /// Request a full checkpoint including VM memory. Currently unsupported.
+    /// Include live VM memory and device state (full checkpoint archive, `format: "full"`).
+    ///
+    /// Targets the `native` engine on Linux x86_64 (KVM) without nested virtualization.
+    /// Remains fail-closed until native engine checkpoint wiring is enabled.
     pub include_memory: bool,
 }
 
@@ -2755,22 +2810,74 @@ mod tests {
     }
 
     #[test]
-    fn engine_option_roundtrips_and_is_omitted_when_unset() {
-        let stored: BoxOptions =
-            serde_json::from_str(r#"{"advanced":{"engine":"Native"}}"#).unwrap();
-        assert_eq!(stored.advanced.engine, Some(crate::vmm::VmmKind::Native));
-        assert_eq!(
-            serde_json::to_value(stored).unwrap()["advanced"]["engine"],
-            serde_json::json!("Native")
-        );
+    fn vmm_option_roundtrips_accepts_legacy_engine_alias_and_is_omitted_when_unset() {
+        for (raw, expected, canonical) in [
+            (
+                r#"{"advanced":{"vmm":"native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"vmm":"libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+            (
+                r#"{"advanced":{"vmm":"Native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"vmm":"Libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+            (
+                r#"{"advanced":{"engine":"native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"engine":"Native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"engine":"Libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+        ] {
+            let stored: BoxOptions = serde_json::from_str(raw).unwrap();
+            assert_eq!(stored.advanced.vmm, Some(expected));
+            let serialized = serde_json::to_value(stored).unwrap();
+            assert_eq!(serialized["advanced"]["vmm"], serde_json::json!(canonical));
+            assert!(serialized["advanced"].get("engine").is_none());
+        }
 
         let legacy: BoxOptions = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.advanced.engine, None);
+        assert_eq!(legacy.advanced.vmm, None);
         assert!(
             serde_json::to_value(legacy).unwrap()["advanced"]
-                .get("engine")
+                .get("vmm")
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "rest")]
+    #[test]
+    fn checkpoint_source_rejects_explicit_vmm() {
+        for vmm in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
+            let mut options = BoxOptions {
+                rootfs: RootfsSpec::Checkpoint("base".into()),
+                ..Default::default()
+            };
+            options.advanced.vmm = Some(vmm);
+            let err = options
+                .checkpoint_source()
+                .expect_err("checkpoint source must reject explicit vmm");
+            assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+        }
     }
 
     #[test]
@@ -3986,5 +4093,94 @@ mod tests {
             ..Default::default()
         };
         assert!(opts.validate_secrets().is_ok());
+    }
+
+    #[test]
+    fn default_hotplug_mib_computes_8x_ceiling_capped_at_32gib_and_aligned_to_128mib() {
+        let cases = [
+            (128, 896),
+            (256, 1792),
+            (500, 3456),
+            (512, 3584),
+            (1024, 7168),
+            (2048, 14336),
+            (4096, 28672),
+            (16384, 16384),
+            (32768, 0),
+            (65536, 0),
+        ];
+        for (boot_mib, expected_hotplug) in cases {
+            assert_eq!(
+                default_hotplug_mib(boot_mib),
+                expected_hotplug,
+                "unexpected default_hotplug_mib for boot_mib={boot_mib}"
+            );
+            assert_eq!(expected_hotplug % MEMORY_RESIZE_INCREMENT_MIB, 0);
+        }
+    }
+
+    #[test]
+    fn native_hotplug_mib_gates_on_platform_and_engine_without_mutating_default_engine() {
+        let default_opts = BoxOptions::default();
+        assert_eq!(default_opts.advanced.vmm, None);
+        assert_eq!(crate::vmm::VmmKind::default(), crate::vmm::VmmKind::Libkrun);
+
+        for non_native in [
+            crate::vmm::VmmKind::Libkrun,
+            crate::vmm::VmmKind::Firecracker,
+        ] {
+            assert_eq!(default_opts.native_hotplug_mib(non_native), 0);
+            assert_eq!(default_opts.default_memory_ceiling_mib(non_native), None);
+        }
+
+        let opts_512 = BoxOptions {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        let opts_at_cap = BoxOptions {
+            memory_mib: Some(DEFAULT_MEMORY_CEILING_CAP_MIB),
+            ..Default::default()
+        };
+
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(
+                default_opts.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                7168
+            );
+            assert_eq!(
+                default_opts.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                Some(8192)
+            );
+            assert_eq!(
+                opts_512.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                3584
+            );
+            assert_eq!(
+                opts_512.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                Some(4096)
+            );
+            assert_eq!(
+                opts_at_cap.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                0
+            );
+            assert_eq!(
+                opts_at_cap.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+        } else {
+            assert_eq!(
+                default_opts.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                0
+            );
+            assert_eq!(
+                default_opts.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+            assert_eq!(opts_512.native_hotplug_mib(crate::vmm::VmmKind::Native), 0);
+            assert_eq!(
+                opts_512.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+        }
     }
 }

@@ -43,6 +43,18 @@ pub(crate) trait RuntimeBackend: Send + Sync {
         name: Option<String>,
     ) -> BoxliteResult<LiteBox>;
 
+    #[cfg(feature = "runner-internal")]
+    async fn create_for_runner(
+        &self,
+        _options: CreateBoxOptions,
+        _name: Option<String>,
+        _key: String,
+    ) -> BoxliteResult<LiteBox> {
+        Err(BoxliteError::Unsupported(
+            "Runner replacements require a local runtime".into(),
+        ))
+    }
+
     async fn get_or_create(
         &self,
         options: CreateBoxOptions,
@@ -108,7 +120,7 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 
     async fn resize(&self, _options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
         Err(BoxliteError::Unsupported(
-            "this backend does not support online disk resize".into(),
+            "this backend does not support online resize".into(),
         ))
     }
 

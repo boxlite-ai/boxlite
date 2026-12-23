@@ -128,6 +128,10 @@ impl SpawnedChild {
 /// ownership is transferred to `SpawnedShim`.
 struct ChildGuard(Option<SpawnedChild>);
 
+/// Runtime supplies this only for a restore. It cannot outlive the caller's
+/// cleanup guard and is consumed immediately before the first config write.
+pub(super) type BeforeWrite<'a> = Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'a>;
+
 impl ChildGuard {
     fn new(child: SpawnedChild) -> Self {
         Self(Some(child))
@@ -455,16 +459,15 @@ impl<'a> ShimSpawner<'a> {
 
     async fn finish_spawn_async(
         &self,
-        jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
+        prepare: impl Future<Output = BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)>>,
         keepalive: Option<watchdog::Keepalive>,
         child_setup: Option<watchdog::ChildSetup>,
         config_json: &str,
+        permit: Option<BeforeWrite<'_>>,
     ) -> BoxliteResult<SpawnedShim> {
-        let (mut guard, stdin) = self.spawn_child(jail)?;
-        if let Some(stdin) = stdin {
-            self.write_config_stdin_async(&mut guard, stdin, config_json)
-                .await?;
-        }
+        let (mut guard, stdin) = prepare.await?;
+        self.deliver_config(&mut guard, stdin, config_json, permit)
+            .await?;
 
         // 9. Close read end in parent (child inherited it via fork/clone)
         drop(child_setup);
@@ -473,6 +476,28 @@ impl<'a> ShimSpawner<'a> {
             child: guard.disarm(),
             keepalive,
         })
+    }
+
+    async fn deliver_config(
+        &self,
+        guard: &mut ChildGuard,
+        stdin: Option<ChildStdinHandle>,
+        config_json: &str,
+        permit: Option<BeforeWrite<'_>>,
+    ) -> BoxliteResult<()> {
+        let Some(stdin) = stdin else {
+            return if permit.is_some() {
+                Err(BoxliteError::Engine("missing restore config pipe".into()))
+            } else {
+                Ok(())
+            };
+        };
+        if let Some(permit) = permit {
+            permit(guard.0.as_ref().expect("new child").id())?;
+        }
+        // write_all runs on the first poll; only error diagnostics suspend.
+        self.write_config_stdin_async(guard, stdin, config_json)
+            .await
     }
 
     /// Spawn the shim subprocess with jailer isolation and optional watchdog.
@@ -503,11 +528,21 @@ impl<'a> ShimSpawner<'a> {
         config_json: &str,
         detach: bool,
     ) -> BoxliteResult<SpawnedShim> {
+        self.spawn_with_permit(config_json, detach, None).await
+    }
+
+    pub(super) async fn spawn_with_permit(
+        &self,
+        config_json: &str,
+        detach: bool,
+        permit: Option<BeforeWrite<'_>>,
+    ) -> BoxliteResult<SpawnedShim> {
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
-
-        jail.prepare_async().await?;
-
-        self.finish_spawn_async(&jail, keepalive, child_setup, config_json)
+        let prepare = async {
+            jail.prepare_async().await?;
+            self.spawn_child(&jail)
+        };
+        self.finish_spawn_async(prepare, keepalive, child_setup, config_json, permit)
             .await
     }
 
@@ -727,6 +762,71 @@ mod tests {
     use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
     use std::ffi::OsStr;
 
+    #[tokio::test]
+    async fn checkpoint_cancelled_or_failed_preparation_never_requests_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = BoxFilesystemLayout::new(
+            home.path().join("box"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let mut options = BoxOptions::default();
+        options.advanced.security.jailer_enabled = false;
+        let missing = home.path().join("absent-shim");
+        let spawner = ShimSpawner::new(&missing, &layout, "box", &options);
+        let permit = || -> BeforeWrite<'static> { Box::new(|_| panic!("no child")) };
+        tokio::select! {
+            biased;
+            _ = spawner.finish_spawn_async(std::future::pending(), None, None, "config", Some(permit())) => panic!(),
+            _ = std::future::ready(()) => (),
+        }
+        // Make stderr_file_path a directory so spawn_child fails before fork/exec on all platforms.
+        std::fs::create_dir_all(layout.stderr_file_path()).unwrap();
+        let failed = spawner
+            .spawn_with_permit("config", true, Some(permit()))
+            .await;
+        assert!(failed.is_err());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_config_requires_a_pipe_and_one_successful_permission() {
+        use std::io::Read;
+        let layout = test_layout();
+        let options = BoxOptions::default();
+        let spawner = ShimSpawner::new(Path::new("/bin/cat"), &layout, "test-box", &options);
+        for allow in [false, true] {
+            let mut child = std::process::Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let stdin = ChildStdinHandle::Std(child.stdin.take().unwrap());
+            let mut stdout = child.stdout.take().unwrap();
+            let mut guard = ChildGuard::new(SpawnedChild::Std(child));
+            let no_pipe =
+                spawner.deliver_config(&mut guard, None, "config", Some(Box::new(|_| panic!())));
+            assert!(no_pipe.await.is_err());
+            let mut admitted = None;
+            let permit: BeforeWrite<'_> = Box::new(|actual| {
+                admitted = Some(actual);
+                if !allow {
+                    return Err(BoxliteError::InvalidState("refused".into()));
+                }
+                Ok(())
+            });
+            let result = spawner
+                .deliver_config(&mut guard, Some(stdin), "config", Some(permit))
+                .await;
+            assert_eq!(admitted, Some(pid));
+            assert_eq!(result.is_ok(), allow);
+            let mut received = String::new();
+            stdout.read_to_string(&mut received).unwrap();
+            assert_eq!(received, if allow { "config" } else { "" });
+        }
+    }
+
     fn test_layout() -> BoxFilesystemLayout {
         BoxFilesystemLayout::new(
             PathBuf::from("/tmp/box"),
@@ -880,17 +980,19 @@ mod tests {
     fn extra_ro_paths_grants_read_only_access_without_duplicates() {
         let layout = test_layout();
         let options = BoxOptions::default();
-        let vmstate = PathBuf::from("/home/test/checkpoints/c1/vmstate.krun");
+        let state = PathBuf::from("/home/test/checkpoints/c1/state");
+        let memory = PathBuf::from("/home/test/checkpoints/c1/memory");
         let rootfs = PathBuf::from("/home/test/checkpoints/c1/guest-rootfs.ext4");
         let spawner = ShimSpawner::new(Path::new("/bin/true"), &layout, "box", &options)
             .with_volume_access(vec![PathAccess {
                 path: rootfs.clone(),
                 writable: false,
             }])
-            .with_extra_ro_paths(vec![vmstate.clone(), rootfs.clone()]);
+            .with_extra_ro_paths(vec![state.clone(), memory.clone(), rootfs.clone()]);
 
         let paths = spawner.additional_path_access();
-        assert!(paths.iter().any(|p| p.path == vmstate && !p.writable));
+        assert!(paths.iter().any(|p| p.path == state && !p.writable));
+        assert!(paths.iter().any(|p| p.path == memory && !p.writable));
         assert_eq!(paths.iter().filter(|p| p.path == rootfs).count(), 1);
     }
 

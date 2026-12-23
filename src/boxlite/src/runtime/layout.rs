@@ -669,8 +669,32 @@ impl BoxFilesystemLayout {
         // it must exist BEFORE anything binds, or boot fails on ENOENT.
         self.sockets().ensure()?;
 
-        std::fs::create_dir_all(self.tmp_dir())
+        let tmp_dir = self.tmp_dir();
+        std::fs::create_dir_all(&tmp_dir)
             .map_err(|e| BoxliteError::Storage(format!("failed to create tmp dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            let dir = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp_dir)
+                .map_err(|e| BoxliteError::Storage(format!("failed to open tmp dir: {e}")))?;
+            let meta = dir
+                .metadata()
+                .map_err(|e| BoxliteError::Storage(format!("failed to stat tmp dir: {e}")))?;
+            // SAFETY: geteuid has no preconditions.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(BoxliteError::Storage(format!(
+                    "tmp dir {} is not owned by current user",
+                    tmp_dir.display()
+                )));
+            }
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| {
+                    BoxliteError::Storage(format!("failed to set tmp dir permissions: {e}"))
+                })?;
+        }
 
         std::fs::create_dir_all(self.disks_dir())
             .map_err(|e| BoxliteError::Storage(format!("failed to create disks dir: {e}")))?;
@@ -1176,5 +1200,105 @@ mod tests {
         layout.prepare().unwrap();
 
         assert!(layout.tmp_dir().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_box_layout_prepare_enforces_tmp_dir_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        struct SocketCleanupGuard(BoxFilesystemLayout);
+        impl Drop for SocketCleanupGuard {
+            fn drop(&mut self) {
+                self.0.sockets().remove();
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let box_id = format!(
+            "box-tmp-perm-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let box_dir = dir.path().join(box_id);
+        let guard = SocketCleanupGuard(BoxFilesystemLayout::new(
+            box_dir,
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        ));
+        let layout = &guard.0;
+
+        let tmp_dir = layout.tmp_dir();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        layout.prepare().unwrap();
+
+        let mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(mode & 0o022, 0);
+
+        let binding_dir = layout.sockets().binding_dir();
+        drop(guard);
+        assert!(std::fs::symlink_metadata(&binding_dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_box_layout_prepare_rejects_tmp_dir_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        struct SocketCleanupGuard(BoxFilesystemLayout);
+        impl Drop for SocketCleanupGuard {
+            fn drop(&mut self) {
+                self.0.sockets().remove();
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let external_dir = dir.path().join("external-target");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::set_permissions(&external_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let box_id = format!(
+            "box-tmp-symlink-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let box_dir = dir.path().join(box_id);
+        std::fs::create_dir_all(&box_dir).unwrap();
+
+        let guard = SocketCleanupGuard(BoxFilesystemLayout::new(
+            box_dir,
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        ));
+        let layout = &guard.0;
+
+        symlink(&external_dir, layout.tmp_dir()).unwrap();
+
+        let err = layout
+            .prepare()
+            .expect_err("prepare() must reject a symlinked tmp dir");
+        assert!(
+            err.to_string().contains("tmp dir"),
+            "expected tmp dir error, got: {err}"
+        );
+
+        let mode = std::fs::metadata(&external_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+
+        let binding_dir = layout.sockets().binding_dir();
+        drop(guard);
+        assert!(std::fs::symlink_metadata(&binding_dir).is_err());
     }
 }

@@ -3,7 +3,7 @@
 
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -15,25 +15,26 @@ use crate::{
     Error, RestoreConfig, Result, Vm,
     cpu_features::X86MemoryCaps,
     devices::{
-        Filesystem, add_restorable_devices, add_slot_device,
+        Filesystem, add_hotplug_device, add_restorable_devices, add_slot_device,
         console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
         virtio_console,
     },
+    hotplug::{HotplugSnapshot, HotplugWindow, RestoredHotplug},
     memory::{GuestRam, X86_LAYOUT},
 };
 
-fn open_snapshot(state_path: &Path, memory_path: &Path) -> Result<(Header, File, File)> {
+fn open_snapshot(state_path: &Path, memory_path: &Path) -> Result<(Header, File, File, u64)> {
     let mut state = File::open(state_path).map_err(Error::Snapshot)?;
     let memory = File::open(memory_path).map_err(Error::Snapshot)?;
     let header = Header::read(&mut state)?;
     let meta = memory.metadata().map_err(Error::Snapshot)?;
-    if meta.is_file() && meta.len() != header.ram_len {
+    if !meta.is_file() {
         return Err(Error::Snapshot(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot memory file length does not match the header",
+            io::ErrorKind::InvalidInput,
+            "snapshot memory path must be a regular file",
         )));
     }
-    Ok((header, state, memory))
+    Ok((header, state, memory, meta.len()))
 }
 
 pub(crate) fn from_paths(
@@ -42,11 +43,9 @@ pub(crate) fn from_paths(
     config: RestoreConfig,
     console: Box<dyn Write + Send>,
 ) -> Result<Vm<KvmVm>> {
-    let (header, mut state, mut memory) = open_snapshot(state_path, memory_path)?;
-    from_header_with_devices(
-        header,
-        &mut state,
-        &mut memory,
+    from_paths_with_devices(
+        state_path,
+        memory_path,
         prepare_kvm,
         Some((&config, console)),
     )
@@ -54,17 +53,76 @@ pub(crate) fn from_paths(
 
 #[cfg(test)]
 pub(crate) fn from_paths_device_less(state_path: &Path, memory_path: &Path) -> Result<Vm<KvmVm>> {
-    let (header, mut state, mut memory) = open_snapshot(state_path, memory_path)?;
-    from_header_with_devices(header, &mut state, &mut memory, prepare_kvm, None)
+    from_paths_with_devices(state_path, memory_path, prepare_kvm, None)
+}
+
+#[cfg(test)]
+pub(super) fn from_paths_with<H, C>(
+    state_path: &Path,
+    memory_path: &Path,
+    prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
+    from_paths_with_devices(state_path, memory_path, |ranges, _| prepare(ranges), None)
+}
+
+fn from_paths_with_devices<H, C>(
+    state_path: &Path,
+    memory_path: &Path,
+    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>) -> Result<C>,
+    devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
+    let (header, mut state, memory, memory_len) = open_snapshot(state_path, memory_path)?;
+    from_header_with_devices(
+        header,
+        &mut state,
+        Some(memory_len),
+        move |ranges, ram_len, expected_file_len, hotplug| {
+            let mut hotplug_file = hotplug
+                .as_ref()
+                .map(|_| memory.try_clone())
+                .transpose()
+                .map_err(Error::Snapshot)?;
+            let ram = GuestRam::from_file_with_len(ranges, memory, expected_file_len)?;
+            let restored_hotplug = match (hotplug, hotplug_file.as_mut()) {
+                (Some(hp), Some(file)) => {
+                    file.seek(SeekFrom::Start(ram_len))
+                        .map_err(Error::Snapshot)?;
+                    let restored =
+                        RestoredHotplug::read_image(hp, file).map_err(Error::Snapshot)?;
+                    expect_eof(file, "trailing bytes in snapshot memory file")?;
+                    Some(restored)
+                }
+                (None, None) => None,
+                _ => unreachable!("hotplug file cloned iff hotplug is present"),
+            };
+            Ok((ram, restored_hotplug))
+        },
+        prepare,
+        devices,
+    )
 }
 
 fn prepare_kvm(
     ranges: &[(GuestAddress, usize)],
+    hotplug: Option<&HotplugSnapshot>,
 ) -> Result<impl FnOnce() -> boxlite_hypervisor::Result<KvmVm> + use<>> {
     let prepared = KvmVm::prepare()?;
     let caps = X86MemoryCaps::from_cpuid(prepared.supported_cpuid())
         .map_err(Error::HostMemoryCapability)?;
     check_gpa_limit(ranges, caps.physical_end)?;
+    if let Some(snapshot) = hotplug {
+        let available_slots = prepared.memory_slots_after(ranges.iter().map(|&(_, size)| size));
+        HotplugWindow::validate_restored(snapshot, ranges, caps.physical_end, available_slots)
+            .map_err(Error::Snapshot)?;
+    }
     Ok(move || KvmVm::from_prepared(prepared))
 }
 
@@ -94,14 +152,67 @@ where
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
     let header = Header::read(state_reader)?;
-    from_header_with_devices(header, state_reader, memory_reader, prepare, None)
+    from_header_with_devices(
+        header,
+        state_reader,
+        None,
+        |ranges, _, _, hotplug| read_ram_and_hotplug(ranges, hotplug, memory_reader),
+        |ranges, _| prepare(ranges),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn from_readers_with_devices<H, C>(
+    state_reader: &mut impl Read,
+    memory_reader: &mut impl Read,
+    memory_len: Option<u64>,
+    config: &RestoreConfig,
+    console: Box<dyn Write + Send>,
+    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>) -> Result<C>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
+    let header = Header::read(state_reader)?;
+    from_header_with_devices(
+        header,
+        state_reader,
+        memory_len,
+        |ranges, _, _, hotplug| read_ram_and_hotplug(ranges, hotplug, memory_reader),
+        prepare,
+        Some((config, console)),
+    )
+}
+
+#[cfg(test)]
+fn read_ram_and_hotplug(
+    ranges: &[(GuestAddress, usize)],
+    hotplug: Option<HotplugSnapshot>,
+    memory_reader: &mut impl Read,
+) -> Result<(GuestRam, Option<RestoredHotplug>)> {
+    let ram = GuestRam::new(ranges)?;
+    ram.read_image(memory_reader)?;
+    let restored_hotplug = hotplug
+        .map(|hp| RestoredHotplug::read_image(hp, memory_reader))
+        .transpose()
+        .map_err(Error::Snapshot)?;
+    expect_eof(memory_reader, "trailing bytes in snapshot memory file")?;
+    Ok((ram, restored_hotplug))
 }
 
 fn from_header_with_devices<H, C>(
     header: Header,
     state_reader: &mut impl Read,
-    memory_reader: &mut impl Read,
-    prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
+    memory_file_len: Option<u64>,
+    load_ram: impl FnOnce(
+        &[(GuestAddress, usize)],
+        u64,
+        u64,
+        Option<HotplugSnapshot>,
+    ) -> Result<(GuestRam, Option<RestoredHotplug>)>,
+    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>) -> Result<C>,
     devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
 ) -> Result<Vm<H>>
 where
@@ -111,7 +222,7 @@ where
     let ranges = X86_LAYOUT
         .ranges(header.ram_len)
         .map_err(|error| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, error)))?;
-    let machine = header.read_machine(state_reader)?;
+    let mut machine = header.read_machine(state_reader)?;
     if machine
         .vcpus
         .iter()
@@ -123,13 +234,40 @@ where
             "snapshot lacks nested CPU state; cold boot from disk instead",
         )));
     }
+    if devices.is_none() && machine.hotplug.is_some() {
+        return Err(Error::Snapshot(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "device-less restore does not support hotplug snapshots",
+        )));
+    }
+    let hotplug_bytes = machine
+        .hotplug
+        .as_ref()
+        .map_or(0, HotplugSnapshot::plugged_bytes);
+    let expected_memory_len = header.ram_len.checked_add(hotplug_bytes).ok_or_else(|| {
+        Error::Snapshot(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot RAM length overflow",
+        ))
+    })?;
+    if let Some(len) = memory_file_len
+        && len != expected_memory_len
+    {
+        return Err(Error::Snapshot(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot memory file length does not match the header",
+        )));
+    }
     if let Some((config, _)) = &devices {
         config.validate()?;
     }
-    let create = prepare(&ranges)?;
-    let ram = GuestRam::new(&ranges)?;
-    ram.read_image(memory_reader)?;
-    expect_eof(memory_reader, "trailing bytes in snapshot memory file")?;
+    let create = prepare(&ranges, machine.hotplug.as_ref())?;
+    let (ram, restored_hotplug) = load_ram(
+        &ranges,
+        header.ram_len,
+        expected_memory_len,
+        machine.hotplug.take(),
+    )?;
     if let Some((config, console)) = devices {
         let (writer, worker) =
             ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;
@@ -142,14 +280,18 @@ where
         Vm::with_restored_ram_with_devices(
             ram,
             machine,
+            restored_hotplug,
             create,
             Some(worker),
-            |chipset, mut ctx, _| {
+            |chipset, mut ctx, host_vm, hotplug_window| {
                 let (mut slots, mut used) = add_restorable_devices(
                     chipset,
                     &mut ctx,
                     &config.disks,
-                    config.filesystem.as_ref().map(Filesystem::Restored),
+                    config.filesystem.as_ref().map(|fs| Filesystem::Restored {
+                        config: fs,
+                        rebind_root: config.rebind_fs_roots,
+                    }),
                     writer.clone(),
                     config.vsock.as_ref(),
                     config.network.as_ref(),
@@ -159,7 +301,14 @@ where
                         virtio_console::add(chipset, &ctx, slot, writer)
                     })?;
                 }
-                Ok(())
+                let virtio_mem = hotplug_window
+                    .map(|window| {
+                        add_hotplug_device(
+                            chipset, &mut ctx, &mut slots, &mut used, host_vm, window,
+                        )
+                    })
+                    .transpose()?;
+                Ok(virtio_mem)
             },
         )
     } else {

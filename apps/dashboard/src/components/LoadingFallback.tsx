@@ -4,54 +4,50 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { LogoText } from '@/assets/Logo'
-import { BoxCube } from '@/components/BoxCube'
-import { useEffect, useState } from 'react'
+import { ConsoleBrand } from '@/assets/Logo'
+import { RoutePath } from '@/enums/RoutePath'
+import { readSidebarExpanded } from '@/lib/sidebar'
+import { ListFilter, Search } from './ui/icon'
+import { boxFilterLabel, boxSearchPlaceholder } from './BoxTable/filterLabels'
+import { LoadingStatus } from './LoadingStatus'
 
-/**
- * The wait, said once — as a box.
- *
- * This screen used to announce "BOOTING CONSOLE" in 17px letterspaced caps:
- * the loudest thing on it, narrating the wait rather than filling it, and not
- * true besides (a bundle is arriving, nothing is booting). Three loops ran at
- * once — a pulsing square, its glow, and a cycling ellipsis — none of which
- * said anything about what this product is.
- *
- * What it is, is boxes. So the wait is one assembling: three faces drawing in,
- * the top catching the light when they meet. The wording lives in `sr-only`
- * text, where an assistive reader needs it and a sighted reader does not.
- */
-const LoadingFallback = () => {
-  const [slow, setSlow] = useState(false)
+/** This fallback also runs outside BrowserRouter. Never render an account or a URL parameter here. */
+export default function LoadingFallback() {
+  const { pathname, search } = window.location
+  if (pathname !== RoutePath.DASHBOARD && !pathname.startsWith(RoutePath.DASHBOARD + '/')) {
+    return (
+      <div className="grid min-h-svh place-items-center px-4">
+        <LoadingStatus title="Loading your session…" offerHelp />
+      </div>
+    )
+  }
 
-  useEffect(() => {
-    const timer = setTimeout(() => setSlow(true), 5_000)
-    return () => clearTimeout(timer)
-  }, [])
-
+  const boxes = pathname.replace(/\/$/, '') === RoutePath.BOXES && new URLSearchParams(search).get('onboarding') !== '1'
   return (
-    <div
-      role="status"
-      aria-live="polite"
-      className="flex min-h-svh flex-col items-center justify-center gap-7 bg-background px-6 text-center font-sans text-foreground"
-    >
-      <BoxCube state="building" size={76} className="text-foreground" />
-      <LogoText className="h-9 w-auto" />
-      <span className="sr-only">Loading the console</span>
-
-      {/* Height is reserved: a message that appears only sometimes should not
-          move the logo when it does. */}
-      <p
-        className={`h-4 text-meta text-muted-foreground transition-opacity duration-500 ${slow ? 'opacity-100' : 'opacity-0'}`}
-      >
-        still loading — ping{' '}
-        <a href="mailto:support@boxlite.ai" className="underline underline-offset-2 hover:text-foreground">
-          support@boxlite.ai
-        </a>{' '}
-        if this sticks
-      </p>
+    <div className="workspace min-h-svh" data-sidebar={readSidebarExpanded() ? 'open' : 'closed'}>
+      <div className="workspace-navigation" aria-hidden="true">
+        <div className="workspace-identity max-lg:ml-10">
+          <ConsoleBrand />
+        </div>
+      </div>
+      <div className="workspace-content box-workspace flex-1">
+        {boxes && (
+          <div className="box-toolbar" aria-hidden="true">
+            <span className="resource-title">Boxes</span>
+            <div className="box-tools box-entry-labels">
+              <span className="resource-filter console-input-surface text-muted-foreground">
+                <Search className="size-4 shrink-0" />
+                <span className="font-sans text-body">{boxSearchPlaceholder}</span>
+              </span>
+              <span className="box-filter-toggle">
+                <ListFilter className="size-4" />
+                {boxFilterLabel}
+              </span>
+            </div>
+          </div>
+        )}
+        <LoadingStatus title={boxes ? 'Loading Boxes…' : 'Loading workspace…'} offerHelp />
+      </div>
     </div>
   )
 }
-
-export default LoadingFallback

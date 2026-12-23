@@ -8,6 +8,7 @@ package boxlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -539,16 +540,17 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if err := operation.CheckIdle(); err != nil {
 		return "", "", err
 	}
-	candidate, err := operation.UnpublishedCandidate()
-	if err != nil {
+	if err := c.checkPublicName(ctx, operation, boxDto.Id); err != nil {
 		return "", "", err
 	}
-	if candidate != "" {
-		if err := c.runtime.ForceRemove(ctx, candidate); err != nil && !boxlite.IsNotFound(err) {
-			return "", "", err
-		}
+	if err := c.discardUnpublished(ctx, operation); err != nil {
+		return "", "", err
 	}
 	if err := operation.Invalidate(); err != nil {
+		return "", "", err
+	}
+	replacementKey, err := operation.ReturnKey()
+	if err != nil {
 		return "", "", err
 	}
 
@@ -686,12 +688,8 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	prepareOpen = false
 	prepareSpan.End()
 
-	// GetOrCreate (not Create) so a CREATE_BOX replay is idempotent. The local
-	// box name is boxDto.Id — the control plane's globally-unique box id — so if
-	// the box was already persisted by a prior CREATE_BOX for the SAME box (e.g.
-	// the host rebooted before the job was marked COMPLETED and the poller is
-	// replaying the still-IN_PROGRESS job), the core adopts it instead of
-	// failing with "already exists", which the API would surface as a 400.
+	// Ordinary creates replay by public name. With checkpoint history,
+	// checkPublicName first reconciles a committed replacement by its key.
 	// Only a newly allocated Box is known to have received this call's binds.
 	id, err := c.nativeBoxID(boxDto.Id)
 	if err != nil {
@@ -702,7 +700,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	}
 	var bx *boxlite.Box
 	if boxDto.RequireExisting || id != boxDto.Id {
-		bx, err = c.runtime.Get(ctx, id)
+		bx, err = c.getResolvedBox(ctx, boxDto.Id, id)
 	}
 	// The target lease excludes HTTP destruction until adoption/start finishes.
 	// Never recreate a replay target whose single-use credential was skipped.
@@ -727,7 +725,27 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		bx, _, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		var created bool
+		if replacementKey == "" {
+			bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		} else {
+			bx, err = c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, opts...)
+			created = err == nil
+		}
+		if err == nil && created {
+			if recordErr := operation.PublishReplacement(bx.ID()); recordErr != nil {
+				err = fmt.Errorf("record created Box %s: %w", bx.ID(), recordErr)
+				removeErr := c.runtime.ForceRemove(ctx, bx.ID())
+				bx.Close()
+				if removeErr != nil && !boxlite.IsNotFound(removeErr) {
+					// The native Box may still reference these volumes.
+					getOrCreateSpan.RecordError(err)
+					getOrCreateSpan.SetStatus(codes.Error, "Box creation rollback failed")
+					getOrCreateSpan.End()
+					return "", "", fmt.Errorf("%w; remove new Box: %w", err, removeErr)
+				}
+			}
+		}
 		if err != nil {
 			getOrCreateSpan.RecordError(err)
 			getOrCreateSpan.SetStatus(codes.Error, "GetOrCreate failed")
@@ -907,11 +925,29 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	ctx = context.WithoutCancel(ctx)
 	c.forgetBox(boxId)
 
+	if _, err := c.reconcileReturn(ctx, operation, boxId); err != nil {
+		return err
+	}
 	ids, err := operation.NativeTargets()
 	if err != nil {
 		return err
 	}
+	// A candidate conflict must not block cleanup of independently known IDs.
+	candidate, candidateErr := c.unpublishedCheckpoint(ctx, operation)
+	if candidate != nil {
+		ids = append(ids, candidate.ID)
+	}
 	for _, id := range ids {
+		if id != boxId {
+			// A stale native ID can resolve to another Box's name.
+			info, lookupErr := c.runtime.GetInfo(ctx, id)
+			if lookupErr != nil && !boxlite.IsNotFound(lookupErr) {
+				return lookupErr
+			}
+			if info == nil || info.ID != id {
+				continue
+			}
+		}
 		if err := c.runtime.ForceRemove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
 			return err
 		}
@@ -929,7 +965,7 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 	}
 	c.CleanupOrphanedVolumeMounts(ctx)
 
-	return nil
+	return candidateErr
 }
 
 // ToBoxState maps a box's local lifecycle state onto the control plane's
@@ -1079,8 +1115,36 @@ func (c *Client) ListImages(ctx context.Context) ([]boxlite.ImageInfo, error) {
 	return images.List(ctx)
 }
 
+// PullImage pulls ref into the local image cache and returns the digest of the
+// pulled build. Startup prewarm uses it; the runtime dedupes a ref it already
+// holds, so re-pulling a cached image is a cheap metadata check rather than a
+// re-download.
+// errRuntimeUnavailable is returned when the client has no runtime handle —
+// a zero-value or otherwise uninitialized Client — where a cgo call would
+// dereference the nil handle and crash the process.
+var errRuntimeUnavailable = errors.New("boxlite runtime is not available")
+
+func (c *Client) PullImage(ctx context.Context, ref string) (string, error) {
+	if c == nil || c.runtime == nil {
+		return "", errRuntimeUnavailable
+	}
+	images, err := c.runtime.Images()
+	if err != nil {
+		return "", err
+	}
+	defer images.Close()
+	result, err := images.Pull(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	return result.ConfigDigest, nil
+}
+
 // Ping checks if the BoxLite runtime is healthy.
 func (c *Client) Ping(ctx context.Context) error {
+	if c == nil || c.runtime == nil {
+		return errRuntimeUnavailable
+	}
 	_, err := c.runtime.Metrics(ctx)
 	return err
 }
@@ -1133,11 +1197,15 @@ func (c *Client) GetBox(ctx context.Context, boxId string) (*boxlite.Box, error)
 // That is the auto-restart the control plane depends on: its reaper stops idle
 // boxes and the next call is expected to bring them back.
 func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box, error) {
+	id, err := c.nativeBoxID(boxId)
+	if err != nil {
+		return nil, err
+	}
 	c.mu.RLock()
 	cached, ok := c.boxes[boxId]
 	c.mu.RUnlock()
 
-	if ok {
+	if ok && (id == boxId || cached.ID() == id) {
 		// Info reads persisted state — it never boots the box, so it is safe to
 		// ask a spent handle.
 		info, err := cached.Info(ctx)
@@ -1153,11 +1221,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		c.evictBox(boxId, cached)
 	}
 
-	id, err := c.nativeBoxID(boxId)
-	if err != nil {
-		return nil, err
-	}
-	bx, err := c.runtime.Get(ctx, id)
+	bx, err := c.getResolvedBox(ctx, boxId, id)
 	if err != nil {
 		return nil, boxLookupError(fmt.Errorf("box %s not found: %w", boxId, err))
 	}

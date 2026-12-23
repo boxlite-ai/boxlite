@@ -10,6 +10,7 @@ import {
   Globe,
   HardDrive,
   KeyRound,
+  LockKeyhole,
   Layers,
   Play,
   Server,
@@ -24,11 +25,12 @@ const GLYPHS = {
   images: Layers,
   volume: HardDrive,
   domain: Globe,
-  secret: KeyRound,
+  secret: LockKeyhole,
   ci: Play,
   registry: Server,
   github: Github,
   management: Settings,
+  key: KeyRound,
   billing: CreditCardIcon,
   organization: Building2,
   audit: FileText,
@@ -60,7 +62,7 @@ function SelectedFace({ name }: { name: NavigationIconName }) {
   }
 }
 
-/** Sidebar-only selected variants; resource glyphs and their state colors are independent. */
+/** Navigation menu variants; resource glyphs and their state colors are independent. */
 export function NavigationIcon({
   name,
   selected,

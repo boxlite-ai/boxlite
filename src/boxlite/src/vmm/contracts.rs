@@ -19,7 +19,7 @@ impl InstanceSpec {
             .into());
         }
         let caps = EngineCapabilities::for_engine(self.engine);
-        if self.hotplug_mib != 0 {
+        if self.hotplug_mib != 0 && !caps.dynamic_memory {
             return Err(VmmError::Unsupported("memory hotplug reserve"));
         }
         if self.checkpoint_restore.is_some() && !caps.checkpoint_restore {
@@ -32,9 +32,9 @@ impl InstanceSpec {
             Strategy::Disk { .. } if caps.disk_rootfs => Ok(()),
             Strategy::Disk { .. } => Err(VmmError::Unsupported("disk rootfs")),
             _ if caps.shared_rootfs => Ok(()),
-            _ if self.engine == VmmKind::Native && self.kernel.is_none() => Err(
-                VmmError::Unsupported("booting without advanced.kernel and a virtio-fs root"),
-            ),
+            _ if !caps.builtin_kernel && self.kernel.is_none() => Err(VmmError::Unsupported(
+                "booting without advanced.kernel and a virtio-fs root",
+            )),
             _ => Err(VmmError::Unsupported("shared rootfs")),
         }
     }
@@ -54,6 +54,8 @@ pub struct EngineCapabilities {
     pub builtin_kernel: bool,
     pub disk_rootfs: bool,
     pub shared_rootfs: bool,
+    /// Stop requests can be sent over the shim's `vmm.sock` control listener.
+    pub control_stop: bool,
     pub clock_sync: bool,
     pub nested_virtualization: bool,
     pub disk_resize: bool,
@@ -84,11 +86,13 @@ impl EngineCapabilities {
             },
             VmmKind::Native => Self {
                 disk_rootfs: linux_x86,
+                control_stop: true,
                 clock_sync: linux_x86,
                 aggregate_mounts: linux_x86,
                 persisted_mounts: linux_x86,
                 nested_virtualization: linux_x86,
                 disk_resize: linux_x86,
+                dynamic_memory: linux_x86,
                 hot_mounts: linux_x86 && cfg!(feature = "native"),
                 ..Self::default()
             },
@@ -151,13 +155,13 @@ pub struct ControlMount {
     pub read_only: bool,
 }
 
-/// Absolute whole-VM totals. Missing observations are unknown.
+/// Hotplug-window memory state relative to boot RAM, in MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStatus {
-    pub boot_mib: u32,
-    pub max_mib: u32,
-    pub target_mib: u32,
-    pub plugged_mib: Option<u32>,
-    pub mapped_mib: Option<u32>,
+    pub requested_mib: u32,
+    pub plugged_mib: u32,
+    pub mapped_mib: u32,
+    pub retained_empty_mib: u32,
 }
 
 pub struct VcpuStatus {
@@ -165,8 +169,48 @@ pub struct VcpuStatus {
     pub online: Option<u32>,
 }
 
-/// An exclusive staging directory allocated by the host for one export.
-pub struct CheckpointTarget(pub PathBuf);
+/// Dual-file checkpoint paths (`state` metadata + raw guest `memory`) shared
+/// by the host launcher, shim sandbox, and VMM restore path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckpointFiles {
+    pub state_path: PathBuf,
+    pub memory_path: PathBuf,
+}
+
+impl CheckpointFiles {
+    pub fn in_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self {
+            state_path: dir.join(crate::litebox::archive::STATE_FILENAME),
+            memory_path: dir.join(crate::litebox::archive::MEMORY_FILENAME),
+        }
+    }
+}
+
+/// Dual-file output paths allocated for a single checkpoint capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointTarget {
+    pub state_path: PathBuf,
+    pub memory_path: PathBuf,
+}
+
+impl CheckpointTarget {
+    #[allow(dead_code, reason = "used by native checkpoint capture wiring")]
+    pub fn new(state_path: PathBuf, memory_path: PathBuf) -> Self {
+        Self {
+            state_path,
+            memory_path,
+        }
+    }
+
+    pub fn in_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self {
+            state_path: dir.join(crate::litebox::archive::STATE_FILENAME),
+            memory_path: dir.join(crate::litebox::archive::MEMORY_FILENAME),
+        }
+    }
+}
 
 /// Shared across the shim's control and signal threads.
 /// Each operation returns `Unsupported` unless the engine implements it.
@@ -215,10 +259,12 @@ pub trait VmControl: Send + Sync {
         Err(VmmError::Unsupported("remove_mount"))
     }
 
-    fn set_memory_target_mib(&self, _total_mib: u32, _timeout: Duration) -> VmmResult<()> {
+    /// Publish a hotplug memory target relative to boot RAM, in MiB.
+    fn set_memory_target_mib(&self, _added_mib: u32, _timeout: Duration) -> VmmResult<()> {
         Err(VmmError::Unsupported("set_memory_target_mib"))
     }
 
+    /// Query hotplug-window memory state relative to boot RAM, in MiB.
     fn memory_status(&self, _timeout: Duration) -> VmmResult<MemoryStatus> {
         Err(VmmError::Unsupported("memory_status"))
     }

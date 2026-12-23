@@ -63,10 +63,13 @@ Structured network configuration for outbound connectivity.
   such a host falls back to TCP; add the IP or CIDR to keep UDP open.
 - A hostname rule authorizes the **name**, not an address. Once the SNI / Host
   matches, the gateway resolves the name itself through the host resolver and
-  connects to its current address; the address the guest connected to is
-  ignored. A host that changes IP while the box runs stays reachable, each
+  connects to its resolved address; the address the guest connected to is
+  ignored. Successful, non-empty lookups are cached per dialer for 20 seconds
+  (errors and empty answers are never cached), so a host that changes IP while
+  the box runs is reached at its new address within that 20-second window. Each
   subdomain under a wildcard resolves to its own address, and a guest that
-  hard-codes another IP with an allowed SNI still reaches the allowed host. A
+  hard-codes another IP with an allowed SNI still reaches the allowed host.
+  Every connection — cached or fresh — still checks the resolved address: a
   name that resolves to a private, loopback or CGNAT address is not connected
   to unless an IP or CIDR rule also lists that range. Link-local (metadata,
   `169.254.0.0/16`) is refused outright on both paths: no rule re-admits it,

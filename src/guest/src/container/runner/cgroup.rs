@@ -6,8 +6,10 @@ use nix::unistd::Pid;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ROOT: &str = "/sys/fs/cgroup";
+static ROOT_SUBTREE_CONTROL_READY: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Cgroup {
     pub fd: File,
@@ -17,21 +19,8 @@ pub(super) struct Cgroup {
 impl Cgroup {
     pub(super) fn create(id: &str, limits: Option<CgroupLimits>) -> io::Result<Option<Self>> {
         let root = Path::new(ROOT);
-        let controllers = match fs::read_to_string(root.join("cgroup.controllers")) {
-            Ok(controllers) => controllers,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        // Child cgroups need the controller files even when limits are left
-        // at their defaults. Delegate all available guest controllers so
-        // privileged nested runtimes can use them too.
-        let enabled = controllers
-            .split_ascii_whitespace()
-            .map(|controller| format!("+{controller}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !enabled.is_empty() {
-            fs::write(root.join("cgroup.subtree_control"), enabled)?;
+        if !ensure_root_subtree_control(root)? {
+            return Ok(None);
         }
         let path = root.join(format!("boxlite:{id}"));
         create_dir_reclaiming_stale(&path)?;
@@ -96,6 +85,10 @@ impl Cgroup {
         fs::write(self.path.join("cgroup.procs"), pid.to_string())
     }
 
+    pub(super) fn set_memory_max(&self, bytes: u64) -> io::Result<()> {
+        fs::write(self.path.join("memory.max"), bytes.to_string())
+    }
+
     /// Attempt to remove the cgroup directory within a short window, returning
     /// its path if it remains busy so the caller can retry later.
     pub(super) fn cleanup_or_defer(mut self) -> Option<PathBuf> {
@@ -155,6 +148,33 @@ fn kill_members(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn ensure_root_subtree_control(root: &Path) -> io::Result<bool> {
+    let is_standard_root = root == Path::new(ROOT);
+    if is_standard_root && ROOT_SUBTREE_CONTROL_READY.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    let controllers = match fs::read_to_string(root.join("cgroup.controllers")) {
+        Ok(controllers) => controllers,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // Child cgroups need the controller files even when limits are left
+    // at their defaults. Delegate all available guest controllers so
+    // privileged nested runtimes can use them too.
+    let enabled = controllers
+        .split_ascii_whitespace()
+        .map(|controller| format!("+{controller}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !enabled.is_empty() {
+        fs::write(root.join("cgroup.subtree_control"), enabled)?;
+    }
+    if is_standard_root {
+        ROOT_SUBTREE_CONTROL_READY.store(true, Ordering::Release);
+    }
+    Ok(true)
 }
 
 fn create_dir_reclaiming_stale(path: &Path) -> io::Result<()> {
@@ -299,5 +319,54 @@ mod tests {
         drain_stale_paths(&mut queue);
         assert!(active.is_dir());
         assert!(nested_child.is_dir());
+    }
+
+    #[test]
+    fn ensure_root_subtree_control_handles_missing_and_present_controllers() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ensure_root_subtree_control(dir.path()).unwrap());
+
+        fs::write(dir.path().join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        assert!(ensure_root_subtree_control(dir.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("cgroup.subtree_control")).unwrap(),
+            "+cpu +memory +pids"
+        );
+    }
+
+    #[test]
+    fn set_memory_max_writes_limit_and_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cgroup_dir = dir.path().join("boxlite:resize");
+        fs::create_dir(&cgroup_dir).unwrap();
+        let fd = File::open(&cgroup_dir).unwrap();
+        let cgroup = Cgroup {
+            fd,
+            path: cgroup_dir.clone(),
+        };
+
+        cgroup.set_memory_max(256 << 20).unwrap();
+        assert_eq!(
+            fs::read_to_string(cgroup_dir.join("memory.max")).unwrap(),
+            (256u64 << 20).to_string()
+        );
+
+        cgroup.set_memory_max(512 << 20).unwrap();
+        assert_eq!(
+            fs::read_to_string(cgroup_dir.join("memory.max")).unwrap(),
+            (512u64 << 20).to_string()
+        );
+
+        // Clean up regular file before Drop runs remove_tree on the directory.
+        fs::remove_file(cgroup_dir.join("memory.max")).unwrap();
+        drop(cgroup);
+
+        let missing_dir = dir.path().join("boxlite:missing");
+        let missing = Cgroup {
+            fd: File::open(dir.path()).unwrap(),
+            path: missing_dir,
+        };
+        let err = missing.set_memory_max(128 << 20).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }

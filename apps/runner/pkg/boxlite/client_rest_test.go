@@ -159,6 +159,10 @@ func TestRunnerClientExec(t *testing.T) {
 
 func TestRunnerClientCopy(t *testing.T) {
 	mux := runningClientMux(t)
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"capabilities":{"file_upload_chunks_enabled":false}}`)
+	})
 	mux.HandleFunc("PUT /v1/boxes/native/files", func(w http.ResponseWriter, r *http.Request) {
 		archive := tar.NewReader(r.Body)
 		header, err := archive.Next()

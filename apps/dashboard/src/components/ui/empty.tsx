@@ -9,7 +9,7 @@ import * as React from 'react'
 import { cn } from '@/lib/utils'
 
 const emptyVariants = cva(
-  'gap-4 border-dashed p-6 flex w-full min-w-0 flex-1 flex-col items-center justify-center text-center text-balance',
+  'gap-4 rounded-surface border-dashed p-6 flex w-full min-w-0 flex-1 flex-col items-center justify-center text-center text-balance',
   {
     variants: {
       variant: {
@@ -43,7 +43,7 @@ const emptyMediaVariants = cva(
     variants: {
       variant: {
         default: 'bg-transparent',
-        icon: "bg-muted text-foreground flex size-8 shrink-0 items-center justify-center [&_svg:not([class*='size-'])]:size-4",
+        icon: "rounded-control bg-muted text-foreground flex size-8 shrink-0 items-center justify-center [&_svg:not([class*='size-'])]:size-4",
       },
     },
     defaultVariants: {
@@ -71,7 +71,7 @@ function EmptyTitle({ className, ...props }: React.ComponentProps<'div'>) {
   return (
     <div
       data-slot="empty-title"
-      className={cn('font-display text-body font-medium tracking-tight', className)}
+      className={cn('font-display text-em font-semibold tracking-tight', className)}
       {...props}
     />
   )

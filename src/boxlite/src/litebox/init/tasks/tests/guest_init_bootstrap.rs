@@ -59,6 +59,28 @@ impl boxlite_shared::Guest for LegacyStartGuest {
         self.inner.thaw(request).await
     }
 
+    async fn set_online_cpus(
+        &self,
+        _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetOnlineCpusResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn memory_observation(
+        &self,
+        request: tonic::Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::MemoryObservationResponse>, tonic::Status> {
+        self.inner.memory_observation(request).await
+    }
+
+    async fn set_container_memory_limit(
+        &self,
+        request: tonic::Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetContainerMemoryLimitResponse>, tonic::Status>
+    {
+        self.inner.set_container_memory_limit(request).await
+    }
+
     async fn resize_filesystem(
         &self,
         request: tonic::Request<boxlite_shared::ResizeFilesystemRequest>,
@@ -257,6 +279,28 @@ impl boxlite_shared::Guest for HangingPingGuest {
         request: tonic::Request<boxlite_shared::ThawRequest>,
     ) -> Result<tonic::Response<boxlite_shared::ThawResponse>, tonic::Status> {
         self.inner.thaw(request).await
+    }
+
+    async fn set_online_cpus(
+        &self,
+        _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetOnlineCpusResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn memory_observation(
+        &self,
+        request: tonic::Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::MemoryObservationResponse>, tonic::Status> {
+        self.inner.memory_observation(request).await
+    }
+
+    async fn set_container_memory_limit(
+        &self,
+        request: tonic::Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetContainerMemoryLimitResponse>, tonic::Status>
+    {
+        self.inner.set_container_memory_limit(request).await
     }
 
     async fn resize_filesystem(

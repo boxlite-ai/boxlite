@@ -246,7 +246,7 @@ async fn connection_reset_clears_cached_channel_and_reconnects() {
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
     conn.reset().await;
-    assert!(conn.channel.lock().await.is_none());
+    assert!(conn.inner.state.lock().await.channel.is_none());
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
     let ch2 = conn.channel().await.unwrap();
@@ -427,4 +427,86 @@ mod closed_peer {
         assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
         std::process::exit(sigpipe_child::PASSED);
     }
+}
+
+async fn assert_rpc(conn: &Connection) {
+    let mut client = SshClient::new(conn.channel().await.unwrap());
+    client.control(SshControlRequest::default()).await.unwrap();
+}
+
+#[tokio::test]
+async fn preconnect_warms_and_reuses_single_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("guest.sock");
+    let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+    let conn = Connection::new(BoxTransport::unix(sock));
+    conn.preconnect();
+    conn.preconnect();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while accepts.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "preconnect did not accept");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert_rpc(&conn).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    conn.preconnect();
+    assert_rpc(&conn).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    let _ = stop.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_aborts_inflight_preconnect_without_waiting_for_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    for mode in ["reset", "cancel-reset", "drop"] {
+        let sock = dir.path().join(format!("{mode}.sock"));
+        let conn = Connection::new(BoxTransport::unix(sock.clone()));
+        conn.preconnect();
+        tokio::task::yield_now().await;
+        let started = Instant::now();
+        if mode == "reset" {
+            conn.reset().await;
+        } else if mode == "cancel-reset" {
+            let guard = conn.inner.state.lock().await;
+            let mut reset = Box::pin(conn.reset());
+            assert!(futures::FutureExt::now_or_never(&mut reset).is_none());
+            drop((reset, guard));
+        }
+        let conn = (mode != "drop").then_some(conn);
+        if conn.is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+        if let Some(conn) = conn {
+            tokio::time::resume();
+            assert_rpc(&conn).await;
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+            tokio::time::pause();
+        }
+        let _ = stop.send(());
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn preconnect_failure_does_not_stack_timeout_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("delayed.sock");
+    let conn = Connection::new(BoxTransport::unix(sock.clone()));
+    let started = Instant::now();
+    conn.preconnect();
+    tokio::task::yield_now().await;
+    assert!(conn.channel().await.is_err());
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(35));
+    let (accepts, stop, server) = spawn_counting_ssh_server(&sock);
+    assert_rpc(&conn).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    let _ = stop.send(());
+    server.await.unwrap();
 }

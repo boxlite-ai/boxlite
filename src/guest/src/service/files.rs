@@ -725,6 +725,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_conflict_reports_already_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source/item");
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("item"), b"existing").unwrap();
+        let bytes = packed(&source, true).await;
+        let err = extract(&dest, bytes, true).await.unwrap_err();
+        assert_eq!(
+            payload_refusal_status(err).code(),
+            tonic::Code::AlreadyExists
+        );
+    }
+
+    #[tokio::test]
     async fn partial_conflict_preserves_completed_payload_and_permissions() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let tmp = tempfile::tempdir().unwrap();

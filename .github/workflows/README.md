@@ -25,7 +25,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
-| GitHub-hosted Ubuntu | API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
+| GitHub-hosted Ubuntu | CodeRabbit admission, API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 In `mbuild-release`, release planning, E2E waiver reviews and failure reporting use `boxlite`. The two draft transfer jobs each use `boxlite-2vcpu-4gbmem-30gbdisk`.
 Runtime, wheel and Node builds and Runtime packaging always load the shared platform matrix on `boxlite`, including scheduled Runtime builds.
@@ -109,6 +109,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language and for the `apps/` workspace, plus the installer smoke test. `Lint (conclusion)` is the required check |
 | `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
+| [`coderabbit.yml`](coderabbit.yml) | PR (target), merge_group | — | Reads the CodeRabbit App result for ready PR heads using the workflow on main. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
 | `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
@@ -220,6 +221,60 @@ and bypass change filters. Combined Rust and CLI coverage includes non-VM integr
 against a real `boxlite serve` process. Codecov requires 90% coverage of changed lines
 and reports total coverage.
 
+### CodeRabbit admission
+
+**Keep the direct `CodeRabbit` requirement from App `347564` in the [main ruleset](https://github.com/boxlite-ai/boxlite/rules/11274315).**
+The `CodeRabbit (PR)` job is informational. The queue can still wait for the App.
+
+GitHub [shares required checks between PRs and merge groups](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#configuring-continuous-integration-ci-workflows-for-merge-queues).
+The [CodeRabbit App](https://docs.coderabbit.ai/pr-reviews/status-check#github) reviews the PR head.
+Its separate queue report can be missing even after the PR check passes.
+
+```text
+Protected main ── coderabbit.yml ───┐
+Ready PR ─── pull_request_target ───┴──▶ CodeRabbit (PR) ──▶ read App result for PR head SHA
+Draft PR or merge group ───────────────▶ CodeRabbit (PR) ──▶ skipped without a runner or lookup
+```
+
+[`pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
+loads the workflow from the default branch. The pinned script uses only `checks: read`
+and never checks out PR code. It queries `pull_request.head.sha` because the event's
+`github.sha` and `github.ref` describe the default branch.
+
+The job reads the latest `CodeRabbit` run from App `347564` every 30 seconds, up to
+41 reads with a 22-minute job timeout. Only completed `success`, `neutral` and `skipped`
+conclusions pass. An API error, ambiguous result, failed review or timeout fails the job.
+
+GitHub groups runs by workflow, event and PR number. Only the first attempt of a
+new PR event requests cancellation of the active wait. Cancellation is asynchronous.
+
+```text
+PR 42 event      GitHub Actions               Wait A      Wait B      Draft job
+Push A       ──▶ start A                      polling
+Push B       ──▶ cancel A and schedule B      stopping    polling
+Rerun A      ──▶ queue A behind B             pending     polling
+Manual draft ──▶ cancel B and evaluate job    stopped     stopping    skipped
+```
+
+A rerun can [replace a pending run](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+in the same group. Rerun only the current PR head.
+Automatic draft conversion by the author-review bot can suppress the event.
+Other PRs and merge groups have separate groups. The job cannot cancel the App's review.
+
+Each run records the result it observed. If CodeRabbit finishes after a timeout or you
+request another review on the same SHA, rerun `CodeRabbit (PR)` after the review completes.
+
+**Before considering any rule change**, verify ready PRs, forks, stack entry, cancellation
+and the named merge-group skip after the workflow lands on main.
+Check that rerunning an older workflow leaves the current wait running. During a
+same-SHA review, verify that the API returns the active run over a previous success.
+[Required status checks](https://docs.github.com/en/rest/repos/rules#update-a-repository-ruleset)
+identify a name and App. Multiple workflows can publish that name through GitHub Actions.
+
+Keep the direct rule unless GitHub can enforce the trusted workflow source.
+Missing or failing CodeRabbit results must still block entry even if another job with
+the same name succeeds.
+
 ### CI sampling in the merge queue
 
 All PRs enter the merge queue. Test and Lint share a [queue CI planner](../actions/plan-merge-queue-ci/action.yml).
@@ -313,6 +368,48 @@ before the next case, so leftover invalid state cannot mask a later failure.
 queue entries publish no coverage upload for that run, so the queue cannot
 require a separate `codecov/patch` status for every entry.
 
+### Dashboard browser checks
+
+When selected, `Dashboard Tests` runs the browser phase on the same worker after coverage.
+The quality step has a 15-minute timeout. A failure blocks `Test (conclusion)`.
+
+```text
+Dashboard Tests
+  |-- Unit tests --> Codecov
+  +-- Optimized preview on loopback --> mock worker --> fixture data
+        |-- Playwright + axe --> screenshots and violations
+        +-- Lighthouse CI    --> desktop and mobile reports
+                                 |
+                                 +-- dashboard-quality artifact (7 days)
+```
+
+Playwright checks both themes across the Boxes list, cards and details. It exercises status filters, search, audit events and terminal sizing.
+
+Mobile axe checks cover resource lists, Audit, Applet details, billing, membership and account controls.
+The sidebar check exercises short windows, reloads, drawer accessibility and resizing across the 1024px breakpoint.
+It checks for a single API Keys link and a single Billing link with the owner's remaining amount on the same row.
+
+Playwright pauses the desktop transition halfway through and checks the heading, toggle and Image column positions.
+Closing links leave the tab order immediately. The reduced-motion check expects an instant layout change.
+
+Each device gets five fresh Lighthouse navigations to the populated Boxes page.
+Every report must match the route and device, include the rendered worker Box marker and supply all five metrics.
+Lighthouse CI checks each metric's median separately per device.
+
+| Metric | Pass | Failure |
+| --- | --- | --- |
+| Accessibility | 100 | Block |
+| Largest Contentful Paint | ≤ 4 seconds | Block |
+| Cumulative Layout Shift | ≤ 0.1 | Block |
+| Transferred bytes | ≤ 800 KiB | Block |
+| Performance | ≥ 90 | Warn |
+
+The optimized mock page measured about 653 KiB in Lighthouse, leaving 147 KiB for variation and growth.
+Service worker responses can record zero transferred bytes. This limit covers the reported transfers only.
+
+Use the [local reproduction steps](../../apps/dashboard/README.md#dashboard-quality-checks) to inspect failures.
+Review the reports and screenshots before adjusting a budget.
+
 ### Shared test builds
 
 PRs and merge groups build the inputs for the selected suites once per workflow run.
@@ -358,7 +455,9 @@ Each Node/platform smoke job downloads that build's `dist` and imports it beside
 After the matrix passes, the packaging job collects the staged npm tarballs for release.
 
 Linux x64 runs each full Go suite once with the default device permissions. It defers the named native metadata, configured-box SSH usage and runner SIGTERM tests to a KVM step.
-That step reuses the Go build, adds its results to the SDK and runner coverage profiles, and restores the original device permissions.
+That step also runs the Runner checkpoint ownership and native disk transfer tests with `boxlite_integration`.
+It reuses the Go build, adds its results to the SDK and runner coverage profiles, and restores the original device permissions.
+The native SDK job enables `boxlite_runner` for `make coverage:go:checkpoint` so the same restore tests measure the Go bridge and the Rust implementation.
 The SSH usage drain must return an empty batch without starting the box.
 Go vet and golangci-lint then reuse its native SDK build.
 Go module-download caches hash the repository's nested `go.mod` and `go.sum` files;
@@ -373,6 +472,12 @@ The Go job builds its CGO archive with Cargo’s freshness checks.
 The Go lint job retains formatting checks. SDK and API test filters exclude Markdown and select
 the Make recipes they execute. When Test plans suites, its changes job parses every Make include with `make -n help`.
 Client drift and VM E2E triggers also exclude Markdown-only changes.
+
+Logo kit and CLI artwork edits select dashboard tests that compare the shipped icons with the kit.
+Changes to the tenant picture or the invitation PNG select API tests that render the invitation email.
+
+Changes to dashboard Auth0 assets select infrastructure tests that verify every published file and its hash.
+The infrastructure suite checks the README banner sizes on banner-only changes.
 
 Client drift checks watch API code, shared libraries, generators and workspace configuration.
 Guest artifact qualification runs only weekly or when manually dispatched, retaining all five

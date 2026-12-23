@@ -5,7 +5,6 @@
  */
 
 import { BoxliteError } from '@/api/errors'
-import { Logo } from '@/assets/Logo'
 import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { TabIcon } from '@/components/ui/TabIcon'
 import { AsciiButton } from '@/components/ascii'
@@ -71,7 +70,7 @@ function CopyableOrganizationValue({ label, value }: { label: string; value: str
   const [copied, copyToClipboard] = useCopyToClipboard()
 
   return (
-    <div className="flex min-w-0 items-center border border-border bg-card pr-1">
+    <div className="flex min-w-0 items-center rounded-control border border-border bg-card pr-1">
       <input
         aria-label={label}
         title={value}
@@ -134,7 +133,11 @@ function ReferralChannelSelector({
       >
         {REFERRAL_CHANNELS.map(({ value, label, Icon }) => (
           <ToggleGroupItem key={value} value={value} aria-label={label} className="size-9 p-0">
-            {Icon ? <Icon className="size-4" weight="fill" aria-hidden /> : <Logo className="size-4" decorative />}
+            {Icon ? (
+              <Icon className="size-4" weight="fill" aria-hidden />
+            ) : (
+              <img src="/icon.svg" alt="" className="size-4 [color-scheme:light] dark:[color-scheme:dark]" />
+            )}
           </ToggleGroupItem>
         ))}
       </ToggleGroup>
@@ -232,7 +235,10 @@ function OrganizationReferralLink({ organizationId }: { organizationId: string }
           <ReferralChannelSelector channel={channel} onChannelChange={setChannel} />
         </div>
       ) : (
-        <div role="status" className="border border-border bg-card px-[14px] py-[11px] text-body text-muted-foreground">
+        <div
+          role="status"
+          className="rounded-control border border-border bg-card px-[14px] py-[11px] text-body text-muted-foreground"
+        >
           Loading referral link…
         </div>
       )}
@@ -301,10 +307,10 @@ const OrganizationGeneral: React.FC = () => {
   }
 
   const inputClass =
-    'w-full border border-border bg-card px-[14px] py-[11px] font-sans text-body text-foreground outline-none focus:border-brand disabled:opacity-60'
+    'w-full rounded-control border border-border bg-card px-[14px] py-[11px] font-sans text-body text-foreground outline-none focus:border-brand disabled:opacity-60'
 
   return (
-    <div className="border border-border">
+    <div className="rounded-surface border border-border">
       <ResourceSectionHeading title="Organization details" className="mb-0 border-b border-border px-5 py-4" />
 
       {/* name */}
@@ -407,7 +413,7 @@ function WebhookSettings({ organizationId }: { organizationId: string }) {
   }
 
   return (
-    <section aria-labelledby="webhook" className="border border-border p-5">
+    <section aria-labelledby="webhook" className="rounded-surface border border-border p-5">
       <h2 id="webhook" className="text-em font-semibold">
         Webhook
       </h2>
@@ -453,11 +459,13 @@ const OrganizationSettings: React.FC = () => {
   if (!selectedOrganization) return null
 
   return (
-    <div className="page-container py-6">
-      <h1 className="resource-title">Organization</h1>
-      <p className="mt-2 text-body leading-relaxed text-muted-foreground">
-        Manage settings and members for <span>{getOrganizationDisplayName(selectedOrganization.name)}</span>.
-      </p>
+    <div className="page-container pb-6 pt-4 md:pt-[23px]">
+      <header className="resource-page-header">
+        <h1 className="resource-title">Organization</h1>
+        <p className="min-w-0 break-words text-body text-muted-foreground">
+          Manage settings and members for <span>{getOrganizationDisplayName(selectedOrganization.name)}</span>.
+        </p>
+      </header>
       <Tabs
         value={tab}
         onValueChange={(value) => {
@@ -466,7 +474,7 @@ const OrganizationSettings: React.FC = () => {
           else next.delete('tab')
           setSearchParams(next)
         }}
-        className="mt-5 gap-0"
+        className="gap-0"
       >
         <TabsList variant="underline" aria-label="Organization settings">
           <TabsTrigger value="general">

@@ -181,7 +181,7 @@ Commands without shared options omit the global section.
 | `OIDC_CLIENT_ID` | `auth login` | OIDC client-id fallback after an explicit flag and server discovery |
 | `OIDC_AUDIENCE` | `auth login` | OIDC audience fallback after an explicit flag and server discovery |
 | `BOXLITE_LOG_FILE` | logging | Explicit JSON log-file path for any command; a bare filename is relative to the current directory. `serve` otherwise logs to `<BOXLITE_HOME>/logs/serve.log`. |
-| `BOXLITE_EXPERIMENTAL` | `run`, `create`, `mount`, `serve` | Comma-separated RC features: `custom-kernel`, `nested-virtualization`, `native-vmm`; mounts require `native-vmm` |
+| `BOXLITE_EXPERIMENTAL` | `run`, `create`, `mount`, `serve` | Comma-separated RC features: `custom-kernel`, `nested-virtualization` |
 | `BOXLITE_RECONNECT_GRACE` | `serve` | Reconnect grace before SIGHUP; default `5m` |
 | `BOXLITE_SHUTDOWN_GRACE` | `serve` | Grace between shutdown escalation stages; default `30s` |
 | `BOXLITE_MAX_SESSION_LIFETIME` | `serve` | Session hard cap; default `24h` |
@@ -487,6 +487,7 @@ takes the command's exit code; `boxlite ps` shows it stopped and
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
+| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); local runtime only |
 | `--entrypoint EXEC` | — | Override the image entrypoint |
 | `--detach` | `-d` | Run in the background and print the box ID |
 | `--rm` | — | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
@@ -507,6 +508,7 @@ boxlite run -d --name web -p 8080:80 nginx:alpine
 boxlite run -v $(pwd):/work -w /work alpine:latest ls -la
 boxlite run --cpus 4 --memory 4096 python:slim python -c "print(2+2)"
 boxlite run --cap-add SYS_ADMIN --cap-drop NET_RAW alpine:latest sh
+boxlite run --vmm libkrun alpine:latest echo "Hello"
 boxlite run --rootfs /path/to/rootfs /bin/sh
 ```
 
@@ -642,6 +644,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
+| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); local runtime only, cannot be combined with `--checkpoint` |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
@@ -656,6 +659,7 @@ Also uses [`CapabilityFlags`](#capabilityflags) + [`ResourceFlags`](#resourcefla
 boxlite create --name mybox alpine:latest
 boxlite create -p 8080:80 -v /data:/app/data --name web nginx:alpine
 boxlite create --cap-drop ALL --cap-add NET_BIND_SERVICE --name web nginx:alpine
+boxlite create --vmm libkrun --name dev alpine:latest
 boxlite create --rootfs /path/to/rootfs --name local-rootfs
 ```
 
@@ -793,12 +797,15 @@ format — the clock AutoStop measures idleness against — or `null` for a loca
 box, which records no activity. `Network.Outbound` and `Network.Inbound` each
 carry `Mode` (`enabled` or `disabled`) and `AllowNet`; `Network` is `null` when
 the runtime does not know the policy, such as a REST server that predates it.
+`Vmm` reports the box's VMM (`libkrun` or `native`) for local boxes, or `null`
+for REST boxes.
 
 **Examples:**
 
 ```bash
 boxlite inspect mybox
 boxlite inspect --format '{{.State.Status}}' mybox
+boxlite inspect --format '{{.Vmm}}' mybox
 boxlite inspect --format '{{.Network.Inbound.Mode}}' mybox
 boxlite inspect --format '{{.State.StartedAt}}' mybox
 boxlite inspect --format '{{.State.LastActivityAt}}' mybox
@@ -823,7 +830,7 @@ existing file `DST` fails.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--follow-symlinks` | `false` | Resolve symlink targets (embedded local runtime only) |
-| `--no-overwrite` | `false` | Refuse to overwrite destination files (embedded local runtime only) |
+| `--no-overwrite` | `false` | Refuse to overwrite destination files (host-to-box over REST requires server chunked-upload support; box-to-host is embedded local runtime only) |
 
 If a stopped box is safe to resume, it is started temporarily and restored to
 stopped state after the copy succeeds or fails. A job box whose start would run
@@ -851,7 +858,7 @@ owned by the box's exec user.
 ```bash
 boxlite cp ./script.py mybox:/work/script.py        # host -> box
 boxlite cp mybox:/var/log/app.log ./app.log         # box -> host
-boxlite cp --no-overwrite ./data/ mybox:/data/      # local runtime only
+boxlite cp --no-overwrite ./data/ mybox:/data/      # requires local runtime or chunked-upload REST server
 boxlite cp ./dist/. mybox:/srv/www                  # the contents of ./dist
 ```
 
@@ -1249,7 +1256,7 @@ A browser guard runs before auth and answers `403` when the `Origin` header diff
 | `--port N` | `8100` | TCP port to listen on |
 | `--home PATH` | `~/.boxlite` | Absolute runtime data directory; env `BOXLITE_HOME` |
 | `--host ADDR` | `127.0.0.1` | Bind address. Any non-loopback address (e.g. `0.0.0.0`) requires `--api-key`; `serve` refuses to start otherwise. |
-| `--api-key KEY` | unset | Require this exact `Authorization: Bearer` value (constant-time match) on every route except `GET /v1/config`; env `BOXLITE_SERVE_API_KEY`. Unset is permissive. |
+| `--api-key KEY` | unset | Without a key, local requests need no credentials and the server binds only to loopback. With a key, API requests need a matching bearer token or console session. `GET /v1/config`, the console page, assets and sign-in stay public. Env `BOXLITE_SERVE_API_KEY`. |
 | `--allowed-host HOST` | none | Extra `Host` name accepted while bound to loopback; repeatable. A loopback-bound server answers `403` to any other name, so a DNS-rebinding web page cannot reach it. Use this for a reverse proxy that forwards its own name. |
 | `--registry REGISTRY` | none | Image registry; repeatable and prepended to config |
 | `--config PATH` | none | JSON runtime configuration file |
@@ -1268,12 +1275,11 @@ BOXLITE_SERVE_API_KEY="$KEY" boxlite serve --host 0.0.0.0
 
 **Synopsis:** `boxlite mount <add|rm|ls|inspect> BOX [OPTIONS]`
 
-Manage directory mounts on a Linux x86_64 native Box with
-`BOXLITE_EXPERIMENTAL=native-vmm`. The command is hidden from help and
-completion until opted in.
+Manage directory mounts on a Linux x86_64 native Box.
+Enable `BOXLITE_EXPERIMENTAL=custom-kernel` when working with a Box booted from a custom kernel:
 
 ```bash
-export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
+export BOXLITE_EXPERIMENTAL=custom-kernel
 boxlite mount add mybox --type bind --source /srv/project --box-path /work --read-only
 boxlite mount add mybox --type volume --source data --box-path /data
 boxlite mount ls mybox --format json
@@ -1314,8 +1320,8 @@ open references usable.
 
 Local and `--url` connections use the same commands. For REST, `--source`
 names a directory on the server host and `--volume` selects a volume in the
-server's local volume store. The server runtime must enable `native-vmm`.
-See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts-release-candidate).
+server's local volume store.
+See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts).
 
 ---
 

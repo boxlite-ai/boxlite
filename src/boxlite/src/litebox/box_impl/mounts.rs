@@ -1,9 +1,8 @@
 //! Persistent mounts of a box, host directories and managed volumes: admission,
 //! then the change.
 //!
-//! Every operation first requires the `native-vmm` experimental opt-in and an
-//! engine that declares run-time mounts, so an unsupported box is refused
-//! before anything is opened or registered. A change then runs against the
+//! Every operation first requires an engine that declares run-time mounts, so
+//! an unsupported box is refused before anything is opened or registered. A change then runs against the
 //! lifecycle it is admitted to: a stopped box only commits a declaration for
 //! its next start; a running one records `Preparing` or `Detaching`, delivers
 //! through the shim's `VmHandle` and the guest, and commits the
@@ -23,7 +22,6 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::{BoxImpl, BoxRun};
 use crate::db::{BoxStore, Mounts};
-use crate::experimental::ExperimentalFeature;
 use crate::litebox::mounts::{MountInfo, MountOptions, MountProgress, MountState, target_key};
 use crate::lock::OwnedLockGuard;
 use crate::portal::interfaces::ContainerInterface;
@@ -520,13 +518,9 @@ fn require_disjoint_source(
 }
 
 impl BoxImpl {
-    /// Admission shared by every mount operation: the `native-vmm`
-    /// experimental opt-in and an engine that mounts at run time. Neither
-    /// starts the box.
+    /// Admission shared by every mount operation: an engine that mounts at run
+    /// time. Does not start the box.
     fn require_runtime_mounts(&self) -> BoxliteResult<()> {
-        self.runtime
-            .experimental_features
-            .require(ExperimentalFeature::NativeVmm)?;
         if !VmHandle::engine_capabilities(self.config.engine_kind).hot_mounts {
             return Err(BoxliteError::Unsupported(format!(
                 "runtime directory mounts need the native VMM; box {} runs {:?}",

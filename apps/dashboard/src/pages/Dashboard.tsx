@@ -8,10 +8,10 @@ import React, { Suspense, useEffect, useMemo, useState } from 'react'
 import { Outlet } from 'react-router-dom'
 import { ProductAnalyticsProvider } from '@/components/ProductAnalyticsPreferences'
 import { OnboardingEntryGate } from '@/components/OnboardingEntryGate'
-import { Skeleton } from '@/components/ui/skeleton'
+import { LoadingStatus } from '@/components/LoadingStatus'
 
 import { AnnouncementBanner } from '@/components/AnnouncementBanner'
-import { Sidebar } from '@/components/Sidebar'
+import { ConsoleNavigation } from '@/components/ConsoleNavigation'
 import { WelcomeDialog } from '@/components/first-run/WelcomeDialog'
 import { Toaster } from '@/components/ui/sonner'
 import { VerifyEmailDialog } from '@/components/VerifyEmailDialog'
@@ -72,15 +72,11 @@ const Dashboard: React.FC = () => {
 
   const content = (
     <div className="min-h-0 min-w-0 flex-1">
-      <div className="w-full min-h-[var(--app-content-height,calc(100svh_-_60px))] overscroll-none">
-        {/* Lazy route components (Admin/Billing/Settings/box-details) suspend
-                here so only the content area shows a fallback — the sidebar/shell
-                stays mounted across navigation. */}
+      <div className="w-full min-h-[var(--app-content-height,calc(100svh_-_64px))] overscroll-none">
         <Suspense
           fallback={
-            <div className="space-y-3 p-4 sm:p-5">
-              <Skeleton className="h-8 w-48" />
-              <Skeleton className="h-32 w-full" />
+            <div className="page-container pt-6">
+              <LoadingStatus title="Loading page…" />
             </div>
           }
         >
@@ -93,8 +89,7 @@ const Dashboard: React.FC = () => {
   return (
     <div
       className={cn(
-        'relative w-full [--app-banner-height:0px] [--app-header-height:60px] [--app-content-height:calc(100svh_-_var(--app-header-height)_-_var(--app-banner-height))]',
-        '[--app-header-height:64px] md:[--app-header-height:64px]',
+        'relative w-full [--app-banner-height:0px]',
         isBannerVisible && 'pt-16 [--app-banner-height:4rem] md:pt-12 md:[--app-banner-height:3rem]',
       )}
     >
@@ -102,9 +97,7 @@ const Dashboard: React.FC = () => {
         <AnnouncementBanner text={bannerText} onDismiss={handleDismissBanner} learnMoreUrl={bannerLearnMoreUrl} />
       )}
       <div className="flex min-h-[calc(100svh_-_var(--app-banner-height))] flex-col">
-        <Sidebar isBannerVisible={isBannerVisible} version={config.version}>
-          {content}
-        </Sidebar>
+        <ConsoleNavigation isBannerVisible={isBannerVisible}>{content}</ConsoleNavigation>
         {/* Keyed by organization, so switching to another organization shows its own welcome. */}
         <WelcomeDialog key={selectedOrganization?.id} />
         <Toaster />

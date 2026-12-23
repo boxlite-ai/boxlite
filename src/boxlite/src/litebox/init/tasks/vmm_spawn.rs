@@ -40,19 +40,28 @@ impl VmmSpawnTask {
         let (_, _, rootfs_init, _, _, _) = build_config(&ctx.config.id, &inputs, None).await?;
         Ok(rootfs_init)
     }
+
+    pub(crate) async fn build_spec_for_test(
+        ctx: &InitPipelineContext,
+    ) -> BoxliteResult<InstanceSpec> {
+        let inputs = VmmSpawnInputs::from_context(ctx)?;
+        let (spec, _, _, _, _, _) = build_config(&ctx.config.id, &inputs, None).await?;
+        Ok(spec)
+    }
 }
 
 struct VmmSpawnInputs {
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     options: BoxOptions,
     layout: BoxFilesystemLayout,
-    container_image_config: ContainerImageConfig,
+    container_image_config: Option<ContainerImageConfig>,
     prepared_kernel: Option<PreparedKernel>,
     container_disk_path: PathBuf,
     container_id: ContainerID,
     engine_kind: VmmKind,
     runtime: SharedRuntimeImpl,
     reuse_rootfs: bool,
+    checkpoint_restore: bool,
     never_started: bool,
 }
 
@@ -62,22 +71,32 @@ impl VmmSpawnInputs {
             .layout
             .clone()
             .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
-        let container_image_config = ctx
-            .container_image_config
-            .clone()
-            .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
-        let prepared_kernel = ctx
-            .boot_assets
-            .as_ref()
-            .ok_or_else(|| BoxliteError::Internal("boot assets task must run first".into()))?
-            .kernel
-            .clone();
-        let container_disk_path = ctx
-            .container_disk
-            .as_ref()
-            .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?
-            .path()
-            .to_path_buf();
+        let checkpoint_restore = ctx.checkpoint_restore;
+        let (container_image_config, prepared_kernel, container_disk_path) = if checkpoint_restore {
+            (None, None, layout.disk_path())
+        } else {
+            let container_image_config = ctx
+                .container_image_config
+                .clone()
+                .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
+            let prepared_kernel = ctx
+                .boot_assets
+                .as_ref()
+                .ok_or_else(|| BoxliteError::Internal("boot assets task must run first".into()))?
+                .kernel
+                .clone();
+            let container_disk_path = ctx
+                .container_disk
+                .as_ref()
+                .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?
+                .path()
+                .to_path_buf();
+            (
+                Some(container_image_config),
+                prepared_kernel,
+                container_disk_path,
+            )
+        };
 
         Ok(Self {
             outbound_policy: ctx.outbound_policy.clone(),
@@ -90,6 +109,7 @@ impl VmmSpawnInputs {
             engine_kind: ctx.config.engine_kind,
             runtime: ctx.runtime.clone(),
             reuse_rootfs: ctx.reuse_rootfs,
+            checkpoint_restore,
             never_started: ctx.never_started,
         })
     }
@@ -107,6 +127,23 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
         };
 
+        if inputs.checkpoint_restore && !inputs.container_disk_path.exists() {
+            let err = BoxliteError::Storage(format!(
+                "Checkpoint container disk not found at {}",
+                inputs.container_disk_path.display()
+            ));
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
+
+        if inputs.checkpoint_restore && !inputs.options.secrets.is_empty() {
+            let err = BoxliteError::Unsupported(
+                "full memory checkpoint restore is not supported for boxes with secrets".into(),
+            );
+            log_task_error(&box_id, task_name, &err);
+            return Err(err);
+        }
+
         // Build config and get outputs
         let (instance_spec, volume_mgr, rootfs_init, container_mounts, network_backend, confirmed) =
             build_config(&box_id, &inputs, declared)
@@ -114,19 +151,94 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
         // The guest sends Ready once, so listen before it can start.
-        let ready_listener = bind_ready_listener(&instance_spec.ready_transport)
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        // Restored guests do not emit a cold-boot ready signal.
+        let ready_listener = if inputs.checkpoint_restore {
+            None
+        } else {
+            Some(
+                bind_ready_listener(&instance_spec.ready_transport)
+                    .inspect_err(|e| log_task_error(&box_id, task_name, e))?,
+            )
+        };
         let ca_cert_pem = instance_spec
             .network_backend_spec
             .as_ref()
             .and_then(|s| s.ca_cert_pem.clone());
-        let vm = spawn_vm(&box_id, instance_spec, &inputs)
-            .await
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        let mut ctx = ctx.lock().await;
+        use crate::litebox::checkpoint::LaunchDisks;
+        let eligible = inputs
+            .engine_kind
+            .validate_memory_checkpoint("restore", instance_spec.nested_virtualization);
+        let private = inputs.options.volumes.is_empty() && inputs.options.mounts.is_empty();
+        if inputs.checkpoint_restore {
+            eligible
+                .as_ref()
+                .map_err(|e| BoxliteError::Unsupported(e.to_string()))?;
+            if !private {
+                return Err(BoxliteError::Unsupported(
+                    "checkpoint requires private disk paths".into(),
+                ));
+            }
+        }
+        let mut disks = if eligible.is_ok() && private {
+            let pin = LaunchDisks::pin(
+                &instance_spec,
+                &inputs.layout,
+                &inputs.runtime.layout.bases_dir(),
+            );
+            if inputs.checkpoint_restore {
+                Some(pin?)
+            } else {
+                pin.ok()
+            }
+        } else {
+            None
+        };
+
+        let (vm, mut ctx) = if inputs.checkpoint_restore {
+            let controller = build_controller(&box_id, &inputs)?;
+            let pinned = disks.take().ok_or_else(|| {
+                BoxliteError::InvalidState("missing restore disk generation".into())
+            })?;
+            // Never introduce a cancellation point between receiving the handle
+            // and giving cleanup authority to the guard.
+            let mut ctx = ctx.lock().await;
+            let vm = VmHandle::start_restore(&controller, instance_spec, |pid| {
+                deliver_restore_permit(
+                    &inputs.runtime,
+                    &box_id,
+                    &inputs.layout,
+                    pinned,
+                    pid,
+                    &mut ctx.guard,
+                )
+            })
+            .await
+            .map_err(BoxliteError::from)
+            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            (vm, ctx)
+        } else {
+            let vm = spawn_vm(&box_id, instance_spec, &inputs)
+                .await
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            // Never introduce a cancellation point between receiving the handle
+            // and giving cleanup authority to the guard.
+            let ctx = ctx.lock().await;
+            (vm, ctx)
+        };
+        let pid = vm.pid();
         ctx.guard.set_vm(vm);
-        ctx.ready_listener = Some(ready_listener);
+        ctx.ready_listener = ready_listener;
+        if let Some(disks) = disks {
+            ctx.guard.checkpoint_disks = disks.bind(&inputs.layout, pid).ok();
+        }
+        if inputs.checkpoint_restore {
+            ctx.container_disk = Some(crate::disk::Disk::new(
+                inputs.container_disk_path.clone(),
+                crate::disk::DiskFormat::Qcow2,
+                true,
+            ));
+        }
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
         ctx.container_mounts = Some(container_mounts);
@@ -168,6 +280,7 @@ async fn build_config(
         engine_kind,
         runtime,
         reuse_rootfs,
+        checkpoint_restore,
         never_started,
     } = inputs;
 
@@ -181,6 +294,11 @@ async fn build_config(
     // Prepare container directories (image/, rw/, rootfs/)
     let container_layout = layout.shared_layout().container(container_id.as_str());
     container_layout.prepare()?;
+    if *checkpoint_restore {
+        boxlite_shared::layout::SharedGuestLayout::new(layout.mounts_dir())
+            .container(container_id.as_str())
+            .prepare()?;
+    }
 
     // Create GuestVolumeManager and configure volumes
     let mut volume_mgr = GuestVolumeManager::new();
@@ -194,10 +312,12 @@ async fn build_config(
     //    - Inherits formatted ext4 from base (need_format=false)
     //    - May have larger virtual size if disk_size_gb specified
     // 3. Guest mount: Resize on fresh start or when retrying a box that has
-    //    never reached Running yet (e.g. first start failed after creating disk)
+    //    never reached Running yet (e.g. first start failed after creating disk),
+    //    unless restoring from a memory checkpoint.
     //    - Fresh start / never-started retry with custom size: resize2fs expands filesystem
-    //    - Restart of a previously started box: filesystem already resized, skip resize
-    let need_resize = options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started);
+    //    - Restart of a previously started box / checkpoint restore: filesystem already resized, skip resize
+    let need_resize =
+        options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started) && !*checkpoint_restore;
     let rootfs_device = volume_mgr.add_block_device(
         container_disk_path,
         DiskFormat::Qcow2,
@@ -286,14 +406,35 @@ async fn build_config(
         .map(|declared| declared.record(&mut container_mounts, &options.advanced))
         .unwrap_or_default();
 
-    // Get guest rootfs from runtime cache and configure with disk
-    let guest_rootfs = runtime
-        .guest_rootfs
-        .get()
-        .ok_or_else(|| BoxliteError::Internal("guest_rootfs not initialized".into()))?
-        .clone();
-
-    let guest_rootfs = configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?;
+    let (guest_rootfs, checkpoint_restore) = if *checkpoint_restore {
+        let checkpoint_dir = layout.checkpoint_dir();
+        let files = crate::vmm::CheckpointFiles::in_dir(&checkpoint_dir);
+        let guest_rootfs_path = checkpoint_dir.join(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
+        validate_checkpoint_regular_file("state", &files.state_path)?;
+        validate_checkpoint_regular_file("memory", &files.memory_path)?;
+        validate_checkpoint_regular_file("guest rootfs", &guest_rootfs_path)?;
+        let guest_rootfs = GuestRootfs::new(
+            guest_rootfs_path.clone(),
+            Strategy::Disk {
+                disk_path: guest_rootfs_path,
+                device_path: None,
+            },
+            None,
+            None,
+            Vec::new(),
+        )?;
+        (
+            configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?,
+            Some(files),
+        )
+    } else {
+        let guest_rootfs = runtime
+            .guest_rootfs
+            .get()
+            .ok_or_else(|| BoxliteError::Internal("guest_rootfs not initialized".into()))?
+            .clone();
+        (configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?, None)
+    };
 
     // Build VMM config from volume manager
     let vmm_config = volume_mgr.build_vmm_config();
@@ -304,14 +445,20 @@ async fn build_config(
 
     // The box's one network backend: it produces the wire spec now, and is
     // threaded on to LiveState (via the init ctx) for runtime control.
-    warn_unpublished_exposed_ports(container_image_config, options);
+    if let Some(container_image_config) = container_image_config {
+        warn_unpublished_exposed_ports(container_image_config, options);
+    }
     warn_cpus_beyond_guest_kernel(options);
     let network_backend =
         build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
     // Assemble VMM instance spec
-    let instance_spec = InstanceSpec {
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(unused_mut)
+    )]
+    let mut instance_spec = InstanceSpec {
         engine: *engine_kind,
         // Box identification and security
         box_id: box_id.to_string(),
@@ -320,7 +467,7 @@ async fn build_config(
         // VM resources
         cpus: options.cpu_count()?.map(|cpu| cpu.vcpus()),
         memory_mib: options.memory_mib,
-        hotplug_mib: 0,
+        hotplug_mib: options.native_hotplug_mib(*engine_kind),
         kernel: prepared_kernel.clone(),
         // Filesystem and devices
         fs_shares: vmm_config.fs_shares,
@@ -338,8 +485,16 @@ async fn build_config(
         console_output: Some(layout.console_output_path()),
         exit_file: layout.exit_file_path(),
         detach: options.detach,
-        checkpoint_restore: None,
+        checkpoint_restore,
     };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    maybe_disable_hotplug_for_cmdline_budget(box_id, &mut instance_spec, options, || {
+        Ok(runtime
+            .box_manager
+            .memory_resize_for_startup(box_id)?
+            .map(|state| state.completed_mib))
+    })?;
 
     Ok((
         instance_spec,
@@ -349,6 +504,41 @@ async fn build_config(
         network_backend,
         confirmed,
     ))
+}
+
+/// Disables the default native memory hotplug window when prepending its
+/// kernel parameters and MMIO slot would push an otherwise valid command line
+/// to or past the 2048-byte Linux x86_64 limit, unless the box has a persisted
+/// memory resize target above `boot_mib` that must be restored.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+fn maybe_disable_hotplug_for_cmdline_budget(
+    box_id: &BoxID,
+    instance_spec: &mut InstanceSpec,
+    options: &BoxOptions,
+    persisted_completed_mib: impl FnOnce() -> BoxliteResult<Option<u32>>,
+) -> BoxliteResult<()> {
+    if instance_spec.engine != VmmKind::Native || instance_spec.hotplug_mib == 0 {
+        return Ok(());
+    }
+    if !crate::vmm::native_cmdline::hotplug_exceeds_cmdline_budget(instance_spec) {
+        return Ok(());
+    }
+    let boot_mib = options
+        .memory_mib
+        .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+    if persisted_completed_mib()?.is_some_and(|completed_mib| completed_mib != boot_mib) {
+        return Ok(());
+    }
+    tracing::warn!(
+        box_id = %box_id,
+        hotplug_mib = instance_spec.hotplug_mib,
+        "disabling default native memory hotplug window because the kernel command line would reach the 2048-byte limit"
+    );
+    instance_spec.hotplug_mib = 0;
+    Ok(())
 }
 
 fn needs_volume_preparation(declared: Option<&crate::db::Mounts>, options: &BoxOptions) -> bool {
@@ -540,6 +730,51 @@ fn warn_cpus_beyond_guest_kernel(options: &BoxOptions) {
     }
 }
 
+/// Validate that a staged checkpoint file exists and is a regular non-symlink file.
+fn validate_checkpoint_regular_file(label: &str, path: &std::path::Path) -> BoxliteResult<()> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        BoxliteError::Storage(format!(
+            "Checkpoint {label} not found at {}: {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(BoxliteError::Storage(format!(
+            "Checkpoint {label} at {} must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Synchronously commit the single-use DB restore latch before the shim reads
+/// its launch configuration from stdin.
+pub(in crate::litebox) fn deliver_restore_permit(
+    runtime: &SharedRuntimeImpl,
+    box_id: &BoxID,
+    layout: &BoxFilesystemLayout,
+    pinned: crate::litebox::checkpoint::LaunchDisks,
+    pid: u32,
+    guard: &mut crate::litebox::init::types::CleanupGuard,
+) -> BoxliteResult<()> {
+    let running = pinned.bind(layout, pid)?;
+    runtime.box_manager.consume_memory_restore(box_id, pid)?;
+    guard.mark_checkpoint_restore_spawned();
+    guard.checkpoint_disks = Some(running);
+    Ok(())
+}
+
+/// Create a shim controller for this box.
+fn build_controller(box_id: &BoxID, inputs: &VmmSpawnInputs) -> BoxliteResult<ShimController> {
+    ShimController::new(
+        find_binary("boxlite-shim")?,
+        inputs.engine_kind,
+        box_id.clone(),
+        inputs.options.clone(),
+        inputs.layout.clone(),
+    )
+}
+
 /// Spawn the VM subprocess and return its handle. Both engines start through
 /// `VmHandle::start`, which records the identity stop and recovery verify.
 async fn spawn_vm(
@@ -558,13 +793,7 @@ async fn spawn_vm(
         }));
     }
 
-    let controller = ShimController::new(
-        find_binary("boxlite-shim")?,
-        inputs.engine_kind,
-        box_id.clone(),
-        inputs.options.clone(),
-        inputs.layout.clone(),
-    )?;
+    let controller = build_controller(box_id, inputs)?;
 
     Ok(VmHandle::start(&controller, config).await?)
 }
@@ -837,5 +1066,56 @@ mod tests {
             matches!(err, BoxliteError::InvalidState(_)),
             "expected InvalidState when declared source is a file, got {err:?}"
         );
+    }
+
+    #[test]
+    fn cmdline_budget_disables_default_hotplug_only_without_persisted_resize_target() {
+        use crate::experimental::custom_kernel::KernelFormat;
+        use crate::runtime::id::BoxIDMint;
+        use crate::vmm::native_cmdline::{MAX_CMDLINE_BYTES, announced_cmdline_len};
+
+        let box_id = BoxIDMint::mint();
+        let options = BoxOptions {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+
+        let make_near_limit_spec = || {
+            let mut spec = crate::vmm::tests::instance_spec();
+            spec.engine = VmmKind::Native;
+            spec.box_id = box_id.to_string();
+            spec.memory_mib = Some(512);
+            spec.hotplug_mib = 3584;
+            spec.kernel = Some(PreparedKernel {
+                path: PathBuf::from("/tmp/vmlinux"),
+                format: KernelFormat::Elf,
+                initramfs: None,
+                command_line: Some("console=hvc0 ".to_string()),
+            });
+            let base_len = announced_cmdline_len(&spec, false);
+            let pad = "a".repeat(MAX_CMDLINE_BYTES - 1 - base_len);
+            spec.kernel.as_mut().unwrap().command_line = Some(format!("console=hvc0 {pad}"));
+            assert_eq!(announced_cmdline_len(&spec, false), MAX_CMDLINE_BYTES - 1);
+            assert!(announced_cmdline_len(&spec, true) >= MAX_CMDLINE_BYTES);
+            spec
+        };
+
+        // 1. No persisted resize target -> hotplug_mib degrades to 0.
+        let mut spec = make_near_limit_spec();
+        maybe_disable_hotplug_for_cmdline_budget(&box_id, &mut spec, &options, || Ok(None))
+            .unwrap();
+        assert_eq!(spec.hotplug_mib, 0);
+
+        // 2. Persisted resize target equal to boot_mib (512) -> hotplug_mib still degrades to 0.
+        let mut spec = make_near_limit_spec();
+        maybe_disable_hotplug_for_cmdline_budget(&box_id, &mut spec, &options, || Ok(Some(512)))
+            .unwrap();
+        assert_eq!(spec.hotplug_mib, 0);
+
+        // 3. Persisted resize target above boot_mib (1024) -> keep hotplug_mib > 0 so boot rejects.
+        let mut spec = make_near_limit_spec();
+        maybe_disable_hotplug_for_cmdline_budget(&box_id, &mut spec, &options, || Ok(Some(1024)))
+            .unwrap();
+        assert_eq!(spec.hotplug_mib, 3584);
     }
 }

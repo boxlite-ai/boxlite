@@ -158,7 +158,7 @@ with (root / "calls.jsonl").open("a") as output:
                 native_tests = [call for call in calls if call["tool"] == "go" and call["args"][-1] == "./integration/archive"]
                 self.assertEqual(len(native_tests), 1)
                 self.assertTrue(native_tests[0]["exists"], native_tests[0])
-                self.assertIn("-tags=boxlite_dev,boxlite_integration,boxlite_coverage", native_tests[0]["args"])
+                self.assertIn("-tags=boxlite_dev,boxlite_integration,boxlite_runner,boxlite_coverage", native_tests[0]["args"])
                 self.assertEqual((root / "target/coverage/go-checkpoint-native.out").read_text(), library.read_text())
 
     def test_sdk_integration_keeps_native_go_archives_in_the_vm_workflow(self):

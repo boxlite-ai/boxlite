@@ -40,23 +40,33 @@ pub(crate) struct Fs {
     /// The export roots a cold restore reopens; empty for a device with
     /// configured exports.
     restore_directories: Vec<RestoreExport>,
+    /// Whether cold restore rebinds export roots and live children to the
+    /// supplied directories' current host `(dev, ino)` identities.
+    rebind_root: bool,
 }
 
 impl Fs {
     pub(crate) fn new(tag: &str, shares: Vec<Share>) -> io::Result<Self> {
-        Self::with_exports(tag, shares, Vec::new())
+        Self::with_exports(tag, shares, Vec::new(), false)
     }
 
     /// Builds a device with no configured exports that restores a saved
-    /// session over `directories`, one per saved export.
-    pub(crate) fn restoring(tag: &str, directories: Vec<RestoreExport>) -> io::Result<Self> {
-        Self::with_exports(tag, Vec::new(), directories)
+    /// session over `directories`, one per saved export. When `rebind_root` is
+    /// true, export roots and live children rebind to the supplied
+    /// directories' current host `(dev, ino)` identities.
+    pub(crate) fn restoring(
+        tag: &str,
+        directories: Vec<RestoreExport>,
+        rebind_root: bool,
+    ) -> io::Result<Self> {
+        Self::with_exports(tag, Vec::new(), directories, rebind_root)
     }
 
     fn with_exports(
         tag: &str,
         shares: Vec<Share>,
         restore_directories: Vec<RestoreExport>,
+        rebind_root: bool,
     ) -> io::Result<Self> {
         if tag.is_empty() || tag.len() > TAG_LEN || tag.as_bytes().contains(&0) {
             return Err(io::Error::new(
@@ -73,6 +83,7 @@ impl Fs {
             server: Server::new(AggregateFs::new(shares)?),
             activation: None,
             restore_directories,
+            rebind_root,
         })
     }
 
@@ -97,7 +108,7 @@ impl Drop for Fs {
         // Unpublish only this device's registration, then close its session
         // even when a control operation still holds a filesystem reference.
         super::remove_aggregate(self.tag(), &self.server.filesystem());
-        self.server.reset();
+        self.server.filesystem().close();
     }
 }
 
@@ -248,9 +259,13 @@ impl VirtioDevice for Fs {
         }
         // Build beside the current session so a refusal preserves it.
         let handshake = (saved.fuse_initialized, saved.fuse_options);
-        let restored = AggregateFs::restore(&saved, std::mem::take(&mut self.restore_directories))
-            .map(|filesystem| Server::with_handshake(filesystem, handshake.0, handshake.1))
-            .inspect_err(|error| tracing::warn!(%error, "virtio-fs state refused"));
+        let restored = AggregateFs::restore(
+            &saved,
+            std::mem::take(&mut self.restore_directories),
+            self.rebind_root,
+        )
+        .map(|filesystem| Server::with_handshake(filesystem, handshake.0, handshake.1))
+        .inspect_err(|error| tracing::warn!(%error, "virtio-fs state refused"));
         let restored = match restored {
             Ok(server) => server,
             Err(_) => {

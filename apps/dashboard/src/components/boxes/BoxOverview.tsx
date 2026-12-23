@@ -73,7 +73,7 @@ export function BoxOverview({
         <BoxResourceSummary box={box} />
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(354px,1fr)]">
           <div className="min-w-0 space-y-4">
-            <section aria-label="Box configuration" className="min-w-0 border border-border/50 bg-background">
+            <section aria-label="Box configuration" className="min-w-0 rounded-surface border border-border bg-card">
               <div className="px-4 pb-3 pt-2">
                 <BoxDetailHeading title="Configuration" />
                 <dl>
@@ -117,7 +117,7 @@ export function BoxOverview({
               <BoxLifecycle box={box} />
               <dl
                 aria-label="Activity"
-                className="flex flex-wrap gap-x-5 gap-y-1 bg-muted/30 px-4 py-2 text-meta text-muted-foreground"
+                className="flex flex-wrap gap-x-5 gap-y-1 rounded-b-surface bg-muted/30 px-4 py-2 text-meta text-muted-foreground"
               >
                 <div className="flex items-baseline gap-1.5">
                   <dt>Created</dt>
@@ -138,9 +138,19 @@ export function BoxOverview({
             {mountedVolumes.length > 0 && (
               <section
                 aria-label="Box volumes"
-                className="min-w-0 border border-border/50 bg-background px-4 pb-2 pt-2"
+                className="min-w-0 rounded-surface border border-border bg-card px-4 pb-2 pt-2"
               >
-                <BoxDetailHeading title="Volumes" />
+                <BoxDetailHeading
+                  title="Volumes"
+                  action={
+                    <Link
+                      to={RoutePath.VOLUMES}
+                      className="inline-flex min-h-9 items-center text-body font-medium text-brand underline-offset-4 hover:underline"
+                    >
+                      All volumes
+                    </Link>
+                  }
+                />
                 <table className="w-full table-fixed text-left text-body">
                   <caption className="sr-only">Mounted volumes</caption>
                   <thead>
@@ -157,9 +167,7 @@ export function BoxOverview({
                     {mountedVolumes.map((mount) => (
                       <tr key={`${mount.volumeId}:${mount.mountPath}`}>
                         <td className="py-2 pr-4 align-top font-mono text-body [overflow-wrap:anywhere]">
-                          <Link to={RoutePath.VOLUMES} className="underline-offset-4 hover:text-brand hover:underline">
-                            {mount.displayName}
-                          </Link>
+                          {mount.displayName}
                         </td>
                         <td className="py-2 align-top text-body [overflow-wrap:anywhere]">
                           <code>
@@ -176,7 +184,7 @@ export function BoxOverview({
             )}
 
             {box.errorReason && (
-              <div className="border border-border/50 bg-background px-4 pb-4 pt-2">
+              <div className="rounded-surface border border-border bg-card px-4 pb-4 pt-2">
                 <BoxDetailHeading title="Error" />
                 <p className="text-meta leading-relaxed text-destructive-foreground">{box.errorReason}</p>
                 {/* The API's wording for a private pull with no credential.
@@ -192,7 +200,10 @@ export function BoxOverview({
               </div>
             )}
           </div>
-          <section aria-label="Box network" className="min-w-0 border border-border/50 bg-background px-4 pb-4 pt-2">
+          <section
+            aria-label="Box network"
+            className="min-w-0 rounded-surface border border-border bg-card px-4 pb-4 pt-2"
+          >
             <BoxNetworkSection box={box} canManage={canManage}>
               <div ref={sshStatusRef} />
             </BoxNetworkSection>

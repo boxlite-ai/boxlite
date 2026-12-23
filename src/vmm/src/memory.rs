@@ -10,12 +10,15 @@
 //! Devices hold clones of the shared [`GuestMemoryView`] and load snapshots
 //! for guest access through vm-memory's volatile API.
 
-use std::{io, ptr::NonNull, sync::Arc};
+use std::{fs::File, io, ptr::NonNull, sync::Arc};
 
 use boxlite_hypervisor::{MemoryRegion, Vm};
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 use vm_memory::Bytes;
-use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryRegion, VolatileSlice};
+use vm_memory::{
+    FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryRegion, GuestRegionMmap,
+    VolatileSlice, mmap::MmapRegionBuilder,
+};
 
 use crate::error::{Error, Result};
 
@@ -167,15 +170,18 @@ pub(crate) fn host_page_size() -> io::Result<usize> {
 /// How the VMM returns guest-reported free pages to the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReclaimPolicy {
-    /// Discard the pages now with `MADV_DONTNEED`; a later guest access
-    /// faults in a fresh zero page.
+    /// Discard the pages now with `MADV_DONTNEED`. On private anonymous
+    /// mappings a later guest access faults in a fresh zero page; on private
+    /// file-backed mappings it discards private COW pages and reverts to the
+    /// read-only backing file without modifying it.
     #[default]
     Immediate,
-    /// Mark the pages reclaimable with `MADV_FREE` (Linux). The kernel
-    /// discards them only under memory pressure, so a guest that reuses them
-    /// first does not fault. Linux may skip a range that covers only part of a
-    /// large folio; guest pageblock-order reports normally cover whole blocks.
-    /// Other hosts fall back to [`Self::Immediate`].
+    /// Mark private anonymous pages reclaimable with `MADV_FREE` (Linux). The
+    /// kernel discards them only under memory pressure, so a guest that reuses
+    /// them first does not fault. Linux may skip a range that covers only part
+    /// of a large folio; guest pageblock-order reports normally cover whole
+    /// blocks. Private file-backed mappings and non-Linux hosts use
+    /// `MADV_DONTNEED` (`Self::Immediate`).
     Lazy,
 }
 
@@ -186,6 +192,7 @@ pub(crate) struct ReclaimRange<'a> {
     pub(crate) offset: usize,
     pub(crate) len: usize,
     pub(crate) host_start: usize,
+    file_backed: bool,
 }
 
 impl<'a> ReclaimRange<'a> {
@@ -205,17 +212,19 @@ impl<'a> ReclaimRange<'a> {
             return Err(invalid());
         }
         let (mapping, region_address) = memory.to_region_addr(address).ok_or_else(invalid)?;
+        let flags = mapping.flags();
+        let is_anon = mapping.file_offset().is_none() && flags & libc::MAP_ANONYMOUS != 0;
+        let is_file = mapping.file_offset().is_some() && flags & libc::MAP_ANONYMOUS == 0;
         if !mapping.owned()
-            || mapping.file_offset().is_some()
-            || mapping.flags() & libc::MAP_ANONYMOUS == 0
-            || mapping.flags() & libc::MAP_PRIVATE == 0
-            || mapping.flags() & libc::MAP_SHARED != 0
+            || !(is_anon || is_file)
+            || flags & libc::MAP_PRIVATE == 0
+            || flags & libc::MAP_SHARED != 0
             || mapping.is_hugetlbfs() == Some(true)
         {
             return Err(invalid());
         }
         #[cfg(target_os = "linux")]
-        if mapping.flags() & libc::MAP_HUGETLB != 0 {
+        if flags & libc::MAP_HUGETLB != 0 {
             return Err(invalid());
         }
         // get_slice proves the entire raw range belongs to one region, even
@@ -233,6 +242,7 @@ impl<'a> ReclaimRange<'a> {
             offset,
             len: aligned_len,
             host_start,
+            file_backed: is_file,
         })
     }
 
@@ -242,19 +252,23 @@ impl<'a> ReclaimRange<'a> {
         }
         let guard = self.slice.ptr_guard_mut();
         #[cfg(target_os = "linux")]
-        let advice = match policy {
-            ReclaimPolicy::Immediate => libc::MADV_DONTNEED,
-            ReclaimPolicy::Lazy => libc::MADV_FREE,
+        let advice = match (self.file_backed, policy) {
+            (true, _) | (false, ReclaimPolicy::Immediate) => libc::MADV_DONTNEED,
+            (false, ReclaimPolicy::Lazy) => libc::MADV_FREE,
         };
         #[cfg(not(target_os = "linux"))]
-        let advice = match policy {
-            ReclaimPolicy::Immediate | ReclaimPolicy::Lazy => libc::MADV_DONTNEED,
+        let advice = {
+            let _ = (self.file_backed, policy);
+            libc::MADV_DONTNEED
         };
-        // SAFETY: validation proved private anonymous owned backing and a
-        // checked inward-aligned subrange. The borrowed volatile slice and
-        // guard keep the mapping alive; no references to contents are formed.
-        // `MADV_FREE` only marks the range reclaimable; the kernel drops it
-        // under pressure, and a write before then cancels the marking.
+        // SAFETY: validation proved owned private backing (anonymous or
+        // file-backed) and a checked inward-aligned subrange. The borrowed
+        // volatile slice and guard keep the mapping alive; no references to
+        // contents are formed. On Linux, `MADV_FREE` only marks anonymous
+        // ranges reclaimable (the kernel drops them under pressure, and a write
+        // before then cancels the marking), while `MADV_DONTNEED` on private
+        // file-backed mappings discards COW dirty pages without modifying the
+        // backing file.
         let result =
             unsafe { libc::madvise(guard.as_ptr().add(self.offset).cast(), self.len, advice) };
         if result != 0 {
@@ -286,17 +300,210 @@ impl GuestRam {
     /// Allocates zero-filled anonymous memory for `ranges`, which must be
     /// ascending and non-overlapping. Nothing is registered yet.
     /// `GuestMemoryMmap::from_ranges` calls `MmapRegion::new` separately for
-    /// each region: fresh owned MAP_PRIVATE | MAP_ANONYMOUS mappings, without
+    /// each region: fresh owned `MAP_PRIVATE | MAP_ANONYMOUS` mappings, without
     /// files, raw pointers or hugetlb. Distinct live allocations have disjoint
     /// host virtual ranges; this constructor creates no second GPA/HVA view of
     /// one allocation. Snapshots retain the same mapping. Kernel zero-page
-    /// sharing or COW does not create another VMM mapping. Reporting rejects
-    /// other backing kinds instead of extending this ownership contract.
+    /// sharing or COW does not create another VMM mapping. Reporting accepts
+    /// owned private mappings (anonymous or file-backed) and rejects shared,
+    /// non-owned, or hugetlb backings.
     pub(crate) fn new(ranges: &[(GuestAddress, usize)]) -> Result<Self> {
         let bytes = ranges.iter().map(|(_, size)| *size as u64).sum();
         let memory =
             GuestMemoryMmap::from_ranges(ranges).map_err(|source| Error::AllocateMemory {
                 bytes,
+                source: io::Error::other(source),
+            })?;
+        let boot_memory = Arc::new(memory);
+        Ok(Self {
+            memory: GuestMemoryView::from(Arc::clone(&boot_memory)),
+            boot_memory,
+            mapped: 0,
+        })
+    }
+
+    /// Maps `ranges` from a packed regular `file` using `MAP_PRIVATE` with
+    /// `PROT_READ | PROT_WRITE`, allowing read-only file pages to be demand-paged
+    /// and shared across VMs while guest writes remain isolated via COW.
+    ///
+    /// `ranges` must be non-empty, ascending, non-overlapping, with nonzero
+    /// host-page-aligned sizes whose sum equals `file`'s exact byte length.
+    /// The backing file must remain unmodified and untruncated while the
+    /// mapping is live. Nothing is registered with the hypervisor yet.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Production snapshot restore uses from_file_with_len; kept for RAM mapping tests."
+        )
+    )]
+    pub(crate) fn from_file(ranges: &[(GuestAddress, usize)], file: File) -> Result<Self> {
+        Self::from_file_inner(ranges, file, None)
+    }
+
+    /// Maps the boot RAM prefix `[0..sum(ranges))` with `MAP_PRIVATE` after
+    /// verifying that `file` is a regular file of length `expected_file_len`.
+    /// Callers read any snapshot tail (for example, v3 hotplug blocks) at or
+    /// after `sum(ranges)`.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        expect(dead_code, reason = "Only Linux x86_64 restores snapshots yet.")
+    )]
+    pub(crate) fn from_file_with_len(
+        ranges: &[(GuestAddress, usize)],
+        file: File,
+        expected_file_len: u64,
+    ) -> Result<Self> {
+        Self::from_file_inner(ranges, file, Some(expected_file_len))
+    }
+
+    fn from_file_inner(
+        ranges: &[(GuestAddress, usize)],
+        file: File,
+        expected_file_len: Option<u64>,
+    ) -> Result<Self> {
+        if ranges.is_empty() {
+            return Err(Error::AllocateMemory {
+                bytes: 0,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "guest RAM ranges must not be empty",
+                ),
+            });
+        }
+
+        let mut total_bytes = 0u64;
+        let mut prev_end: Option<u64> = None;
+        for &(guest_addr, size) in ranges {
+            if size == 0 {
+                return Err(Error::AllocateMemory {
+                    bytes: 0,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "guest RAM range size must be nonzero",
+                    ),
+                });
+            }
+            let end =
+                guest_addr
+                    .0
+                    .checked_add(size as u64)
+                    .ok_or_else(|| Error::AllocateMemory {
+                        bytes: total_bytes,
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "guest RAM range end GPA overflows",
+                        ),
+                    })?;
+            if prev_end.is_some_and(|prev| guest_addr.0 < prev) {
+                return Err(Error::AllocateMemory {
+                    bytes: total_bytes,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "guest RAM ranges must be ascending and non-overlapping",
+                    ),
+                });
+            }
+            prev_end = Some(end);
+            total_bytes =
+                total_bytes
+                    .checked_add(size as u64)
+                    .ok_or_else(|| Error::AllocateMemory {
+                        bytes: u64::MAX,
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "guest RAM total length overflows",
+                        ),
+                    })?;
+        }
+
+        let page_size = host_page_size().map_err(|source| Error::AllocateMemory {
+            bytes: total_bytes,
+            source,
+        })?;
+        let mut check_offset = 0u64;
+        for &(_, size) in ranges {
+            if !size.is_multiple_of(page_size) || !check_offset.is_multiple_of(page_size as u64) {
+                return Err(Error::AllocateMemory {
+                    bytes: total_bytes,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "guest RAM range is not host-page aligned",
+                    ),
+                });
+            }
+            check_offset += size as u64;
+        }
+
+        let meta = file.metadata().map_err(|source| Error::AllocateMemory {
+            bytes: total_bytes,
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(Error::AllocateMemory {
+                bytes: total_bytes,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot memory backing must be a regular file",
+                ),
+            });
+        }
+        let expected_len = match expected_file_len {
+            Some(expected) if expected < total_bytes => {
+                return Err(Error::AllocateMemory {
+                    bytes: total_bytes,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "snapshot memory expected length {expected} is smaller than RAM size {total_bytes}"
+                        ),
+                    ),
+                });
+            }
+            Some(expected) => expected,
+            None => total_bytes,
+        };
+        if meta.len() != expected_len {
+            return Err(Error::AllocateMemory {
+                bytes: total_bytes,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "snapshot memory file length {} does not match expected size {expected_len}",
+                        meta.len()
+                    ),
+                ),
+            });
+        }
+
+        let file = Arc::new(file);
+        let mut regions = Vec::with_capacity(ranges.len());
+        let mut file_offset = 0u64;
+        for &(guest_addr, size) in ranges {
+            let region = MmapRegionBuilder::<()>::new(size)
+                .with_file_offset(FileOffset::from_arc(Arc::clone(&file), file_offset))
+                .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
+                .with_mmap_flags(libc::MAP_PRIVATE)
+                .build()
+                .map_err(|source| Error::AllocateMemory {
+                    bytes: total_bytes,
+                    source: io::Error::other(source),
+                })?;
+            let region =
+                GuestRegionMmap::new(region, guest_addr).ok_or_else(|| Error::AllocateMemory {
+                    bytes: total_bytes,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "guest RAM region end GPA overflows",
+                    ),
+                })?;
+            regions.push(region);
+            file_offset += size as u64;
+        }
+
+        let memory =
+            GuestMemoryMmap::from_regions(regions).map_err(|source| Error::AllocateMemory {
+                bytes: total_bytes,
                 source: io::Error::other(source),
             })?;
         let boot_memory = Arc::new(memory);
@@ -329,7 +536,7 @@ impl GuestRam {
     }
 
     /// Fills fresh RAM in ascending GPA order from the packed image.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn read_image(&self, source: &mut impl io::Read) -> Result<()> {
         const CHUNK: usize = MIB as usize;
         let mut buffer = vec![0; CHUNK];
@@ -366,12 +573,13 @@ impl GuestRam {
         assert!(self.mapped == 0, "guest RAM is already mapped");
         let regions: Vec<MemoryRegion> = self.regions().collect();
         for region in &regions {
-            // SAFETY: the region is a private anonymous mapping this `GuestRam`
-            // owns, and it backs only this guest range. The backing stays
-            // mapped until all registrations are removed or the VM and its vCPUs
-            // close. `Drop` leaks it if a registration may still exist. Host-side
-            // access goes through vm-memory's volatile API on `memory`, never
-            // through Rust references.
+            // SAFETY: the region is an owned private mapping (anonymous or
+            // file-backed) this `GuestRam` owns, and it backs only this guest
+            // range. The backing stays mapped until all registrations are
+            // removed or the VM and its vCPUs close. `Drop` leaks it if a
+            // registration may still exist. Host-side access goes through
+            // vm-memory's volatile API on `memory`, never through Rust
+            // references.
             if let Err(error) = unsafe { vm.map_memory(region) } {
                 // The backend may keep slices it registered before the failure. Count this
                 // region so the rollback below attempts it too; a failed removal keeps the

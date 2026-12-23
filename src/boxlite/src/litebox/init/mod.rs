@@ -25,6 +25,12 @@
 //!   5. GuestInit       ─┬─   (re-initialize container in new VM)
 //!      PortPublish     ─┘    (republish host ports)
 //!
+//! Checkpoint restore (first start from a full checkpoint):
+//!   1. Filesystem           (create layout)
+//!   2. VmmSpawn             (build restore config + spawn VM from state/memory)
+//!   3. GuestConnect         (poll guest ping; skip ready.sock)
+//!   4. PortPublish          (publish host ports on new shim)
+//!
 //! Running (reattach):
 //!   1. VmmAttach            (attach to running VM)
 //!   2. GuestConnect         (reconnect to guest)
@@ -57,8 +63,6 @@ pub(crate) struct BuiltBox {
     metrics: BoxMetricsStorage,
     container_disk: crate::disk::Disk,
     guest_disk: Option<crate::disk::Disk>,
-    #[cfg(target_os = "linux")]
-    bind_mount: Option<crate::fs::BindMountHandle>,
     /// Whether Bootstrap also ran the container's init.
     pub(crate) container_started: bool,
     /// Present when this build made a new disk from a registry image; see
@@ -105,21 +109,16 @@ impl BuiltBox {
             (container_disk, ctx.guest_disk.take())
         };
 
-        #[cfg(target_os = "linux")]
-        let bind_mount = ctx.bind_mount.take();
-
         // Own the box's one network backend beside guest_session — created by
         // vmm_spawn (which also used it to produce the wire spec) or, on the
         // reattach path, by vmm_attach; both thread it here for runtime control.
         let network = ctx.network_backend.take();
         let published_ports = ctx.published_ports.take();
 
-        // Transfer the guard (with the VM handle still inside) out of context
-        // only after all fallible extractions succeed, replacing ctx.guard with
-        // a disarmed placeholder.
-        let mut placeholder = types::CleanupGuard::new(ctx.runtime.clone(), ctx.config.id.clone());
-        placeholder.disarm();
-        let guard = std::mem::replace(&mut ctx.guard, placeholder);
+        // Transfer the guard (with the VM handle and any bind mount still inside)
+        // out of context only after all fallible extractions succeed, replacing
+        // ctx.guard with a disarmed placeholder.
+        let guard = ctx.guard.take();
 
         Ok(Self {
             guard,
@@ -129,16 +128,16 @@ impl BuiltBox {
             metrics,
             container_disk,
             guest_disk,
-            #[cfg(target_os = "linux")]
-            bind_mount,
             container_started,
             resolved_image: ctx.resolved_image.take(),
             mounts: std::mem::take(&mut ctx.confirmed),
         })
     }
 
-    pub(crate) fn set_last_error(&mut self, err: &BoxliteError) {
+    pub(crate) async fn cleanup(mut self, err: &BoxliteError) {
         self.guard.set_last_error(err);
+        let mut guard = self.guard.take();
+        guard.cleanup_with_resources(self).await;
     }
 
     pub(crate) fn vm(&self) -> &crate::vmm::VmHandle {
@@ -147,10 +146,31 @@ impl BuiltBox {
             .expect("BuiltBox holds the VM handle until disarm")
     }
 
-    pub(crate) fn disarm_into_live_state(mut self) -> LiveState {
+    pub(crate) fn is_restoring_checkpoint(&self) -> bool {
+        self.guard.is_checkpoint_restore_spawned()
+    }
+
+    pub(crate) fn confirm_restore(
+        &self,
+        layout: &crate::runtime::layout::BoxFilesystemLayout,
+        pid: u32,
+    ) -> BoxliteResult<()> {
+        let disks =
+            self.guard.checkpoint_disks.as_ref().ok_or_else(|| {
+                BoxliteError::InvalidState("missing restore disk generation".into())
+            })?;
+        disks.confirm(layout, pid)
+    }
+
+    pub(crate) fn disarm_into_live_state(
+        mut self,
+    ) -> (LiveState, Option<crate::lock::OwnedLockGuard>) {
         let vm = self.vm().clone();
+        #[cfg(target_os = "linux")]
+        let bind_mount = self.guard.take_bind_mount();
         self.guard.disarm();
-        LiveState::new(
+        let op_lock = self.guard.take_operation_lock();
+        let live_state = LiveState::new(
             vm,
             self.guest_session,
             self.network,
@@ -159,14 +179,17 @@ impl BuiltBox {
             self.container_disk,
             self.guest_disk,
             #[cfg(target_os = "linux")]
-            self.bind_mount,
-        )
+            bind_mount,
+        );
+        if let Some(disks) = self.guard.checkpoint_disks.take() {
+            let _ = live_state.checkpoint_disks.set(Arc::new(disks));
+        }
+        (live_state, op_lock)
     }
 }
 
 use crate::litebox::BoxStatus;
 use crate::litebox::config::BoxConfig;
-use crate::lock::OwnedLockGuard;
 use crate::metrics::BoxMetricsStorage;
 use crate::pipeline::{
     BoxedTask, ExecutionPlan, PipelineBuilder, PipelineExecutor, PipelineMetrics, Stage,
@@ -180,6 +203,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use tasks::PortPublishTask;
+#[cfg(test)]
+pub(in crate::litebox) use tasks::deliver_restore_permit;
 use tasks::{
     BootAssetsTask, FilesystemTask, GuestConnectTask, GuestRootfsTask, InitCtx, VmmAttachTask,
 };
@@ -187,48 +212,56 @@ pub(super) use tasks::{ContainerRootfsTask, GuestInitTask, VmmSpawnTask};
 pub(crate) use types::InitPipelineContext;
 
 /// A canceled waiter can discard a successful result on an async thread.
-/// Keep a share of lifecycle admission until the armed context finishes cleanup.
+/// `ctx.guard` owns the box's lifecycle lock, so dropping `ctx` runs the
+/// non-blocking rollback task while retaining lifecycle admission until
+/// cleanup finishes.
 struct ColdStart {
-    ready: Option<(InitPipelineContext, Option<Arc<OwnedLockGuard>>)>,
+    ready: Option<InitPipelineContext>,
     executor: tokio::runtime::Handle,
 }
 
 impl ColdStart {
-    async fn prepare(
-        mut ctx: InitPipelineContext,
-        admission: Option<Arc<OwnedLockGuard>>,
-    ) -> BoxliteResult<Self> {
+    async fn prepare(mut ctx: InitPipelineContext) -> BoxliteResult<Self> {
         let executor = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let store = ctx.runtime.box_manager.store();
-            if let Err(error) = store.prepare_outbound(ctx.config.id.as_str(), true) {
-                ctx.guard.set_last_error(&error);
-                drop(ctx);
-                return Err(error);
+            match store.prepare_outbound(ctx.config.id.as_str(), true) {
+                Ok(_) => Ok(Self {
+                    ready: Some(ctx),
+                    executor,
+                }),
+                Err(error) => {
+                    ctx.guard.set_last_error(&error);
+                    Err(Box::new((ctx, error)))
+                }
             }
-            Ok(Self {
-                ready: Some((ctx, admission)),
-                executor,
-            })
         })
         .await
-        .map_err(|e| BoxliteError::Database(format!("outbound preflight failed: {e}")))?
+        .map_err(|e| BoxliteError::Database(format!("outbound preflight failed: {e}")))?;
+
+        match result {
+            Ok(ready) => Ok(ready),
+            Err(failed) => {
+                let (mut ctx, error) = *failed;
+                let mut guard = ctx.guard.take();
+                guard.cleanup_with_resources(ctx).await;
+                Err(error)
+            }
+        }
     }
 
     fn into_context(mut self) -> InitPipelineContext {
-        self.ready.take().expect("preflight completed").0
+        self.ready.take().expect("preflight completed")
     }
 }
 
 impl Drop for ColdStart {
     fn drop(&mut self) {
-        if let Some((mut ctx, admission)) = self.ready.take() {
-            self.executor.spawn_blocking(move || {
-                ctx.guard
-                    .set_last_error(&BoxliteError::Stopped("Box startup canceled".into()));
-                drop(ctx);
-                drop(admission);
-            });
+        if let Some(mut ctx) = self.ready.take() {
+            let _enter = self.executor.enter();
+            ctx.guard
+                .set_last_error(&BoxliteError::Stopped("Box startup canceled".into()));
+            drop(ctx);
         }
     }
 }
@@ -246,8 +279,23 @@ pub(super) use types::PreparedBootAssets;
 /// should treat this as a user-facing precondition error.
 fn get_execution_plan(
     status: BoxStatus,
+    checkpoint_restore: bool,
     guest_init: GuestInitTask,
 ) -> BoxliteResult<ExecutionPlan<InitCtx>> {
+    if checkpoint_restore
+        && matches!(
+            status,
+            BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed
+        )
+    {
+        return Ok(ExecutionPlan::new(vec![
+            Stage::sequential(vec![Box::new(FilesystemTask)]),
+            Stage::sequential(vec![Box::new(VmmSpawnTask)]),
+            Stage::sequential(vec![Box::new(GuestConnectTask)]),
+            Stage::sequential(vec![Box::new(PortPublishTask)]),
+        ]));
+    }
+
     let stages: Vec<Stage<BoxedTask<InitCtx>>> = match status {
         BoxStatus::Configured => vec![
             // First start: Full pipeline
@@ -265,12 +313,9 @@ fn get_execution_plan(
             Stage::sequential(vec![Box::new(GuestConnectTask)]),
             Stage::parallel(vec![Box::new(guest_init), Box::new(PortPublishTask)]),
         ],
-        // Stopped and Failed both run the restart pipeline. A Failed box
-        // has its rootfs preserved (per BoxStatus::Failed doc) and is
-        // retryable per BoxStatus::can_start.
+        // Stopped and Failed run the same tasks. The reuse flag determines
+        // whether those tasks use an initialized disk or build a fresh rootfs.
         BoxStatus::Stopped | BoxStatus::Failed => vec![
-            // Restart: Same flow but rootfs tasks reuse existing COW disks
-            // (preserves user modifications from previous run)
             Stage::sequential(vec![Box::new(FilesystemTask)]),
             Stage::parallel(vec![
                 Box::new(BootAssetsTask),
@@ -333,7 +378,7 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 ///
 /// ```ignore
 /// let inner = BoxBuilder::new(runtime, config, state, None)?
-///     .build(false, CancellationToken::new(), Some(admission.clone()))
+///     .build(false, CancellationToken::new())
 ///     .await?;
 /// ```
 pub(crate) struct BoxBuilder {
@@ -341,6 +386,7 @@ pub(crate) struct BoxBuilder {
     config: BoxConfig,
     state: BoxState,
     box_state: Option<Arc<parking_lot::RwLock<BoxState>>>,
+    operation_lock: Option<crate::lock::OwnedLockGuard>,
 }
 
 fn validate_persisted_options(
@@ -349,6 +395,40 @@ fn validate_persisted_options(
 ) -> BoxliteResult<()> {
     features.require_for_options(options)?;
     options.sanitize_persisted()
+}
+
+struct BuildCancelGuard {
+    runtime: SharedRuntimeImpl,
+    cancel_handoff: Arc<parking_lot::Mutex<Option<crate::runtime::rt_impl::PendingRollbackGuard>>>,
+    armed: bool,
+}
+
+impl BuildCancelGuard {
+    fn new(
+        runtime: SharedRuntimeImpl,
+        cancel_handoff: Arc<
+            parking_lot::Mutex<Option<crate::runtime::rt_impl::PendingRollbackGuard>>,
+        >,
+        armed: bool,
+    ) -> Self {
+        Self {
+            runtime,
+            cancel_handoff,
+            armed,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BuildCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.cancel_handoff.lock() = Some(self.runtime.begin_rollback());
+        }
+    }
 }
 
 impl BoxBuilder {
@@ -381,7 +461,34 @@ impl BoxBuilder {
             config,
             state,
             box_state,
+            operation_lock: None,
         })
+    }
+
+    /// Transfer ownership of the box's exclusive lifecycle lock into this
+    /// builder so `CleanupGuard` holds it through rollback on failure or
+    /// cancellation and returns it on commit.
+    pub(crate) fn with_operation_lock(mut self, lock: crate::lock::OwnedLockGuard) -> Self {
+        self.operation_lock = Some(lock);
+        self
+    }
+
+    fn resolve_init_flags(state: &BoxState, disk_exists: bool) -> (bool, bool, bool) {
+        let status = state.status;
+        let checkpoint_restore = status != BoxStatus::Running && state.pending_memory_restore;
+        let reuse_rootfs = status == BoxStatus::Stopped
+            || (status == BoxStatus::Configured
+                && !checkpoint_restore
+                && disk_exists
+                && state.rootfs_initialized == Some(true))
+            || (status == BoxStatus::Failed
+                && !checkpoint_restore
+                && disk_exists
+                && (state.rootfs_initialized.unwrap_or(true)
+                    || state.started_at.is_some()
+                    || state.resolved_image.is_some()));
+        let skip_guest_wait = status == BoxStatus::Running;
+        (reuse_rootfs, skip_guest_wait, checkpoint_restore)
     }
 
     /// Prepare the initialization pipeline context from persisted config and state.
@@ -391,17 +498,72 @@ impl BoxBuilder {
             mut config,
             state,
             box_state,
+            operation_lock,
         } = self;
 
+        // Pure DB + PID-file precheck: never arm a fresh cleanup guard over an
+        // unresolved checkpoint restore or an unverified live shim.
         let status = state.status;
-        let reuse_rootfs = status == BoxStatus::Stopped
-            || (status == BoxStatus::Failed
-                && runtime
-                    .layout
-                    .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
-                    .disk_path()
-                    .exists());
-        let skip_guest_wait = status == BoxStatus::Running;
+        if status == BoxStatus::Paused
+            || (state.pending_memory_restore && (status.is_active() || state.pid.is_some()))
+        {
+            return Err(BoxliteError::InvalidState(
+                "unresolved checkpoint restore".into(),
+            ));
+        }
+        let pid_reader = crate::util::PidFileReader::at(config.box_home.join("shim.pid"));
+        if status != BoxStatus::Running {
+            if !matches!(
+                pid_reader.inspect_for_pid(state.pid),
+                crate::util::PausedShimState::Exited
+            ) {
+                let has_unresolved_restore = state.pending_memory_restore
+                    || state.pid.is_some()
+                    || runtime
+                        .layout
+                        .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
+                        .checkpoint_dir()
+                        .exists();
+                let message = if has_unresolved_restore {
+                    "unresolved checkpoint restore: live or unverified shim exists"
+                } else {
+                    "cannot start box: live or unverified shim exists"
+                };
+                return Err(BoxliteError::InvalidState(message.into()));
+            }
+        } else if let Some(shim) = pid_reader.live_shim()
+            && state.pid != Some(shim.identity().pid)
+            && runtime
+                .layout
+                .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
+                .checkpoint_dir()
+                .exists()
+        {
+            return Err(BoxliteError::InvalidState(
+                "unresolved checkpoint restore: shim PID mismatch".into(),
+            ));
+        }
+        let disk_exists = if !state.pending_memory_restore
+            && (status == BoxStatus::Failed
+                || (status == BoxStatus::Configured && state.rootfs_initialized == Some(true)))
+        {
+            runtime
+                .layout
+                .box_layout(config.id.as_str(), config.options.advanced.isolate_mounts)?
+                .disk_path()
+                .exists()
+        } else {
+            false
+        };
+        let (reuse_rootfs, skip_guest_wait, checkpoint_restore) =
+            Self::resolve_init_flags(&state, disk_exists);
+        if (reuse_rootfs || checkpoint_restore) && !state.rootfs_initialized.unwrap_or(true) {
+            // Persist this disk's provenance before a start can consume its
+            // checkpoint or fail and replace Stopped with Failed.
+            runtime
+                .box_manager
+                .mark_rootfs_initialized(&config.id, None)?;
+        }
         // A new VM boots under the effective directory declarations. They are
         // read here, under the lifecycle admission of this start, and every
         // task of the pipeline then sees the same options.
@@ -429,15 +591,21 @@ impl BoxBuilder {
         }
         ctx.never_started = state.started_at.is_none();
         ctx.declared = declared;
+        ctx.outbound_policy = state.outbound_policy.clone();
+        ctx.checkpoint_restore = checkpoint_restore;
         if let Some(box_state) = box_state {
             ctx.guard.set_box_state(box_state);
+        }
+        if let Some(op_lock) = operation_lock {
+            ctx.guard.set_operation_lock(op_lock);
         }
         if status == BoxStatus::Running {
             // Adoption borrows an existing VM; a reconnect failure must not stop it
             // or replace its Running state with an initialization failure.
+            // `disarm()` retains `op_lock` on the guard so adoption keeps
+            // exclusive lifecycle admission through commit.
             ctx.guard.disarm();
         }
-        ctx.outbound_policy = state.outbound_policy.clone();
         Ok((status, ctx))
     }
 
@@ -450,7 +618,6 @@ impl BoxBuilder {
         self,
         auto_start: bool,
         shutdown_token: CancellationToken,
-        admission: Option<Arc<OwnedLockGuard>>,
     ) -> BoxliteResult<BuiltBox> {
         use std::time::Instant;
 
@@ -473,13 +640,29 @@ impl BoxBuilder {
         }
 
         let (status, ctx) = self.prepare_context()?;
+        let checkpoint_restore = ctx.checkpoint_restore;
+        let runtime = ctx.runtime.clone();
+        let cancel_handoff = Arc::clone(&ctx.cancel_handoff);
+        let mut cancel_guard =
+            BuildCancelGuard::new(runtime, cancel_handoff, status != BoxStatus::Running);
         let ctx = if status == BoxStatus::Running {
             ctx
         } else {
-            ColdStart::prepare(ctx, admission).await?.into_context()
+            match ColdStart::prepare(ctx).await {
+                Ok(ready) => ready.into_context(),
+                Err(err) => {
+                    cancel_guard.disarm();
+                    return Err(err);
+                }
+            }
         };
         let ctx = Arc::new(Mutex::new(ctx));
         let ctx_for_cleanup = Arc::clone(&ctx);
+        let ctx_weak = Arc::downgrade(&ctx);
+        // Rebound after `ctx_for_cleanup` and before `inner` so cancelling
+        // `build()` drops `inner` first, then arms `cancel_handoff` while
+        // `ctx_for_cleanup` is still alive, then drops `ctx_for_cleanup`.
+        let mut cancel_guard = cancel_guard;
 
         // New and restarted VMs stay guarded through the caller's DB persist.
         // Capture initialization errors so cleanup preserves their cause.
@@ -487,6 +670,7 @@ impl BoxBuilder {
             let started = Arc::new(AtomicBool::new(false));
             let plan = get_execution_plan(
                 status,
+                checkpoint_restore,
                 GuestInitTask {
                     auto_start,
                     started: Arc::clone(&started),
@@ -511,10 +695,24 @@ impl BoxBuilder {
         };
 
         match inner.await {
-            Ok(parts) => Ok(parts),
+            Ok(parts) => {
+                cancel_guard.disarm();
+                Ok(parts)
+            }
             Err(e) => {
-                // Armed start guards persist the initialization failure cause.
-                ctx_for_cleanup.lock().await.guard.set_last_error(&e);
+                // Take the armed guard under the ctx lock, then release the
+                // lock before awaiting async cleanup (which stops the VM
+                // handler, drops `ctx_for_cleanup` and any guard-held bind
+                // mounts in the blocking tail, and releases `op_lock` last).
+                let mut guard = {
+                    let mut ctx = ctx_for_cleanup.lock().await;
+                    ctx.guard.set_last_error(&e);
+                    ctx.guard.take()
+                };
+                guard.cleanup_with_resources(ctx_for_cleanup).await;
+                if std::sync::Weak::strong_count(&ctx_weak) == 0 {
+                    cancel_guard.disarm();
+                }
                 Err(e)
             }
         }
@@ -523,6 +721,7 @@ impl BoxBuilder {
 
 #[cfg(test)]
 mod plan_tests {
+    use super::checkpoint_tests::plan_shape_with_restore;
     use super::*;
     use crate::experimental::ExperimentalFeatures;
     use crate::experimental::custom_kernel::{KernelFormat, KernelOptions};
@@ -621,7 +820,7 @@ mod plan_tests {
                 if suffix.contains("X-Key") {
                     continue;
                 }
-                let result = builder.build(false, CancellationToken::new(), None).await;
+                let result = builder.build(false, CancellationToken::new()).await;
                 assert!(
                     result.is_err(),
                     "activation accepted missing headers for {status:?}"
@@ -644,28 +843,7 @@ mod plan_tests {
     }
 
     fn plan_shape(status: BoxStatus) -> Vec<(ExecutionMode, Vec<String>)> {
-        get_execution_plan(
-            status,
-            GuestInitTask {
-                auto_start: false,
-                started: Arc::default(),
-                shutdown_token: CancellationToken::new(),
-            },
-        )
-        .unwrap()
-        .stages()
-        .into_iter()
-        .map(|stage| {
-            (
-                stage.execution,
-                stage
-                    .tasks
-                    .into_iter()
-                    .map(|task| task.name().to_string())
-                    .collect(),
-            )
-        })
-        .collect()
+        plan_shape_with_restore(status, false)
     }
 
     fn boot_pipeline_shape() -> Vec<(ExecutionMode, Vec<String>)> {
@@ -764,20 +942,17 @@ mod plan_tests {
     }
 
     #[test]
-    fn persisted_engine_choice_uses_injected_feature_state() {
-        let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
-        advanced.engine = Some(crate::vmm::VmmKind::Native);
-        let options = crate::BoxOptions {
-            advanced,
-            ..Default::default()
-        };
+    fn persisted_vmm_choice_does_not_require_experimental_feature() {
+        for vmm in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
+            let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
+            advanced.vmm = Some(vmm);
+            let options = crate::BoxOptions {
+                advanced,
+                ..Default::default()
+            };
 
-        let error = validate_persisted_options(&ExperimentalFeatures::default(), &options)
-            .expect_err("a persisted engine choice must be disabled by default");
-        assert!(error.to_string().contains("ExperimentalFeature::NativeVmm"));
-
-        let enabled = ExperimentalFeatures::parse("native-vmm").unwrap();
-        validate_persisted_options(&enabled, &options).unwrap();
+            validate_persisted_options(&ExperimentalFeatures::default(), &options).unwrap();
+        }
     }
 }
 
@@ -865,6 +1040,10 @@ mod required_start_safety_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/checkpoint.rs"]
+mod checkpoint_tests;
 
 #[cfg(test)]
 #[path = "tests/build_rollback.rs"]

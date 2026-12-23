@@ -39,9 +39,11 @@ if tool == "gh":
 elif tool in ("cc", "go"):
     Path(args[args.index("-o") + 1]).write_text("compiled driver")
 elif tool == "cargo":
-    output = Path(os.environ["CARGO_TARGET_DIR"]) / "debug/domain-rust"
-    output.parent.mkdir(parents=True)
-    output.write_text("compiled Rust driver")
+    output = Path(os.environ["CARGO_TARGET_DIR"]) / "debug"
+    output.mkdir(parents=True, exist_ok=True)
+    for flag, binary in zip(args, args[1:]):
+        if flag == "--bin" and binary in ("domain-rust", "exists-rust"):
+            (output / binary).write_text(f"compiled {binary}")
 '''
 
 
@@ -241,22 +243,32 @@ class ReleaseInstallTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual([call["tool"] for call in calls], ["cc", "go", "cargo"])
-        cc, go, cargo = calls
+        self.assertEqual([call["tool"] for call in calls], ["cc", "go", "go", "cargo"])
+        cc, domain_go, box_go, cargo = calls
         release = self.root / "target/e2e-release"
         self.assertIn(f'-I{header.parent}', cc["args"])
         self.assertIn(f'-L{library.parent}', cc["args"])
-        self.assertEqual(Path(go["cwd"]).resolve(), (release / "sdks/go").resolve())
-        self.assertNotIn("boxlite_dev", go["args"])
+        for go, binary, source in [
+            (domain_go, "domain-go", "e2e_domains.go"),
+            (box_go, "box-go", "e2e_box.go"),
+        ]:
+            output = self.root / "target/e2e" / binary
+            driver = self.root / "apps/e2e/sdks/go" / source
+            self.assertEqual(Path(go["cwd"]).resolve(), (release / "sdks/go").resolve())
+            self.assertEqual(go["args"], ["build", "-o", str(output), str(driver)])
+            self.assertTrue(output.is_file())
         self.assertEqual((release / "sdks/go/libboxlite.a").read_bytes(), library.read_bytes())
         self.assertEqual(Path(cargo["cwd"]).resolve(), release.resolve())
         self.assertEqual(cargo["target"], str(self.root / "target/e2e-release-rust"))
-        self.assertEqual(cargo["args"], ["build", "--locked", "-p", "boxlite-e2e-rust", "--bin", "domain-rust"])
         self.assertEqual(
-            (release / "apps/e2e/sdks/rust/e2e_domains.rs").read_bytes(),
-            (ROOT / "apps/e2e/sdks/rust/e2e_domains.rs").read_bytes(),
+            cargo["args"],
+            ["build", "--locked", "-p", "boxlite-e2e-rust", "--bin", "domain-rust", "--bin", "exists-rust"],
         )
-        self.assertEqual((self.root / "target/debug/domain-rust").read_text(), "compiled Rust driver")
+        for source in ["Cargo.toml", "e2e_domains.rs", "e2e_exists.rs"]:
+            path = Path("apps/e2e/sdks/rust") / source
+            self.assertEqual((release / path).read_bytes(), (ROOT / path).read_bytes())
+        for binary in ["domain-rust", "exists-rust"]:
+            self.assertEqual((self.root / "target/debug" / binary).read_text(), f"compiled {binary}")
 
 
 if __name__ == "__main__":

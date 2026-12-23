@@ -226,6 +226,14 @@ impl Container {
         ZYGOTE.get().expect("zygote not started").run_init(&self.id)
     }
 
+    /// Update the container cgroup's `memory.max` limit in bytes.
+    pub fn set_memory_max(&self, bytes: u64) -> BoxliteResult<()> {
+        ZYGOTE
+            .get()
+            .ok_or_else(|| BoxliteError::Internal("zygote not started".into()))?
+            .set_memory_max(&self.id, bytes)
+    }
+
     fn status(&self) -> Status {
         #[cfg(test)]
         if let Some(status) = self.test_status {

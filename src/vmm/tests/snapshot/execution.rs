@@ -185,6 +185,7 @@ impl X86Vcpu for Cpu {
 fn config() -> crate::VmConfig {
     crate::VmConfig {
         vcpu_count: 3,
+        max_vcpus: 3,
         memory_mib: 1,
         kernel: "unused".into(),
         cmdline: String::new(),
@@ -787,7 +788,8 @@ fn kvm_export_requires_all_possible_vcpus_in_the_current_pause() {
     let partial_memory = dir.path().join("partial-memory");
     let vm = Vm::with_backend(
         crate::VmConfig {
-            vcpu_count: 4,
+            vcpu_count: 1,
+            max_vcpus: 4,
             ..config()
         },
         boxlite_hypervisor::KvmVm::new,
@@ -1208,6 +1210,7 @@ fn kvm_export_after_split_mmio_pause() {
         let mut guest_memory = None;
         let cfg = crate::VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             ..config()
         };
         let mut vm = Vm::with_backend(

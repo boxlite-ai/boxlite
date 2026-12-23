@@ -1,13 +1,14 @@
 """REST-backed service fixtures shared by network acceptance cases."""
 import asyncio
 import base64
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-import uuid
+
+from box_cleanup import remove_box
+from preview import PreviewHeaders, PreviewURL, access, require
 
 import boxlite
-
-from preview import PreviewHeaders, PreviewURL, access, require
 
 PORT = 18080
 PROGRAM = (Path(__file__).parents[1] / "fixtures/service_in_box_server.py").read_bytes()
@@ -21,11 +22,20 @@ async def service_box(rt, image, *, name=None, **options):
                     network=boxlite.NetworkSpec(inbound=boxlite.InboundNetworkSpec(mode="enabled")),
                     entrypoint=["python3", "-u", "-c", code, str(PORT), marker.decode(), str(PORT + 1)])
     create_args = {} if name is None else {"name": name}
-    box = await rt.create(boxlite.BoxOptions(**{**settings, **options}), **create_args)
+    box_options = boxlite.BoxOptions(**{**settings, **options})
+    try:
+        box = await rt.create(box_options, **create_args)
+    except boxlite.errors.AlreadyExistsError:
+        raise
+    except BaseException:
+        # Creation can reach the server before the client receives the ID.
+        if name is not None:
+            await remove_box(rt, name)
+        raise
     try:
         yield box, marker
     finally:
-        await rt.remove(box.id, force=True)
+        await remove_box(rt, box.id)
 
 
 async def prepare(box, *, public=True, port=PORT):

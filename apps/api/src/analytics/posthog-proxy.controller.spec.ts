@@ -75,6 +75,12 @@ describe('PostHog first-party proxy', () => {
     },
   )
 
+  it('forwards the flags protocol version and discards unknown versions', async () => {
+    await post('flags/?v=4&ip=1', '{}')
+    await post('flags/?v=99', '{}')
+    expect(received.map(({ url }) => url)).toEqual(['/flags/?ip=0&v=4', '/flags/?ip=0'])
+  })
+
   it('serves remote config only for the configured project', async () => {
     expect((await fetch(`${base}/ingest/array/phc_project/config`)).status).toBe(200)
     expect(received.map(({ url }) => url)).toEqual(['/array/phc_project/config?ip=0'])

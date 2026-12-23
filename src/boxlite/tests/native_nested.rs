@@ -1,8 +1,9 @@
 //! End-to-end nested KVM through the native shim, guest and OCI workload.
 #![cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 
+use boxlite::VmmKind;
 use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
-use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder, native_vmm};
+use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
 use boxlite::runtime::options::BoxliteOptions;
 use boxlite_test_utils::home::PerTestBoxHome;
 use futures::StreamExt;
@@ -19,7 +20,6 @@ async fn nested_virtualization_runs_a_child_vcpu() {
         ..Default::default()
     })
     .enable(ExperimentalFeature::CustomKernel)
-    .enable(ExperimentalFeature::NativeVmm)
     .enable(ExperimentalFeature::NestedVirtualization)
     .build()
     .unwrap();
@@ -38,7 +38,7 @@ async fn nested_virtualization_runs_a_child_vcpu() {
             KernelOptions::new(std::env::var_os("VMM_KERNEL").unwrap())
                 .with_format(KernelFormat::Elf),
         );
-        native_vmm::configure(&mut options);
+        options.advanced.vmm = Some(VmmKind::Native);
         if mode == "on" {
             nested_virtualization::configure(&mut options);
         }
@@ -97,6 +97,7 @@ fn nested_virtualization_rejects_incomplete_memory_export() {
 
     let config = VmConfig {
         vcpu_count: 1,
+        max_vcpus: 1,
         memory_mib: 256,
         kernel: std::env::var_os("VMM_KERNEL").unwrap().into(),
         cmdline: String::new(),
