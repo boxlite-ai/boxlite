@@ -486,6 +486,7 @@ async fn register_host(cache: &Arc<Valkey>, info: &cp_contracts::runner::RunnerI
         supported_wire_formats: info.supported_wire_formats.clone(),
         capabilities: info.capabilities.clone(),
         image_digest: info.image_digest.clone(),
+        binary_digest: info.binary_digest.clone(),
         stream_epoch: 1,
         ..Default::default()
     };
@@ -494,6 +495,9 @@ async fn register_host(cache: &Arc<Valkey>, info: &cp_contracts::runner::RunnerI
     let mut mismatch = request.clone();
     mismatch.process_id = "another".into();
     assert!(client.register(mismatch).await.is_err());
+    let mut missing = request.clone();
+    missing.binary_digest.clear();
+    assert!(client.register(missing).await.is_err());
     let registered = client.register(request.clone()).await?;
     assert_eq!(registered.runner_id, info.runner_id);
     assert!(registered.capacity_ack.is_none());

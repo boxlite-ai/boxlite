@@ -68,6 +68,7 @@ pub fn host(now: u64, state: State) -> (RunnerInfo, RunnerSnapshot, RunnerLedger
         supported_wire_formats: vec!["prost-v1".into()],
         capabilities: vec!["isolation".into(), "resource_limits".into()],
         image_digest: "test".into(),
+        binary_digest: format!("sha256:{}", "ab".repeat(32)),
     };
     let s = RunnerSnapshot {
         runner_id: runner_id.clone(),

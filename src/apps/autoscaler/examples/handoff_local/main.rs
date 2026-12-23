@@ -33,6 +33,7 @@ fn hosts() -> Vec<Sample> {
             let (mut reg, mut s, mut l) = host(NOW, state);
             let id = Uuid::from_u128(500 + i as u128).to_string();
             reg.runner_id = id.clone();
+            reg.vm_instance_id = (500 + i).to_string();
             s.runner_id = id.clone();
             l.runner_id = id;
             if i == 0 {
@@ -216,6 +217,35 @@ async fn main() -> Result<()> {
         seed(&v, &env).await?;
         let a = read(&v, &env).await?;
         assert_eq!(a, read(&v, &env).await?);
+        let source = cp_autoscaler::valkey_source::Source {
+            cache: &v,
+            env: &env,
+            region: "us-east5",
+            project: "local",
+        };
+        let data = source
+            .sample(&["api".into()], &["07".into()], NOW)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        assert_eq!(data.config, a.0);
+        assert_eq!(data.samples, a.1);
+        assert_eq!(
+            effective(NOW, "us-east5", &data.waiting, &data.grants)
+                .unwrap()
+                .count,
+            5
+        );
+        let key = Key::Operation("07", "op1").name(&env)?;
+        v.pipeline(vec![cmd("DEL").arg(key).clone()], Effect::Write)
+            .await?[0]
+            .clone()
+            .extract_error()?;
+        assert!(
+            source
+                .sample(&["api".into()], &["07".into()], NOW)
+                .await
+                .is_err()
+        );
         v.close().await?;
         a
     } else {

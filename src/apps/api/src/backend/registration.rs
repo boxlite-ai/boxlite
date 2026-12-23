@@ -75,6 +75,7 @@ pub async fn register(
         || request.runtime_version != host.runtime_version
         || request.rpc_version != host.rpc_version
         || request.image_digest != host.image_digest
+        || !host.matches_binary(&request.binary_digest)
         || request.supported_wire_formats != host.supported_wire_formats
         || request.capabilities != host.capabilities
         || !host.supported_wire_formats.iter().any(|v| v == "prost-v1")

@@ -715,19 +715,25 @@ dependencies = [
 name = "cp-autoscaler"
 version = "0.17.3"
 dependencies = [
+ "bytes",
+ "chrono",
  "cp-common",
  "cp-contracts",
  "cp-database",
  "cp-http",
  "cp-valkey",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
  "redis",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tokio",
+ "tracing",
  "url",
  "uuid",
 ]

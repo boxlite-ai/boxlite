@@ -8,6 +8,7 @@ if old.runner_id then
     if (same and old.host_epoch ~= input.host_epoch)
         or (not same and uint(old.host_epoch) >= uint(input.host_epoch)) then return 'stale' end
     if same then
+        if old.binary_digest ~= input.binary_digest then return 'changed' end
         if not matches(old,input,{'rpc_addr','image_digest','physical_cpu_milli','physical_mem_mib','physical_disk_bytes',
                                   'capabilities','supported_wire_formats','runtime_version','rpc_version'}) then return 'changed' end
         if uint(old.route_until_ms)>uint(input.route_until_ms) then input.route_until_ms=old.route_until_ms end

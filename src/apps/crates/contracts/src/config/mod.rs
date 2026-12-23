@@ -35,7 +35,14 @@ impl PoolConfig {
                 && xs.iter().all(|x| !x.is_empty())
                 && xs.iter().collect::<HashSet<_>>().len() == xs.len()
         };
-        if r.region_id.is_empty()
+        if !(1..=crate::types::MAX_LUA).contains(&self.config_version)
+            || !(1..=crate::types::MAX_LUA).contains(&r.policy_version)
+            || r.region_id.is_empty()
+            || !r
+                .region_id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || r.zones.iter().any(|z| !in_region(z, &r.region_id))
             || r.region_id == "meta"
             || self.min_instances.max(r.min_instances) > self.max_instances.min(r.max_instances)
             || !unique(&r.zones)
@@ -66,6 +73,9 @@ impl PoolConfig {
         ]))
     }
     pub fn read(fields: &BTreeMap<String, String>) -> Result<Self, &'static str> {
+        if fields.len() != 2 {
+            return Err("expected metadata and a single region");
+        }
         let meta: Meta = serde_json::from_str(fields.get("meta").ok_or("missing metadata")?)
             .map_err(|_| "bad metadata")?;
         let mut regions = vec![];
@@ -85,5 +95,26 @@ impl PoolConfig {
         };
         c.validate()?;
         Ok(c)
+    }
+}
+
+pub fn in_region(zone: &str, region: &str) -> bool {
+    zone.rsplit_once('-').is_some_and(|(r, suffix)| {
+        r == region && suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_lowercase()
+    })
+}
+
+impl PoolConfig {
+    /// A retry may replay the exact revision. A rollback publishes a newer one.
+    pub fn accept_after(&self, previous: &Self) -> Result<(), &'static str> {
+        self.validate()?;
+        previous.validate()?;
+        if self.regions[0].region_id != previous.regions[0].region_id
+            || (self != previous && self.config_version <= previous.config_version)
+            || self.regions[0].policy_version < previous.regions[0].policy_version
+        {
+            return Err("stale or conflicting regional configuration");
+        }
+        Ok(())
     }
 }

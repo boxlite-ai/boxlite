@@ -1,5 +1,6 @@
 //! Runner integration with a durable local attempt journal and a simulated runtime.
 pub mod heartbeat;
+pub mod registration;
 mod store;
 use cp_common::telemetry::{Outcome, Stage, Telemetry};
 
