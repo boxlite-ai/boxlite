@@ -27,7 +27,7 @@ import { WithMetric, WithSpan } from '../../../common/decorators/otel.decorator'
 import { BoxActivityService } from '../../services/box-activity.service'
 import { CuratedImagePinService } from '../../../image/services/curated-image-pin.service'
 import { boxImageIsOrgOwned } from '../../utils/image-ownership.util'
-import { boxVolumeForDispatch } from '../../utils/box-volume.util'
+import { resolveBoxVolumes } from '../../utils/box-volume.util'
 import { FilestoreInstanceResolver } from '../../services/filestore-instance.resolver'
 import {
   probeVolumeMountOptions,
@@ -136,7 +136,7 @@ export class BoxStartAction extends BoxAction {
       return DONT_SYNC_AGAIN
     }
 
-    const volumes = await this.resolveBoxVolumes(box)
+    const volumes = await resolveBoxVolumes(box.volumes, this.filestoreInstanceResolver)
 
     // A tenant's image was pinned by the resolver when the box was created. A
     // curated one keeps its tag on the box — the warm pool matches on it — and
@@ -208,7 +208,7 @@ export class BoxStartAction extends BoxAction {
 
     let volumes: Box['volumes']
     try {
-      volumes = await this.resolveBoxVolumes(box)
+      volumes = await resolveBoxVolumes(box.volumes, this.filestoreInstanceResolver)
     } catch (error) {
       if (error instanceof ServiceUnavailableException) {
         this.logger.warn(`Filestore resolution for box ${box.id} is temporarily unavailable; restart will be retried`)
@@ -238,23 +238,6 @@ export class BoxStartAction extends BoxAction {
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN
-  }
-
-  private async resolveBoxVolumes(box: Box): Promise<Box['volumes']> {
-    if (!box.volumes?.length) return box.volumes
-
-    return Promise.all(
-      box.volumes.map(async (volume) => {
-        const dispatch = boxVolumeForDispatch(volume)
-        if (!volume.filestore) return dispatch
-
-        const target = await this.filestoreInstanceResolver.resolve(volume.filestore.instance, 'configured')
-        return {
-          ...dispatch,
-          filestore: { instance: volume.filestore.instance, ...target },
-        }
-      }),
-    )
   }
 
   /**

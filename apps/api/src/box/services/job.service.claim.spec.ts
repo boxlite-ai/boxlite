@@ -56,6 +56,31 @@ function claimPendingJobs(service: JobService, runnerId: string, limit: number, 
 }
 
 describe('JobService.claimPendingJobs', () => {
+  it('gates drain stops and startup replay on the capabilities of the requesting binary', async () => {
+    const job = Object.assign(makePendingJob('stop'), {
+      type: JobType.STOP_BOX,
+      payload: JSON.stringify({ reason: 'runner_drain', bindings: { volumes: [{ readOnly: true, filestore: {} }] } }),
+      getPayload: Job.prototype.getPayload,
+    })
+    const { service } = makeService([job], () => true)
+    const capabilities = ['checkpoint-migration-v2', 'filestore', 'volume-mount-options']
+    for (const missing of capabilities) {
+      expect(
+        await claimPendingJobs(
+          service,
+          'runner-1',
+          1,
+          capabilities.filter((c) => c !== missing),
+        ),
+      ).toHaveLength(0)
+    }
+    expect(await claimPendingJobs(service, 'runner-1', 1, capabilities)).toHaveLength(1)
+    jest.spyOn(service, 'findOne').mockResolvedValue(job)
+    const controller = new JobController(service)
+    const runner = { runnerId: 'runner-1' } as RunnerContext
+    await expect(controller.getJob(runner, job.id, 'checkpoint-migration')).rejects.toThrow(/not found/)
+    await expect(controller.getJob(runner, job.id, capabilities.join(','))).resolves.toMatchObject({ id: job.id })
+  })
   it.each([
     JobType.EXPORT_BOX,
     JobType.IMPORT_BOX,
@@ -66,7 +91,8 @@ describe('JobService.claimPendingJobs', () => {
     const job = Object.assign(makePendingJob('move'), { type, resourceType: ResourceType.BACKUP })
     const { service } = makeService([job], () => true)
     expect(await claimPendingJobs(service, 'runner-1', 1)).toHaveLength(0)
-    expect(await claimPendingJobs(service, 'runner-1', 1, ['checkpoint-migration'])).toHaveLength(1)
+    expect(await claimPendingJobs(service, 'runner-1', 1, ['checkpoint-migration'])).toHaveLength(0)
+    expect(await claimPendingJobs(service, 'runner-1', 1, ['checkpoint-migration-v2'])).toHaveLength(1)
   })
   it('does not reconstruct a returned database row through the entity constructor', async () => {
     const jobs = [makePendingJob('job-1')]
