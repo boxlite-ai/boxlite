@@ -15,6 +15,7 @@ import {
   Play,
   Server,
   Settings,
+  Webhook,
 } from './ui/icon'
 import { cn } from '@/lib/utils'
 import './NavigationIcon.css'
@@ -34,6 +35,7 @@ const GLYPHS = {
   billing: CreditCardIcon,
   organization: Building2,
   audit: FileText,
+  webhook: Webhook,
 }
 
 export type NavigationIconName = keyof typeof GLYPHS | 'checkpoint'

@@ -14,7 +14,15 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common'
-import { ApiBearerAuth, ApiHeader, ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger'
+import {
+  ApiBearerAuth,
+  ApiExcludeEndpoint,
+  ApiHeader,
+  ApiOperation,
+  ApiParam,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger'
 import { isUUID } from 'class-validator'
 import type { Response } from 'express'
 import { Audit } from '../../audit/decorators/audit.decorator'
@@ -119,6 +127,13 @@ export class WebhookCallbackController {
   result(@AuthContext() auth: OrganizationAuthContext, @Param() { testId }: { testId: string }) {
     if (!isUUID(testId, 4)) throw new BadRequestException('Invalid test ID')
     return this.callbacks.result(auth.organization.id, testId)
+  }
+
+  @Get('messages')
+  @ApiExcludeEndpoint()
+  @Header('Cache-Control', 'no-store')
+  messages(@AuthContext() auth: OrganizationAuthContext) {
+    return this.callbacks.messages(auth.organization.id)
   }
 
   @Get('signing-secret')

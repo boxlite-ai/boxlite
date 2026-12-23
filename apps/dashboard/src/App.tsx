@@ -40,6 +40,7 @@ const BillingPlanChange = React.lazy(() => import('./pages/BillingPlanChange'))
 const Volumes = React.lazy(() => import('./pages/Volumes'))
 const Secrets = React.lazy(() => import('./pages/Secrets'))
 const AuditLogs = React.lazy(() => import('./pages/AuditLogs'))
+const Webhooks = React.lazy(() => import('./pages/Webhooks'))
 const Domains = React.lazy(() => import('./pages/Domains'))
 const Apps = React.lazy(() => import('./pages/Apps'))
 const AppDetails = React.lazy(() => import('./components/apps/AppDetails'))
@@ -61,7 +62,6 @@ const HIDDEN_DASHBOARD_ROUTES = [
   RoutePath.REGIONS,
   RoutePath.RUNNERS,
   RoutePath.EXPERIMENTAL,
-  RoutePath.WEBHOOKS,
   RoutePath.WEBHOOK_ENDPOINT_DETAILS,
 ]
 
@@ -153,6 +153,7 @@ function App() {
         <Route path={getRouteSubPath(RoutePath.VOLUMES)} element={<Volumes />} />
         <Route path={getRouteSubPath(RoutePath.SECRETS)} element={<Secrets />} />
         <Route path={getRouteSubPath(RoutePath.AUDIT)} element={<AuditLogs />} />
+        <Route path={getRouteSubPath(RoutePath.WEBHOOKS)} element={<Webhooks />} />
         <Route path={getRouteSubPath(RoutePath.DOMAINS)} element={<Domains />} />
         <Route path={getRouteSubPath(RoutePath.IMAGES)} element={<Images tab="images" />} />
         <Route path={getRouteSubPath(RoutePath.CI)} element={<CiPage tab="runners" />} />

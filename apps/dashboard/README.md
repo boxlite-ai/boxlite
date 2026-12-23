@@ -419,13 +419,13 @@ An organization switch, token loss, sign-out or disabling both features clears r
 
 ### Webhook
 
-The Dashboard shows this section only after it confirms you own the selected
+The Dashboard shows this page only after it confirms you own the selected
 organization and the API reports `webhooksEnabled: true` in `GET /api/config`.
 For self-hosted deployments,
 [configure Svix on the API](../api/src/webhook/README.md#configuration)
 and reload the Dashboard.
 
-Under **Organization → Settings → Webhook**, enter a public HTTPS callback URL
+Open **Management → Webhooks** below **Audit**. Enter a public HTTPS callback URL
 and select **Save**. This single address receives Box and Volume events for the
 organization. To replace it, edit the URL and select **Save**. While
 sync is pending, the last confirmed address may still receive deliveries.
@@ -439,6 +439,16 @@ Success and failure results include the HTTP status and duration when available.
 If confirmation times out after 30 seconds, delivery may still have succeeded.
 Select **Check again** to look up the same test without sending another callback.
 Results are available for five minutes or until you change the callback.
+
+Below **Signing secret**, **Recent messages** lists up to ten messages for
+this endpoint, newest first. Each row shows the event, local time and delivery
+status. When available, the resource ID and state change help distinguish
+events for the same Box or Volume. The list refreshes after a test. Select
+**Refresh** to check for new deliveries without sending another test.
+
+Editing the callback URL keeps the same endpoint, so earlier rows may refer
+to a previous destination. Removing the callback and saving a new one starts
+a separate history.
 
 To stop deliveries, select the red trash icon beside **Save**, then
 choose **Confirm removal**. **Cancel** keeps the callback active.
@@ -1902,7 +1912,7 @@ Grouped inputs and textareas inherit their InputGroup surface and focus ring; th
 
 ### Content tabs and template filters
 
-Image views, SDK example languages and Webhook views use the shared underline
+Image views and SDK example languages use the shared underline
 tabs and semantic icons. Template categories remain compact selected choices,
 with category icons and wrapping at constrained widths. Selecting a language
 still changes only the displayed example; selecting an Image view preserves its

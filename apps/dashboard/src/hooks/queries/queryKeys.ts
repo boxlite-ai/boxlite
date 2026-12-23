@@ -36,6 +36,8 @@ export const queryKeys = {
   webhooks: {
     all: ['webhooks'] as const,
     callback: (organizationId: string) => [...queryKeys.webhooks.all, organizationId, 'callback'] as const,
+    messages: (organizationId: string, revision?: number) =>
+      [...queryKeys.webhooks.all, organizationId, 'messages', revision] as const,
     test: (organizationId: string, testId: string) =>
       [...queryKeys.webhooks.all, organizationId, 'test', testId] as const,
   },

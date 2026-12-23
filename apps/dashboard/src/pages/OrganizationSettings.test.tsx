@@ -14,6 +14,7 @@ import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import OrganizationMembers from './OrganizationMembers'
 import OrganizationSettings from './OrganizationSettings'
+import Webhooks from './Webhooks'
 
 const mocks = vi.hoisted(() => ({
   copyToClipboard: vi.fn(async () => true),
@@ -25,6 +26,7 @@ const mocks = vi.hoisted(() => ({
       getOrganizationReferralCode: vi.fn<(organizationId: string, signal: AbortSignal) => Promise<string>>(),
     },
     organizationsApi: { listOrganizationInvitations: vi.fn(async () => ({ data: [] })) },
+    getWebhookMessages: vi.fn(),
     webhooksApi: {
       getWebhookCallback: vi.fn(),
       saveWebhookCallback: vi.fn(),
@@ -101,6 +103,7 @@ describe('Organization settings', () => {
     mocks.api.getOrganizationReferralCount.mockReset().mockResolvedValue(0)
     mocks.api.billingApi.getOrganizationTag.mockReset().mockImplementation(async (id) => ambassador(id))
     mocks.api.billingApi.getOrganizationReferralCode.mockReset()
+    mocks.api.getWebhookMessages.mockReset().mockResolvedValue([])
     Object.values(mocks.api.webhooksApi).forEach((mock) => mock.mockReset())
     mocks.api.webhooksApi.getWebhookCallback.mockResolvedValue({ data: { status: 'unconfigured', url: null } })
     queryClient = new QueryClient({ defaultOptions: { queries: { placeholderData: keepPreviousData } } })
@@ -139,20 +142,24 @@ describe('Organization settings', () => {
     expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('Settings')
     expect(document.getElementById('privacy-preferences')?.textContent).toBe('Privacy Preferences')
     expect(document.querySelector('label[for="product-analytics"]')?.textContent).toBe('Usage analytics')
+    expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
+    expect(mocks.api.webhooksApi.getWebhookCallback).not.toHaveBeenCalled()
   })
 
   it('offers an in-place callback editor without a portal link', async () => {
-    await renderPage('/dashboard/settings?tab=settings')
+    await renderPage('/dashboard/webhooks', <Webhooks />)
+    expect(document.querySelector('h1')?.textContent).toBe('Webhooks')
     expect(document.body.textContent).not.toContain('Open Svix Portal')
+    expect(mocks.api.getWebhookMessages).not.toHaveBeenCalled()
     await vi.waitFor(() => expect(document.querySelector('input[type="url"]')).not.toBeNull())
   })
 
   it.each([false, undefined])('hides callback settings when webhooksEnabled is %s', async (enabled) => {
     mocks.config.webhooksEnabled = enabled
-    await renderPage('/dashboard/settings?tab=settings')
-    expect(document.getElementById('privacy-preferences')).not.toBeNull()
+    await renderPage('/dashboard/webhooks', <Webhooks />)
     expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
     expect(mocks.api.webhooksApi.getWebhookCallback).not.toHaveBeenCalled()
+    expect(mocks.api.getWebhookMessages).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -162,10 +169,10 @@ describe('Organization settings', () => {
   ])('hides Webhook settings for a %s with membership %s', async (role, status) => {
     mocks.selection.authenticatedUserOrganizationMember.role = role
     mocks.selection.organizationMembersStatus = status
-    await renderPage('/dashboard/settings?tab=settings')
-    expect(document.getElementById('privacy-preferences')).not.toBeNull()
+    await renderPage('/dashboard/webhooks', <Webhooks />)
     expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
     expect(mocks.api.webhooksApi.getWebhookCallback).not.toHaveBeenCalled()
+    expect(mocks.api.getWebhookMessages).not.toHaveBeenCalled()
   })
 
   const webhook = mocks.api.webhooksApi
@@ -202,9 +209,52 @@ describe('Organization settings', () => {
     })
   }
   async function openCallbacks() {
-    await renderPage('/dashboard/settings?tab=settings')
+    await renderPage('/dashboard/webhooks', <Webhooks />)
     await vi.waitFor(() => expect(document.querySelector('#webhook-url')).not.toBeNull())
   }
+
+  it('shows the latest messages below the signing secret and refreshes without sending a test', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    const messages = Array.from({ length: 10 }, (_, i) => ({
+      id: 'msg_' + i,
+      timestamp: '2026-12-12T08:30:05.000Z',
+      status: i ? 'success' : 'failed',
+      eventType: 'box.state.updated',
+      resourceId: 'testbox' + i,
+      oldState: 'started',
+      newState: 'stopping',
+    }))
+    mocks.api.getWebhookMessages.mockResolvedValueOnce(messages)
+    await openCallbacks()
+    const history = () => document.querySelector('[aria-labelledby="recent-messages"]')
+    await vi.waitFor(() => expect(history()?.textContent).toContain('testbox9'))
+    expect(mocks.api.getWebhookMessages).toHaveBeenCalledWith('org-1', expect.any(AbortSignal))
+    expect(document.body.textContent).toMatch(/Signing secret.*Recent messages/s)
+    expect(history()?.textContent).toContain('started → stopping')
+    expect(history()?.textContent).toContain('Failed')
+    expect(history()?.textContent).toContain('Success')
+    await clickCallback('Refresh messages')
+    await vi.waitFor(() => expect(history()?.textContent).toContain('No messages yet'))
+    expect(webhook.testWebhookCallback).not.toHaveBeenCalled()
+  })
+
+  it('keeps the callback usable when history fails and clears messages on organization changes', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    mocks.api.getWebhookMessages
+      .mockRejectedValueOnce(new Error('Unavailable'))
+      .mockResolvedValueOnce([
+        { id: 'msg_previous', timestamp: '2026-12-12T08:30:05.000Z', status: 'pending', eventType: 'svix.ping' },
+      ])
+    await openCallbacks()
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Could not load messages'))
+    expect(callbackButton('Test').disabled).toBe(false)
+    await clickCallback('Refresh messages')
+    await vi.waitFor(() => expect(document.body.textContent).toContain('svix.ping'))
+    mocks.selection.selectedOrganization = { id: 'org-2', name: 'Next' }
+    await openCallbacks()
+    expect(document.body.textContent).not.toContain('svix.ping')
+    expect(mocks.api.getWebhookMessages).toHaveBeenLastCalledWith('org-2', expect.any(AbortSignal))
+  })
 
   it('labels the saved callback actions Test and Save', async () => {
     webhook.getWebhookCallback.mockResolvedValue({ data: initial })
@@ -239,6 +289,7 @@ describe('Organization settings', () => {
     expect(testSpinner()).toBeNull()
     expect(button.disabled).toBe(false)
     expect(document.body.textContent).toContain('Test delivered · HTTP 204')
+    expect(mocks.api.getWebhookMessages).toHaveBeenCalledTimes(2)
   })
 
   it('saves and replaces a single callback and tests only the saved address', async () => {
@@ -437,7 +488,7 @@ describe('Organization settings', () => {
 
   it('leaves conflicting subscriptions untouched', async () => {
     webhook.getWebhookCallback.mockResolvedValue({ data: { status: 'conflict', url: null } })
-    await renderPage('/dashboard/settings?tab=settings')
+    await renderPage('/dashboard/webhooks', <Webhooks />)
     await vi.waitFor(() => expect(document.body.textContent).toContain('subscriptions need review'))
     expect(document.querySelector('[aria-labelledby="webhook"] button')).toBeNull()
   })
