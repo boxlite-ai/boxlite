@@ -401,10 +401,10 @@ const server = await preview({
 try {
   const browser = await chromium.launch({ executablePath })
   try {
-    await checkFilterLinks(browser, 'http://127.0.0.1:4173/dashboard/')
     await checkAccountEntry(browser)
     await checkSidebar(browser)
     await checkMobileRoutes(browser)
+    await checkFilterLinks(browser, 'http://127.0.0.1:4173/dashboard/')
     await checkInspectorFocus(browser, fleetUrl)
     for (const width of [1280, 375]) {
       for (const theme of ['light', 'dark']) await checkView(browser, width, theme)
