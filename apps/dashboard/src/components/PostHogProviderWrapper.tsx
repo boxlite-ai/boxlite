@@ -37,6 +37,10 @@ export const PostHogProviderWrapper: FC<PostHogProviderWrapperProps> = ({ childr
         autocapture: false,
         capture_pageview: false,
         capture_pageleave: false,
+        // Unload beacons cannot carry the relay's authorization or error-format headers.
+        disable_beacon: true,
+        // Send website aliases before the recording hook installs relay headers.
+        request_batching: false,
         opt_out_capturing_by_default: true,
         ...recordingOptions,
         capture_exceptions: false,
