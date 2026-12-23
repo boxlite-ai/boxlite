@@ -1,4 +1,6 @@
 """Run the actual Pulumi SDK with an in-process mock monitor, without a backend."""
+import asyncio
+import gc
 import os
 from pathlib import Path
 import runpy
@@ -8,7 +10,7 @@ import sys
 import pulumi
 import yaml
 
-from test_infra import ENV
+from test_infra import environment, ultra_outputs
 from infra import run
 
 
@@ -20,7 +22,8 @@ class Monitor(pulumi.runtime.Mocks):
     def call(self, args):
         if "getProject" not in args.token:
             raise AssertionError(args.token)
-        return {"number": "123456", "projectId": "example-next", "name": "example-next"}
+        project = os.environ["CP_GCP_PROJECT"]
+        return {"number": "123456", "projectId": project, "name": project}
 
     def new_resource(self, args):
         t = args.typ
@@ -33,6 +36,8 @@ class Monitor(pulumi.runtime.Mocks):
                 module=upstream, network_id="net", network="network", subnet="subnet",
                 subnet_id="sub", psc_subnet_id="psc", cidr="10.0.0.0/16", pod_cidr="10.1.0.0/16",
                 private_dns="test", endpoint="10.0.0.5", certificate="Y2E=")
+            if self.environment == "ultra":
+                outputs["outputs"] = ultra_outputs(upstream)
         if t.startswith("gcp:memorystore/instance"):
             discovery = dict(ipAddress="10.1.2.3", port=6379, connectionType="CONNECTION_TYPE_DISCOVERY")
             outputs["endpoints"] = [{"connections": [{"pscAutoConnection": discovery}]}]
@@ -50,7 +55,7 @@ class Monitor(pulumi.runtime.Mocks):
 
 
 def check_stack(module, env):
-    os.environ.update(dict(ENV, CP_ENVIRONMENT=env))
+    os.environ.update(environment(env))
     run.scope(env, module)
     folder = run.ROOT / module
     monitor = Monitor(env)
@@ -65,7 +70,11 @@ def check_stack(module, env):
         return pulumi.Output.from_input(True)
 
     check()
-    if "gcp:billing/budget:Budget" not in monitor.resources:
+    if env == "ultra":
+        for kind in monitor.resources:
+            if kind.startswith(("gcp:projects/", "gcp:billing/")) or "IAM" in kind:
+                raise AssertionError("unexpected shared-project administration")
+    elif "gcp:billing/budget:Budget" not in monitor.resources:
         raise AssertionError("missing environment budget")
     print(module, env, "ok")
 
@@ -73,8 +82,13 @@ def check_stack(module, env):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         # A Python Pulumi runtime and its pending outputs are process-global.
-        for environment in ("dev", "stage", "prod"):
-            for component in run.DEPENDENCIES:
-                subprocess.run([sys.executable, "-B", str(Path(__file__)), component, environment], check=True)
+        for env, component in run.discover():
+            subprocess.run([sys.executable, "-B", str(Path(__file__)), component, env], check=True)
     else:
-        check_stack(*sys.argv[1:])
+        # Pulumi uses the current event loop synchronously. Close it with
+        # its executor before interpreter finalization tears down the sockets.
+        with asyncio.Runner():
+            check_stack(*sys.argv[1:])
+        # Also finalize the mock monitor's worker-thread loops while their
+        # socket pairs are still valid on macOS.
+        gc.collect()

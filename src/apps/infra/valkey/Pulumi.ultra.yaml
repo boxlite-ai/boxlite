@@ -1,0 +1,5 @@
+config:
+  cp:environment: ultra
+  cp:region: us-east5
+  cp:shards: 1
+  cp:replicas: 1

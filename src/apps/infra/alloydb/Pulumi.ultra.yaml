@@ -1,0 +1,5 @@
+config:
+  cp:environment: ultra
+  cp:region: us-east5
+  cp:cpus: 2
+  cp:readPool: false

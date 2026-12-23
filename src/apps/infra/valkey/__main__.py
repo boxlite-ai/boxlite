@@ -1,6 +1,6 @@
 import pulumi
 import pulumi_gcp as gcp
-from infra.shared import cfg, namespace, prerequisite, project, protected, publish, region
+from infra.shared import cfg, namespace, prerequisite, project, protected, publish, region, shared_project
 
 net = prerequisite("network")
 policy = gcp.networkconnectivity.ServiceConnectionPolicy(
@@ -24,4 +24,5 @@ def discovery(endpoints):
 
 
 address = cluster.endpoints.apply(discovery)
-publish(valkey_host=address["host"], valkey_port=address["port"])
+publish(valkey_host=address["host"], valkey_port=address["port"],
+        **({"instance": cluster.instance_id} if shared_project else {}))

@@ -1,0 +1,5 @@
+config:
+  cp:environment: ultra
+  cp:region: us-east5
+  cp:templateVersion: v1
+  cp:defaultMachine: n4-standard-32

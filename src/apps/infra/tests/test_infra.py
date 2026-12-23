@@ -16,6 +16,30 @@ ENV = {"CP_ENVIRONMENT": "dev", "CP_REGION": "us-east5", "CP_GCP_PROJECT": "exam
        "CP_CLICKHOUSE_IMAGE": "test/image@sha256:" + "a"*64}
 
 
+def environment(env):
+    settings = dict(ENV, CP_ENVIRONMENT=env)
+    if env == "ultra":
+        settings.update(CP_GCP_PROJECT="example-ultra", CP_RELEASE_BUCKET="ultra-mock-artifacts",
+                        CP_SYSTEM_IMAGE="projects/example-ultra/global/images/ultra-mock-system",
+                        CP_DATA_IMAGE="projects/example-ultra/global/images/ultra-mock-data",
+                        CP_INFRA_IDENTITY="ultra-infra@example-ultra.iam.gserviceaccount.com")
+    return settings
+
+
+def ultra_outputs(module):
+    root = "projects/example-ultra"
+    subnet = f"{root}/regions/us-east5/subnetworks/ultra"
+    by_module = {
+        "network": dict(network="ultra", network_id=root+"/global/networks/ultra",
+                        subnet="ultra", subnet_id=subnet, psc_subnet_id=subnet+"-psc",
+                        cidr="10.110.0.0/16", pod_cidr="10.111.0.0/16", private_dns="ultra"),
+        "gke": dict(namespace="ultra", cluster="ultra", endpoint="10.0.0.5", certificate="Y2E=",
+                    api="https://api.ultra.internal:8443", envoy="redis://envoy.ultra.internal:6379"),
+        "runner-infra": dict(bucket="ultra-mock-artifacts", template="ultra-runner-v1", template_version="v1"),
+    }
+    return dict(outputs(module), environment="ultra", project="example-ultra", **by_module.get(module, {}))
+
+
 def outputs(module):
     return dict(module=module, environment="dev", project="example-next", region="us-east5")
 
@@ -27,11 +51,10 @@ def request(module="all", **options):
 
 @patch.dict(os.environ, ENV)
 class Infra(TestCase):
-    def test_six_programs_three_stacks_have_scoped_resources(self):
-        for env in ("dev", "stage", "prod"):
-            for module in run.DEPENDENCIES:
-                with self.subTest(env=env, module=module), patch.dict(os.environ, CP_ENVIRONMENT=env):
-                    self.check_stack(env, module)
+    def test_declared_stacks_have_scoped_resources(self):
+        for env, module in run.discover():
+            with self.subTest(env=env, module=module), patch.dict(os.environ, environment(env)):
+                self.check_stack(env, module)
 
     def check_stack(self, env, module):
         folder = run.ROOT / module
@@ -57,12 +80,24 @@ class Infra(TestCase):
         self.assertEqual(records["environment"], env)
         self.assertEqual(records["module"], module)
         gcp.compute.Instance.assert_not_called()
-        gcp.billing.Budget.assert_called_once()
-        self.assertIn(f"cp-{env}-{module}@", gcp.Provider.call_args.kwargs["impersonate_service_account"])
+        prefix = "ultra" if env == "ultra" else "cp-" + env
+        if env == "ultra":
+            gcp.billing.Budget.assert_not_called()
+            gcp.projects.IAMMember.assert_not_called()
+            gcp.projects.IAMCustomRole.assert_not_called()
+            gcp.storage.BucketIAMMember.assert_not_called()
+            gcp.serviceaccount.IAMMember.assert_not_called()
+            self.assertEqual(gcp.Provider.call_args.kwargs["default_labels"], {"boxlite-stage": "ultra"})
+        else:
+            gcp.billing.Budget.assert_called_once()
+        self.assertIn(f"{prefix}-{module}@", gcp.Provider.call_args.kwargs["impersonate_service_account"])
+        if module == "network":
+            self.assertEqual(gcp.compute.Network.call_args.kwargs["name"], prefix)
+            self.assertEqual(gcp.compute.Subnetwork.call_args_list[0].kwargs["name"], prefix)
         if module == "gke":
             lease = k.coordination.v1.Lease.call_args.kwargs
             self.assertNotIn("spec", lease)
-            self.assertEqual(lease["metadata"], {"name": "autoscaler-next", "namespace": "cp-"+env})
+            self.assertEqual(lease["metadata"], {"name": "autoscaler-next", "namespace": prefix})
             rules = k.rbac.v1.Role.call_args.kwargs["rules"]
             self.assertEqual(rules[0]["resourceNames"], ["autoscaler-next"])
             self.assertEqual(rules[0]["verbs"], ["get", "update"])
@@ -76,6 +111,10 @@ class Infra(TestCase):
             gcp.secretmanager.SecretIamMember.assert_not_called()
         if module == "runner-infra":
             template = gcp.compute.InstanceTemplate.call_args.kwargs
+            if env == "ultra":
+                self.assertEqual(template["name"], "ultra-runner-v1")
+                self.assertEqual(template["service_account"]["email"],
+                                 "ultra-runner@example-ultra.iam.gserviceaccount.com")
             self.assertEqual(len(template["disks"]), 2)
             self.assertFalse(template["disks"][1]["auto_delete"])
             self.assertFalse(any(".internal" in s for s in template["metadata"].values()))
@@ -166,6 +205,6 @@ class Infra(TestCase):
         run.run(request(bootstrap=True), {}, {})
         initialized = {c.args[1] for c in cli.call_args_list if c.args[2][1] == "init"}
         self.assertEqual(initialized, set(run.DEPENDENCIES) - {"network"})
-        self.assertEqual(execute.call_count, 6)
+        self.assertEqual(execute.call_count, len(run.DEPENDENCIES))
         with self.assertRaises(ValueError):
             run.run(request("gke", bootstrap=True), {}, {})
