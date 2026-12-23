@@ -15,6 +15,15 @@ pub struct Demand {
     pub resources: Resources,
 }
 
+/// The three existing environments retain their original resource names.
+fn namespace(env: &str) -> String {
+    if env == "ultra" {
+        env.to_owned()
+    } else {
+        format!("cp-{env}")
+    }
+}
+
 pub mod admin;
 pub mod drain;
 pub mod gcp;

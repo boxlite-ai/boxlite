@@ -95,7 +95,19 @@ fn identity(id: &str) -> bool {
         .is_ok_and(|n| n > 0 && n.to_string() == id)
 }
 
+fn vm_prefix(environment: &str, plan: &str) -> String {
+    if environment == "ultra" {
+        format!("ultra-next-{plan}-")
+    } else {
+        format!("next-{plan}-")
+    }
+}
+
 impl Config {
+    pub(crate) fn is_mock_pool(&self) -> bool {
+        self.bucket.starts_with("ultra-mock-")
+    }
+
     fn zone(&self, z: &str) -> bool {
         z.strip_prefix(&self.region).is_some_and(|suffix| {
             suffix.len() == 2 && suffix.starts_with('-') && name(&suffix[1..])
@@ -103,6 +115,18 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.environment == "ultra" {
+            if self.project != "example-ultra"
+                || self.network != "ultra"
+                || self.subnet != "ultra"
+                || self.template != format!("ultra-runner-{}", self.template_version)
+                || !self.bucket.starts_with("ultra-")
+            {
+                return Err("ultra requires its own network, template and release bucket in example-ultra".into());
+            }
+        } else if self.bucket.starts_with("ultra-") || self.template.starts_with("ultra-runner-") {
+            return Err("ultra resources outside ultra".into());
+        }
         let mut seen = HashSet::new();
         if ![
             &self.environment,

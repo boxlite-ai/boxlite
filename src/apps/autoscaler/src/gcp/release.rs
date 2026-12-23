@@ -10,6 +10,7 @@ pub struct Image {
 
 #[derive(Debug, Deserialize)]
 struct CandidateManifest {
+    mock_environment: Option<String>,
     tag: String,
     sha: String,
     runner_next: Artifact,
@@ -82,6 +83,25 @@ impl Cloud {
         }
         let candidate: CandidateManifest = serde_json::from_slice(&raw)?;
         let a = candidate.runner_next;
+        let mock = c.is_mock_pool();
+        if mock != tag.starts_with("mock-")
+            || candidate.mock_environment.as_deref() != mock.then_some("ultra")
+            || [&a.system_image, &a.data_image].iter().any(|image| {
+                let component = image.path.rsplit('/').next().unwrap_or_default();
+                component.starts_with("ultra-mock-") != mock
+                    || mock
+                        && !image
+                            .path
+                            .starts_with("projects/example-ultra/global/images/ultra-mock-")
+            })
+            || mock
+                != a.package_uri
+                    .rsplit('/')
+                    .nth(1)
+                    .is_some_and(|version| version.starts_with("mock-"))
+        {
+            return Err("mock artifacts require the isolated ultra mock pool".into());
+        }
         if candidate.tag != tag
             || !hex(&candidate.sha, 40)
             || a.pool != "next"
@@ -160,8 +180,9 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
         return Err("expected one Runner service account".into());
     };
     let email = format!(
-        "cp-{}-runner@{}.iam.gserviceaccount.com",
-        c.environment, c.project
+        "{}-runner@{}.iam.gserviceaccount.com",
+        crate::namespace(&c.environment),
+        c.project
     );
     if p["advancedMachineFeatures"]["enableNestedVirtualization"] != true
         || account["email"] != email
@@ -269,6 +290,7 @@ impl Release {
         let c = &self.config;
         if !name(plan_id)
             || plan_id.len() > 49
+            || vm_prefix(&c.environment, plan_id).len() + 4 > 63
             || uuid::Uuid::parse_str(request_id)?.is_nil()
             || !(1..=5000).contains(&count)
             || !c.machines.iter().any(|m| {
@@ -286,7 +308,7 @@ impl Release {
         // regional batch to that allocation and let GCE deliver partially.
         let zone = format!("zones/{}", candidate.zone);
         let body = json!({
-            "count":count.to_string(),"minCount":"1","namePattern":format!("next-{plan_id}-####"),
+            "count":count.to_string(),"minCount":"1","namePattern":format!("{}####",vm_prefix(&c.environment,plan_id)),
             "sourceInstanceTemplate":format!("projects/{}/global/instanceTemplates/{}",c.project,c.template),
             "locationPolicy":{"targetShape":"ANY","locations":{zone:{"preference":"ALLOW"}}},
             "instanceProperties":properties

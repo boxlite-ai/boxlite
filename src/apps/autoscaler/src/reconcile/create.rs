@@ -209,7 +209,10 @@ impl Controller {
     ) -> Option<&'a Vm> {
         // Only a Runner that advertises online filesystem expansion and a
         // pre-budgeted disk target is eligible. Other cases require a new VM.
-        if state.has_inflight() || !rt.settings.pool.regions[0].allow_scale_out {
+        if state.has_inflight()
+            || rt.settings.gcp.is_mock_pool()
+            || !rt.settings.pool.regions[0].allow_scale_out
+        {
             return None;
         }
         let max = rt.settings.gcp.storage.data_gib;

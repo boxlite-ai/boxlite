@@ -100,14 +100,17 @@ impl Batch {
                     continue;
                 }
                 let target = last(&op["targetLink"])?;
-                if !target.starts_with(&format!("next-{}-", self.plan_id))
-                    || !op["targetLink"].as_str().is_some_and(|uri| {
-                        uri.ends_with(&format!(
-                            "/zones/{}/instances/{target}",
-                            self.candidate.zone
-                        ))
-                    })
-                {
+                if !target.starts_with(&vm_prefix(
+                    self.body["instanceProperties"]["labels"]["boxlite-stage"]
+                        .as_str()
+                        .ok_or("missing batch stage")?,
+                    &self.plan_id,
+                )) || !op["targetLink"].as_str().is_some_and(|uri| {
+                    uri.ends_with(&format!(
+                        "/zones/{}/instances/{target}",
+                        self.candidate.zone
+                    ))
+                }) {
                     return Err("operation target does not match plan".into());
                 }
                 if op.get("error").is_some() {
@@ -162,6 +165,9 @@ impl Cloud {
         if batch.project != c.project
             || batch.region != c.region
             || batch.pool_id != c.pool_id
+            || batch.body["namePattern"]
+                != format!("{}####", vm_prefix(&c.environment, &batch.plan_id))
+            || batch.tag.starts_with("mock-") != c.is_mock_pool()
             || labels["boxlite-plan"] != batch.plan_id
             || labels["boxlite-stage"] != c.environment
             || labels["boxlite-pool"] != "next"
@@ -176,6 +182,23 @@ impl Cloud {
     /// Call only after a durable transition of a newly prepared plan.
     pub async fn submit(&self, batch: &Batch) -> Result<Receipt> {
         self.check_batch(batch)?;
+        if self.config.environment == "ultra" {
+            let template = format!(
+                "projects/{}/global/instanceTemplates/{}",
+                self.config.project, self.config.template
+            );
+            let properties = &batch.body["instanceProperties"];
+            if batch.body["sourceInstanceTemplate"] != template
+                || number(&batch.body["count"])? != u64::from(batch.count)
+                || properties["machineType"] != batch.candidate.machine
+                || ["networkInterfaces", "serviceAccounts", "tags"]
+                    .iter()
+                    .any(|key| properties.get(key).is_some())
+                || self.config.is_mock_pool() && batch.count > 2
+            {
+                return Err("ultra request overrides protected deployment inputs".into());
+            }
+        }
         if batch.config_version != self.config.config_version {
             return Err("stale unsent plan".into());
         }

@@ -43,11 +43,35 @@ impl Vm {
         let plan = labels["boxlite-plan"]
             .as_str()
             .ok_or("missing Runner plan")?;
+        if c.environment == "ultra" {
+            let [nic] = array(&v["networkInterfaces"])?.as_slice() else {
+                return Err("unexpected ultra interface count".into());
+            };
+            let [account] = array(&v["serviceAccounts"])?.as_slice() else {
+                return Err("unexpected ultra identity count".into());
+            };
+            if !nic["network"].as_str().is_some_and(|n| {
+                n.ends_with(&format!("projects/{}/global/networks/ultra", c.project))
+            }) || !nic["subnetwork"].as_str().is_some_and(|n| {
+                n.ends_with(&format!(
+                    "projects/{}/regions/{}/subnetworks/ultra",
+                    c.project, c.region
+                ))
+            }) || account["email"]
+                != format!("ultra-runner@{}.iam.gserviceaccount.com", c.project)
+                || ["accessConfigs", "ipv6AccessConfigs"].iter().any(|k| {
+                    nic.get(k)
+                        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+                })
+            {
+                return Err("ultra VM not on the private network or wrong service account".into());
+            }
+        }
         if !identity(id)
             || !c.zone(zone)
             || !name(instance)
             || !name(plan)
-            || !instance.starts_with(&format!("next-{plan}-"))
+            || !instance.starts_with(&vm_prefix(&c.environment, plan))
             || labels["boxlite-pool"] != "next"
             || labels["boxlite-stage"] != c.environment
             || labels["boxlite-role"] != "runner"
@@ -240,6 +264,9 @@ impl Cloud {
         request_id: &str,
         authorize: impl FnOnce() -> Result<()>,
     ) -> Result<Receipt> {
+        if self.config.is_mock_pool() {
+            return Err("synthetic drain evidence cannot authorize VM deletion".into());
+        }
         if uuid::Uuid::parse_str(request_id)?.is_nil() {
             return Err("nil deletion request".into());
         }
@@ -379,6 +406,9 @@ impl Cloud {
         request_id: &str,
         authorize: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        if self.config.is_mock_pool() {
+            return Err("synthetic usage cannot authorize disk changes".into());
+        }
         if uuid::Uuid::parse_str(request_id)?.is_nil() || !(10..=65536).contains(&size_gib) {
             return Err("invalid disk resize".into());
         }
