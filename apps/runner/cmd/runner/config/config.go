@@ -59,6 +59,7 @@ type Config struct {
 	InitializeDaemonTelemetry          bool          `envconfig:"INITIALIZE_DAEMON_TELEMETRY" default:"true"`
 	BuildEngine                        string        `envconfig:"BUILD_ENGINE" default:"buildkit" validate:"oneof=buildkit legacy"`
 	BoxliteHomeDir                     string        `envconfig:"BOXLITE_HOME_DIR"`
+	BoxliteVMM                         string        `envconfig:"BOXLITE_VMM"`
 	KernelPath                         string        `envconfig:"BOXLITE_KERNEL_PATH"`
 	ExperimentalFeatures               string        `envconfig:"BOXLITE_EXPERIMENTAL"`
 	InsecureRegistries                 string        `envconfig:"INSECURE_REGISTRIES"`
@@ -105,6 +106,13 @@ func GetConfig() (*Config, error) {
 	err = validate.Struct(config)
 	if err != nil {
 		return nil, err
+	}
+
+	config.BoxliteVMM = strings.TrimSpace(config.BoxliteVMM)
+	switch config.BoxliteVMM {
+	case "", "libkrun", "native":
+	default:
+		return nil, fmt.Errorf("invalid BOXLITE_VMM %q: must be libkrun or native", config.BoxliteVMM)
 	}
 
 	if config.BoxliteApiUrl == "" {

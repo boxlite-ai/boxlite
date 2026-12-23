@@ -1454,6 +1454,11 @@ for exporting memory. The runner checks the state under the source operation
 lease; it does not start or stop the source to make it eligible. The runner does
 not yet advertise the `memory_checkpoint` capability.
 
+Select the VMM backend with `BOXLITE_VMM`: empty (default) or `libkrun` uses
+`libkrun`, and `native` selects the native BoxLite VMM. `BOXLITE_VMM=native`
+requires a readable absolute `BOXLITE_KERNEL_PATH` at startup; invalid
+`BOXLITE_VMM` values and missing kernel paths fail fast before runtime startup.
+
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never
 uploads. The API then releases the source and submits `UPLOAD_CHECKPOINT` in

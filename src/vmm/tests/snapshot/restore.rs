@@ -2302,8 +2302,42 @@ fn wait_for_guest(log: &SerialSink, mut ready: impl FnMut(&str) -> bool, what: &
     }
 }
 
-fn run_fs_snapshot_e2e() {
+fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let file_type = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            assert!(
+                file_type.is_file(),
+                "unexpected entry type when copying {}",
+                entry.path().display()
+            );
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn file_id(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = fs::metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+
+fn run_fs_snapshot_e2e(rebind_fs_roots: bool) {
     const E2E_WAIT: Duration = Duration::from_secs(30);
+
+    struct ReboundFs {
+        _export_dir: tempfile::TempDir,
+        _hot_dir: tempfile::TempDir,
+        export: PathBuf,
+        hot: PathBuf,
+        journal: PathBuf,
+    }
 
     let init_bin = fs::read(
         std::env::var_os("VMM_FS_SNAPSHOT_INIT")
@@ -2367,7 +2401,7 @@ fn run_fs_snapshot_e2e() {
 
     let snap_files = SnapshotFiles::new(dir.path(), "fs-snap");
     let source_control = source_vm.control();
-    let tick_at_snap = thread::scope(|scope| {
+    let (tick_at_snap, rebound) = thread::scope(|scope| {
         let driver = scope.spawn(|| source_vm.run());
         let stop = StopOnDrop(&source_control);
 
@@ -2419,6 +2453,39 @@ fn run_fs_snapshot_e2e() {
             .unwrap();
         let tick_at_snap = highest_snap_tick(&source_log.text()).unwrap();
 
+        // Copy while paused so the rebound roots hold the exact checkpoint state
+        // before the resumed source VM advances the original journal to tick 30.
+        let rebound = rebind_fs_roots.then(|| {
+            let export_dir = tempfile::tempdir().unwrap();
+            let hot_dir = tempfile::tempdir().unwrap();
+            let rebound_export = export_dir.path().to_path_buf();
+            let rebound_hot = hot_dir.path().to_path_buf();
+            copy_dir_all(&export, &rebound_export);
+            copy_dir_all(&hot, &rebound_hot);
+            assert_ne!(file_id(&rebound_export), file_id(&export));
+            assert_ne!(file_id(&rebound_export.join("journal")), file_id(&journal));
+            assert_ne!(
+                file_id(&rebound_export.join("held")),
+                file_id(&export.join("held"))
+            );
+            assert_ne!(file_id(&rebound_hot), file_id(&hot));
+            assert_ne!(
+                file_id(&rebound_hot.join("note")),
+                file_id(&hot.join("note"))
+            );
+            let rebound_journal = rebound_export.join("journal");
+            let rebound_tick_at_snap = journal_offset_4096(&rebound_journal);
+            assert_eq!(rebound_tick_at_snap, journal_offset_4096(&journal));
+            assert!(rebound_tick_at_snap >= tick_at_snap && rebound_tick_at_snap < 30);
+            ReboundFs {
+                _export_dir: export_dir,
+                _hot_dir: hot_dir,
+                export: rebound_export,
+                hot: rebound_hot,
+                journal: rebound_journal,
+            }
+        });
+
         source_control.resume().unwrap();
         wait_for_guest(&source_log, |log| log.contains("SNAP_DONE"), "SNAP_DONE");
         let deadline = Instant::now() + E2E_WAIT;
@@ -2433,7 +2500,7 @@ fn run_fs_snapshot_e2e() {
 
         drop(stop);
         assert_eq!(driver.join().unwrap().unwrap(), VmExit::GuestReset);
-        tick_at_snap
+        (tick_at_snap, rebound)
     });
     drop(source_vm);
     let source_text = source_log.text();
@@ -2441,6 +2508,14 @@ fn run_fs_snapshot_e2e() {
     assert!(!source_text.contains("SNAP_FAIL"), "{source_text}");
     assert!(hot_flags(&source_text).contains(&1), "{source_text}");
     assert_eq!(journal_offset_4096(&journal), 30);
+    let orig_snapshot = rebind_fs_roots.then(|| {
+        (
+            fs::read(&journal).unwrap(),
+            fs::metadata(&journal).unwrap().modified().unwrap(),
+            fs::read(export.join("held")).unwrap(),
+            fs::read(hot.join("note")).unwrap(),
+        )
+    });
 
     // The saved session is too large for the transport's 4096-byte envelope.
     let (machine, _) = linux_snapshot(&snap_files);
@@ -2455,6 +2530,26 @@ fn run_fs_snapshot_e2e() {
     assert!(payload > 4096, "virtio-fs payload is {payload} bytes");
     drop(machine);
 
+    let restored_filesystem = if let Some(rebound) = &rebound {
+        crate::FsConfig {
+            tag: "snapfs".into(),
+            shares: vec![
+                crate::FsShareConfig {
+                    name: "shared".into(),
+                    path: rebound.export.clone(),
+                    read_only: false,
+                },
+                crate::FsShareConfig {
+                    name: "mount-1".into(),
+                    path: rebound.hot.clone(),
+                    read_only: false,
+                },
+            ],
+        }
+    } else {
+        restored_filesystem
+    };
+
     let restored_log = SerialSink::default();
     let mut restored_vm = Vm::from_state(
         &snap_files.state,
@@ -2462,7 +2557,7 @@ fn run_fs_snapshot_e2e() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: Some(restored_filesystem),
-            rebind_fs_roots: false,
+            rebind_fs_roots,
             network: None,
             vsock: None,
         },
@@ -2504,14 +2599,186 @@ fn run_fs_snapshot_e2e() {
         Some(30),
         "{restored_text}"
     );
-    assert_eq!(journal_offset_4096(&journal), 30);
-    assert_eq!(fs::read(export.join("held")).unwrap(), held);
+    if let (Some(rebound), Some((orig_journal, orig_mtime, orig_held, orig_note))) =
+        (&rebound, &orig_snapshot)
+    {
+        assert_eq!(journal_offset_4096(&rebound.journal), 30);
+        assert_eq!(fs::read(rebound.export.join("held")).unwrap(), held);
+        assert_eq!(fs::read(rebound.hot.join("note")).unwrap(), b"note\n");
+        assert_eq!(fs::read(&journal).unwrap(), *orig_journal);
+        assert_eq!(
+            fs::metadata(&journal).unwrap().modified().unwrap(),
+            *orig_mtime
+        );
+        assert_eq!(fs::read(export.join("held")).unwrap(), *orig_held);
+        assert_eq!(fs::read(hot.join("note")).unwrap(), *orig_note);
+    } else {
+        assert_eq!(journal_offset_4096(&journal), 30);
+        assert_eq!(fs::read(export.join("held")).unwrap(), held);
+    }
 }
 
 #[test]
 #[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_FS_SNAPSHOT_INIT"]
 fn kvm_linux_virtio_fs_pause_export_resume_and_import() {
-    run_fs_snapshot_e2e();
+    run_fs_snapshot_e2e(false);
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_FS_SNAPSHOT_INIT"]
+fn kvm_linux_virtio_fs_rebind_roots_pause_export_resume_and_import() {
+    run_fs_snapshot_e2e(true);
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_BALLOON_INIT"]
+fn kvm_linux_virtio_balloon_pause_export_resume_and_import() {
+    const E2E_WAIT: Duration = Duration::from_secs(30);
+
+    let init_bin = fs::read(
+        std::env::var_os("VMM_BALLOON_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_BALLOON_INIT"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initramfs_path = dir.path().join("balloon-snap-init.cpio");
+    fs::write(
+        &initramfs_path,
+        linux_initramfs::newc_archive("init", &init_bin),
+    )
+    .unwrap();
+
+    let source_log = SerialSink::default();
+    let mut source_vm = Vm::new(
+        VmConfig {
+            vcpu_count: 1,
+            max_vcpus: 1,
+            memory_mib: 256,
+            kernel: std::env::var_os("VMM_KERNEL")
+                .expect("set VMM_KERNEL to vmlinux")
+                .into(),
+            cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
+            initramfs: Some(initramfs_path),
+            disks: vec![],
+            filesystem: None,
+            vsock: None,
+            network: None,
+            virtio_console: false,
+            nested_virtualization: false,
+            hotplug_mib: 0,
+        },
+        Box::new(source_log.clone()),
+    )
+    .unwrap();
+
+    let snap_files = SnapshotFiles::new(dir.path(), "balloon-snap");
+    let source_control = source_vm.control();
+    thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+
+        wait_for_guest(
+            &source_log,
+            |log| log.contains("BALLOON_FREED") || log.contains("BALLOON_FAIL"),
+            "BALLOON_FREED",
+        );
+        assert!(
+            !source_log.text().contains("BALLOON_FAIL"),
+            "{}",
+            source_log.text()
+        );
+
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+
+        source_control.resume().unwrap();
+        wait_for_guest(
+            &source_log,
+            |log| log.contains("BALLOON_GUEST_OK") || log.contains("BALLOON_FAIL"),
+            "BALLOON_GUEST_OK",
+        );
+        let deadline = Instant::now() + E2E_WAIT;
+        while source_control.status() != VmStatus::Exited {
+            assert!(
+                Instant::now() < deadline,
+                "source guest did not exit; log:\n{}",
+                source_log.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::GuestReset);
+    });
+    drop(source_vm);
+    let source_text = source_log.text();
+    assert!(!source_text.contains("BALLOON_FAIL"), "{source_text}");
+    assert!(source_text.contains("BALLOON_GUEST_OK"), "{source_text}");
+
+    let (machine, _) = linux_snapshot(&snap_files);
+    let balloon = machine
+        .devices
+        .iter()
+        .find(|device| device.name == "balloon")
+        .expect("the snapshot carries balloon");
+    assert_eq!(balloon.state.format, u32::from_le_bytes(*b"VMMI"));
+    let transport: crate::virtio::mmio::MmioTransportState =
+        postcard::from_bytes(&balloon.state.payload).unwrap();
+    assert_eq!(transport.device_id, 5);
+    assert!(transport.active, "balloon transport must be active");
+    let balloon_state = transport
+        .device
+        .expect("active balloon transport must carry device state");
+    assert_eq!(balloon_state.format, u32::from_le_bytes(*b"VBLN"));
+    drop(machine);
+
+    let restored_log = SerialSink::default();
+    let mut restored_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig::default(),
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let restored_control = restored_vm.control();
+    restored_control.request_pause().unwrap();
+
+    let exit = thread::scope(|scope| {
+        let driver = scope.spawn(|| restored_vm.run());
+        let stop = StopOnDrop(&restored_control);
+        restored_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(restored_log.len(), 0, "guest ran before resume");
+        restored_control.resume().unwrap();
+        wait_for_guest(
+            &restored_log,
+            |log| log.contains("BALLOON_GUEST_OK") || log.contains("BALLOON_FAIL"),
+            "BALLOON_GUEST_OK",
+        );
+        let deadline = Instant::now() + E2E_WAIT;
+        while restored_control.status() != VmStatus::Exited {
+            assert!(
+                Instant::now() < deadline,
+                "restored guest did not exit; log:\n{}",
+                restored_log.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(stop);
+        driver.join().unwrap().unwrap()
+    });
+    assert_eq!(exit, VmExit::GuestReset);
+    let restored_text = restored_log.text();
+    assert!(!restored_text.contains("BALLOON_FAIL"), "{restored_text}");
+    assert!(
+        restored_text.contains("BALLOON_GUEST_OK"),
+        "{restored_text}"
+    );
+    drop(restored_vm);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
