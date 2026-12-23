@@ -132,15 +132,18 @@ the runtime's managers are `TmpFileLockManager`s that keep the files in memory
 and create each one outside the allocation lock; elsewhere they are plain
 `FileLockManager`s under `<home>/locks` with the original allocation order.
 `FilesystemLayout::lock_manager` makes that choice for each namespace. The
-placement uses `/dev/shm` only when `statfs` confirms it is a tmpfs and a 0700
-directory owned by the current user can be created under it, and places the
-files at `/dev/shm/boxlite-<uid>/<sha256 of the home path>/locks`; a squatted or
-unwritable root falls back to the home. `/dev/shm` is the only in-memory root:
-`/tmp` is aged by systemd-tmpfiles, which could delete the lock files of an idle
-box while the runtime is up, and hosts without systemd often use it as
-`XDG_RUNTIME_DIR`. Allocation reserves the ID under the allocation lock and
-creates the file outside it, undoing the reservation if creation fails, so a
-slow lock-file creation queues no concurrent create.
+placement uses `/dev/shm` only when `statfs` confirms it is a tmpfs this user
+can write into (so a read-only mount is refused), a 0700
+directory chain owned by the current user can be created under it, and the
+`locks` directory takes this user's entries (`access(W_OK | X_OK)`); the files then live at
+`/dev/shm/boxlite-<uid>/<sha256 of the home path>/locks`. A squatted, unwritable
+or read-only root falls back to the home, and so does a `TmpFileLockManager`
+that fails to build there. `/dev/shm` is the only in-memory root: `/tmp` is aged
+by systemd-tmpfiles, which could delete the lock files of an idle box while the
+runtime is up, and hosts without systemd often use it as `XDG_RUNTIME_DIR`.
+Allocation reserves the ID under the allocation lock and creates the file
+outside it, undoing the reservation if creation fails, so a slow lock-file
+creation queues no concurrent create.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the

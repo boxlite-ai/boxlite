@@ -4,6 +4,7 @@
 //! for allocation tracking. It is multiprocess-safe and suitable for production use.
 
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::AsRawFd;
@@ -388,13 +389,16 @@ unsafe impl Sync for FileLock {}
 ///
 /// [`TmpFileLockManager::tmpfs_locks_dir`] names the in-memory directory for
 /// a home: `/dev/shm/boxlite-<uid>/<sha256 of the home path>/locks`, used when
-/// `/dev/shm` is a tmpfs in which this user can create a verified private
-/// directory. Each level is checked to be a real directory owned by this user,
-/// so a squatted path is refused rather than used. Where `/dev/shm` does not
-/// qualify, the runtime keeps a [`FileLockManager`] under `<home>/locks` with
-/// its original allocation order instead. Everything but allocation is the
-/// wrapped [`FileLockManager`]'s; this type reaches into its private state
-/// because both live in this module.
+/// `/dev/shm` is a tmpfs this user can write into, in which this user can
+/// create a verified private directory chain. Each level is checked to be a
+/// real directory owned by this user, so a squatted path is refused rather
+/// than used, and the `locks` level must take this user's entries, which a
+/// read-only mount fails. Where `/dev/shm`
+/// does not qualify, or this manager cannot be built there, the runtime keeps
+/// a [`FileLockManager`] under `<home>/locks` with its original allocation
+/// order instead. Everything but allocation is the wrapped
+/// [`FileLockManager`]'s; this type reaches into its private state because
+/// both live in this module.
 pub struct TmpFileLockManager {
     inner: FileLockManager,
     /// Test seam run before a lock file is created, outside every lock.
@@ -479,11 +483,11 @@ impl TmpFileLockManager {
     }
 }
 
-/// `locks` for `home_dir` under `root`, when `root` is a tmpfs and the private
-/// directory chain can be created and verified. Any failure yields `None`, so
-/// the caller keeps the home.
+/// `locks` for `home_dir` under `root`, when `root` is a tmpfs this user can
+/// write into and the private directory chain can be created and verified.
+/// Any failure yields `None`, so the caller keeps the home.
 fn locks_dir_under(home_dir: &Path, root: &Path) -> Option<PathBuf> {
-    if !is_tmpfs(root) {
+    if !is_writable_tmpfs(root) {
         return None;
     }
     prepare_locks_dir_under(home_dir, root)
@@ -498,17 +502,20 @@ fn prepare_locks_dir_under(home_dir: &Path, root: &Path) -> Option<PathBuf> {
     ensure_owned_private_dir(&uid_dir).ok()?;
     ensure_owned_private_dir(&uid_dir.join(&home_key)).ok()?;
     ensure_owned_private_dir(&locks).ok()?;
-    // The check above repairs only group/other bits; an owner without full
-    // access could not create lock files here, so the next root gets a turn.
-    owner_has_access(&locks).then_some(locks)
+    // The check above repairs only group/other bits; a directory this user
+    // cannot write, a read-only mount or missing owner bits, could not take
+    // lock files, so the home gets a turn.
+    takes_entries(&locks).then_some(locks)
 }
 
-/// Whether the owner of `dir` holds read, write and execute on it.
-fn owner_has_access(dir: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(dir)
-        .map(|meta| meta.permissions().mode() & 0o700 == 0o700)
-        .unwrap_or(false)
+/// Whether this user can create entries in `path`: `access(W_OK | X_OK)` fails
+/// for a read-only mount as well as for missing mode bits.
+fn takes_entries(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid C string and `access` only reads it.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
 /// First 32 hex characters of the SHA-256 of the home path's bytes: a fixed
@@ -648,37 +655,47 @@ impl LockManager for TmpFileLockManager {
     }
 }
 
-/// The lock manager for a home's lock directory: a [`TmpFileLockManager`] in
-/// `in_memory` where a tmpfs took a private directory for the home, else a
+/// The lock manager for a home's lock directory: try a [`TmpFileLockManager`]
+/// in `in_memory` first; when that directory cannot take lock files, keep a
 /// [`FileLockManager`] in `on_disk` under the home with its original
 /// allocation order.
 pub fn lock_manager_for(
     in_memory: Option<PathBuf>,
     on_disk: impl AsRef<Path>,
 ) -> BoxliteResult<Arc<dyn LockManager>> {
-    match in_memory {
-        Some(dir) => Ok(Arc::new(TmpFileLockManager::new(dir)?)),
-        None => Ok(Arc::new(FileLockManager::new(on_disk)?)),
+    if let Some(dir) = in_memory {
+        match TmpFileLockManager::new(dir) {
+            Ok(manager) => return Ok(Arc::new(manager)),
+            Err(error) => {
+                tracing::debug!(%error, "in-memory lock directory unusable; lock files stay on disk");
+            }
+        }
     }
+    Ok(Arc::new(FileLockManager::new(on_disk)?))
 }
 
-/// Whether `path` is on a tmpfs. Checked with `statfs`, so a candidate root is
-/// never assumed to be in memory.
+/// Whether `path` is on a tmpfs this user can write into: `statfs` confirms the
+/// filesystem and `access` confirms the mount is not read-only and the mode
+/// bits allow entries. Checked, never assumed, so neither a read-only tmpfs
+/// nor one this user cannot write to becomes the lock root.
 #[cfg(target_os = "linux")]
-fn is_tmpfs(path: &Path) -> bool {
+fn is_writable_tmpfs(path: &Path) -> bool {
     // `f_type` is `c_ulong` on musl and a signed `__fsword_t` on glibc.
     const TMPFS_MAGIC: u64 = 0x0102_1994;
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
         return false;
     };
     // SAFETY: `statfs` is a plain C struct for which all-zero bytes are valid.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is a valid C string and `stat` is writable for the call.
-    unsafe { libc::statfs(path.as_ptr(), &mut stat) == 0 && stat.f_type as u64 == TMPFS_MAGIC }
+    // SAFETY: `c_path` is a valid C string and `stat` is writable for the call.
+    let tmpfs = unsafe {
+        libc::statfs(c_path.as_ptr(), &mut stat) == 0 && stat.f_type as u64 == TMPFS_MAGIC
+    };
+    tmpfs && takes_entries(path)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_tmpfs(_path: &Path) -> bool {
+fn is_writable_tmpfs(_path: &Path) -> bool {
     false
 }
 
@@ -932,7 +949,7 @@ mod tests {
     #[test]
     fn a_root_that_is_not_a_tmpfs_is_never_assumed_to_be_in_memory() {
         let root = TempDir::new().unwrap();
-        if is_tmpfs(root.path()) {
+        if is_writable_tmpfs(root.path()) {
             // The temp dir itself is a tmpfs here; nothing non-tmpfs to probe.
             return;
         }
@@ -945,17 +962,17 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn tmpfs_locks_dir_uses_dev_shm_only_when_it_is_a_tmpfs() {
+    fn tmpfs_locks_dir_uses_dev_shm_only_when_it_is_a_writable_tmpfs() {
         let home = Path::new("/var/lib/boxlite");
-        assert_eq!(
-            locks_dir_under(home, Path::new("/dev/shm")).is_some(),
-            is_tmpfs(Path::new("/dev/shm")),
-            "the only in-memory root is used exactly when it is a tmpfs"
+        let used = locks_dir_under(home, Path::new("/dev/shm")).is_some();
+        assert!(
+            !used || is_writable_tmpfs(Path::new("/dev/shm")),
+            "a /dev/shm that is not a writable tmpfs must never be used"
         );
         // A directory on a disk filesystem is never a candidate, whatever its
         // permissions; systemd-tmpfiles also ages /tmp.
         let disk = std::env::current_dir().unwrap();
-        assert!(!is_tmpfs(&disk));
+        assert!(!is_writable_tmpfs(&disk));
         assert_eq!(locks_dir_under(home, &disk), None);
         assert!(!disk.join(format!("boxlite-{}", current_uid())).exists());
     }
@@ -1017,6 +1034,21 @@ mod tests {
 
         let manager = lock_manager_for(None, &on_disk).unwrap();
         assert!(!manager.is_tmp_file_manager());
+        let id = manager.allocate().unwrap();
+        assert!(on_disk.join(id.to_string()).is_file());
+    }
+
+    #[test]
+    fn lock_manager_for_falls_back_when_the_in_memory_manager_cannot_be_built() {
+        let temp = TempDir::new().unwrap();
+        let not_a_dir = temp.path().join("locks");
+        fs::write(&not_a_dir, b"").unwrap();
+        let on_disk = temp.path().join("home/locks");
+        let manager = lock_manager_for(Some(not_a_dir), &on_disk).unwrap();
+        assert!(
+            !manager.is_tmp_file_manager(),
+            "a failed in-memory construction must fall back, not fail the runtime"
+        );
         let id = manager.allocate().unwrap();
         assert!(on_disk.join(id.to_string()).is_file());
     }
