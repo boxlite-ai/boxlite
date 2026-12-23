@@ -216,10 +216,10 @@ each frozen delta. Store it once per installation and sum batches. A retry
 reuses the same ID and contents, including the operation day. The first
 accepted request fixes each marker or batch's receipt time and location.
 
-Upgrade the receiver before the clients. For compatibility, a row carrying
-`series_id` instead of `batch_id` is a cumulative snapshot. Merge those
-by maximum per installation, day, series and key. Reject rows with both IDs.
-Both formats use `v: 1` and the same endpoint.
+Use exactly one of `active_today`, `pending_days` and `events` per request.
+Count rows require a UUID v4 `batch_id`. A replay with changed dimensions,
+day or counts rejects the whole request with HTTP 400. The receiver must
+accept this format before clients start uploading.
 
 Historical A counts can recover a missed active day. Events never
 activate a user. Deduplicate them by UUID and event ID.
@@ -260,9 +260,9 @@ reference within a resource namespace. Incomplete JSONL lines are skipped
 during recovery. The client caps each active segment at 16 MiB.
 
 At UTC midnight the next write selects a new series. Pending days remain
-eligible regardless of time offline. Each new counter file uses a
-`delta-` prefix and a distinct format tag so cumulative uploaders skip it.
-The helper can still drain older files using their original series IDs.
+eligible regardless of time offline. Each `delta-*.mmap` file has a random
+identifier that binds its local snapshots to that mapping. The identifier
+stays on the client. Only the batch UUID identifies uploaded increments.
 
 The uploader holds `sender.lock` and subtracts each confirmed `.ack` value
 from the mapped total. Before POST it saves the difference, batch UUID and

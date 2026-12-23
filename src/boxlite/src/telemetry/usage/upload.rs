@@ -1,7 +1,7 @@
 //! The standalone uploader owns the network request. Its separate sender
 //! lock excludes competing uploads but never blocks a client-side increment.
 use super::{
-    counts::{Context, Snapshot},
+    counts::Context,
     events::{self, Trace},
     rotation::{Batch, Pending},
     schedule::{Active, Due},
@@ -58,28 +58,21 @@ impl<'a> Marker<'a> {
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
-enum CountReport<'a> {
-    Cumulative(&'a Snapshot),
-    Delta {
-        day: chrono::NaiveDate,
-        batch_id: Uuid,
-        #[serde(flatten)]
-        context: &'a Context,
-        counts: &'a std::collections::BTreeMap<String, u64>,
-    },
+struct CountReport<'a> {
+    day: chrono::NaiveDate,
+    batch_id: Uuid,
+    #[serde(flatten)]
+    context: &'a Context,
+    counts: &'a std::collections::BTreeMap<String, u64>,
 }
 
 impl<'a> From<&'a Batch> for CountReport<'a> {
     fn from(batch: &'a Batch) -> Self {
-        match batch.batch_id {
-            Some(batch_id) => Self::Delta {
-                day: batch.end.day,
-                batch_id,
-                context: &batch.end.context,
-                counts: &batch.counts,
-            },
-            None => Self::Cumulative(&batch.end),
+        Self {
+            day: batch.end.day,
+            batch_id: batch.batch_id,
+            context: &batch.end.context,
+            counts: &batch.counts,
         }
     }
 }

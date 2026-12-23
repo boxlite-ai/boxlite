@@ -1,7 +1,7 @@
 //! The sender swaps active journals under the journal lock, so later
 //! appends survive a slow POST. Counters remain writable during snapshots.
 use super::{
-    counts::{Snapshot, digest, is_delta},
+    counts::{Snapshot, digest},
     state::{self, State},
 };
 use chrono::NaiveDate;
@@ -21,7 +21,7 @@ pub(super) struct Pending {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Batch {
     pub end: Snapshot,
-    pub batch_id: Option<Uuid>,
+    pub batch_id: Uuid,
     pub counts: BTreeMap<String, u64>,
 }
 
@@ -30,16 +30,12 @@ impl Batch {
         let ack = state::read::<Snapshot>(&path.with_extension("ack"))?
             .filter(|a| a.series_id == end.series_id);
         let pending = path.with_extension("pending");
-        let delta = is_delta(path);
-        if delta && let Some(saved) = state::read::<Self>(&pending)? {
+        if let Some(saved) = state::read::<Self>(&pending)? {
             // A crash after saving the acknowledgement can leave both files.
             if saved.end.series_id == end.series_id
                 && ack.as_ref().is_none_or(|a| a.counts != saved.end.counts)
             {
-                if saved.batch_id.is_none()
-                    || saved.end.context != end.context
-                    || saved.end.day != end.day
-                {
+                if saved.end.context != end.context || saved.end.day != end.day {
                     return Err(io::Error::other("invalid pending count batch"));
                 }
                 return Ok(Some(saved));
@@ -53,7 +49,7 @@ impl Batch {
             return Ok(None);
         }
         let mut counts = end.counts.clone();
-        if delta && let Some(previous) = ack {
+        if let Some(previous) = ack {
             for (key, old) in previous.counts {
                 let value = counts.entry(key).or_default();
                 *value = value
@@ -67,18 +63,16 @@ impl Batch {
         }
         let batch = Self {
             end,
-            batch_id: delta.then(Uuid::new_v4),
+            batch_id: Uuid::new_v4(),
             counts,
         };
-        if delta {
-            // A lost HTTP response must replay the same ID and payload even if writers advance.
-            state::save(&pending, &batch)?;
-        }
+        // A lost HTTP response must replay the same ID and payload even if writers advance.
+        state::save(&pending, &batch)?;
         Ok(Some(batch))
     }
 
     fn path(&self, dir: &Path) -> io::Result<PathBuf> {
-        Ok(dir.join(self.end.context.filename(self.batch_id.is_some())?))
+        Ok(dir.join(self.end.context.filename()?))
     }
 }
 
@@ -169,9 +163,7 @@ impl State {
             }
             // Save the submitted high-water marks, never values read after POST.
             state::save(&path.with_extension("ack"), series)?;
-            if batch.batch_id.is_some() {
-                fs::remove_file(path.with_extension("pending"))?;
-            }
+            fs::remove_file(path.with_extension("pending"))?;
             if series.day < today {
                 if current.counts == series.counts {
                     remove_series(&path)?;
