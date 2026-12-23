@@ -195,6 +195,9 @@ export class ConfigurationDto {
   @IsOptional()
   webhooksEnabled?: boolean
 
+  @ApiPropertyOptional()
+  agentsConsoleEnabled = process.env.AGENTS_CONSOLE_ENABLED === 'true'
+
   @ApiProperty({
     description: 'System announcements',
     type: 'object',

@@ -2091,3 +2091,23 @@ delete confirmation targets the originally selected ID.
 
 In `start:mock`, Secrets are managed in the browser for the current session. The
 mock stores routing metadata and discards the entered credential value.
+
+## Agents preview
+
+Apply the pre-deploy database migration and deploy the API, Runner and dashboard.
+Set `AGENTS_CONSOLE_ENABLED=true` on the API and reload the console. The same
+switch works on every deployment. Missing or false hides the page and disables
+the new hosted routes. Existing agent calls remain available.
+
+With Box write access, open **Agents → New agent**, choose a running Box
+with model credentials and select OpenCode. Send “Run pwd and report the path”.
+Check the reply, rename the session and reopen it. During a long task, use
+**Steer** for an immediate instruction or **Queue** followed by **Promote**.
+**Stop** interrupts the current task. Opening another session releases the event
+subscription. It does not delete history.
+
+The preview records successful hosted creates while enabled. It lists up to 100
+recent entries and samples the latest known turn of up to 20 running OpenCode
+sessions. The detail pane reads the latest 50 OpenCode messages and inbox
+from the Box. Labels belong to the console. Codex supports live interaction
+and the latest indexed result, without OpenCode history or inbox operations.

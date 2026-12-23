@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ConfigContext } from '@/contexts/ConfigContext'
+import { useContext } from 'react'
 import { NavigationIcon, type NavigationIconName } from '@/components/NavigationIcon'
 import { SidebarBalance } from '@/components/billing/SidebarBalance'
 import { AccountAvatar, accountInitials } from '@/components/AccountAvatar'
@@ -106,6 +108,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
   const [switchAccountOpen, setSwitchAccountOpen] = useState(false)
 
   const { selectedOrganization, authenticatedUserHasPermission } = useSelectedOrganization()
+  const agentsEnabled = useContext(ConfigContext)?.agentsConsoleEnabled === true
   const canReadAuditLogs = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS)
 
   const accountName = user?.profile.name?.trim() || user?.profile.email?.trim() || ''
@@ -169,6 +172,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
       className={compact ? 'workspace-drawer' : 'workspace-links'}
     >
       {link(boxes)}
+      {agentsEnabled && link({ label: 'Agents', path: RoutePath.AGENTS, icon: 'app' })}
       {groups.map((group) => (
         <div key={group.label} role="group" aria-label={group.label} className="mt-[17px]">
           <div className="mb-1.5 px-3 text-meta font-semibold text-muted-foreground">{group.label}</div>

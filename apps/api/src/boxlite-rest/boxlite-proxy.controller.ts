@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { AgentIndex, requireConsole } from './agent-console'
 import type { Agent } from 'node:http'
 import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { billingAdmission } from '../box/services/billing-admission'
@@ -12,6 +13,7 @@ import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import {
+  Optional,
   Controller,
   All,
   Get,
@@ -410,6 +412,7 @@ export class BoxliteProxyController {
     private readonly tunnelService: TunnelService,
     private readonly proxyAgents: RunnerProxyAgents,
     private readonly organizationService: OrganizationService,
+    @Optional() private readonly agentIndex?: AgentIndex,
   ) {}
 
   @AgentRoute(Post, '', AuditAction.CREATE_AGENT)
@@ -461,6 +464,25 @@ export class BoxliteProxyController {
     return this.proxyAgent(req, res, next)
   }
 
+  @AgentRoute(Get, '/:agentId/turns/:turnId/observe')
+  observeAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
+  }
+
+  @AgentRoute(Get, '/:agentId/preview')
+  agentPreview(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
+  }
+
+  @AgentRoute(Post, '/:agentId/turns/:turnId/promote', AuditAction.STEER_AGENT_TURN)
+  @UseGuards(BillingAdmissionGuard)
+  promoteAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
+  }
+
   private proxyAgent(
     req: Request,
     res: Response,
@@ -470,7 +492,9 @@ export class BoxliteProxyController {
     // Express supplies the registered template and decoded path parameters.
     const template: string = req.route.path
     const suffix = template.slice(template.lastIndexOf('/:boxId/agents') + '/:boxId'.length)
-    const path = suffix.replace(/:(agentId|turnId|requestId)/g, (_, key) => encodeURIComponent(String(req.params[key])))
+    const path = suffix
+      .replace(/\/observe$/, '')
+      .replace(/:(agentId|turnId|requestId)/g, (_, key) => encodeURIComponent(String(req.params[key])))
     const query = req.originalUrl.indexOf('?')
     return this.proxyToRunner(
       req.user as OrganizationAuthContext,
@@ -938,6 +962,7 @@ export class BoxliteProxyController {
     }
     if (!request || res.destroyed || res.writableEnded) return
     if (opts?.agent) {
+      this.agentIndex?.observe(request, res, request[RUNNER_ROUTE].boxId)
       this.agentProxy ??= createAgentProxy()
       return this.agentProxy(request, res, next, request[RUNNER_ROUTE])
     }
