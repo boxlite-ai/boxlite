@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
+import { Activity, AlertCircle, Bot, CheckCircle, Clock, Plus, RefreshCw, ShieldCheck } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { useApi } from '@/hooks/useApi'
@@ -12,6 +13,7 @@ import { cn } from '@/lib/utils'
 import {
   agentPath,
   describePart,
+  groupFor,
   inGroup,
   readAgentEvents,
   type Entry,
@@ -19,11 +21,49 @@ import {
   type Snapshot,
 } from '@/api/agent-console'
 
-const groups = ['Needs you', 'Working', 'Recent']
+const groups = ['Recent', 'Needs you', 'Working'] as const
 const keyOf = (e: Entry) => JSON.stringify([e.box_id, e.agent_id])
 const field = 'w-full rounded-control border border-border bg-background px-3 py-2 text-body'
 const problem = (e: unknown) => (e instanceof Error ? e.message : 'Unable to complete this operation.')
-const label = (e: Entry) => e.title || e.provider + ' · ' + e.agent_id.slice(-7)
+const providerLabel = (e: Entry) =>
+  e.provider === 'opencode' ? 'OpenCode' : e.provider === 'codex' ? 'Codex' : e.provider
+const label = (e: Entry) => e.title || providerLabel(e) + ' · ' + e.agent_id.slice(-7)
+
+type PendingRequest = NonNullable<Turn['requests']>[number]
+function requestTitle(kind: PendingRequest['kind']) {
+  if (kind.type !== 'permission') return kind.text || 'Answer required'
+  return kind.tool === 'read' ? 'Review read access' : 'Review ' + (kind.tool || 'permission')
+}
+
+function requestedArguments(args: unknown) {
+  if (
+    args &&
+    typeof args === 'object' &&
+    'resources' in args &&
+    Object.keys(args).length === 1 &&
+    Array.isArray(args.resources) &&
+    args.resources.length &&
+    args.resources.every((resource) => typeof resource === 'string')
+  ) {
+    return args.resources.map((resource) => JSON.stringify(resource)).join('\n')
+  }
+  return JSON.stringify(args, null, 2) ?? 'No arguments supplied'
+}
+
+function sessionState(entry: Entry, turn?: Turn) {
+  if (entry.box_state !== 'started') return { icon: Clock, title: 'Box ' + entry.box_state }
+  const request = turn?.requests?.[0]?.kind
+  if (groupFor(turn) === 'Needs you') {
+    const title = request ? requestTitle(request) : 'Waiting for input'
+    return { icon: ShieldCheck, title, color: 'text-warning-foreground' }
+  }
+  if (!turn) return { icon: Clock, title: 'Checking status…' }
+  if (turn.status === 'unknown') return { icon: AlertCircle, title: 'Status unavailable' }
+  if (turn.status === 'failed') return { icon: AlertCircle, title: 'Failed', color: 'text-destructive' }
+  if (turn.status === 'completed') return { icon: CheckCircle, title: 'Completed', color: 'text-success-foreground' }
+  return { icon: groupFor(turn) === 'Working' ? Activity : Clock, title: turn.status.replaceAll('_', ' ') }
+}
+
 export default function Agents() {
   usePageTitle('Agents')
   const { selectedOrganization } = useSelectedOrganization()
@@ -34,6 +74,7 @@ function Workspace({ org }: { org: string }) {
   const { axiosInstance: http } = useApi()
   const [selection, select] = useState<Entry>()
   const [search, filter] = useState('')
+  const [group, setGroup] = useState<(typeof groups)[number]>('Recent')
   const [creating, create] = useState(false)
   const base = '/v1/' + encodeURIComponent(org)
   const list = useQuery({
@@ -58,7 +99,8 @@ function Workspace({ org }: { org: string }) {
       await Promise.all(
         Array.from({ length: 4 }, async () => {
           while (todo.length && !signal.aborted) {
-            const e = todo.shift()!
+            const e = todo.shift()
+            if (!e) break
             try {
               states[keyOf(e)] = (
                 await http.get<Turn>(agentPath(org, e) + '/status', {
@@ -75,23 +117,39 @@ function Workspace({ org }: { org: string }) {
       return states
     },
   })
+  const matches = (name: string) => visible.filter((e) => inGroup(name, observations.data?.[keyOf(e)]))
+  const rows = matches(group)
   const refresh = () => {
     void list.refetch()
     if (entries.length) void observations.refetch()
   }
   return (
-    <div className="flex h-full min-h-0 flex-col p-3 sm:p-6">
-      <header className="mb-5 flex items-center justify-between gap-2">
-        <h1 className="text-xl font-semibold tracking-tight">Agents</h1>
-        <Button onClick={() => create(true)}>+ New agent</Button>
+    <div className="flex h-[var(--app-content-height)] min-h-[28rem] flex-col p-3 sm:p-5">
+      <header className="mb-3 flex items-center justify-between gap-2">
+        <h1 className="font-display text-page font-semibold tracking-tight">Agents</h1>
+        <Button onClick={() => create(true)}>
+          <Plus aria-hidden /> New agent
+        </Button>
       </header>
-      <div className="flex min-h-0 flex-1 overflow-hidden rounded-xl border border-border bg-background">
+      <div className="flex min-h-0 flex-1 overflow-hidden rounded-surface border border-border bg-background">
         <aside
           className={cn(
-            'w-full shrink-0 overflow-y-auto border-border p-3 md:block md:w-72 md:border-r',
+            'w-full shrink-0 overflow-y-auto border-border bg-muted/20 p-3 md:block md:w-72 md:border-r xl:w-80',
             selected && 'hidden',
           )}
         >
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-body font-semibold">Sessions</h2>
+            <Button
+              size="icon-sm"
+              variant="quiet"
+              aria-label="Refresh sessions"
+              title="Refresh sessions"
+              onClick={refresh}
+            >
+              <RefreshCw aria-hidden />
+            </Button>
+          </div>
           <Input
             type="search"
             aria-label="Search agents"
@@ -99,6 +157,20 @@ function Workspace({ org }: { org: string }) {
             value={search}
             onChange={(e) => filter(e.target.value)}
           />
+          <div className="my-3 flex flex-wrap justify-between gap-1" role="group" aria-label="Filter sessions">
+            {groups.map((name) => (
+              <Button
+                key={name}
+                size="sm"
+                variant="quiet"
+                className="gap-1 px-1.5"
+                aria-pressed={name === group}
+                onClick={() => setGroup(name)}
+              >
+                {name} <span className="tabular-nums">{name === group ? rows.length : matches(name).length}</span>
+              </Button>
+            ))}
+          </div>
           {list.isLoading && (
             <p role="status" className="p-3">
               Finding sessions…
@@ -112,46 +184,46 @@ function Workspace({ org }: { org: string }) {
               </Button>
             </p>
           )}
-          {list.isSuccess && !visible.length && (
+          {list.isSuccess && !rows.length && (
             <p className="p-3 text-body text-muted-foreground">
-              {search ? 'No matching sessions.' : 'Sessions created after the preview is enabled will appear here.'}
+              {search
+                ? 'No matching sessions.'
+                : !entries.length
+                  ? 'Create a session in a running Box to get started.'
+                  : observations.isLoading
+                    ? 'Checking sessions…'
+                    : 'No sessions in this filter.'}
             </p>
           )}
-          {groups.map((group) => {
-            const rows = visible.filter((e) => inGroup(group, observations.data?.[keyOf(e)]))
+          {rows.map((e) => {
+            const state = sessionState(e, observations.data?.[keyOf(e)])
+            const Icon = state.icon
+            const current = !!selected && keyOf(selected) === keyOf(e)
             return (
-              rows.length > 0 && (
-                <section key={group}>
-                  <h2 className="mb-1 mt-5 px-2 text-meta font-semibold text-muted-foreground">
-                    {group} · {rows.length}
-                  </h2>
-                  {rows.map((e) => (
-                    <button
-                      key={keyOf(e)}
-                      className="mb-1 block w-full rounded-control p-2.5 text-left hover:bg-accent aria-current:bg-selection"
-                      aria-current={selected && keyOf(selected) === keyOf(e) ? 'true' : undefined}
-                      onClick={() => select(e)}
-                    >
-                      <span className="block truncate text-body font-semibold">{label(e)}</span>
-                      <span className="mt-1 block truncate text-meta text-muted-foreground">
-                        {e.box_name} ·{' '}
-                        {e.box_state === 'started'
-                          ? (observations.data?.[keyOf(e)]?.status ?? e.provider)
-                          : e.box_state}
-                      </span>
-                    </button>
-                  ))}
-                </section>
-              )
+              <button
+                key={keyOf(e)}
+                className="mb-1 block w-full rounded-control border border-transparent px-3 py-2.5 text-left hover:bg-accent focus-visible:outline focus-visible:outline-ring aria-[current=true]:border-primary/30 aria-[current=true]:bg-selection"
+                aria-current={current || undefined}
+                onClick={() => select(e)}
+              >
+                <span className="block truncate text-body font-semibold">{label(e)}</span>
+                <span className="mt-0.5 block truncate text-meta text-muted-foreground">
+                  {e.box_name} · {providerLabel(e)}
+                </span>
+                <span className={cn('mt-1.5 flex items-center gap-1.5 text-meta text-muted-foreground', state.color)}>
+                  <Icon aria-hidden className="size-3.5 shrink-0" />
+                  <span className={cn('truncate first-letter:uppercase', current && 'text-foreground')}>
+                    {state.title}
+                  </span>
+                </span>
+              </button>
             )
           })}
-          <Button className="mt-4" size="sm" variant="quiet" onClick={refresh}>
-            Refresh sessions
-          </Button>
         </aside>
         {!selected ? (
           <div className="hidden flex-1 flex-col items-center justify-center gap-3 p-8 text-center md:flex">
-            <h2 className="text-lg font-semibold">What should your agent work on?</h2>
+            <Bot aria-hidden className="size-8 text-muted-foreground" />
+            <h2 className="font-display text-section font-semibold">What should your agent work on?</h2>
             <p className="max-w-sm text-body text-muted-foreground">
               Start a task inside a running Box or pick a session to continue working.
             </p>
@@ -175,6 +247,8 @@ function Workspace({ org }: { org: string }) {
           close={() => create(false)}
           opened={(entry) => {
             select(entry)
+            setGroup('Recent')
+            filter('')
             create(false)
             refresh()
           }}
@@ -372,9 +446,10 @@ function Conversation({
       clearTimeout(timer)
     }
   }, [path, http, attempt, running, cache])
+  const latestTurn = turns.at(-1)
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'nearest' })
-  }, [turns.at(-1)?.id, turns.at(-1)?.items.length, turn?.status])
+  }, [latestTurn?.id, latestTurn?.items.length, turn?.status])
   async function run(action: () => Promise<void>) {
     if (busy) return
     lock(true)
@@ -496,7 +571,7 @@ function Conversation({
                         key={m.id || i}
                         className={cn(
                           'max-w-full whitespace-pre-wrap text-body leading-relaxed',
-                          m.type === 'user' && 'ml-auto rounded-xl bg-muted px-4 py-3',
+                          m.type === 'user' && 'ml-auto rounded-surface bg-muted px-4 py-3',
                         )}
                       >
                         <h3 className="mb-1 text-meta font-semibold text-muted-foreground">
@@ -535,53 +610,6 @@ function Conversation({
                   <pre className="max-h-32 overflow-auto whitespace-pre-wrap">{events.join('\n')}</pre>
                 </details>
               )}
-              {turn?.requests?.map((req) => (
-                <div className="rounded-xl border border-border p-4" key={req.id}>
-                  <h3 className="font-semibold">
-                    {req.kind.type === 'permission' ? 'Permission required' : req.kind.text}
-                  </h3>
-                  {req.kind.type === 'permission' ? (
-                    <>
-                      <pre className="my-3 max-h-48 overflow-auto whitespace-pre-wrap text-meta">
-                        {req.kind.tool} {JSON.stringify(req.kind.arguments, null, 2)}
-                      </pre>
-                      <div className="flex gap-2">
-                        {[false, true].map((approved) => (
-                          <Button
-                            key={String(approved)}
-                            variant={approved ? 'default' : 'outline'}
-                            disabled={busy}
-                            onClick={() =>
-                              run(async () => {
-                                await http.post(path + '/requests/' + encodeURIComponent(req.id) + '/respond', {
-                                  response: { type: 'permission', approved },
-                                })
-                              })
-                            }
-                          >
-                            {approved ? 'Allow' : 'Deny'}
-                          </Button>
-                        ))}
-                      </div>
-                    </>
-                  ) : (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault()
-                        const answer = new FormData(e.currentTarget).get('answer')
-                        void run(async () => {
-                          await http.post(path + '/requests/' + encodeURIComponent(req.id) + '/respond', {
-                            response: { type: 'answer', text: answer },
-                          })
-                        })
-                      }}
-                    >
-                      <Input name="answer" aria-label="Your answer" required />
-                      <Button disabled={busy}>Reply</Button>
-                    </form>
-                  )}
-                </div>
-              ))}
               {queued.map((item) => (
                 <div
                   key={item.id}
@@ -606,6 +634,66 @@ function Conversation({
           <div ref={bottom} />
         </div>
       </div>
+      {running && !!turn?.requests?.length && (
+        <section
+          aria-label="Needs you"
+          className="max-h-[32%] shrink-0 divide-y divide-warning-separator overflow-y-auto border-t border-warning-separator bg-warning-background"
+        >
+          {turn.requests.map((req) => (
+            <div className="mx-auto max-w-3xl space-y-2 break-words p-3 [overflow-wrap:anywhere] sm:px-4" key={req.id}>
+              <h3 className="flex items-start gap-2 text-body font-semibold text-warning-foreground">
+                <ShieldCheck aria-hidden className="mt-0.5 size-4 shrink-0" />
+                {requestTitle(req.kind)}
+              </h3>
+              {req.kind.type === 'permission' ? (
+                <>
+                  <pre
+                    tabIndex={0}
+                    aria-label="Requested arguments"
+                    className="max-h-[9svh] focus-visible:outline focus-visible:outline-ring overflow-auto whitespace-pre-wrap rounded-control border border-warning-separator bg-background px-3 py-2 text-meta"
+                  >
+                    {requestedArguments(req.kind.arguments)}
+                  </pre>
+                  <div className="flex gap-2">
+                    {[false, true].map((approved) => (
+                      <Button
+                        key={String(approved)}
+                        variant={approved ? 'default' : 'outline'}
+                        disabled={busy}
+                        onClick={() =>
+                          run(async () => {
+                            await http.post(path + '/requests/' + encodeURIComponent(req.id) + '/respond', {
+                              response: { type: 'permission', approved },
+                            })
+                          })
+                        }
+                      >
+                        {approved ? 'Allow once' : 'Deny'}
+                      </Button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <form
+                  className="flex items-center gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const answer = new FormData(e.currentTarget).get('answer')
+                    void run(async () => {
+                      await http.post(path + '/requests/' + encodeURIComponent(req.id) + '/respond', {
+                        response: { type: 'answer', text: answer },
+                      })
+                    })
+                  }}
+                >
+                  <Input name="answer" aria-label="Your answer" required />
+                  <Button disabled={busy}>Reply</Button>
+                </form>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
       <footer className="border-t border-border p-4">
         {error && (
           <p role="alert" className="mb-2 text-destructive">
