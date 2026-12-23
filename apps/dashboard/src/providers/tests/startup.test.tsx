@@ -39,6 +39,13 @@ async function boot(mocking: boolean, beforeMount?: () => Promise<void>) {
   return { host, root: mount.mock.calls[0][0], loadAuth }
 }
 
+async function expectContent(host: HTMLElement, content: string) {
+  await vi.waitFor(async () => {
+    await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+    expect(host.textContent).toBe(content)
+  })
+}
+
 it('defers the sign-in library until the configuration provider loads', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({})))
   const { loadAuth } = await boot(false)
@@ -47,7 +54,7 @@ it('defers the sign-in library until the configuration provider loads', async ()
   expect(loadAuth).toHaveBeenCalledOnce()
 })
 
-it('starts public config before the application mounts and shares the pending read', async () => {
+it('starts public config before mount and shares the pending read without suspending startup', async () => {
   let complete!: (response: Response) => void
   const pending = new Promise<Response>((resolve) => {
     complete = resolve
@@ -68,9 +75,9 @@ it('starts public config before the application mounts and shares the pending re
       </QueryProvider>,
     ),
   )
-  expect(host.textContent).toBe('waiting')
+  expect(host.textContent).toBe('Loading your session…')
   await act(async () => complete(Response.json({ oidc: { issuer: 'https://auth.example.test', clientId: 'console' } })))
-  expect(host.textContent).toBe('ready')
+  await expectContent(host, 'ready')
   expect(read).toHaveBeenCalledOnce()
 })
 
@@ -106,7 +113,7 @@ it('reads configuration again if the endpoint recovers before the application lo
       </ErrorBoundary>,
     )
   })
-  expect(host.textContent).toBe('recovered')
+  await expectContent(host, 'recovered')
   expect(read).toHaveBeenCalledTimes(2)
 })
 

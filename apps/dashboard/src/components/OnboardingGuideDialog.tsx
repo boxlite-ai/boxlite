@@ -371,7 +371,16 @@ type CopyTarget = 'api-key' | 'install' | 'code' | 'creation' | 'execution' | 'p
 /** Keeps short examples at their natural height and bounds scrolling for examples over 35 lines. */
 function QuickstartCode({ code, language }: { code: string; language: string }) {
   return (
-    <Suspense fallback={<pre className="quickstart-code overflow-auto whitespace-pre p-4">{code}</pre>}>
+    <Suspense
+      fallback={
+        <pre
+          tabIndex={0}
+          className="quickstart-code overflow-auto whitespace-pre p-4 focus-visible:outline-offset-[-2px]"
+        >
+          {code}
+        </pre>
+      }
+    >
       <CodeBlock
         code={code}
         preserveWhitespace
