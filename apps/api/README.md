@@ -1811,6 +1811,8 @@ Filter on `properties.environment` to select the deployment for Cloud API operat
 
 Use `cloud.api.operation` for finished Cloud API requests. Select `properties['api.operation']` for the action, `properties['http.status_class']` for `2xx`, `4xx` or `5xx`, and `properties['client.source']` for attribution. For example, filter on `image.alias.create` and `2xx` to count successful alias requests across the supported clients. Each completed HTTP attempt counts separately, including client retries.
 
+`http.status_code` holds the exact code and `duration_ms` the time from admission to the finished response.
+
 | Product                        | Actions measured                                                                                                                                                            |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Boxes, executions, files       | Create, delete, start, stop, recover, request an attach ticket, start/signal/kill an execution, upload/download files                                                       |
@@ -1825,6 +1827,8 @@ Use `cloud.api.operation` for finished Cloud API requests. Select `properties['a
 For `volume.create`, group by `volume.storage_backend` to distinguish standard object storage (`standard`) from GCP Filestore (`performance`). The field reflects the requested class, including the default `standard` when omitted. Filter on `http.status_class=2xx` for successful requests. An unrecognized or null class leaves the field absent. Historical events without the field have an unknown class.
 
 Both v1 route spellings and the equivalent Console routes use the same action where available. The shared native SDK and CLI report `sdk`, the Dashboard reports `dashboard`, and verified in-process tool delegation reports `mcp`. Client source is descriptive; unmarked or unrecognized clients are `unattributed`.
+
+`client.family` tells unmarked REST clients apart. The API maps the user agent to `boxlite`, `python`, `node`, `go`, `curl`, `browser`, `other` or `none` and never adds the raw value to these events.
 
 The HTTP response must finish after the guards verify the actor's organization membership. The request admission time anchors the consent check for the member and the org creator. A full queue, disabled analytics or early disconnect drops the measurement. The listener does no network or database work that the handler must await.
 
@@ -1903,6 +1907,27 @@ For steps, select the fields above, group equal steps per minute, and request th
 to report truncation. Include requested/exception outcomes plus successes for `org.active`, `box.open`,
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
+
+### Account facts
+
+A blocked or lost browser request can leave a PostHog person without a name, and API-only users have no browser.
+So one delivered event per user every 24 hours also sets these person properties through `$set`:
+
+| Property | Value |
+| --- | --- |
+| `email`, `name`, `email_verified` | The BoxLite account's current values; an empty email or name is omitted |
+| `signed_up_at` | When the account was created |
+| `sign_in_method` | The connection part of the OIDC subject, such as `github` |
+| `organization_count`, `owns_organization` | Current memberships, and whether any has the owner role |
+
+The consent check runs first. A member who turned usage analytics off shares no facts, and a creator's refusal covers events tied to the organization.
+`user.login` belongs to no organization, so only the member's choice applies.
+
+Redis key `analytics:account-facts:<user id>` marks the window. If the database read or the delivery fails, the API deletes the key and a later event tries again. If Redis cannot claim the key, the event goes out without facts.
+
+A timeout can hide a delivery that PostHog accepted, so a second event can repeat the facts within the window.
+
+Nothing deletes the PostHog person when an account is deleted. Whoever handles the deletion must also find the user ID under **People** in PostHog and delete the person with their events and recordings.
 
 ### Console onboarding analytics
 

@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { OpenFeaturePostHogProvider } from './openfeature-posthog.provider'
 import { AnalyticsConsentService } from '../../analytics/services/analytics-consent.service'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from '../../analytics/services/analytics.service'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { readPostHogRequest } from '../../../test/posthog-request'
@@ -28,7 +29,11 @@ it('evaluates identified rollouts after refusal without ingesting an exposure ev
   const config: Record<string, string> = { 'posthog.apiKey': 'phc_test', 'posthog.host': host }
   const consent = Object.create(AnalyticsConsentService.prototype) as AnalyticsConsentService
   const check = jest.spyOn(consent, 'dispatch').mockResolvedValue(false)
-  const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+  const analytics = new AnalyticsService(
+    { get: (key: string) => config[key] } as TypedConfigService,
+    consent,
+    noAccountFacts,
+  )
   const provider = new OpenFeaturePostHogProvider({
     apiKey: 'phc_test',
     clientOptions: { host },

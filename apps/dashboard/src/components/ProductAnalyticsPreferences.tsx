@@ -228,7 +228,7 @@ export function ProductAnalyticsSettings() {
       <PreferenceSwitch
         id="product-analytics"
         label="Usage analytics"
-        description="On by default. Shares Console and feature usage with PostHog and Google Analytics to help improve BoxLite. Turning it off stops all analytics for your account and the organizations you created."
+        description="On by default. Shares your name, email, sign-in method, signup date, organization count and ownership with PostHog, and Console, API and feature usage with PostHog and Google Analytics. Turning it off stops all analytics for your account and the organizations you created."
         checked={usage}
         choice={choice}
         setting="usage"

@@ -2,6 +2,7 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { recordBusinessEvent } from '../../common/utils/business-event.util'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 import { ConsoleAnalyticsController } from '../console-analytics.controller'
 import { RoutePath } from '../../../../shared/console-routes'
@@ -682,7 +683,11 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
         'posthog.apiKey': 'phc_test',
         'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
       }
-      const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+      const analytics = new AnalyticsService(
+        { get: (key: string) => config[key] } as TypedConfigService,
+        consent,
+        noAccountFacts,
+      )
       const console = new ConsoleAnalyticsController(consent, analytics)
       try {
         const occurredAt = new Date().toISOString()
@@ -730,7 +735,11 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       'posthog.apiKey': 'phc_test',
       'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
     }
-    const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+    const analytics = new AnalyticsService(
+      { get: (key: string) => config[key] } as TypedConfigService,
+      consent,
+      noAccountFacts,
+    )
     try {
       const before = new Date()
       await delay(5)
@@ -861,7 +870,11 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       'posthog.apiKey': 'phc_test',
       'posthog.host': 'http://127.0.0.1:' + (receiver.address() as AddressInfo).port,
     }
-    const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+    const analytics = new AnalyticsService(
+      { get: (key: string) => config[key] } as TypedConfigService,
+      consent,
+      noAccountFacts,
+    )
     try {
       const record = () =>
         analytics.capture({ event: 'test', distinctId: 'member' }, { users: ['member'], organizations: [] })

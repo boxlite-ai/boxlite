@@ -39,7 +39,12 @@ let shareReports: boolean
 let signup: boolean
 let creatorOff: boolean
 const pause = () => new Promise<void>((r) => setTimeout(r, 5))
-const usageSwitch = () => getByRole(host, 'switch', { name: 'Usage analytics' })
+// The account details reach PostHog without a browser, so the switch that stops them has to name them.
+const usageSwitch = () =>
+  getByRole(host, 'switch', {
+    name: 'Usage analytics',
+    description: /name, email, sign-in method, signup date, organization count and ownership with PostHog/,
+  })
 const recordingSwitch = () => getByRole(host, 'switch', { name: 'Session recordings' })
 const reports = 'Error reports'
 const attribution = 'Signup attribution'

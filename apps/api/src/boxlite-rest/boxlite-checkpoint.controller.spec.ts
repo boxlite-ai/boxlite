@@ -358,7 +358,14 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
           distinctId: 'owner',
           timestamp: expect.any(Date),
           groups: { organization: organizationId },
-          properties: { 'api.operation': 'checkpoint.create', 'client.source': source, 'http.status_class': '2xx' },
+          properties: {
+            'api.operation': 'checkpoint.create',
+            'client.source': source,
+            'client.family': 'node',
+            'http.status_class': '2xx',
+            'http.status_code': 201,
+            duration_ms: expect.any(Number),
+          },
         },
         { users: ['owner'], organizations: [organizationId] },
       ],
@@ -390,7 +397,10 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     expect(events[0][0].properties).toEqual({
       'api.operation': 'checkpoint.restore',
       'client.source': 'unattributed',
+      'client.family': 'node',
       'http.status_class': '4xx',
+      'http.status_code': expect.any(Number),
+      duration_ms: expect.any(Number),
     })
   })
 

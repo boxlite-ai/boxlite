@@ -219,25 +219,32 @@ export class AnalyticsConsentService {
     return sharedRead(this.databaseReads, key, () => this.readDatabase(kind, id, key))
   }
 
-  private async readDatabase(kind: Subject, id: string, key?: string): Promise<string | null> {
+  /** Runs `read` in one of the few SQL slots analytics may hold, so requests keep the rest of the pool. */
+  async withSqlSlot<T>(read: () => Promise<T>): Promise<T> {
+    if (!this.maxSqlReads) throw new Error('The database pool leaves no connection for analytics')
     if (this.activeSqlReads < this.maxSqlReads) this.activeSqlReads++
     else await new Promise<void>((resolve) => this.sqlWaiters.push(resolve))
-    const expiresAt = Date.now() + ttlMs
-    let value: string
     try {
-      const sql =
-        kind === 'creator'
-          ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
-          : `SELECT CASE WHEN NOT allowed THEN 'off' WHEN NOT signup THEN 'usage' ELSE 'default' END AS value
-             FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
-      const [row]: { value: string | null }[] = await this.db.query(sql, [id])
-      value = row?.value ?? ''
+      return await read()
     } finally {
-      // Hand this slot to the next reader before doing any cache write or HTTP work.
       const next = this.sqlWaiters.shift()
       if (next) next()
       else this.activeSqlReads--
     }
+  }
+
+  private async readDatabase(kind: Subject, id: string, key?: string): Promise<string | null> {
+    const sql =
+      kind === 'creator'
+        ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
+        : `SELECT CASE WHEN NOT allowed THEN 'off' WHEN NOT signup THEN 'usage' ELSE 'default' END AS value
+           FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
+    // The slot is free again before any cache write or HTTP work.
+    const { value, expiresAt } = await this.withSqlSlot(async () => {
+      const expiresAt = Date.now() + ttlMs
+      const [row]: { value: string | null }[] = await this.db.query(sql, [id])
+      return { value: row?.value ?? '', expiresAt }
+    })
     // Cache misses and denials, too. Slow reads must not extend a stale decision's lifetime.
     if (Date.now() >= expiresAt) return null
     if (key) await this.redis.set(key, value, 'PXAT', expiresAt, 'NX')

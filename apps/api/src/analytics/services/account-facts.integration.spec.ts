@@ -1,0 +1,210 @@
+/* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { randomUUID } from 'node:crypto'
+import { ConfigService } from '@nestjs/config'
+import Redis from 'ioredis'
+import { DataSource } from 'typeorm'
+import { readPostHogRequest } from '../../../test/posthog-request'
+import { configuration } from '../../config/configuration'
+import { TypedConfigService } from '../../config/typed-config.service'
+import { ProductAnalyticsConsent1795420800000 } from '../../migrations/pre-deploy/1795420800000-product-analytics-consent-migration'
+import { AddSignupClaim1795996800000 } from '../../migrations/pre-deploy/1795996800000-add-signup-claim-migration'
+import { AddRecordingPreference1797800000000 } from '../../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
+import { RestrictLegacyGrants1797868800000 } from '../../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
+import { AccountFactsService, accountFactsKey } from './account-facts.service'
+import { AnalyticsConsentService } from './analytics-consent.service'
+import { AnalyticsService } from './analytics.service'
+
+const databaseSuite = process.env.DB_HOST ? describe : describe.skip
+const ana = 'github|ana'
+
+databaseSuite('Account facts on delivered analytics events', () => {
+  const schema = 'facts_' + randomUUID().replaceAll('-', '')
+  const org = randomUUID()
+  const options = {
+    type: 'postgres' as const,
+    host: process.env.DB_HOST,
+    port: Number(process.env.DB_PORT || 5432),
+    username: process.env.DB_USERNAME,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_DATABASE,
+  }
+  let observer: DataSource
+  let db: DataSource
+  let redis: Redis
+  let consent: AnalyticsConsentService
+  let server: Server
+  let analytics: AnalyticsService
+  let reply: (uuid: string) => { status: number; body: unknown }
+  let received: { event: string; uuid: string; distinct_id: string; properties: Record<string, unknown> }[]
+
+  const accepted = () => ({ status: 200, body: { results: {} } })
+  const facts = () => received.map(({ properties }) => properties.$set).filter(Boolean)
+  const send = async (
+    count = 1,
+    event: Partial<Parameters<AnalyticsService['capture']>[0]> = {},
+    organizations = [org],
+  ) => {
+    const before = received.length
+    for (let i = 0; i < count; i++) {
+      analytics.capture(
+        { event: 'box.open', distinctId: ana, uuid: randomUUID(), ...event },
+        { users: [ana], organizations },
+      )
+    }
+    await Promise.all(analytics['pending'])
+    return received.length - before
+  }
+
+  beforeAll(async () => {
+    observer = await new DataSource(options).initialize()
+    await observer.query(`CREATE SCHEMA "${schema}"`)
+    db = await new DataSource({ ...options, extra: { max: 3, options: '-c search_path=' + schema } }).initialize()
+    await db.query(`CREATE TABLE "user" (id varchar PRIMARY KEY, email varchar DEFAULT '', name varchar DEFAULT '',
+      "emailVerified" boolean DEFAULT false, "createdAt" timestamptz DEFAULT now())`)
+    await db.query('CREATE TABLE organization (id uuid PRIMARY KEY, "createdBy" varchar)')
+    await db.query(`CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar,
+      role varchar DEFAULT 'member', "isDefaultForUser" boolean DEFAULT false)`)
+    const runner = db.createQueryRunner()
+    try {
+      await new ProductAnalyticsConsent1795420800000().up(runner)
+      await new AddSignupClaim1795996800000().up(runner)
+      await new AddRecordingPreference1797800000000().up(runner)
+      await new RestrictLegacyGrants1797868800000().up(runner)
+    } finally {
+      await runner.release()
+    }
+    await db.query(`INSERT INTO "user" VALUES ($1, 'ana@example.test', 'Ana', true, '2026-01-02T03:04:05Z')`, [ana])
+    await db.query(`INSERT INTO "user" (id) VALUES ('creator')`)
+    await db.query(`INSERT INTO organization VALUES ($1, 'creator')`, [org])
+    await db.query(`INSERT INTO organization_user VALUES ($1, $2, 'member'), ($3, $2, 'owner')`, [
+      org,
+      ana,
+      randomUUID(),
+    ])
+    server = createServer(async (request, response) => {
+      const { batch } = await readPostHogRequest(request)
+      received.push(...batch)
+      const { status, body } = reply(batch[0].uuid)
+      response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    redis = new Redis({
+      host: process.env.REDIS_HOST ?? '127.0.0.1',
+      port: Number(process.env.REDIS_PORT ?? 6379),
+      keyPrefix: schema + ':',
+      maxRetriesPerRequest: 0,
+    })
+    await new Promise<void>((resolve) => redis.once('ready', () => resolve()))
+  })
+  beforeEach(async () => {
+    received = []
+    reply = accepted
+    await db.query('TRUNCATE product_analytics_consent')
+    const keys = await redis.keys(schema + ':*')
+    if (keys.length) await redis.del(keys.map((key) => key.slice(schema.length + 1)))
+    consent = new AnalyticsConsentService(db, redis, new TypedConfigService(new ConfigService(configuration)))
+    const config: Record<string, string> = {
+      'posthog.apiKey': 'phc_test',
+      'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    }
+    analytics = new AnalyticsService(
+      { get: (key: string) => config[key] } as TypedConfigService,
+      consent,
+      new AccountFactsService(db, redis, consent),
+    )
+  })
+  afterEach(async () => {
+    jest.restoreAllMocks()
+    await analytics.onApplicationShutdown()
+  })
+  afterAll(async () => {
+    redis?.disconnect()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await db?.destroy()
+    await observer.query(`DROP SCHEMA "${schema}" CASCADE`)
+    await observer.destroy()
+  })
+
+  it('names a person whose browser never reached PostHog, on exactly one of several concurrent events', async () => {
+    expect(await send(5)).toBe(5)
+    expect(facts()).toEqual([
+      {
+        email: 'ana@example.test',
+        name: 'Ana',
+        email_verified: true,
+        signed_up_at: '2026-01-02T03:04:05.000Z',
+        sign_in_method: 'github',
+        organization_count: 2,
+        owns_organization: true,
+      },
+    ])
+    await send()
+    expect(facts()).toHaveLength(1)
+    expect(await redis.ttl(accountFactsKey(ana))).toBeGreaterThan(86_000)
+  })
+
+  it.each([
+    ['an HTTP failure', () => ({ status: 503, body: {} })],
+    [
+      'an event dropped inside a 2xx response',
+      (uuid: string) => ({ status: 200, body: { results: { [uuid]: { result: 'drop', details: 'invalid' } } } }),
+    ],
+  ])('sends the facts again after %s', async (_name, failure) => {
+    reply = failure
+    await send()
+    expect(facts()).toHaveLength(1)
+    expect(await redis.exists(accountFactsKey(ana))).toBe(0)
+    reply = accepted
+    await send(2)
+    expect(facts()).toHaveLength(2)
+  })
+
+  it('sends the event without facts when their read fails, then retries', async () => {
+    const query = db.query.bind(db)
+    jest.spyOn(db, 'query').mockImplementation((sql: string, ...rest: unknown[]) => {
+      if (sql.includes('"emailVerified"')) throw new Error('read failed')
+      return query(sql, ...(rest as []))
+    })
+    expect(await send()).toBe(1)
+    expect(facts()).toHaveLength(0)
+    jest.restoreAllMocks()
+    await send()
+    expect(facts()).toHaveLength(1)
+  })
+
+  it('sends the event without facts when the Redis claim fails', async () => {
+    const set = redis.set.bind(redis) as (...args: unknown[]) => Promise<'OK'>
+    jest
+      .spyOn(redis, 'set')
+      .mockImplementation(((key: string, ...rest: unknown[]) =>
+        key === accountFactsKey(ana) ? Promise.reject(new Error('redis failed')) : set(key, ...rest)) as never)
+    expect(await send()).toBe(1)
+    expect(facts()).toHaveLength(0)
+  })
+
+  it.each([ana, 'creator'])('sends and claims nothing while %s has usage analytics off', async (user) => {
+    await consent.setPreference(user, 'usage', false)
+    expect(await send()).toBe(0)
+    expect(await redis.exists(accountFactsKey(ana))).toBe(0)
+  })
+
+  it('adds no facts to events that are not about a person', async () => {
+    await send(1, { distinctId: 'runner:1' })
+    await send(1, { options: { process_person_profile: false } })
+    expect(received).toHaveLength(2)
+    expect(facts()).toHaveLength(0)
+  })
+
+  it('leaves a login, which belongs to no organization, to the member choice alone', async () => {
+    const login = () => send(1, { event: 'user.login', groups: undefined }, [])
+    await consent.setPreference(ana, 'usage', false)
+    expect(await login()).toBe(0)
+    expect(await redis.exists(accountFactsKey(ana))).toBe(0)
+    await consent.setPreference(ana, 'usage', true)
+    await consent.setPreference('creator', 'usage', false)
+    expect(await login()).toBe(1)
+    expect(facts()).toHaveLength(1)
+  })
+})
