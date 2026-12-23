@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { Logger } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import { Redis } from 'ioredis'
 import { randomUUID } from 'node:crypto'
@@ -77,6 +78,7 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
       case 'POST /endpoint/ep_1/send-example':
         return reply({ id: 'msg_test', eventType: body.eventType }, 202)
       case 'GET /attempt/msg/msg_test':
+        if (failure) return reply({ detail: 'private upstream detail' }, failure)
         return reply({
           done: true,
           data:
@@ -229,6 +231,29 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
     await service.save(org, second)
     await expect(result()).rejects.toMatchObject({ status: 404 })
   })
+
+  it.each([401, 403, 404, 422, 429, 503])(
+    'rechecks only the original message after Svix returns HTTP %i',
+    async (code) => {
+      await service.save(org, first)
+      const test = await service.test(org)
+      const result = () => service.result(org.id, test.testId)
+      failure = code
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+      try {
+        await expect(result()).rejects.toMatchObject({ status: 503 })
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(`HTTP ${code}`))
+        expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|https:|whsec_/)
+      } finally {
+        warn.mockRestore()
+      }
+      failure = 0
+      attempt = MessageStatus.Success
+      await expect(result()).resolves.toEqual({ ...test, status: 'success', httpStatus: 204, durationMs: 15 })
+      expect(calls.some((c) => c.route.startsWith('GET /attempt/endpoint/'))).toBe(false)
+      expect(calls.filter((c) => c.route.endsWith('/send-example'))).toHaveLength(1)
+    },
+  )
 
   it('imports an existing simple endpoint without issuing writes and preserves its ID', async () => {
     endpoints = [{ id: 'ep_1', url: first }]

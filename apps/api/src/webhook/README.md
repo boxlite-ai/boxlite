@@ -117,6 +117,12 @@ Poll for `pending`, `success` or `failed` and inspect
 `httpStatus` and `durationMs` when available. BoxLite omits response bodies.
 Test IDs expire after five minutes and become invalid when the configuration changes.
 
+BoxLite queries Svix by message ID and checks the endpoint and destination.
+An empty result means the test is pending. If the lookup returns HTTP 503,
+retry the same GET with the original test ID. Sending another POST creates
+a new delivery. Operators can use the test ID to find the upstream status or
+error type in API logs without exposing callback URLs or response bodies.
+
 ### Get App Portal Access
 
 ```http
@@ -320,7 +326,7 @@ can produce `checkpoint_cancelled` before destruction begins.
 ### Testing
 
 Use a development organization and a receiver you control. Save the receiver
-in Settings and select **Send test**. Verify the signature on the raw request
+in Settings and select **Test**. Verify the signature on the raw request
 body with the signing secret. Confirm that the reported HTTP status matches
 the receiver's response.
 

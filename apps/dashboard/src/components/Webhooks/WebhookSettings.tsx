@@ -3,11 +3,15 @@
 import { BoxliteError } from '@/api/errors'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Trash2 } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
+import { Spinner } from '@/components/ui/spinner'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { useApi } from '@/hooks/useApi'
+import type { WebhookCallbackTest } from '@boxlite-ai/api-client'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { isAxiosError } from 'axios'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { useCopyToClipboard } from 'usehooks-ts'
 
@@ -18,35 +22,69 @@ function accessError(error: unknown) {
   }
 }
 
-function DeliveryResult({ organizationId, testId }: { organizationId: string; testId: string }) {
+const pollInterval = 1500
+const testTimeout = 30_000
+
+function useDeliveryStatus(organizationId: string, test?: WebhookCallbackTest) {
   const { webhooksApi } = useApi()
-  const [deadline] = useState(() => Date.now() + 30_000)
+  const client = useQueryClient()
+  const testId = test?.testId ?? ''
+  const [expiredTestId, setExpiredTestId] = useState<string>()
+  const expired = testId === expiredTestId
   const result = useQuery({
     queryKey: queryKeys.webhooks.test(organizationId, testId),
     queryFn: async ({ signal }) =>
-      (await webhooksApi.getWebhookCallbackTest(organizationId, testId, undefined, { signal })).data,
-    retry: false,
+      (await webhooksApi.getWebhookCallbackTest(organizationId, testId, undefined, { signal, timeout: testTimeout }))
+        .data,
+    enabled: !!test && !expired,
+    initialData: test,
     placeholderData: undefined,
-    refetchInterval: (query) =>
-      !query.state.error && query.state.data?.status === 'pending' && query.state.dataUpdatedAt < deadline
-        ? 1500
-        : false,
+    staleTime: Infinity,
+    retry: (failures, error) => {
+      if (expired || accessError(error)) return false
+      const status = error instanceof BoxliteError ? error.statusCode : undefined
+      return status === 503 || (failures < 3 && (!status || status === 408 || status >= 500))
+    },
+    retryDelay: pollInterval,
+    refetchInterval: ({ state }) =>
+      state.fetchStatus === 'idle' && !state.error && state.data?.status === 'pending' ? pollInterval : false,
+    refetchOnReconnect: false,
     refetchOnWindowFocus: false,
     gcTime: 0,
   })
-  if (result.isError) return <p role="alert">Could not confirm delivery. Send another test to try again.</p>
-  const data = result.data
-  if (data?.status === 'pending' && result.dataUpdatedAt >= deadline)
+  const pending = result.data?.status === 'pending' && !result.isError
+
+  useEffect(() => {
+    if (!testId || !pending || expired) return
+    const timer = setTimeout(() => {
+      setExpiredTestId(testId)
+      void client.cancelQueries({ queryKey: queryKeys.webhooks.test(organizationId, testId) })
+    }, testTimeout)
+    return () => clearTimeout(timer)
+  }, [client, organizationId, testId, pending, expired])
+
+  return {
+    checking: result.isFetching || (pending && !expired),
+    data: result.data,
+    error: result.error,
+    refetch: result.refetch,
+  }
+}
+
+function DeliveryResult({ data, error, refetch }: ReturnType<typeof useDeliveryStatus>) {
+  const access = accessError(error)
+  if (access) return <p role="alert">{access}</p>
+  if (error instanceof BoxliteError && error.statusCode === 404)
+    return <p role="alert">This test is no longer available.</p>
+  if (error || !data || data.status === 'pending')
     return (
-      <p role="status">
-        Still waiting for confirmation.{' '}
-        <Button variant="outline" size="sm" disabled={result.isFetching} onClick={() => void result.refetch()}>
+      <p role="alert" className="flex flex-wrap items-center gap-2">
+        {error ? 'Failed to check delivery status.' : 'Delivery confirmation timed out.'}
+        <Button type="button" variant="outline" size="sm" onClick={() => void refetch()}>
           Check again
         </Button>
       </p>
     )
-  if (!data || data.status === 'pending')
-    return <p role="status">{data ? 'Delivery confirmation pending.' : 'Sending test…'}</p>
   return (
     <p role="status" className={data.status === 'success' ? 'text-success-foreground' : 'text-destructive'}>
       {data.status === 'success' ? 'Test delivered' : 'Test delivery failed'}
@@ -61,7 +99,7 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
   const client = useQueryClient()
   const queryKey = queryKeys.webhooks.callback(organizationId)
   const [draft, setDraft] = useState<string>()
-  const [test, setTest] = useState<{ revision?: number; id: string }>()
+  const [test, setTest] = useState<{ revision?: number; result: WebhookCallbackTest }>()
   const [revealed, setRevealed] = useState<{ revision?: number; key: string }>()
   const [confirmRemove, setConfirmRemove] = useState(false)
   const [busy, setBusy] = useState('')
@@ -79,12 +117,14 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
   const data = query.data
   const revision = data?.revision
   const secret = revealed?.revision === revision ? revealed?.key : undefined
-  const testId = test?.revision === revision ? test?.id : undefined
   const url = draft ?? data?.url ?? ''
   const dirty = url.trim() !== (data?.url ?? '')
   const active = data?.status === 'active'
   const pending = data?.status === 'pending'
   const disabled = Boolean(busy) || pending
+  const delivery = active && !dirty && test?.revision === revision ? test?.result : undefined
+  const result = useDeliveryStatus(organizationId, delivery)
+  const testing = busy === 'test' || result.checking
   const access = denied || accessError(query.error)
   if (access)
     return (
@@ -103,7 +143,8 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
       }
       setTest(undefined)
       if (action === 'test') {
-        setTest({ revision, id: (await webhooksApi.testWebhookCallback(organizationId)).data.testId })
+        const response = await webhooksApi.testWebhookCallback(organizationId, undefined, { timeout: testTimeout })
+        setTest({ revision, result: response.data })
         return
       }
       setRevealed(undefined)
@@ -126,6 +167,11 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
       else if (e instanceof BoxliteError && e.statusCode === 409) {
         setError('The callback changed or is busy. Check the saved address and try again.')
         void query.refetch()
+      } else if (action === 'test') {
+        const cause = e instanceof BoxliteError ? e.cause : e
+        setError(
+          isAxiosError(cause) && cause.code === 'ECONNABORTED' ? 'Test request timed out.' : 'Failed to send test.',
+        )
       } else setError('Could not complete the webhook request. Please try again.')
     } finally {
       setBusy('')
@@ -206,22 +252,52 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
             )}
             <div className="flex flex-wrap items-center gap-2">
               {active && (
-                <Button type="button" variant="outline" disabled={disabled || dirty} onClick={() => void run('test')}>
-                  {busy === 'test' ? 'Sending…' : 'Send test'}
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={disabled || dirty || testing}
+                    aria-busy={testing}
+                    onClick={() => void run('test')}
+                  >
+                    Test
+                  </Button>
+                  {testing && <Spinner aria-label="Testing callback" />}
+                </div>
               )}
-              <Button
-                className="ml-auto"
-                type="submit"
-                disabled={disabled || !url.trim() || (!dirty && data.status !== 'failed')}
-              >
-                {busy === 'save' ? 'Saving…' : data.status === 'unconfigured' ? 'Save' : 'Save changes'}
-              </Button>
+              <div className="ml-auto flex items-center gap-2">
+                {data.status !== 'unconfigured' && (
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="icon"
+                    aria-label="Remove callback"
+                    title="Remove callback"
+                    aria-expanded={confirmRemove}
+                    disabled={disabled || dirty}
+                    onClick={() => setConfirmRemove(!confirmRemove)}
+                  >
+                    <Trash2 aria-hidden="true" />
+                  </Button>
+                )}
+                <Button type="submit" disabled={disabled || !url.trim() || (!dirty && data.status !== 'failed')}>
+                  {busy === 'save' ? 'Saving…' : 'Save'}
+                </Button>
+              </div>
             </div>
           </form>
-          {testId && !dirty && active && (
-            <DeliveryResult key={testId} organizationId={organizationId} testId={testId} />
+          {confirmRemove && data.status !== 'unconfigured' && (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <span>Stop delivery and remove this callback?</span>
+              <Button size="sm" variant="destructive" disabled={disabled} onClick={() => void run('remove')}>
+                Confirm removal
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setConfirmRemove(false)}>
+                Cancel
+              </Button>
+            </div>
           )}
+          {delivery && !testing && <DeliveryResult {...result} />}
           {active && !dirty && (
             <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
               <span className="mr-auto text-em">Signing secret</span>
@@ -248,31 +324,6 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
               >
                 {secret ? 'Hide' : 'Show'}
               </Button>
-            </div>
-          )}
-          {data.status !== 'unconfigured' && (
-            <div className="flex flex-wrap items-center gap-2">
-              {confirmRemove ? (
-                <>
-                  <span>Stop delivery and remove this callback?</span>
-                  <Button size="sm" variant="destructive" disabled={disabled} onClick={() => void run('remove')}>
-                    Confirm removal
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => setConfirmRemove(false)}>
-                    Cancel
-                  </Button>
-                </>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="text-destructive"
-                  disabled={disabled || dirty}
-                  onClick={() => setConfirmRemove(true)}
-                >
-                  Remove callback
-                </Button>
-              )}
             </div>
           )}
         </>

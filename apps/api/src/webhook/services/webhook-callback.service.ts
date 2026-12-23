@@ -326,7 +326,10 @@ export class WebhookCallbackService {
     if (!messageId) throw new NotFoundException()
     const { data } = await client.messageAttempt
       .listByMsg(id, messageId, { endpointId: row.svixEndpointId, withContent: false, expandedStatuses: true })
-      .catch(() => {
+      .catch((error: unknown) => {
+        const reason =
+          error instanceof ApiException ? `HTTP ${error.code}` : error instanceof Error ? error.name : 'unknown'
+        this.logger.warn(`Svix message lookup failed for webhook test ${testId} (${reason})`)
         throw unavailable()
       })
     const attempt = data.find((a) => a.endpointId === row.svixEndpointId && a.msgId === messageId)

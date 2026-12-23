@@ -427,13 +427,21 @@ and reload the Dashboard.
 
 Under **Organization → Settings → Webhook**, enter a public HTTPS callback URL
 and select **Save**. This single address receives Box and Volume events for the
-organization. To replace it, edit the URL and select **Save changes**. While
+organization. To replace it, edit the URL and select **Save**. While
 sync is pending, the last confirmed address may still receive deliveries.
 
 Once the callback is active, choose **Show** to obtain the signing secret for
-your receiver. Store it securely. Select **Send test** to check a signed delivery.
-The result shows the HTTP response status and duration when available.
-To stop deliveries, choose **Remove callback** and confirm the removal.
+your receiver. Store it securely. Select **Test** to send a signed delivery.
+A spinner beside **Test** stays visible while the Dashboard sends the test,
+waits 1.5 seconds for the first check and retries pending results or HTTP 503.
+The button stays disabled during this time to prevent duplicate deliveries.
+Success and failure results include the HTTP status and duration when available.
+If confirmation times out after 30 seconds, delivery may still have succeeded.
+Select **Check again** to look up the same test without sending another callback.
+Results are available for five minutes or until you change the callback.
+
+To stop deliveries, select the red trash icon beside **Save**, then
+choose **Confirm removal**. **Cancel** keeps the callback active.
 
 If existing subscriptions require review, contact support before editing them.
 See the [callback API](../api/src/webhook/README.md#organization-callback) for
