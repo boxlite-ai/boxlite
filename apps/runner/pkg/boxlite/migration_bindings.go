@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 )
 
@@ -95,6 +97,28 @@ func (v migrationBind) matchesVolume(want volumeMount) bool {
 		(v.SubPath != nil) == (want.subPath != "") && (v.SubPath == nil || *v.SubPath == want.subPath)
 }
 
+// The API may refresh a Filestore server address for this instance at start.
+// All disk-visible bindings must still match the import and the native Box.
+func (c *Client) prepareMigratedVolumes(ctx context.Context, req *checkpoint.RestoreRequest, metadata map[string]string) error {
+	want, err := c.migrationVolumes(req.Bindings)
+	if err != nil {
+		return err
+	}
+	current := *req.Bindings
+	current.Volumes = nil
+	if json.Unmarshal([]byte(metadata["volumes"]), &current.Volumes) != nil {
+		return checkpoint.ErrMigrationMounts
+	}
+	got, err := c.migrationVolumes(&current)
+	if err != nil || !slices.Equal(got, want) {
+		return checkpoint.ErrMigrationMounts
+	}
+	backend := nativeCheckpointRecovery{client: c, target: req.Target, migration: true, bindings: &current,
+		requiresAgents: req.Archive.RequiresAgents, restartPin: req.Archive.PinnedImage, restoreKey: req.RestoreKey()}
+	_, err = backend.Lookup(ctx, req.Target, "")
+	return err
+}
+
 func (c *Client) CheckMigrationTarget(ctx context.Context, agents bool, pin string, bindings *checkpoint.MigrationBindings) error {
 	if agents {
 		if err := c.CheckMigrationAgents(); err != nil {
@@ -124,4 +148,47 @@ func (c *Client) CheckMigrationTarget(ctx context.Context, agents bool, pin stri
 		return err
 	}
 	return c.preflightRecoveryVolumes(ctx, slices.Clone(bindings.Volumes))
+}
+
+func (n nativeCheckpointRecovery) migrationOptions(ctx context.Context, artifact checkpoint.Artifact) ([]sdk.BoxOption, error) {
+	var pin string
+	if artifact.RequiresImage {
+		pin = artifact.PinnedImage
+	}
+	if err := n.client.CheckMigrationTarget(ctx, artifact.RequiresAgents, pin, n.bindings); err != nil {
+		return nil, err
+	}
+	volumes, err := n.client.migrationVolumes(n.bindings)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	if n.bindings != nil {
+		names = n.bindings.SecretNames
+	}
+	if err := validateMigrationSecrets(n.secrets, names); err != nil {
+		return nil, err
+	}
+	var options []sdk.BoxOption
+	for _, vol := range volumes {
+		options = append(options, bindMountOption(vol))
+	}
+	for _, secret := range secretSpecs(n.secrets) {
+		options = append(options, sdk.WithSecret(secret))
+	}
+	return options, nil
+}
+
+func validateMigrationSecrets(secrets []dto.SecretDTO, names []string) error {
+	if len(names) != len(secrets) {
+		return fmt.Errorf("missing migration secrets")
+	}
+	seen := map[string]bool{}
+	for i, s := range secrets {
+		if s.Name != names[i] || seen[s.Name] || s.Value == "" || s.Name == "" {
+			return fmt.Errorf("migration secret binding mismatch")
+		}
+		seen[s.Name] = true
+	}
+	return validateRecreatableSecrets(secrets)
 }
