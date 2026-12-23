@@ -1392,7 +1392,9 @@ impl RuntimeImpl {
     ///
     /// # Returns
     /// Ok(()) if all boxes stopped successfully, Err if any box failed to stop.
-    pub async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()> {
+    pub async fn shutdown(self: &Arc<Self>, timeout: Option<i32>) -> BoxliteResult<()> {
+        use std::collections::HashSet;
+
         let timeout_duration = timeout_to_duration(timeout);
         let deadline = timeout_duration.map(|d| tokio::time::Instant::now() + d);
 
@@ -1413,9 +1415,11 @@ impl RuntimeImpl {
         // Cancel the shutdown token - marks shutdown and signals all in-flight operations
         self.shutdown_token.cancel();
         self.watchers.reap_pending_exits();
+        // Drop must retry if any await below is cancelled or incomplete.
+        self.sync_cleanup_pending.store(true, Ordering::Release);
 
         // Collect all active non-detached boxes
-        let active_boxes: Vec<SharedBoxImpl> = {
+        let mut active_boxes: Vec<SharedBoxImpl> = {
             let sync = self.sync_state.read().unwrap();
             sync.active_boxes_by_id
                 .values()
@@ -1423,8 +1427,51 @@ impl RuntimeImpl {
                 .filter(|box_impl| !box_impl.config.options.detach)
                 .collect()
         };
+        let mut seen_ids: HashSet<BoxID> = active_boxes.iter().map(|bx| bx.id().clone()).collect();
 
+        // Also sweep non-detached Paused boxes persisted in the DB even when
+        // no strong LiteBox handle remains in memory.
         let mut errors = Vec::new();
+        let mut db_paused_sweep_failed = false;
+        let mut has_db_only_running = false;
+        // When the DB is unavailable or times out, keep sync_cleanup_pending set
+        // instead of failing shutdown() so in-memory active boxes and watchers
+        // still drain (matches watcher_shutdown_reaps_child_after_failed_state_read).
+        let box_manager = self.box_manager.clone();
+        let sweep_task = tokio::task::spawn_blocking(move || box_manager.all_boxes(true));
+        let sweep_result = if let Some(dl) = deadline {
+            tokio::time::timeout_at(dl, sweep_task).await
+        } else {
+            Ok(sweep_task.await)
+        };
+        match sweep_result {
+            Ok(Ok(Ok(db_boxes))) => {
+                for (config, state) in db_boxes {
+                    if config.options.detach {
+                        continue;
+                    }
+                    if state.status == BoxStatus::Paused && seen_ids.insert(config.id.clone()) {
+                        let (bx, _) = self.get_or_create_box_impl(config, state);
+                        active_boxes.push(bx);
+                    } else if state.status == BoxStatus::Running && !seen_ids.contains(&config.id) {
+                        has_db_only_running = true;
+                    }
+                }
+            }
+            Ok(Ok(Err(error))) => {
+                db_paused_sweep_failed = true;
+                tracing::warn!(%error, "Failed to query DB for paused boxes during shutdown");
+            }
+            Ok(Err(error)) => {
+                db_paused_sweep_failed = true;
+                tracing::warn!(%error, "Failed to join DB paused-box sweep during shutdown");
+            }
+            Err(_) => {
+                db_paused_sweep_failed = true;
+                tracing::warn!("DB paused-box sweep timed out during shutdown");
+            }
+        }
+
         if active_boxes.is_empty() {
             // Live LiteBox handles may already have dropped (for example when a
             // CLI subcommand returns before the exit barrier runs), leaving
@@ -1478,12 +1525,13 @@ impl RuntimeImpl {
         }
 
         if errors.is_empty() {
-            if !active_boxes.is_empty() {
+            if !db_paused_sweep_failed && !active_boxes.is_empty() && !has_db_only_running {
                 self.sync_cleanup_pending.store(false, Ordering::Release);
             }
             tracing::info!("Runtime shutdown complete");
             Ok(())
         } else {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
             Err(BoxliteError::Internal(format!(
                 "Shutdown completed with errors: {}",
                 errors.join(", ")
@@ -1570,7 +1618,95 @@ impl RuntimeImpl {
                     continue;
                 }
             };
-            if state.status != BoxStatus::Running {
+            if state.status != BoxStatus::Running && state.status != BoxStatus::Paused {
+                continue;
+            }
+            if state.status == BoxStatus::Paused {
+                let box_layout = self
+                    .layout
+                    .box_layout(config.id.as_str(), false)
+                    .expect("box_layout is infallible");
+                let pid_path = box_layout.pid_file_path();
+                let checkpoint_dir = box_layout.checkpoint_dir();
+                let has_checkpoint = checkpoint_dir.try_exists().unwrap_or(true);
+                let pid_reader = crate::util::PidFileReader::at(&pid_path);
+                let stop_result = match pid_reader.inspect_for_pid(state.pid) {
+                    crate::util::PausedShimState::UnverifiedLive => {
+                        self.sync_cleanup_pending.store(true, Ordering::Release);
+                        tracing::error!(
+                            box_id = %config.id,
+                            pid = ?state.pid,
+                            "Sync shutdown deferred: refusing to signal unverified paused shim PID"
+                        );
+                        continue;
+                    }
+                    crate::util::PausedShimState::Live(shim) => {
+                        let process = shim.identity();
+                        let vm = crate::vmm::VmHandle::from_pid(crate::vmm::VmIdentity {
+                            box_id: config.id.clone(),
+                            layout: box_layout.clone(),
+                            engine: config.engine_kind,
+                            process,
+                        });
+                        vm.stop_with_timeout(std::time::Duration::from_secs(5))
+                            .and_then(|()| match pid_reader.inspect_for_pid(state.pid) {
+                                crate::util::PausedShimState::Exited => Ok(()),
+                                crate::util::PausedShimState::Live(_)
+                                | crate::util::PausedShimState::UnverifiedLive => {
+                                    Err(BoxliteError::InvalidState(format!(
+                                        "Box {} paused shim remained alive after sync shutdown",
+                                        config.id
+                                    )))
+                                }
+                            })
+                            .and_then(|()| {
+                                if config.options.advanced.security.jailer_enabled {
+                                    crate::jailer::reap_box_and_verify_empty_sync_if_available(
+                                        &config.id,
+                                        std::time::Duration::from_secs(5),
+                                    )
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                    }
+                    crate::util::PausedShimState::Exited => {
+                        if config.options.advanced.security.jailer_enabled {
+                            crate::jailer::reap_box_and_verify_empty_sync_if_available(
+                                &config.id,
+                                std::time::Duration::from_secs(5),
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    }
+                };
+                if let Err(error) = stop_result {
+                    self.sync_cleanup_pending.store(true, Ordering::Release);
+                    tracing::warn!(
+                        %error,
+                        box_id = %config.id,
+                        "Sync shutdown deferred: failed to clean up paused box"
+                    );
+                    continue;
+                }
+                state.set_status(BoxStatus::Stopped);
+                state.set_pid(None);
+                state.started_at = None;
+                state.pending_memory_restore = false;
+                if let Err(error) = self.box_manager.save_box(&config.id, &state) {
+                    self.sync_cleanup_pending.store(true, Ordering::Release);
+                    tracing::warn!(
+                        %error,
+                        box_id = %config.id,
+                        "Sync shutdown deferred: failed to persist Stopped state for paused box"
+                    );
+                    continue;
+                }
+                let _ = std::fs::remove_file(&pid_path);
+                if has_checkpoint {
+                    clear_aborted_checkpoint(&config.id, &checkpoint_dir);
+                }
                 continue;
             }
             let Some(run) = BoxRun::from_state(&state) else {
@@ -2716,7 +2852,27 @@ impl RuntimeImpl {
     fn recover_single_box(
         self: &Arc<Self>,
         config: BoxConfig,
+        state: BoxState,
+    ) -> BoxliteResult<Option<(SharedBoxImpl, crate::util::PidRecord)>> {
+        self.recover_single_box_with_cgroup_hooks(
+            config,
+            state,
+            crate::jailer::verify_jailed_cgroup_empty_if_available,
+            |id| {
+                crate::jailer::reap_box_and_verify_empty_sync_if_available(
+                    id,
+                    std::time::Duration::from_secs(5),
+                )
+            },
+        )
+    }
+
+    fn recover_single_box_with_cgroup_hooks(
+        self: &Arc<Self>,
+        config: BoxConfig,
         mut state: BoxState,
+        cgroup_check: impl Fn(&BoxID) -> BoxliteResult<()>,
+        cgroup_reap: impl Fn(&BoxID) -> BoxliteResult<()>,
     ) -> BoxliteResult<Option<(SharedBoxImpl, crate::util::PidRecord)>> {
         use crate::util::{PausedShimState, PidFileReader};
 
@@ -2797,28 +2953,71 @@ impl RuntimeImpl {
                 if state.status == BoxStatus::Paused
                     || (has_checkpoint && state.status != BoxStatus::Running)
                 {
-                    // Delivery crossed the DB latch boundary without committing
-                    // Running (preserve checkpoint/), or a Paused fence was
-                    // persisted without a checkpoint/ directory. Keep it fenced
-                    // as Paused without adopting it or registering a Running watcher.
-                    state.set_status(BoxStatus::Paused);
-                    state.set_pid(Some(record.pid));
-                    state.started_at = None;
-                    state.pending_memory_restore = false;
-                    if state.status != original_status
-                        || state.pid != original_pid
-                        || state.started_at != original_started_at
-                        || state.lock_id != original_lock_id
-                        || state.pending_memory_restore != original_pending_memory_restore
-                    {
-                        self.box_manager.save_box(&box_id, &state)?;
+                    let vm = crate::vmm::VmHandle::from_pid(crate::vmm::VmIdentity {
+                        box_id: box_id.clone(),
+                        layout: box_layout.clone(),
+                        engine: config.engine_kind,
+                        process: record,
+                    });
+                    let cleanup = vm
+                        .stop_with_timeout(std::time::Duration::from_secs(5))
+                        .and_then(|()| match pid_reader.inspect_for_pid(Some(record.pid)) {
+                            PausedShimState::Exited => Ok(()),
+                            PausedShimState::Live(_) | PausedShimState::UnverifiedLive => {
+                                Err(BoxliteError::InvalidState(format!(
+                                    "Box {box_id} shim {} remained alive after recovery stop",
+                                    record.pid
+                                )))
+                            }
+                        })
+                        .and_then(|()| {
+                            if config.options.advanced.security.jailer_enabled {
+                                cgroup_reap(&box_id)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    match cleanup {
+                        Ok(()) => {
+                            state.set_status(BoxStatus::Stopped);
+                            state.set_pid(None);
+                            state.started_at = None;
+                            state.pending_memory_restore = false;
+                            self.box_manager.save_box(&box_id, &state)?;
+                            let _ = std::fs::remove_file(&pid_path);
+                            if has_checkpoint {
+                                clear_aborted_checkpoint(&box_id, &checkpoint_dir);
+                            }
+                            tracing::info!(
+                                box_id = %box_id,
+                                pid = record.pid,
+                                has_checkpoint,
+                                "Stopped live uncommitted checkpoint or paused shim and marked Stopped during recovery"
+                            );
+                        }
+                        Err(error) => {
+                            state.set_status(BoxStatus::Paused);
+                            state.set_pid(Some(record.pid));
+                            state.started_at = None;
+                            state.pending_memory_restore = false;
+                            if state.status != original_status
+                                || state.pid != original_pid
+                                || state.started_at != original_started_at
+                                || state.lock_id != original_lock_id
+                                || state.pending_memory_restore != original_pending_memory_restore
+                            {
+                                self.box_manager.save_box(&box_id, &state)?;
+                            }
+                            tracing::warn!(
+                                box_id = %box_id,
+                                pid = record.pid,
+                                has_checkpoint,
+                                %error,
+                                "Failed to clean up live uncommitted checkpoint or paused shim during recovery; \
+                                 fencing as Paused without retiring checkpoint"
+                            );
+                        }
                     }
-                    tracing::warn!(
-                        box_id = %box_id,
-                        pid = record.pid,
-                        has_checkpoint,
-                        "Fenced live uncommitted checkpoint or paused shim as Paused"
-                    );
                     return Ok(None);
                 }
 
@@ -2830,6 +3029,67 @@ impl RuntimeImpl {
                 tracing::info!(box_id = %box_id, pid = record.pid, "Recovered running box from PID file");
             }
             None => {
+                if strict_unverified && config.options.advanced.security.jailer_enabled {
+                    match cgroup_check(&box_id) {
+                        Ok(()) => {}
+                        Err(BoxliteError::InvalidState(reason)) => {
+                            match cgroup_reap(&box_id) {
+                                Ok(()) => {
+                                    state.set_status(BoxStatus::Stopped);
+                                    state.set_pid(None);
+                                    state.started_at = None;
+                                    state.pending_memory_restore = false;
+                                    self.box_manager.save_box(&box_id, &state)?;
+                                    let _ = std::fs::remove_file(&pid_path);
+                                    if has_checkpoint {
+                                        clear_aborted_checkpoint(&box_id, &checkpoint_dir);
+                                    }
+                                    tracing::info!(
+                                        box_id = %box_id,
+                                        reason = %reason,
+                                        has_checkpoint,
+                                        "Reaped live jailed box cgroup after shim exit and marked Stopped during recovery"
+                                    );
+                                }
+                                Err(reap_error) => {
+                                    state.set_status(BoxStatus::Paused);
+                                    state.set_pid(None);
+                                    state.started_at = None;
+                                    state.pending_memory_restore = false;
+                                    if state.status != original_status
+                                        || state.pid != original_pid
+                                        || state.started_at != original_started_at
+                                        || state.lock_id != original_lock_id
+                                        || state.pending_memory_restore
+                                            != original_pending_memory_restore
+                                    {
+                                        self.box_manager.save_box(&box_id, &state)?;
+                                    }
+                                    tracing::warn!(
+                                        box_id = %box_id,
+                                        reason = %reason,
+                                        error = %reap_error,
+                                        "Failed to reap live jailed box cgroup after shim exit; \
+                                         fencing as Paused without retiring checkpoint"
+                                    );
+                                }
+                            }
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            if state.lock_id != original_lock_id {
+                                self.box_manager.save_box(&box_id, &state)?;
+                            }
+                            tracing::error!(
+                                box_id = %box_id,
+                                error = %error,
+                                "Failed to verify jailed box cgroup during recovery; \
+                                 refusing to mutate state or delete checkpoint"
+                            );
+                            return Ok(None);
+                        }
+                    }
+                }
                 let restore_not_spawned = state.pending_memory_restore
                     && matches!(state.status, BoxStatus::Configured | BoxStatus::Failed);
 

@@ -80,7 +80,6 @@ impl BoxImpl {
         .await
         .map_err(|error| BoxliteError::Database(format!("outbound preflight failed: {error}")))??;
         if self.shutdown_token.is_cancelled()
-            || current.status != BoxStatus::Running
             || BoxRun::from_state(&current)
                 .is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run))
         {
@@ -88,8 +87,13 @@ impl BoxImpl {
                 "outbound policy updates require a running box".into(),
             ));
         }
-        self.refresh_cached_state(&current)?;
-        let backend = self.outbound_backend(&current)?;
+        let effective = self.refresh_cached_state(&current)?;
+        if effective.status != BoxStatus::Running {
+            return Err(BoxliteError::InvalidState(
+                "outbound policy updates require a running box".into(),
+            ));
+        }
+        let backend = self.outbound_backend(&effective)?;
         let previous = match backend.outbound().await {
             Ok(value) => Some(value),
             Err(BoxliteError::Network(message)) if message == crate::net::NIC_UNCERTAIN => None,

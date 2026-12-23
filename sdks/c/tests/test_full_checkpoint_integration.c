@@ -31,7 +31,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CKPT_IMAGE "alpine:latest"
+#define CKPT_IMAGE "alpine:3.19"
 #define CKPT_DISK_SENTINEL_PATH "/var/tmp/ckpt_disk_sentinel"
 #define CKPT_RAM_MOUNT_PATH "/dev/shm"
 #define CKPT_RAM_SENTINEL_PATH "/dev/shm/ckpt_ram_sentinel"

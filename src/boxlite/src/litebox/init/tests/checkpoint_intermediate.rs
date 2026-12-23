@@ -84,9 +84,14 @@ async fn checkpoint_reopen_live_delivery_before_running_commit() {
     let bx = fixture(&runtime, true).await;
     let id = bx.id().clone();
     let dir = bx.layout.checkpoint_dir();
+    let pid_file = bx.layout.pid_file_path();
     let (mut child, _vm) = deliver(&bx);
-    let expected_pid = child.id();
+    let child_pid = child.id();
     drop((bx, runtime));
+    assert!(
+        matches!(child.try_wait(), Ok(None)),
+        "Drop/shutdown_sync_inner must leave Configured uncommitted checkpoint shim for reopen recovery"
+    );
 
     let reopened = open(home.path());
     assert_eq!(
@@ -94,15 +99,21 @@ async fn checkpoint_reopen_live_delivery_before_running_commit() {
         BoxStatus::Stopped
     );
     let state = reopened.box_manager.update_box(&id).unwrap();
+    assert_eq!(state.status, BoxStatus::Stopped);
+    assert_eq!(state.pid, None);
     assert!(!state.pending_memory_restore);
-    assert_eq!(state.pid, Some(expected_pid));
-    assert!(state.status.is_active());
-    assert!(dir.join(STATE_FILENAME).is_file());
-    assert!(dir.join(MEMORY_FILENAME).is_file());
-    assert!(dir.join(GUEST_ROOTFS_FILENAME).is_file());
-
-    let _ = child.kill();
-    let _ = child.wait();
+    assert!(!dir.exists());
+    assert!(!pid_file.exists());
+    assert!(
+        !crate::util::is_process_alive(child_pid),
+        "reopen recovery must stop live uncommitted checkpoint shim"
+    );
+    let wait = child.try_wait();
+    assert!(
+        matches!(&wait, Ok(Some(_)))
+            || matches!(&wait, Err(e) if e.raw_os_error() == Some(libc::ECHILD)),
+        "live uncommitted checkpoint shim must already be exited or reaped without test kill(): {wait:?}"
+    );
 }
 
 #[tokio::test]

@@ -178,6 +178,7 @@ pub(crate) async fn reap_box_and_verify_empty(
 
 /// See the Linux variant. Jailed checkpoint restore is unsupported here.
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub(crate) async fn reap_box_and_verify_empty(
     _box_id: &crate::runtime::id::BoxID,
     _timeout: std::time::Duration,
@@ -185,6 +186,147 @@ pub(crate) async fn reap_box_and_verify_empty(
     Err(boxlite_shared::errors::BoxliteError::Unsupported(
         JAILED_RESTORE_UNSUPPORTED.into(),
     ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn reap_box_and_verify_empty_dispatch<F, Fut, R>(
+    cgroup_v2_available: bool,
+    box_id: &crate::runtime::id::BoxID,
+    verify_empty: F,
+    reap_only: R,
+) -> BoxliteResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = BoxliteResult<()>>,
+    R: FnOnce(),
+{
+    if cgroup_v2_available {
+        verify_empty().await
+    } else {
+        tracing::warn!(
+            box_id = %box_id,
+            "cgroup v2 is unavailable; falling back to best-effort reap during stop"
+        );
+        reap_only();
+        Ok(())
+    }
+}
+
+/// Reap a box's sandbox process tree and verify `cgroup.procs` drains empty
+/// when Linux cgroup v2 is available; otherwise fall back to best-effort reap
+/// so stopping a paused jailed box does not deadlock on `Unsupported`.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reap_box_and_verify_empty_if_available(
+    box_id: &crate::runtime::id::BoxID,
+    timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box_and_verify_empty_dispatch(
+        cgroup::is_cgroup_v2_available(),
+        box_id,
+        || reap_box_and_verify_empty(box_id, timeout),
+        || {
+            reap_box(box_id);
+        },
+    )
+    .await
+}
+
+/// See the Linux variant. No Linux cgroup v2 exists here, so fall back to best-effort reap.
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn reap_box_and_verify_empty_if_available(
+    box_id: &crate::runtime::id::BoxID,
+    _timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box(box_id);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn reap_box_and_verify_empty_sync_dispatch<F, R>(
+    cgroup_v2_available: bool,
+    box_id: &crate::runtime::id::BoxID,
+    verify_empty: F,
+    reap_only: R,
+) -> BoxliteResult<()>
+where
+    F: FnOnce() -> BoxliteResult<()>,
+    R: FnOnce(),
+{
+    if cgroup_v2_available {
+        verify_empty()
+    } else {
+        tracing::warn!(
+            box_id = %box_id,
+            "cgroup v2 is unavailable; falling back to best-effort reap during sync cleanup"
+        );
+        reap_only();
+        Ok(())
+    }
+}
+
+/// Synchronously reap a box's sandbox process tree and verify `cgroup.procs`
+/// drains empty within `timeout` when Linux cgroup v2 is available; otherwise
+/// fall back to best-effort reap.
+#[cfg(target_os = "linux")]
+pub(crate) fn reap_box_and_verify_empty_sync_if_available(
+    box_id: &crate::runtime::id::BoxID,
+    timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box_and_verify_empty_sync_dispatch(
+        cgroup::is_cgroup_v2_available(),
+        box_id,
+        || {
+            reap_box(box_id);
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match cgroup::verify_box_cgroup_empty(box_id) {
+                    Ok(()) => return Ok(()),
+                    Err(err @ boxlite_shared::errors::BoxliteError::InvalidState(_)) => {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err(err);
+                        }
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        },
+        || {
+            reap_box(box_id);
+        },
+    )
+}
+
+/// See the Linux variant. No Linux cgroup v2 exists here, so fall back to best-effort reap.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn reap_box_and_verify_empty_sync_if_available(
+    box_id: &crate::runtime::id::BoxID,
+    _timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box(box_id);
+    Ok(())
+}
+
+/// Verify a jailed box's cgroup has no live processes when Linux cgroup v2 is
+/// available. Returns `Ok(())` on non-Linux hosts or when cgroup v2 is absent.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_jailed_cgroup_empty_if_available(
+    box_id: &crate::runtime::id::BoxID,
+) -> BoxliteResult<()> {
+    if !cgroup::is_cgroup_v2_available() {
+        return Ok(());
+    }
+    cgroup::verify_box_cgroup_empty(box_id)
+}
+
+/// See the Linux variant. No Linux cgroup v2 exists here.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verify_jailed_cgroup_empty_if_available(
+    _box_id: &crate::runtime::id::BoxID,
+) -> BoxliteResult<()> {
+    Ok(())
 }
 
 // Volume specification (convenience re-export)
@@ -2287,5 +2429,128 @@ mod tests {
             resolve_spawn_cgroup_dir("test-box", true, true, Some(path.clone()), true).unwrap(),
             Some(path)
         );
+    }
+
+    #[tokio::test]
+    async fn test_reap_box_and_verify_empty_dispatch_behavior() {
+        let box_id =
+            crate::runtime::id::BoxID::parse("nonexistentbox000000000000").expect("valid box id");
+
+        let mut reaped = false;
+        let err = reap_box_and_verify_empty_dispatch(
+            true,
+            &box_id,
+            || async {
+                Err(boxlite_shared::errors::BoxliteError::InvalidState(
+                    "cgroup still busy".into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .await
+        .expect_err("available cgroup v2 must keep InvalidState fail-closed");
+        assert!(matches!(
+            err,
+            boxlite_shared::errors::BoxliteError::InvalidState(_)
+        ));
+        assert!(!reaped);
+
+        let mut reaped = false;
+        let err = reap_box_and_verify_empty_dispatch(
+            true,
+            &box_id,
+            || async {
+                Err(boxlite_shared::errors::BoxliteError::Engine(
+                    "cgroup unreadable".into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .await
+        .expect_err("available cgroup v2 must keep Engine fail-closed");
+        assert!(matches!(
+            err,
+            boxlite_shared::errors::BoxliteError::Engine(_)
+        ));
+        assert!(!reaped);
+
+        let mut verify_called = false;
+        let mut reaped = false;
+        reap_box_and_verify_empty_dispatch(
+            false,
+            &box_id,
+            || {
+                verify_called = true;
+                async {
+                    Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                        JAILED_RESTORE_UNSUPPORTED.into(),
+                    ))
+                }
+            },
+            || reaped = true,
+        )
+        .await
+        .expect("unavailable cgroup v2 must fall back to best-effort reap");
+        assert!(!verify_called);
+        assert!(reaped);
+    }
+
+    #[test]
+    fn test_reap_box_and_verify_empty_sync_dispatch_behavior() {
+        let box_id =
+            crate::runtime::id::BoxID::parse("nonexistentbox000000000000").expect("valid box id");
+
+        let mut reaped = false;
+        let err = reap_box_and_verify_empty_sync_dispatch(
+            true,
+            &box_id,
+            || {
+                Err(boxlite_shared::errors::BoxliteError::InvalidState(
+                    "cgroup still busy".into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .expect_err("available cgroup v2 must keep InvalidState fail-closed");
+        assert!(matches!(
+            err,
+            boxlite_shared::errors::BoxliteError::InvalidState(_)
+        ));
+        assert!(!reaped);
+
+        let mut reaped = false;
+        let err = reap_box_and_verify_empty_sync_dispatch(
+            true,
+            &box_id,
+            || {
+                Err(boxlite_shared::errors::BoxliteError::Engine(
+                    "cgroup unreadable".into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .expect_err("available cgroup v2 must keep Engine fail-closed");
+        assert!(matches!(
+            err,
+            boxlite_shared::errors::BoxliteError::Engine(_)
+        ));
+        assert!(!reaped);
+
+        let mut verify_called = false;
+        let mut reaped = false;
+        reap_box_and_verify_empty_sync_dispatch(
+            false,
+            &box_id,
+            || {
+                verify_called = true;
+                Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                    JAILED_RESTORE_UNSUPPORTED.into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .expect("unavailable cgroup v2 must fall back to best-effort reap");
+        assert!(!verify_called);
+        assert!(reaped);
     }
 }

@@ -1016,7 +1016,7 @@ async fn pauses_and_resumes_through_the_shim_control_socket() {
         })
         .await
         .unwrap(),
-        Err(ControlError::Failed(_))
+        Err(ControlError::InvalidState(_))
     ));
     assert_eq!(
         send(ControlOp::Vm {

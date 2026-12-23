@@ -35,7 +35,8 @@ fn should_retry_without_cgroup(errno: i32, require_cgroup: bool) -> bool {
 #[cfg(any(test, target_os = "linux"))]
 fn should_fallback_to_command(errno: i32, require_cgroup: bool) -> bool {
     if require_cgroup {
-        errno == libc::ENOSYS
+        // Command fallback still enforces required cgroup attachment before exec.
+        matches!(errno, libc::ENOSYS | libc::EPERM)
     } else {
         matches!(
             errno,
@@ -948,7 +949,7 @@ mod cgroup_policy_tests {
     use super::{should_fallback_to_command, should_retry_without_cgroup};
 
     #[test]
-    fn require_cgroup_disables_unconfined_retry_and_restricts_fallback_to_enosys() {
+    fn require_cgroup_disables_unconfined_retry_and_restricts_fallback_to_enosys_or_eperm() {
         for errno in [
             libc::EBADF,
             libc::EACCES,
@@ -963,9 +964,11 @@ mod cgroup_policy_tests {
             assert!(!should_retry_without_cgroup(errno, true));
         }
 
-        assert!(should_fallback_to_command(libc::ENOSYS, false));
-        assert!(should_fallback_to_command(libc::ENOSYS, true));
-        for errno in [libc::EPERM, libc::EINVAL, libc::E2BIG] {
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            assert!(should_fallback_to_command(errno, false));
+            assert!(should_fallback_to_command(errno, true));
+        }
+        for errno in [libc::EINVAL, libc::E2BIG] {
             assert!(should_fallback_to_command(errno, false));
             assert!(!should_fallback_to_command(errno, true));
         }
