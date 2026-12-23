@@ -707,7 +707,7 @@ impl RuntimeImpl {
         })?;
 
         // Lock files are only flock carriers, rebuilt from the database at
-        // startup, so they need no disk: where the host has a tmpfs both
+        // startup, so they need no disk: where /dev/shm is a usable tmpfs both
         // namespaces live in memory (TmpFileLockManager, which also creates
         // each file outside the allocation lock so a slow creation queues no
         // concurrent create); elsewhere they stay under the home as

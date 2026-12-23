@@ -132,14 +132,15 @@ the runtime's managers are `TmpFileLockManager`s that keep the files in memory
 and create each one outside the allocation lock; elsewhere they are plain
 `FileLockManager`s under `<home>/locks` with the original allocation order.
 `FilesystemLayout::lock_manager` makes that choice for each namespace. The
-placement probes `$XDG_RUNTIME_DIR`, then `/dev/shm`, uses a root only when
-`statfs` confirms it is a tmpfs and a 0700 directory owned by the current user
-can be created under it, and places the files at
-`<root>/boxlite-<uid>/<sha256 of the home path>/locks`; a squatted or unwritable
-root is skipped. `/tmp` is not a candidate: systemd-tmpfiles may age its
-contents while the runtime is up. Allocation reserves the ID under the
-allocation lock and creates the file outside it, undoing the reservation if
-creation fails, so a slow lock-file creation queues no concurrent create.
+placement uses `/dev/shm` only when `statfs` confirms it is a tmpfs and a 0700
+directory owned by the current user can be created under it, and places the
+files at `/dev/shm/boxlite-<uid>/<sha256 of the home path>/locks`; a squatted or
+unwritable root falls back to the home. `/dev/shm` is the only in-memory root:
+`/tmp` is aged by systemd-tmpfiles, which could delete the lock files of an idle
+box while the runtime is up, and hosts without systemd often use it as
+`XDG_RUNTIME_DIR`. Allocation reserves the ID under the allocation lock and
+creates the file outside it, undoing the reservation if creation fails, so a
+slow lock-file creation queues no concurrent create.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the

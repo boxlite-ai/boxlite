@@ -106,7 +106,7 @@ impl FsLayoutConfig {
 ///
 /// All runtime data lives under a single home directory (`~/.boxlite/` by default,
 /// overridable via `BOXLITE_HOME`), except the lock files, which live in memory
-/// where the host has a tmpfs. This layout manages the top-level structure
+/// where `/dev/shm` is a usable tmpfs. This layout manages the top-level structure
 /// and delegates per-box and per-image layouts to their respective types.
 ///
 /// # Directory Structure
@@ -219,9 +219,9 @@ impl FilesystemLayout {
         TmpFileLockManager::tmpfs_locks_dir(&self.home_dir)
     }
 
-    /// Per-entity locks directory: in memory where the host has a usable tmpfs
-    /// (Linux: `<$XDG_RUNTIME_DIR | /dev/shm>/boxlite-<uid>/<home
-    /// digest>/locks`), else `~/.boxlite/locks`. See [`Self::lock_manager`].
+    /// Per-entity locks directory: in memory where `/dev/shm` is a usable
+    /// tmpfs (Linux: `/dev/shm/boxlite-<uid>/<home digest>/locks`), else
+    /// `~/.boxlite/locks`. See [`Self::lock_manager`].
     ///
     /// Contains lock files for multiprocess-safe locking of individual
     /// entities (boxes, volumes, etc.). The files are only flock carriers,

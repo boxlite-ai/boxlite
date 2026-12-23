@@ -466,39 +466,22 @@ impl TmpFileLockManager {
             .open(path)
     }
 
-    /// The in-memory lock directory for `home_dir`: the first tmpfs root in
-    /// which this user can create a verified private directory. Callers
-    /// without one keep `<home_dir>/locks`.
+    /// The in-memory lock directory for `home_dir`: `/dev/shm` when `statfs`
+    /// confirms it is a tmpfs and this user can create a verified private
+    /// directory in it. Callers without one keep `<home_dir>/locks`.
+    ///
+    /// `/dev/shm` is the only in-memory root: it is a tmpfs on every mainstream
+    /// Linux and systemd-tmpfiles never ages it, whereas it ages `/tmp`, which
+    /// hosts without systemd often use as `XDG_RUNTIME_DIR`, so that could
+    /// delete the lock files of an idle box while the runtime is up.
     pub(crate) fn tmpfs_locks_dir(home_dir: &Path) -> Option<PathBuf> {
-        tmpfs_root_candidates()
-            .into_iter()
-            .find_map(|root| locks_dir_under(home_dir, &root))
+        locks_dir_under(home_dir, Path::new("/dev/shm"))
     }
-}
-
-/// Candidate tmpfs roots, most private first. Each is used only when `statfs`
-/// confirms it is a tmpfs and the private directory chain can be created in it;
-/// elsewhere the runtime keeps its lock files under the home. Neither root is
-/// subject to systemd-tmpfiles aging, which could delete the lock files of an
-/// idle box while the runtime is up; `/tmp` is aged at ten days upstream and
-/// therefore not a candidate.
-fn tmpfs_root_candidates() -> Vec<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut roots = Vec::new();
-        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            roots.push(PathBuf::from(xdg));
-        }
-        roots.push(PathBuf::from("/dev/shm"));
-        roots
-    }
-    #[cfg(not(target_os = "linux"))]
-    Vec::new()
 }
 
 /// `locks` for `home_dir` under `root`, when `root` is a tmpfs and the private
 /// directory chain can be created and verified. Any failure yields `None`, so
-/// the caller tries the next candidate or keeps the home.
+/// the caller keeps the home.
 fn locks_dir_under(home_dir: &Path, root: &Path) -> Option<PathBuf> {
     if !is_tmpfs(root) {
         return None;
@@ -962,18 +945,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn tmpfs_candidates_are_used_only_when_they_really_are_a_tmpfs() {
-        assert!(tmpfs_root_candidates().contains(&PathBuf::from("/dev/shm")));
-        // systemd-tmpfiles ages /tmp contents upstream; never put lock files there.
-        assert!(!tmpfs_root_candidates().contains(&PathBuf::from("/tmp")));
-        for root in tmpfs_root_candidates() {
-            let used = locks_dir_under(Path::new("/var/lib/boxlite-probe"), &root).is_some();
-            assert!(
-                !used || is_tmpfs(&root),
-                "{} used although it is not a tmpfs",
-                root.display()
-            );
-        }
+    fn tmpfs_locks_dir_uses_dev_shm_only_when_it_is_a_tmpfs() {
+        let home = Path::new("/var/lib/boxlite");
+        assert_eq!(
+            locks_dir_under(home, Path::new("/dev/shm")).is_some(),
+            is_tmpfs(Path::new("/dev/shm")),
+            "the only in-memory root is used exactly when it is a tmpfs"
+        );
+        // A directory on a disk filesystem is never a candidate, whatever its
+        // permissions; systemd-tmpfiles also ages /tmp.
+        let disk = std::env::current_dir().unwrap();
+        assert!(!is_tmpfs(&disk));
+        assert_eq!(locks_dir_under(home, &disk), None);
+        assert!(!disk.join(format!("boxlite-{}", current_uid())).exists());
     }
 
     #[test]

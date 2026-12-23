@@ -35,10 +35,10 @@ fn assert_pair_on_disk(runtime: &RuntimeImpl, lock_id: crate::lock::LockId) {
 #[tokio::test]
 async fn lock_files_live_in_memory_and_are_rebuilt_once_the_directory_is_cleared() {
     let home = TempDir::new_in("/tmp").unwrap();
-    // Only a host with a tmpfs candidate puts lock files in memory; without
+    // Only a host with a tmpfs /dev/shm puts lock files in memory; without
     // one the layout keeps <home>/locks, which the fallback test covers.
     let Some(expected) = crate::lock::TmpFileLockManager::tmpfs_locks_dir(home.path()) else {
-        eprintln!("no tmpfs candidate on this host; in-memory placement not exercised");
+        eprintln!("no tmpfs /dev/shm on this host; in-memory placement not exercised");
         return;
     };
     let runtime = RuntimeImpl::new_for_test(options(home.path())).unwrap();
