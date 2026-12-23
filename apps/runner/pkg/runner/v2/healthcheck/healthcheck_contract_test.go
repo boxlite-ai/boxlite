@@ -35,7 +35,7 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	}
 	payload := <-payloads
 	got, present := payload["capabilities"].([]any)
-	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"}
+	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration-v2"}
 	if !present || !slices.Equal(got, want) {
 		t.Fatalf("capabilities = %v (present=%t), want %v; body = %v", got, present, want, payload)
 	}

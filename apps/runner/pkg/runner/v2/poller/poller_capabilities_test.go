@@ -22,6 +22,11 @@ import (
 func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	declared := make(chan string, 2)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jobs/active" {
+			declared <- r.Header.Get("X-BoxLite-Runner-Capabilities")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.URL.Path != "/jobs/poll" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -51,10 +56,17 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 		t.Fatalf("jobs = %v, want none", jobs)
 	}
 
+	_, response, _ := service.client.JobsAPI.GetJob(t.Context(), "active").Execute()
+	if response == nil || response.StatusCode != http.StatusNotFound {
+		t.Fatal("missing startup request")
+	}
 	close(declared)
-	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration"
+	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration-v2"
 	if got := <-declared; got != want {
 		t.Fatalf("poll capabilities = %q, want %q", got, want)
+	}
+	if got := <-declared; got != want {
+		t.Fatalf("startup capabilities = %q, want %q", got, want)
 	}
 }
 

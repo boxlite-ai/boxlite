@@ -7,12 +7,14 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/backend"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -85,9 +87,26 @@ func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error
 }
 
 func (e *Executor) stopBox(ctx context.Context, job *apiclient.Job) (any, error) {
-	var payload dto.StopBoxDTO
+	var payload struct {
+		dto.StopBoxDTO
+		checkpoint.DrainStop
+		Reason string `json:"reason"`
+	}
 	if job.Payload != nil {
 		_ = e.parsePayload(job.Payload, &payload)
+	}
+	if payload.Reason == "runner_drain" {
+		drain, ok := e.backend.(interface {
+			StopForMigration(context.Context, string, checkpoint.DrainStop) error
+		})
+		if !ok || job.ResourceType != "BOX" || payload.Source.NativeID == "" || !payload.Force {
+			return nil, fmt.Errorf("invalid migration stop")
+		}
+		err := drain.StopForMigration(ctx, job.ResourceId, payload.DrainStop)
+		if errors.Is(err, checkpoint.ErrDrainChanged) {
+			return map[string]bool{"drainSkipped": true}, err
+		}
+		return nil, err
 	}
 
 	err := e.backend.Stop(ctx, job.ResourceId, payload.Force)

@@ -48,6 +48,10 @@ func (a *BoxliteAdapter) Stop(ctx context.Context, boxId string, force bool) err
 	return a.client.Stop(ctx, boxId, force)
 }
 
+func (a *BoxliteAdapter) StopForMigration(ctx context.Context, id string, preflight checkpoint.DrainStop) error {
+	return a.client.StopForMigration(ctx, id, preflight)
+}
+
 func (a *BoxliteAdapter) Destroy(ctx context.Context, boxId string) error {
 	return a.client.Destroy(ctx, boxId)
 }
@@ -84,16 +88,16 @@ func (a *BoxliteAdapter) RetireCheckpointTarget(ctx context.Context, target stri
 	return a.client.RetireCheckpointTarget(ctx, target)
 }
 
-func (a *BoxliteAdapter) MigrationSource(ctx context.Context, id string) (string, string, error) {
-	return a.client.MigrationSource(ctx, id)
+func (a *BoxliteAdapter) MigrationSource(ctx context.Context, id string, bindings *checkpoint.MigrationBindings) (checkpoint.MigrationSource, error) {
+	return a.client.MigrationSource(ctx, id, bindings)
 }
 
-func (a *BoxliteAdapter) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {
-	return a.client.ExportMigration(ctx, id, dir)
+func (a *BoxliteAdapter) ExportMigration(ctx context.Context, id, dir string, bindings *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error) {
+	return a.client.ExportMigration(ctx, id, dir, bindings)
 }
 
-func (a *BoxliteAdapter) CheckMigrationAgents() error {
-	return a.client.CheckMigrationAgents()
+func (a *BoxliteAdapter) CheckMigrationTarget(ctx context.Context, agents bool, pin string, bindings *checkpoint.MigrationBindings) error {
+	return a.client.CheckMigrationTarget(ctx, agents, pin, bindings)
 }
 
 func (a *BoxliteAdapter) CancelMigration(ctx context.Context, req checkpoint.RestoreRequest) error {
