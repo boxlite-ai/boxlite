@@ -1060,24 +1060,14 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 `204` with no body if the box exists and `404` if the lookup finds no match.
 Unexpected lookup failures return `500`.
 
-#### Target a Box by ID
+#### Box identity during startup
 
-For hosted Start, Stop and Delete calls, pass `?lookup=id` when the caller
-selected a specific Box. For example, `DELETE /v1/boxes/abc123?lookup=id`
-returns `404` if that ID is gone, even when another Box is named `abc123`.
-An empty, repeated or unsupported `lookup` returns `400`.
+Start accepts a Box ID or name. Once the API accepts the request, it checks
+readiness against the resolved ID.
 
-Omitting the selector keeps ID-then-name resolution. The selector participates
-in request replay, so changing it requires a new idempotency key.
-With the same key and input, the server rechecks a malformed selector (`400`)
-or a missing strict target (`404`) rejected before dispatch.
-
-After accepting Start, the server checks readiness against the admitted ID.
-If that Box disappears, a different Box with a matching name cannot supply
-either the success response or a deletion error.
-
-Deploy the hosted API change to every replica before enabling clients.
-Older servers can ignore the selector. Never retry a strict operation without it.
+For example, Box A disappears during startup and Box B is named after A's ID.
+The API reports that A disappeared. B's readiness or deletion errors cannot
+change that result.
 
 </details>
 

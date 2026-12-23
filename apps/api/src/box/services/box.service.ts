@@ -1435,12 +1435,6 @@ export class BoxService {
     return url
   }
 
-  async findLifecycleBoxById(id: string, organizationId: string): Promise<Box> {
-    const box = await this.lifecycleBox(id, organizationId, 'id')
-    await this.assertDeletionNotFailed(box)
-    return box
-  }
-
   private async lifecycleBox(
     id: string,
     organizationId: string | undefined,

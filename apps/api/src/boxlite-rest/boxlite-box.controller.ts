@@ -24,7 +24,6 @@ import {
   Logger,
   Req,
   BadRequestException,
-  NotFoundException,
   Optional,
   HttpException,
 } from '@nestjs/common'
@@ -570,16 +569,6 @@ export class BoxliteBoxController {
     return this.boxUsageService.getUsage(boxId, authContext.organizationId)
   }
 
-  private lifecycleTarget(boxId: string, organizationId: string, lookup: unknown) {
-    if (lookup === undefined) return this.boxService.findOneByIdOrName(boxId, organizationId)
-    if (lookup !== 'id') throw noEffect(new BadRequestException('lookup must be id when provided'))
-    return this.boxService.findLifecycleBoxById(boxId, organizationId).catch((error: unknown) => {
-      // Only a lookup miss proves the lifecycle request has not reached dispatch.
-      if (error instanceof NotFoundException) throw noEffect(error)
-      throw error
-    })
-  }
-
   @Delete(':boxId')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.DELETE_BOXES])
   @HttpCode(204)
@@ -593,9 +582,8 @@ export class BoxliteBoxController {
     @Param('boxId') boxId: string,
     @UserContext() ctx: Context,
     @Req() request?: Request,
-    @Query('lookup') lookup?: unknown,
   ) {
-    const box = await this.lifecycleTarget(boxId, authContext.organizationId, lookup)
+    const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
     // ID only: a name fallback could select another Box whose name equals this ID.
     await runTimedOperation('box.delete', { component: 'BoxService', method: 'destroy' }, () =>
@@ -623,9 +611,8 @@ export class BoxliteBoxController {
     @Param('boxId') boxId: string,
     @UserContext() ctx: Context,
     @Req() request?: Request,
-    @Query('lookup') lookup?: unknown,
   ): Promise<BoxResponseDto> {
-    let box = await this.lifecycleTarget(boxId, authContext.organizationId, lookup)
+    let box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
 
     // Before the in-progress fast path too: a speculative Box still pending
@@ -684,9 +671,8 @@ export class BoxliteBoxController {
     @Param('boxId') boxId: string,
     @UserContext() ctx: Context,
     @Req() request?: Request,
-    @Query('lookup') lookup?: unknown,
   ): Promise<BoxResponseDto> {
-    const found = await this.lifecycleTarget(boxId, authContext.organizationId, lookup)
+    const found = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = found.id
     const box = await runTimedOperation('box.stop', { component: 'BoxService', method: 'stop' }, () =>
       this.boxService.stop(found.id, authContext.organizationId, ctx, undefined, 'id'),
