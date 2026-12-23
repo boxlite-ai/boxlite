@@ -16,14 +16,18 @@ pub struct Demand {
 }
 
 pub mod admin;
+pub mod drain;
 pub mod gcp;
 pub mod leader_election;
 mod observations;
 pub mod plan_store;
 pub mod policy;
+mod reconcile;
 pub mod runtime;
+pub mod service;
 mod solver;
 pub mod valkey_source;
+
 pub fn effective(
     now: u64,
     region: &str,

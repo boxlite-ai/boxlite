@@ -29,6 +29,10 @@ bytes.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
 
+[[bin]]
+name = "autoscaler-next"
+path = "src/main.rs"
+
 [[example]]
 name = "handoff_local"
 path = "examples/handoff_local/main.rs"
