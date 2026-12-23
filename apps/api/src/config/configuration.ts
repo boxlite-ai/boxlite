@@ -820,7 +820,6 @@ const configuration = {
     // Which object store backs volume buckets. Must match the runner's
     // VOLUME_STORAGE_BACKEND: the API creates the bucket the runner mounts.
     storageBackend: process.env.VOLUME_STORAGE_BACKEND || 's3',
-    emulator: process.env.ENVIRONMENT === 'development' ? process.env.BOXLITE_E2E_VOLUME_GCS : undefined,
     // Filestore is a GCP deployment feature. The deployment turns it off on
     // other clouds; local APIs default to enabled so an explicit instance list
     // keeps working without hosted deployment metadata.

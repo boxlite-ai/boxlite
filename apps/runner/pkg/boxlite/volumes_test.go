@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -201,7 +200,6 @@ func TestMountS3ArgvInjectsOnlyConfiguredCredentials(t *testing.T) {
 // The GCS argv is deliberately not a translation of the mount-s3 one; the
 // differences that matter are pinned here so a later edit cannot drop them.
 func TestGcsfuseArgv(t *testing.T) {
-	t.Setenv("BOXLITE_E2E_VOLUME_GCS", "")
 	c := testClient(t)
 	c.volumeBackend = volumeBackendGCS
 
@@ -220,37 +218,6 @@ func TestGcsfuseArgv(t *testing.T) {
 	}
 	if !reflect.DeepEqual(args, want) {
 		t.Errorf("argv mismatch\n got: %v\nwant: %v", args, want)
-	}
-}
-
-func TestGcsfuseLocalVolumeEndpoint(t *testing.T) {
-	c := testClient(t)
-	c.volumeBackend = volumeBackendGCS
-	t.Setenv("ENVIRONMENT", "development")
-	t.Setenv("BOXLITE_E2E_VOLUME_GCS", "http://127.0.0.1:34445")
-	t.Setenv("BOXLITE_HOME_DIR", t.TempDir())
-	cmd := c.getMountCmd(context.Background(), "bucket", "/mnt/test")
-	if !slices.Contains(cmd.Env, "HOME="+os.Getenv("BOXLITE_HOME_DIR")) {
-		t.Fatal("gcsfuse must retain the stack home for teardown")
-	}
-	if filepathBase(cmd.Args[0]) != "gcsfuse" {
-		t.Fatalf("local mount must run as the current user: %v", cmd.Args)
-	}
-	want := []string{"--custom-endpoint", "http://127.0.0.1:34445/storage/v1/",
-		"--anonymous-access", "--enable-hns=false", "--file-mode", "0666", "--dir-mode", "0777",
-		"--implicit-dirs", "--metadata-cache-ttl-secs", "0", "bucket", "/mnt/test"}
-	if !reflect.DeepEqual(cmd.Args[1:], want) {
-		t.Fatalf("unexpected local mount: %v", cmd.Args)
-	}
-	t.Setenv("ENVIRONMENT", "production")
-	_, args := mountArgv(t, c.getMountCmd(context.Background(), "bucket", "/mnt/test"))
-	if args[0] != "-o" || args[1] != "allow_other" || strings.Contains(strings.Join(args, " "), "anonymous") {
-		t.Fatalf("production must retain its authenticated mount: %v", args)
-	}
-	t.Setenv("ENVIRONMENT", "development")
-	t.Setenv("BOXLITE_E2E_VOLUME_GCS", "http://example.com:34445")
-	if cmd := c.getMountCmd(context.Background(), "bucket", "/mnt/test"); cmd.Err == nil {
-		t.Fatalf("accepted remote volume emulator: %v", cmd.Args)
 	}
 }
 

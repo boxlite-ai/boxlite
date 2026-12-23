@@ -45,7 +45,7 @@ if _raw_python and "/" not in _raw_python:
 
 PORTS = dict(API=3300, RUNNER=38080, PROXY=34000, REGISTRY_PROXY=34100,
              POSTGRES=35432, REDIS=36379, REGISTRY=35000, RAUTHY=35556, RUSTFS=39000,
-             GCS=34444, VOLUME_GCS=34445)
+             GCS=34444)
 # Checkpoint archives are written to this bucket of the local fake Cloud Storage.
 CHECKPOINT_BUCKET = "boxlite-e2e-checkpoints"
 # Rauthy builds its issuer from PUB_URL, so the API and browser use this host.
@@ -153,10 +153,7 @@ def base_env():
         "S3_DEFAULT_BUCKET": "boxlite", "AWS_ENDPOINT_URL": endpoint("RUSTFS"),
         "AWS_REGION": "us-east-1", "AWS_ACCESS_KEY_ID": "e2eadmin",
         "AWS_SECRET_ACCESS_KEY": credentials["RUSTFS_PASSWORD"], "AWS_DEFAULT_BUCKET": "boxlite",
-        "VOLUME_STORAGE_BACKEND": "gcs",
-        "GCS_PROJECT_ID": PROJECT, "GCS_LOCATION": "us-central1",
-        "BOXLITE_E2E_VOLUME_GCS": endpoint("VOLUME_GCS"),
-        "CLOUD_APP_SOURCE_BACKEND": "s3",
+        "VOLUME_STORAGE_BACKEND": "s3",
         # Managed checkpoints, as a deployed stage configures them: the API allows
         # capture and the runner uploads to the fake Cloud Storage's bucket.
         "CHECKPOINTS_ENABLED": "true",
@@ -564,16 +561,13 @@ def process_environ(pid):
 def owned_volume_mounts(mounts, environ=process_environ, argv=_argv, home=None, pids=None):
     """This instance's mount tools: {mount point: pid} for the points in `mounts`.
 
-    Background gcsfuse retains the stack identity in HOME.
+    A mount tool inherits the runner's BOXLITE_HOME_DIR, which is what keeps
+    another checkout's live stack on the same account out of the result.
     """
     home = str(RUNTIME_HOME).encode() if home is None else home
     owned = {}
     for pid in (os.listdir("/proc") if pids is None else pids):
-        if not pid.isascii() or not pid.isdecimal():
-            continue
-        env = environ(pid)
-        key = b"HOME" if env.get(b"GCSFUSE_IN_BACKGROUND_MODE") == b"true" else b"BOXLITE_HOME_DIR"
-        if env.get(key) != home:
+        if not pid.isascii() or not pid.isdecimal() or environ(pid).get(b"BOXLITE_HOME_DIR") != home:
             continue
         args = argv(pid)
         if args and args[-1] in mounts:
@@ -734,8 +728,7 @@ def wait_dependencies(env):
     wait_command(["redis-cli", "-h", "127.0.0.1", "-p", str(PORTS["REDIS"]), "ping"], env)
     for address in (endpoint("REGISTRY") + "/v2/",
                     ISSUER + "/.well-known/openid-configuration",
-                    endpoint("RUSTFS") + "/health", endpoint("GCS") + "/storage/v1/b",
-                    endpoint("VOLUME_GCS") + "/storage/v1/b"):
+                    endpoint("RUSTFS") + "/health", endpoint("GCS") + "/storage/v1/b"):
         wait_http(address, 60)
 
 
@@ -870,7 +863,7 @@ def up(env):
             if not existing:
                 compose(["down", "--remove-orphans"], env)
             else:
-                created = [name for name in ("postgres", "redis", "registry", "rauthy", "rustfs", "gcs", "volume-gcs")
+                created = [name for name in ("postgres", "redis", "registry", "rauthy", "rustfs", "gcs")
                            if name not in existing]
                 if created:
                     compose(["rm", "-s", "-f", *created], env)
@@ -916,10 +909,13 @@ def doctor(env):
         missing.append("docker-compose")
     if not os.access("/dev/kvm", os.R_OK | os.W_OK):
         missing.append("read/write /dev/kvm")
-    if not shutil.which("gcsfuse"):
-        missing.append("gcsfuse")
+    if not shutil.which("mount-s3"):
+        missing.append("mount-s3")
     if not os.access("/dev/fuse", os.R_OK | os.W_OK):
         missing.append("read/write /dev/fuse")
+    fuse = Path("/etc/fuse.conf")
+    if not (fuse.exists() and any(line.strip() == "user_allow_other" for line in fuse.read_text().splitlines())):
+        missing.append("user_allow_other in /etc/fuse.conf")
     if shutil.which("node"):
         node = subprocess.run(["node", "--version"], capture_output=True, text=True, check=True).stdout.strip()
         if tuple(map(int, node.lstrip("v").split(".")[:2])) < (22, 12):

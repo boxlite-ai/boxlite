@@ -72,15 +72,6 @@ services:
     volumes:
       - gcs:/data
 
-  # gcsfuse needs trailing-slash directory markers that the filesystem backend drops.
-  volume-gcs:
-    image: ${GCS_IMAGE:?}
-    command: ["-scheme", "http", "-port", "4444", "-backend", "memory",
-              "-public-host", "127.0.0.1:${VOLUME_GCS_PORT:-34445}",
-              "-external-url", "http://127.0.0.1:${VOLUME_GCS_PORT:-34445}"]
-    ports:
-      - "127.0.0.1:${VOLUME_GCS_PORT:-34445}:4444"
-
 volumes:
   postgres:
   registry:
