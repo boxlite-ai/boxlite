@@ -24,6 +24,7 @@ export interface BoxTableProps {
   boxStateIsTransitioning: Record<string, boolean>
   isPageFetching?: boolean
   isPageLocked?: boolean
+  bulkRunning?: boolean
   handleStart: (id: string) => void
   handleStop: (id: string) => void
   handleDelete: (id: string) => void

@@ -36,6 +36,7 @@ import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
 import { BoxTableProps } from './types'
 import { useRefreshFocus } from './useRefreshFocus'
+import { useBoxBulkSelection } from './useBoxBulkSelection'
 import { ResourcePagination } from '@/components/ResourcePagination'
 
 // Releasing a drag-selection (e.g. selecting a box name to copy it) fires a
@@ -69,37 +70,39 @@ function CopyNameButton({ name, className }: { name: string; className?: string 
  * Renders comparison rows and responsive cards with the same permission- and state-gated actions.
  * Callers own mutations and pagination; action clicks stay separate from row navigation.
  */
-export function BoxTable({
-  view = 'cards',
-  data,
-  boxIsLoading,
-  boxStateIsTransitioning,
-  isPageFetching = false,
-  isPageLocked = isPageFetching,
-  handleStart,
-  handleStop,
-  handleDelete,
-  onCreateCheckpoint,
-  onRowClick,
-  onTerminal,
-  selectedId,
-  sorting,
-  onSortingChange,
-  capacitySort,
-  onCapacitySort,
-  pagination,
-  pageCount,
-  totalItems,
-  onPaginationChange,
-  handleRecover,
-  filters,
-  onFiltersChange,
-}: BoxTableProps) {
+export function BoxTable(props: BoxTableProps) {
+  const {
+    view = 'cards',
+    data,
+    boxIsLoading,
+    boxStateIsTransitioning,
+    isPageFetching = false,
+    isPageLocked = isPageFetching,
+    handleStart,
+    handleStop,
+    handleDelete,
+    onCreateCheckpoint,
+    onRowClick,
+    onTerminal,
+    selectedId,
+    sorting,
+    onSortingChange,
+    capacitySort,
+    onCapacitySort,
+    pagination,
+    pageCount,
+    totalItems,
+    onPaginationChange,
+    handleRecover,
+    filters,
+    onFiltersChange,
+  } = props
   const { authenticatedUserHasPermission } = useSelectedOrganization()
   const writePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const deletePermitted = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_BOXES)
 
   const refreshFocus = useRefreshFocus(isPageLocked)
+  const bulk = useBoxBulkSelection(props, writePermitted, deletePermitted)
 
   const hasFilter = Boolean(filters.idOrName || filters.states?.length)
   const pageIndex = pagination.pageIndex
@@ -261,6 +264,7 @@ export function BoxTable({
     generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
   return (
     <div className="box-collection" {...refreshFocus}>
+      {bulk.toolbar}
       <div className="box-scroll" inert={isPageLocked || undefined} hidden={view !== 'list'} aria-busy={isPageFetching}>
         {!data.length ? (
           emptyState
@@ -293,7 +297,7 @@ export function BoxTable({
                   >
                     <td>
                       <div className="box-identity">
-                        <Cube />
+                        {bulk.checkbox(box) || <Cube />}
                         <div className="min-w-0">
                           <a
                             className="box-name"
@@ -363,7 +367,7 @@ export function BoxTable({
                 >
                   <div className="flex min-w-0 items-center justify-between gap-2">
                     <div className="box-identity">
-                      <Cube />
+                      {bulk.checkbox(box) || <Cube />}
                       <button
                         className="box-name"
                         type="button"

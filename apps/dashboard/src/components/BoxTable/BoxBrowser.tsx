@@ -93,7 +93,7 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
         event.shiftKey ||
         document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"]') ||
         (event.target instanceof Element &&
-          event.target.closest('input,textarea,select,[contenteditable],[aria-label="Box terminal"]'))
+          event.target.closest('input,textarea,select,[role="checkbox"],[contenteditable],[aria-label="Box terminal"]'))
       )
         return
       if (event.target !== document.body && !root.current?.contains(event.target as Node)) return
