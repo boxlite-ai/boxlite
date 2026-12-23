@@ -2264,12 +2264,22 @@ mock stores routing metadata and discards the entered credential value.
 
 ## Agents preview
 
-Apply the pre-deploy database migration and deploy the API, Runner and dashboard.
-Set `AGENTS_CONSOLE_ENABLED=true` on the API and reload the console.
+1. Set `AGENTS_CONSOLE_ENABLED=true` in the selected stage environment version.
+2. Apply the pre-deploy database migration and deploy the API, Runner and dashboard.
+3. Reload the console and create a new agent. Sessions created while the switch was off were not indexed.
 
 `GET /api/config` exposes the switch as the optional boolean `agentsConsoleEnabled`.
 The dashboard hides Agents when the value is missing or `false`.
 With the switch off, the API disables the hosted routes and keeps existing agent calls available.
+
+When the setting is present, mdeploy checks `agentsConsoleEnabled` at
+`/api/config` after applying the API. A mismatch fails verification after the
+rollout and does not roll it back. Previews and Runner-only deployments skip
+this check.
+
+Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
+the organization list as well.
+
 
 With Box write access, open **Agents → New agent**, choose a running Box
 with model credentials and select OpenCode. Send “Run pwd and report the path”.
