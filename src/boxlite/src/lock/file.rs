@@ -658,6 +658,25 @@ impl LockManager for TmpFileLockManager {
     fn allocated_count(&self) -> BoxliteResult<u32> {
         self.inner.allocated_count()
     }
+
+    #[cfg(test)]
+    fn is_tmp_file_manager(&self) -> bool {
+        true
+    }
+}
+
+/// The lock manager for a home's lock directory: a [`TmpFileLockManager`] in
+/// `in_memory` where a tmpfs took a private directory for the home, else a
+/// [`FileLockManager`] in `on_disk` under the home with its original
+/// allocation order.
+pub fn lock_manager_for(
+    in_memory: Option<PathBuf>,
+    on_disk: impl AsRef<Path>,
+) -> BoxliteResult<Arc<dyn LockManager>> {
+    match in_memory {
+        Some(dir) => Ok(Arc::new(TmpFileLockManager::new(dir)?)),
+        None => Ok(Arc::new(FileLockManager::new(on_disk)?)),
+    }
 }
 
 /// Whether `path` is on a tmpfs. Checked with `statfs`, so a candidate root is
@@ -995,6 +1014,27 @@ mod tests {
         }
         fs::set_permissions(&locks, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(prepare_locks_dir_under(home, root.path()), Some(locks));
+    }
+
+    #[test]
+    fn lock_manager_for_keeps_files_in_memory_only_when_a_tmpfs_dir_is_offered() {
+        let temp = TempDir::new().unwrap();
+        let in_memory = temp.path().join("shm/locks");
+        let on_disk = temp.path().join("home/locks");
+
+        let manager = lock_manager_for(Some(in_memory.clone()), &on_disk).unwrap();
+        assert!(manager.is_tmp_file_manager());
+        let id = manager.allocate().unwrap();
+        assert!(in_memory.join(id.to_string()).is_file());
+        assert!(
+            !on_disk.exists(),
+            "an in-memory manager must not touch the home"
+        );
+
+        let manager = lock_manager_for(None, &on_disk).unwrap();
+        assert!(!manager.is_tmp_file_manager());
+        let id = manager.allocate().unwrap();
+        assert!(on_disk.join(id.to_string()).is_file());
     }
 
     /// One lock file creation under an I/O storm.

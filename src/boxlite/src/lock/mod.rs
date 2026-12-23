@@ -15,7 +15,7 @@ mod memory;
 #[path = "tests/process.rs"]
 mod process_tests;
 
-pub use file::{FileLockManager, TmpFileLockManager};
+pub use file::{FileLockManager, TmpFileLockManager, lock_manager_for};
 pub use memory::InMemoryLockManager;
 
 use std::collections::HashMap;
@@ -156,6 +156,12 @@ pub trait LockManager: Send + Sync {
 
     /// Get the number of currently allocated locks.
     fn allocated_count(&self) -> BoxliteResult<u32>;
+
+    /// Whether this is a `TmpFileLockManager`, whose lock files live in a tmpfs.
+    #[cfg(test)]
+    fn is_tmp_file_manager(&self) -> bool {
+        false
+    }
 }
 
 /// A reader/writer lock with exclusive writes and shared reads.

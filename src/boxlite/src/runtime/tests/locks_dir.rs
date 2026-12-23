@@ -37,7 +37,7 @@ async fn lock_files_live_in_memory_and_are_rebuilt_once_the_directory_is_cleared
     let home = TempDir::new_in("/tmp").unwrap();
     // Only a host with a tmpfs candidate puts lock files in memory; without
     // one the layout keeps <home>/locks, which the fallback test covers.
-    let Some(expected) = TmpFileLockManager::tmpfs_locks_dir(home.path()) else {
+    let Some(expected) = crate::lock::TmpFileLockManager::tmpfs_locks_dir(home.path()) else {
         eprintln!("no tmpfs candidate on this host; in-memory placement not exercised");
         return;
     };
@@ -52,6 +52,9 @@ async fn lock_files_live_in_memory_and_are_rebuilt_once_the_directory_is_cleared
         "the home keeps no lock directory: {}",
         locks_dir.display()
     );
+    for manager in [&runtime.lock_manager, &runtime.disk_lock_manager] {
+        assert!(manager.is_tmp_file_manager());
+    }
     assert_pair_on_disk(&runtime, lock_id);
     runtime.shutdown(None).await.unwrap();
     drop(bx);
@@ -70,7 +73,10 @@ async fn lock_files_live_in_memory_and_are_rebuilt_once_the_directory_is_cleared
 #[tokio::test]
 async fn lock_files_stay_under_the_home_without_a_tmpfs() {
     let home = TempDir::new_in("/tmp").unwrap();
-    assert_eq!(TmpFileLockManager::tmpfs_locks_dir(home.path()), None);
+    assert_eq!(
+        crate::lock::TmpFileLockManager::tmpfs_locks_dir(home.path()),
+        None
+    );
     let runtime = RuntimeImpl::new_for_test(options(home.path())).unwrap();
     let bx = create(&runtime).await;
     let lock_id = lock_id_of(&runtime, bx.id());
@@ -79,6 +85,12 @@ async fn lock_files_stay_under_the_home_without_a_tmpfs() {
         runtime.layout.disk_locks_dir(),
         home.path().join("locks/disk")
     );
+    for manager in [&runtime.lock_manager, &runtime.disk_lock_manager] {
+        assert!(
+            !manager.is_tmp_file_manager(),
+            "without a tmpfs the managers stay FileLockManagers"
+        );
+    }
     assert_pair_on_disk(&runtime, lock_id);
     runtime.shutdown(None).await.unwrap();
 }

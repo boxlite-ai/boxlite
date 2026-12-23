@@ -4,7 +4,7 @@ use crate::images::{ImageDiskManager, ImageManager};
 use crate::litebox::box_impl::{BoxEvent, BoxRun};
 use crate::litebox::config::BoxConfig;
 use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
-use crate::lock::{LockGuard, LockManager, Locker, TmpFileLockManager};
+use crate::lock::{LockGuard, LockManager, Locker};
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsStorage};
 use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
 use crate::runtime::id::{BoxID, BoxIDMint};
@@ -706,25 +706,14 @@ impl RuntimeImpl {
             BoxliteError::Storage(format!("Failed to recover local volume store: {error}"))
         })?;
 
-        // Both namespaces keep their lock files in memory (TmpFileLockManager):
-        // the first of $XDG_RUNTIME_DIR and /dev/shm that is a tmpfs and
-        // takes a private directory, else <home>/locks. The files are only
-        // flock carriers, and recover_boxes clears them all at startup before
-        // rebuilding both sets from the database, so they never need to outlive
-        // the process. TmpFileLockManager also creates each file outside the
-        // allocation lock, so a slow lock-file creation queues no concurrent
-        // create behind it.
-        let lock_manager: Arc<dyn LockManager> =
-            Arc::new(TmpFileLockManager::new(layout.locks_dir()).map_err(|e| {
-                BoxliteError::Storage(format!(
-                    "Failed to initialize lock manager at {}: {}",
-                    layout.locks_dir().display(),
-                    e
-                ))
-            })?);
-
-        let disk_lock_manager: Arc<dyn LockManager> =
-            Arc::new(TmpFileLockManager::new(layout.disk_locks_dir())?);
+        // Lock files are only flock carriers, rebuilt from the database at
+        // startup, so they need no disk: where the host has a tmpfs both
+        // namespaces live in memory (TmpFileLockManager, which also creates
+        // each file outside the allocation lock so a slow creation queues no
+        // concurrent create); elsewhere they stay under the home as
+        // FileLockManagers.
+        let lock_manager: Arc<dyn LockManager> = layout.lock_manager()?;
+        let disk_lock_manager: Arc<dyn LockManager> = layout.disk_lock_manager()?;
 
         tracing::debug!(
             lock_dir = %layout.locks_dir().display(),

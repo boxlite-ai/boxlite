@@ -127,11 +127,14 @@ locks when the last owning descriptor closes.
 
 Each lock file is only a flock carrier: it is empty, the kernel keeps the lock
 state, and startup recovery deletes every lock file and rebuilds both sets from
-the database. The runtime's two managers therefore use `TmpFileLockManager`,
-which keeps the files in memory where the host offers a tmpfs and falls back to
-`<home>/locks` elsewhere. It probes `$XDG_RUNTIME_DIR`, then `/dev/shm`, uses a
-root only when `statfs` confirms it is a tmpfs and a 0700 directory owned by the
-current user can be created under it, and places the files at
+the database, so the files need no disk. Where the host offers a tmpfs, both of
+the runtime's managers are `TmpFileLockManager`s that keep the files in memory
+and create each one outside the allocation lock; elsewhere they are plain
+`FileLockManager`s under `<home>/locks` with the original allocation order.
+`FilesystemLayout::lock_manager` makes that choice for each namespace. The
+placement probes `$XDG_RUNTIME_DIR`, then `/dev/shm`, uses a root only when
+`statfs` confirms it is a tmpfs and a 0700 directory owned by the current user
+can be created under it, and places the files at
 `<root>/boxlite-<uid>/<sha256 of the home path>/locks`; a squatted or unwritable
 root is skipped. `/tmp` is not a candidate: systemd-tmpfiles may age its
 contents while the runtime is up. Allocation reserves the ID under the
