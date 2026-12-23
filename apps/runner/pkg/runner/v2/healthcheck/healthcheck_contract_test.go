@@ -5,39 +5,100 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"slices"
+	"reflect"
 	"testing"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 )
 
 func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
-	payloads := make(chan map[string]any, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			t.Error(err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		payloads <- payload
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(server.Close)
-	config := apiclient.NewConfiguration()
-	config.Servers = apiclient.ServerConfigurations{{URL: server.URL}}
-	client := apiclient.NewAPIClient(config)
-	service := &Service{client: client, domain: "runner.test", apiPort: 8080, proxyPort: 8081}
-	healthcheck := service.newHealthcheck(false)
-
-	if _, _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
-		t.Fatal(err)
+	if (&blclient.Client{}).MemoryCheckpointEnabled() {
+		t.Fatal("uninitialized BoxLite client must not advertise memory_checkpoint")
 	}
-	payload := <-payloads
-	got, present := payload["capabilities"].([]any)
-	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"}
-	if !present || !slices.Equal(got, want) {
-		t.Fatalf("capabilities = %v (present=%t), want %v; body = %v", got, present, want, payload)
+	for _, tc := range []struct {
+		name     string
+		boxlite  *blclient.Client
+		build    func(*Service) *apiclient.RunnerHealthcheck
+		wantCaps []string
+	}{
+		{
+			name:     "nil boxlite client fails closed",
+			build:    func(s *Service) *apiclient.RunnerHealthcheck { return s.newHealthcheck(false) },
+			wantCaps: []string{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"},
+		},
+		{
+			name:     "uninitialized boxlite client fails closed",
+			boxlite:  &blclient.Client{},
+			build:    func(s *Service) *apiclient.RunnerHealthcheck { return s.newHealthcheck(false) },
+			wantCaps: []string{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"},
+		},
+		{
+			name:     "memory checkpoint disabled",
+			build:    func(s *Service) *apiclient.RunnerHealthcheck { return s.newHealthcheckWithCapabilities(false, false) },
+			wantCaps: []string{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"},
+		},
+		{
+			name:     "memory checkpoint enabled",
+			build:    func(s *Service) *apiclient.RunnerHealthcheck { return s.newHealthcheckWithCapabilities(false, true) },
+			wantCaps: []string{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration", "memory_checkpoint"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payloads := make(chan map[string]any, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				payloads <- payload
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+			config := apiclient.NewConfiguration()
+			config.Servers = apiclient.ServerConfigurations{{URL: server.URL}}
+			client := apiclient.NewAPIClient(config)
+			service := &Service{client: client, domain: "runner.test", apiPort: 8080, proxyPort: 8081, boxlite: tc.boxlite}
+			healthcheck := tc.build(service)
+
+			if _, _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
+				t.Fatal(err)
+			}
+			payload := <-payloads
+			rawCaps, present := payload["capabilities"].([]any)
+			if !present || len(rawCaps) != len(tc.wantCaps) {
+				t.Fatalf("capabilities = %v (present=%t), want %v; body = %v", rawCaps, present, tc.wantCaps, payload)
+			}
+			gotCaps := make([]string, len(rawCaps))
+			for i, c := range rawCaps {
+				s, ok := c.(string)
+				if !ok {
+					t.Fatalf("capabilities[%d] = %T (%v), want string; body = %v", i, c, c, payload)
+				}
+				gotCaps[i] = s
+			}
+			if !reflect.DeepEqual(gotCaps, tc.wantCaps) {
+				t.Fatalf("capabilities = %v, want %v; body = %v", gotCaps, tc.wantCaps, payload)
+			}
+		})
+	}
+}
+
+func TestCapabilitiesFor(t *testing.T) {
+	tests := []struct {
+		memoryCheckpointEnabled bool
+		want                    []string
+	}{
+		{memoryCheckpointEnabled: true, want: []string{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration", "memory_checkpoint"}},
+		{memoryCheckpointEnabled: false, want: []string{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"}},
+	}
+	for _, tc := range tests {
+		got := capabilitiesFor(tc.memoryCheckpointEnabled)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("capabilitiesFor(%t) = %v, want %v", tc.memoryCheckpointEnabled, got, tc.want)
+		}
 	}
 }
 

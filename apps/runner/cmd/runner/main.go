@@ -435,6 +435,7 @@ func buildBoxliteClientConfig(cfg *config.Config, logger *slog.Logger) blclient.
 	return blclient.ClientConfig{
 		Logger:               logger,
 		HomeDir:              cfg.BoxliteHomeDir,
+		VMM:                  cfg.BoxliteVMM,
 		KernelPath:           cfg.KernelPath,
 		ExperimentalFeatures: cfg.ExperimentalFeatures,
 		InsecureRegistries:   insecureRegs,

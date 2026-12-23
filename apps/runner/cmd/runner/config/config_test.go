@@ -92,6 +92,8 @@ func TestGetConfigRejectsInvalidSettings(t *testing.T) {
 		{"POLL_LIMIT", "101", "PollLimit"},
 		{"VOLUME_CLEANUP_INTERVAL", "9s", "VolumeCleanupInterval"},
 		{"VOLUME_STORAGE_BACKEND", "unknown", "VolumeStorageBackend"},
+		{"BOXLITE_VMM", "firecracker", "BOXLITE_VMM"},
+		{"BOXLITE_VMM", "Native", "BOXLITE_VMM"},
 	} {
 		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
 			cleanConfig(t)
@@ -179,5 +181,32 @@ func TestWithoutARegistryProxyNoLoginIsMadeUp(t *testing.T) {
 
 	if config.RegistryProxyPassword != "" || config.RegistryProxyUsername != "" {
 		t.Errorf("login = %q/%q with no proxy, want none", config.RegistryProxyUsername, config.RegistryProxyPassword)
+	}
+}
+
+func TestGetConfigBoxliteVMM(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "unset defaults to empty", raw: "", want: ""},
+		{name: "whitespace defaults to empty", raw: "   ", want: ""},
+		{name: "libkrun", raw: "libkrun", want: "libkrun"},
+		{name: "native trimmed", raw: " native ", want: "native"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanConfig(t)
+			t.Setenv("BOXLITE_API_URL", "https://api.example.test")
+			t.Setenv("BOXLITE_RUNNER_TOKEN", "runner-token")
+			t.Setenv("BOXLITE_VMM", tc.raw)
+			cfg, err := GetConfig()
+			if err != nil {
+				t.Fatalf("GetConfig() unexpected error: %v", err)
+			}
+			if cfg.BoxliteVMM != tc.want {
+				t.Fatalf("cfg.BoxliteVMM = %q, want %q", cfg.BoxliteVMM, tc.want)
+			}
+		})
 	}
 }

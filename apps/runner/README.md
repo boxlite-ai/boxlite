@@ -1451,8 +1451,18 @@ does not provide target recovery ownership.
 `EXPORT_CHECKPOINT` accepts an optional `kind`: `disk` (the default when omitted)
 requires a stopped source, and `full` requires a running source and native support
 for exporting memory. The runner checks the state under the source operation
-lease; it does not start or stop the source to make it eligible. The runner does
-not yet advertise the `memory_checkpoint` capability.
+lease; it does not start or stop the source to make it eligible.
+
+Select the VMM backend with `BOXLITE_VMM`: empty (default) or `libkrun` uses
+`libkrun`, and `native` selects the native BoxLite VMM. `BOXLITE_VMM=native`
+requires a readable absolute `BOXLITE_KERNEL_PATH` at startup; invalid
+`BOXLITE_VMM` values and missing kernel paths fail fast before runtime startup.
+When `Client.MemoryCheckpointEnabled()` confirms the configured VMM (`native`),
+a non-empty `BOXLITE_KERNEL_PATH`, and the `linux/amd64` host platform, the
+runner advertises `memory_checkpoint` alongside the compiled capabilities
+(`dto.CompiledCapabilities()`, including `filestore`, `direct-create-v1`,
+`volume-mount-options`, and `sync-exec`) in its healthcheck `capabilities`.
+Any other configuration stays fail-closed without `memory_checkpoint`.
 
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never

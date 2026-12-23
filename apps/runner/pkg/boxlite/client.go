@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -84,6 +85,7 @@ type Client struct {
 	volumeCleanup        volumeCleanupConfig
 
 	nestedVirtualizationAllowed bool
+	vmm                         boxlite.Vmm
 
 	// afterGuestStateCheck runs right after DialGuestPort's persisted-state
 	// check, before it fetches a handle. Tests use it to land a stop in that
@@ -97,6 +99,7 @@ type Client struct {
 type ClientConfig struct {
 	Logger                       *slog.Logger
 	HomeDir                      string
+	VMM                          string
 	KernelPath                   string
 	ExperimentalFeatures         string
 	InsecureRegistries           []string
@@ -333,8 +336,26 @@ func resolveHomeDir(configured string) (string, error) {
 // currentUser is the passwd lookup behind the last fallback; tests replace it.
 var currentUser = user.Current
 
+func parseVmm(raw string) (boxlite.Vmm, error) {
+	switch trimmed := strings.TrimSpace(raw); trimmed {
+	case "", string(boxlite.VmmLibkrun):
+		return boxlite.VmmLibkrun, nil
+	case string(boxlite.VmmNative):
+		return boxlite.VmmNative, nil
+	default:
+		return "", fmt.Errorf("invalid BOXLITE_VMM %q: must be %q or %q", trimmed, boxlite.VmmLibkrun, boxlite.VmmNative)
+	}
+}
+
 // NewClient creates a new BoxLite client backed by the BoxLite VM runtime.
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
+	vmm, err := parseVmm(config.VMM)
+	if err != nil {
+		return nil, err
+	}
+	if vmm == boxlite.VmmNative && strings.TrimSpace(config.KernelPath) == "" {
+		return nil, fmt.Errorf("BOXLITE_VMM=native requires BOXLITE_KERNEL_PATH")
+	}
 	if config.KernelPath != "" {
 		if !filepath.IsAbs(config.KernelPath) {
 			return nil, fmt.Errorf("BOXLITE_KERNEL_PATH must be absolute")
@@ -386,6 +407,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 
 	return &Client{
 		nestedVirtualizationAllowed: slices.Contains(features, "nested-virtualization"),
+		vmm:                         vmm,
 
 		runtime:             rt,
 		logger:              logger,
@@ -470,6 +492,16 @@ func (c *Client) Close() error {
 // NestedVirtualizationEnabled combines startup ENV authorization and current host support.
 func (c *Client) NestedVirtualizationEnabled() bool {
 	return c.nestedVirtualizationAllowed && nestedVirtualizationAvailable()
+}
+
+// MemoryCheckpointEnabled reports whether full VM memory checkpoint capture and
+// restore are supported for the configured VMM, kernel path, and current host platform.
+func (c *Client) MemoryCheckpointEnabled() bool {
+	return c != nil && memoryCheckpointSupported(c.vmm, c.kernelPath, runtime.GOOS, runtime.GOARCH)
+}
+
+func memoryCheckpointSupported(vmm boxlite.Vmm, kernelPath, goos, goarch string) bool {
+	return vmm == boxlite.VmmNative && strings.TrimSpace(kernelPath) != "" && goos == "linux" && goarch == "amd64"
 }
 
 // Create creates a new box (VM) from the given image and configuration.
@@ -611,7 +643,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			return "", "", lookupErr
 		}
 	}
-	if nested || boxDto.Privileged || c.kernelPath != "" {
+	if nested || boxDto.Privileged || c.kernelPath != "" || c.vmm == boxlite.VmmNative {
 		advanced, advancedErr := boxlite.NewAdvancedBoxOptions()
 		if advancedErr != nil {
 			return "", "", advancedErr
@@ -622,6 +654,11 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		if advancedErr = advanced.SetPrivileged(boxDto.Privileged); advancedErr != nil {
 			return "", "", advancedErr
+		}
+		if c.vmm == boxlite.VmmNative {
+			if advancedErr = advanced.SetVmm(c.vmm); advancedErr != nil {
+				return "", "", advancedErr
+			}
 		}
 		if c.kernelPath != "" {
 			if advancedErr = advanced.SetKernelPath(c.kernelPath); advancedErr != nil {
