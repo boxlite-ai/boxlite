@@ -8,7 +8,9 @@
 
 use super::{InitCtx, log_task_error, task_start};
 use crate::disk::{BackingFormat, Disk, DiskFormat, Qcow2Helper};
-use crate::images::{ContainerImageConfig, ImageDiskManager, ImageManager, ResolvedImage};
+use crate::images::{
+    ContainerImageConfig, ImageDiskManager, ImageManager, ResolvedImage, pinned_ref,
+};
 use crate::litebox::init::types::{ContainerRootfsPrepResult, USE_DISK_ROOTFS, USE_OVERLAYFS};
 use crate::pipeline::PipelineTask;
 use crate::runtime::layout::BoxFilesystemLayout;
@@ -492,21 +494,6 @@ async fn image_for_restart(
         }
     }
     images.pull(image_ref).await
-}
-
-/// `image_ref` pinned to `digest`: its registry and repository, any tag or
-/// digest it carried replaced. Kept as written rather than normalised, so an
-/// unqualified ref still resolves through the configured search registries.
-fn pinned_ref(image_ref: &str, digest: &str) -> String {
-    let name = image_ref
-        .split_once('@')
-        .map_or(image_ref, |(name, _)| name);
-    // A colon after the last slash is a tag; one before it is a registry port.
-    let name = match name.rsplit_once(':') {
-        Some((repository, tag)) if !tag.contains('/') => repository,
-        _ => name,
-    };
-    format!("{name}@{digest}")
 }
 
 /// Whether `image_ref` is pinned to a digest, and so names one build wherever

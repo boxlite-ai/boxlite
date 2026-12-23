@@ -96,7 +96,30 @@ pub unsafe extern "C" fn boxlite_box_export_with_options(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    unsafe { export_box(handle, dest, options, cb, user_data, out_error) }
+    unsafe { export_box(handle, dest, options, false, cb, user_data, out_error) }
+}
+
+/// # Safety
+/// The handle, path and callback follow the same rules as boxlite_box_export.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_export(
+    handle: *mut CBoxHandle,
+    dest: *const c_char,
+    cb: CBoxExportCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        export_box(
+            handle,
+            dest,
+            std::ptr::null(),
+            true,
+            cb,
+            user_data,
+            out_error,
+        )
+    }
 }
 
 /// Submit a trusted archive import.
@@ -134,6 +157,7 @@ unsafe fn export_box(
     handle: *mut BoxHandle,
     dest: *const c_char,
     options: *const CExportOptions,
+    migration: bool,
     cb: CBoxExportCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -160,10 +184,12 @@ unsafe fn export_box(
         let user_data = user_data as usize;
 
         handle_ref.tokio_rt.spawn(async move {
-            let result = lite
-                .export(ExportOptions { include_memory }, &dest)
-                .await
-                .and_then(|archive| archive_path_to_c_string(archive.path()));
+            let result = if migration {
+                lite.runner_export(&dest).await
+            } else {
+                lite.export(ExportOptions { include_memory }, &dest).await
+            }
+            .and_then(|archive| archive_path_to_c_string(archive.path()));
             push_event(
                 &queue,
                 RuntimeEvent::BoxExport {
