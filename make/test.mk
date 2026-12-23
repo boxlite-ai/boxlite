@@ -869,7 +869,8 @@ test\:apps\:dashboard\:quality:
 	@cd apps && node dashboard/scripts/quality.mjs
 
 test\:apps\:dashboard\:production: _ensure-apps-deps
-	@cd apps && VITE_BASE_API_URL=%BOXLITE_BASE_API_URL% yarn nx run dashboard:build:production --skip-nx-cache
+	@cd apps && VITE_BASE_API_URL=%BOXLITE_BASE_API_URL% \
+		yarn nx run dashboard:build:production --skip-nx-cache --outDir=../dist/dashboard-production
 	@cd apps && node --test dashboard/scripts/tests/production.test.mjs
 
 test\:apps\:ci-listener: _ensure-apps-deps

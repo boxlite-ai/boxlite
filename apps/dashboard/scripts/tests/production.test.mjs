@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 
-const bundle = fileURLToPath(new URL('../../../dist/apps/dashboard/', import.meta.url))
+const bundle = fileURLToPath(new URL('../../../dist/dashboard-production/', import.meta.url))
 const issuer = 'https://identity.example.test'
 const clientId = 'dashboard-ci'
 

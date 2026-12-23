@@ -85,8 +85,10 @@ From the repository root, run the same two browser checks as [Dashboard Tests](.
 | `make test:apps:dashboard:quality` | Signed-in journeys, accessibility and Lighthouse on a mock workspace. Keep loopback port 4173 free. |
 | `make test:apps:dashboard:production` | Production packaging and the sign-in request from a fresh browser. No account or credentials required. |
 
-The production check builds `apps/dist/apps/dashboard` with the [API image's configuration](../api/Dockerfile).
-It rejects the mock worker and follows **Return to BoxLite** from the error page.
+The production check uses the [API image's build settings](../api/Dockerfile) and writes to `apps/dist/dashboard-production`.
+This keeps the configured bundle in `apps/dist/apps/dashboard` intact while a local API serves it.
+
+The check rejects the mock worker and follows **Return to BoxLite** from the error page.
 
 ```text
 /auth-error.html → Console → /%BOXLITE_BASE_API_URL%/config → test provider → authorization request

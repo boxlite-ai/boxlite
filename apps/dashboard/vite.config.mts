@@ -8,8 +8,6 @@ import { defineConfig } from 'vite'
 import { analyzer } from 'vite-bundle-analyzer'
 import checker from 'vite-plugin-checker'
 
-const outDir = '../dist/apps/dashboard'
-
 export default defineConfig((mode) => ({
   root: __dirname,
   cacheDir: '../../node_modules/.vite/apps/dashboard',
@@ -52,9 +50,9 @@ export default defineConfig((mode) => ({
     {
       name: 'exclude-msw',
       apply: 'build',
-      writeBundle() {
-        if (mode.mode === 'production') {
-          const mswPath = path.resolve(__dirname, outDir, 'mockServiceWorker.js')
+      writeBundle({ dir }) {
+        if (mode.mode === 'production' && dir) {
+          const mswPath = path.join(dir, 'mockServiceWorker.js')
 
           if (fs.existsSync(mswPath)) {
             fs.rmSync(mswPath)
@@ -106,7 +104,7 @@ export default defineConfig((mode) => ({
     },
   },
   build: {
-    outDir,
+    outDir: '../dist/apps/dashboard',
     emptyOutDir: true,
     reportCompressedSize: true,
     commonjsOptions: {
