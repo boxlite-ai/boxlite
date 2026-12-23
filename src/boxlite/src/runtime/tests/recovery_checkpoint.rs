@@ -1332,3 +1332,84 @@ fn shutdown_sync_cleans_up_verified_live_paused_box() {
     assert!(!paused_layout.checkpoint_dir().exists());
     assert!(!paused_layout.pid_file_path().exists());
 }
+
+#[tokio::test]
+async fn shutdown_timeout_keeps_box_and_runtime_locks_until_paused_stop_worker_finishes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let (runtime, home) = create_test_runtime();
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn SIGTERM-ignoring process");
+    let mut ready_line = String::new();
+    BufReader::new(child.stdout.take().expect("stdout pipe"))
+        .read_line(&mut ready_line)
+        .expect("read ready signal");
+    assert_eq!(ready_line.trim(), "ready");
+    let paused_pid = child.id();
+    let _paused_child = ChildGuard(child);
+
+    let (paused_cfg, mut paused_state, paused_layout) = staged_checkpoint(&runtime);
+    paused_state.status = BoxStatus::Paused;
+    paused_state.pending_memory_restore = false;
+    paused_state.pid = Some(paused_pid);
+    paused_state.started_at = Some(chrono::Utc::now());
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    paused_state.set_lock_id(lock_id);
+    write_pid_file_with_fingerprint(&paused_layout.pid_file_path(), paused_pid);
+    runtime
+        .box_manager
+        .add_box(&paused_cfg, &paused_state)
+        .unwrap();
+    assert!(runtime.cached_box_impl(&paused_cfg.id).is_none());
+
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+
+    // Cancel shutdown while stop_by_signal's blocking worker is waiting in the 2s SIGTERM grace.
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        runtime.shutdown(None),
+    )
+    .await;
+    assert!(
+        timed_out.is_err(),
+        "shutdown should time out while SIGTERM-ignoring shim is in grace window"
+    );
+
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_none(),
+        "box lifecycle lock must remain held while detached stop worker is running"
+    );
+
+    drop(runtime);
+
+    assert!(
+        crate::runtime::lock::RuntimeLock::acquire(home.path()).is_err(),
+        "runtime lock must remain held after dropping runtime until detached stop worker finishes"
+    );
+
+    crate::BoxliteRuntime::drain_pending_rollbacks(Some(5))
+        .await
+        .expect("detached stop worker should finish and release locks");
+
+    assert!(
+        crate::runtime::lock::RuntimeLock::acquire(home.path()).is_ok(),
+        "runtime lock must be released after detached stop worker finishes"
+    );
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_some(),
+        "box lifecycle lock must be released after detached stop worker finishes"
+    );
+    assert!(
+        !crate::util::is_process_alive(paused_pid),
+        "paused shim process must be terminated and reaped once stop worker finishes"
+    );
+}

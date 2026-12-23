@@ -508,3 +508,98 @@ async fn concurrent_stop_escalates_and_reaps_once_when_launcher_ignores_term() {
     assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     layout.cleanup().unwrap();
 }
+
+#[tokio::test]
+async fn stop_by_signal_with_guard_retains_guard_until_worker_exits_and_drops_on_zero_budget() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag {
+        dropped: Arc<AtomicBool>,
+        notify: Option<mpsc::Sender<()>>,
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+            if let Some(tx) = self.notify.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct TestChildGuard(std::process::Child);
+    impl Drop for TestChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (_dir, id, layout) = test_layout();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready_line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready_line)
+        .unwrap();
+    assert_eq!(ready_line.trim(), "ready");
+    let pid = child.id();
+    let _child = TestChildGuard(child);
+
+    let process = PidRecord {
+        pid,
+        start_time: crate::util::process_start_time(pid),
+    };
+    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, process).await;
+
+    // Zero budget returns early and drops the guard immediately without spawning a worker.
+    let zero_dropped = Arc::new(AtomicBool::new(false));
+    let zero_result = vm
+        .stop_by_signal_with_guard(
+            Some(Duration::ZERO),
+            DropFlag {
+                dropped: Arc::clone(&zero_dropped),
+                notify: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        zero_result,
+        Err(boxlite_shared::BoxliteError::Engine(_))
+    ));
+    assert!(
+        zero_dropped.load(Ordering::Acquire),
+        "zero-budget stop_by_signal_with_guard must drop guard immediately"
+    );
+
+    // Cancelling the future must keep the guard alive until the blocking worker finishes.
+    let worker_dropped = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(200),
+        vm.stop_by_signal_with_guard(
+            None,
+            DropFlag {
+                dropped: Arc::clone(&worker_dropped),
+                notify: Some(tx),
+            },
+        ),
+    )
+    .await;
+    assert!(timed_out.is_err(), "expected stop timeout during 2s grace");
+    assert!(
+        !worker_dropped.load(Ordering::Acquire),
+        "guard must remain alive while detached stop worker is still running"
+    );
+
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("detached stop worker should drop guard after finishing");
+    assert!(worker_dropped.load(Ordering::Acquire));
+    assert!(!crate::util::is_process_alive(pid));
+    layout.cleanup().unwrap();
+}

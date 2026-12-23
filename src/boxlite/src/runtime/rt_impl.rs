@@ -389,7 +389,8 @@ pub(crate) fn rollback_registry_contains(target: &Weak<RollbackTracker>) -> bool
 }
 
 /// RAII token keeping `RollbackTracker` incremented until an in-flight
-/// `CleanupPayload` finishes releasing its resources and `op_lock`.
+/// `CleanupPayload` or detached stop worker finishes releasing its resources
+/// and locks.
 pub(crate) struct PendingRollbackGuard(Arc<RollbackTracker>);
 
 impl Drop for PendingRollbackGuard {
@@ -461,9 +462,10 @@ pub struct RuntimeImpl {
     /// no call site names a concrete backend — see [`crate::net::NetworkBackendFactory`].
     pub(crate) network_factory: Arc<dyn crate::net::NetworkBackendFactory>,
 
-    /// Runtime filesystem lock (held for lifetime). Prevent from multiple process run on same
-    /// BOXLITE_HOME directory
-    pub(crate) _runtime_lock: RuntimeLock,
+    /// Runtime filesystem lock (held for lifetime and shared with detached stop
+    /// workers). Prevents multiple runtimes from using the same BOXLITE_HOME
+    /// directory concurrently.
+    pub(crate) _runtime_lock: Arc<RuntimeLock>,
 
     // ========================================================================
     // SHUTDOWN COORDINATION
@@ -757,7 +759,7 @@ impl RuntimeImpl {
             disk_lock_manager,
             sync_cleanup_pending: AtomicBool::new(false),
             network_factory: crate::net::default_factory(),
-            _runtime_lock: runtime_lock,
+            _runtime_lock: Arc::new(runtime_lock),
             shutdown_token: CancellationToken::new(),
             pending_rollbacks: Arc::new(RollbackTracker::new()),
         });

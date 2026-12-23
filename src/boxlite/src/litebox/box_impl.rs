@@ -954,7 +954,12 @@ impl BoxImpl {
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> BoxliteResult<()> {
-        match self.with_operation(self.stop_inner(deadline)).await {
+        let result = async {
+            let op_guard = Arc::new(self.enter_operation().await?);
+            self.stop_inner_with_guard(deadline, Some(op_guard)).await
+        }
+        .await;
+        match result {
             Err(BoxliteError::NotFound(_))
                 if (self.auto_removed.load(Ordering::Acquire)
                     || (self.shutdown_token.is_cancelled()
@@ -967,7 +972,37 @@ impl BoxImpl {
         }
     }
 
+    #[cfg(test)]
     async fn stop_inner(&self, deadline: Option<tokio::time::Instant>) -> BoxliteResult<()> {
+        self.stop_inner_with_guard(deadline, None).await
+    }
+
+    async fn stop_inner_with_guard(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        op_guard: Option<Arc<crate::lock::OwnedLockGuard>>,
+    ) -> BoxliteResult<()> {
+        /// Keeps box and runtime locks plus the pending-rollback count held
+        /// until a detached stop worker returns from `stop_with_timeout`.
+        ///
+        /// Field drop order is significant:
+        /// 1. Release the per-box lifecycle lock first.
+        /// 2. Release the runtime home lock second.
+        /// 3. Decrement the pending-rollback count last so
+        ///    `drain_pending_rollbacks()` only returns after both locks are
+        ///    released (matching `CleanupPayload`).
+        struct StopWorkerGuard {
+            _op_guard: Option<Arc<crate::lock::OwnedLockGuard>>,
+            _runtime_lock: Arc<crate::runtime::lock::RuntimeLock>,
+            _pending_rollback: crate::runtime::rt_impl::PendingRollbackGuard,
+        }
+
+        let make_stop_guard = || StopWorkerGuard {
+            _op_guard: op_guard.as_ref().map(Arc::clone),
+            _runtime_lock: Arc::clone(&self.runtime._runtime_lock),
+            _pending_rollback: self.runtime.begin_rollback(),
+        };
+
         let t0 = Instant::now();
 
         let (status, state_pid, run) = {
@@ -1093,9 +1128,13 @@ impl BoxImpl {
                 // process signals nothing and keeps the original exit record.
                 let remaining = remaining.map(|left| left.saturating_sub(started.elapsed()));
                 if flushed {
-                    live.vm.stop_after_guest(remaining).await?;
+                    live.vm
+                        .stop_after_guest_with_guard(remaining, make_stop_guard())
+                        .await?;
                 } else {
-                    live.vm.stop_by_signal(remaining).await?;
+                    live.vm
+                        .stop_by_signal_with_guard(remaining, make_stop_guard())
+                        .await?;
                 }
                 stopped_by_handler = true;
             }
@@ -1108,7 +1147,8 @@ impl BoxImpl {
                 engine: self.config.engine_kind,
                 process,
             });
-            vm.stop_by_signal(remaining).await?;
+            vm.stop_by_signal_with_guard(remaining, make_stop_guard())
+                .await?;
             match crate::util::PidFileReader::at(self.layout.pid_file_path())
                 .inspect_for_pid(state_pid)
             {
