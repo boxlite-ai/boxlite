@@ -86,6 +86,13 @@ async fn mock_artifacts_and_batches_are_scoped() {
     let release = c.prepare(MOCK, &sha).await.unwrap();
     let candidate = cloud().capacity(NOW).await.unwrap().candidates.remove(1);
     let b = release.batch("p1", REQUEST, &candidate, 1).unwrap();
+    for count in [2, 4, 5] {
+        assert!(release.batch("p1", REQUEST, &candidate, count).is_err());
+        let mut oversized = b.clone();
+        oversized.count = count;
+        oversized.body["count"] = json!(count.to_string());
+        assert!(c.submit(&oversized).await.is_err());
+    }
     assert_eq!(b.body["namePattern"], "ultra-next-p1-####");
     assert_eq!(
         b.body["instanceProperties"]["labels"]["boxlite-stage"],

@@ -1,3 +1,7 @@
+/// Upper bound shared by the ultra mock control plane and its test peers.
+/// Individual pool and regional limits may be lower.
+pub const ULTRA_MOCK_MAX_INSTANCES: u32 = 4;
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PoolConfig {
     pub config_version: u64,

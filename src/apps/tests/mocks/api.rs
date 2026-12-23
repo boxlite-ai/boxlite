@@ -60,7 +60,8 @@ fn config(region: &str) -> Result<(PoolConfig, String)> {
             && cfg["gcp"]["bucket"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("ultra-mock-") && s.len() > "ultra-mock-".len())
-            && pool.max_instances.min(pool.regions[0].max_instances) <= 2
+            && pool.max_instances.min(pool.regions[0].max_instances)
+                <= cp_contracts::config::ULTRA_MOCK_MAX_INSTANCES
             && pool.regions[0].region_id == region,
     )?;
     Ok((
@@ -200,7 +201,8 @@ impl Api {
                         && b.version.starts_with("mock-"),
                 )?;
                 let prior = self.fleet.get(&b.id);
-                ensure(self.env != "ultra" || prior.is_some() || self.fleet.len() < 2)?;
+                let limit = self.pool.max_instances.min(area.max_instances) as usize;
+                ensure(self.env != "ultra" || prior.is_some() || self.fleet.len() < limit)?;
                 let h = Host::beat(
                     b,
                     prior,

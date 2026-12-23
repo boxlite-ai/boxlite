@@ -403,3 +403,68 @@ async fn one_minute_peak_expires_before_the_next_test_drain() {
         );
     }
 }
+
+#[tokio::test]
+async fn ultra_queue_fills_four_slots_once_and_reclaims_one_per_minute() {
+    let b = budget();
+    let mut engine = Engine::configured(0.3, ScaleIn::ULTRA_TEST).unwrap();
+    let mut rows = queue();
+    for row in &mut rows {
+        row.operation.requested.cpu_milli = 4000;
+    }
+    let grants = [quota()];
+    let pair = hosts(0);
+    for (existing, unseen, expected) in [(2, 0, 2), (2, 2, 0), (3, 1, 0), (4, 0, 0)] {
+        let mut i = input(0, &pair[..existing], &b);
+        i.limits.min = 1;
+        i.limits.max = 4;
+        i.limits.unseen = unseen;
+        i.waiting = &rows;
+        i.grants = &grants;
+        let d = engine.decide(i).await.unwrap();
+        assert_eq!(d.eligible, 5);
+        assert_eq!(d.add, [expected]);
+    }
+
+    // Production still batches. The isolated rehearsal limits the whole
+    // decision to one VM even if multiple placements are possible.
+    for (existing, unseen, unknown, last_ready, expected) in [
+        (2, 0, false, 0, 1),
+        (2, 1, false, 0, 0),
+        (2, 0, true, 0, 0),
+        (3, 0, false, 1, 0),
+        (3, 0, false, 0, 1),
+        (4, 0, false, 0, 0),
+    ] {
+        let mut i = input(10, &pair[..existing], &b);
+        i.limits.single_step = true;
+        i.limits.max = 4;
+        i.limits.unknown = unknown;
+        i.limits.unseen = unseen;
+        i.limits.last_ready_ms = last_ready;
+        i.waiting = &rows;
+        i.grants = &grants;
+        assert_eq!(Engine::default().decide(i).await.unwrap().add, [expected]);
+    }
+
+    let mut remaining = 4;
+    let mut reclaimed_at: Option<u64> = None;
+    for tick in 1..=76 {
+        let now = tick * 5_000;
+        let fleet = hosts(now);
+        let mut i = input(now, &fleet[4 - remaining..4], &b);
+        i.limits.min = 1;
+        i.limits.max = 4;
+        i.limits.last_ready_ms = 5_000;
+        i.limits.reclaimed = u32::from(reclaimed_at.is_some_and(|t| now - t < 60_000));
+        let d = engine.decide(i).await.unwrap();
+        if matches!(tick, 37 | 49 | 61) {
+            assert_eq!(d.drain, [(5 - remaining).to_string()]);
+            remaining -= 1;
+            reclaimed_at = Some(now);
+        } else {
+            assert!(d.drain.is_empty(), "unexpected drain at {now} ms");
+        }
+    }
+    assert_eq!(remaining, 1);
+}

@@ -63,9 +63,11 @@ print(canonical(compile_pool("ultra", deploy, stacks(), 7)))
     assert_eq!(settings.gcp.bucket, "ultra-mock-artifacts");
     assert_eq!(settings.mode, "observe");
     assert!(settings.test_scale_in && settings.policy().is_ok());
+    assert_eq!(settings.pool.max_instances, 4);
+    assert_eq!(settings.pool.regions[0].max_instances, 4);
     let mut oversized = settings.clone();
-    oversized.pool.max_instances = 3;
-    oversized.pool.regions[0].max_instances = 3;
+    oversized.pool.max_instances = 5;
+    oversized.pool.regions[0].max_instances = 5;
     assert!(oversized.policy().is_err());
     let mut normal = settings;
     normal.gcp.bucket = "ultra-artifacts".into();
