@@ -30,6 +30,7 @@ import {
   exportBlockReason,
   migrationImageChecks,
   migrationAgentTarget,
+  pruneMigrationProbes,
   SourceCheck,
   migrationTargets,
 } from '../utils/runner-migration'
@@ -94,6 +95,7 @@ export class BoxMigrationService {
       for (const box of boxes) {
         const checked = checks.get(box.id)
         if (checked === 'blocked' || checked === 'mounts' || checked === 'checking') continue
+        if (typeof checked === 'object' && 'retryAt' in checked && Date.now() < checked.retryAt) continue
         try {
           await this.stopForDrain(box, checked)
         } catch (error) {
@@ -155,7 +157,7 @@ export class BoxMigrationService {
       if (!source?.draining || exportBlockReason(box, source, prefix)) return
       if ((await em.findOneBy(BoxCheckpointState, { boxId: box.id }))?.activeJobId) return
       if (await em.existsBy(BoxMigration, { boxId: box.id, state: Not(BoxMigrationState.COMPLETED) })) return
-      if (typeof checked === 'object') {
+      if (typeof checked === 'object' && 'agentsFor' in checked) {
         const target = await migrationAgentTarget(
           em,
           box.id,
@@ -163,7 +165,7 @@ export class BoxMigrationService {
           checked.agentsFor,
         )
         if (target.state === 'probe') {
-          await this.jobService.createJob(
+          const probe = await this.jobService.createJob(
             null,
             JobType.IMPORT_BOX,
             target.id,
@@ -172,12 +174,13 @@ export class BoxMigrationService {
             { checkAgentsFor: checked.agentsFor },
             { boxSnapshot: box },
           )
+          await pruneMigrationProbes(em, probe)
         }
         if (target.state !== 'ready') return
         targetId = target.id
         expiresAt = target.expiresAt
       } else {
-        await this.jobService.createJob(
+        const probe = await this.jobService.createJob(
           null,
           JobType.EXPORT_BOX,
           box.runnerId,
@@ -186,6 +189,7 @@ export class BoxMigrationService {
           { checkImageAt: box.updatedAt.toISOString() },
           { boxSnapshot: box },
         )
+        await pruneMigrationProbes(em, probe)
         return
       }
     }

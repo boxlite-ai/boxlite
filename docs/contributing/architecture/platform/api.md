@@ -1699,16 +1699,16 @@ Time ─────────────────────────
 Runner A    Drain begins ────────▶ Drain commits
                                        │
 Top-up      Reads eligible ────────────┼─▶ Finishes creation
-                                       │   └─ Unassigned → delete
+                                       │   └─ Unassigned → delete on next sweep
 Claim       Reads eligible ────────────┼─▶ Transfers ownership
                                        │   └─ Tenant owns Box → keep
 New claim                              └─▶ Reads draining → skip A
 ```
 
 Drain requests deletion of unassigned stock even when the Redis counter
-reset fails. The caller still receives the reset error. A Box still being created is
-checked when its state changes, and the minute sweep catches late arrivals
-while the Runner remains draining.
+reset fails. The caller still receives the reset error. The minute sweep
+picks up stock that finishes creating after the initial pass while the
+Runner remains draining. A successful tenant claim prevents deletion.
 A Box claimed during the transition follows the tenant's ordinary 72-hour
 rule, measured from the tenant's continuous compute usage.
 
@@ -1718,8 +1718,11 @@ replaces only the deficit. Canceling drain restores eligibility without
 reversing a deletion request.
 
 A tenant Box that stops on a draining Runner enters migration immediately, regardless
-of uptime. The API commits the stopped state and the migration row together,
-then requests export.
+of uptime. Stop receipts and runtime exits update the Box and its last activity
+in one SQL statement. If the source is draining, that statement also registers
+the migration using the exact timestamp returned by the Box write. The API
+requests export after commit. If drain begins after the statement takes its
+snapshot, the start guard protects the Box until the minute sweep registers it.
 
 A manual start on the draining source returns HTTP 409
 and a proxy wake leaves the Box stopped. Retry on the new owner or cancel
@@ -1753,10 +1756,17 @@ mount information cannot authorize a forced stop.
 ```
 
 The API matches the target's check to this Box and source job. A positive
-check lasts at most three minutes. A negative check delays that target for
-one minute and gives untested candidates priority. Migration can probe
+check lasts at most three minutes. A failed check delays that target for
+five minutes and gives untested candidates priority. A failed source check
+also waits five minutes before retrying the same Box version. A new version
+needs a fresh check. Migration can probe
 eligible Runners beyond the top ten. A pending check occupies only its
 Runner's slot, so another target can respond if that Runner goes offline.
+
+A retry removes older finished checks that it supersedes. An Agent retry
+keeps checks for other destinations. Capture, restore and cleanup dispatches
+retire obsolete checks for the Box. Pending and running probes and actual
+backup jobs are excluded from this pruning.
 
 A blocked running Box stays up.
 Checking capacity does not reserve the target. If capacity disappears after
@@ -1808,6 +1818,13 @@ operation. It prefers compatible Runners that have not recently rolled back
 this Box version. If B is the only candidate, it can be selected again.
 
 The migration worker checks pending exports and imports every ten seconds.
+It skips retries for one minute when a source cannot start capture, no
+compatible target is available, or all target Agent checks are in backoff.
+The filter runs before choosing the next 100 rows and looking up candidates.
+Concurrent API replicas may still select the same rows. If another replica
+has updated the check time, the later writer skips the stale snapshot.
+If the source loses capture capability before claiming its job, drain status
+reports the reason. The same pending job can resume when capability returns.
 A busy Box is skipped for this pass so other transfers can advance.
 The next scan retries it. The same rule applies when a scan replays a
 completion receipt. Direct completion callbacks wait for the current writer.

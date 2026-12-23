@@ -2152,6 +2152,11 @@ export class BoxService {
       updateData.desiredState = desiredState
     }
 
+    if (newState === BoxState.STOPPED) {
+      if (box.pending) throw new BoxConflictError()
+      await this.boxRepository.update(box.id, { updateData, entity: box })
+      return
+    }
     await this.boxRepository.updateWhere(box.id, {
       updateData,
       whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState, runnerId: box.runnerId },
@@ -2168,21 +2173,6 @@ export class BoxService {
     await this.reclaimPoolBoxes([runnerId])
   }
 
-  // A pending create must settle before deletion can use the lifecycle slot.
-  @OnEvent(BoxEvents.STATE_UPDATED)
-  private async reclaimSettledPoolBox({ box }: BoxStateUpdatedEvent) {
-    if (
-      box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION ||
-      !box.runnerId ||
-      box.pending ||
-      box.desiredState === BoxDesiredState.DESTROYED
-    )
-      return
-    if (await this.runnerRepository.existsBy({ id: box.runnerId, draining: true })) {
-      await this.reclaimPoolBoxes([box.runnerId], box.id)
-    }
-  }
-
   @Cron(CronExpression.EVERY_MINUTE, { name: 'handle-unschedulable-runners' })
   @LogExecution('handle-unschedulable-runners')
   @WithInstrumentation()
@@ -2191,10 +2181,9 @@ export class BoxService {
     if (runners.length) await this.reclaimPoolBoxes(runners.map((runner) => runner.id))
   }
 
-  private async reclaimPoolBoxes(runnerIds: string[], id?: string) {
+  private async reclaimPoolBoxes(runnerIds: string[]) {
     const boxes = await this.boxRepository.find({
       where: {
-        ...(id && { id }),
         runnerId: In(runnerIds),
         organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
         pending: false,

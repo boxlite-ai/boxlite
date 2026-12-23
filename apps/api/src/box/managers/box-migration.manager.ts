@@ -5,7 +5,17 @@ import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
 import { BoxEvents } from '../constants/box-events.constants'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { DataSource, EntityManager, In, IsNull, MoreThanOrEqual, Not, Raw } from 'typeorm'
+import {
+  DataSource,
+  EntityManager,
+  FindOptionsWhere,
+  In,
+  IsNull,
+  LessThanOrEqual,
+  MoreThanOrEqual,
+  Not,
+  Raw,
+} from 'typeorm'
 import { setTimeout } from 'timers/promises'
 import { TrackJobExecution } from '../../common/decorators/track-job-execution.decorator'
 import { TrackableJobExecutions } from '../../common/interfaces/trackable-job-executions'
@@ -23,13 +33,19 @@ import { JobService } from '../services/job.service'
 import { RunnerService } from '../services/runner.service'
 import { BoxMigrationJobReceiver } from '../services/box-migration-job-receiver.service'
 import {
+  AGENT_BLOCK,
+  CAPTURE_BLOCK,
   canReceive,
-  lockMigration,
   exportBlockReason,
-  migrationTargets,
+  lockMigration,
   migrationAgentTarget,
+  migrationTargets,
+  pruneMigrationProbes,
   restoreRequest,
+  supportsMigration,
 } from '../utils/runner-migration'
+
+const NO_TARGET = 'No compatible target runner'
 
 interface Dispatch {
   type: JobType
@@ -61,21 +77,29 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     if (row && !row.activeJobId) await this.advance(row)
   }
 
-  @Cron(CronExpression.EVERY_10_SECONDS, { name: 'box-migration-submit' })
+  @Cron(CronExpression.EVERY_10_SECONDS, { name: 'box-migration-submit', waitForCompletion: true })
   @TrackJobExecution()
   async submitMigrationJobs() {
-    await this.sweep([State.PENDING_EXPORT, State.PENDING_IMPORT])
+    // Filter before LIMIT and before the per-Box target lookup. Receipts,
+    // pinned retries and cancellations of real captures stay on the fast path.
+    const state = In([State.PENDING_EXPORT, State.PENDING_IMPORT])
+    await this.sweep([
+      { state, blockReason: IsNull() },
+      { state, checkedAt: LessThanOrEqual(new Date(Date.now() - 60_000)) },
+      { state: State.PENDING_EXPORT, exportJobId: Not(IsNull()) },
+      { state: State.PENDING_IMPORT, blockReason: Not(In([NO_TARGET, AGENT_BLOCK])) },
+    ])
   }
 
   @Cron(CronExpression.EVERY_MINUTE, { name: 'box-migration-rollback-submit' })
   @TrackJobExecution()
   async submitRollbackJobs() {
-    await this.sweep([State.PENDING_ROLLBACK, State.PENDING_DISCARD_EXPORTED])
+    await this.sweep([{ state: In([State.PENDING_ROLLBACK, State.PENDING_DISCARD_EXPORTED]) }])
   }
 
-  private async sweep(states: State[]) {
+  private async sweep(where: FindOptionsWhere<BoxMigration>[]) {
     const rows = await this.dataSource.getRepository(BoxMigration).find({
-      where: { state: In(states) },
+      where,
       relations: { box: true },
       loadEagerRelations: false,
       order: { checkedAt: 'ASC', boxId: 'ASC' },
@@ -132,7 +156,10 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       )
         return false
       const source = await em.findOneBy(Runner, { id: m.sourceRunnerId })
-      if (source?.draining) return false
+      if (source?.draining) {
+        if (!supportsMigration(source)) m.blockReason = CAPTURE_BLOCK
+        return false
+      }
       if (!(await this.failUnclaimed(em, job.id, 'Drain canceled before export was claimed'))) return false
       // The source never received this capture. There is no archive to roll back.
       await em.delete(BoxMigration, m.boxId)
@@ -183,11 +210,17 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       const locked = await lockMigration(em, row.boxId, 'skip_locked')
       if (!locked || locked.migration.operationId !== row.operationId || locked.migration.state !== row.state) return
       const { box, migration: m, undisturbed } = locked
+      // A staggered replica may already have checked this same snapshot
+      // while candidate selection was in progress outside the transaction.
+      if (m.checkedAt?.getTime() !== row.checkedAt?.getTime()) return
       m.checkedAt = new Date()
       if (m.activeJobId) {
         const receipt = await em.findOneByOrFail(Job, { id: m.activeJobId })
+        // A pending capture can become claimable again, or be claimed
+        // between scans. Only clear the temporary capability warning.
+        if (m.state === State.PENDING_EXPORT && m.blockReason === CAPTURE_BLOCK) m.blockReason = null
         if (await this.releaseUnclaimed(em, m, box, receipt)) return
-        await em.update(BoxMigration, m.boxId, { checkedAt: m.checkedAt })
+        await em.update(BoxMigration, m.boxId, { checkedAt: m.checkedAt, blockReason: m.blockReason })
         return { receipt }
       }
       const action = await this.nextAction(em, m, box, undisturbed, candidates)
@@ -205,6 +238,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
           box.id,
           action.payload,
         )
+        await pruneMigrationProbes(em, job)
         // A probe cannot publish a candidate. Only a restore owns a target sequence.
         if (!action.payload.checkAgentsFor) {
           m.activeJobId = job.id
@@ -280,7 +314,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     const target = pinned && (await em.findOne(Runner, { where: { id: pinned }, lock: { mode: 'pessimistic_read' } }))
     if (!canReceive(box, target || null)) {
       if (m.runnerId) m.state = State.PENDING_ROLLBACK
-      m.blockReason = 'No compatible target runner'
+      m.blockReason = NO_TARGET
       return null
     }
     if (probe) {

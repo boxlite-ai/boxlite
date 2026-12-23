@@ -1020,7 +1020,6 @@ export class RunnerService {
       blocked: IMAGE_BLOCK,
       mounts: MOUNT_BLOCK,
       checking: 'Checking the original image digest for migration',
-      failed: 'Source image or mount check failed. Waiting to retry',
       ready: 'Source image verified. Waiting for the next drain scan',
     }
     const checkpointing = new Set(busy.map((row) => row.boxId))
@@ -1038,6 +1037,8 @@ export class RunnerService {
         if (!reason) {
           if (checkpointing.has(box.id)) reason = 'Box has an active checkpoint job'
           else if (!candidates.length) reason = 'No compatible target runner'
+          else if (typeof check === 'object' && 'retryAt' in check)
+            reason = 'Source image or mount check failed. Waiting to retry'
           else if (typeof check === 'object') {
             reason = (await migrationAgentTarget(this.dataSource.manager, box.id, candidates, check.agentsFor)).reason
           } else {
@@ -1078,8 +1079,8 @@ export class RunnerService {
   async updateDrainingStatus(id: string, draining: boolean): Promise<Runner> {
     // FOR UPDATE against the decommission transition: the save below writes the
     // whole entity, so without it the `state` read here could be written back
-    // over a DECOMMISSIONED that landed in between. Assignments hold no lock on
-    // this row, so nothing else waits on this.
+    // over a DECOMMISSIONED that landed in between. Start and migration
+    // eligibility checks can hold a shared lock on this row.
     const runner = await this.dataSource.transaction(async (entityManager) => {
       const current = await entityManager.findOne(Runner, {
         where: { id },

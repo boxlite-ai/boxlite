@@ -337,9 +337,7 @@ describe('BoxService image reporting', () => {
     }
     const service = Object.create(BoxService.prototype) as BoxService
     Object.assign(service as any, {
-      // The ERROR case runs on past the image report into the real state
-      // update, so the write it ends with has to exist.
-      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere: jest.fn() },
+      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere: jest.fn(), update: jest.fn() },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
       imagePullFailureService: passThroughPullFailures(),
@@ -469,13 +467,14 @@ describe('BoxService stale runner state reports', () => {
     const box = { ...stoppedBox, state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, ...previousFailure }
     const service = Object.create(BoxService.prototype) as BoxService
     const updateWhere = jest.fn()
+    const update = jest.fn()
     Object.assign(service as any, {
-      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere },
+      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere, update },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
       imagePullFailureService: passThroughPullFailures(),
     })
-    return { service, updateWhere, box }
+    return { service, updateWhere, update, box }
   }
 
   /**
@@ -502,11 +501,11 @@ describe('BoxService stale runner state reports', () => {
    * runner is news the control plane must record.
    */
   it('still records a stopped report for a started box', async () => {
-    const { service, updateWhere } = makeLifecycleService()
+    const { service, update } = makeLifecycleService()
 
     await service.updateState('box-1', BoxState.STOPPED)
 
-    expect(updateWhere).toHaveBeenCalledWith(
+    expect(update).toHaveBeenCalledWith(
       'box-1',
       expect.objectContaining({
         updateData: expect.objectContaining({ state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
@@ -514,7 +513,7 @@ describe('BoxService stale runner state reports', () => {
     )
     // The marker answers whose words the errorReason carries; a stop report
     // carries none, so the write leaves it alone rather than clearing it.
-    expect(updateWhere.mock.calls[0][1].updateData).not.toHaveProperty('runnerReported')
+    expect(update.mock.calls[0][1].updateData).not.toHaveProperty('runnerReported')
   })
 
   /**

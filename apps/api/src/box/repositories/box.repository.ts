@@ -48,6 +48,16 @@ import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 const PG_LOCK_TIMEOUT_CODE = '55P03'
 const PG_FOREIGN_KEY_VIOLATION_CODE = '23503'
 
+// Both stop and the parked sweep copy the exact PostgreSQL timestamp.
+// Only a completed operation can be replaced by another drain.
+const OPEN_MIGRATIONS = `
+  INSERT INTO box_migration ("boxId", state, "sourceRunnerId", "updatedAt")
+  SELECT id, '${BoxMigrationState.PENDING_EXPORT}', "runnerId", "updatedAt" FROM migration_source
+  ON CONFLICT ("boxId") DO UPDATE SET state = EXCLUDED.state, "updatedAt" = EXCLUDED."updatedAt",
+    "sourceRunnerId" = EXCLUDED."sourceRunnerId", "operationId" = gen_random_uuid(), "runnerId" = NULL,
+    "activeJobId" = NULL, "exportJobId" = NULL, archive = NULL, "arcPath" = '', "targetSequence" = 0, "blockReason" = NULL
+  WHERE box_migration.state = '${BoxMigrationState.COMPLETED}' RETURNING "boxId"`
+
 // Cap how long the proxy auto-start UPDATE waits to acquire the box row's
 // write lock. Concurrent start/stop/sync go through updateWhere(), which holds
 // a pessimistic_write lock on the same row; there is no global statement/lock
@@ -713,28 +723,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       throw new NotFoundException({ message: 'Box not found', code: 'not_found' })
     }
 
-    // Job receipts and polling share the stop transaction with Runner exits.
-    if (
-      updateData.state === BoxState.STOPPED &&
-      box.runnerId &&
-      box.state !== BoxState.STOPPED &&
-      box.desiredState === BoxDesiredState.STOPPED &&
-      maxCreatedBoxes === undefined
-    ) {
-      const updated = await this.updateWhere(id, {
-        updateData,
-        cause: params.cause,
-        whereCondition: {
-          runnerId: box.runnerId,
-          organizationId: whereOrganizationId ?? box.organizationId,
-          state: whereLifecycle?.state ?? box.state,
-          desiredState: whereLifecycle?.desiredState ?? box.desiredState,
-          pending: whereLifecycle?.pending ?? box.pending,
-        },
-      })
-      return Object.assign(box, updated)
-    }
-
     const previousBox = { ...box }
 
     Object.assign(box, updateData)
@@ -1327,15 +1315,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * @returns How many boxes got a migration — the rows the guard let through.
    */
   private async openMigrations(entityManager: EntityManager, parked: ParkedBox[]): Promise<number> {
-    // Copy the database timestamp without rounding its microseconds in JavaScript.
     const rows: Array<{ boxId: string }> = await entityManager.query(
-      `INSERT INTO box_migration ("boxId", state, "sourceRunnerId", "updatedAt")
-       SELECT id, $2, "runnerId", "updatedAt" FROM box WHERE id = ANY($1)
-       ON CONFLICT ("boxId") DO UPDATE SET state = EXCLUDED.state, "updatedAt" = EXCLUDED."updatedAt",
-         "sourceRunnerId" = EXCLUDED."sourceRunnerId", "operationId" = gen_random_uuid(), "runnerId" = NULL,
-         "activeJobId" = NULL, "exportJobId" = NULL, archive = NULL, "arcPath" = '', "targetSequence" = 0, "blockReason" = NULL
-       WHERE box_migration.state = $3 RETURNING "boxId"`,
-      [parked.map((box) => box.id), BoxMigrationState.PENDING_EXPORT, BoxMigrationState.COMPLETED],
+      `WITH migration_source AS (SELECT id, "runnerId", "updatedAt" FROM box WHERE id = ANY($1))
+       ${OPEN_MIGRATIONS}`,
+      [parked.map((box) => box.id)],
     )
     return rows.length
   }
@@ -1572,7 +1555,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   }
 
   private async updateWithLastActivity(
-    previousBox: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'organizationId'>,
+    previousBox: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'organizationId' | 'runnerId'>,
     updateData: Partial<Box>,
     box: Box,
   ): Promise<void> {
@@ -1592,7 +1575,22 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         organizationId: previousBox.organizationId,
       })
       .returning(EXEC_SNAPSHOT_PROJECTION)
+    const stopped =
+      previousBox.state !== BoxState.STOPPED &&
+      box.state === BoxState.STOPPED &&
+      box.desiredState === BoxDesiredState.STOPPED &&
+      !box.pending
+    if (stopped) update.andWhere('"runnerId" IS NOT DISTINCT FROM :source', { source: previousBox.runnerId ?? null })
     const [updateStatement, parameters] = update.getQueryAndParameters()
+    const checkDrain = stopped && previousBox.runnerId && box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION
+    // Read the new stamp from RETURNING. A drain begun after the statement
+    // snapshot is covered by the parked sweep and the start-side guard.
+    const migration = checkDrain
+      ? `, migration_source AS (
+         SELECT b.id, b."runnerId", b."updatedAt" FROM updated_box b
+         JOIN runner r ON r.id = b."runnerId" WHERE r.draining
+       ), opened AS (${OPEN_MIGRATIONS})`
+      : ''
     const rows = (await this.manager.query(
       `WITH updated_box AS (${updateStatement}), activity AS (
          INSERT INTO box_last_activity ("boxId", "lastActivityAt")
@@ -1600,13 +1598,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
          ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
          RETURNING "boxId"
        )
-       SELECT updated_box.* FROM updated_box`,
+       ${migration}
+       SELECT updated_box.*${checkDrain ? ', EXISTS(SELECT 1 FROM opened) AS opened' : ''} FROM updated_box`,
       parameters,
-    )) as Array<Partial<Box>>
+    )) as Array<Partial<Box> & { opened?: boolean }>
     if (rows.length === 0) throw new BoxConflictError()
-    // Same write-through contract as the admission branch: the row as of this
-    // write is the authoritative projection for the caller's in-memory entity.
-    Object.assign(box, rows[0])
+    const { opened, ...stamped } = rows[0]
+    Object.assign(box, stamped)
+    if (opened) this.eventEmitter.emit(BoxEvents.MIGRATION_OPENED, box.id)
   }
 
   /**

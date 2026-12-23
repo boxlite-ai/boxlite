@@ -35,21 +35,20 @@ export function exportBlockReason(box: Box, source: Runner, prefix?: string): st
   if (box.volumes?.length) return 'Box has attached volumes'
   if (box.secrets?.length) return 'Box has secrets'
   if (!prefix) return 'Checkpoint archive storage is not configured'
-  if (!supportsMigration(source)) return 'Source runner cannot capture a migration'
+  if (!supportsMigration(source)) return CAPTURE_BLOCK
   return null
 }
 
+export const CAPTURE_BLOCK = 'Source runner cannot capture a migration'
 export const MOUNT_BLOCK = 'Unsupported source mounts for migration'
 export const IMAGE_BLOCK = 'Cannot pin the original image digest for migration'
 const AGENT_CHECK = 'Checking destination Agent tools for migration'
-const AGENT_BLOCK = 'Destination Agent tools unavailable. Waiting to retry'
+export const AGENT_BLOCK = 'Destination Agent tools unavailable. Waiting to retry'
 
-export type SourceCheck = 'checking' | 'blocked' | 'mounts' | 'ready' | 'failed' | { agentsFor: string }
+export type SourceCheck = 'checking' | 'blocked' | 'mounts' | 'ready' | { retryAt: number } | { agentsFor: string }
 
-// A successful preparation covers two missed minute scans. A failed one
-// lets the next scan try again without re-uploading the disk.
 const AGENT_READY_MS = 3 * 60_000
-const AGENT_RETRY_MS = 60_000
+const PROBE_RETRY_MS = 5 * 60_000
 
 type AgentTarget =
   | { state: 'ready'; id: string; expiresAt: number; reason: string }
@@ -74,6 +73,23 @@ export async function expireMigrationProbes(dataSource: DataSource) {
   )
 }
 
+// The replacement must already exist. Bound deletion to older terminal
+// checks for this Box and leave real backup jobs and in-flight probes alone.
+// An Agent retry supersedes only that destination's previous check.
+export async function pruneMigrationProbes(manager: EntityManager, job: Job) {
+  const agentRetry = job.type === JobType.IMPORT_BOX && !!job.getPayload()?.checkAgentsFor
+  await manager.query(
+    `DELETE FROM job old USING job replacement
+     WHERE replacement.id = $1 AND old."resourceId" = replacement."resourceId"
+       AND old."resourceType" = $2 AND old."createdAt" < replacement."createdAt"
+       AND old.status IN ('COMPLETED','FAILED') AND old."completedAt" IS NOT NULL
+       AND ((old.type = $3 AND old.payload::jsonb ? 'checkImageAt' AND NOT $5)
+         OR (old.type = $4 AND old.payload::jsonb ? 'checkAgentsFor'
+             AND (NOT $5 OR old."runnerId" = replacement."runnerId")))`,
+    [job.id, ResourceType.BACKUP, JobType.EXPORT_BOX, JobType.IMPORT_BOX, agentRetry],
+  )
+}
+
 export async function migrationAgentTarget(
   manager: EntityManager,
   boxId: string,
@@ -91,7 +107,7 @@ export async function migrationAgentTarget(
   const latest = new Map(checks.map((job) => [job.runnerId, job]))
   let untested: string | undefined
   let retry: string | undefined
-  let oldest = now - AGENT_RETRY_MS
+  let oldest = now - PROBE_RETRY_MS
   let pending = false
   for (const id of candidates) {
     const job = latest.get(id)
@@ -108,6 +124,9 @@ export async function migrationAgentTarget(
     if (job.status === JobStatus.COMPLETED && job.getResultMetadata()?.agentsReady === true) {
       const expiresAt = Math.min(job.createdAt.getTime(), completed) + AGENT_READY_MS
       if (expiresAt > now) return { state: 'ready', id, expiresAt, reason: 'Destination Agent tools verified' }
+      // Refresh an expired success immediately. Only failures incur backoff.
+      untested ??= id
+      continue
     }
     if (completed <= oldest) {
       retry = id
@@ -142,11 +161,12 @@ export async function migrationImageChecks(manager: EntityManager, boxes: Box[])
     }
     if (job.getPayload()?.checkImageAt !== box.updatedAt.toISOString()) continue
     const { pinnedImage: pin, agentMounts } = job.getResultMetadata() ?? {}
-    if (job.status !== JobStatus.COMPLETED || typeof pin !== 'string') results.set(box.id, 'failed')
+    const failure = { retryAt: job.completedAt.getTime() + PROBE_RETRY_MS }
+    if (job.status !== JobStatus.COMPLETED || typeof pin !== 'string') results.set(box.id, failure)
     else if (agentMounts === 'unsupported') results.set(box.id, 'mounts')
     else if (!/^.+@sha256:[0-9a-f]{64}$/.test(pin)) results.set(box.id, 'blocked')
     else if (agentMounts === 'required') results.set(box.id, { agentsFor: job.id })
-    else results.set(box.id, agentMounts === 'none' ? 'ready' : 'failed')
+    else results.set(box.id, agentMounts === 'none' ? 'ready' : failure)
   }
   return results
 }

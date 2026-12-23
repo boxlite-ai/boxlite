@@ -4,6 +4,9 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter'
+import { Test } from '@nestjs/testing'
+import { BoxEvents } from '../constants/box-events.constants'
 import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
@@ -235,7 +238,22 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     await lifecycle.handleUnschedulableRunners()
     expect(destroy.mock.calls.map(([key, org]) => [key, org])).toEqual([[id, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION]])
     const created = await insertWarmBox(2)
-    await lifecycle.reclaimSettledPoolBox({ box: await boxes.findOneByOrFail({ id: created }) })
+    const moduleRef = await Test.createTestingModule({
+      imports: [EventEmitterModule.forRoot()],
+      providers: [{ provide: BoxService, useValue: lifecycle }],
+    }).compile()
+    const lookup = jest.spyOn(runners, 'existsBy')
+    try {
+      await moduleRef.init()
+      const events = moduleRef.get(EventEmitter2)
+      await events.emitAsync(BoxEvents.STATE_UPDATED, { box: await boxes.findOneByOrFail({ id: created }) })
+      expect(lookup).not.toHaveBeenCalled()
+      expect(destroy).toHaveBeenCalledTimes(1)
+    } finally {
+      lookup.mockRestore()
+      await moduleRef.close()
+    }
+    await lifecycle.handleUnschedulableRunners()
     expect((await boxes.findOneByOrFail({ id: created })).desiredState).toBe(BoxDesiredState.DESTROYED)
     const idle = await insertWarmBox(3)
     await lifecycle.reclaimDrainingPool(runnerId)
