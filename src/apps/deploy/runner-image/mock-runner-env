@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Bootstrap only the isolated mock executable. No tokens in metadata or images."""
+import base64
+import json
+from pathlib import Path
+import re
+import subprocess
+from urllib.request import build_opener, ProxyHandler, Request
+
+root = Path("/run/boxlite")
+client = build_opener(ProxyHandler({}))
+
+
+def metadata(path):
+    url = "http://metadata.google.internal/computeMetadata/v1/" + path
+    with client.open(Request(url, headers={"Metadata-Flavor": "Google"}), timeout=5) as response:
+        if response.headers.get("Metadata-Flavor") != "Google":
+            raise RuntimeError("untrusted metadata")
+        return response.read(65536).decode("ascii")
+
+
+def checked(value, pattern):
+    if not re.fullmatch(pattern, value):
+        raise RuntimeError("invalid mock Runner identity or credential")
+    return value
+
+
+project = checked(metadata("project/project-id"), "example-ultra")
+checked(metadata("instance/service-accounts/default/email"),
+        r"ultra-runner@example-ultra\.iam\.gserviceaccount\.com")
+env = dict(CP_MOCK_ENV="ultra",
+           CP_MOCK_ID=checked(metadata("instance/id"), r"[1-9][0-9]+"),
+           CP_MOCK_NAME=checked(metadata("instance/name"), "ultra-next-[a-z0-9-]+-[0-9]{4}"),
+           CP_MOCK_API=checked(metadata("instance/attributes/boxlite-api"), r"https://api\.ultra\.internal:8443"),
+           CP_MOCK_ZONE=checked(metadata("instance/zone").split("/")[-1], "[a-z0-9-]+"),
+           CP_MOCK_DISK=checked(subprocess.check_output(
+               ["findmnt", "-no", "UUID", "--target", "/var/lib/boxlite"], text=True).strip(), "[a-fA-F0-9-]{36}"),
+           CP_MOCK_CA=str(root / "ca.crt"))
+token = json.loads(metadata("instance/service-accounts/default/token"))["access_token"]
+uri = f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/ultra-mock-runner/versions/latest:access"
+with client.open(Request(uri, headers={"Authorization": "Bearer " + token}), timeout=10) as response:
+    secret = json.loads(base64.b64decode(json.load(response)["payload"]["data"], validate=True))
+env["CP_MOCK_TOKEN"] = checked(secret["token"], r"[a-zA-Z0-9_-]{32,256}")
+(root / "ca.crt").write_text(secret["ca"])
+(root / "runner.env").write_text("".join(f"{key}={value}\n" for key, value in env.items()))
+(root / "runner.env").chmod(0o600)

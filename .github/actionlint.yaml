@@ -13,3 +13,5 @@ self-hosted-runner:
     - cp-dev
     - cp-stage
     - cp-prod
+    - ultra
+    - ultra-build

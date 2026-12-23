@@ -36,6 +36,12 @@ def request(url, token, *, method="GET", body=None, missing=False, **params):
 
 class Clients:
     def __init__(self, env, project, region, release_id):
+        if env == "ultra":
+            require(project == "example-ultra" and os.environ.get("CP_ENVIRONMENT") == env
+                    and os.environ.get("CP_RELEASE_IDENTITY", os.environ.get("CP_INFRA_IDENTITY"))
+                    in {"ultra-release@example-ultra.iam.gserviceaccount.com",
+                        "ultra-infra@example-ultra.iam.gserviceaccount.com"},
+                    "Unexpected ultra identity or project")
         self.env, self.project, self.region = env, project, region
         self.release_id = release_id
         self.os = OSConfig(project, self.os_request)

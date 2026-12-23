@@ -62,6 +62,9 @@ def bind_disks(get, path, hosts):
 
 def discover(get, project, region, env, *, fixed=True):
     """Never filter on boxlite-host, including on the first GCE page."""
+    if env == "ultra":
+        require(project == "example-ultra", "Wrong ultra project")
+    prefix = "ultra-next-" if env == "ultra" else "next-"
     region_path = f"compute/v1/projects/{name(project)}/regions/{name(region)}"
     zones = get(region_path)["zones"]
     require(zones and len(set(zones)) == len(zones), "Missing or duplicate GCE zones")
@@ -76,14 +79,17 @@ def discover(get, project, region, env, *, fixed=True):
         fields = "id,name,selfLink,zone,status,labels,disks(source,deviceName,autoDelete)"
         for vm in pages(get, path, fields):
             labels = vm.get("labels", {})
+            instance = name(vm["name"])
+            if env == "ultra" and instance.startswith(prefix):
+                require(labels.get("boxlite-stage") == env and labels.get("boxlite-pool") == "next",
+                        "Missing or conflicting ultra ownership")
             if labels.get("boxlite-stage") != env or labels.get("boxlite-pool") != "next":
                 continue
             require(labels.get("boxlite-role") == "runner", f"Missing Runner role in {zone}")
             vm_id = vm["id"]
             require(re.fullmatch("[1-9][0-9]{0,19}", vm_id), "Invalid instance id")
-            instance = name(vm["name"])
             plan = name(labels["boxlite-plan"])
-            require(instance.startswith(f"next-{plan}-") and vm["zone"] == link
+            require(instance.startswith(f"{prefix}{plan}-") and vm["zone"] == link
                     and vm["selfLink"].endswith(f"/projects/{project}/zones/{zone}/instances/{instance}"),
                     f"Plan or instance identity mismatch for {vm_id}")
             host = labels.get("boxlite-host")

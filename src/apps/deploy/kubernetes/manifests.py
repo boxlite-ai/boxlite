@@ -33,7 +33,10 @@ def resources(request, manifest, stacks):
     component = request["component"]
     opts = request.get("options", {})
     env = request["environment"]
-    ns = "cp-" + env
+    ns = "ultra" if env == "ultra" else "cp-" + env
+    mock = "mock_environment" in manifest
+    if mock and (env != "ultra" or manifest["mock_environment"] != env):
+        raise ValueError("mock services are restricted to ultra")
     image = manifest["images"][component]
     if not re.fullmatch(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}", image):
         raise ValueError("image must be pinned to an immutable digest")
@@ -41,6 +44,10 @@ def resources(request, manifest, stacks):
     if digest(raw) != manifest["configs"][component]:
         raise ValueError("configuration changed since build")
     labels = {"app": component, "boxlite-pool": "next"}
+    if env == "ultra":
+        labels["boxlite-stage"] = env
+        if component in {"api", "autoscaler"}:
+            labels["boxlite-channel"] = "mock" if mock else "release"
     account = "autoscaler-next" if component == "autoscaler" else component
     docs = []
 
@@ -72,7 +79,8 @@ def resources(request, manifest, stacks):
     mount = None
     ready = live = {"tcpSocket": {"port": port}}
     if component in {"api", "autoscaler"}:
-        container["envFrom"] = [{"secretRef": {"name": "cp-" + component}}]
+        secret_name = ("ultra-mock-" if mock else "ultra-" if env == "ultra" else "cp-") + component
+        container["envFrom"] = [{"secretRef": {"name": secret_name}}]
         container["env"] = [
             {"name": "CP_ENV", "value": env},
             {"name": "POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
@@ -87,7 +95,7 @@ def resources(request, manifest, stacks):
                 {"name": "CP_SCALER_CONFIG", "value": "/etc/boxlite/pool.json"},
                 {"name": "CP_SCALER_PEERS", "value": f"autoscaler-peers.{ns}.svc"},
             ]
-            mount = "cp-pool"
+            mount = "ultra-pool" if env == "ultra" else "cp-pool"
         else:
             policy = opts.get("hpa")
             if policy is not None:
@@ -102,7 +110,7 @@ def resources(request, manifest, stacks):
                             {"type": "Utilization", "averageUtilization": 80}}}]})
             else:
                 count = replicas(opts.get("replicas", 2))
-            pod["volumes"] = [{"name": "tls", "secret": {"secretName": "cp-api-tls"}}]
+            pod["volumes"] = [{"name": "tls", "secret": {"secretName": "ultra-api-tls" if env == "ultra" else "cp-api-tls"}}]
             container["volumeMounts"] = [{"name": "tls", "mountPath": "/etc/boxlite/tls", "readOnly": True}]
     elif component == "envoy":
         count = replicas(opts.get("replicas", 2))
@@ -161,6 +169,29 @@ Promise.all([fetch("http://127.0.0.1:8080/"),
         container["volumeMounts"] = [{"name": "config", "mountPath": "/etc/boxlite", "readOnly": True}]
         for init in pod.get("initContainers", []):
             init["volumeMounts"] = container["volumeMounts"]
+    if mock and component == "autoscaler":
+        pod["volumes"].append({"name": "ca", "secret": {"secretName": "ultra-api-ca"}})
+        container["volumeMounts"].append({"name": "ca", "mountPath": "/etc/boxlite/ultra", "readOnly": True})
+        container["env"].append({"name": "CP_API_CA_FILE", "value": "/etc/boxlite/ultra/ca.crt"})
+    if mock and component == "api":
+        if count != 1 or opts.get("hpa"):
+            raise ValueError("mock API uses one replica, set replicas to 1")
+        # Keep the mock server on loopback. The external listener always uses TLS.
+        route = config("proxy.json", json.dumps(mock_proxy(), sort_keys=True))
+        pod["volumes"].extend([{"name": "proxy", "configMap": {"name": route}},
+                               {"name": "pool", "configMap": {"name": "ultra-pool"}}])
+        pod["containers"].append(dict(name="tls", image=manifest["images"]["envoy"],
+                                      args=["-c", "/proxy/proxy.json"],
+                                      volumeMounts=container.pop("volumeMounts") +
+                                      [{"name": "proxy", "mountPath": "/proxy", "readOnly": True}]))
+        container["volumeMounts"] = [{"name": "pool", "mountPath": "/etc/boxlite", "readOnly": True}]
+        container["env"] += [
+            {"name": "CP_MOCK_ENV", "value": "ultra"},
+            {"name": "CP_REGION", "value": stacks["gke"]["region"]},
+            {"name": "CP_MOCK_BIND", "value": "127.0.0.1:18080"},
+            {"name": "CP_SCALER_CONFIG", "value": "/etc/boxlite/pool.json"},
+        ]
+        live = {"httpGet": {"port": 8080, "path": "/health"}}
     container["startupProbe"] = dict(live, periodSeconds=5, failureThreshold=60)
     container["readinessProbe"] = dict(ready, periodSeconds=5, failureThreshold=2)
     container["livenessProbe"] = dict(live, periodSeconds=10, failureThreshold=3)
@@ -169,7 +200,36 @@ Promise.all([fetch("http://127.0.0.1:8080/"),
                 strategy={"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": surge}},
                 template={"metadata": {"labels": labels, "annotations": {"boxlite/config": digest(raw)}},
                           "spec": pod})
+    if mock and component == "api":
+        spec["strategy"] = {"type": "Recreate"}
     if count is not None:
         spec["replicas"] = count
     resource("Deployment", account, "apps/v1", spec=spec)
     return docs
+
+
+def mock_proxy():
+    def socket(address, port):
+        return {"socket_address": {"address": address, "port_value": port}}
+
+    def listener(port, tls):
+        matches = [{"prefix": "/"}] if tls else [{"path": p} for p in ("/ready", "/health", "/config-version")]
+        routes = [dict(match=m, route={"cluster": "api"}) for m in matches]
+        router = {"name": "envoy.filters.http.router", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}
+        chain = {"filters": [{"name": "envoy.filters.network.http_connection_manager", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+            "stat_prefix": "mock", "http_filters": [router], "route_config": {
+                "virtual_hosts": [{"name": "mock", "domains": ["*"], "routes": routes}]}}}]}
+        if tls:
+            cert = {"certificate_chain": {"filename": "/etc/boxlite/tls/tls.crt"},
+                    "private_key": {"filename": "/etc/boxlite/tls/tls.key"}}
+            chain["transport_socket"] = {"name": "envoy.transport_sockets.tls", "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+                "common_tls_context": {"tls_certificates": [cert]}}}
+        return dict(name=str(port), address=socket("0.0.0.0", port), filter_chains=[chain])
+
+    address = socket("127.0.0.1", 18080)
+    assignment = dict(cluster_name="api", endpoints=[{"lb_endpoints": [{"endpoint": {"address": address}}]}])
+    cluster = dict(name="api", connect_timeout="2s", type="STATIC", load_assignment=assignment)
+    return {"static_resources": {"listeners": [listener(8443, True), listener(8080, False)], "clusters": [cluster]}}

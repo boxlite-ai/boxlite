@@ -27,9 +27,15 @@ def affected(paths):
     return targets
 
 
-def binary(component, sha, spec):
+def binary(component, sha, spec, *, mock=False):
     name = PROGRAMS[component]
-    if (APPS / component / "src/main.rs").exists():
+    if mock and component in ("api", "runner"):
+        name = "mock-" + component
+        images.execute("make", "cp-build", "CRATE=cp-integration-tests",
+                       f"CP_BUILD_ARGS=--release --bin {name}",
+                       env=dict(os.environ, CP_MOCK_VERSION=spec["mock_tag"]))
+        program = Path(os.getenv("CARGO_TARGET_DIR", APPS / "target")) / "release" / name
+    elif (APPS / component / "src/main.rs").exists():
         images.execute("make", "cp-build", "CRATE=cp-" + component,
                        f"CP_BUILD_ARGS=--release --bin {name}")
         program = Path(os.getenv("CARGO_TARGET_DIR", APPS / "target")) / "release" / name
@@ -55,6 +61,9 @@ def compose(tag, sha, spec, previous, programs, package, configs, migrations, ev
                 migrations=migrations, compatibility=spec["compatibility"],
                 dependencies={"cargo_lock": candidate.digest(APPS / "Cargo.lock"),
                               "runtime": spec["runtime"]}, evidence=evidence)
+    if "mock_tag" in spec:
+        data["mock_environment"] = "ultra"
+    candidate.check_channel(data, "ultra" if spec.get("bucket", "").startswith("ultra-") else None, spec.get("bucket", ""))
     raw = (json.dumps(candidate.validate(data), sort_keys=True, indent=2) + "\n").encode()
     import hashlib
     checksum = hashlib.sha256(raw).hexdigest()
@@ -72,6 +81,20 @@ def build(args):
     if sha != args.sha or sha != git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"):
         raise ValueError("build checkout or release tag moved")
     spec = json.loads(args.spec.read_bytes())
+    mock = os.environ.get("CP_BUILD_CHANNEL") == "ultra-mock"
+    if mock != tag.startswith("mock-") or "mock_tag" in spec:
+        raise ValueError("mock tag and builder must agree")
+    if mock:
+        candidate.match(candidate.MOCK_BUCKET, spec["bucket"])
+        candidate.match(candidate.MOCK_REGISTRY, spec["registry"])
+        if spec["image_project"] != candidate.ULTRA_PROJECT or spec.get("data_image") or args.previous:
+            raise ValueError("mock builds must produce both disks in the isolated project scope")
+        spec["mock_tag"] = tag
+    elif (spec["bucket"].startswith("ultra-mock-") or "/ultra-mock-" in spec["registry"]
+          or "/ultra-mock-" in (spec.get("data_image") or {}).get("path", "")):
+        raise ValueError("reserved mock build destination")
+    if spec["bucket"].startswith("ultra-") and spec["image_project"] != candidate.ULTRA_PROJECT:
+        raise ValueError("unexpected ultra image project")
     if set(spec["upstream_images"]) != {"envoy", "otel-collector", "hyperdx"}:
         raise ValueError("only upstream services may supply prebuilt image pins")
     folder = args.output
@@ -82,7 +105,7 @@ def build(args):
         candidate.validate(previous)
         git("merge-base", "--is-ancestor", previous["sha"], sha)
         targets = affected(git("diff", "--name-only", previous["sha"], sha).splitlines())
-    programs = {name: binary(name, sha, spec) for name in sorted(targets)}
+    programs = {name: binary(name, sha, spec, mock=mock) for name in sorted(targets)}
     configs, migrations = candidate.snapshots()
     refs = {k: images.oci(v, k, spec["registry"], sha) for k, v in programs.items() if k != "runner"}
     package = images.build(programs["runner"], folder, spec, tag, sha) if "runner" in programs else None
@@ -91,8 +114,9 @@ def build(args):
     manifest.write_bytes(raw)
     (folder / "release-candidate.sha256").write_text(checksum + "\n")
     images.upload(manifest, f"gs://{candidate.match('[a-z0-9.-]+', spec['bucket'])}/releases/{tag}/{manifest.name}")
-    images.execute("gh", "release", "upload", tag, manifest, folder / "release-candidate.sha256",
-                   "--repo", "boxlite-ai/boxlite")
+    if not mock:
+        images.execute("gh", "release", "upload", tag, manifest, folder / "release-candidate.sha256",
+                       "--repo", "boxlite-ai/boxlite")
     print(json.dumps(dict(tag=tag, sha=sha, sha256=checksum, rebuilt=sorted(targets))))
 
 

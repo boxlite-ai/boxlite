@@ -19,10 +19,11 @@ from release.osconfig import assignment_id, policy
 from release.runner_clients import Clients
 
 
-def artifact(path, digest):
-    from release.candidate import parse
+def artifact(path, digest, env=None):
+    from release.candidate import parse, check_channel
     raw = Path(path).read_bytes()
     manifest = parse(raw, json.loads(raw)["tag"], digest)
+    check_channel(manifest, env, os.getenv("CP_RELEASE_BUCKET", ""))
     return dict(tag=manifest["tag"], sha256=digest, runner=manifest["runner_next"])
 
 
@@ -251,7 +252,7 @@ class Rollout:
         for index, (group, seconds) in enumerate(groups):
             self.state["batches"].append(dict(action=action, ids=group, wait=seconds,
                 zone=self.state["hosts"][group[0]]["zone"],
-                assignment=assignment_id(self.release, [action, index])))
+                assignment=assignment_id(self.release, [action, index], self.c.env)))
         self.state["direction"] = action
         self.save()
 
@@ -560,7 +561,7 @@ def ready(clients, minimum, timeout, digest=None, ids=None, clock=time):
 
 def main(tool="rollout"):
     parser = argparse.ArgumentParser(prog=tool)
-    parser.add_argument("--env", choices=["dev", "stage", "prod"], required=True)
+    parser.add_argument("--env", choices=["dev", "stage", "prod", "ultra"], required=True)
     for key in ("project", "region", "release-id"):
         parser.add_argument("--" + key, required=True)
     release = tool in ("rollout", "pause-autoscaler", "resume-autoscaler")
@@ -581,6 +582,10 @@ def main(tool="rollout"):
     args = parser.parse_args()
     require(re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", args.release_id), "Invalid release id")
     c = Clients(args.env, name(args.project), name(args.region), args.release_id)
+    if args.env == "ultra" and release:
+        require(os.environ.get("CP_RELEASE_IDENTITY") ==
+                "ultra-release@example-ultra.iam.gserviceaccount.com",
+                "Unexpected OS Config identity")
     if tool == "discover-runners":
         hosts = c.discover(fixed=False)
         return dict(hosts=hosts, missing_labels=[i for i in hosts if not hosts[i]["labels"]["boxlite-host"]])
@@ -588,17 +593,17 @@ def main(tool="rollout"):
         require(0 <= args.timeout <= 900 and args.minimum >= 0, "Invalid wait bounds")
         if tool == "verify-runner-version":
             require(args.instance, "Explicit VM instance ids required")
-            return verify_batch(c, args.state, artifact(args.candidate, args.sha256), args.instance)
+            return verify_batch(c, args.state, artifact(args.candidate, args.sha256, args.env), args.instance)
         verified = ready(c, args.minimum, args.timeout, ids=args.instance)
         if args.candidate:
-            target = artifact(args.candidate, args.sha256)["runner"]["binary_digest"]
+            target = artifact(args.candidate, args.sha256, args.env)["runner"]["binary_digest"]
             require(all(v["binary_digest"] == target for v in verified.values()), "Unexpected initial version")
         return verified
     config = {}
     if args.config and not Path(args.state).exists():
         config = rollout_options(json.loads(args.config.read_bytes()), args.env)
-    job = Rollout(c, args.state, artifact(args.previous, args.previous_sha256),
-                  artifact(args.candidate, args.sha256), config)
+    job = Rollout(c, args.state, artifact(args.previous, args.previous_sha256, args.env),
+                  artifact(args.candidate, args.sha256, args.env), config)
     if tool == "pause-autoscaler":
         job.pause()
         return job.guard()

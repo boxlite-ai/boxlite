@@ -60,6 +60,10 @@ def publish_disk(raw, project, name, prefix):
 def build(binary, folder, spec, tag, sha):
     project = match("[a-z0-9-]+", spec["image_project"])
     prefix = "gs://" + match("[a-z0-9.-]+", spec["bucket"]) + "/releases/" + tag
+    mock = "mock_tag" in spec
+    disk_prefix = "ultra-mock-" if mock else "ultra-" if spec["bucket"].startswith("ultra-") else ""
+    # A tag can select a different compiled mock version at the same commit.
+    suffix = digest(binary)[:20] if disk_prefix else sha[:20]
     base = Path(os.environ["CP_BASE_RAW"])
     if digest(base) != match(HASH, spec["base_raw_sha256"]):
         raise ValueError("untrusted base disk")
@@ -72,6 +76,8 @@ def build(binary, folder, spec, tag, sha):
         shutil.copyfile(binary, raw.parent / "runner-next")
         for name in ("runner-next.service", "runner-metadata"):
             shutil.copyfile(SOURCE / name, raw.parent / name)
+        if mock:
+            shutil.copyfile(SOURCE / "mock-runner-env", raw.parent / "mock-runner-env")
         shutil.copyfile(SOURCE.parent / "scripts/install-runner-next", raw.parent / "install-runner-next")
         execute("guestfish", "--rw", "-a", "disk.raw", "-i", cwd=work, input="""mkdir-p /opt/boxlite/bin
 mkdir-p /var/lib/boxlite
@@ -84,12 +90,13 @@ chmod 0755 /opt/boxlite/bin/runner-metadata
 chmod 0755 /opt/boxlite/bin/install-runner-next
 upload runner-next.service /etc/systemd/system/runner-next.service
 ln-sf /etc/systemd/system/runner-next.service /etc/systemd/system/multi-user.target.wants/runner-next.service
-sync
-""")
+""" + ("""upload mock-runner-env /opt/boxlite/bin/mock-runner-env
+chmod 0755 /opt/boxlite/bin/mock-runner-env
+""" if mock else "") + "sync\n")
         execute("guestfish", "--ro", "-a", "disk.raw", "-i", "download",
                 "/opt/boxlite/bin/runner-next", "verified", cwd=work)
         binary_digest = verify(archive, raw.parent / "verified")
-        system = publish_disk(raw, project, "runner-next-" + sha[:20], prefix)
+        system = publish_disk(raw, project, disk_prefix + "runner-next-" + suffix, prefix)
     data = spec.get("data_image")
     if not data:
         with tempfile.TemporaryDirectory(dir=folder) as work:
@@ -97,7 +104,7 @@ sync
             with raw.open("xb") as disk:
                 disk.truncate(10 << 30)
             execute("mkfs.ext4", "-F", "-L", "boxlite-data", raw)
-            data = publish_disk(raw, project, "runner-data-" + sha[:20], prefix)
+            data = publish_disk(raw, project, disk_prefix + "runner-data-" + suffix, prefix)
     package_uri = prefix + "/" + archive.name
     upload(archive, package_uri)
     return dict(pool="next", package_uri=package_uri, package_sha256=digest(archive),

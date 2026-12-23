@@ -2,6 +2,7 @@ name: Build next-pool candidate
 on:
   workflow_call:
     inputs:
+      ultra_mock: {default: false, type: boolean}
       tag: {required: true, type: string}
       previous: {required: false, type: string}
       previous_sha256: {required: false, type: string}
@@ -13,8 +14,8 @@ permissions:
 jobs:
   candidate:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
-    environment: cp-build
-    runs-on: [self-hosted, linux, x64, cp-build]
+    environment: ${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}
+    runs-on: [self-hosted, linux, x64, "${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}"]
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -22,13 +23,19 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify isolated builder
+        if: inputs.ultra_mock
+        env:
+          IDENTITY: ${{ vars.CP_BUILDER }}
+        run: test "$IDENTITY" = ultra-build@example-ultra.iam.gserviceaccount.com
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.CP_WIF }}
           service_account: ${{ vars.CP_BUILDER }}
       - name: Build immutable artifacts for the tested commit
         env:
-          GH_TOKEN: ${{ github.token }}
+          CP_BUILD_CHANNEL: ${{ inputs.ultra_mock && 'ultra-mock' || 'release' }}
+          GH_TOKEN: ${{ !inputs.ultra_mock && github.token || '' }}
           TAG: ${{ inputs.tag }}
           PREVIOUS: ${{ inputs.previous }}
           PREVIOUS_HASH: ${{ inputs.previous_sha256 }}

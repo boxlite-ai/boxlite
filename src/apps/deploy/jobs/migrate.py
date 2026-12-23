@@ -10,7 +10,7 @@ MIGRATIONS = Path(__file__).resolve().parents[2] / "migrations"
 
 
 def script(manifest, env, region):
-    if env not in {"dev", "stage", "prod"} or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region):
+    if env not in {"dev", "stage", "prod", "ultra"} or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region):
         raise ValueError("invalid migration scope")
     expected = manifest["migrations"]
     paths = sorted(MIGRATIONS.glob("*.sql"))

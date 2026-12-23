@@ -8,8 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from release.discovery import require
 
 
-def assignment_id(release, key):
-    return "cp-next-" + hashlib.sha256(json.dumps([release, key]).encode()).hexdigest()[:28]
+def assignment_id(release, key, env=None):
+    prefix = "ultra-next-" if env == "ultra" else "cp-next-"
+    return prefix + hashlib.sha256(json.dumps([release, key]).encode()).hexdigest()[:28]
 
 
 def policy(artifact, groups, seconds):

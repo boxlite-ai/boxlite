@@ -2,12 +2,12 @@ name: Deploy next-pool component
 on:
   workflow_dispatch:
     inputs:
-      environment: {type: choice, required: true, options: [dev, stage, prod]}
+      environment: {type: choice, required: true, options: [dev, stage, prod, ultra]}
       component:
         type: choice
         required: true
         options: [api, autoscaler, envoy, runner, otel-collector, hyperdx, regions, migrate]
-      action: {type: choice, required: true, options: [preview, deploy, rollback, bind, abort]}
+      action: {type: choice, required: true, options: [preview, deploy, rollback, bind, abort, mock-smoke]}
       request_id: {description: 'Canonical request UUID', type: string, required: true}
       release_id: {description: 'Release UUID, retain for recovery', type: string, required: true}
       tag: {description: 'Candidate tag', type: string, required: true}
@@ -19,14 +19,18 @@ permissions:
   id-token: write
 
 concurrency:
-  group: ${{ inputs.action == 'preview' && format('cp-preview-{0}', github.run_id) || format('cp-core-{0}', inputs.environment) }}
+  group: ${{ inputs.action == 'preview' && format('cp-preview-{0}', github.run_id) || inputs.environment == 'ultra' && 'ultra' || format('cp-core-{0}', inputs.environment) }}
   cancel-in-progress: false
 
 jobs:
   deploy:
-    if: github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
+    if: >-
+      github.repository == 'boxlite-ai/boxlite' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes') &&
+      (inputs.action != 'mock-smoke' || (inputs.environment == 'ultra' &&
+      inputs.component == 'runner' && startsWith(inputs.tag, 'mock-')))
     environment: ${{ inputs.environment }}
-    runs-on: [self-hosted, linux, x64, cp-release, 'cp-${{ inputs.environment }}']
+    runs-on: [self-hosted, linux, x64, cp-release, "${{ inputs.environment == 'ultra' && 'ultra' || format('cp-{0}', inputs.environment) }}"]
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
@@ -35,6 +39,14 @@ jobs:
           persist-credentials: false
       - name: Compile matching management client
         run: make cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--release --bin cp-scaler'
+      - name: Verify shared project and deployment identity
+        if: inputs.environment == 'ultra'
+        env:
+          PROJECT: ${{ vars.CP_GCP_PROJECT }}
+          IDENTITY: ${{ vars.CP_RELEASE_IDENTITY }}
+        run: |
+          test "$PROJECT" = example-ultra
+          test "$IDENTITY" = ultra-release@example-ultra.iam.gserviceaccount.com
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.CP_WIF }}
@@ -46,6 +58,8 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           RELEASE_ID: ${{ inputs.release_id }}
           OPTIONS: ${{ inputs.options }}
+          CP_RELEASE_IDENTITY: ${{ vars.CP_RELEASE_IDENTITY }}
+          CP_RELEASE_BUCKET: ${{ vars.CP_RELEASE_BUCKET }}
           CP_ENVIRONMENT: ${{ inputs.environment }}
           TAG: ${{ inputs.tag }}
           HASH: ${{ inputs.sha256 }}
@@ -67,7 +81,7 @@ jobs:
           set -euo pipefail
           export PYTHONPATH="$PWD/src/apps:$PWD/src/apps/deploy"
           export PATH="${CARGO_TARGET_DIR:-$PWD/src/apps/target}/release:$PATH"
-          if [[ "$COMPONENT" == regions || "$COMPONENT" == runner ]]; then
+          if [[ "$COMPONENT" == regions || ( "$COMPONENT" == runner && "$ACTION" != mock-smoke ) ]]; then
             umask 077
             cfg=apps/infra/.mstage.config.json
             test ! -e "$cfg"

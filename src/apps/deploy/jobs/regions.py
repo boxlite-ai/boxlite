@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+from release.candidate import MOCK_BUCKET, ULTRA_PROJECT
 from release.rollout import options as rollout
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -57,6 +58,8 @@ def unique(values, pattern):
 
 def compile_pool(env, deploy, stacks, version):
     pool = deploy["autoscaler"]["pools"]["next"]
+    if "testScaleIn" in pool and (env != "ultra" or type(pool["testScaleIn"]) is not bool):
+        raise ValueError("testScaleIn requires ultra and a boolean value")
     region = stacks["network"]["region"]
     [area] = pool["regions"]
     if area["regionId"] != region or not re.fullmatch("[a-z]+-[a-z]+[0-9]+", region):
@@ -116,7 +119,37 @@ def compile_pool(env, deploy, stacks, version):
     slices = unique(pool["slices"], r"[0-9]+")
     if len(slices) > 256:
         raise ValueError("too many queue slices")
-    return dict(mode=mode, pool=directory, gcp=cloud, reserve_ratio=ratio, slices=slices)
+    result = dict(mode=mode, pool=directory, gcp=cloud, reserve_ratio=ratio, slices=slices)
+    if env == "ultra":
+        result["test_scale_in"] = pool.get("testScaleIn", False)
+    validate_scope(result)
+    return result
+
+
+def validate_scope(settings):
+    cloud = settings["gcp"]
+    if cloud["environment"] != "ultra":
+        if settings.get("test_scale_in") or cloud["bucket"].startswith("ultra-"):
+            raise ValueError("ultra settings cannot be used in another environment")
+        return
+    if (cloud["project"] != ULTRA_PROJECT or cloud["network"] != "ultra" or cloud["subnet"] != "ultra"
+            or cloud["template"] != f"ultra-runner-{cloud['template_version']}"
+            or cloud["pool_id"] != f"ultra-{cloud['region']}-next"
+            or not re.fullmatch("ultra-[a-z0-9-]+", cloud["bucket"])
+            or type(settings.get("test_scale_in", False)) is not bool):
+        raise ValueError("foreign resource in ultra settings")
+    if settings.get("test_scale_in") and not re.fullmatch(MOCK_BUCKET, cloud["bucket"]):
+        raise ValueError("testScaleIn requires an ultra mock bucket")
+    if cloud["bucket"].startswith("ultra-mock-") and min(
+            settings["pool"]["max_instances"], settings["pool"]["regions"][0]["max_instances"]) > 2:
+        raise ValueError("mock pool exceeds two hosts")
+    for key, role, protocol in (("api", "api", "https"), ("envoy", "envoy", "redis"),
+                                ("otlp", "otel", "http")):
+        endpoint(cloud["endpoints"][key], role, "ultra", protocol)
+
+
+def config_name(env):
+    return "ultra-pool" if env == "ultra" else "cp-pool"
 
 
 def canonical(obj):
@@ -124,6 +157,7 @@ def canonical(obj):
 
 
 def publish(settings, expected, ops):
+    validate_scope(settings)
     version = settings["pool"]["config_version"]
     if integer(expected) >= version:
         raise ValueError("rollback requires a higher version")
@@ -134,11 +168,11 @@ def publish(settings, expected, ops):
     meta = canonical(dict(directory, region_order=[region]))
     entry = canonical(area)
     raw = canonical(settings)
-    ops.config(f"cp-pool-v{version}", raw, immutable=True)
+    ops.config(f"{config_name(env)}-v{version}", raw, immutable=True)
     key = f"bl:v1:{env}:regions"
     if ops.redis("EVAL", PUBLISH, "1", key, str(expected), meta, region, entry) not in (0, 1):
         raise ValueError("directory compare-and-set conflict")
     if ops.redis("HMGET", key, "meta", region) != [meta, entry]:
         raise RuntimeError("inconsistent directory readback")
-    ops.config("cp-pool", raw, immutable=False)
+    ops.config(config_name(env), raw, immutable=False)
     return version
