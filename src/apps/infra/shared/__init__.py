@@ -6,13 +6,15 @@ import re
 import pulumi
 import pulumi_gcp as gcp
 
+from infra import isolation
 from infra.run import DEPENDENCIES, scope, validate
 
 cfg = pulumi.Config("cp")
 env = cfg.require("environment")
 region = cfg.require("region")
 module = pulumi.get_project().removeprefix("cp-")
-namespace = f"cp-{env}"
+namespace = isolation.namespace(env)
+shared_project = env == isolation.ENV
 project = os.environ["CP_GCP_PROJECT"]
 if pulumi.get_stack() != env or pulumi.get_project() != f"cp-{module}" or region != os.environ["CP_REGION"]:
     raise ValueError("project and stack configuration disagree")
@@ -21,7 +23,8 @@ if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
     raise ValueError("invalid GCP project")
 identity = f"{namespace}-{module}@{project}.iam.gserviceaccount.com"
 provider = gcp.Provider(module, project=project, region=region,
-                        impersonate_service_account=identity)
+                        impersonate_service_account=identity,
+                        **({"default_labels": {"boxlite-stage": env}} if shared_project else {}))
 options = pulumi.ResourceOptions(provider=provider)
 protected = pulumi.ResourceOptions(provider=provider, protect=True)
 
@@ -66,10 +69,14 @@ def publish(**fields):
 
 
 def member(key, role, principal):
+    if shared_project:
+        raise ValueError("project-level IAM is not managed by ultra")
     return gcp.projects.IAMMember(key, project=project, role=role, member=principal, opts=options)
 
 
 def workload_account(account):
+    if shared_project:
+        raise ValueError("ultra workload permissions require a separately scoped binding")
     return (f"principal://iam.googleapis.com/projects/{number}/locations/global/"
             f"workloadIdentityPools/{project}.svc.id.goog/subject/ns/{namespace}/sa/{account}")
 
@@ -78,7 +85,8 @@ def endpoint(provider, net, name, app, port, protocol, *, target=None, dependenc
     import pulumi_kubernetes as k8s
 
     address = gcp.compute.Address(name, address_type="INTERNAL", region=region,
-                                  subnetwork=net["subnet_id"], opts=protected)
+                                  subnetwork=net["subnet_id"], opts=protected,
+                                  **({"name": f"{namespace}-{name}"} if shared_project else {}))
     k8s.core.v1.Service(name, metadata={
         "name": f"{app}-internal", "namespace": namespace,
         "annotations": {"networking.gke.io/load-balancer-type": "Internal",
@@ -95,14 +103,15 @@ def endpoint(provider, net, name, app, port, protocol, *, target=None, dependenc
     return f"{protocol}://{fqdn}:{port}"
 
 
-# Each module owns a separate alert in this isolated project. These warn
-# operators. Runtime cost admission uses the pool budget in the scaler.
-number = gcp.organizations.get_project(project_id=project,
-                                      opts=pulumi.InvokeOptions(provider=provider)).number
-gcp.billing.Budget("budget", billing_account=os.environ["CP_BILLING_ACCOUNT"],
-                   display_name=f"{namespace}-{module}",
-                   amount={"specified_amount": {"currency_code": "USD",
-                                                "units": str(cfg.require_int("budgetUsd"))}},
-                   budget_filter={"projects": [f"projects/{number}"]},
-                   threshold_rules=[{"threshold_percent": n} for n in (0.5, 0.8, 1.0)],
-                   opts=options)
+# A project-wide billing alert would include unrelated dev/stage spend.
+# Ultra uses pre-provisioned billing monitoring and a separate runtime cap.
+if not shared_project:
+    number = gcp.organizations.get_project(project_id=project,
+                                          opts=pulumi.InvokeOptions(provider=provider)).number
+    gcp.billing.Budget("budget", billing_account=os.environ["CP_BILLING_ACCOUNT"],
+                       display_name=f"{namespace}-{module}",
+                       amount={"specified_amount": {"currency_code": "USD",
+                                                    "units": str(cfg.require_int("budgetUsd"))}},
+                       budget_filter={"projects": [f"projects/{number}"]},
+                       threshold_rules=[{"threshold_percent": n} for n in (0.5, 0.8, 1.0)],
+                       opts=options)

@@ -1,6 +1,8 @@
 # Private control-plane infrastructure
 
-The six Python Pulumi projects each own a separate `dev`, `stage` and `prod` stack.
+Each Python Pulumi project declares its environments in `Pulumi.<env>.yaml`.
+The runner discovers those files and validates their dependencies in `run.py`.
+A deployment is scoped to one environment. Stack counts can vary by environment.
 Use the `cp-infra` workflow on the private management runner. The workflow
 verifies its source tree and holds the same environment lock as `cp-deploy`.
 `make cp-release-test` only uses local substitutes for cloud resources.
@@ -10,9 +12,64 @@ locally, install `requirements.txt` in a separate virtual environment and
 run `PYTHONPATH=src/apps python3 -B src/apps/infra/tests/sdk.py` from the
 repository root. This uses an in-process monitor and synthetic project data.
 
+## Ultra in the shared project
+
+`ultra` uses `boxlite-dev-project` and its own GitHub environment. The VPC,
+subnet, private DNS zone, GKE cluster and namespace use the name `ultra`.
+Pulumi stack names follow `<org>/cp-<module>/ultra`. The provider uses
+`ultra-<module>@boxlite-dev-project.iam.gserviceaccount.com` for each
+module. The release workflow must bind its own identity and backend state.
+Review and authorize costs, IAM and network allocation before any cloud run.
+
+* Use `CP_INFRA_IDENTITY=ultra-infra@boxlite-dev-project.iam.gserviceaccount.com`
+  with separate workload identity federation and a dedicated state volume.
+  Limit impersonation to the ultra module identities. The CLI checks the
+  expected identity string. Verify effective grants and WIF claims separately.
+  The trusted infra runner must have access only to the relevant Pulumi stacks
+  and read-only access to required upstream outputs.
+* Ultra never creates project IAM grants, custom IAM roles or billing policies.
+  Pre-provision the `ultra-nodes` and `ultra-runner` service accounts. Scope
+  node pulls to the image repository, VM service account attachment to
+  `ultra-runner`, and Runner reads to the dedicated release bucket and
+  required secret versions. Only grant access to the `ultra-mock-runner`
+  secret for the test channel. Grant snapshot access only to the dedicated
+  `ultra-boxlite-dev-project-snapshots` bucket after provisioning.
+* Verify actual resource restrictions on the module, Autoscaler and release
+  identities. Reserve the namespace and service account subjects across any
+  clusters using the same workload identity pool. Scope deployment access
+  to the ultra namespace and the necessary cluster resources. Test denial on
+  isolated fixtures before enabling mutation. Leave any unconfined operation
+  disabled, especially VM deletion, disk resize and OS Config assignment.
+  Resource names and labels alone cannot prevent a project-wide grant.
+* Before enabling the network, inventory shared project ranges and reserve
+  the proposed `10.110` through `10.114` ranges, GKE `172.16.1.0/28`, and
+  private services allocation. Reject overlap or insufficient headroom.
+  Check shared quotas and other pending requests. Set a separate spend
+  ceiling externally and account for unlabelled resources. The provider adds
+  `boxlite-stage=ultra` to resources supporting default labels. A project-wide
+  billing alert would include other environments.
+* Use a dedicated `ultra-*` bucket and image names in the shared project.
+  The `ultra-mock-*` bucket requires `ultra-mock-*` system and data images.
+  Pin actual image IDs in the candidate. Keep test and production channels
+  separate. The template name is `ultra-runner-<templateVersion>`.
+* For a first authorized, empty deployment with the initialization ticket
+  described below, choose `component=runner-infra`, `action=apply` and
+  `{"bootstrap":true}`. Only `network` and `runner-infra` are in scope.
+  The network includes NAT, PSC and private service networking. The Runner
+  stack creates a template and a protected snapshot bucket. This step creates
+  no Runner VMs. Review costs for retained infrastructure separately.
+* A partial bootstrap reuses validated nonempty prerequisite stacks without
+  applying changes to them. It initializes missing stacks in the selected
+  dependency graph. Do not choose `all` unless every declared module is intended.
+  A normal single-module update reads its dependencies without provisioning
+  them. Preview requires initialized stacks and never initializes them.
+  On interruption retry the identical operation. Completed outputs are checked
+  against the local failure receipt before any new stack initialization.
+
 ## Provisioning boundary
 
-* Use one isolated GCP project per environment. Enable Compute, IAM, IAM
+* Keep existing environment assignments unchanged. The ultra boundary in
+  the shared project is described above. Enable Compute, IAM, IAM
   Credentials, Container, DNS, Cloud Monitoring, Cloud Quotas, Service
   Networking, Network Connectivity, Memorystore, AlloyDB, Secret Manager,
   Cloud Storage, OS Config, Filestore and Billing Budgets APIs. Allocate
@@ -26,7 +83,7 @@ repository root. This uses an in-process monitor and synthetic project data.
   `CP_RELEASE_BUCKET`, `CP_CLICKHOUSE_IMAGE` (digest pinned),
   `CP_SYSTEM_IMAGE` and `CP_DATA_IMAGE` (immutable GCE paths).
 * Federate the runner through `CP_WIF` to `CP_INFRA_IDENTITY`. Limit its
-  impersonation permission to the project's six `cp-<env>-<module>` service
+  impersonation permission to the applicable `cp-<env>-<module>` service
   accounts. Grant each account read access to its dependencies, its own
   resource management permissions and the billing permissions for budget
   alerts. The GKE and observability identities need private cluster access
@@ -48,7 +105,7 @@ repository root. This uses an in-process monitor and synthetic project data.
 
 ## Initial deployment and recovery
 
-On a verified empty environment, provision the initialization ticket described
+For full initialization on a verified empty environment, provision the ticket described
 in `deploy/release/entry.py` and use `component=all`, `action=apply` and
 `{"bootstrap":true}`. Only missing stacks are initialized. Every apply creates
 a fresh preview, checks the proposed operations and uses the saved plan in

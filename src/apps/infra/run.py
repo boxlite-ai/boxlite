@@ -1,11 +1,15 @@
 """Explicitly scoped Pulumi invocation. The release entry point owns the environment lock."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from graphlib import TopologicalSorter
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+
+from infra import isolation
+from infra.isolation import namespace as namespace
 
 ROOT = Path(__file__).resolve().parent
 DEPENDENCIES = {
@@ -18,11 +22,32 @@ DEPENDENCIES = {
 }
 
 
+def discover():
+    """Read the project catalog. An absent Stack is never provisioned implicitly."""
+    declared = set()
+    for path in ROOT.glob("*/Pulumi.*.yaml"):
+        module = path.parent.name
+        env = path.name.removeprefix("Pulumi.").removesuffix(".yaml")
+        if (not re.fullmatch(r"[a-z][a-z0-9-]*", env) or module not in DEPENDENCIES
+                or not path.with_name("Pulumi.yaml").is_file() or path.is_symlink()):
+            raise ValueError(f"invalid or unregistered Stack declaration: {path.name}")
+        declared.add((env, module))
+    if not declared or set(DEPENDENCIES) != {m for _, m in declared}:
+        raise ValueError("missing project declarations")
+    TopologicalSorter(DEPENDENCIES).prepare()
+    for env, module in declared:
+        if any((env, dep) not in declared for dep in DEPENDENCIES[module]):
+            raise ValueError(f"undeclared dependency of {module}/{env}")
+    return sorted(declared)
+
+
 def scope(environment, module):
-    if environment not in {"dev", "stage", "prod"} or module not in DEPENDENCIES:
+    if (environment, module) not in discover():
         raise ValueError("unknown control-plane environment or module")
     if os.environ["CP_ENVIRONMENT"] != environment:
         raise ValueError("deployment identity belongs to another environment")
+    if environment == isolation.ENV:
+        isolation.require_project()
     org = os.environ["CP_PULUMI_ORG"]
     if not re.fullmatch(r"[\w-]+", org):
         raise ValueError("invalid Pulumi organization")
@@ -34,11 +59,15 @@ def validate(environment, module, data):
             or data.get("project") != os.environ["CP_GCP_PROJECT"]
             or not data.get("region") or data["region"] != os.environ["CP_REGION"]):
         raise ValueError(f"{module} does not belong to this environment")
+    if environment == isolation.ENV:
+        isolation.check_outputs(module, data)
     return data
 
 
 def cli(env, module, args):
     stack = scope(env, module)
+    if env == isolation.ENV and args[:2] != ["stack", "output"]:
+        isolation.require_infra_identity()
     command = ["pulumi", *args, "--non-interactive"]
     if args[:2] == ["stack", "init"]:
         command.insert(3, stack)
@@ -55,8 +84,14 @@ def read(env, module):
     return validate(env, module, json.loads(cli(env, module, ["stack", "output", "--json"])))
 
 
-def outputs(environment: str) -> dict:
-    return {module: read(environment, module) for module in DEPENDENCIES}
+def outputs(environment: str, modules=None) -> dict:
+    selected = ({key for env, key in discover() if env == environment}
+                if modules is None else set(modules))
+    if not selected:
+        raise ValueError("no Stack declarations for environment")
+    for key in selected:
+        scope(environment, key)
+    return {module: read(environment, module) for module in sorted(selected)}
 
 
 def execute(env, module, action):
@@ -77,6 +112,8 @@ def execute(env, module, action):
                 raise ValueError("unexpected Pulumi project in preview")
             if "gcp:compute/instance:Instance" in urn or step["op"] not in safe:
                 raise ValueError(f"refusing destructive change or VM adoption in {module}")
+            if env == isolation.ENV:
+                isolation.check_step(step)
         result = {"changes": preview.get("changeSummary", {}),
                   "resources": [(s["op"], s["urn"]) for s in steps if s["op"] != "same"]}
         if action == "apply":
@@ -85,38 +122,71 @@ def execute(env, module, action):
         return result
 
 
+def prerequisites(module):
+    upstream = set(DEPENDENCIES[module])
+    for dep in DEPENDENCIES[module]:
+        upstream.update(prerequisites(dep))
+    return upstream
+
+
+def initialize(env, selected, target, completed):
+    # Bootstrap a partial ultra graph without re-applying an upstream Stack
+    # already owned by a prior release. Never infer "missing" from a failed read.
+    names = {}
+    for key in sorted(selected - completed.keys()):
+        rows = json.loads(cli(env, key, ["stack", "ls", "--json",
+            "--fully-qualify-stack-names", "--organization", os.environ["CP_PULUMI_ORG"]]))
+        names[key] = scope(env, key) in {item["name"] for item in rows}
+    for key, exists in names.items():
+        if exists and target != "all" and key != target:
+            data = json.loads(cli(env, key, ["stack", "output", "--json"]))
+            if data != {}:
+                completed[key] = {"outputs": validate(env, key, data), "reused": True}
+    for key, exists in names.items():
+        if not exists:
+            cli(env, key, ["stack", "init", "--no-select"])
+
+
 def run(request: dict, manifest: dict, stacks: dict) -> dict:
     env = request["environment"]
     action, module = request["action"], request["component"]
     if action not in {"preview", "apply"}:
         raise ValueError("expected preview or apply")
-    selected = set(DEPENDENCIES) if module == "all" else {module}
+    declared = {key for stage, key in discover() if stage == env}
+    selected = declared if module == "all" else {module}
+    if not selected or not selected <= declared:
+        raise ValueError("unknown control-plane environment or module")
+    options = request.get("options", {})
+    if env == isolation.ENV and not request.get("release_id"):
+        raise ValueError("ultra requires explicit release ownership")
+    bootstrap = options.get("bootstrap") is True and action == "apply"
+    if bootstrap and module != "all":
+        if env != isolation.ENV:
+            raise ValueError("partial bootstrap is only supported for ultra")
+        selected.update(prerequisites(module))
     for target in selected:
         scope(env, target)
     for key, data in stacks.items():
         if key in DEPENDENCIES:
             validate(env, key, data)
-    if request.get("options", {}).get("bootstrap") is True and action == "apply":
-        if module != "all":
-            raise ValueError("bootstrap requires all six new Stack names")
-        for key in sorted(selected):
-            names = json.loads(cli(env, key, ["stack", "ls", "--json",
-                "--fully-qualify-stack-names", "--organization", os.environ["CP_PULUMI_ORG"]]))
-            if scope(env, key) not in {item["name"] for item in names}:
-                cli(env, key, ["stack", "init", "--no-select"])
     completed, failed = {}, {}
-    # Resume an interrupted initialization only after a fresh readback of each
-    # completed Stack. A new request always previews its selected scope.
-    previous = request.get("options", {}).get("resume", {})
+    # Check the receipt and every successful branch BEFORE any stack init.
+    previous = options.get("resume", {})
     if previous:
-        if (module != "all" or action != "apply"
+        if (action != "apply" or (module != "all" and env != isolation.ENV)
                 or previous["request_id"] != request["request_id"]
-                or previous["environment"] != env or previous["sha256"] != request["sha256"]):
+                or previous["environment"] != env or previous["sha256"] != request["sha256"]
+                or not previous["completed"].keys() <= selected
+                or (env == isolation.ENV and (previous.get("component") != module
+                    or previous.get("selected") != sorted(selected)
+                    or previous.get("release_id") != request["release_id"]))):
             raise ValueError("resume must match the interrupted initialization")
         for key, entry in previous["completed"].items():
             if entry["outputs"] != read(env, key):
                 raise ValueError("Stack changed since interruption")
             completed[key] = entry
+    if bootstrap:
+        initialize(env, selected, module, completed)
     existing = set()
     for key in selected:
         for upstream in set(DEPENDENCIES[key]) - selected:
@@ -137,8 +207,10 @@ def run(request: dict, manifest: dict, stacks: dict) -> dict:
               "sha256": request["sha256"], "completed": completed,
               "failed": failed, "blocked": sorted(pending),
               "downstream": sorted(key for key, deps in DEPENDENCIES.items()
-                                   if selected.intersection(deps) and key not in selected),
+                                   if key in declared and selected.intersection(deps) and key not in selected),
               "status": "failed" if failed or pending else "succeeded"}
+    if env == isolation.ENV:
+        result.update(component=module, selected=sorted(selected), release_id=request["release_id"])
     if failed or pending:
         raise RuntimeError(json.dumps(result, sort_keys=True))
     return result

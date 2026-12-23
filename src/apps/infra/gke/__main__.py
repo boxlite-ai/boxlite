@@ -4,20 +4,25 @@ import pulumi_gcp as gcp
 import pulumi_kubernetes as k8s
 from infra.shared import (
     cfg, cluster_provider, endpoint, member, namespace, options, prerequisite,
-    project, protected, publish, region, workload_account,
+    project, protected, publish, region, shared_project, workload_account,
 )
 
 net = prerequisite("network")
-nodes = gcp.serviceaccount.Account("nodes", account_id=f"{namespace}-nodes", opts=options)
-for role in ("container.defaultNodeServiceAccount", "artifactregistry.reader"):
-    member(f"node-{role}", f"roles/{role}", pulumi.Output.concat("serviceAccount:", nodes.email))
+if shared_project:
+    # The management runner may attach this identity but cannot grant roles.
+    node_email = f"{namespace}-nodes@{project}.iam.gserviceaccount.com"
+else:
+    nodes = gcp.serviceaccount.Account("nodes", account_id=f"{namespace}-nodes", opts=options)
+    node_email = nodes.email
+    for role in ("container.defaultNodeServiceAccount", "artifactregistry.reader"):
+        member(f"node-{role}", f"roles/{role}", pulumi.Output.concat("serviceAccount:", node_email))
 
 cluster = gcp.container.Cluster(
     "cluster", name=namespace, location=region, network=net["network_id"],
     subnetwork=net["subnet_id"], remove_default_node_pool=True, initial_node_count=1,
     private_cluster_config={"enable_private_nodes": True, "enable_private_endpoint": True,
-                            "master_ipv4_cidr_block": "172.16.0.0/28"},
-    node_config={"service_account": nodes.email},
+                            "master_ipv4_cidr_block": "172.16.1.0/28" if shared_project else "172.16.0.0/28"},
+    node_config={"service_account": node_email},
     workload_identity_config={"workload_pool": f"{project}.svc.id.goog"},
     ip_allocation_policy={"cluster_secondary_range_name": "pods",
                           "services_secondary_range_name": "services"},
@@ -25,7 +30,7 @@ cluster = gcp.container.Cluster(
 pool = gcp.container.NodePool(
     "nodes", name=namespace, location=region, cluster=cluster.name,
     autoscaling={"total_min_node_count": 2, "total_max_node_count": cfg.require_int("nodeLimit")},
-    node_config={"machine_type": "e2-standard-4", "service_account": nodes.email,
+    node_config={"machine_type": "e2-standard-4", "service_account": node_email,
                  "workload_metadata_config": {"mode": "GKE_METADATA"},
                  "oauth_scopes": ["https://www.googleapis.com/auth/cloud-platform"]},
     opts=options)
@@ -51,13 +56,14 @@ k8s.rbac.v1.RoleBinding("scaler", metadata=meta,
 k8s.coordination.v1.Lease("scaler", metadata=meta,
                           opts=pulumi.ResourceOptions(provider=provider, depends_on=[ns],
                                                       ignore_changes=["spec"], protect=True))
-member("api-db", "roles/alloydb.client", workload_account("api"))
-member("scaler-db", "roles/alloydb.client", workload_account(scaler))
-member("api-filestore", "roles/file.viewer", workload_account("api"))
-inventory = gcp.projects.IAMCustomRole("api-inventory", role_id=namespace.replace("-", "_") + "_inventory",
-    title="Runner instance inventory", permissions=["compute.instances.get", "compute.instances.list"],
-    opts=options)
-member("api-inventory", inventory.name, workload_account("api"))
+if not shared_project:
+    member("api-db", "roles/alloydb.client", workload_account("api"))
+    member("scaler-db", "roles/alloydb.client", workload_account(scaler))
+    member("api-filestore", "roles/file.viewer", workload_account("api"))
+    inventory = gcp.projects.IAMCustomRole("api-inventory", role_id=namespace.replace("-", "_") + "_inventory",
+        title="Runner instance inventory", permissions=["compute.instances.get", "compute.instances.list"],
+        opts=options)
+    member("api-inventory", inventory.name, workload_account("api"))
 api = endpoint(provider, net, "api", "api", 8443, "https", dependencies=[ns])
 envoy = endpoint(provider, net, "envoy", "envoy", 6379, "redis", dependencies=[ns])
 publish(cluster=cluster.name, namespace=namespace, api=api, envoy=envoy, **credentials)

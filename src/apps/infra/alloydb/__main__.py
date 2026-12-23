@@ -27,7 +27,7 @@ machine = {"cpu_count": cfg.require_int("cpus")}
 primary = gcp.alloydb.Instance(
     "primary", cluster=cluster.name, instance_id=f"{namespace}-primary",
     instance_type="PRIMARY", machine_config=machine,
-    availability_type="ZONAL" if env == "dev" else "REGIONAL", opts=protected)
+    availability_type="ZONAL" if env in {"dev", "ultra"} else "REGIONAL", opts=protected)
 if cfg.require_bool("readPool"):
     gcp.alloydb.Instance(
         "read", cluster=cluster.name, instance_id=f"{namespace}-read",
