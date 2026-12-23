@@ -62,6 +62,7 @@ struct VmmSpawnInputs {
     runtime: SharedRuntimeImpl,
     reuse_rootfs: bool,
     checkpoint_restore: bool,
+    checkpoint_restore_guest_rootfs: Option<bool>,
     never_started: bool,
 }
 
@@ -110,6 +111,7 @@ impl VmmSpawnInputs {
             runtime: ctx.runtime.clone(),
             reuse_rootfs: ctx.reuse_rootfs,
             checkpoint_restore,
+            checkpoint_restore_guest_rootfs: ctx.checkpoint_restore_guest_rootfs,
             never_started: ctx.never_started,
         })
     }
@@ -277,6 +279,7 @@ async fn build_config(
         runtime,
         reuse_rootfs,
         checkpoint_restore,
+        checkpoint_restore_guest_rootfs,
         never_started,
     } = inputs;
 
@@ -408,21 +411,41 @@ async fn build_config(
         let guest_rootfs_path = checkpoint_dir.join(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
         validate_checkpoint_regular_file("state", &files.state_path)?;
         validate_checkpoint_regular_file("memory", &files.memory_path)?;
-        validate_checkpoint_regular_file("guest rootfs", &guest_rootfs_path)?;
-        let guest_rootfs = GuestRootfs::new(
-            guest_rootfs_path.clone(),
-            Strategy::Disk {
-                disk_path: guest_rootfs_path,
-                device_path: None,
-            },
-            None,
-            None,
-            Vec::new(),
-        )?;
-        (
-            Some(configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?),
-            Some(files),
-        )
+        // Legacy DB rows created before `pending_memory_restore_guest_rootfs`
+        // existed default to expecting `guest-rootfs.ext4`.
+        let expect_guest_rootfs = checkpoint_restore_guest_rootfs.unwrap_or(true);
+        if expect_guest_rootfs {
+            validate_checkpoint_regular_file("guest rootfs", &guest_rootfs_path)?;
+            let guest_rootfs = GuestRootfs::new(
+                guest_rootfs_path.clone(),
+                Strategy::Disk {
+                    disk_path: guest_rootfs_path,
+                    device_path: None,
+                },
+                None,
+                None,
+                Vec::new(),
+            )?;
+            (
+                Some(configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?),
+                Some(files),
+            )
+        } else {
+            match guest_rootfs_path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Some(files)),
+                Ok(_) => {
+                    return Err(BoxliteError::InvalidState(
+                        "unexpected checkpoint guest rootfs for diskless native restore".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(BoxliteError::Storage(format!(
+                        "failed to inspect checkpoint guest rootfs {}: {error}",
+                        guest_rootfs_path.display()
+                    )));
+                }
+            }
+        }
     } else {
         // Native boots from its built-in (or custom kernel) initramfs without a guest rootfs disk.
         let guest_rootfs = match engine_kind {

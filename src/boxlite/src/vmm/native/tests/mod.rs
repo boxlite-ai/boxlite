@@ -7,8 +7,7 @@ use boxlite_shared::{BoxTransport, errors::BoxliteError};
 
 use super::engine::{
     build_cmdline, build_config, build_config_with, build_restore_config, map_control_error,
-    map_vm_status,
-    map_vmm_error, needs_vsock_bridge, unsupported_requests,
+    map_vm_status, map_vmm_error, needs_vsock_bridge, unsupported_requests,
 };
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::jailer::SecurityOptions;
@@ -367,7 +366,13 @@ fn checkpoint_restore_allows_missing_kernel_and_keeps_engine_guards() {
     let mut guarded = test_box.spec(None);
     guarded.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
     guarded.nested_virtualization = true;
-    guarded.guest_rootfs.as_mut().unwrap().strategy = Strategy::Direct;
+    guarded.guest_rootfs = Some(GuestRootfs {
+        path: PathBuf::new(),
+        strategy: Strategy::Direct,
+        kernel: None,
+        initrd: None,
+        env: Vec::new(),
+    });
     guarded.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
         path: PathBuf::from("/sockets/net.sock"),
         connection_type: crate::net::ConnectionType::UnixDgram,
@@ -399,20 +404,12 @@ fn build_restore_config_rebinds_non_empty_fs_shares_and_maps_devices() {
     assert!(restored.rebind_fs_roots);
     assert_eq!(
         restored.disks,
-        [
-            boxlite_vmm::DiskConfig {
-                block_id: "vda".into(),
-                path: PathBuf::from("/disks/disk.qcow2"),
-                format: boxlite_vmm::DiskFormat::Qcow2,
-                read_only: false,
-            },
-            boxlite_vmm::DiskConfig {
-                block_id: "vdb".into(),
-                path: PathBuf::from("/bases/guest.ext4"),
-                format: boxlite_vmm::DiskFormat::Raw,
-                read_only: true,
-            },
-        ]
+        [boxlite_vmm::DiskConfig {
+            block_id: "vda".into(),
+            path: PathBuf::from("/disks/disk.qcow2"),
+            format: boxlite_vmm::DiskFormat::Qcow2,
+            read_only: false,
+        }]
     );
     let filesystem = restored.filesystem.unwrap();
     assert_eq!(
@@ -454,6 +451,39 @@ fn build_restore_config_rebinds_non_empty_fs_shares_and_maps_devices() {
         mac_address: [0x02, 0, 0, 0, 0, 1],
     });
     assert!(NativeVmmInstance::create(create_spec).is_ok());
+
+    // (e) Legacy disk-backed [vda, vdb] native checkpoint restore passes
+    //     validate_capabilities(), unsupported_requests(), and build_restore_config(),
+    //     while cold boot with a disk rootfs stays rejected.
+    let mut disk_restore_spec = runtime_like_spec(&test_box, None);
+    disk_restore_spec.block_devices.add(BlockDevice {
+        block_id: "vdb".to_string(),
+        disk_path: PathBuf::from("/bases/guest.ext4"),
+        read_only: true,
+        format: DiskFormat::Raw,
+    });
+    disk_restore_spec.guest_rootfs = Some(GuestRootfs {
+        path: PathBuf::new(),
+        strategy: Strategy::Disk {
+            disk_path: PathBuf::from("/bases/guest.ext4"),
+            device_path: Some("/dev/vdb".to_string()),
+        },
+        kernel: None,
+        initrd: None,
+        env: Vec::new(),
+    });
+    assert_eq!(unsupported_requests(&disk_restore_spec), ["disk rootfs"]);
+    assert!(matches!(
+        disk_restore_spec.validate_capabilities(),
+        Err(crate::vmm::VmmError::Unsupported("disk rootfs"))
+    ));
+    disk_restore_spec.checkpoint_restore =
+        Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    disk_restore_spec.validate_capabilities().unwrap();
+    assert!(unsupported_requests(&disk_restore_spec).is_empty());
+    let disk_restored = build_restore_config(&disk_restore_spec).unwrap();
+    assert_eq!(disk_restored.disks.len(), 2);
+    assert_eq!(disk_restored.disks[1].block_id, "vdb");
 
     // (b) Mixing SHARED with read-only or writable user volumes enables rebinding.
     for (tag, path, read_only) in [

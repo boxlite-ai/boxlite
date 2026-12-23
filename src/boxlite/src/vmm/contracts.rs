@@ -35,8 +35,9 @@ impl InstanceSpec {
         if self.nested_virtualization && !caps.nested_virtualization {
             return Err(VmmError::Unsupported("nested virtualization"));
         }
+        let is_restore = self.checkpoint_restore.is_some();
         match self.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
-            Some(Strategy::Disk { .. }) if caps.disk_rootfs => {}
+            Some(Strategy::Disk { .. }) if caps.disk_rootfs || is_restore => {}
             Some(Strategy::Disk { .. }) => return Err(VmmError::Unsupported("disk rootfs")),
             Some(_) if caps.shared_rootfs => {}
             Some(_) if !caps.builtin_kernel && self.kernel.is_none() => {

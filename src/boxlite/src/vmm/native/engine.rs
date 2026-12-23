@@ -16,8 +16,7 @@ use crate::vmm::{
     BuiltinBootAssets, CheckpointFiles, CheckpointTarget, ControlMount, DiskFormat, InstanceSpec,
     MemoryStatus, MountRegistration, MountRequestId, RunContext, VmControl, VmExitReason,
     VmInstance, VmStatus, Vmm, VmmConfig, VmmError, VmmInstance, VmmKind, VmmResult,
-    lifecycle::VmRun,
-    registry::EngineFactoryRegistration,
+    lifecycle::VmRun, registry::EngineFactoryRegistration,
 };
 use boxlite_shared::constants::mount_tags::AGGREGATE;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -318,13 +317,22 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
         if spec.nested_virtualization {
             requests.push("checkpoint restore with nested virtualization");
         }
-    } else if matches!(&spec.kernel, Some(kernel) if kernel.format != KernelFormat::Elf) {
-        requests.push("non-ELF kernels");
+    } else {
+        if matches!(&spec.kernel, Some(kernel) if kernel.format != KernelFormat::Elf) {
+            requests.push("non-ELF kernels");
+        }
+        if matches!(
+            spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
+            Some(Strategy::Disk { .. })
+        ) {
+            requests.push("disk rootfs");
+        }
     }
-    match spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
-        Some(Strategy::Disk { .. }) => requests.push("disk rootfs"),
-        Some(_) => requests.push("a virtio-fs root"),
-        None => {}
+    if matches!(
+        spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
+        Some(strategy) if !matches!(strategy, Strategy::Disk { .. })
+    ) {
+        requests.push("a virtio-fs root");
     }
     if matches!(
         spec.network_backend_endpoint,

@@ -376,10 +376,25 @@ fn pending_memory_restore_omitted_when_false_and_roundtrips_when_true() {
 
     let mut restored = BoxState::new();
     restored.pending_memory_restore = true;
+    restored.pending_memory_restore_guest_rootfs = Some(false);
     let json = serde_json::to_string(&restored).unwrap();
     assert!(json.contains("\"pending_memory_restore\":true"));
+    assert!(json.contains("\"pending_memory_restore_guest_rootfs\":false"));
     let decoded: BoxState = serde_json::from_str(&json).unwrap();
     assert!(decoded.pending_memory_restore);
+    assert_eq!(decoded.pending_memory_restore_guest_rootfs, Some(false));
+
+    restored.pending_memory_restore_guest_rootfs = Some(true);
+    let json = serde_json::to_string(&restored).unwrap();
+    assert!(json.contains("\"pending_memory_restore_guest_rootfs\":true"));
+    let decoded: BoxState = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.pending_memory_restore_guest_rootfs, Some(true));
+
+    assert!(
+        !serde_json::to_string(&BoxState::new())
+            .unwrap()
+            .contains("pending_memory_restore_guest_rootfs")
+    );
 }
 
 #[test]
@@ -595,4 +610,62 @@ async fn checkpoint_vmm_spawn_rejects_secrets_before_ca_or_latch() {
         "rejecting secrets before launch must not consume pending_memory_restore"
     );
     assert_eq!(after.pid, None);
+}
+
+#[tokio::test]
+async fn checkpoint_restore_rejects_mismatched_guest_rootfs_without_consuming_latch() {
+    use crate::pipeline::PipelineTask;
+    // Case 1: Disk-backed restore (Some(true)) missing checkpoint/guest-rootfs.ext4.
+    let home = tempfile::tempdir().unwrap();
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().join("runtime"),
+        ..Default::default()
+    })
+    .unwrap();
+    let (config, layout) = setup_restore_box(&runtime, crate::vmm::VmmKind::Native);
+    let id = config.id.clone();
+    let mut state = runtime.box_manager.update_box(&id).unwrap();
+    state.pending_memory_restore_guest_rootfs = Some(true);
+    runtime.box_manager.save_box(&id, &state).unwrap();
+    fs::remove_file(layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME)).unwrap();
+
+    let mut ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+    ctx.layout = Some(layout.clone());
+    ctx.checkpoint_restore = true;
+    ctx.checkpoint_restore_guest_rootfs = Some(true);
+    ctx.guard.disarm();
+    let err = Box::new(VmmSpawnTask)
+        .run(Arc::new(tokio::sync::Mutex::new(ctx)))
+        .await
+        .expect_err("missing expected guest-rootfs.ext4 must fail before consuming restore latch");
+    assert!(
+        matches!(&err, BoxliteError::Storage(msg) if msg.contains("Checkpoint guest rootfs not found")),
+        "{err:?}"
+    );
+    let after = runtime.box_manager.update_box(&id).unwrap();
+    assert!(after.pending_memory_restore);
+    assert_eq!(after.pending_memory_restore_guest_rootfs, Some(true));
+    assert_eq!(after.pid, None);
+
+    // Case 2: Diskless restore (Some(false)) with unexpected checkpoint/guest-rootfs.ext4.
+    let (config2, layout2) = setup_restore_box(&runtime, crate::vmm::VmmKind::Native);
+    let id2 = config2.id.clone();
+    let mut state2 = runtime.box_manager.update_box(&id2).unwrap();
+    state2.pending_memory_restore_guest_rootfs = Some(false);
+    runtime.box_manager.save_box(&id2, &state2).unwrap();
+
+    let mut ctx2 = InitPipelineContext::new(config2, runtime.clone(), false, false, None);
+    ctx2.layout = Some(layout2.clone());
+    ctx2.checkpoint_restore = true;
+    ctx2.checkpoint_restore_guest_rootfs = Some(false);
+    ctx2.guard.disarm();
+    let err2 = Box::new(VmmSpawnTask)
+        .run(Arc::new(tokio::sync::Mutex::new(ctx2)))
+        .await
+        .expect_err("unexpected guest-rootfs.ext4 must fail before consuming restore latch");
+    assert!(matches!(err2, BoxliteError::InvalidState(_)), "{err2:?}");
+    let after2 = runtime.box_manager.update_box(&id2).unwrap();
+    assert!(after2.pending_memory_restore);
+    assert_eq!(after2.pending_memory_restore_guest_rootfs, Some(false));
+    assert_eq!(after2.pid, None);
 }

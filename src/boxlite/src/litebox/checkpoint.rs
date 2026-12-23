@@ -8,7 +8,7 @@ use crate::vmm::checkpoint::{
     checkpoint_capture_dir, checkpoint_capture_files, remove_capture_dir_ignore_not_found,
 };
 use crate::vmm::vmm_socket::{self, ControlError, ControlOp, ControlReply, VmCommand, VmReply};
-use crate::vmm::{CheckpointFiles, DiskFormat, InstanceSpec};
+use crate::vmm::{CheckpointFiles, DiskFormat, InstanceSpec, VmmKind};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -63,8 +63,7 @@ fn identity(file: &File) -> BoxliteResult<(u64, u64)> {
 pub(crate) struct LaunchDisks {
     vda: File,
     bases: Vec<(PathBuf, File)>,
-    vdb: File,
-    guest: PathBuf,
+    guest_rootfs: Option<(PathBuf, File)>,
     checkpoint: Option<(CheckpointFiles, File, File)>,
     stamps: Vec<(u64, SystemTime)>,
 }
@@ -75,37 +74,62 @@ impl LaunchDisks {
         layout: &BoxFilesystemLayout,
         bases: &Path,
     ) -> BoxliteResult<Self> {
-        let [vda, vdb] = spec.block_devices.devices() else {
-            return Err(invalid());
-        };
         let paths = crate::vmm::checkpoint::resolve_vmm_paths(spec)?;
         let expected_checkpoint = CheckpointFiles::in_dir(layout.checkpoint_dir());
         if paths.box_tmp_dir != layout.tmp_dir()
             || paths.vmm_socket_path != layout.sockets().vmm_sock()
-            || vda.block_id != "vda"
-            || vda.read_only
-            || vda.format != DiskFormat::Qcow2
-            || vda.disk_path != layout.disk_path()
-            || vdb.block_id != "vdb"
-            || !vdb.read_only
-            || vdb.format != DiskFormat::Raw
-            || spec.checkpoint_restore.as_ref().is_some_and(|files| {
-                files != &expected_checkpoint
-                    || vdb.disk_path != layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME)
-            })
-            || !matches!(
-                spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
-                Some(crate::rootfs::guest::Strategy::Disk { disk_path, .. }) if disk_path == &vdb.disk_path
-            )
         {
             return Err(invalid());
         }
-        let mut disks = Self::open(layout, bases, &vdb.disk_path)?;
+        let guest_root_path = match spec.block_devices.devices() {
+            [vda] => {
+                if spec.engine != VmmKind::Native
+                    || spec.guest_rootfs.is_some()
+                    || vda.block_id != "vda"
+                    || vda.read_only
+                    || vda.format != DiskFormat::Qcow2
+                    || vda.disk_path != layout.disk_path()
+                    || spec
+                        .checkpoint_restore
+                        .as_ref()
+                        .is_some_and(|files| files != &expected_checkpoint)
+                {
+                    return Err(invalid());
+                }
+                None
+            }
+            [vda, vdb] => {
+                if vda.block_id != "vda"
+                    || vda.read_only
+                    || vda.format != DiskFormat::Qcow2
+                    || vda.disk_path != layout.disk_path()
+                    || vdb.block_id != "vdb"
+                    || !vdb.read_only
+                    || vdb.format != DiskFormat::Raw
+                    || spec.checkpoint_restore.as_ref().is_some_and(|files| {
+                        files != &expected_checkpoint
+                            || vdb.disk_path != layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME)
+                    })
+                    || !matches!(
+                        spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
+                        Some(crate::rootfs::guest::Strategy::Disk { disk_path, .. }) if disk_path == &vdb.disk_path
+                    )
+                {
+                    return Err(invalid());
+                }
+                Some(vdb.disk_path.as_path())
+            }
+            _ => return Err(invalid()),
+        };
+        let mut disks = Self::open_inner(layout, bases, guest_root_path)?;
         if let Some(files) = spec.checkpoint_restore.as_ref() {
             directory(&layout.checkpoint_dir())?;
             let state_file = regular(&files.state_path)?;
             let memory_file = regular(&files.memory_path)?;
-            let mut seen = HashSet::from([identity(&disks.vda)?, identity(&disks.vdb)?]);
+            let mut seen = HashSet::from([identity(&disks.vda)?]);
+            if let Some((_, vdb)) = &disks.guest_rootfs {
+                seen.insert(identity(vdb)?);
+            }
             for (_, file) in &disks.bases {
                 seen.insert(identity(file)?);
             }
@@ -117,10 +141,19 @@ impl LaunchDisks {
         Ok(disks)
     }
 
+    #[cfg(test)]
     pub(super) fn open(
         layout: &BoxFilesystemLayout,
         bases: &Path,
         root: &Path,
+    ) -> BoxliteResult<Self> {
+        Self::open_inner(layout, bases, Some(root))
+    }
+
+    fn open_inner(
+        layout: &BoxFilesystemLayout,
+        bases: &Path,
+        root: Option<&Path>,
     ) -> BoxliteResult<Self> {
         box_paths(layout)?;
         directory(bases)?;
@@ -134,17 +167,22 @@ impl LaunchDisks {
             directory(parent)?;
             Ok(parent.canonicalize()? == store.canonicalize()?)
         };
-        if root == layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME) {
-            directory(&layout.checkpoint_dir())?;
-        } else if !managed(root, bases)? {
-            return Err(invalid());
-        }
-        let vdb = regular(root)?;
         let vda = regular(&layout.disk_path())?;
         let mut seen = HashSet::from([identity(&vda)?]);
-        if !seen.insert(identity(&vdb)?) {
-            return Err(invalid());
-        }
+        let guest_rootfs = if let Some(root) = root {
+            if root == layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME) {
+                directory(&layout.checkpoint_dir())?;
+            } else if !managed(root, bases)? {
+                return Err(invalid());
+            }
+            let vdb = regular(root)?;
+            if !seen.insert(identity(&vdb)?) {
+                return Err(invalid());
+            }
+            Some((root.to_owned(), vdb))
+        } else {
+            None
+        };
         let mut layers = Vec::new();
         let mut next = qcow2::read_backing_file_path(&layout.disk_path())?;
         while let Some(name) = next {
@@ -175,8 +213,7 @@ impl LaunchDisks {
         let mut disks = Self {
             vda,
             bases: layers,
-            vdb,
-            guest: root.to_owned(),
+            guest_rootfs,
             checkpoint: None,
             stamps: Vec::new(),
         };
@@ -188,7 +225,7 @@ impl LaunchDisks {
         self.bases
             .iter()
             .map(|(_, f)| f)
-            .chain([&self.vdb])
+            .chain(self.guest_rootfs.iter().map(|(_, f)| f))
             .map(|f| {
                 let m = f.metadata()?;
                 Ok((m.len(), m.modified()?))
@@ -207,7 +244,7 @@ impl LaunchDisks {
             .bases
             .iter()
             .map(|(name, file)| (name, file))
-            .chain([(&self.guest, &self.vdb)])
+            .chain(self.guest_rootfs.iter().map(|(name, file)| (name, file)))
         {
             if identity(&regular(name)?)? != identity(pinned)? {
                 return Err(invalid());
@@ -298,7 +335,7 @@ impl RunningDisks {
         staging: &Path,
         cancel: &CancellationToken,
         resume_failed: &AtomicBool,
-    ) -> BoxliteResult<()> {
+    ) -> BoxliteResult<Option<PathBuf>> {
         let check = || {
             if cancel.is_cancelled() {
                 return Err(BoxliteError::Stopped("checkpoint cancelled".into()));
@@ -340,7 +377,13 @@ impl RunningDisks {
         }
         let top = staging.join("top.qcow2");
         copy(&self.disks.vda, &top)?;
-        copy(&self.disks.vdb, &staging.join(GUEST_ROOTFS_FILENAME))?;
+        let guest_rootfs_path = if let Some((_, vdb)) = &self.disks.guest_rootfs {
+            let dst = staging.join(GUEST_ROOTFS_FILENAME);
+            copy(vdb, &dst)?;
+            Some(dst)
+        } else {
+            None
+        };
         check()?;
         // Mark failed before sending so Drop cleans the capture slot without
         // blocking on a second 120s Resume RPC if this call fails or panics.
@@ -356,7 +399,8 @@ impl RunningDisks {
         check()?;
         Qcow2Helper::flatten_pinned(&top, &self.disks.bases, &staging.join(CONTAINER_DISK))?;
         fs::remove_file(top)?;
-        check()
+        check()?;
+        Ok(guest_rootfs_path)
     }
 }
 

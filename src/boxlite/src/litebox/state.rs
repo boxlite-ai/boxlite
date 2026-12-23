@@ -350,6 +350,12 @@ pub struct BoxState {
     /// shim reads its launch configuration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_memory_restore: bool,
+    /// Expected presence of `checkpoint/guest-rootfs.ext4` for a pending
+    /// full memory restore (`Some(true)` for disk-backed archives, `Some(false)`
+    /// for diskless initramfs archives). `None` indicates legacy rows created
+    /// before this field existed, which default to expecting `guest-rootfs.ext4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_memory_restore_guest_rootfs: Option<bool>,
     /// Whether the container disk has been initialized in this box or supplied
     /// by clone or import. `None` indicates legacy rows created before this
     /// flag existed.
@@ -472,6 +478,7 @@ impl BoxState {
             started_at: None,
             resolved_image: None,
             pending_memory_restore: false,
+            pending_memory_restore_guest_rootfs: None,
             rootfs_initialized: Some(false),
         }
     }
@@ -509,6 +516,7 @@ impl BoxState {
             self.started_at = None;
         }
         self.pending_memory_restore = false;
+        self.pending_memory_restore_guest_rootfs = None;
         self.set_pid(Some(pid));
         self.set_status(BoxStatus::Running);
     }

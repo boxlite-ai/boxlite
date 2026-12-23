@@ -593,6 +593,11 @@ impl BoxBuilder {
         ctx.declared = declared;
         ctx.outbound_policy = state.outbound_policy.clone();
         ctx.checkpoint_restore = checkpoint_restore;
+        ctx.checkpoint_restore_guest_rootfs = if checkpoint_restore {
+            state.pending_memory_restore_guest_rootfs
+        } else {
+            None
+        };
         if let Some(box_state) = box_state {
             ctx.guard.set_box_state(box_state);
         }
