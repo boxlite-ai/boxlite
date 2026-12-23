@@ -11,9 +11,10 @@ real microVMs through libkrun — only run on hardware that allows nested virtua
 workflow selects one of two **persistent** VMs: it starts the primary in `us-east5-a`,
 or falls back to `us-east4-a` after the first rejected primary start. The selected
 VM runs tests and is **stopped** (never deleted), preserving its build and image caches.
-One e2e run selects from the pool at a time. GitHub keeps only the newest
-pending run in the VM queue. Unlabeled PRs and fork pushes awaiting fresh
-approval use a separate group so they cannot replace an approved run.
+One E2E run uses the VM pool at a time. With `queue: max`, up to 100 runs can
+wait in the `e2e-runner` group. GitHub cancels new arrivals when the queue is full.
+Unlabeled PRs and fork pushes awaiting fresh approval use a separate group
+so they do not take up slots in the VM queue.
 
 ## How it runs
 

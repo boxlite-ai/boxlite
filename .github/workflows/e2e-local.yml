@@ -114,13 +114,9 @@ on:
           - upstream
         default: local
 
-# Single global concurrency group — only one e2e run selects from the
-# persistent VM pool at a time. A newer push queues behind
-# the in-progress run instead of cancelling it, so an in-flight run keeps
-# its VM work and the earlier commit still gets a result. GitHub keeps only
-# the newest pending run, so intermediate queued pushes are superseded.
+# Serialize access to the VM pool and let multiple approved runs wait.
 concurrency:
-  # Rejected events must not replace the approved run waiting for a VM.
+  # Keep rejected events out of the VM queue.
   group: >-
     ${{ (github.event_name != 'pull_request_target' ||
          (contains(github.event.pull_request.labels.*.name, 'e2e-local') &&
@@ -128,6 +124,7 @@ concurrency:
            (github.event.action == 'labeled' && github.event.label.name == 'e2e-local'))))
         && 'e2e-runner' || 'e2e-unapproved' }}
   cancel-in-progress: false
+  queue: max
 
 # pull_request_target's default token is write-capable and e2e-tests runs
 # labeled fork code — keep the inherited token read-only. start-runner and

@@ -334,6 +334,12 @@ function e2eExpression(value: string, context: Record<string, unknown>) {
   return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
 }
 
+test('E2E local queues multiple runs without cancelling the active run', () => {
+  const { concurrency } = workflow('e2e-local.yml')
+  assert.equal(concurrency.queue, 'max')
+  assert.equal(concurrency['cancel-in-progress'], false)
+})
+
 test('E2E local reserves the VM queue for eligible events', () => {
   const group = workflow('e2e-local.yml').concurrency.group
   const repository = 'owner/boxlite'
