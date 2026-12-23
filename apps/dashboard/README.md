@@ -75,6 +75,31 @@ Compare the [original inventory](review-assets/box-filters/before.png) with [car
 To check keyboard focus, tab to **Next Box** and wait for a refresh.
 Compare the [missing focus ring](review-assets/inspector-focus/before.png) with the [restored focus ring](review-assets/inspector-focus/after.png).
 
+## Production dashboard checks
+
+With Google Chrome installed, run the [live checks](../../.github/workflows/README.md#production-dashboard-checks) from the repository root.
+
+```sh
+make test:apps:dashboard:production
+make test:apps:dashboard:production DEVICE=mobile
+```
+
+The first command checks both mobile and desktop. The second isolates mobile. Each device replaces its directory under `target/dashboard-production/`.
+
+An anonymous browser opens `/dashboard/boxes` and follows the **Continue to BoxLite** prompt when present.
+It checks for an authorization request to `auth.boxlite.ai` and closes without entering credentials or saving the login journey.
+
+Three fresh Chrome sessions then open `https://app.boxlite.ai/ci/dashboard-shell`.
+This intentionally unmatched path loads the production bundle and configuration without redirecting to hosted sign-in.
+
+The server must serve the app successfully. The Console must render its **404** heading and **Go to Dashboard** button at that address.
+Each run must provide every metric for the requested device.
+
+Inspect the HTML and JSON reports for individual runs and `summary.json` for the medians and budget warnings.
+These checks cover public entry only. They cannot verify authenticated access to Boxes.
+
+The `landmark-one-main` warning points to the [page-not-found screen](src/pages/NotFound.tsx), which lacks a main landmark.
+
 ## Dashboard quality checks
 
 Install Chromium once with `cd apps && yarn playwright-core install --no-shell chromium`.
@@ -124,31 +149,6 @@ Lighthouse launches Chrome with `--disable-dev-shm-usage` to use temporary files
 Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
 
 These lab checks use a returning mock user. They cannot establish live authentication, API latency or complete accessibility.
-
-## Production dashboard checks
-
-With Google Chrome installed, run the [live checks](../../.github/workflows/README.md#production-dashboard-checks) from the repository root.
-
-```sh
-make test:apps:dashboard:production
-make test:apps:dashboard:production DEVICE=mobile
-```
-
-The first command checks both mobile and desktop. The second isolates mobile. Each device replaces its directory under `target/dashboard-production/`.
-
-An anonymous browser opens `/dashboard/boxes` and follows the **Continue to BoxLite** prompt when present.
-It checks for an authorization request to `auth.boxlite.ai` and closes without entering credentials or saving the login journey.
-
-Three fresh Chrome sessions then open `https://app.boxlite.ai/ci/dashboard-shell`.
-This intentionally unmatched path loads the production bundle and configuration without redirecting to hosted sign-in.
-
-The server must serve the app successfully. The Console must render its **404** heading and **Go to Dashboard** button at that address.
-Each run must provide every metric for the requested device.
-
-Inspect the HTML and JSON reports for individual runs and `summary.json` for the medians and budget warnings.
-These checks cover public entry only. They cannot verify authenticated access to Boxes.
-
-The `landmark-one-main` warning points to the [page-not-found screen](src/pages/NotFound.tsx), which lacks a main landmark.
 
 ## Create Box sizing
 
