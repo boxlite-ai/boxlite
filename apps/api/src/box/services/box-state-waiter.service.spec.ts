@@ -60,6 +60,17 @@ function makeWaiterWithStalledActivity() {
 }
 
 describe('BoxStateWaiterService', () => {
+  it('rejects a namesake returned while waiting for an admitted Box', async () => {
+    const { waiter, boxService } = makeWaiter()
+    boxService.findOneByIdOrName.mockResolvedValue({ id: 'different', name: 'box-1', state: BoxState.STARTED })
+    const initial = { id: 'box-1', admitted: true } as const
+    await expect(waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)).rejects.toMatchObject({
+      status: 500,
+      response: { boxId: 'box-1', code: 'internal' },
+    })
+    expect(boxService.toBoxDto).not.toHaveBeenCalled()
+  })
+
   it('keeps the post-subscription gap check cached and defers the fresh read', async () => {
     jest.useFakeTimers()
     const { waiter, boxService, subscriber } = makeWaiter()

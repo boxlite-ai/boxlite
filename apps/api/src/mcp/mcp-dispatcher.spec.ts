@@ -68,6 +68,20 @@ function setup() {
   app.set('trust proxy', true)
   app.use(express.json())
   app.use(passport.initialize())
+  app.all(
+    ['/api/v1/boxes/:box_id', '/api/v1/boxes/:box_id/start', '/api/v1/boxes/:box_id/stop'],
+    passport.authenticate(MCP_DELEGATION_STRATEGY, { session: false }),
+    (req, res) => {
+      res.json({
+        method: req.method,
+        url: req.originalUrl,
+        user: req.user,
+        authorization: req.headers.authorization ?? null,
+        contentType: req.headers['content-type'] ?? null,
+        body: req.body ?? null,
+      })
+    },
+  )
   // The REST side authenticates with the delegation strategy, as CombinedAuthGuard tries it first.
   app.post(
     '/api/v1/boxes/:box_id/exec',
@@ -144,6 +158,27 @@ async function expectCutOff(pending: Promise<unknown>, message: RegExp) {
 }
 
 describe('McpDispatcher', () => {
+  it.each([
+    ['removeBox', 'DELETE', ''],
+    ['startBox', 'POST', '/start'],
+    ['stopBox', 'POST', '/stop'],
+  ])('sends lookup only when the %s caller selects an ID', async (operation, method, suffix) => {
+    const { dispatcher } = setup()
+    const caller = { userId: 'u', organizationId: 'org-1' }
+    const op = catalog.get(operation) as McpOperation
+    for (const args of [{ box_id: 'b' }, { box_id: 'b', lookup: 'id' }]) {
+      const result = await dispatcher.call(op, args, mcpRequest(caller))
+      expect(result.json).toEqual({
+        method,
+        url: `/api/v1/boxes/b${suffix}${'lookup' in args ? '?lookup=id' : ''}`,
+        user: caller,
+        authorization: null,
+        contentType: null,
+        body: null,
+      })
+    }
+  })
+
   const startExecution = catalog.get('startExecution') as McpOperation
 
   it('runs the REST route as the MCP caller without forwarding its token', async () => {

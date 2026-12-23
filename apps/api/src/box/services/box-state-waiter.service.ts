@@ -227,11 +227,14 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     const { onReached, initialBox, recoveryBox, signal } = options
     if (signal?.aborted) throw this.abortError()
     // Only a fresh read skips the cache; the others stay on the normal returnDestroyed=false lane.
-    const lookup = (fresh = false) => {
-      const read = fresh
-        ? this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-        : this.boxService.findOneByIdOrName(boxId, organizationId)
-      return read.catch(async (error: unknown) => {
+    const lookup = async (fresh = false) => {
+      try {
+        const box = fresh
+          ? await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+          : await this.boxService.findOneByIdOrName(boxId, organizationId)
+        if (initialBox?.admitted && box.id !== boxId) throw new NotFoundException()
+        return box
+      } catch (error) {
         if (!(error instanceof NotFoundException)) throw error
         if (initialBox?.admitted) {
           const persisted = await this.probeAdmittedBox(boxId, organizationId)
@@ -239,7 +242,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
           throw error
         }
         throw new NotFoundException({ message: error.message, code: 'not_found', boxId })
-      })
+      }
     }
     let current = recoveryBox ?? initialBox
     if (recoveryBox?.state === targetState) return recoveryBox

@@ -127,6 +127,49 @@ describe('Hosted API key scope discovery and Box deletion', () => {
     return fetch(`${base}/api/v1/${path}`, { method, headers: { authorization: `Bearer ${token}` } })
   }
 
+  it('refuses a matching name and malformed selectors before deleting', async () => {
+    const path = `boxes/${boxName}`
+    expect((await request(`${path}?lookup=id`, 'delete-key', 'DELETE')).status).toBe(404)
+    for (const invalid of ['lookup=', 'lookup=name', 'lookup=id&lookup=id']) {
+      expect((await request(`${path}?${invalid}`, 'delete-key', 'DELETE')).status).toBe(400)
+    }
+    expect(box.desiredState).toBe(BoxDesiredState.STOPPED)
+  })
+
+  it.each(['start', 'stop'] as const)('dispatches %s only for an owned ID in strict mode', async (action) => {
+    const service = app.get(BoxService)
+    const result = action === 'start' ? { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED } : {}
+    const call = jest.spyOn(service, action).mockResolvedValue(Object.assign(box, result))
+    try {
+      const send = (target: string) => request(`boxes/${target}/${action}?lookup=id`, 'operations-key', 'POST')
+      expect((await send(boxName)).status).toBe(404)
+      expect((await request(`boxes/${box.id}/${action}?lookup=no`, 'operations-key', 'POST')).status).toBe(400)
+      expect(call).not.toHaveBeenCalled()
+      expect((await send(box.id)).status).toBe(201)
+      expect(call.mock.calls.map(([id]) => id)).toEqual([box.id])
+    } finally {
+      call.mockRestore()
+    }
+  })
+
+  it('checks grants before strict lookup and rejects foreign and destroyed IDs', async () => {
+    const path = `boxes/${box.id}?lookup=id`
+    expect((await request(path, 'operations-key', 'DELETE')).status).toBe(403)
+    expect(boxRepository.findOne).not.toHaveBeenCalled()
+    box.organizationId = 'other'
+    expect((await request(path, 'delete-key', 'DELETE')).status).toBe(404)
+    box.organizationId = organizationId
+    box.state = BoxState.DESTROYED
+    expect((await request(path, 'delete-key', 'DELETE')).status).toBe(404)
+    expect(box.desiredState).toBe(BoxDesiredState.STOPPED)
+  })
+
+  it.each(['id', 'name'])('deletes by strict ID or by an unqualified name (%s)', async (mode) => {
+    const target = mode === 'name' ? boxName : `${box.id}?lookup=id`
+    expect((await request(`boxes/${target}`, 'delete-key', 'DELETE')).status).toBe(204)
+    expect(box.desiredState).toBe(BoxDesiredState.DESTROYED)
+  })
+
   it('reports only operation scopes and forbids deleting an existing or unknown Box', async () => {
     const token = 'operations-key'
     const principal = await request('me', token)

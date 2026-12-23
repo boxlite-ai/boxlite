@@ -543,6 +543,7 @@ paths:
       tags: [Boxes]
       parameters:
         - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: "#/components/parameters/lifecycleLookup"
         - name: force
           in: query
           description: Force remove even if the box is running
@@ -629,6 +630,7 @@ paths:
       tags: [Boxes]
       parameters:
         - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: "#/components/parameters/lifecycleLookup"
       responses:
         "200":
           description: Box started (or already running)
@@ -668,6 +670,7 @@ paths:
       tags: [Boxes]
       parameters:
         - $ref: "#/components/parameters/idempotencyKey"
+        - $ref: "#/components/parameters/lifecycleLookup"
       requestBody:
         content:
           application/json:
@@ -2729,6 +2732,18 @@ components:
         type: string
         maxLength: 128
       example: acme-corp
+
+    lifecycleLookup:
+      name: lookup
+      in: query
+      description: |
+        Hosted API only. Set to `id` to require the exact Box ID in the caller's
+        organization. A missing ID returns 404 even if a Box has that name.
+        Omit to look up an ID and then a name. Older servers can ignore this
+        parameter. Confirm support before relying on ID-only targeting.
+      schema:
+        type: string
+        enum: [id]
 
     boxId:
       name: box_id

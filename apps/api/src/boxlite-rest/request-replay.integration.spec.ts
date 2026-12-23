@@ -239,6 +239,7 @@ integration('Replay HTTP contract with shared Redis', () => {
     for (const [path, body] of [
       ['probe/other', { b: 2, a: [1, null] }],
       ['probe/target?force=true', { b: 2, a: [1, null] }],
+      ['probe/target?lookup=id', { b: 2, a: [1, null] }],
       ['probe/target', { b: 2, a: [null, 1] }],
     ] as const) {
       const mismatch = await send(key, path, body)
