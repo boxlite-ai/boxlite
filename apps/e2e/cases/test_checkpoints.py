@@ -353,3 +353,29 @@ async def test_checkpoint_inventory_tracks_archive(rt, image, checkpoint_resourc
     assert retained[0].state == "ready"
     await rt.checkpoints.remove(checkpoint.id)
     assert all(item.id != checkpoint.id for item in await rt.checkpoints.list())
+
+
+@pytest.mark.timeout(600)
+async def test_provider_sibling_restores(rt, image, checkpoint_resources):
+    """Two disk restores inherit the same tree and can diverge independently."""
+    names, owned = checkpoint_resources
+    owned.update(names.values())
+    source = await rt.create(boxlite.BoxOptions(image=image), name=names["source"])
+    await shell(source, "mkdir -p /workspace/nested && printf one > /workspace/a && "
+                        "printf two > /workspace/nested/b && sync")
+    checkpoint = await capture(
+        rt, source, names["archive"], options=boxlite.CheckpointOptions(kind="disk")
+    )
+    await remove_box(rt, source.id)
+    left = await rt.create(boxlite.BoxOptions(checkpoint=checkpoint.id), name=names["copy"])
+    right = await rt.create(boxlite.BoxOptions(checkpoint=checkpoint.id))
+    try:
+        assert len({source.id, left.id, right.id}) == 3
+        read = "cat /workspace/a /workspace/nested/b"
+        assert await shell(left, read) == "onetwo"
+        assert await shell(right, read) == "onetwo"
+        await shell(left, "printf changed > /workspace/nested/b")
+        assert await shell(left, read) == "onechanged"
+        assert await shell(right, read) == "onetwo"
+    finally:
+        await remove_box(rt, right.id)
