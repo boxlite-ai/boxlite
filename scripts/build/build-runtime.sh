@@ -216,6 +216,84 @@ build_guest_deps() {
     print_success "Built: $mke2fs_path, $resize2fs_path"
 }
 
+# Compute the SHA256 digest of a file using sha256sum (Linux) or shasum (macOS).
+sha256_file() {
+    local path="$1" out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(sha256sum -- "$path") || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        out=$(shasum -a 256 -- "$path") || return 1
+    else
+        return 1
+    fi
+    printf '%s\n' "${out%% *}"
+}
+
+# Verify that build-info.txt matches the current SHA256 digests of the three
+# kernel build inputs produced by build-vmm-boot.sh. Sets
+# VMM_KERNEL_STALE_REASON and returns 1 on any missing, invalid, or mismatched entry.
+verify_vmm_kernel_fingerprint() {
+    local build_info="$1"
+    if [ ! -f "$build_info" ] || [ ! -s "$build_info" ]; then
+        VMM_KERNEL_STALE_REASON="missing or empty $build_info"
+        return 1
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        VMM_KERNEL_STALE_REASON="neither sha256sum nor shasum is available"
+        return 1
+    fi
+
+    local -a input_names=(kernel.lock kernel.config build-vmm-boot.sh)
+    local -a input_paths=(
+        "$PROJECT_ROOT/src/vmm/boot/kernel.lock"
+        "$PROJECT_ROOT/src/vmm/boot/kernel.config"
+        "$PROJECT_ROOT/scripts/build/build-vmm-boot.sh"
+    )
+    local i name path expected actual line count candidate
+
+    for i in "${!input_names[@]}"; do
+        name="${input_names[$i]}"
+        path="${input_paths[$i]}"
+        if [ ! -f "$path" ]; then
+            VMM_KERNEL_STALE_REASON="missing kernel build input: $path"
+            return 1
+        fi
+
+        expected=""
+        count=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                *"  $name")
+                    candidate="${line%  $name}"
+                    if [[ ! "$candidate" =~ ^[0-9a-f]{64}$ ]]; then
+                        VMM_KERNEL_STALE_REASON="invalid sha256 entry for $name in $build_info"
+                        return 1
+                    fi
+                    expected="$candidate"
+                    count=$((count + 1))
+                    ;;
+            esac
+        done < "$build_info"
+
+        if [ "$count" -ne 1 ]; then
+            VMM_KERNEL_STALE_REASON="missing or duplicate sha256 entry for $name in $build_info"
+            return 1
+        fi
+
+        if ! actual=$(sha256_file "$path"); then
+            VMM_KERNEL_STALE_REASON="failed to hash $path"
+            return 1
+        fi
+
+        if [ "$expected" != "$actual" ]; then
+            VMM_KERNEL_STALE_REASON="input fingerprint mismatch for $name (recorded=$expected, current=$actual)"
+            return 1
+        fi
+    done
+
+    return 0
+}
+
 # Verify or build the pinned Linux x86_64 Native VMM guest kernel (ELF64 vmlinux).
 build_vmm_kernel() {
     if [ "$OS" != "linux" ] || [ "$(uname -m)" != "x86_64" ]; then
@@ -248,6 +326,7 @@ build_vmm_kernel() {
         fi
     fi
 
+    local need_rebuild=0
     if [ -f "$kernel_path" ] && [ -s "$kernel_path" ]; then
         if ! python3 - "$kernel_path" <<'PY'
 import os, struct, sys
@@ -267,24 +346,44 @@ PY
             print_error "VMM kernel is not a valid little-endian x86_64 ELF64 binary: $kernel_path"
             exit 1
         fi
-        print_success "Using pre-built VMM kernel: $kernel_path"
-        return 0
+
+        if [ "$is_default" -eq 0 ]; then
+            print_success "Using pre-built VMM kernel: $kernel_path"
+            return 0
+        fi
+
+        local VMM_KERNEL_STALE_REASON=""
+        if verify_vmm_kernel_fingerprint "$(dirname "$default_kernel")/build-info.txt"; then
+            print_success "Using pre-built VMM kernel: $kernel_path"
+            return 0
+        fi
+
+        if [ "${SKIP_VMM_KERNEL_BUILD:-0}" = "1" ]; then
+            print_error "SKIP_VMM_KERNEL_BUILD=1 but pre-built VMM kernel is stale: $VMM_KERNEL_STALE_REASON"
+            print_error "Rebuild with 'make vmm:boot:host' or unset SKIP_VMM_KERNEL_BUILD"
+            exit 1
+        fi
+
+        print_warning "Pre-built VMM kernel is stale ($VMM_KERNEL_STALE_REASON); rebuilding"
+        need_rebuild=1
     fi
 
-    if [ -e "$kernel_path" ] || [ -L "$kernel_path" ]; then
-        print_error "VMM kernel path exists but is not a non-empty regular file: $kernel_path"
-        exit 1
-    fi
+    if [ "$need_rebuild" -eq 0 ]; then
+        if [ -e "$kernel_path" ] || [ -L "$kernel_path" ]; then
+            print_error "VMM kernel path exists but is not a non-empty regular file: $kernel_path"
+            exit 1
+        fi
 
-    if [ "$is_default" -eq 0 ]; then
-        print_error "VMM_KERNEL is set but does not exist: $kernel_path"
-        exit 1
-    fi
+        if [ "$is_default" -eq 0 ]; then
+            print_error "VMM_KERNEL is set but does not exist: $kernel_path"
+            exit 1
+        fi
 
-    if [ "${SKIP_VMM_KERNEL_BUILD:-0}" = "1" ]; then
-        print_error "SKIP_VMM_KERNEL_BUILD=1 but VMM kernel not found at $kernel_path"
-        print_error "Run 'make vmm:boot:host' first or set VMM_KERNEL to a valid x86_64 ELF64 vmlinux"
-        exit 1
+        if [ "${SKIP_VMM_KERNEL_BUILD:-0}" = "1" ]; then
+            print_error "SKIP_VMM_KERNEL_BUILD=1 but VMM kernel not found at $kernel_path"
+            print_error "Run 'make vmm:boot:host' first or set VMM_KERNEL to a valid x86_64 ELF64 vmlinux"
+            exit 1
+        fi
     fi
 
     bash "$SCRIPT_BUILD_DIR/build-vmm-boot.sh"
