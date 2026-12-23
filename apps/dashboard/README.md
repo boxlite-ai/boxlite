@@ -1985,13 +1985,12 @@ replays an account-switch URL. No global Google/GitHub logout is requested.
 
 | Action | Sequence | Result |
 | --- | --- | --- |
-| Sign out on `https://app.boxlite.ai` | Console clears session → provider returns opaque state to Console root → OIDC client validates pending logout | Replace location with `https://boxlite.ai/#signed-out` |
+| Sign out on `https://app.boxlite.ai` | Console clears session → provider returns opaque state to Console root → OIDC client validates pending logout | Open `https://boxlite.ai/` without a query, fragment or referrer |
 | Unmatched return or another deployment | Console keeps automatic sign-in paused | Local sign-in action |
 | Switch account | Clear local session → provider receives `prompt=login` → validate account and membership | Resume the requested page |
 
-Only this homepage navigation sends the Console origin as its referrer.
-The Console restores its default `no-referrer` policy immediately, even if
-navigation fails. Browsers that suppress the referrer skip the homepage confirmation.
+The homepage replaces the logout callback in browser history. The Console keeps its
+`no-referrer` policy throughout sign-out.
 
 Authentication-error recovery preserves the full local destination, including query
 parameters and fragments, even without saved intent. For example, an invitation

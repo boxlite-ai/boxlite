@@ -69,8 +69,8 @@ it('returns to the homepage only once through a matching hosted logout callback'
   expect(replace).not.toHaveBeenCalled()
   const callback = '/?state=' + state
   expect(await visit(callback)).toContain('Loading')
-  expect(replace).toHaveBeenCalledExactlyOnceWith('https://boxlite.ai/#signed-out')
-  expect(replace).toHaveReturnedWith('origin')
+  expect(replace).toHaveBeenCalledExactlyOnceWith('https://boxlite.ai/')
+  expect(replace).toHaveReturnedWith('no-referrer')
   expect(policy.content).toBe('no-referrer')
   expect(getSignInIntent()?.signedOut).toBe(true)
   expect(await visit(callback)).toContain('Sign in')

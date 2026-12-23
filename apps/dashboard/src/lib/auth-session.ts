@@ -31,15 +31,7 @@ export function isLogoutReturn(): boolean {
 
 export function finishLogout(response?: { userState: unknown }) {
   if (!isLogoutReturn() || response?.userState !== LOGOUT_STATE) throw new Error('Unexpected sign-out response')
-  // Only the fixed homepage navigation needs the Console origin to display confirmation.
-  const policy = document.querySelector<HTMLMetaElement>('meta[name="referrer"]')
-  const previous = policy?.content
-  if (policy) policy.content = 'origin'
-  try {
-    window.location.replace('https://boxlite.ai/#signed-out')
-  } finally {
-    if (policy && previous !== undefined) policy.content = previous
-  }
+  window.location.replace('https://boxlite.ai/')
 }
 
 export function safeReturnTo(value: unknown): string {
