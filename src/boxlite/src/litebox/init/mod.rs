@@ -680,6 +680,32 @@ impl BoxBuilder {
             let pipeline = PipelineBuilder::from_plan(plan);
             let pipeline_metrics = PipelineExecutor::execute(pipeline, Arc::clone(&ctx)).await?;
 
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if checkpoint_restore {
+                let (runtime, config, layout, vm, guest) = {
+                    let ctx = ctx.lock().await;
+                    let layout = ctx
+                        .layout
+                        .clone()
+                        .ok_or_else(|| BoxliteError::Internal("missing Box layout".into()))?;
+                    let vm = ctx.guard.vm().cloned().ok_or_else(|| {
+                        BoxliteError::Internal("vmm_spawn task must run first".into())
+                    })?;
+                    let guest = ctx.guest_session.clone().ok_or_else(|| {
+                        BoxliteError::Internal("guest_connect task must run first".into())
+                    })?;
+                    (ctx.runtime.clone(), ctx.config.clone(), layout, vm, guest)
+                };
+                crate::litebox::memory_resize::adopt_restored(
+                    &runtime.box_manager,
+                    &config,
+                    &layout,
+                    &vm,
+                    &guest,
+                )
+                .await?;
+            }
+
             let mut ctx = ctx.lock().await;
             let total_create_duration_ms = total_start.elapsed().as_millis();
 

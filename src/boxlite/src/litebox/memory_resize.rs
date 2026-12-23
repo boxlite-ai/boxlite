@@ -324,6 +324,83 @@ pub(super) async fn restore(
     .map_err(|_| incomplete(completed_mib))?
 }
 
+/// Adopt the live hotplug baseline after restoring a full memory checkpoint.
+///
+/// Returns `Ok(Some(active_mib))` when online memory resize is active on the
+/// restored VM (where `active_mib` matches the VMM's requested total), or
+/// `Ok(None)` when online memory resize is disabled or unsupported by the
+/// restored guest kernel or VMM.
+pub(super) async fn adopt_restored(
+    manager: &BoxManager,
+    config: &BoxConfig,
+    layout: &BoxFilesystemLayout,
+    vm: &VmHandle,
+    guest: &GuestSession,
+) -> BoxliteResult<Option<u32>> {
+    let Some(resize) = MemoryResize::new(manager, config, vm, guest, true) else {
+        return Ok(None);
+    };
+    let shim = verified_shim(&layout.pid_file_path())?;
+    tokio::time::timeout(RESIZE_TIMEOUT, async {
+        if let Err(err) = guest.guest().await?.managed_memory_bytes(true).await {
+            return match err {
+                BoxliteError::Unsupported(reason) => {
+                    tracing::debug!(
+                        box_id = %config.id,
+                        reason,
+                        "online memory resize unavailable for restored guest kernel; skipping baseline adoption"
+                    );
+                    Ok(None)
+                }
+                err => Err(err),
+            };
+        }
+        let observed = match resize.observe().await {
+            Ok(observed) => observed,
+            Err(BoxliteError::Unsupported(reason)) => {
+                tracing::debug!(
+                    box_id = %config.id,
+                    reason,
+                    "online memory resize unavailable for restored VMM; skipping baseline adoption"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let added_mib = resize.added_mib(observed.requested_mib)?;
+        if observed.plugged_hotplug_mib != added_mib || observed.retained_empty_mib != 0 {
+            return Err(BoxliteError::Engine(format!(
+                "restored hotplug memory state is not converged (requested {} MiB, plugged {} MiB, retained empty {} MiB)",
+                observed.requested_mib,
+                observed.plugged_hotplug_mib,
+                observed.retained_empty_mib
+            )));
+        }
+        let added_bytes = u64::from(added_mib)
+            .checked_mul(MIB)
+            .ok_or_else(|| BoxliteError::Engine("invalid VMM hotplug memory size".into()))?;
+        let baseline_bytes = observed
+            .guest_managed_bytes
+            .checked_sub(added_bytes)
+            .ok_or_else(|| {
+                BoxliteError::Engine(format!(
+                    "restored guest managed memory ({} bytes) is smaller than plugged hotplug memory ({added_bytes} bytes)",
+                    observed.guest_managed_bytes
+                ))
+            })?;
+        let state = MemoryResizeState {
+            shim,
+            completed_mib: observed.requested_mib,
+            baseline_bytes,
+            pending_mib: None,
+        };
+        resize.save(state)?;
+        Ok(Some(observed.requested_mib))
+    })
+    .await
+    .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
+}
+
 impl BoxImpl {
     pub(super) async fn resize_memory(
         &self,

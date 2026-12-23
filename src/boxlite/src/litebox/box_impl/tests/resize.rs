@@ -1985,3 +1985,291 @@ async fn memory_resize_restore_rejects_persisted_target_above_default_ceiling_an
     assert_eq!(after.completed_mib, persisted.completed_mib);
     assert_eq!(after.pending_mib, persisted.pending_mib);
 }
+
+#[tokio::test]
+async fn memory_resize_adopt_restored_registers_grown_baseline_and_enables_resize() {
+    let memory = MemoryGate::new(false);
+    let gate = GuestGate::with_memory(Some(memory.clone()));
+    let fixture = fixture(gate.clone(), VmmKind::Native).await;
+    let inner = &fixture.inner;
+    let manager = &inner.runtime.box_manager;
+    let guest = &inner.live.get().unwrap().guest_session;
+    let vm = &inner.live.get().unwrap().vm;
+    let container_id = inner.config.container.id.as_str().to_owned();
+
+    // Simulate a freshly imported Box B restored at 768 MiB (+256 MiB hotplug)
+    // with no persisted memory_resize baseline row.
+    manager
+        .db()
+        .conn()
+        .execute(
+            "UPDATE box_state SET json = json_remove(json, '$.memory_resize') WHERE id = ?1",
+            [inner.id().as_str()],
+        )
+        .unwrap();
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 256,
+        plugged_mib: 256,
+        mapped_mib: 256,
+        retained_empty_mib: 0,
+    };
+    memory
+        .managed_bytes
+        .store(GUEST_BASELINE + (256 << 20), Ordering::SeqCst);
+
+    // Without adoption, online resize fails with missing baseline.
+    let missing_err = fixture
+        .bx
+        .resize(crate::ResizeOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&missing_err, BoxliteError::InvalidState(msg) if msg.contains("missing memory baseline")),
+        "expected missing baseline error before adoption, got {missing_err:?}"
+    );
+
+    // Fresh-boot restore still rejects a non-empty hotplug window.
+    let fresh_err =
+        crate::litebox::memory_resize::restore(manager, &inner.config, &inner.layout, vm, guest)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&fresh_err, BoxliteError::Engine(msg) if msg.contains("not empty on fresh boot")),
+        "expected fresh-boot rejection, got {fresh_err:?}"
+    );
+
+    // Checkpoint adoption records the live shim identity, completed_mib, and reconstructed baseline.
+    let adopted = crate::litebox::memory_resize::adopt_restored(
+        manager,
+        &inner.config,
+        &inner.layout,
+        vm,
+        guest,
+    )
+    .await
+    .unwrap();
+    assert_eq!(adopted, Some(768));
+    assert_eq!(memory.set_calls.load(Ordering::SeqCst), 0);
+
+    let saved = manager.memory_resize(inner.id()).unwrap().unwrap();
+    assert_eq!(saved.shim, vm.checked_record().unwrap());
+    assert_eq!(saved.completed_mib, 768);
+    assert_eq!(saved.baseline_bytes, GUEST_BASELINE);
+    assert_eq!(saved.pending_mib, None);
+
+    // Subsequent grow and shrink on Box B converge cleanly and update cgroup memory.max.
+    let grown = fixture
+        .bx
+        .resize(crate::ResizeOptions {
+            memory_mib: Some(896),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(grown.memory_mib, Some(896));
+    assert_eq!(grown.requested_memory_mib, Some(896));
+    assert_eq!(grown.plugged_hotplug_memory_mib, Some(384));
+    assert_eq!(grown.pending_memory_mib, None);
+
+    let shrunk = fixture
+        .bx
+        .resize(crate::ResizeOptions {
+            memory_mib: Some(BOOT_MEMORY),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(shrunk.memory_mib, Some(BOOT_MEMORY));
+    assert_eq!(shrunk.plugged_hotplug_memory_mib, Some(0));
+    assert_eq!(
+        *gate.limit_calls.lock().unwrap(),
+        vec![
+            (container_id.clone(), 896 << 20),
+            (container_id, u64::from(BOOT_MEMORY) << 20),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn memory_resize_adopt_restored_skips_unsupported_and_zero_hotplug_window() {
+    // 1. Unsupported guest kernel degrades cleanly to Ok(None) without saving state.
+    let memory = MemoryGate::new(false);
+    let gate = GuestGate::with_memory(Some(memory.clone()));
+    gate.legacy_memory_rpc.store(true, Ordering::SeqCst);
+    let fixture = fixture(gate, VmmKind::Native).await;
+    let inner = &fixture.inner;
+    let manager = &inner.runtime.box_manager;
+    let guest = &inner.live.get().unwrap().guest_session;
+    let vm = &inner.live.get().unwrap().vm;
+    manager
+        .db()
+        .conn()
+        .execute(
+            "UPDATE box_state SET json = json_remove(json, '$.memory_resize') WHERE id = ?1",
+            [inner.id().as_str()],
+        )
+        .unwrap();
+
+    let res = crate::litebox::memory_resize::adopt_restored(
+        manager,
+        &inner.config,
+        &inner.layout,
+        vm,
+        guest,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res, None);
+    assert!(manager.memory_resize(inner.id()).unwrap().is_none());
+    assert_eq!(memory.set_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Boot RAM at the ceiling cap (zero hotplug headroom) skips cleanly.
+    let memory_cap = MemoryGate::new(false);
+    let cap_fixture = fixture_with_memory_mib(
+        GuestGate::with_memory(Some(memory_cap)),
+        VmmKind::Native,
+        Some(32 * 1024),
+    )
+    .await;
+    let cap_inner = &cap_fixture.inner;
+    let cap_manager = &cap_inner.runtime.box_manager;
+    let cap_guest = &cap_inner.live.get().unwrap().guest_session;
+    let cap_vm = &cap_inner.live.get().unwrap().vm;
+    cap_manager
+        .db()
+        .conn()
+        .execute(
+            "UPDATE box_state SET json = json_remove(json, '$.memory_resize') WHERE id = ?1",
+            [cap_inner.id().as_str()],
+        )
+        .unwrap();
+
+    let cap_res = crate::litebox::memory_resize::adopt_restored(
+        cap_manager,
+        &cap_inner.config,
+        &cap_inner.layout,
+        cap_vm,
+        cap_guest,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cap_res, None);
+    assert!(cap_manager.memory_resize(cap_inner.id()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn memory_resize_adopt_restored_rejects_unconverged_and_underflow_states() {
+    let memory = MemoryGate::new(false);
+    let gate = GuestGate::with_memory(Some(memory.clone()));
+    let fixture = fixture(gate, VmmKind::Native).await;
+    let inner = &fixture.inner;
+    let manager = &inner.runtime.box_manager;
+    let guest = &inner.live.get().unwrap().guest_session;
+    let vm = &inner.live.get().unwrap().vm;
+    let clear = || {
+        manager
+            .db()
+            .conn()
+            .execute(
+                "UPDATE box_state SET json = json_remove(json, '$.memory_resize') WHERE id = ?1",
+                [inner.id().as_str()],
+            )
+            .unwrap();
+    };
+
+    // 1. plugged_mib != requested_mib
+    clear();
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 256,
+        plugged_mib: 128,
+        mapped_mib: 256,
+        retained_empty_mib: 0,
+    };
+    memory
+        .managed_bytes
+        .store(GUEST_BASELINE + (256 << 20), Ordering::SeqCst);
+    let err = crate::litebox::memory_resize::adopt_restored(
+        manager,
+        &inner.config,
+        &inner.layout,
+        vm,
+        guest,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::Engine(msg) if msg.contains("not converged")),
+        "expected unconverged error, got {err:?}"
+    );
+    assert!(manager.memory_resize(inner.id()).unwrap().is_none());
+
+    // 2. retained_empty_mib > 0
+    clear();
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 256,
+        plugged_mib: 256,
+        mapped_mib: 384,
+        retained_empty_mib: 128,
+    };
+    let err = crate::litebox::memory_resize::adopt_restored(
+        manager,
+        &inner.config,
+        &inner.layout,
+        vm,
+        guest,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::Engine(msg) if msg.contains("retained empty 128")),
+        "expected retained empty error, got {err:?}"
+    );
+    assert!(manager.memory_resize(inner.id()).unwrap().is_none());
+
+    // 3. Misaligned requested_mib
+    clear();
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 64,
+        plugged_mib: 64,
+        mapped_mib: 64,
+        retained_empty_mib: 0,
+    };
+    let err = crate::litebox::memory_resize::adopt_restored(
+        manager,
+        &inner.config,
+        &inner.layout,
+        vm,
+        guest,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, BoxliteError::InvalidArgument(_)),
+        "expected InvalidArgument for misaligned target, got {err:?}"
+    );
+    assert!(manager.memory_resize(inner.id()).unwrap().is_none());
+
+    // 4. Checked subtraction prevents underflow when guest_managed_bytes < added_bytes.
+    clear();
+    *memory.status.lock().unwrap() = vmm_socket::MemoryObservation {
+        requested_mib: 256,
+        plugged_mib: 256,
+        mapped_mib: 256,
+        retained_empty_mib: 0,
+    };
+    memory.managed_bytes.store(128 << 20, Ordering::SeqCst);
+    let err = crate::litebox::memory_resize::adopt_restored(
+        manager,
+        &inner.config,
+        &inner.layout,
+        vm,
+        guest,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::Engine(msg) if msg.contains("smaller than plugged hotplug memory")),
+        "expected underflow guard error, got {err:?}"
+    );
+    assert!(manager.memory_resize(inner.id()).unwrap().is_none());
+}

@@ -101,14 +101,34 @@ the SDK and actual guests:
 - Full memory checkpoints (`test_full_memory_checkpoint_survives_source_deletion_and_restores_live_state`)
   capture a running source Box directly with `CheckpointOptions(kind="full")`, verify tmpfs RAM
   state, disk state, live background process PID continuity, post-restore tick advancement, and
-  post-capture immutability after mutating and deleting the source Box. Because live memory restore
-  skips `ContainerRootfsTask` and `GuestInitTask`, restored `exec` calls retain the captured
+  post-capture immutability after mutating and deleting the source Box. After restore, the case
+  writes a new file on the guest disk (`virtio-blk`), runs `sync`, deletes the checkpoint archive,
+  and reads back both captured and post-restore disk data along with RAM state. Because live memory
+  restore skips `ContainerRootfsTask` and `GuestInitTask`, restored `exec` calls retain the captured
   `Container.env` (including the source `BOXLITE_BOX_ID`) rather than cold-init manifest rewrites.
-  When `GET /v1/config` reports `memory_checkpoints_enabled=false`, the test fails if
-  `BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS=1` and skips otherwise so older cloud stages remain green.
-  When `GET /admin/runners` returns HTTP 200 and includes runner `capabilities`, it also asserts
-  `"memory_checkpoint"` on both source and destination Runners; non-admin HTTP 401/403 keys do not
-  block cloud runs.
+  When `GET /v1/config` reports `memory_checkpoints_enabled=false`, the full memory checkpoint cases
+  fail if `BOXLITE_E2E_REQUIRE_MEMORY_CHECKPOINTS=1` and skip otherwise so older cloud stages remain
+  green. When `GET /admin/runners` returns HTTP 200 and includes runner `capabilities`, they also
+  assert `"memory_checkpoint"` on the relevant Runners; non-admin HTTP 401/403 keys do not block
+  cloud runs.
+- Offline network recovery (`test_full_memory_checkpoint_restores_network_after_source_deletion`)
+  creates a Box with outbound networking enabled, writes and reads back a unique marker in
+  `/dev/shm/full-checkpoint-net-ram.txt` (tmpfs), resolves the stack's `/health` URL dynamically
+  from `e2e_auth.url` (mapping `127.0.0.1`/`localhost`/`::1` to gvproxy's host alias
+  `192.168.127.254:<port>` with no proxy and no external internet dependency), verifies `eth0` is UP
+  with an active default route (zero destination, zero mask, `RTF_UP`) plus HTTP 200
+  `{"status": "ok"}` before capture, deletes the source Box, and verifies that the restored copy
+  preserves the tmpfs marker (memory continuity) and independently reaches the same health endpoint
+  after source deletion.
+- Managed volume rejection contract (`test_full_memory_checkpoint_rejects_managed_volume`) attaches
+  a managed volume (`virtio-fs`) to a running Box (skipping gracefully when volume permissions or
+  object storage are absent), confirms `/mnt/e2e-volume` is a mounted directory in
+  `/proc/self/mountinfo`, attempts `CheckpointOptions(kind="full")`, and asserts API rejection via
+  `InvalidArgumentError` containing `Checkpoints with volumes or secrets are not supported` with
+  no archive listed and clean Box and volume teardown.
+
+Dynamic memory resize (`max_memory_mib` / `resize`) is not yet exposed by the Cloud API, Runner, or
+SDK; full dynamic memory resize E2E coverage lives in `src/boxlite/tests/checkpoint_e2e.rs`.
 
 Stop requests are asynchronous: the disk case waits for the source to report `stopped`
 before capture. Source deletion and teardown wait for absence by stable Box ID,

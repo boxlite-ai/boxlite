@@ -8,9 +8,11 @@ deliberately outside smoke tests.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import uuid
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 import pytest_asyncio
@@ -21,6 +23,52 @@ from e2e_auth import request_json
 import boxlite
 
 LIFECYCLE_TIMEOUT_SECONDS = 30
+GUEST_HOST_IP = "192.168.127.254"
+_MANAGED_VOLUME_CHECKPOINT_ERROR = "Checkpoints with volumes or secrets are not supported"
+_GUEST_NETWORK_HEALTH_PROBE = """
+import json
+import sys
+import time
+import urllib.request
+
+url = sys.argv[1]
+with open("/sys/class/net/eth0/flags", encoding="ascii") as handle:
+    flags = int(handle.read().strip(), 16)
+assert flags & 0x1, f"eth0 is not UP (flags={hex(flags)})"
+
+has_default = False
+with open("/proc/net/route", encoding="ascii") as handle:
+    next(handle, None)
+    for line in handle:
+        parts = line.split()
+        if (
+            len(parts) >= 8
+            and parts[0] == "eth0"
+            and parts[1] == "00000000"
+            and parts[2] != "00000000"
+            and parts[7] == "00000000"
+            and (int(parts[3], 16) & 0x1)
+        ):
+            has_default = True
+            break
+assert has_default, "eth0 has no default route in /proc/net/route"
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+last_error = None
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    try:
+        with opener.open(url, timeout=5) as response:
+            body = json.loads(response.read().decode("utf-8"))
+            assert response.status == 200, f"unexpected status {response.status} from {url}"
+            assert body.get("status") == "ok", f"unexpected health body from {url}: {body!r}"
+            print(json.dumps({"status": response.status, "health": body.get("status")}))
+            sys.exit(0)
+    except Exception as error:
+        last_error = error
+        time.sleep(0.5)
+raise AssertionError(f"failed to reach {url} from guest via gvproxy: {last_error}")
+""".strip()
 
 
 async def wait_stopped(rt, key):
@@ -173,12 +221,7 @@ async def assert_runner_has_capability(runner_id, capability):
     )
 
 
-@pytest.mark.e2e
-@pytest.mark.asyncio
-@pytest.mark.timeout(300)
-async def test_full_memory_checkpoint_survives_source_deletion_and_restores_live_state(
-    rt, image, checkpoint_resources
-):
+async def _require_memory_checkpoints():
     status, config = await asyncio.to_thread(request_json, "GET", "/v1/config")
     capabilities = (config or {}).get("capabilities", {}) if status == 200 else {}
     assert (
@@ -193,10 +236,40 @@ async def test_full_memory_checkpoint_survives_source_deletion_and_restores_live
             )
         pytest.skip("memory_checkpoints_enabled is false on GET /v1/config")
 
+
+def _guest_api_health_url(api_url: str) -> str:
+    parsed = urlsplit(api_url)
+    assert parsed.hostname, f"E2E API URL has no hostname: {api_url!r}"
+    scheme = parsed.scheme or "http"
+    if parsed.hostname.lower() in {"127.0.0.1", "localhost", "::1"}:
+        netloc = f"{GUEST_HOST_IP}:{parsed.port}" if parsed.port is not None else GUEST_HOST_IP
+    else:
+        netloc = parsed.netloc
+    path = f"{parsed.path.rstrip('/')}/health"
+    return urlunsplit((scheme, netloc, path, "", ""))
+
+
+async def _assert_guest_network_and_health(box, health_url: str):
+    execution = await box.exec("python3", ["-c", _GUEST_NETWORK_HEALTH_PROBE, health_url])
+    stdout, stderr = await drain(execution)
+    result = await asyncio.wait_for(execution.wait(), timeout=30)
+    assert result.exit_code == 0, (result.exit_code, stdout, stderr)
+    return json.loads(stdout.strip())
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(300)
+async def test_full_memory_checkpoint_survives_source_deletion_and_restores_live_state(
+    rt, image, checkpoint_resources
+):
+    await _require_memory_checkpoints()
+
     names, owned = checkpoint_resources
     owned.update(names.values())
     marker = uuid.uuid4().hex
     ram_marker = f"ram-{uuid.uuid4().hex}"
+    post_restore_marker = f"post-{uuid.uuid4().hex}"
     source = await rt.create(
         boxlite.BoxOptions(
             image=image, cpus=1, memory_mib=512,
@@ -286,15 +359,160 @@ async def test_full_memory_checkpoint_survives_source_deletion_and_restores_live
     )
     assert int((await shell(copy, advance_tick)).strip()) > restored_tick
 
+    # Verify virtio-blk remains writable after live memory restore and persists
+    # both captured and newly written files once the checkpoint archive is deleted.
+    assert await shell(
+        copy,
+        f"printf '%s' '{post_restore_marker}' > /workspace/full-checkpoint-disk-after.txt && "
+        "sync && cat /workspace/full-checkpoint-disk-after.txt",
+    ) == post_restore_marker
+
     await rt.checkpoints.remove(checkpoint.id)
     with pytest.raises(boxlite.NotFoundError):
         await rt.checkpoints.get(checkpoint.id)
     assert await shell(
         copy,
-        f"kill -0 {pid} && printf '%s\\n%s' "
+        f"kill -0 {pid} && printf '%s\\n%s\\n%s' "
         "\"$(cat /workspace/full-checkpoint-disk.txt)\" "
+        "\"$(cat /workspace/full-checkpoint-disk-after.txt)\" "
         "\"$(cat /dev/shm/full-checkpoint-ram.txt)\"",
-    ) == f"{marker}\n{ram_marker}"
+    ) == f"{marker}\n{post_restore_marker}\n{ram_marker}"
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(300)
+async def test_full_memory_checkpoint_restores_network_after_source_deletion(
+    rt, image, e2e_auth, checkpoint_resources
+):
+    await _require_memory_checkpoints()
+
+    health_url = _guest_api_health_url(e2e_auth.url)
+    names, owned = checkpoint_resources
+    owned.update(names.values())
+    ram_marker = f"net-ram-{uuid.uuid4().hex}"
+    source = await rt.create(
+        boxlite.BoxOptions(
+            image=image,
+            cpus=1,
+            memory_mib=512,
+            network=boxlite.NetworkSpec(
+                outbound=boxlite.OutboundNetworkSpec(mode="enabled")
+            ),
+        ),
+        name=names["source"],
+    )
+    source_runner, _ = await placement(source)
+    await assert_runner_has_capability(source_runner, "memory_checkpoint")
+    assert await shell(
+        source,
+        "set -eu; "
+        "awk '$2 == \"/dev/shm\" && $3 == \"tmpfs\" { ok=1 } END { exit !ok }' /proc/mounts; "
+        f"printf '%s' '{ram_marker}' > /dev/shm/full-checkpoint-net-ram.txt; "
+        "cat /dev/shm/full-checkpoint-net-ram.txt",
+    ) == ram_marker
+    assert await _assert_guest_network_and_health(source, health_url) == {
+        "status": 200,
+        "health": "ok",
+    }
+
+    checkpoint = await rt.checkpoints.create(
+        source.id, names["archive"], options=boxlite.CheckpointOptions(kind="full")
+    )
+    checkpoint = await ready_checkpoint(rt.checkpoints, checkpoint.id)
+    assert checkpoint.kind == "full"
+    assert checkpoint.state == "ready"
+    assert checkpoint.size_bytes > 0
+
+    await remove_box(rt, source.id, timeout=LIFECYCLE_TIMEOUT_SECONDS)
+    assert (await rt.checkpoints.get(checkpoint.id)).state == "ready"
+
+    copy = await rt.create(
+        boxlite.BoxOptions(checkpoint=checkpoint.id), name=names["copy"]
+    )
+    assert copy.id != source.id
+    copy_runner, _ = await placement(copy)
+    await assert_runner_has_capability(copy_runner, "memory_checkpoint")
+    assert await shell(copy, "cat /dev/shm/full-checkpoint-net-ram.txt") == ram_marker
+    assert await _assert_guest_network_and_health(copy, health_url) == {
+        "status": 200,
+        "health": "ok",
+    }
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(180)
+async def test_full_memory_checkpoint_rejects_managed_volume(
+    rt, image, e2e_auth, checkpoint_resources
+):
+    await _require_memory_checkpoints()
+
+    volumes_path = e2e_auth.v1("volumes")
+    volume_name = f"e2e-ckpt-vol-{uuid.uuid4().hex[:12]}"
+    status, body = await asyncio.to_thread(
+        request_json, "POST", volumes_path, {"name": volume_name}
+    )
+    if status == 403:
+        pytest.skip("API key lacks volume permissions (WRITE_VOLUMES)")
+    if status == 503:
+        pytest.skip("stage has no object storage configured for volumes")
+    assert status in (200, 201) and body and body.get("id"), (
+        f"volume create returned {status}: {body}"
+    )
+    volume_id = body["id"]
+
+    names, owned = checkpoint_resources
+    owned.update((names["source"], names["archive"]))
+    try:
+        source = await rt.create(
+            boxlite.BoxOptions(
+                image=image,
+                cpus=1,
+                memory_mib=512,
+                volumes=[
+                    {
+                        "managed_volume": volume_id,
+                        "guest_path": "/mnt/e2e-volume",
+                        "read_only": False,
+                    }
+                ],
+            ),
+            name=names["source"],
+        )
+        source_runner, _ = await placement(source)
+        await assert_runner_has_capability(source_runner, "memory_checkpoint")
+        await shell(
+            source,
+            "test -d /mnt/e2e-volume && "
+            "awk '$5 == \"/mnt/e2e-volume\" { found=1 } END { exit !found }' /proc/self/mountinfo",
+        )
+
+        with pytest.raises(boxlite.InvalidArgumentError) as exc_info:
+            await rt.checkpoints.create(
+                source.id,
+                names["archive"],
+                options=boxlite.CheckpointOptions(kind="full"),
+            )
+        assert _MANAGED_VOLUME_CHECKPOINT_ERROR in str(exc_info.value)
+        assert all(item.name != names["archive"] for item in await rt.checkpoints.list())
+    finally:
+        cleanup_errors = []
+        try:
+            await remove_box(rt, names["source"], timeout=LIFECYCLE_TIMEOUT_SECONDS)
+        except Exception as error:
+            cleanup_errors.append(f"{names['source']}: {error}")
+        try:
+            deleted, detail = await asyncio.to_thread(
+                request_json, "DELETE", f"{volumes_path}/{volume_id}?force=true"
+            )
+            if deleted not in (200, 202, 204, 404):
+                cleanup_errors.append(f"volume {volume_id}: {deleted}: {detail}")
+        except Exception as error:
+            cleanup_errors.append(f"volume {volume_id}: {error}")
+        assert not cleanup_errors, "Managed volume checkpoint cleanup failed: " + "; ".join(
+            cleanup_errors
+        )
 
 
 async def managed_runner(box):
