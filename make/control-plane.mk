@@ -28,11 +28,16 @@ include make/cp-bench.mk
 include make/cp-ci.mk
 include make/cp-peers.mk
 
-.PHONY: cp-scaler-ha-test cp-scaler-policy-test
+.PHONY: cp-scaler-ha-test cp-scaler-policy-test cp-release-test
 cp-scaler-ha-test:
 	$(MAKE) cp-test CRATE=cp-autoscaler CP_TEST_ARGS=--lib
 	python3 -B src/apps/autoscaler/tests/ha.py
 
+CP_SOLVER_BIN := $(dir $(wildcard $(CURDIR)/target/cp-tools/ortools/bin/python3))
 cp-scaler-policy-test:
-	$(MAKE) cp-test CRATE=cp-autoscaler
-	python3 -B src/apps/ci/scaler_policy.py
+	PATH="$(if $(CP_SOLVER_BIN),$(CP_SOLVER_BIN):)$$PATH" $(MAKE) cp-test CRATE=cp-autoscaler
+	PATH="$(if $(CP_SOLVER_BIN),$(CP_SOLVER_BIN):)$$PATH" python3 -B src/apps/ci/scaler_policy.py
+
+cp-release-test:
+	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/infra/tests
+	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/deploy/tests

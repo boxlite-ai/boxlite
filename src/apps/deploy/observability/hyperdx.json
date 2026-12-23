@@ -1,0 +1,54 @@
+{
+  "HYPERDX_API_PORT": "8000",
+  "HYPERDX_APP_PORT": "8080",
+  "SERVER_URL": "http://127.0.0.1:8000",
+  "OPAMP_PORT": "4320",
+  "HYPERDX_LOG_LEVEL": "info",
+  "DEFAULT_SOURCES": [
+    {
+      "connection": "BoxLite",
+      "timestampValueExpression": "Timestamp",
+      "displayedTimestampValueExpression": "Timestamp",
+      "traceIdExpression": "TraceId",
+      "spanIdExpression": "SpanId",
+      "resourceAttributesExpression": "ResourceAttributes",
+      "serviceNameExpression": "ServiceName",
+      "name": "Control plane logs",
+      "kind": "log",
+      "from": {
+        "databaseName": "otel",
+        "tableName": "otel_logs"
+      },
+      "bodyExpression": "Body",
+      "implicitColumnExpression": "Body",
+      "eventAttributesExpression": "LogAttributes",
+      "severityTextExpression": "SeverityText",
+      "severityNumberExpression": "SeverityNumber",
+      "defaultTableSelectExpression": "Timestamp,ServiceName,ScopeName,Body",
+      "traceSourceId": "Control plane traces"
+    },
+    {
+      "connection": "BoxLite",
+      "timestampValueExpression": "Timestamp",
+      "displayedTimestampValueExpression": "Timestamp",
+      "traceIdExpression": "TraceId",
+      "spanIdExpression": "SpanId",
+      "resourceAttributesExpression": "ResourceAttributes",
+      "serviceNameExpression": "ServiceName",
+      "name": "Control plane traces",
+      "kind": "trace",
+      "from": {
+        "databaseName": "otel",
+        "tableName": "otel_traces"
+      },
+      "eventAttributesExpression": "SpanAttributes",
+      "implicitColumnExpression": "SpanName",
+      "defaultTableSelectExpression": "Timestamp,ServiceName,Duration,SpanName",
+      "durationExpression": "Duration",
+      "spanNameExpression": "SpanName",
+      "parentSpanIdExpression": "ParentSpanId",
+      "statusCodeExpression": "StatusCode",
+      "logSourceId": "Control plane logs"
+    }
+  ]
+}

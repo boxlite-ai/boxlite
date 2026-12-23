@@ -1,0 +1,171 @@
+"""No providers, credentials or network required. Exercise the actual six programs."""
+import json
+import os
+import runpy
+import subprocess
+import sys
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
+
+from infra import run
+
+ENV = {"CP_ENVIRONMENT": "dev", "CP_REGION": "us-east5", "CP_GCP_PROJECT": "example-next", "CP_PULUMI_ORG": "test",
+       "CP_RELEASE_BUCKET": "test-next", "CP_BILLING_ACCOUNT": "limited",
+       "CP_SYSTEM_IMAGE": "projects/test-images/global/images/system",
+       "CP_DATA_IMAGE": "projects/test-images/global/images/ext4",
+       "CP_CLICKHOUSE_IMAGE": "test/image@sha256:" + "a"*64}
+
+
+def outputs(module):
+    return dict(module=module, environment="dev", project="example-next", region="us-east5")
+
+
+def request(module="all", **options):
+    return dict(component=module, environment="dev", request_id="r", action="apply",
+                options=options, sha256="b"*64)
+
+
+@patch.dict(os.environ, ENV)
+class Infra(TestCase):
+    def test_six_programs_three_stacks_have_scoped_resources(self):
+        for env in ("dev", "stage", "prod"):
+            for module in run.DEPENDENCIES:
+                with self.subTest(env=env, module=module), patch.dict(os.environ, CP_ENVIRONMENT=env):
+                    self.check_stack(env, module)
+
+    def check_stack(self, env, module):
+        folder = run.ROOT / module
+        self.assertIn(f"name: cp-{module}\n", (folder / "Pulumi.yaml").read_text())
+        values = dict(line.strip()[3:].split(": ", 1)
+                      for line in (folder / f"Pulumi.{env}.yaml").read_text().splitlines()[1:])
+        self.assertEqual(values["environment"], env)
+        p, gcp, k = MagicMock(), MagicMock(), MagicMock()
+        p.get_stack.return_value = env
+        p.get_project.return_value = "cp-" + module
+        settings = p.Config.return_value
+        settings.require.side_effect = values.__getitem__
+        settings.require_int.side_effect = lambda key: int(values[key])
+        settings.require_bool.side_effect = lambda key: values[key] == "true"
+        modules = {"pulumi": p, "pulumi_gcp": gcp, "pulumi_kubernetes": k,
+                   "pulumi_random": MagicMock()}
+        with patch.dict(sys.modules, modules):
+            sys.modules.pop("infra.shared", None)
+            runpy.run_path(str(folder / "__main__.py"))
+        self.assertEqual({call.args[0] for call in p.StackReference.call_args_list},
+                         {run.scope(env, m) for m in run.DEPENDENCIES[module]})
+        records = {call.args[0]: call.args[1] for call in p.export.call_args_list}
+        self.assertEqual(records["environment"], env)
+        self.assertEqual(records["module"], module)
+        gcp.compute.Instance.assert_not_called()
+        gcp.billing.Budget.assert_called_once()
+        self.assertIn(f"cp-{env}-{module}@", gcp.Provider.call_args.kwargs["impersonate_service_account"])
+        if module == "gke":
+            lease = k.coordination.v1.Lease.call_args.kwargs
+            self.assertNotIn("spec", lease)
+            self.assertEqual(lease["metadata"], {"name": "autoscaler-next", "namespace": "cp-"+env})
+            rules = k.rbac.v1.Role.call_args.kwargs["rules"]
+            self.assertEqual(rules[0]["resourceNames"], ["autoscaler-next"])
+            self.assertEqual(rules[0]["verbs"], ["get", "update"])
+            self.assertEqual(records["api"], f"https://api.{env}.internal:8443")
+            self.assertEqual(records["envoy"], f"redis://envoy.{env}.internal:6379")
+        if module == "alloydb":
+            user = gcp.alloydb.Cluster.call_args.kwargs["initial_user"]
+            credential = gcp.secretmanager.SecretVersion.call_args.kwargs["secret_data"]
+            self.assertIs(user["password"], credential)
+            self.assertFalse({"password", "initial_user", "database_url"}.intersection(records))
+            gcp.secretmanager.SecretIamMember.assert_not_called()
+        if module == "runner-infra":
+            template = gcp.compute.InstanceTemplate.call_args.kwargs
+            self.assertEqual(len(template["disks"]), 2)
+            self.assertFalse(template["disks"][1]["auto_delete"])
+            self.assertFalse(any(".internal" in s for s in template["metadata"].values()))
+            self.assertNotIn("access_configs", template["network_interfaces"][0])
+        if module == "observability":
+            self.assertEqual(records["otlp"], f"http://otel.{env}.internal:4318")
+            self.assertNotIn("password", records)
+            ingress = k.networking.v1.NetworkPolicy.call_args.kwargs["spec"]["ingress"]
+            self.assertEqual([(rule["from"][0]["podSelector"]["matchLabels"]["app"],
+                               rule["ports"][0]["port"]) for rule in ingress],
+                             [("otel-collector", 9000), ("hyperdx", 8123)])
+            self.assertEqual(k.core.v1.PersistentVolume.call_args.kwargs["spec"]
+                             ["persistentVolumeReclaimPolicy"], "Retain")
+
+    @patch("infra.run.cli")
+    def test_single_project_plan_then_apply(self, cli):
+        def provider(env, module, args):
+            if args[0] == "preview":
+                return json.dumps({"steps": [{"op": "update",
+                    "urn": "urn:pulumi:dev::cp-alloydb::gcp:alloydb/cluster:Cluster::next"}]})
+            return json.dumps(outputs(module))
+        cli.side_effect = provider
+        result = run.run(request("alloydb"), {}, {})
+        self.assertEqual(list(result["completed"]), ["alloydb"])
+        self.assertEqual([call.args[1] for call in cli.call_args_list],
+                         ["network", "alloydb", "alloydb", "alloydb"])
+        self.assertEqual(cli.call_args_list[1].args[2][-1], cli.call_args_list[2].args[2][-1])
+
+    @patch("infra.run.cli")
+    def test_no_adoption_or_cross_environment(self, cli):
+        with self.assertRaises(ValueError):
+            run.run(request("legacy"), {}, {})
+        with self.assertRaises(ValueError):
+            run.run(request("gke"), {}, {"network": dict(outputs("network"), environment="prod")})
+        cli.assert_not_called()
+        for target in ("urn:pulumi:dev::mdeploy::gcp:compute/instance:Instance::old",
+                       "urn:pulumi:dev::cp-network::gcp:compute/instance:Instance::test"):
+            cli.return_value = json.dumps({"steps": [{"op": "create", "urn": target}]})
+            with self.assertRaises(RuntimeError):
+                run.run(request("network"), {}, {})
+            self.assertEqual(cli.call_args.args[2][0], "preview")
+
+    @patch("infra.run.cli")
+    def test_no_apply_after_incomplete_or_unsafe_preview(self, cli):
+        urn = "urn:pulumi:dev::cp-network::gcp:compute/network:Network::new"
+        for preview in ({"changeSummary": {"create": 1}}, {"changeSummary": {"delete": 1}},
+                        {"steps": [{"urn": urn, "op": "replace"}]},
+                        {"steps": [{"urn": urn, "op": "unknown"}]}):
+            cli.return_value = json.dumps(preview)
+            with self.assertRaises(RuntimeError):
+                run.run(request("network"), {}, {})
+            self.assertEqual(cli.call_args.args[2][0], "preview")
+
+    @patch("infra.run.read", side_effect=lambda env, module: outputs(module))
+    @patch("infra.run.execute")
+    def test_failed_gke_blocks_only_observability_and_resume_rechecks(self, execute, read):
+        def apply(env, module, action):
+            if module == "gke":
+                raise subprocess.CalledProcessError(1, "preview")
+            return {"outputs": outputs(module)}
+        execute.side_effect = apply
+        with self.assertRaises(RuntimeError) as error:
+            run.run(request(), {}, {})
+        failed = json.loads(str(error.exception))
+        self.assertEqual(list(failed["failed"]), ["gke"])
+        self.assertEqual(failed["blocked"], ["observability"])
+        self.assertEqual(len(failed["completed"]), 4)
+        execute.reset_mock()
+        execute.side_effect = lambda env, module, action: {"outputs": outputs(module)}
+        result = run.run(request(resume=failed), {}, {})
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual([call.args[1] for call in execute.call_args_list], ["gke", "observability"])
+
+
+    @patch("infra.run.subprocess.run")
+    def test_stack_init_uses_positional_name_without_switching_stacks(self, invoke):
+        run.cli("dev", "network", ["stack", "init", "--no-select"])
+        self.assertEqual(invoke.call_args.args[0], [
+            "pulumi", "stack", "init", "test/cp-network/dev", "--no-select", "--non-interactive"])
+
+    @patch("infra.run.execute")
+    @patch("infra.run.cli")
+    def test_bootstrap_only_initializes_missing_new_stacks(self, cli, execute):
+        execute.return_value = {"changes": {}}
+        cli.side_effect = lambda env, key, args: (json.dumps([{"name": run.scope(env, key)}])
+            if key == "network" else "[]")
+        run.run(request(bootstrap=True), {}, {})
+        initialized = {c.args[1] for c in cli.call_args_list if c.args[2][1] == "init"}
+        self.assertEqual(initialized, set(run.DEPENDENCIES) - {"network"})
+        self.assertEqual(execute.call_count, 6)
+        with self.assertRaises(ValueError):
+            run.run(request("gke", bootstrap=True), {}, {})

@@ -8,6 +8,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -89,6 +90,38 @@ def ready(check):
     raise TimeoutError("local service did not become ready")
 
 
+def verify_migrations(container, evidence):
+    """Exercise the release job against the pre-ledger schema and a fresh DB."""
+    sys.path.insert(0, str(FIXTURES.parents[2] / "deploy"))
+    from jobs import migrate
+    from release.candidate import snapshots
+
+    def psql(db, sql):
+        return run("docker", "exec", "-i", container, "psql", "-X", "-qAt",
+                   "-v", "ON_ERROR_STOP=1", "-U", "cp", "-d", db, input=sql,
+                   stdout=subprocess.PIPE).stdout.strip()
+
+    hashes = snapshots()[1]
+    script = migrate.script({"migrations": hashes}, "dev", "us-east5")
+    receipts = {}
+    for db in ("clean_install", "upgrade"):
+        psql("postgres", f"CREATE DATABASE {db}")
+        if db == "upgrade":
+            psql(db, (migrate.MIGRATIONS / "0001_control_plane.sql").read_text())
+            psql(db, "INSERT INTO scaling_plan VALUES ('legacy','req','us-east5',2,'pending',1)")
+        first = psql(db, script)
+        psql(db, "UPDATE pool_control SET revision=3,stable_candidate_tag='v1',"
+                 "stable_manifest_sha256=repeat('a',64)")
+        second = psql(db, script)
+        if (first != second or dict(line.split("|", 1) for line in first.splitlines()) != hashes
+                or psql(db, "SELECT revision,stable_candidate_tag FROM pool_control") != "3|v1"):
+            raise AssertionError("migration replay changed the pool or its ledger")
+        if db == "upgrade" and psql(db, "SELECT status FROM scaling_plan WHERE plan_id='legacy'") != "pending":
+            raise AssertionError("migration damaged an unscoped plan")
+        receipts[db] = hashes
+    (evidence / "migrations.json").write_text(json.dumps(receipts, indent=2))
+
+
 def check():
     missing = [cmd for cmd in ("docker", "kind", "kubectl") if not shutil.which(cmd)]
     if missing:
@@ -131,6 +164,7 @@ def check():
         pg_port = run("docker", "port", name, "5432", capture_output=True).stdout.strip().split(":")[-1]
         ready(lambda: subprocess.run(["docker", "exec", name, "pg_isready", "-h", "127.0.0.1",
                                       "-U", "cp", "-d", "scaler_ha"], capture_output=True).returncode == 0)
+        verify_migrations(name, evidence)
         gce = cleanup.enter_context(HTTPServer(("127.0.0.1", 0), GCE))
         worker = threading.Thread(target=gce.serve_forever)
         worker.start()

@@ -1,0 +1,222 @@
+"""Independent jobs. Run only behind release.entry's environment lock."""
+import json
+import secrets
+import subprocess
+import time
+from urllib.parse import urlsplit
+
+from jobs import migrate, regions, telemetry
+from kubernetes import manifests
+
+
+def scope(env, stacks):
+    gke = stacks["gke"]
+    region, project = gke["region"], gke["project"]
+    if (env not in ("dev", "stage", "prod") or gke["namespace"] != "cp-" + env
+            or any(s["environment"] != env or s["region"] != region or s["project"] != project
+                   or s["module"] != name for name, s in stacks.items())):
+        raise ValueError("inconsistent stack outputs")
+    return gke
+
+
+def command(argv, data=None, timeout=120):
+    return subprocess.run(argv, input=data, text=True, capture_output=True,
+                          timeout=timeout, check=True).stdout.strip()
+
+
+class Cluster:
+    def __init__(self, gke):
+        self.ns = gke["namespace"]
+        self.context = "gke_{project}_{region}_{cluster}".format(**gke)
+        self.env = gke["environment"]
+        self.internal = regions.endpoint(gke["envoy"], "envoy", self.env, "redis")
+
+    def kube(self, *args, data=None, timeout=120):
+        return command(["kubectl", "--context", self.context, "--namespace", self.ns, *args],
+                       data=data, timeout=timeout)
+
+    def get(self, kind, name):
+        raw = self.kube("get", kind, name, "--ignore-not-found", "-o", "json")
+        if not raw:
+            return None
+        resource = json.loads(raw)
+        if resource["metadata"]["labels"].get("boxlite-pool") != "next":
+            raise RuntimeError("refusing to adopt resource outside the next pool")
+        return resource
+
+    def apply(self, obj):
+        kind, name = obj["kind"], obj["metadata"]["name"]
+        current = self.get(kind, name)
+        if current and obj.get("immutable"):
+            if current["data"] != obj["data"] or not current.get("immutable"):
+                raise RuntimeError("immutable configuration replaced")
+            return
+        if current and kind == "Deployment":
+            # JSON merge patch omits spec.replicas while the HPA owns it.
+            # A concurrent edit aborts the change instead of replacing it.
+            obj["metadata"]["resourceVersion"] = current["metadata"]["resourceVersion"]
+            self.kube("patch", kind, name, "--type", "merge", "--patch-file=/dev/stdin",
+                      data=json.dumps(obj))
+        else:
+            self.kube("apply", "--server-side", "--field-manager=cp-deploy", "-f", "-",
+                      data=json.dumps(obj))
+
+    def config(self, name, raw, immutable):
+        self.apply(dict(kind="ConfigMap", apiVersion="v1", immutable=immutable,
+                        metadata=dict(name=name, namespace=self.ns, labels={"boxlite-pool": "next"}),
+                        data={"pool.json": raw}))
+
+    def redis(self, *args, origin=None):
+        u = urlsplit(origin or self.internal)
+        return json.loads(command(["redis-cli", "--json", "-2", "-h", u.hostname, "-p",
+                                   str(u.port), *args], timeout=10))
+
+    def probe_cache(self):
+        # Use a single-slot, expiring key in a reserved prefix. Each command
+        # reconnects, including the cross-entry readback.
+        service = f"redis://envoy.{self.ns}.svc:6379"
+        nonce = secrets.token_hex(16)
+        key = f"bl:v1:{self.env}:release:{{{nonce}}}"
+        for entry, other in [(service, self.internal), (self.internal, service)]:
+            value = secrets.token_hex(16)
+            if self.redis("SET", key, value, "EX", "60", origin=entry) != "OK":
+                raise RuntimeError("Envoy write failed")
+            if self.redis("EVAL", "return redis.call('GET',KEYS[1])", "1", key, origin=other) != value:
+                raise RuntimeError("Envoy cross-entry readback failed")
+
+    def version(self, version, components):
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            observed = {}
+            try:
+                for label in components:
+                    response = self.kube("get", "pods", "-l", f"app={label},boxlite-pool=next", "-o", "json")
+                    pods = [p["metadata"]["name"] for p in json.loads(response)["items"]
+                            if not p["metadata"].get("deletionTimestamp")]
+                    if len(pods) < (2 if label == "autoscaler" else 1):
+                        break
+                    for name in pods:
+                        path = f"/api/v1/namespaces/{self.ns}/pods/{name}:8080/proxy/config-version"
+                        observed[name] = self.kube("get", "--raw", path, timeout=8)
+                else:
+                    if observed and all(v == str(version) for v in observed.values()):
+                        return observed
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                pass
+            time.sleep(3)
+        raise TimeoutError("not all API and autoscaler replicas loaded the selected config")
+
+    def check_images(self, runner, settings):
+        gcp = settings["gcp"]
+        if runner["template_version"] != gcp["template_version"]:
+            raise ValueError("template version mismatch")
+        for key, size in (("system_image", "boot_gib"), ("data_image", "data_gib")):
+            image = runner[key]
+            _, project, _, _, name = image["path"].split("/")
+            actual = json.loads(command(["gcloud", "compute", "images", "describe", name,
+                                         "--project", project, "--format=json"]))
+            if (actual["id"] != image["id"] or actual["status"] != "READY"
+                    or int(actual["diskSizeGb"]) > gcp["storage"][size]):
+                raise ValueError("wrong image ID, readiness or minimum capacity")
+
+
+def deploy(request, manifest, stacks, cluster):
+    docs = manifests.resources(request, manifest, stacks)
+    if request["action"] == "preview":
+        return {"resources": docs}
+    dep = docs[-1]
+    name = dep["metadata"]["name"]
+    component = request["component"]
+    previous = cluster.get("Deployment", name)
+    before = previous["spec"]["template"]["spec"]["containers"][0]["image"] if previous else None
+    if component == "api" and "replicas" in dep["spec"] and cluster.get("hpa", "api"):
+        cluster.kube("delete", "hpa", "api", "--wait=true")
+    for obj in docs:
+        cluster.apply(obj)
+    cluster.kube("rollout", "status", "deployment/" + name, "--timeout=600s", timeout=620)
+    actual = cluster.get("Deployment", name)
+    image = actual["spec"]["template"]["spec"]["containers"][0]["image"]
+    if image != manifest["images"][component] or not actual["status"].get("availableReplicas"):
+        raise RuntimeError("deployment readback mismatch")
+    previous_config = (previous["spec"]["template"]["metadata"]["annotations"]["boxlite/config"]
+                       if previous else None)
+    result = dict(component=component, previous_image=before, image=image,
+                  previous_config_sha256=previous_config, config_sha256=manifest["configs"][component],
+                  previous_replicas=previous["spec"].get("replicas") if previous else None,
+                  replicas=actual["spec"].get("replicas"), generation=actual["metadata"]["generation"])
+    if component == "otel-collector":
+        url = regions.endpoint(stacks["observability"]["otlp"], "otel", request["environment"], "http")
+        result["otlp_probe"] = telemetry.probe(url, request["environment"], image)
+    if component == "envoy":
+        cluster.probe_cache()
+        result["dual_entry"] = True
+    if component in ("api", "autoscaler"):
+        current = cluster.get("ConfigMap", "cp-pool")
+        version = json.loads(current["data"]["pool.json"])["pool"]["config_version"]
+        result["loaded"] = cluster.version(version, [component])
+    return result
+
+
+def configure(request, manifest, stacks, cluster):
+    env = request["environment"]
+    opts = request["options"]
+    version, expected = opts["config_version"], opts["expected_version"]
+    if regions.integer(version, 1) <= regions.integer(expected):
+        raise ValueError("configuration version must increase")
+    if request["action"] == "rollback":
+        source = regions.integer(opts["previous_version"], 1, expected - 1)
+        previous = cluster.get("ConfigMap", f"cp-pool-v{source}")
+        if not previous["immutable"]:
+            raise ValueError("rollback requires an immutable prior snapshot")
+        settings = json.loads(previous["data"]["pool.json"])
+        cloud = settings["gcp"]
+        if (cloud["environment"] != env or cloud["region"] != stacks["gke"]["region"]
+                or cloud["project"] != stacks["gke"]["project"]
+                or cloud["config_version"] != source or settings["pool"]["config_version"] != source):
+            raise ValueError("wrong rollback scope")
+        # A rollback of a placement policy is a new revision of that policy.
+        # Readers reject both backwards config and backwards policy numbers.
+        prior = cluster.get("ConfigMap", f"cp-pool-v{expected}")
+        active = json.loads(prior["data"]["pool.json"])
+        if (not prior["immutable"] or active["pool"]["config_version"] != expected
+                or active["gcp"]["pool_id"] != cloud["pool_id"]):
+            raise ValueError("unconfirmed current policy")
+        old = active["pool"]["regions"][0]["policy_version"]
+        policy = settings["pool"]["regions"][0]
+        if old > policy["policy_version"]:
+            policy["policy_version"] = regions.integer(old + 1, 1)
+        cloud["config_version"] = settings["pool"]["config_version"] = version
+    else:
+        stage = json.loads(regions.MSTAGE.read_bytes())["stages"][env]["deploy"]
+        settings = regions.compile_pool(env, stage, stacks, version)
+    if request["action"] == "preview":
+        return {"snapshot": settings}
+    bootstrap = opts.get("bootstrap") is True
+    if bootstrap and (settings["mode"] != "observe" or expected != 0):
+        raise ValueError("initial configuration must start in observe mode")
+    cluster.check_images(manifest["runner_next"], settings)
+    regions.publish(settings, expected, cluster)
+    result = {"config_version": version, "sha256": manifests.digest(regions.canonical(settings).encode())}
+    if bootstrap:
+        result["pending_initial_consumers"] = ["api", "autoscaler"]
+    else:
+        result["loaded"] = cluster.version(version, ["api", "autoscaler"])
+    return result
+
+
+def run(request, manifest, stacks):
+    gke = scope(request["environment"], stacks)
+    action = request["action"]
+    if action not in {"preview", "deploy", "rollback"}:
+        raise ValueError("unexpected component action")
+    if request["component"] == "migrate":
+        if action == "rollback":
+            raise ValueError("schema changes are forward-only")
+        sql = migrate.script(manifest, gke["environment"], gke["region"])
+        if action == "preview":
+            return {"migrations": manifest["migrations"]}
+        return {"migrations": migrate.apply(sql, stacks["alloydb"], manifest["migrations"])}
+    cluster = Cluster(gke)
+    if request["component"] == "regions":
+        return configure(request, manifest, stacks, cluster)
+    return deploy(request, manifest, stacks, cluster)

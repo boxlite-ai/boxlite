@@ -1,0 +1,80 @@
+name: Deploy next-pool component
+on:
+  workflow_dispatch:
+    inputs:
+      environment: {type: choice, required: true, options: [dev, stage, prod]}
+      component:
+        type: choice
+        required: true
+        options: [api, autoscaler, envoy, runner, otel-collector, hyperdx, regions, migrate]
+      action: {type: choice, required: true, options: [preview, deploy, rollback, bind, abort]}
+      request_id: {description: 'Canonical request UUID', type: string, required: true}
+      release_id: {description: 'Release UUID, retain for recovery', type: string, required: true}
+      tag: {description: 'Candidate tag', type: string, required: true}
+      sha256: {description: 'Raw release-candidate.json SHA-256', type: string, required: true}
+      options: {description: 'Job options as JSON, no secrets', type: string, default: '{}'}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ${{ inputs.action == 'preview' && format('cp-preview-{0}', github.run_id) || format('cp-core-{0}', inputs.environment) }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
+    environment: ${{ inputs.environment }}
+    runs-on: [self-hosted, linux, x64, cp-release, 'cp-${{ inputs.environment }}']
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Compile matching management client
+        run: make cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--release --bin cp-scaler'
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.CP_WIF }}
+          service_account: ${{ vars.CP_RELEASE_IDENTITY }}
+      - name: Run the private deploy job
+        env:
+          COMPONENT: ${{ inputs.component }}
+          ACTION: ${{ inputs.action }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          OPTIONS: ${{ inputs.options }}
+          CP_ENVIRONMENT: ${{ inputs.environment }}
+          TAG: ${{ inputs.tag }}
+          HASH: ${{ inputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+          CP_GCP_PROJECT: ${{ vars.CP_GCP_PROJECT }}
+          CP_REGION: ${{ vars.CP_REGION }}
+          CP_PULUMI_ORG: ${{ vars.CP_PULUMI_ORG }}
+          CP_SCALER_URL: ${{ vars.CP_SCALER_URL }}
+          CP_STATE_ROOT: ${{ vars.CP_STATE_ROOT }}
+          CP_API_URL: ${{ vars.CP_API_URL }}
+          CP_VALKEY_URL: ${{ vars.CP_VALKEY_URL }}
+          CP_SCALER_TOKEN: ${{ secrets.CP_SCALER_TOKEN }}
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          CP_API_TOKEN: ${{ secrets.CP_API_TOKEN }}
+          REDISCLI_AUTH: ${{ secrets.REDISCLI_AUTH }}
+          CP_DATABASE_URL: ${{ secrets.CP_DATABASE_URL }}
+          CP_MSTAGE_JSON: ${{ secrets.CP_MSTAGE_JSON }}
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/src/apps:$PWD/src/apps/deploy"
+          export PATH="${CARGO_TARGET_DIR:-$PWD/src/apps/target}/release:$PATH"
+          if [[ "$COMPONENT" == regions || "$COMPONENT" == runner ]]; then
+            umask 077
+            cfg=apps/infra/.mstage.config.json
+            test ! -e "$cfg"
+            trap 'rm -f -- "$cfg"' EXIT
+            printf '%s' "$CP_MSTAGE_JSON" > "$cfg"
+          fi
+          unset CP_MSTAGE_JSON
+          python3 -B -m release.entry --environment "$CP_ENVIRONMENT" --component "$COMPONENT" \
+            --action "$ACTION" --request-id "$REQUEST_ID" --release-id "$RELEASE_ID" \
+            --tag "$TAG" --sha256 "$HASH" --options "$OPTIONS"

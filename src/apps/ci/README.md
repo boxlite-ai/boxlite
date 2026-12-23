@@ -17,6 +17,42 @@ to `src/apps/crates/contracts` and rejects any missing or changed samples.
 On the first run without a prior release, `make cp-compat` tests the current fixture suite.
 The existing API client drift workflow continues to check external schemas.
 
+## Next-pool tests
+
+Run the following targets from the repository root. Each target exits zero
+only on success. A missing tool, failed assertion, timeout or failed cleanup
+returns nonzero. No cloud credentials or shared database are needed.
+
+| Target | Prerequisites | Scope and cleanup |
+| --- | --- | --- |
+| `make cp-scaler-ha-test` | Rust, Python 3.11+, local Docker, kind, kubectl | Two controllers compete on a real Lease using a private kubeconfig. A temporary PostgreSQL 16 container and a loopback GCE service test handoff, receipt loss and fencing. The harness stops its proxy, container and cluster. Keep the log and sanitized requests in `target/cp-local/scaler-ha-*/`. |
+| `make cp-scaler-policy-test` | Rust, Python 3.11 or 3.12 with `ortools==9.14.6206`, Docker Compose v2 | Exercises injected clocks, real GLOP and the [isolated local suite](../local/README.md) for Autoscaler, including PostgreSQL, Valkey and Envoy. It invokes `cp-local-down` on errors too. |
+| `make cp-release-test` | Python 3.11+, local files and advisory file locks | Executes the six Pulumi programs against mock providers and tests manifest, database, configuration, service and Runner jobs using injected dependencies. Temporary directories are removed on exit. |
+
+Keep OR-Tools separate from the Pulumi SDK to avoid conflicting protobuf
+versions. The policy target automatically uses the following local environment
+when present. Otherwise it uses the Python interpreter on PATH.
+
+```sh
+python3.12 -m venv target/cp-tools/ortools
+target/cp-tools/ortools/bin/python3 -m pip install ortools==9.14.6206
+```
+
+The solver runs in isolated mode. A missing solver fails the
+policy test even when the fallback allocator passes.
+
+After an abrupt process termination, identify the exact run name from the
+test output. For HA use `docker stop "$RUN_NAME"` and
+`kind delete cluster --name "$RUN_NAME" --kubeconfig "$RUN_KUBECONFIG"`
+only for that generated `scaler-ha-*` run. For policy tests run
+`make cp-local-down CP_RUN_DIR="$RUN_DIR"` with the matching
+`target/cp-local/scaler-policy-*` directory. Never prune shared volumes.
+
+On pull requests and pushes, the control-plane workflow runs checks only.
+Candidate publication requires a manual trusted ref and an existing tag.
+See the [release procedures](../deploy/README.md) and
+[private infrastructure prerequisites](../infra/README.md).
+
 ## Native Runtime
 
 On Linux x86_64 with read and write access to `/dev/kvm`, follow the

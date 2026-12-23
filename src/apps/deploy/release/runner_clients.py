@@ -1,0 +1,80 @@
+"""Private release API, GCP REST and cp-scaler adapters. No implicit write retries."""
+import json
+import os
+import subprocess
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from release.discovery import discover, registrations, require
+from release.osconfig import OSConfig
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def request(url, token, *, method="GET", body=None, missing=False, **params):
+    require(token, "Empty bearer token")
+    if params:
+        url += "?" + urlencode(params)
+    req = Request(url, method=method,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        with build_opener(NoRedirect(), ProxyHandler({})).open(req, timeout=20) as response:
+            data = response.read(32 * 1024**2 + 1)
+            require(len(data) <= 32 * 1024**2, "Oversized release response")
+            return json.loads(data)
+    except HTTPError as error:
+        if missing and error.code == 404:
+            return None
+        raise
+
+
+class Clients:
+    def __init__(self, env, project, region, release_id):
+        self.env, self.project, self.region = env, project, region
+        self.release_id = release_id
+        self.os = OSConfig(project, self.os_request)
+        self.expires = 0
+
+    def token(self):
+        if self.expires <= time.monotonic():
+            self.access = subprocess.check_output(
+                ["gcloud", "auth", "print-access-token"], timeout=20, text=True).strip()
+            self.expires = time.monotonic() + 300
+        return self.access
+
+    def os_request(self, path, **kwargs):
+        return request(f"https://osconfig.googleapis.com/{path}", self.token(), **kwargs)
+
+    def gce(self, path, **params):
+        return request(f"https://compute.googleapis.com/{path}", self.token(), **params)
+
+    def discover(self, fixed=True):
+        return discover(self.gce, self.project, self.region, self.env, fixed=fixed)
+
+    def registry(self):
+        return registrations(self.env, self.region)
+
+    def api(self, action, **payload):
+        endpoint = os.environ["CP_API_URL"].rstrip("/")
+        url = urlsplit(endpoint)
+        require(url.scheme == "https" and url.hostname == f"api.{self.env}.internal"
+                and not any((url.username, url.password, url.path, url.query, url.fragment)),
+                "Runner operations require the private API endpoint with TLS")
+        result = request(endpoint + "/internal/runner/release/" + action, os.environ["CP_API_TOKEN"],
+                         method="POST", body=dict(env=self.env, region=self.region, project=self.project,
+                                                  release_id=self.release_id, **payload))
+        require(result["release_id"] == self.release_id and result["verified"] is True,
+                f"Missing API evidence for {action}")
+        return result
+
+    def scaler(self, action, **fields):
+        args = ["cp-scaler", action, "--env", self.env, "--region", self.region]
+        for key, value in fields.items():
+            args.extend(["--" + key.replace("_", "-"), str(value)])
+        return json.loads(subprocess.check_output(args, timeout=65))

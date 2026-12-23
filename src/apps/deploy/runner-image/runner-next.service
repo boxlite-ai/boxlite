@@ -1,0 +1,18 @@
+[Unit]
+Description=BoxLite next pool Runner
+After=network-online.target google-guest-agent.service
+Wants=network-online.target
+RequiresMountsFor=/var/lib/boxlite
+
+[Service]
+Type=simple
+ExecStartPre=/opt/boxlite/bin/runner-metadata
+EnvironmentFile=-/run/boxlite/runner.env
+ExecStart=/opt/boxlite/bin/runner-next
+Restart=on-failure
+KillMode=process
+TimeoutStopSec=120
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

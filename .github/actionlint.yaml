@@ -7,3 +7,9 @@ self-hosted-runner:
     - boxlite-4vcpu-16gbmem-30gbdisk
     - boxlite-4vcpu-16gbmem-64gbdisk
     - gcp-e2e
+    - cp-build
+    - cp-release
+    - cp-infra
+    - cp-dev
+    - cp-stage
+    - cp-prod

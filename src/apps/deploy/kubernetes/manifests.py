@@ -1,0 +1,175 @@
+"""Per-component resources. Pulumi owns private load balancers, identities and Lease."""
+import hashlib
+import json
+from pathlib import Path
+import re
+
+DEPLOY = Path(__file__).resolve().parents[1]
+PORT = {"api": 8443, "autoscaler": 8081, "envoy": 6379, "otel-collector": 4318, "hyperdx": 8080}
+FILES = {
+    "api": Path(__file__),
+    "autoscaler": Path(__file__),
+    "envoy": DEPLOY / "envoy/config.json",
+    "otel-collector": DEPLOY / "observability/collector.yaml",
+    "hyperdx": DEPLOY / "observability/hyperdx.json",
+}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def replicas(value):
+    if type(value) is not int or not 1 <= value <= 10000:
+        raise ValueError("invalid replica count")
+    return value
+
+
+def secret(name, key, field):
+    return {"name": name, "valueFrom": {"secretKeyRef": {"name": key, "key": field}}}
+
+
+def resources(request, manifest, stacks):
+    component = request["component"]
+    opts = request.get("options", {})
+    env = request["environment"]
+    ns = "cp-" + env
+    image = manifest["images"][component]
+    if not re.fullmatch(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}", image):
+        raise ValueError("image must be pinned to an immutable digest")
+    raw = FILES[component].read_bytes()
+    if digest(raw) != manifest["configs"][component]:
+        raise ValueError("configuration changed since build")
+    labels = {"app": component, "boxlite-pool": "next"}
+    account = "autoscaler-next" if component == "autoscaler" else component
+    docs = []
+
+    def resource(kind, name, version="v1", **fields):
+        obj = {"apiVersion": version, "kind": kind,
+               "metadata": {"name": name, "namespace": ns, "labels": labels}, **fields}
+        docs.append(obj)
+        return obj
+
+    def config(filename, data):
+        name = f"{component}-{digest(data.encode())[:20]}"
+        resource("ConfigMap", name, immutable=True, data={filename: data})
+        return name
+
+    port = PORT[component]
+    service = dict(selector=labels, ports=[dict(name="app", port=port, targetPort=port)])
+    resource("Service", account, spec=service)
+    cpu, ram = str(opts.get("cpu", "500m")), str(opts.get("memory", "1024Mi"))
+    if not re.fullmatch(r"[1-9]\d*m?", cpu) or not re.fullmatch(r"[1-9]\d*(Mi|Gi)", ram):
+        raise ValueError("invalid pod resources")
+    container = dict(name=component, image=image, ports=[dict(containerPort=port)],
+                     resources={"requests": {"cpu": cpu, "memory": ram}},
+                     securityContext={"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}})
+    pod = dict(serviceAccountName=account, terminationGracePeriodSeconds=60, containers=[container],
+               topologySpreadConstraints=[dict(maxSkew=1, topologyKey="topology.kubernetes.io/zone",
+                                               whenUnsatisfiable="ScheduleAnyway",
+                                               labelSelector={"matchLabels": labels})])
+    count = 2
+    mount = None
+    ready = live = {"tcpSocket": {"port": port}}
+    if component in {"api", "autoscaler"}:
+        container["envFrom"] = [{"secretRef": {"name": "cp-" + component}}]
+        container["env"] = [
+            {"name": "CP_ENV", "value": env},
+            {"name": "POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
+            {"name": "CP_VALKEY_URL", "value": f"redis://envoy.{ns}.svc:6379"},
+            {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": f"http://otel-collector.{ns}.svc:4318"},
+        ]
+        ready = {"httpGet": {"port": 8080, "path": "/ready"}}
+        live = {"httpGet": {"port": 8080, "path": "/live"}}
+        if component == "autoscaler":
+            resource("Service", "autoscaler-peers", spec=dict(service, clusterIP="None"))
+            container["env"] += [
+                {"name": "CP_SCALER_CONFIG", "value": "/etc/boxlite/pool.json"},
+                {"name": "CP_SCALER_PEERS", "value": f"autoscaler-peers.{ns}.svc"},
+            ]
+            mount = "cp-pool"
+        else:
+            policy = opts.get("hpa")
+            if policy is not None:
+                low, high = replicas(policy["min"]), replicas(policy["max"])
+                if high < low:
+                    raise ValueError("invalid HPA interval")
+                count = None
+                resource("HorizontalPodAutoscaler", "api", "autoscaling/v2", spec={
+                    "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "api"},
+                    "minReplicas": low, "maxReplicas": high, "metrics": [
+                        {"type": "Resource", "resource": {"name": "cpu", "target":
+                            {"type": "Utilization", "averageUtilization": 80}}}]})
+            else:
+                count = replicas(opts.get("replicas", 2))
+            pod["volumes"] = [{"name": "tls", "secret": {"secretName": "cp-api-tls"}}]
+            container["volumeMounts"] = [{"name": "tls", "mountPath": "/etc/boxlite/tls", "readOnly": True}]
+    elif component == "envoy":
+        count = replicas(opts.get("replicas", 2))
+        settings = json.loads(raw)
+        address = settings["static_resources"]["clusters"][0]["load_assignment"]["endpoints"][0]
+        seed = address["lb_endpoints"][0]["endpoint"]["address"]["socket_address"]
+        host, upstream = stacks["valkey"]["valkey_host"], stacks["valkey"]["valkey_port"]
+        if not host or type(upstream) is not int or not 1 <= upstream <= 65535:
+            raise ValueError("invalid Valkey seed")
+        seed.update(address=host, port_value=upstream)
+        mount = config("envoy.json", json.dumps(settings, sort_keys=True))
+        args = ["-c", "/etc/boxlite/envoy.json"]
+        container["args"] = [*args, "--drain-time-s", "30"]
+        pod["initContainers"] = [{"name": "validate", "image": image, "args": [*args, "--mode", "validate"]}]
+    else:
+        ch = f"clickhouse.{ns}.svc.cluster.local"
+        container["env"] = [secret("CLICKHOUSE_USERNAME", "cp-clickhouse", "username"),
+                            secret("CLICKHOUSE_PASSWORD", "cp-clickhouse", "password")]
+        if component == "otel-collector":
+            mount = config("collector.yaml", raw.decode())
+            container["args"] = ["--config=/etc/boxlite/collector.yaml"]
+            days = stacks["observability"]["retention_days"]
+            if type(days) is not int or not 1 <= days <= 3650:
+                raise ValueError("invalid telemetry retention interval")
+            container["env"] += [
+                {"name": "CLICKHOUSE_ENDPOINT", "value": f"tcp://{ch}:9000"},
+                {"name": "CLICKHOUSE_TTL", "value": f"{days * 24}h"},
+            ]
+            ready = live = {"httpGet": {"port": 13133, "path": "/"}}
+        else:
+            count = 1
+            name = config("settings.json", raw.decode())
+            container["envFrom"] = [{"secretRef": {"name": "cp-hyperdx"}}]
+            values = json.loads(raw)
+            values["DEFAULT_SOURCES"] = json.dumps(values["DEFAULT_SOURCES"])
+            # Kubernetes expands references to earlier entries inside "value".
+            # The generated credentials use only alphanumeric characters.
+            values["DEFAULT_CONNECTIONS"] = json.dumps([dict(name="BoxLite", host=f"http://{ch}:8123",
+                                                       username="$(CLICKHOUSE_USERNAME)", password="$(CLICKHOUSE_PASSWORD)")])
+            values["OTEL_EXPORTER_OTLP_ENDPOINT"] = f"http://otel-collector.{ns}.svc:4318"
+            container["env"] += [{"name": key, "value": value} for key, value in values.items()]
+            mount = name
+            # Check the query path from inside the HyperDX Pod. Neither
+            # credentials nor query output cross the management interface.
+            query = """
+const [db] = JSON.parse(process.env.DEFAULT_CONNECTIONS);
+const headers = {"X-ClickHouse-User": db.username, "X-ClickHouse-Key": db.password};
+Promise.all([fetch("http://127.0.0.1:8080/"),
+    fetch(db.host, {method: "POST", headers, body: "SELECT 1 FROM otel.otel_logs LIMIT 1"})])
+  .then(results => process.exit(results.every(r => r.ok) ? 0 : 1))
+  .catch(() => process.exit(1));
+"""
+            ready = {"exec": {"command": ["node", "-e", query]}, "timeoutSeconds": 4}
+    if mount:
+        pod["volumes"] = [{"name": "config", "configMap": {"name": mount}}]
+        container["volumeMounts"] = [{"name": "config", "mountPath": "/etc/boxlite", "readOnly": True}]
+        for init in pod.get("initContainers", []):
+            init["volumeMounts"] = container["volumeMounts"]
+    container["startupProbe"] = dict(live, periodSeconds=5, failureThreshold=60)
+    container["readinessProbe"] = dict(ready, periodSeconds=5, failureThreshold=2)
+    container["livenessProbe"] = dict(live, periodSeconds=10, failureThreshold=3)
+    surge = "25%" if component == "api" else 1
+    spec = dict(selector={"matchLabels": labels},
+                strategy={"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": surge}},
+                template={"metadata": {"labels": labels, "annotations": {"boxlite/config": digest(raw)}},
+                          "spec": pod})
+    if count is not None:
+        spec["replicas"] = count
+    resource("Deployment", account, "apps/v1", spec=spec)
+    return docs

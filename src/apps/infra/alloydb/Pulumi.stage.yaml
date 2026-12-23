@@ -1,0 +1,6 @@
+config:
+  cp:environment: stage
+  cp:region: us-east5
+  cp:budgetUsd: 2000
+  cp:cpus: 4
+  cp:readPool: false

@@ -1,0 +1,5 @@
+config:
+  cp:environment: prod
+  cp:region: us-east5
+  cp:budgetUsd: 10000
+  cp:nodeLimit: 40

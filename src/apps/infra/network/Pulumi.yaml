@@ -1,0 +1,3 @@
+name: cp-network
+runtime: python
+description: Isolated new-pool network
