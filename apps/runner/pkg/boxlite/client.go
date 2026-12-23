@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -85,6 +86,7 @@ type Client struct {
 
 	nestedVirtualizationAllowed bool
 	vmm                         boxlite.Vmm
+	hostCPU                     HostCPUIdentity
 
 	// afterGuestStateCheck runs right after DialGuestPort's persisted-state
 	// check, before it fetches a handle. Tests use it to land a stop in that
@@ -407,6 +409,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	return &Client{
 		nestedVirtualizationAllowed: slices.Contains(features, "nested-virtualization"),
 		vmm:                         vmm,
+		hostCPU:                     DetectHostCPUIdentity(),
 
 		runtime:             rt,
 		logger:              logger,
@@ -491,6 +494,20 @@ func (c *Client) Close() error {
 // NestedVirtualizationEnabled combines startup ENV authorization and current host support.
 func (c *Client) NestedVirtualizationEnabled() bool {
 	return c.nestedVirtualizationAllowed && nestedVirtualizationAvailable()
+}
+
+// HostCPUIdentity returns the host CPU model and compatibility fingerprint
+// captured when the client initialized.
+func (c *Client) HostCPUIdentity() HostCPUIdentity {
+	return c.hostCPU
+}
+
+// MemoryCheckpointEnabled reports whether this runner supports cloud full
+// memory checkpoints: native VMM with a configured kernel path on linux/amd64
+// and a valid host CPU identity.
+func (c *Client) MemoryCheckpointEnabled() bool {
+	return strings.TrimSpace(c.kernelPath) != "" &&
+		memoryCheckpointAvailable(string(c.vmm), runtime.GOOS, runtime.GOARCH, c.hostCPU)
 }
 
 // Create creates a new box (VM) from the given image and configuration.

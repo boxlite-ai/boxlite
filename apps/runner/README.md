@@ -1451,8 +1451,15 @@ does not provide target recovery ownership.
 `EXPORT_CHECKPOINT` accepts an optional `kind`: `disk` (the default when omitted)
 requires a stopped source, and `full` requires a running source and native support
 for exporting memory. The runner checks the state under the source operation
-lease; it does not start or stop the source to make it eligible. The runner does
-not yet advertise the `memory_checkpoint` capability.
+lease; it does not start or stop the source to make it eligible.
+
+Each healthcheck reports host `cpuModel` and `cpuFingerprint` when detected
+(omitting empty fields so the control plane fails closed for full checkpoint
+restores). The runner advertises the `memory_checkpoint` capability only when
+`BOXLITE_VMM=native` with a configured `BOXLITE_KERNEL_PATH`, the host is
+`linux/amd64`, and both `cpuModel` and `cpuFingerprint` are valid and non-empty. All other configurations (including
+the default libkrun VMM, non-`linux/amd64` hosts, or missing CPU identity) keep
+the capability list equal to `CompiledCapabilities()`.
 
 Select the VMM backend with `BOXLITE_VMM`: empty (default) or `libkrun` uses
 `libkrun`, and `native` selects the native BoxLite VMM. `BOXLITE_VMM=native`
