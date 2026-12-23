@@ -154,12 +154,16 @@ HTML ─┬─ bootstrap → clear callback ─┐
 On a cold visit to `/dashboard/boxes` in production, check the Network panel.
 The frame should download once and the configuration request should start before the main script finishes.
 
-The configuration provider shares the pending or cached result.
-Registration can refresh it.
+The configuration provider shares a pending request or a successful result.
+If the early request exhausts its retries before the application loads, the provider starts a fresh request.
+
+Registration can refresh the configuration.
 Mock builds wait for the service worker before requesting configuration.
 
 Keep the bootstrap group first in [Vite](vite.config.mts). Rolldown assigns shared dependencies to the first matching group.
 Keep application helpers out of bootstrap so URL cleanup runs independently.
+
+Keep the [sign-in history checks](src/lib/sign-in-history.ts) free of imports so the public frame can check Back without loading the sign-in library.
 
 The browser checks allow 25 startup scripts before interaction.
 The static sign-in error page must work without any scripts or module preloads.

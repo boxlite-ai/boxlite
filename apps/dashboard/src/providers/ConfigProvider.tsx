@@ -5,15 +5,8 @@
  */
 
 import { takeSignupSource } from '@/lib/signup-attribution'
-import {
-  completeSignIn,
-  finishLogout,
-  isLogoutReturn,
-  isSignInEntry,
-  isSignInHistoryReturn,
-  leaveSignIn,
-  safeReturnTo,
-} from '@/lib/auth-session'
+import { completeSignIn, finishLogout, isLogoutReturn, leaveSignIn, safeReturnTo } from '@/lib/auth-session'
+import { isSignInEntry, isSignInHistoryReturn } from '@/lib/sign-in-history'
 import { apiUrl, configQuery } from '@/hooks/queries/configQuery'
 import { useSuspenseQuery } from '@tanstack/react-query'
 import { WebStorageStateStore } from 'oidc-client-ts'
