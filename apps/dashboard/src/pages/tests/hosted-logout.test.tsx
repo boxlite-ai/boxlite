@@ -7,7 +7,7 @@ import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { queryKeys } from '@/hooks/queries/queryKeys'
-import { getSignInIntent, markJustLoggedOut } from '@/lib/auth-session'
+import { finishLogout, getSignInIntent, markJustLoggedOut } from '@/lib/auth-session'
 import { ConfigProvider } from '@/providers/ConfigProvider'
 import LandingPage from '../LandingPage'
 import Logout from '../Logout'
@@ -76,6 +76,13 @@ it('returns to the homepage only once through a matching hosted logout callback'
   expect(await visit(callback)).toContain('Sign in')
   expect(assign).toHaveBeenCalledOnce()
   expect(replace).toHaveBeenCalledOnce()
+})
+
+it('rejects a hosted return with unrelated logout state', () => {
+  markJustLoggedOut()
+  vi.stubGlobal('location', Object.assign(new URL('https://app.boxlite.ai/?state=opaque'), { replace }))
+  expect(() => finishLogout({ userState: 'unrelated' })).toThrow('Unexpected sign-out response')
+  expect(replace).not.toHaveBeenCalled()
 })
 
 it.each(['/', '/?state=unknown', '/?error=access_denied&state=unknown', '/?code=invalid&state=unknown'])(

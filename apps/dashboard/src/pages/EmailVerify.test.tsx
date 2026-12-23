@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { act } from 'react'
+import { act, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
@@ -83,8 +83,9 @@ describe('EmailVerify', () => {
     expect(mocks.onSelectOrganization).not.toHaveBeenCalled()
   })
 
-  it('does not redirect when organization selection is denied', async () => {
-    mocks.onSelectOrganization.mockResolvedValue(false)
+  it.each(['denied', 'rejected'])('does not redirect when organization selection is %s', async (outcome) => {
+    if (outcome === 'denied') mocks.onSelectOrganization.mockResolvedValue(false)
+    else mocks.onSelectOrganization.mockRejectedValue(new Error('offline'))
     await act(async () => root.render(<EmailVerify />))
     await flush()
     act(() => vi.advanceTimersByTime(1000))
@@ -95,8 +96,16 @@ describe('EmailVerify', () => {
 
   it('lets a failed verification return to billing with the action button', async () => {
     mocks.verifyOrganizationEmail.mockReset().mockRejectedValue(new Error('expired token'))
-    await act(async () => root.render(<EmailVerify />))
+    await act(async () =>
+      root.render(
+        <StrictMode>
+          <EmailVerify />
+        </StrictMode>,
+      ),
+    )
     await flush()
+    expect(mocks.verifyOrganizationEmail).toHaveBeenCalledOnce()
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('error occurred')
     const button = container.querySelector<HTMLButtonElement>('button')!
     expect(button.textContent).toBe('Go to billing')
 
