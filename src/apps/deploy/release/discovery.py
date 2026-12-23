@@ -103,6 +103,9 @@ def discover(get, project, region, env, *, fixed=True):
             record = dict(id=vm_id, zone=zone, project=project, name=instance, plan=plan,
                           labels={f"boxlite-{k}": labels.get(f"boxlite-{k}") for k in keys},
                           disks=disks, status=vm["status"])
+            if env == "ultra":
+                require(labels.get("boxlite-channel") in {"mock", "release"}, "Missing ultra release channel")
+                record["channel"] = labels["boxlite-channel"]
             if vm_id in selected:
                 require(selected[vm_id] == record, f"Conflicting GCE pages for {vm_id}")
                 continue

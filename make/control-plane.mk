@@ -28,7 +28,14 @@ include make/cp-bench.mk
 include make/cp-ci.mk
 include make/cp-peers.mk
 
-.PHONY: cp-scaler-ha-test cp-scaler-policy-test cp-release-test
+.PHONY: cp-scaler-ha-test cp-scaler-policy-test cp-release-test cp-ultra-test cp-ultra-artifacts
+cp-ultra-test: cp-release-test cp-scaler-policy-test
+	$(MAKE) cp-test CRATE=cp-integration-tests CP_TEST_ARGS="--test mocks"
+	$(MAKE) cp-ultra-artifacts
+
+cp-ultra-artifacts:
+	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/ultra_artifacts.py
+
 cp-scaler-ha-test:
 	$(MAKE) cp-test CRATE=cp-autoscaler CP_TEST_ARGS=--lib
 	python3 -B src/apps/autoscaler/tests/ha.py

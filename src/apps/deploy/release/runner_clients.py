@@ -61,7 +61,13 @@ class Clients:
         return request(f"https://compute.googleapis.com/{path}", self.token(), **params)
 
     def discover(self, fixed=True):
-        return discover(self.gce, self.project, self.region, self.env, fixed=fixed)
+        live = discover(self.gce, self.project, self.region, self.env, fixed=fixed)
+        if self.env == "ultra":
+            scope = os.environ["CP_RELEASE_BUCKET"]
+            channel = "mock" if scope.startswith("ultra-mock-") else "release"
+            require(scope.startswith("ultra-") and all(vm["channel"] == channel for vm in live.values()),
+                    "Unexpected ultra Runner release channel")
+        return live
 
     def registry(self):
         return registrations(self.env, self.region)

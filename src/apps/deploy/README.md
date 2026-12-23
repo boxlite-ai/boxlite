@@ -143,7 +143,7 @@ registration while the endpoint is unavailable.
 Before any live controller or business workload, prepare one approved,
 empty mock v1 VM and its retained data disk in the isolated network.
 Use the normal five Runner labels, including the exact numeric
-`boxlite-host` ID. The VM name must match `ultra-next-PLAN-NNNN`. Record
+`boxlite-host` ID. Require `boxlite-channel=mock` on each test VM. The VM name must match `ultra-next-PLAN-NNNN`. Record
 both numeric disk IDs, boot first. This job neither creates nor deletes
 VMs and never changes a stable pointer.
 

@@ -262,6 +262,9 @@ class Project:
             for test in ("admission", "alignment", "commerce"):
                 integration_test("api", test, {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
             integration_test("integration-tests", "sdk_runner_flow", {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
+        # The API and full groups already execute this target through cp-api.
+        if GROUP == "autoscaler":
+            integration_test("integration-tests", "mocks")
         if GROUP in ("all", "runner"):
             integration_test("runner", "clients")
         for example in ("runner", "autoscaler", "telemetry", "api"):

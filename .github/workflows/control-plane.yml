@@ -71,7 +71,7 @@ jobs:
       - name: CI-4 Exercise isolated local services
         run: make cp-local-check
       - name: Test next-pool releases with local substitutes
-        run: make cp-release-test
+        run: make cp-release-test cp-ultra-artifacts
       - name: Validate all Pulumi stacks with an offline mock monitor
         run: |
           python3 -m venv "$RUNNER_TEMP/cp-infra"

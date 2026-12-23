@@ -208,6 +208,17 @@ pub async fn run() -> Result<()> {
     if cfg.environment != required("CP_ENV")? {
         return Err("explicit environment does not match config".into());
     }
+    if cfg.environment == "ultra"
+        && (required("CP_WORKLOAD_ACCOUNT")? != "autoscaler-next"
+            || required("CP_RELEASE_CHANNEL")? != cfg.channel()
+            || !matches!(
+                required("CP_VALKEY_URL")?.as_str(),
+                "redis://envoy.ultra.svc:6379" | "redis://envoy.ultra.internal:6379"
+            )
+            || cfg.is_mock_pool() && env::var_os("CP_API_CA_FILE").is_none())
+    {
+        return Err("unexpected ultra account, release channel, cache or CA".into());
+    }
     let election = Election::in_cluster(&cfg.environment)?;
     let pods = Arc::new(Pods::in_cluster()?);
     let cloud = Cloud::workload(cfg.clone())?;
