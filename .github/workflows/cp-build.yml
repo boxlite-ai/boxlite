@@ -1,0 +1,48 @@
+name: Build next-pool candidate
+on:
+  workflow_call:
+    inputs:
+      tag: {required: true, type: string}
+      previous: {required: false, type: string}
+      previous_sha256: {required: false, type: string}
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  candidate:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
+    environment: cp-build
+    runs-on: [self-hosted, linux, x64, cp-build]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.CP_WIF }}
+          service_account: ${{ vars.CP_BUILDER }}
+      - name: Build immutable artifacts for the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PREVIOUS: ${{ inputs.previous }}
+          PREVIOUS_HASH: ${{ inputs.previous_sha256 }}
+          CP_BUILD_SPEC: ${{ vars.CP_BUILD_SPEC }}
+          CP_BASE_RAW: ${{ vars.CP_BASE_RAW }}
+          PYTHONPATH: src/apps/deploy
+        run: |
+          set -eu
+          python3 -B src/apps/ci/candidate.py --tag "$TAG" --sha "$GITHUB_SHA" \
+            --previous "$PREVIOUS" --previous-sha256 "$PREVIOUS_HASH" \
+            --spec "$CP_BUILD_SPEC" --output "$RUNNER_TEMP/candidate-$GITHUB_RUN_ATTEMPT" \
+            --evidence "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cp-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate-${{ github.run_attempt }}/release-candidate.*
+          if-no-files-found: error

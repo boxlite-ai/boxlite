@@ -1,0 +1,5 @@
+config:
+  cp:environment: stage
+  cp:region: us-east5
+  cp:budgetUsd: 2000
+  cp:nodeLimit: 15

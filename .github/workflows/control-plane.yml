@@ -11,6 +11,7 @@ on:
       - 'src/boxlite/**'
       - 'src/shared/**'
       - 'src/guest/**'
+      - 'src/vmm/**'
       - 'src/deps/**'
       - '**/Cargo.toml'
       - 'Cargo.lock'
@@ -20,9 +21,14 @@ on:
       - 'make/**'
       - 'scripts/ci/**'
       - '.github/workflows/control-plane.yml'
+      - '.github/workflows/cp-*.yml'
   pull_request:
     paths: *affected
   workflow_dispatch:
+    inputs:
+      build_tag: {description: 'Existing tag at this SHA, leave empty for checks only', type: string}
+      previous: {description: 'Previous immutable candidate tag', type: string}
+      previous_sha256: {description: 'Previous raw manifest SHA-256', type: string}
 
 permissions:
   contents: read
@@ -63,6 +69,23 @@ jobs:
         run: make cp-compat cp-peers
       - name: CI-4 Exercise isolated local services
         run: make cp-local-check
+      - name: Test next-pool releases with local substitutes
+        run: make cp-release-test
+      - name: Validate all Pulumi stacks with an offline mock monitor
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cp-infra"
+          source "$RUNNER_TEMP/cp-infra/bin/activate"
+          python3 -m pip install -r src/apps/infra/requirements.txt
+          PYTHONPATH=src/apps python3 -B src/apps/infra/tests/sdk.py
+      - name: Test real Lease failover and scaling policy
+        run: |
+          go install sigs.k8s.io/kind@v0.30.0
+          go_root=$(go env GOPATH)
+          export PATH="$go_root/bin:$PATH"
+          python3 -m venv "$RUNNER_TEMP/cp-policy"
+          source "$RUNNER_TEMP/cp-policy/bin/activate"
+          python3 -m pip install ortools==9.14.6206
+          make cp-scaler-ha-test cp-scaler-policy-test
       - name: Preserve integration evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -71,3 +94,15 @@ jobs:
           path: target/cp-local/*/tests.log
           if-no-files-found: ignore
           retention-days: 7
+
+  build-candidate:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_tag != '' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
+    needs: check
+    permissions:
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/cp-build.yml
+    with:
+      tag: ${{ inputs.build_tag }}
+      previous: ${{ inputs.previous }}
+      previous_sha256: ${{ inputs.previous_sha256 }}

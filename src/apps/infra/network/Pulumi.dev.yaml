@@ -1,0 +1,5 @@
+config:
+  cp:environment: dev
+  cp:region: us-east5
+  cp:budgetUsd: 500
+  cp:octet: 80

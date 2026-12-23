@@ -1,0 +1,68 @@
+name: Manage next-pool infrastructure
+on:
+  workflow_dispatch:
+    inputs:
+      environment: {type: choice, required: true, options: [dev, stage, prod]}
+      component:
+        type: choice
+        required: true
+        options: [network, gke, alloydb, valkey, runner-infra, observability, all]
+      action: {type: choice, required: true, options: [preview, apply]}
+      request_id: {description: 'Canonical request UUID', type: string, required: true}
+      release_id: {description: 'Release UUID, retain for recovery', type: string, required: true}
+      options: {description: 'Job options as JSON, no secrets', type: string, default: '{}'}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ${{ inputs.action == 'preview' && format('cp-preview-{0}', github.run_id) || format('cp-core-{0}', inputs.environment) }}
+  cancel-in-progress: false
+
+jobs:
+  infra:
+    if: github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
+    environment: ${{ inputs.environment }}
+    runs-on: [self-hosted, linux, x64, cp-infra, 'cp-${{ inputs.environment }}']
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Compile matching management client
+        run: make cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--release --bin cp-scaler'
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.CP_WIF }}
+          service_account: ${{ vars.CP_INFRA_IDENTITY }}
+      - name: Run the private infra job
+        env:
+          COMPONENT: ${{ inputs.component }}
+          ACTION: ${{ inputs.action }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          OPTIONS: ${{ inputs.options }}
+          CP_ENVIRONMENT: ${{ inputs.environment }}
+          CP_GCP_PROJECT: ${{ vars.CP_GCP_PROJECT }}
+          CP_REGION: ${{ vars.CP_REGION }}
+          CP_PULUMI_ORG: ${{ vars.CP_PULUMI_ORG }}
+          CP_SCALER_URL: ${{ vars.CP_SCALER_URL }}
+          CP_STATE_ROOT: ${{ vars.CP_STATE_ROOT }}
+          CP_BILLING_ACCOUNT: ${{ vars.CP_BILLING_ACCOUNT }}
+          CP_CLICKHOUSE_IMAGE: ${{ vars.CP_CLICKHOUSE_IMAGE }}
+          CP_SYSTEM_IMAGE: ${{ vars.CP_SYSTEM_IMAGE }}
+          CP_DATA_IMAGE: ${{ vars.CP_DATA_IMAGE }}
+          CP_RELEASE_BUCKET: ${{ vars.CP_RELEASE_BUCKET }}
+          CP_SCALER_TOKEN: ${{ secrets.CP_SCALER_TOKEN }}
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/src/apps:$PWD/src/apps/deploy"
+          export PATH="${CARGO_TARGET_DIR:-$PWD/src/apps/target}/release:$PATH"
+          TAG=$(git rev-parse 'HEAD^{tree}')
+          HASH=$(git archive HEAD src/apps/infra | sha256sum | cut -d ' ' -f1)
+          python3 -B -m release.entry --environment "$CP_ENVIRONMENT" --component "$COMPONENT" \
+            --action "$ACTION" --request-id "$REQUEST_ID" --release-id "$RELEASE_ID" \
+            --tag "$TAG" --sha256 "$HASH" --options "$OPTIONS"

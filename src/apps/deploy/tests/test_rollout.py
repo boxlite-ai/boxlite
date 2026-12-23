@@ -1,0 +1,435 @@
+"""Release rehearsals with a virtual clock and no cloud credentials."""
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from release.discovery import Blocked, discover, exact_selection
+from release.osconfig import OSConfig
+from release.rollout import Rollout, batches, options, ready, rollout_options, verify_batch
+
+REGION = "us-east5"
+
+
+def image(tag, char):
+    return dict(tag=tag, sha256=char * 64, runner=dict(
+        binary_digest="sha256:" + char * 64, package_sha256="e" * 64,
+        package_uri=f"gs://artifacts/releases/{tag}/runner-next.tar.gz"))
+
+
+OLD = image("previous", "a")
+NEW = image("candidate", "b")
+
+
+def vm(key, zone="a"):
+    path = f"https://compute.googleapis.com/compute/v1/projects/p/zones/{REGION}-{zone}"
+    name = f"next-p1-{key:04}"
+    labels = {"boxlite-host": str(key), "boxlite-stage": "dev", "boxlite-role": "runner",
+              "boxlite-plan": "p1", "boxlite-pool": "next"}
+    return dict(id=str(key), zone=path, name=name, labels=labels, selfLink=f"{path}/instances/{name}",
+                status="RUNNING", disks=[dict(source=f"{path}/disks/{name}-{i}", deviceName=device,
+                                              autoDelete=device == "boot")
+                                         for i, device in enumerate(("boot", "data"))])
+
+
+def disk_page(nodes):
+    return dict(items=[dict(selfLink=d["source"], id=str(node.get("disk_generation", 0)*10000
+                                                       + int(node["name"][-4:])*2 + n))
+                       for node in nodes for n, d in enumerate(node["disks"])])
+
+
+class Platform:
+    env, project, region, release_id = "dev", "p", REGION, "release-1"
+
+    def __init__(self):
+        self.now = 1000
+        self.nodes = [vm(100), vm(11), vm(1, "b")]
+        self.pool = dict(env=self.env, region=self.region, pool_id="dev-us-east5-next", pause_state="active",
+                         revision=4, instances=3, config_version=1, mode="apply", verified=True, inflight=0,
+                         stable_candidate_tag=OLD["tag"], stable_manifest_sha256=OLD["sha256"],
+                         unresolved=False, renewal_expired=False, release_id=None)
+        self.os = OSConfig(self.project, self.request)
+        self.machines = {node["id"]: dict(epoch=1, rev=1, draining=False, digest=OLD["runner"]["binary_digest"])
+                         for node in self.nodes}
+        self.receipts, self.assignments = {}, {}
+        self.events, self.sent, self.lookup = [], [], []
+        self.fault = ""
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def scaler(self, action, **fields):
+        if action == "status":
+            if "request_id" in fields:
+                self.lookup.append(fields["request_id"])
+                return self.receipts[fields["request_id"]]
+            return self.pool.copy()
+        self.events.append((action, fields))
+        if action == "pause":
+            self.pool.update(pause_state="pausing" if self.fault == "pausing" else "paused",
+                             release_id=self.release_id, renew_until_ms=(self.now + 900)*1000)
+        elif action == "renew":
+            if self.fault != "renew":
+                self.pool.update(renew_until_ms=(self.now+900)*1000)
+        elif action == "set-stable":
+            if (fields["expected_revision"] != self.pool["revision"]
+                    or fields["expected_tag"] != self.pool["stable_candidate_tag"]
+                    or fields["expected_sha256"] != self.pool["stable_manifest_sha256"]):
+                raise AssertionError("Stale stable pointer")
+            self.pool.update(stable_candidate_tag=fields["tag"], stable_manifest_sha256=fields["sha256"])
+        elif action == "resume":
+            if self.fault != "resume":
+                self.pool.update(pause_state="active", release_id=None)
+        else:
+            raise AssertionError(action)
+        self.pool["revision"] += 1
+        rid = fields["request_id"]
+        self.receipts[rid] = dict(action=action, release_id=self.release_id, request_id=rid, status="completed")
+        if self.fault == "lost-" + action:
+            raise TimeoutError
+        return self.receipts[rid]
+
+    def discover(self, fixed=True):
+        def list_pages(path, **params):
+            if "/regions/" in path:
+                return dict(zones=sorted({node["zone"] for node in self.nodes}))
+            if path.endswith("/disks"):
+                return disk_page(self.nodes)
+            return dict(items=[n for n in self.nodes if path.endswith(n["zone"].split("/")[-1]+"/instances")])
+        return discover(list_pages, self.project, self.region, self.env, fixed=fixed)
+
+    def registry(self):
+        out = {}
+        for node in self.nodes:
+            key = node["id"]
+            m = self.machines[key]
+            base = dict(runner_id=f"runner-{key}", region_id=self.region, host_epoch=str(m["epoch"]))
+            allow = str(int(not m["draining"]))
+            pid = 1 if self.fault == "old-process" else m["epoch"]
+            reg = dict(base, vm_instance_id=key, process_id=f"proc-{pid}", project_id=self.project,
+                       zone=node["zone"].split("/")[-1], data_disk_ref=f"disk-{key}", control_rev=str(m["rev"]),
+                       binary_digest=m["digest"], draining=str(int(m["draining"])), route_until_ms="99999999")
+            shared = dict(base, stream_epoch="1", ledger_epoch="1", sampled_through="4")
+            snap = dict(shared, health="ready", accepting_create=allow, accepting_start=allow, event_seq="5",
+                        acked_seq="4", applied_control_rev=str(m["rev"]))
+            for kind in ("heartbeat", "snapshot"):
+                snap.update({kind + "_seq": str(self.now), kind + "_at_ms": str(self.now*1000),
+                             kind + "_valid_until_ms": str(self.now*1000 + 10000)})
+            ledger = dict(shared, applied_snapshot_seq=snap["snapshot_seq"], applied_through="4")
+            for unit in ("cpu_milli", "mem_mib", "disk_bytes"):
+                reg["physical_" + unit] = snap["physical_" + unit] = "1000"
+                snap["allocated_" + unit] = ledger["allocated_" + unit] = "100"
+            out[key] = [reg, snap, ledger]
+        return out
+
+    def api(self, action, **args):
+        if action == "inventory":
+            return dict(instances={i: dict(verified=True, plan_id="p1", vm_instance_id=i, retiring=False,
+                                           binary_digest=OLD["runner"]["binary_digest"])
+                                   for i in self.machines})
+        if action == "capacity":
+            return dict(sufficient=self.fault != "full")
+        if action == "probe":
+            return dict(hosts=args["hosts"], accepting=not args["stopped"], reconciled=True,
+                        operations_settled=True, release_owns_stop=args["stopped"],
+                        other_stops_cleared=self.fault != "foreign-stop")
+        if action == "verify-image":
+            return dict(artifact=args["artifact"], qualified=self.fault != "image")
+        if action in ("stop", "resume"):
+            self.events.append(("api-"+action, args))
+            revisions = {}
+            for i in args["hosts"]:
+                record = self.machines[i]
+                record["draining"] = action == "stop"
+                record["rev"] += 1
+                revisions[i] = record["rev"]
+            return dict(request_id=args["request_id"], reservations_closed=True,
+                        control_revs=revisions, other_stops_cleared=True)
+        raise AssertionError(action)
+
+    def request(self, path, method="GET", body=None, **params):
+        if method == "POST":
+            key = params["osPolicyAssignmentId"]
+            if key in self.assignments:
+                raise AssertionError("Dispatched twice")
+            self.assignments[key] = dict(body, revisionId="rev-1", rolloutState="SUCCEEDED")
+            ids = [g["labels"]["boxlite-host"] for g in body["instanceFilter"]["inclusionLabels"]]
+            self.sent.append((self.now, ids, body))
+            command = body["osPolicies"][0]["resourceGroups"][0]["resources"][0]["exec"]["enforce"]["script"]
+            target = NEW if "/candidate/" in command else OLD
+            for i in ids:
+                m = self.machines[i]
+                if not m["draining"] or self.pool["pause_state"] != "paused":
+                    raise AssertionError("Unsafe restart")
+                m.update(epoch=m["epoch"]+1, digest="sha256:"+"c"*64 if self.fault == "digest"
+                         else target["runner"]["binary_digest"])
+            if self.fault == "dispatch":
+                raise TimeoutError
+            return {"name": "apply-" + key}
+        if method == "DELETE":
+            del self.assignments[path.split("/")[-1]]
+            return {"name": "delete"}
+        if path.endswith("/report"):
+            assignment = path.split("/")[-2]
+            rev = "old" if self.fault == "rev" else "rev-1"
+            return dict(osPolicyAssignment=f"projects/p/osPolicyAssignments/{assignment}@{rev}",
+                        osPolicyCompliances=[dict(osPolicyId="runner-next", complianceState="COMPLIANT")])
+        return self.assignments.get(path.split("/")[-1])
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "journal"
+        self.c = Platform()
+
+    def job(self):
+        return Rollout(self.c, self.path, OLD, NEW, {}, self.c)
+
+    def test_canary_and_zone_order_unknown_switch_reply(self):
+        self.c.fault = "lost-set-stable"
+        self.assertEqual(self.job().run(), "SUCCESS")
+        self.assertEqual([(t, ids) for t, ids, _ in self.c.sent], [(1000, ["11"]), (1300, ["100"]), (1330, ["1"])])
+        self.assertEqual([p["rollout"]["minWaitDuration"] for _, _, p in self.c.sent], ["300s", "30s", "30s"])
+        self.assertEqual(self.c.time(), 1360)
+        self.assertFalse(self.c.assignments)
+        switches = [cmd for action, cmd in self.c.events if action == "set-stable"]
+        self.assertEqual(len(switches), 1)
+        self.assertEqual(self.c.lookup, [switches[0]["request_id"]])
+        self.assertEqual(self.job().state["after"]["tag"], NEW["tag"])
+        self.assertEqual(self.job().run(), "SUCCESS")
+        self.assertEqual(len(self.c.sent), 3)
+
+    def test_compliance_bound_to_actual_process_and_exact_revision(self):
+        self.assertEqual(self.job().run(), "SUCCESS")
+        result = verify_batch(self.c, self.path, NEW, ["11"], clock=self.c)
+        self.assertEqual(result["11"]["host_epoch"], "2")
+        with self.assertRaises(Blocked):
+            verify_batch(self.c, self.path, NEW, ["11", "100"], clock=self.c)
+        self.c.machines["11"]["epoch"] += 1
+        with self.assertRaises(Blocked):
+            verify_batch(self.c, self.path, NEW, ["11"], clock=self.c)
+        self.c.machines["11"]["epoch"] -= 1
+        j = self.job()
+        j.state["batches"][0]["revision"] = "different"
+        j.save()
+        with self.assertRaises(Blocked):
+            verify_batch(self.c, self.path, NEW, ["11"], clock=self.c)
+
+    def test_minimum_initial_count_and_exact_rollout_list(self):
+        self.c.machines["11"]["draining"] = True
+        self.assertEqual(set(ready(self.c, 2, 0, clock=self.c)), {"1", "100"})
+        with self.assertRaisesRegex(Blocked, "11"):
+            ready(self.c, 2, 0, ids=["1", "11", "100"], clock=self.c)
+
+    def test_takeover_after_unknown_dispatch_and_prevent_abort(self):
+        self.c.fault = "dispatch"
+        with self.assertRaises(TimeoutError):
+            self.job().run()
+        self.c.pool["revision"] += 1
+        self.c.fault = ""
+        with self.assertRaises(Blocked):
+            self.job().run("abort")
+        self.assertEqual(self.job().run(), "SUCCESS")
+        self.assertEqual(len(self.c.sent), 3)
+
+    def test_rollback_partial_dispatch(self):
+        self.c.fault = "digest"
+        with self.assertRaisesRegex(Blocked, "Timed out"):
+            self.job().run()
+        self.assertEqual(len(self.c.sent), 1)
+        self.assertEqual(self.c.pool["pause_state"], "paused")
+        self.assertTrue(self.c.machines["11"]["draining"])
+        self.c.fault = ""
+        self.assertEqual(self.job().run("rollback"), "ROLLED_BACK")
+        self.assertFalse([a for a, _ in self.c.events if a == "set-stable"])
+        self.assertEqual(len(self.c.sent), 2)
+
+    def test_rollback_switched(self):
+        self.assertEqual(self.job().run(defer_resume=True), "PAUSED")
+        self.assertEqual(self.job().run("rollback"), "ROLLED_BACK")
+        self.assertEqual([f["tag"] for a, f in self.c.events if a == "set-stable"], ["candidate", "previous"])
+        self.assertEqual(len(self.c.sent), 6)
+        self.assertTrue(all(m["digest"] == OLD["runner"]["binary_digest"] for m in self.c.machines.values()))
+
+    def test_only_abort_own_stop(self):
+        j = self.job()
+        j.pause()
+        j.freeze()
+        j.schedule("deploy", ["11"])
+        j.stop(j.state["batches"][0])
+        self.c.pool["release_id"] = "someone-else"
+        with self.assertRaises(Blocked):
+            self.job().run("abort")
+        self.c.pool["release_id"] = self.c.release_id
+        self.assertEqual(self.job().run("abort"), "ABORTED")
+        self.assertFalse(self.c.sent)
+        self.assertFalse(self.c.machines["11"]["draining"])
+        self.assertEqual(self.c.events[-1][1]["no_dispatch"], "true")
+
+    def test_deferred_resume_checks_frozen_roster(self):
+        self.assertEqual(self.job().run(defer_resume=True), "PAUSED")
+        node = self.c.nodes[0]
+        node["id"] = node["labels"]["boxlite-host"] = "553"
+        with self.assertRaisesRegex(Blocked, "changed"):
+            self.job().resume()
+        node["id"] = node["labels"]["boxlite-host"] = "100"
+        self.assertEqual(self.job().resume(), "SUCCESS")
+
+    def test_no_blind_resume_or_advance(self):
+        for fault, sent in (("full", 0), ("pausing", 0), ("foreign-stop", 0), ("old-process", 1),
+                            ("rev", 1), ("image", 3), ("resume", 3)):
+            with self.subTest(fault=fault):
+                self.path.unlink(missing_ok=True)
+                self.c = Platform()
+                self.c.fault = fault
+                with self.assertRaises(Blocked):
+                    self.job().run()
+                self.assertEqual(len(self.c.sent), sent)
+                if fault != "full":
+                    self.assertNotEqual(self.c.pool["pause_state"], "active")
+                if sent == 1:
+                    self.assertTrue(self.c.machines["11"]["draining"])
+
+    def test_replaced_disk_at_same_source_stops_release(self):
+        j = self.job()
+        j.pause()
+        j.freeze()
+        self.c.nodes[0]["disk_generation"] = 1
+        with self.assertRaisesRegex(Blocked, "Frozen inventory changed"):
+            self.job().run()
+        self.assertFalse(self.c.sent)
+
+    def test_expired_or_failed_renewal(self):
+        j = self.job()
+        j.pause()
+        self.c.pool["renewal_expired"] = True
+        with self.assertRaises(Blocked):
+            j.freeze()
+        self.c.pool["renewal_expired"] = False
+        self.c.sleep(610)
+        self.c.fault = "renew"
+        with self.assertRaisesRegex(Blocked, "Renewal failed"):
+            j.freeze()
+        self.assertFalse(self.c.sent)
+
+    def test_first_boot_plan_then_rollout_digest(self):
+        del self.c.nodes[0]["labels"]["boxlite-host"]
+        self.assertEqual(len(ready(self.c, 3, 0, clock=self.c)), 3)
+        with self.assertRaises(Blocked):
+            self.job().run()
+        self.c.machines["11"]["digest"] = NEW["runner"]["binary_digest"]
+        with self.assertRaises(Blocked):
+            ready(self.c, 1, 0, ids=["11"], clock=self.c)
+        self.assertEqual(len(ready(self.c, 1, 0, ids=["11"], digest=NEW["runner"]["binary_digest"], clock=self.c)), 1)
+
+    def test_changed_fence_or_process_between_stop_and_dispatch(self):
+        j = self.job()
+        j.pause()
+        j.freeze()
+        j.schedule("deploy", ["11"])
+        batch = j.state["batches"][0]
+        j.stop(batch)
+        self.c.machines["11"]["epoch"] += 1
+        with self.assertRaisesRegex(Blocked, "changed"):
+            self.job().run()
+        self.assertFalse(self.c.sent)
+
+    def test_ready_rejects_inconsistent_snapshot_or_ledger(self):
+        for kind, field, value in [
+            (1, "heartbeat_at_ms", "999999999"), (1, "snapshot_valid_until_ms", "5"),
+            (2, "applied_through", "2"), (2, "allocated_cpu_milli", "1"),
+            (1, "applied_control_rev", "0"), (1, "accepting_start", "0"),
+            (0, "binary_digest", ""), (0, "process_id", ""), (2, "host_epoch", "555"),
+        ]:
+            with self.subTest(field=field):
+                c = Platform()
+                reg = c.registry()
+                reg["11"][kind][field] = value
+                c.registry = lambda: reg
+                with self.assertRaises(Blocked):
+                    ready(c, 1, 0, ids=["11"], clock=c)
+
+    def test_existing_version_is_not_dispatched(self):
+        self.c.machines["11"]["digest"] = NEW["runner"]["binary_digest"]
+        self.assertEqual(self.job().run(), "SUCCESS")
+        self.assertEqual([ids for _, ids, _ in self.c.sent], [["100"], ["1"]])
+        self.assertEqual(self.c.sent[1][0] - self.c.sent[0][0], 300)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def scan(self, pages):
+        def get(path, pageToken="", **params):
+            if path.endswith("/disks"):
+                if "-z/" in path:
+                    return disk_page([vm(90, "z")])
+                return disk_page([item for page in pages.values() for item in page.get("items", [])])
+            if "/regions/" in path:
+                return dict(zones=[vm(1)["zone"], vm(2, "z")["zone"]])
+            if "-z/" in path:
+                return dict(items=[vm(90, "z")])
+            return pages[pageToken]
+        return discover(get, "p", REGION, "dev")
+
+    def test_all_zones_paginated_mixed_stages_pools_duplicate_page(self):
+        legacy, stage = vm(44), vm(45)
+        legacy["labels"]["boxlite-pool"] = "legacy"
+        stage["labels"]["boxlite-stage"] = "stage"
+        hosts = self.scan({"": dict(items=[vm(8), legacy, stage], nextPageToken="b"),
+                           "b": dict(items=[vm(8), vm(1)])})
+        self.assertEqual(list(hosts), ["1", "8", "90"])
+        self.assertEqual(hosts["90"]["zone"], "us-east5-z")
+
+    def test_incomplete_or_ambiguous_inventory(self):
+        duplicate, replacement = vm(5), vm(1)
+        duplicate["labels"]["boxlite-host"] = "1"
+        replacement["id"] = replacement["labels"]["boxlite-host"] = "2"
+        for second in [{}, dict(items=[], nextPageToken="b"), dict(warning=dict(code="UNREACHABLE")),
+                       dict(items=[duplicate]), dict(items=[replacement]), dict(items=[dict(vm(1), status="STOPPED")])]:
+            with self.subTest(page=second), self.assertRaises(Blocked):
+                self.scan({"": dict(items=[vm(1)], nextPageToken="b"), "b": second})
+
+    def test_exact_batch_rejects_any_other_selected_host(self):
+        live = self.scan({"": dict(items=[vm(3), vm(4)])})
+        group = [live["3"]]
+        self.assertEqual(exact_selection(live, group), [dict(labels=live["3"]["labels"])])
+        mutated = deepcopy(live)
+        mutated["4"]["labels"] = mutated["3"]["labels"]
+        with self.assertRaises(Blocked):
+            exact_selection(mutated, group)
+        with self.assertRaises(Blocked):
+            exact_selection(live, [live["3"], live["90"]])
+
+    def test_defaults_are_scoped_to_the_explicit_environment(self):
+        config = {"stages": {"stage": {"deploy": {"runnerRollout": {"zoneConcurrencyPercent": 50}}}}}
+        with self.assertRaises(Blocked):
+            rollout_options(config, "dev")
+        for stage in ({}, {"deploy": {}}, {"deploy": {"runnerRollout": {}}}):
+            config["stages"]["dev"] = stage
+            self.assertEqual(options(rollout_options(config, "dev")), {
+                "canaryInstances": 1, "canaryWaitSeconds": 300,
+                "zoneConcurrencyPercent": 10, "minWaitSeconds": 30})
+        self.assertEqual(options(rollout_options(config, "stage"))["zoneConcurrencyPercent"], 50)
+        config["stages"]["dev"]["deploy"]["runnerRollout"] = None
+        with self.assertRaises(Blocked):
+            options(rollout_options(config, "dev"))
+
+    def test_constant_width_per_zone_and_tail(self):
+        cfg = options({})
+        everyone = [dict(zone="a", id="900")]
+        self.assertEqual(list(batches(everyone, cfg)), [(["900"], 300)])
+        everyone.extend(dict(zone="z", id=str(i)) for i in range(667, 0, -1))
+        result = list(batches(everyone, cfg))
+        self.assertEqual(len(result), 12)
+        self.assertEqual([len(ids) for ids, _ in result[1:]], [66]*10 + [7])
+        self.assertTrue(all(seconds == 30 for _, seconds in result[1:]))
+        for percent in (10, 20, 50, 100):
+            groups = list(batches(everyone, options(dict(zoneConcurrencyPercent=percent))))
+            self.assertEqual(len(groups[1][0]), 667*percent//100)
+        for percent in (0, -1, True, 0.1, 101):
+            with self.assertRaises(Blocked):
+                options(dict(zoneConcurrencyPercent=percent))

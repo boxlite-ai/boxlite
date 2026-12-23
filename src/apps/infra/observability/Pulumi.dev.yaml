@@ -1,0 +1,6 @@
+config:
+  cp:environment: dev
+  cp:region: us-east5
+  cp:budgetUsd: 500
+  cp:storageGiB: 100
+  cp:retentionDays: 7

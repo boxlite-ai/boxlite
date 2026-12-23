@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Called by the OS Config agent under its root-only installation policy.
+set -euo pipefail
+umask 077
+[[ $# == 3 && $1 =~ ^gs://[a-z0-9.-]+/[a-zA-Z0-9_./-]+$ && $1 != *'..'* ]]
+[[ $2 =~ ^[0-9a-f]{64}$ && $3 =~ ^sha256:[0-9a-f]{64}$ ]]
+path=/opt/boxlite/bin/runner-next
+exec 9>/run/lock/boxlite-runner-next.lock
+flock -w 60 9
+work=$(mktemp -d /opt/boxlite/bin/.install.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+token=$(curl -fsS --max-time 10 -H "Metadata-Flavor: Google" \
+  http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+printf 'Authorization: Bearer %s\n' "$token" | curl -fsS --max-time 120 --header @- \
+  "https://storage.googleapis.com/${1#gs://}" -o "$work/package"
+echo "$2  $work/package" | sha256sum -c -
+tar -xOzf "$work/package" runner-next > "$work/runner-next"
+echo "${3#sha256:}  $work/runner-next" | sha256sum -c -
+chmod 755 "$work/runner-next"
+cp -p "$path" "$work/previous"
+mv -f "$work/previous" "$path.previous"
+mv -f "$work/runner-next" "$path"
+if systemctl restart runner-next.service; then
+  for ((i=0; i<30; i++)); do
+    if pid=$(systemctl show -p MainPID --value runner-next.service) \
+      && [[ $pid =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet runner-next.service \
+      && echo "${3#sha256:}  /proc/$pid/exe" | sha256sum -c -; then
+      exit 0
+    fi
+    sleep 1
+  done
+fi
+cp -p "$path.previous" "$work/restore"
+mv -f "$work/restore" "$path"
+systemctl restart runner-next.service
+exit 1

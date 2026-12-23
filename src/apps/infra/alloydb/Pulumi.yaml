@@ -1,0 +1,3 @@
+name: cp-alloydb
+runtime: python
+description: Isolated new-pool alloydb

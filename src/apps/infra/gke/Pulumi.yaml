@@ -1,0 +1,3 @@
+name: cp-gke
+runtime: python
+description: Isolated new-pool gke

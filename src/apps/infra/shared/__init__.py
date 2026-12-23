@@ -1,0 +1,108 @@
+"""Only same-environment providers and dependencies are admissible."""
+import json
+import os
+import re
+
+import pulumi
+import pulumi_gcp as gcp
+
+from infra.run import DEPENDENCIES, scope, validate
+
+cfg = pulumi.Config("cp")
+env = cfg.require("environment")
+region = cfg.require("region")
+module = pulumi.get_project().removeprefix("cp-")
+namespace = f"cp-{env}"
+project = os.environ["CP_GCP_PROJECT"]
+if pulumi.get_stack() != env or pulumi.get_project() != f"cp-{module}" or region != os.environ["CP_REGION"]:
+    raise ValueError("project and stack configuration disagree")
+scope(env, module)
+if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
+    raise ValueError("invalid GCP project")
+identity = f"{namespace}-{module}@{project}.iam.gserviceaccount.com"
+provider = gcp.Provider(module, project=project, region=region,
+                        impersonate_service_account=identity)
+options = pulumi.ResourceOptions(provider=provider)
+protected = pulumi.ResourceOptions(provider=provider, protect=True)
+
+
+def prerequisite(key):
+    if key not in DEPENDENCIES[module]:
+        raise ValueError("unexpected upstream Stack")
+    stack = pulumi.StackReference(scope(env, key))
+
+    def verify(data):
+        if validate(env, key, data)["region"] != region:
+            raise ValueError("region mismatch")
+        return data
+    return stack.outputs.apply(verify)
+
+
+def cluster_provider(cluster):
+    import pulumi_kubernetes as k8s
+
+    def config(values):
+        endpoint, cert = values
+        return json.dumps({
+            "apiVersion": "v1", "kind": "Config", "current-context": namespace,
+            "clusters": [{"name": namespace, "cluster": {
+                "server": f"https://{endpoint}", "certificate-authority-data": cert}}],
+            "contexts": [{"name": namespace, "context": {
+                "cluster": namespace, "user": namespace}}],
+            "users": [{"name": namespace, "user": {"exec": {
+                "apiVersion": "client.authentication.k8s.io/v1beta1",
+                "command": "gke-gcloud-auth-plugin",
+                "env": [{"name": "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
+                         "value": identity}]}}}],
+        })
+    return k8s.Provider("private-cluster", kubeconfig=pulumi.Output.all(
+        cluster["endpoint"], cluster["certificate"]).apply(config), enable_server_side_apply=True)
+
+
+def publish(**fields):
+    for key, value in dict(environment=env, project=project, region=region,
+                           module=module, **fields).items():
+        pulumi.export(key, value)
+
+
+def member(key, role, principal):
+    return gcp.projects.IAMMember(key, project=project, role=role, member=principal, opts=options)
+
+
+def workload_account(account):
+    return (f"principal://iam.googleapis.com/projects/{number}/locations/global/"
+            f"workloadIdentityPools/{project}.svc.id.goog/subject/ns/{namespace}/sa/{account}")
+
+
+def endpoint(provider, net, name, app, port, protocol, *, target=None, dependencies=()):
+    import pulumi_kubernetes as k8s
+
+    address = gcp.compute.Address(name, address_type="INTERNAL", region=region,
+                                  subnetwork=net["subnet_id"], opts=protected)
+    k8s.core.v1.Service(name, metadata={
+        "name": f"{app}-internal", "namespace": namespace,
+        "annotations": {"networking.gke.io/load-balancer-type": "Internal",
+                        "pulumi.com/skipAwait": "true"},
+    }, spec={
+        "type": "LoadBalancer", "loadBalancerIP": address.address,
+        "loadBalancerSourceRanges": [net["cidr"], net["pod_cidr"]],
+        "selector": {"app": app},
+        "ports": [{"name": name, "port": port, "targetPort": target or port}],
+    }, opts=pulumi.ResourceOptions(provider=provider, depends_on=list(dependencies)))
+    fqdn = f"{name}.{env}.internal"
+    gcp.dns.RecordSet(name, name=f"{fqdn}.", type="A", ttl=30,
+                      managed_zone=net["private_dns"], rrdatas=[address.address], opts=options)
+    return f"{protocol}://{fqdn}:{port}"
+
+
+# Each module owns a separate alert in this isolated project. These warn
+# operators. Runtime cost admission uses the pool budget in the scaler.
+number = gcp.organizations.get_project(project_id=project,
+                                      opts=pulumi.InvokeOptions(provider=provider)).number
+gcp.billing.Budget("budget", billing_account=os.environ["CP_BILLING_ACCOUNT"],
+                   display_name=f"{namespace}-{module}",
+                   amount={"specified_amount": {"currency_code": "USD",
+                                                "units": str(cfg.require_int("budgetUsd"))}},
+                   budget_filter={"projects": [f"projects/{number}"]},
+                   threshold_rules=[{"threshold_percent": n} for n in (0.5, 0.8, 1.0)],
+                   opts=options)

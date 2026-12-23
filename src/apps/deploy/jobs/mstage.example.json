@@ -1,0 +1,334 @@
+{
+  "stages": {
+    "dev": {
+      "deploy": {
+        "autoscaler": {
+          "pools": {
+            "next": {
+              "enabled": false,
+              "mode": "observe",
+              "minInstances": 4,
+              "maxInstances": 100,
+              "reserveRatio": 0.3,
+              "slices": [
+                "07"
+              ],
+              "hourlyBudgetMicros": 400000000,
+              "safety": {
+                "vm": 2,
+                "ip": 4
+              },
+              "regions": [
+                {
+                  "regionId": "us-east5",
+                  "policyVersion": 1,
+                  "allowCreate": false,
+                  "allowScaleOut": false,
+                  "minInstances": 4,
+                  "maxInstances": 100,
+                  "zones": [
+                    "us-east5-a",
+                    "us-east5-b"
+                  ],
+                  "machineTypes": [
+                    "n4-standard-64",
+                    "n4-standard-32"
+                  ],
+                  "storage": {
+                    "bootDisk": {
+                      "type": "hyperdisk-balanced",
+                      "sizeGiB": 100
+                    },
+                    "dataDisk": {
+                      "enabled": true,
+                      "type": "hyperdisk-balanced",
+                      "sizeGiB": 640,
+                      "iops": 3600,
+                      "throughputMiBps": 290
+                    }
+                  },
+                  "qualifications": [
+                    {
+                      "machine": "n4-standard-64",
+                      "zone": "us-east5-a",
+                      "templateVersion": "v1",
+                      "costMicros": 3320000,
+                      "capabilities": [
+                        "kvm",
+                        "nfs"
+                      ],
+                      "storage": {
+                        "bootDisk": {
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 100
+                        },
+                        "dataDisk": {
+                          "enabled": true,
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 640,
+                          "iops": 3600,
+                          "throughputMiBps": 290
+                        }
+                      },
+                      "evidence": "example-local-only"
+                    },
+                    {
+                      "machine": "n4-standard-32",
+                      "zone": "us-east5-b",
+                      "templateVersion": "v1",
+                      "costMicros": 1720000,
+                      "capabilities": [
+                        "kvm",
+                        "nfs"
+                      ],
+                      "storage": {
+                        "bootDisk": {
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 100
+                        },
+                        "dataDisk": {
+                          "enabled": true,
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 640,
+                          "iops": 3600,
+                          "throughputMiBps": 290
+                        }
+                      },
+                      "evidence": "example-local-only"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "runnerRollout": {
+          "canaryInstances": 1,
+          "canaryWaitSeconds": 300,
+          "zoneConcurrencyPercent": 10,
+          "minWaitSeconds": 30
+        }
+      }
+    },
+    "stage": {
+      "deploy": {
+        "autoscaler": {
+          "pools": {
+            "next": {
+              "enabled": false,
+              "mode": "observe",
+              "minInstances": 4,
+              "maxInstances": 100,
+              "reserveRatio": 0.3,
+              "slices": [
+                "07"
+              ],
+              "hourlyBudgetMicros": 400000000,
+              "safety": {
+                "vm": 2,
+                "ip": 4
+              },
+              "regions": [
+                {
+                  "regionId": "us-east5",
+                  "policyVersion": 1,
+                  "allowCreate": false,
+                  "allowScaleOut": false,
+                  "minInstances": 4,
+                  "maxInstances": 100,
+                  "zones": [
+                    "us-east5-a",
+                    "us-east5-b"
+                  ],
+                  "machineTypes": [
+                    "n4-standard-64",
+                    "n4-standard-32"
+                  ],
+                  "storage": {
+                    "bootDisk": {
+                      "type": "hyperdisk-balanced",
+                      "sizeGiB": 100
+                    },
+                    "dataDisk": {
+                      "enabled": true,
+                      "type": "hyperdisk-balanced",
+                      "sizeGiB": 640,
+                      "iops": 3600,
+                      "throughputMiBps": 290
+                    }
+                  },
+                  "qualifications": [
+                    {
+                      "machine": "n4-standard-64",
+                      "zone": "us-east5-a",
+                      "templateVersion": "v1",
+                      "costMicros": 3320000,
+                      "capabilities": [
+                        "kvm",
+                        "nfs"
+                      ],
+                      "storage": {
+                        "bootDisk": {
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 100
+                        },
+                        "dataDisk": {
+                          "enabled": true,
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 640,
+                          "iops": 3600,
+                          "throughputMiBps": 290
+                        }
+                      },
+                      "evidence": "example-local-only"
+                    },
+                    {
+                      "machine": "n4-standard-32",
+                      "zone": "us-east5-b",
+                      "templateVersion": "v1",
+                      "costMicros": 1720000,
+                      "capabilities": [
+                        "kvm",
+                        "nfs"
+                      ],
+                      "storage": {
+                        "bootDisk": {
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 100
+                        },
+                        "dataDisk": {
+                          "enabled": true,
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 640,
+                          "iops": 3600,
+                          "throughputMiBps": 290
+                        }
+                      },
+                      "evidence": "example-local-only"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "runnerRollout": {
+          "canaryInstances": 1,
+          "canaryWaitSeconds": 300,
+          "zoneConcurrencyPercent": 10,
+          "minWaitSeconds": 30
+        }
+      }
+    },
+    "prod": {
+      "deploy": {
+        "autoscaler": {
+          "pools": {
+            "next": {
+              "enabled": false,
+              "mode": "observe",
+              "minInstances": 4,
+              "maxInstances": 100,
+              "reserveRatio": 0.3,
+              "slices": [
+                "07"
+              ],
+              "hourlyBudgetMicros": 400000000,
+              "safety": {
+                "vm": 2,
+                "ip": 4
+              },
+              "regions": [
+                {
+                  "regionId": "us-east5",
+                  "policyVersion": 1,
+                  "allowCreate": false,
+                  "allowScaleOut": false,
+                  "minInstances": 4,
+                  "maxInstances": 100,
+                  "zones": [
+                    "us-east5-a",
+                    "us-east5-b"
+                  ],
+                  "machineTypes": [
+                    "n4-standard-64",
+                    "n4-standard-32"
+                  ],
+                  "storage": {
+                    "bootDisk": {
+                      "type": "hyperdisk-balanced",
+                      "sizeGiB": 100
+                    },
+                    "dataDisk": {
+                      "enabled": true,
+                      "type": "hyperdisk-balanced",
+                      "sizeGiB": 640,
+                      "iops": 3600,
+                      "throughputMiBps": 290
+                    }
+                  },
+                  "qualifications": [
+                    {
+                      "machine": "n4-standard-64",
+                      "zone": "us-east5-a",
+                      "templateVersion": "v1",
+                      "costMicros": 3320000,
+                      "capabilities": [
+                        "kvm",
+                        "nfs"
+                      ],
+                      "storage": {
+                        "bootDisk": {
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 100
+                        },
+                        "dataDisk": {
+                          "enabled": true,
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 640,
+                          "iops": 3600,
+                          "throughputMiBps": 290
+                        }
+                      },
+                      "evidence": "example-local-only"
+                    },
+                    {
+                      "machine": "n4-standard-32",
+                      "zone": "us-east5-b",
+                      "templateVersion": "v1",
+                      "costMicros": 1720000,
+                      "capabilities": [
+                        "kvm",
+                        "nfs"
+                      ],
+                      "storage": {
+                        "bootDisk": {
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 100
+                        },
+                        "dataDisk": {
+                          "enabled": true,
+                          "type": "hyperdisk-balanced",
+                          "sizeGiB": 640,
+                          "iops": 3600,
+                          "throughputMiBps": 290
+                        }
+                      },
+                      "evidence": "example-local-only"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "runnerRollout": {
+          "canaryInstances": 1,
+          "canaryWaitSeconds": 300,
+          "zoneConcurrencyPercent": 10,
+          "minWaitSeconds": 30
+        }
+      }
+    }
+  }
+}
