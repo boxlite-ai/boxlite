@@ -10,20 +10,47 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/google/uuid"
 )
 
+// MigrationBindings describes authorized attachments, never their credentials.
+type MigrationBindings struct {
+	Volumes       []dto.VolumeDTO `json:"volumes,omitempty"`
+	VolumeBackend string          `json:"volumeBackend,omitempty"`
+	SecretNames   []string        `json:"secretNames,omitempty"`
+	SecretServer  bool            `json:"secretServer,omitempty"`
+}
+
+type MigrationSource struct {
+	PinnedImage   string `json:"pinnedImage"`
+	NativeID      string `json:"sourceNativeId,omitempty"`
+	AgentMounts   string `json:"agentMounts"`
+	RequiresImage bool   `json:"requiresImage,omitempty"`
+}
+
+var ErrDrainChanged = errors.New("migration preflight changed before stop")
+
+type DrainStop struct {
+	Source    MigrationSource    `json:"source"`
+	Bindings  *MigrationBindings `json:"bindings,omitempty"`
+	ExpiresAt int64              `json:"expiresAt,omitempty"`
+}
+
 // RestoreRequest is immutable across job attempts. The control plane gives a
 // new logical operation a higher target sequence, not merely a new job ID.
 type RestoreRequest struct {
-	OperationID string            `json:"operationId"`
-	Sequence    int64             `json:"targetSequence"`
-	Target      string            `json:"targetBoxId"`
-	Mode        string            `json:"mode"`
-	Kind        string            `json:"kind,omitempty"`
-	Archive     Artifact          `json:"archive"`
-	PlatformEnv map[string]string `json:"platformEnv"`
+	OperationID string             `json:"operationId"`
+	Sequence    int64              `json:"targetSequence"`
+	Target      string             `json:"targetBoxId"`
+	Mode        string             `json:"mode"`
+	Kind        string             `json:"kind,omitempty"`
+	Archive     Artifact           `json:"archive"`
+	PlatformEnv map[string]string  `json:"platformEnv"`
+	Bindings    *MigrationBindings `json:"bindings,omitempty"`
+	// Handed to native import separately before the request is journaled.
+	Secrets []dto.SecretDTO `json:"-"`
 }
 
 func (r RestoreRequest) CandidateName() string { return "checkpoint-" + r.OperationID }
@@ -48,6 +75,10 @@ func (r RestoreRequest) validate() error {
 	}
 	if r.Mode != "create" && r.Mode != "recover" {
 		return fmt.Errorf("checkpoint operation must create or recover a target")
+	}
+	if r.Bindings != nil && (r.Archive.SourceNativeID == "" || r.Target != r.Archive.SourceBoxID ||
+		r.OperationID != r.Archive.CheckpointID || r.Mode != "create" || r.Archive.NormalizedKind() != KindDisk) {
+		return fmt.Errorf("external bindings require a same-box disk migration")
 	}
 	if err := validateReference(r.Archive.Reference); err != nil {
 		return err

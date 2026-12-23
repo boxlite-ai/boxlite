@@ -322,7 +322,13 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 	}
 	// Only migration exports retain the captured native ID.
 	if artifact.SourceNativeID != "" {
-		if err := c.rebindMigrationAgents(options); err != nil {
+		if raw, ok := options["secrets"]; ok {
+			var secrets []json.RawMessage
+			if json.Unmarshal(raw, &secrets) != nil || len(secrets) != 0 {
+				return nil, fmt.Errorf("migration archive contains secret bindings")
+			}
+		}
+		if err := c.rebindMigrationAgents(options, artifact.RequiresAgents); err != nil {
 			return nil, err
 		}
 	}
@@ -352,16 +358,18 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 }
 
 type migrationBind struct {
-	Host     string `json:"host_path"`
-	Guest    string `json:"guest_path"`
-	ReadOnly bool   `json:"read_only"`
-	Cloud    *bool  `json:"cloud_volume"`
+	Host     string  `json:"host_path"`
+	Guest    string  `json:"guest_path"`
+	ReadOnly bool    `json:"read_only"`
+	Cloud    *bool   `json:"cloud_volume"`
+	Managed  *string `json:"managed_volume,omitempty"`
+	SubPath  *string `json:"sub_path,omitempty"`
 }
 
 // Compare archive paths literally. Never resolve them on the destination.
 func migrationAgentBinds(root string, binds []migrationBind) bool {
 	for _, v := range binds {
-		if !v.ReadOnly || (v.Cloud != nil && *v.Cloud) {
+		if !v.ReadOnly || (v.Cloud != nil && *v.Cloud) || v.Managed != nil || v.SubPath != nil {
 			return false
 		}
 	}
@@ -390,7 +398,7 @@ func hasMountDigest(path, prefix string) bool {
 	return ok && len(hash) == 64 && strings.Trim(hash, "0123456789abcdef") == ""
 }
 
-func (c *Client) migrationBinds(options map[string]json.RawMessage) ([]migrationBind, error) {
+func decodeMigrationBinds(options map[string]json.RawMessage) ([]migrationBind, error) {
 	if raw, ok := options["mounts"]; ok {
 		var mounts []json.RawMessage
 		if err := json.Unmarshal(raw, &mounts); err != nil || mounts == nil || len(mounts) != 0 {
@@ -407,6 +415,10 @@ func (c *Client) migrationBinds(options map[string]json.RawMessage) ([]migration
 	if err := decoder.Decode(&volumes); err != nil || volumes == nil {
 		return nil, checkpoint.ErrMigrationMounts
 	}
+	return volumes, nil
+}
+
+func (c *Client) agentBinds(volumes []migrationBind) ([]migrationBind, error) {
 	if len(volumes) == 0 {
 		return nil, nil
 	}
@@ -438,9 +450,13 @@ func (c *Client) prepareMigrationAgents() (agentMounts, error) {
 	return plan, nil
 }
 
-func (c *Client) rebindMigrationAgents(options map[string]json.RawMessage) error {
-	binds, err := c.migrationBinds(options)
-	if err != nil || len(binds) == 0 {
+func (c *Client) rebindMigrationAgents(options map[string]json.RawMessage, required bool) error {
+	binds, err := decodeMigrationBinds(options)
+	if err != nil {
+		return err
+	}
+	binds, err = c.agentBinds(binds)
+	if err != nil || (len(binds) == 0 && !required) {
 		return err
 	}
 	plan, err := c.prepareMigrationAgents()
