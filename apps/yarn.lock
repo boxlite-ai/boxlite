@@ -17346,6 +17346,7 @@ __metadata:
     jwks-rsa: "npm:^3.1.0"
     kafkajs: "npm:^2.2.4"
     libpg-query: "npm:17.7.3"
+    lighthouse: "npm:13.8.0"
     lint-staged: "npm:^15.5.0"
     lucide-react: "npm:0.561.0"
     markdownlint-cli2: "npm:^0.17.2"
@@ -17378,6 +17379,7 @@ __metadata:
     prettier: "npm:^3.5.0"
     prettier-plugin-astro: "npm:^0.14.1"
     prism-react-renderer: "npm:^2.4.1"
+    puppeteer-core: "npm:26.1.0"
     raw-body: "npm:^3.0.0"
     react: "npm:^19.1.0"
     react-day-picker: "npm:^9.7.0"
@@ -33670,7 +33672,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"puppeteer-core@npm:^26.1.0":
+"puppeteer-core@npm:26.1.0, puppeteer-core@npm:^26.1.0":
   version: 26.1.0
   resolution: "puppeteer-core@npm:26.1.0"
   dependencies:

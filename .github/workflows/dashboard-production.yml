@@ -1,0 +1,48 @@
+name: Dashboard production
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 3 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  lighthouse:
+    name: Console sign-in (${{ matrix.device }})
+    if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [mobile, desktop]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - name: Install dashboard tools
+        working-directory: apps
+        run: yarn install --immutable --mode=skip-build
+      - name: Measure the deployed Console
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: make test:apps:dashboard:production
+      - name: Keep completed reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-production-${{ matrix.device }}
+          path: target/dashboard-production/${{ matrix.device }}/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Flag incomplete production checks
+        if: failure()
+        run: echo "::warning::Dashboard ${{ matrix.device }} checks did not finish. Inspect the log and any completed reports."

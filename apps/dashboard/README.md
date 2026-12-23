@@ -78,7 +78,10 @@ Compare the [missing focus ring](review-assets/inspector-focus/before.png) with 
 ## Dashboard quality checks
 
 Install Chromium once with `cd apps && yarn playwright-core install --no-shell chromium`.
-Run `make test:apps:dashboard:quality` from the repository root. Keep loopback port 4173 free.
+Run `make build:apps:dashboard` from the repository root to reproduce the CI production build.
+Check that `apps/dist/apps/dashboard/index.html` is nonempty and `mockServiceWorker.js` is absent from that directory.
+
+Run `make test:apps:dashboard:quality` for the local browser checks. Keep loopback port 4173 free.
 
 Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
 The production build uses a separate directory and excludes the mock worker.
@@ -121,6 +124,26 @@ Lighthouse launches Chrome with `--disable-dev-shm-usage` to use temporary files
 Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
 
 These lab checks use a returning mock user. They cannot establish live authentication, API latency or complete accessibility.
+
+## Production dashboard checks
+
+With Google Chrome installed, run the [live checks](../../.github/workflows/README.md#production-dashboard-checks) from the repository root.
+
+```sh
+make test:apps:dashboard:production
+make test:apps:dashboard:production DEVICE=mobile
+```
+
+The first command checks both mobile and desktop. The second isolates mobile. Each device replaces its directory under `target/dashboard-production/`.
+
+An anonymous browser opens `/dashboard/boxes` and follows the **Continue to BoxLite** prompt when present.
+It checks for an authorization request to `auth.boxlite.ai` and closes without entering credentials or saving the login journey.
+
+Three fresh Chrome sessions then set the signed-out tab state before loading `https://app.boxlite.ai/`.
+Each run must render the sign-in card at that address and provide every metric for the requested device.
+
+Inspect the HTML and JSON reports for individual runs and `summary.json` for the medians and budget warnings.
+These checks cover public entry only. They cannot verify authenticated access to Boxes.
 
 ## Create Box sizing
 

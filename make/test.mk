@@ -856,7 +856,7 @@ test\:apps\:api: _ensure-apps-deps
 test\:apps\:dashboard: _ensure-apps-deps
 	@cd apps && yarn nx run dashboard:test --run $(if $(FILTER),--testNamePattern '$(FILTER)',)
 
-PHONY_TARGETS += test\:apps\:dashboard\:auth0 test\:apps\:dashboard\:quality
+PHONY_TARGETS += test\:apps\:dashboard\:auth0 test\:apps\:dashboard\:quality test\:apps\:dashboard\:production
 test\:apps\:dashboard\:auth0: _ensure-apps-deps
 	@cd apps && node --import tsx --test dashboard/scripts/tests/auth0.test.mjs infra/auth0/tests/hosted-login.spec.ts
 
@@ -867,6 +867,9 @@ test\:apps\:dashboard\:quality:
 	@cd apps/dashboard && VITE_ENABLE_MOCKING=true VITE_BASE_API_URL=/api VITE_API_URL=/api \
 		yarn vite build --mode quality --outDir ../dist/dashboard-quality --emptyOutDir
 	@cd apps && node dashboard/scripts/quality.mjs
+
+test\:apps\:dashboard\:production: _ensure-apps-deps
+	@cd apps && node dashboard/scripts/production.mjs
 
 test\:apps\:ci-listener: _ensure-apps-deps
 	@cd apps && yarn nx run ci-listener:test --runInBand $(if $(FILTER),--testNamePattern '$(FILTER)',)

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import test from 'node:test'
-import { budgets, fleetUrl, verifyReports } from '../lighthouse.mjs'
+import { budgets, fleetUrl, liveSummary, readMetrics, verifyReports } from '../lighthouse.mjs'
 
 // Exercise the same assertion engine used by the pinned CLI.
 const require = createRequire(import.meta.url)
@@ -25,6 +25,33 @@ function reports() {
     },
   }))
 }
+
+test('live metrics require the exact signed-out page and device, without the mock fleet marker', () => {
+  const url = 'https://app.boxlite.ai/'
+  const [report] = reports()
+  delete report.audits['user-timings']
+  assert.throws(() => readMetrics(report, 'mobile', url))
+  report.requestedUrl = report.finalUrl = report.finalDisplayedUrl = url
+  assert.throws(() => readMetrics(report, 'desktop', url))
+  const sample = readMetrics(report, 'mobile', url)
+  assert.throws(() => liveSummary([sample, sample]))
+  assert.throws(() => liveSummary([sample, sample, {}]))
+  report.finalDisplayedUrl = 'https://auth.boxlite.ai/'
+  assert.throws(() => readMetrics(report, 'mobile', url))
+})
+
+test('production reports warn only for failing three-run medians', () => {
+  const [report] = reports()
+  const boundary = readMetrics(report, 'mobile', fleetUrl)
+  report.audits['total-byte-weight'].numericValue++
+  report.categories.accessibility.score = 0.99
+  const outside = readMetrics(report, 'mobile', fleetUrl)
+  assert.deepEqual(liveSummary([boundary, outside, boundary]), { medians: boundary, warnings: [] })
+  assert.deepEqual(liveSummary([outside, boundary, outside]), {
+    medians: outside,
+    warnings: ['categories:accessibility', 'total-byte-weight'],
+  })
+})
 
 test('all five navigations must measure the requested populated device', () => {
   const batch = reports()

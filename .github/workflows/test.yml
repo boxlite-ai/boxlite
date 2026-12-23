@@ -57,6 +57,7 @@ on:
       - 'assets/logo/**'
       - '.github/assets/boxlite-banner-*.png'
       - 'apps/libs/api-client/**'
+      - 'apps/libs/analytics-api-client/**'
       - 'apps/runner/**'
       - 'apps/go.work'
       - 'apps/go.work.sum'
@@ -68,6 +69,8 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/test.yml'
       - '.github/workflows/auth0-branding.yml'
+      - '.github/workflows/dashboard-production.yml'
+      - '.github/workflows/mdeploy-all.yml'
       - '.github/workflows/lint.yml'
       - '.pre-commit-config.yaml'
       - '.github/workflows/config.yml'
@@ -325,6 +328,8 @@ jobs:
               - '.github/workflows/test.yml'
             dashboard:
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
+              - '.github/workflows/dashboard-production.yml'
+              - 'make/test.mk'
               - 'apps/dashboard/**/!(*.md)'
               - 'apps/infra/auth0/*.ts'
               - 'apps/infra/auth0/tests/hosted-login*.ts'
@@ -338,6 +343,7 @@ jobs:
               - 'src/cli/web/logo.svg'
               - 'apps/shared/**/!(*.md)'
               - 'apps/libs/api-client/**/!(*.md)'
+              - 'apps/libs/analytics-api-client/**/!(*.md)'
               - 'apps/package.json'
               - 'apps/yarn.lock'
               - 'apps/nx.json'
@@ -1354,6 +1360,13 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
+      - name: Check the production dashboard bundle
+        working-directory: .
+        timeout-minutes: 10
+        run: |
+          make build:apps:dashboard
+          test -s apps/dist/apps/dashboard/index.html
+          test ! -e apps/dist/apps/dashboard/mockServiceWorker.js
       - name: Install Chromium for the dashboard
         run: yarn playwright-core install --with-deps --no-shell chromium
       - name: Check the rendered dashboard and Lighthouse budgets
