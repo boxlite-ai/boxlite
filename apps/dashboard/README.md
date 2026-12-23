@@ -84,8 +84,8 @@ Compare the [missing focus ring](review-assets/inspector-focus/before.png) with 
 With Google Chrome installed, run the [live checks](../../.github/workflows/README.md#production-dashboard-checks) from the repository root.
 
 ```sh
-make test:apps:dashboard:production
-make test:apps:dashboard:production DEVICE=mobile
+make test:apps:dashboard:live
+make test:apps:dashboard:live DEVICE=mobile
 ```
 
 The first command checks both mobile and desktop. The second isolates mobile. Each device replaces its directory under `target/dashboard-production/`.
@@ -107,10 +107,7 @@ The `landmark-one-main` warning points to the [page-not-found screen](src/pages/
 ## Dashboard quality checks
 
 Install Chromium once with `cd apps && yarn playwright-core install --no-shell chromium`.
-Run `make build:apps:dashboard` from the repository root to reproduce the CI production build.
-Check that `apps/dist/apps/dashboard/index.html` is nonempty and `mockServiceWorker.js` is absent from that directory.
-
-Run `make test:apps:dashboard:quality` for the local browser checks. Keep loopback port 4173 free.
+Run `make test:apps:dashboard:quality` from the repository root. Keep loopback port 4173 free.
 
 Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
 The production build uses a separate directory and excludes the mock worker.

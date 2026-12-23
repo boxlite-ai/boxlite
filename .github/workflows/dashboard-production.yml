@@ -34,7 +34,7 @@ jobs:
       - name: Measure the deployed Console
         env:
           DEVICE: ${{ matrix.device }}
-        run: make test:apps:dashboard:production
+        run: make test:apps:dashboard:live
       - name: Keep completed reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

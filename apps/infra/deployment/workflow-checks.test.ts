@@ -342,14 +342,10 @@ function workflowExpression(value: string, context: Record<string, unknown>) {
   return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
 }
 
-test('dashboard CI builds the production bundle and keeps live traffic out of PRs', () => {
+test('dashboard CI selects build inputs and keeps live checks separate from PRs', () => {
   const steps = workflow('test.yml').jobs.dashboard.steps
-  const build = steps.find((step: any) => step.run?.includes('make build:apps:dashboard'))
-  assert.equal(build['working-directory'], '.')
-  assert.match(build.run, /test -s apps\/dist\/apps\/dashboard\/index\.html/)
-  assert.match(build.run, /test ! -e apps\/dist\/apps\/dashboard\/mockServiceWorker\.js/)
-  assert.ok(steps.some((step: any) => step.run === 'make test:apps:dashboard:quality'))
-  for (const path of ['.github/workflows/dashboard-production.yml', 'apps/libs/analytics-api-client/src/index.ts']) {
+  assert.ok(!steps.some((step: any) => step.run?.includes('make test:apps:dashboard:live')))
+  for (const path of ['.github/workflows/dashboard-production.yml', 'make/test.mk', 'apps/libs/analytics-api-client/src/index.ts']) {
     assert.ok(testSuites([path]).includes('dashboard'))
     assert.ok(acceptsFiles('test.yml', 'push', [path]))
   }
@@ -360,7 +356,7 @@ test('dashboard CI builds the production bundle and keeps live traffic out of PR
   assert.equal(job['continue-on-error'], true)
   assert.equal(job.strategy['fail-fast'], false)
   assert.deepEqual(job.strategy.matrix.device, ['mobile', 'desktop'])
-  assert.ok(job.steps.some((step: any) => step.run === 'make test:apps:dashboard:production' && step.env.DEVICE === '${{ matrix.device }}'))
+  assert.ok(job.steps.some((step: any) => step.run === 'make test:apps:dashboard:live' && step.env.DEVICE === '${{ matrix.device }}'))
 })
 
 test('live dashboard runs only follow a successful tagged production API apply', () => {

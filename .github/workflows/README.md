@@ -372,14 +372,12 @@ require a separate `codecov/patch` status for every entry.
 
 ### Dashboard browser checks
 
-After coverage, `Dashboard Tests` runs `make build:apps:dashboard` and checks that the production bundle contains a nonempty entry page and excludes `mockServiceWorker.js`.
-The browser phase uses a separate optimized build with the mock worker enabled.
-The quality step blocks `Test (conclusion)` on failure or after a 15-minute timeout.
+When selected, `Dashboard Tests` runs the browser phase on the same worker after coverage.
+The quality step has a 15-minute timeout. A failure blocks `Test (conclusion)`.
 
 ```text
 Dashboard Tests
   |-- Unit tests --> Codecov
-  |-- Production build --> entry page present, mock worker absent
   +-- Optimized preview on loopback --> mock worker --> fixture data
         |-- Playwright + axe --> screenshots and violations
         +-- Lighthouse CI    --> desktop and mobile reports

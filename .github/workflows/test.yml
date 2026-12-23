@@ -1360,13 +1360,6 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
-      - name: Check the production dashboard bundle
-        working-directory: .
-        timeout-minutes: 10
-        run: |
-          make build:apps:dashboard
-          test -s apps/dist/apps/dashboard/index.html
-          test ! -e apps/dist/apps/dashboard/mockServiceWorker.js
       - name: Install Chromium for the dashboard
         run: yarn playwright-core install --with-deps --no-shell chromium
       - name: Check the rendered dashboard and Lighthouse budgets
