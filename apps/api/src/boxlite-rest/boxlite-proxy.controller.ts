@@ -962,7 +962,9 @@ export class BoxliteProxyController {
     }
     if (!request || res.destroyed || res.writableEnded) return
     if (opts?.agent) {
-      this.agentIndex?.observe(request, res, request[RUNNER_ROUTE].boxId)
+      if (process.env.AGENTS_CONSOLE_ENABLED === 'true') {
+        this.agentIndex?.observe(request, res, request[RUNNER_ROUTE].boxId)
+      }
       this.agentProxy ??= createAgentProxy()
       return this.agentProxy(request, res, next, request[RUNNER_ROUTE])
     }
