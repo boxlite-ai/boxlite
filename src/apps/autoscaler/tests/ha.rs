@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use std::{env, time::Duration};
 use uuid::Uuid;
 
+#[path = "ha/replicas.rs"]
+mod replicas;
+
 const TAG: &str = "v1.0.0";
 const SHA: &str = include_str!("fixtures/release-candidate.sha256");
 
@@ -50,6 +53,9 @@ async fn lease_and_lost_receipt() -> Result<()> {
         return Err("expected temporary HA database".into());
     }
     let db = Database::connect(&url, &Default::default()).await?;
+    if let Ok(pod) = env::var("CP_HA_REPLICA") {
+        return replicas::worker(&db, Uuid::parse_str(&pod)?).await;
+    }
     sqlx::raw_sql(include_str!("../../migrations/0001_control_plane.sql"))
         .execute(db.pool())
         .await?;
@@ -288,6 +294,7 @@ async fn lease_and_lost_receipt() -> Result<()> {
     assert!(shutdown.drain(Duration::from_secs(1)).await.is_ok());
     monitor.abort();
     api.abort();
+    replicas::failover(&db).await?;
     db.close().await?;
     assert!(store.create(&next, &snap, &spec).await.is_err());
     Ok(())
