@@ -1476,6 +1476,16 @@ terminal job status; a rejected callback leaves it for replay. Cleanup removes
 the large archive while retaining a small record that prevents a late export
 job from capturing the changed source again.
 
+#### Native migration export
+
+`RunnerMigrationSource` reports local mount declarations and secret names.
+It returns a pin when the local cache verifies the recorded image configuration.
+For a tag alone, it checks the first registry candidate without making a network request.
+
+`RunnerExport` flattens the system disk and omits host bindings and Box
+secrets before writing the manifest. Verified image defaults travel with
+their pin in the archive. An ordinary SDK export retains its own options.
+
 Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
 Box's recorded image digest and effective export mounts. The Runner checks the
 same mount fields as the importer. Host paths stay local.

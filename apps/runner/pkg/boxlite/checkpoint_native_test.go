@@ -1252,7 +1252,7 @@ func TestMigrationAgentBinding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			options, err := bx.Mount().RunnerExportMounts(ctx)
+			options, err := bx.RunnerMigrationSource(ctx)
 			bx.Close()
 			if err != nil {
 				t.Fatal(err)
@@ -1315,6 +1315,61 @@ func TestMigrationDirectAgentSource(t *testing.T) {
 	if err := recovery.verifyMigrationCandidate(ctx, bx); err == nil {
 		t.Fatal("replay treated an unreadable mount list as empty")
 	}
+}
+
+func TestMigrationNativeDiskExport(t *testing.T) {
+	ctx := t.Context()
+	a := migrationRunner(t)
+	id := uuid.NewString()
+	secret := dto.SecretDTO{Name: "key", Value: uuid.NewString(), Hosts: []string{"example.test"},
+		Headers: map[string]string{"Authorization": "Bearer {value}"}, Placeholder: "guest-placeholder"}
+	host := t.TempDir()
+	source := checkpointSourceFixture(t, "example.invalid/app:1", map[string]any{
+		"host_path": host, "guest_path": "/mnt/data", "read_only": true,
+	})
+	path, err := prepareImportArchive(source.Path, func(raw []byte) ([]byte, error) {
+		var manifest map[string]any
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			return nil, err
+		}
+		manifest["box_options"].(map[string]any)["secrets"] = []dto.SecretDTO{secret}
+		return json.Marshal(manifest)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bx, err := a.runtime.Import(ctx, path, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	exported, err := bx.RunnerExport(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := migrationManifest(t, exported)
+	if bytes.Contains(manifest, []byte(secret.Value)) || bytes.Contains(manifest, []byte(host)) {
+		t.Fatal("native migration export copied secret material or a host path")
+	}
+}
+
+func migrationManifest(t *testing.T, path string) []byte {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	input, closeReader, err := checkpointArchiveReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeReader()
+	_, data, err := readCheckpointManifest(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func TestDrainPreflightSourceMounts(t *testing.T) {

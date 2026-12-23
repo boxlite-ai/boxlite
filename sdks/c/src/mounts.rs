@@ -70,7 +70,8 @@ unsafe fn schedule(
     if let Err(error) = crate::util::ensure_runtime_live(&handle.liveness, "access mounts") {
         return refuse(error);
     }
-    let mount = handle.handle.mount();
+    let lite = handle.handle.clone();
+    let mount = lite.mount();
     let queue = Arc::clone(&handle.queue);
     let runtime = Arc::clone(&handle.tokio_rt);
     let user_data = user_data as usize;
@@ -81,7 +82,7 @@ unsafe fn schedule(
             MountOp::Add(request) => mount.add(request).await.and_then(json),
             MountOp::Remove(target) => mount.remove(target).await.and_then(json),
             MountOp::List => mount.list().await.and_then(json),
-            MountOp::Export => mount.runner_export_mounts().await.and_then(json),
+            MountOp::Export => lite.runner_migration_source().await.and_then(json),
             MountOp::Get(target) => mount.get(target).await.and_then(json),
         };
         push_event(
@@ -203,14 +204,14 @@ pub unsafe extern "C" fn boxlite_box_mount_list(
     unsafe { schedule(handle, Ok(MountOp::List), cb, user_data, out_error) }
 }
 
-/// Read local export mount declarations for Runner migration admission.
+/// Read declarations and cached restart settings for Runner migration admission.
 ///
 /// # Safety
 ///
 /// The handle must be live. The callback and its data must stay valid through
 /// dispatch under the same borrowing rules as `boxlite_box_mount_list`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_internal_runner_export_mounts(
+pub unsafe extern "C" fn boxlite_internal_runner_migration_source(
     handle: *mut CBoxHandle,
     cb: CBoxMountCb,
     user_data: *mut c_void,

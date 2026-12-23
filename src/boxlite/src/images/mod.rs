@@ -32,6 +32,21 @@ pub(crate) mod test_support {
 
 use oci_client::Reference;
 
+/// `image_ref` pinned to `digest`: its registry and repository, any tag or
+/// digest it carried replaced. Kept as written rather than normalised, so an
+/// unqualified ref still resolves through the configured search registries.
+pub(crate) fn pinned_ref(image_ref: &str, digest: &str) -> String {
+    let name = image_ref
+        .split_once('@')
+        .map_or(image_ref, |(name, _)| name);
+    // A colon after the last slash is a tag; one before it is a registry port.
+    let name = match name.rsplit_once(':') {
+        Some((repository, tag)) if !tag.contains('/') => repository,
+        _ => name,
+    };
+    format!("{name}@{digest}")
+}
+
 // ============================================================================
 // Registry Resolution (Reference Iterator)
 // ============================================================================
