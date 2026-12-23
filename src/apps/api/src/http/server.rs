@@ -27,7 +27,21 @@ impl HttpServer {
         limits: Limits,
         backend: B,
     ) -> io::Result<Self> {
-        Self::bind_with_audit(addr, limits, backend, io::stdout()).await
+        let endpoint = std::env::var("CP_OTLP_URL")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "CP_OTLP_URL is required"))?;
+        Self::bind_with_otlp(addr, limits, backend, &endpoint).await
+    }
+
+    pub async fn bind_with_otlp<B: Backend>(
+        addr: SocketAddr,
+        limits: Limits,
+        backend: B,
+        endpoint: &str,
+    ) -> io::Result<Self> {
+        Self::bind_inner(addr, limits, backend, || {
+            crate::audit::Audit::otlp(endpoint)
+        })
+        .await
     }
 
     /// Use a dedicated output for isolated tests and benchmarks.
@@ -36,6 +50,15 @@ impl HttpServer {
         limits: Limits,
         backend: B,
         output: impl io::Write + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::bind_inner(addr, limits, backend, || crate::audit::Audit::start(output)).await
+    }
+
+    async fn bind_inner<B: Backend>(
+        addr: SocketAddr,
+        limits: Limits,
+        backend: B,
+        start: impl FnOnce() -> io::Result<(crate::audit::Audit, tokio::sync::oneshot::Receiver<()>)>,
     ) -> io::Result<Self> {
         if limits.connections == 0
             || !(1..=Semaphore::MAX_PERMITS).contains(&limits.requests)
@@ -48,7 +71,7 @@ impl HttpServer {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let stop = CancellationToken::new();
-        let (audit, drained) = crate::audit::Audit::start(output)?;
+        let (audit, drained) = start()?;
         let audit_stats = audit.stats.clone();
         let state = State {
             audit,

@@ -1,22 +1,41 @@
 # API request audit
 
-The HTTP server sends one JSON line per completed request to stdout, excluding
-health probes. The GKE node logging agent collects stdout for Cloud Logging.
-Operational telemetry uses OTLP separately. Do not export raw audit records to ClickHouse.
+`HttpServer::bind` requires `CP_OTLP_URL`. Pass the telemetry endpoint explicitly
+to `HttpServer::bind_with_otlp` when the service already has it. Use an internal
+Collector that exports only to authorized destinations. The control plane's
+[ClickHouse example](../crates/common/examples/clickhouse.yaml) uses one OTLP
+logs pipeline and one table for operations and audit. Both have the same access
+and retention policy. Review these before deployment and never route this stream
+to a tenant log exporter.
 
-The request ID is the audit event ID. Keyed creates retain their operation ID
-across retries. Each request gets its own event ID. The record includes HTTP status,
-action, timestamp and available organization, operation and Box identifiers.
-It excludes tokens, headers, command arguments, request bodies and response bodies.
+For each completed HTTP request except health probes the API queues one record,
+independent of trace sampling. Find it using the response's `x-request-id`.
 
-An accepted HTTP request does not establish a final execution outcome. Timeouts
-and server errors are recorded as unknown. Verified execution follow-ups must be
-recorded separately under the same operation ID when reconciliation is integrated.
+```sql
+SELECT Timestamp, LogAttributes
+FROM otel.otel_logs
+WHERE ScopeName = 'cp.audit' AND Body = 'cp.audit.request'
+  AND LogAttributes['event_id'] = {request_id:String}
+```
 
-The request path never waits on the logging agent. The writer buffers up to 1,024
-lines and counts queue drops and write failures in `HttpServer::audit_stats`.
-Shutdown drains the writer within the server drain deadline. Abrupt termination
-can lose buffered events. A successful local write cannot confirm cloud delivery.
+Keyed creates retain their operation ID across requests. Each request has its
+own event ID. The allowlist contains the action, outcome, HTTP status, timestamp
+and available organization, operation and Box identifiers. Tokens, headers,
+command arguments and raw request and response bodies are excluded.
 
-Run `make cp-test CRATE=cp-api` for HTTP correlation, overload, timeouts and writer
-failure. The tests use a local writer and do not require cloud credentials.
+An accepted request does not establish a final execution outcome. Timeouts and
+server errors are recorded as unknown. Verified execution follow-ups still need
+reconciliation under the same operation ID.
+
+Each API instance buffers up to 8,192 requests in memory. Its worker batches up
+to 256 records with up to 5 ms of coalescing. Transport errors and HTTP 429,
+502, 503 and 504 can cause up to two retries with identical IDs and timestamps.
+A partial rejection flags the whole batch as unconfirmed without retry.
+`HttpServer::audit_stats` counts queue drops and unconfirmed records. Shutdown
+waits within the server drain deadline. Crashes and backpressure can lose events,
+and retries can duplicate them. Collector acceptance does not confirm database
+persistence. Use event IDs when reconciling.
+
+Run `make cp-test CRATE=cp-api` for request correlation, timeouts, retry and
+failure handling. `make cp-local-check` verifies the SDK request in ClickHouse.
+The injected writer in `bind_with_audit` is for isolated tests and benchmarks.

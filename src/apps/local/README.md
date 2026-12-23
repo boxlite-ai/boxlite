@@ -52,7 +52,7 @@ Use `make cp-local-up CP_GROUP=clickhouse`, then
 `make cp-integration CP_GROUP=clickhouse` and `make cp-local-down`.
 The project starts ClickHouse and a second Collector with a database exporter.
 Tests query logs, spans and gauges using a temporary local user. The API group
-also checks the original SDK trace through that database and captures API audit JSON locally.
-Commerce and GCS use loopback
-protocol servers. The full suite repeats admission, alignment, entitlement
+also checks the original SDK trace through that database and looks up the API
+request audit by event ID in the same ClickHouse logs table. Commerce and GCS
+use loopback protocol servers. The full suite repeats admission, alignment, entitlement
 cache and creation checks against the separate Redis Cluster through Envoy.

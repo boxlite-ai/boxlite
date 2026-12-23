@@ -39,7 +39,7 @@ const LOCAL: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
 struct Local {
     dispatch: Dispatch,
     failed: Arc<Mutex<Option<Item>>>,
-    trace: Arc<Mutex<Option<String>>>,
+    trace: Arc<Mutex<Option<(String, String)>>>,
     commerce: Arc<Commerce>,
     revoked: Arc<AtomicBool>,
     org: String,
@@ -106,10 +106,12 @@ impl Backend for Local {
             .unwrap()
             .start(Stage::Http, Some(&req.traceparent));
         item.traceparent = http.traceparent();
-        self.trace
-            .lock()
-            .await
-            .get_or_insert_with(|| item.traceparent.clone());
+        self.trace.lock().await.get_or_insert_with(|| {
+            (
+                item.traceparent.clone(),
+                item.reservation.as_ref().unwrap().operation_id.clone(),
+            )
+        });
         item.payload = if req.body["image"] == "fail" {
             b"fail".to_vec()
         } else {
@@ -299,7 +301,8 @@ async fn sdk_to_durable_runner_and_primary() -> Test {
             capacity: Arc::new(Mutex::new(None)),
         },
     };
-    let http = HttpServer::bind(LOCAL, Default::default(), local.clone()).await?;
+    let http =
+        HttpServer::bind_with_otlp(LOCAL, Default::default(), local.clone(), &collector).await?;
     let root = format!("http://{}", http.addr());
     let rt =
         BoxliteRuntime::rest(BoxliteRestOptions::new(root.clone()).with_api_key("local-test"))?;
@@ -324,6 +327,7 @@ async fn sdk_to_durable_runner_and_primary() -> Test {
     let key = id();
     let first = post(&key, "alpine").send().await?;
     assert_eq!(first.status(), 201);
+    let audit_id = first.headers()["x-request-id"].to_str()?.to_owned();
     let created = first.json::<Value>().await?;
     // The slice now has exactly two committed Boxes and no open slots.
     put(
@@ -427,8 +431,9 @@ async fn sdk_to_durable_runner_and_primary() -> Test {
     local.commerce.close().await?;
     api_export.shutdown(Duration::from_secs(5)).await?;
     runner_export.shutdown(Duration::from_secs(5)).await?;
-    let root = local.trace.lock().await.take().unwrap();
-    assert_persisted(&root[3..35]).await?;
+    let (root, sdk_op) = local.trace.lock().await.take().unwrap();
+    let keyed_op = cp_contracts::scheduling::operation_id(&org, "example", Some(&key))?;
+    assert_persisted(&root[3..35], &sdk_op, &audit_id, &keyed_op, &org).await?;
     cache.close().await?;
     db.close().await?;
     Ok(())
@@ -599,7 +604,13 @@ async fn verify_registration_fences(
     Ok(())
 }
 
-async fn assert_persisted(trace: &str) -> Test {
+async fn assert_persisted(
+    trace: &str,
+    sdk_op: &str,
+    audit_id: &str,
+    keyed_op: &str,
+    org: &str,
+) -> Test {
     use cp_integration_tests::telemetry;
     let reader = telemetry::local_database();
     let required = [
@@ -616,7 +627,14 @@ async fn assert_persisted(trace: &str) -> Test {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let spans = telemetry::spans(&reader, trace).await?;
             let logs = telemetry::logs(&reader, trace).await?;
-            if required.iter().all(|(service, stage)| {
+            let audits = reader.query("SELECT countIf(LogAttributes['operation_id']={sdk:String}),
+                countIf(LogAttributes['event_id']={id:String} AND LogAttributes['operation_id']={keyed:String})
+                FROM otel_logs WHERE ScopeName='cp.audit' AND Body='cp.audit.request' AND ServiceName='cp-api'
+                AND LogAttributes['action']='create' AND LogAttributes['http_status']='201'
+                AND LogAttributes['org_id']={org:String}")
+                .param("sdk",sdk_op).param("id",audit_id).param("keyed",keyed_op).param("org",org)
+                .fetch_one::<(u64,u64)>().await?;
+            if audits == (1,1) && required.iter().all(|(service, stage)| {
                 spans.iter().any(|span| {
                     span.trace_id == trace
                         && span.service == *service
@@ -624,7 +642,7 @@ async fn assert_persisted(trace: &str) -> Test {
                         && logs.iter().any(|log| log.span_id == span.span_id && log.trace_id == trace)
                 })
             }) {
-                println!("SDK creation linked through Commerce, admission, RPC, Runner and commit with seven correlated spans and logs in ClickHouse");
+                println!("SDK creation linked through Commerce, admission, RPC, Runner and commit with seven correlated spans, logs and a request audit in ClickHouse");
                 return Ok::<_, clickhouse::error::Error>(());
             }
         }

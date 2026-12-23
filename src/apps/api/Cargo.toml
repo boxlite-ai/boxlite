@@ -15,6 +15,7 @@ cp-database.workspace = true
 cp-http.workspace = true
 sqlx.workspace = true
 redis.workspace = true
+reqwest.workspace = true
 prost.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -36,5 +37,4 @@ url.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 futures.workspace = true
-reqwest.workspace = true
 boxlite-rest.workspace = true

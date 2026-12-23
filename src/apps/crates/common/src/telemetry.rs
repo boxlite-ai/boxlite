@@ -75,7 +75,6 @@ pub enum Service {
     Api,
     Runner,
     Autoscaler,
-    Consumer,
 }
 
 #[derive(Debug)]
@@ -163,6 +162,30 @@ impl Exporter {
     }
 }
 
+/// The service and audit exporters use the same OTLP/HTTP origin and transport policy.
+pub fn otlp_client(endpoint: &str) -> Result<(reqwest::Url, reqwest::Client), Error> {
+    let mut url = reqwest::Url::parse(endpoint)
+        .map_err(|_| Error::new(Kind::Permanent, "invalid OTLP URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::new(Kind::Permanent, "invalid OTLP settings"));
+    }
+    url.path_segments_mut()
+        .map_err(|_| Error::new(Kind::Permanent, "invalid OTLP path"))?
+        .pop_if_empty();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| Error::new(Kind::Permanent, "create OTLP pool").with_source(e))?;
+    Ok((url, http))
+}
+
 impl Telemetry {
     /// Call inside the Tokio runtime. One worker owns a process-wide HTTP pool.
     pub fn init(
@@ -171,27 +194,11 @@ impl Telemetry {
         sample_per_mille: u16,
         capacity: usize,
     ) -> Result<(Self, Exporter), Error> {
-        let mut url = reqwest::Url::parse(endpoint)
-            .map_err(|_| Error::new(Kind::Permanent, "invalid OTLP URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || sample_per_mille > 1000
-            || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&capacity)
+        if sample_per_mille > 1000 || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&capacity)
         {
             return Err(Error::new(Kind::Permanent, "invalid OTLP settings"));
         }
-        url.path_segments_mut()
-            .map_err(|_| Error::new(Kind::Permanent, "invalid OTLP path"))?
-            .pop_if_empty();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| Error::new(Kind::Permanent, "create OTLP pool").with_source(e))?;
+        let (url, http) = otlp_client(endpoint)?;
         let (tx, rx) = mpsc::channel(capacity);
         let (close, stop) = oneshot::channel();
         let counters = Arc::new(Counters::default());

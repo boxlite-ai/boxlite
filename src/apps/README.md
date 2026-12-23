@@ -88,7 +88,7 @@ single-file directories specified by the control-plane contracts and in
 | API and Runner | [Pool::connection and Server::bind](crates/rpc/README.md) | [Two versions in separate processes](ci/peers/README.md) |
 | API | [Commerce::new and shared cache](api/COMMERCE.md) | [Cached entitlements and quota versions](api/tests/commerce.rs) |
 | API | [Lifecycle writer](api/src/backend/lifecycle/writer.rs) | [Late acknowledgement and partial conflicts](api/tests/lifecycle_batch.rs) |
-| API | [Structured stdout audit](api/AUDIT.md) | [Request correlation, denial and timeout](api/tests/http.rs) |
+| API | [OTLP request audit](api/AUDIT.md) | [Request correlation, denial and timeout](api/tests/http.rs) |
 | Runner | [Heartbeat, storage and usage publication](runner/README.md) | [Real adapters on local endpoints](runner/tests/clients.rs) |
 | Telemetry producer | [Telemetry::init](crates/common/README.md) | [OTLP Collector to local ClickHouse](tests/tests/collector.rs) |
 | Integration tests | [Telemetry queries](tests/src/telemetry.rs) | [Read back a trace from an SDK creation](tests/tests/sdk_runner_flow.rs) |

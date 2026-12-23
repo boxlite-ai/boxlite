@@ -1,5 +1,6 @@
 //! API request audit is separate from sampled operational telemetry.
-use serde_json::json;
+use serde_json::{Value, json};
+use std::time::Duration;
 use std::{
     io::{self, Write},
     sync::{
@@ -13,7 +14,7 @@ use uuid::Uuid;
 
 /// Only categorical actions and identifiers can enter the audit stream.
 /// Never pass headers, paths, command arguments or response bodies.
-pub(crate) struct RequestAudit {
+pub struct RequestAudit {
     pub id: Uuid,
     pub action: &'static str,
     pub org_id: Option<String>,
@@ -22,7 +23,7 @@ pub(crate) struct RequestAudit {
 }
 
 impl RequestAudit {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             id: Uuid::new_v4(),
             action: "admission",
@@ -32,7 +33,7 @@ impl RequestAudit {
         }
     }
 
-    fn line(&self, status: u16) -> String {
+    fn fields(&self, status: u16, timestamp_ms: i64) -> Value {
         // A timeout cannot establish what happened on the Runner.
         let outcome = match status {
             401 | 403 => "denied",
@@ -40,15 +41,39 @@ impl RequestAudit {
             400..=499 => "rejected",
             _ => "accepted",
         };
-        let mut record = json!({
+        json!({
             "kind":"request_audit", "event_id":self.id.to_string(),
-            "occurred_at_ms":chrono::Utc::now().timestamp_millis(),
+            "occurred_at_ms":timestamp_ms,
             "action":self.action, "http_status":status, "outcome":outcome,
             "org_id":self.org_id, "operation_id":self.operation_id, "box_id":self.box_id,
         })
-        .to_string();
-        record.push('\n');
-        record
+    }
+
+    fn line(&self, status: u16) -> String {
+        format!(
+            "{}\n",
+            self.fields(status, chrono::Utc::now().timestamp_millis())
+        )
+    }
+
+    fn log(&self, status: u16, timestamp_ms: i64) -> Value {
+        let fields = self.fields(status, timestamp_ms);
+        let attributes: Vec<_> = fields
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(key, v)| {
+                let value = if let Some(s) = v.as_str() {
+                    json!({"stringValue":s})
+                } else {
+                    json!({"intValue":v.to_string()})
+                };
+                json!({"key":key, "value":value})
+            })
+            .collect();
+        json!({"timeUnixNano":format!("{}000000",fields["occurred_at_ms"]),
+            "severityNumber":9, "body":{"stringValue":"cp.audit.request"}, "attributes":attributes})
     }
 }
 
@@ -59,12 +84,69 @@ pub struct AuditStats {
 }
 
 #[derive(Clone)]
-pub(crate) struct Audit {
-    tx: mpsc::SyncSender<String>,
+pub struct Audit {
+    tx: Destination,
     pub stats: Arc<AuditStats>,
 }
 
+#[derive(Clone)]
+enum Destination {
+    Capture(mpsc::SyncSender<String>),
+    Otlp(tokio::sync::mpsc::Sender<(RequestAudit, u16, i64)>),
+}
+
 impl Audit {
+    /// Queue audit independently of span sampling. There is one OTLP logs pipeline.
+    pub fn otlp(endpoint: &str) -> io::Result<(Self, oneshot::Receiver<()>)> {
+        let (mut url, http) =
+            cp_common::telemetry::otlp_client(endpoint).map_err(io::Error::other)?;
+        url.path_segments_mut()
+            .map_err(|_| io::ErrorKind::InvalidInput)?
+            .pop_if_empty()
+            .extend(["v1", "logs"]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(RequestAudit, u16, i64)>(8192);
+        let stats = Arc::new(AuditStats::default());
+        let worker = stats.clone();
+        let (done, drained) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(256);
+            while rx.recv_many(&mut batch, 256).await != 0 {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(5);
+                while batch.len() < 256 {
+                    let remaining = 256 - batch.len();
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, rx.recv_many(&mut batch, remaining))
+                            .await,
+                        Ok(1..)
+                    ) {
+                        break;
+                    }
+                }
+                let records: Vec<_> = batch
+                    .drain(..)
+                    .map(|(event, status, ts)| event.log(status, ts))
+                    .collect();
+                let body = json!({"resourceLogs":[{
+                    "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"cp-api"}}]},
+                    "scopeLogs":[{"scope":{"name":"cp.audit"},"logRecords":records}]
+                }]});
+                if !send(&http, &url, &body).await {
+                    worker
+                        .write_errors
+                        .fetch_add(records.len() as u64, Ordering::Relaxed);
+                }
+            }
+            let _ = done.send(());
+        });
+        Ok((
+            Self {
+                tx: Destination::Otlp(tx),
+                stats,
+            },
+            drained,
+        ))
+    }
+
     pub fn start(
         mut output: impl Write + Send + 'static,
     ) -> io::Result<(Self, oneshot::Receiver<()>)> {
@@ -86,14 +168,52 @@ impl Audit {
                 }
                 let _ = done.send(());
             })?;
-        Ok((Self { tx, stats }, drained))
+        Ok((
+            Self {
+                tx: Destination::Capture(tx),
+                stats,
+            },
+            drained,
+        ))
     }
 
     pub fn record(&self, request: RequestAudit, status: u16) {
-        if self.tx.try_send(request.line(status)).is_err() {
+        let dropped = match &self.tx {
+            Destination::Capture(tx) => tx.try_send(request.line(status)).is_err(),
+            Destination::Otlp(tx) => tx
+                .try_send((request, status, chrono::Utc::now().timestamp_millis()))
+                .is_err(),
+        };
+        if dropped {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+// Preserve the same event IDs and timestamps on ambiguous network failures.
+// Never resend a partially accepted OTLP batch.
+async fn send(http: &reqwest::Client, url: &reqwest::Url, body: &Value) -> bool {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+        }
+        match http.post(url.clone()).json(body).send().await {
+            Ok(response) if response.status().is_success() => {
+                let Ok(value) = response.json::<Value>().await else {
+                    return false;
+                };
+                return value.is_object()
+                    && value
+                        .pointer("/partialSuccess/rejectedLogRecords")
+                        .is_none_or(|n| n == "0" || n == 0);
+            }
+            Ok(response) if !matches!(response.status().as_u16(), 429 | 502 | 503 | 504) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -104,7 +224,7 @@ mod tests {
     fn a_full_queue_never_blocks_requests() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let audit = Audit {
-            tx,
+            tx: Destination::Capture(tx),
             stats: Arc::default(),
         };
         audit.record(RequestAudit::new(), 403);
