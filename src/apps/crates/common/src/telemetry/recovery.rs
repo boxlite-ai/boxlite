@@ -11,14 +11,21 @@ async fn export_resumes_after_unavailable_sink() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(AtomicU64::new(0));
     let attempts = seen.clone();
+    // No response until all three signals have reached the receiver.
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
     let sink = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let attempts = attempts.clone();
+            let barrier = barrier.clone();
             let service = service_fn(move |req: Request<Incoming>| {
                 let attempts = attempts.clone();
+                let barrier = barrier.clone();
                 async move {
                     let _ = req.collect().await?;
                     let n = attempts.fetch_add(1, Ordering::Relaxed);
+                    if n < 3 {
+                        barrier.wait().await;
+                    }
                     Ok::<_, hyper::Error>(
                         Response::builder()
                             .status(if n < 3 { 503 } else { 200 })

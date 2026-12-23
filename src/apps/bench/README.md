@@ -118,6 +118,14 @@ and remove the disposable services after the test.
   This sets `CP_OTLP_CLICKHOUSE_URL` and `CP_CLICKHOUSE_URL` on loopback.
   Stop the project with `make cp-local-down` after the measurement. Run
   `make cp-load CP_LOAD=otel_load CP_LOAD_ARGS=2` for two exporter workers.
+  Use `CP_LOAD_ARGS='8 create'` for one audit and seven fully sampled stages per
+  operation, or `CP_LOAD_ARGS='8 peak'` for five synthetic request audits and seven
+  stages. Each worker models an API exporter and, for these two profiles, a
+  Runner exporter. All send to the same Collector. The default profile produces
+  one stage and no audit. The `mixed` profile adds one audit to that baseline.
+  The generator offers one million operations over 59 seconds. At 60 seconds
+  the probe checks row deltas, then rechecks after drain and verifies exact
+  event and operation counts for this run. No VMs are started by the generator.
   Compare the changes in row counts for all three signals. No other process
   may write during the measurement. The probe reads back one correlated
   trace, and leaves all records for inspection until the service is removed.

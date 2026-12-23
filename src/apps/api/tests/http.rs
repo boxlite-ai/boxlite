@@ -73,10 +73,11 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[tokio::test]
 async fn rust_rest_client_creates_executes_and_stops() -> TestResult {
-    let server = HttpServer::bind(
+    let server = HttpServer::bind_with_audit(
         ([127, 0, 0, 1], 0).into(),
         Limits::default(),
         TestApi::default(),
+        std::io::sink(),
     )
     .await?;
     let rt = BoxliteRuntime::rest(
@@ -194,13 +195,14 @@ async fn admission_limits_auth_and_canonical_request_hash() -> TestResult {
 #[tokio::test]
 async fn upgrade_relays_binary_and_control_frames() -> TestResult {
     let upstream = TcpListener::bind("127.0.0.1:0").await?;
-    let server = HttpServer::bind(
+    let server = HttpServer::bind_with_audit(
         ([127, 0, 0, 1], 0).into(),
         Limits::default(),
         TestApi {
             upstream: Some(upstream.local_addr()?),
             ..Default::default()
         },
+        std::io::sink(),
     )
     .await?;
     let mut req =

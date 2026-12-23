@@ -176,7 +176,7 @@ async fn run() -> support::Result<()> {
     let (telemetry, export) = Telemetry::init(Service::Api, &endpoint, 0, 32)?;
     let (submit, mut pending) = mpsc::channel(2);
     let bearer = Uuid::new_v4().to_string();
-    let server = HttpServer::bind(
+    let server = HttpServer::bind_with_otlp(
         LOCAL.into(),
         Limits::default(),
         Probe {
@@ -184,6 +184,7 @@ async fn run() -> support::Result<()> {
             submit,
             bearer: bearer.clone(),
         },
+        &endpoint,
     )
     .await?;
     let client = reqwest::Client::builder().no_proxy().build()?;

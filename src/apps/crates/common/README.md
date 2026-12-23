@@ -49,13 +49,16 @@ runtime. Clones share an exporter queue. Begin a span with `start(stage,
 traceparent)`, inject `span.traceparent()` into each outgoing item, then call
 `finish(outcome)` or `gauge(value)`. Valid W3C version 00 parents retain their
 sampling flag. Dropped spans report cancellation. The worker batches up to
-128 samples per signal, with a two-second HTTP deadline per attempt.
+128 samples per signal. It sends the signals concurrently, with one request
+in flight per signal and a two-second HTTP deadline per attempt.
 Observe `stats().dropped` and `stats().failed_exports`. Later batches can
 recover independently. Call `exporter.shutdown(timeout).await` after draining.
 
 The only metric label is `outcome`. Each resource has a bounded `service.name`.
 All measurements are gauges. Operation IDs, command text, tokens and arbitrary
-tenant input are excluded. The API writes audit JSON to stdout. Commerce receives usage separately.
+tenant input are excluded. The API sends unsampled request audits to the same
+internal OTLP logs pipeline under the `cp.audit` scope. Commerce receives usage
+separately.
 
 | Metric | Unit | Collection site |
 | --- | --- | --- |

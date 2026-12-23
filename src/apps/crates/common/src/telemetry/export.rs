@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn payloads(service: Service, points: &[Point]) -> Vec<(&'static str, Value)> {
+fn payloads(service: Service, points: &[Point]) -> (Value, Value, Option<Value>) {
     let resource = json!({"attributes":[{"key":"service.name","value":{"stringValue":format!("cp-{service:?}").to_lowercase()}}]});
     let (mut spans, mut logs, mut metrics) = (Vec::new(), Vec::new(), Vec::new());
     for p in points {
@@ -24,23 +24,12 @@ fn payloads(service: Service, points: &[Point]) -> Vec<(&'static str, Value)> {
             "asDouble":p.value,"attributes":labels}]}}),
         );
     }
-    let mut out = vec![
-        (
-            "logs",
-            json!({"resourceLogs":[{"resource":resource,"scopeLogs":[{"logRecords":logs}]}]}),
-        ),
-        (
-            "metrics",
-            json!({"resourceMetrics":[{"resource":resource,"scopeMetrics":[{"metrics":metrics}]}]}),
-        ),
-    ];
-    if !spans.is_empty() {
-        out.push((
-            "traces",
-            json!({"resourceSpans":[{"resource":resource,"scopeSpans":[{"spans":spans}]}]}),
-        ));
-    }
-    out
+    let logs = json!({"resourceLogs":[{"resource":resource,"scopeLogs":[{"logRecords":logs}]}]});
+    let metrics =
+        json!({"resourceMetrics":[{"resource":resource,"scopeMetrics":[{"metrics":metrics}]}]});
+    let traces = (!spans.is_empty())
+        .then(|| json!({"resourceSpans":[{"resource":resource,"scopeSpans":[{"spans":spans}]}]}));
+    (logs, metrics, traces)
 }
 
 pub(super) async fn run(
@@ -60,7 +49,8 @@ pub(super) async fn run(
             _ = &mut stop, if !closing => {closing=true;rx.close();continue;}
             n = rx.recv_many(&mut batch,BATCH) => if n == 0 {break;}
         }
-        for (signal, body) in payloads(service, &batch) {
+        let (logs, metrics, traces) = payloads(service, &batch);
+        let send = async |signal: &str, body: Value| {
             let mut target = url.clone();
             target
                 .path_segments_mut()
@@ -71,7 +61,13 @@ pub(super) async fn run(
             if !result.is_ok_and(|r| r.status().is_success()) {
                 counters.failed_exports.fetch_add(1, Ordering::Relaxed);
             }
-        }
+        };
+        // Keep batches ordered and bound concurrency to one request per signal.
+        tokio::join!(send("logs", logs), send("metrics", metrics), async {
+            if let Some(spans) = traces {
+                send("traces", spans).await;
+            }
+        });
         batch.clear();
     }
 }
