@@ -179,6 +179,7 @@ reports Python Cloud activity. Two more requests deliver earlier local data.
       "batch_id": "bc7896a249eb413993deb4535af0e5fc",
       "source": "sdk", "sdk": "python", "sdk_version": "0.17",
       "runtime_version": "0.17", "backend": "local", "ci": "no",
+      "has_activity": true,
       "counts": {
         "box.create": 1, "opt.create.bind": 1,
         "execution.start": 5, "opt.exec.async": 5,
@@ -193,7 +194,7 @@ reports Python Cloud activity. Two more requests deliver earlier local data.
   "events": [
     {
       "event_id": "0c4ef770-74c3-418a-b33f-c08a48c54d82",
-      "event": "box.exec",
+      "event": "box.create",
       "timestamp": "2026-01-01T12:05:00.000Z",
       "source": "sdk", "sdk": "python", "sdk_version": "0.17",
       "runtime_version": "0.17", "backend": "local", "ci": "no",
@@ -218,14 +219,20 @@ accepted request fixes each marker or batch's receipt time and location.
 
 Use exactly one of `active_today`, `pending_days` and `events` per request.
 Count rows require a UUID v4 `batch_id`. A replay with changed dimensions,
-day or counts rejects the whole request with HTTP 400. The receiver must
+day, activity flag or counts rejects the whole request with HTTP 400. The receiver must
 accept this format before clients start uploading.
 
-Historical A counts can recover a missed active day. Events never
-activate a user. Deduplicate them by UUID and event ID.
+The sender validates names and client-specific keys before upload. It sets
+`has_activity` on each count batch if any increment in that batch is class A.
+This lets the receiver recover a missed active day from counts alone. A
+query-only batch stays inactive even after an earlier active batch that day.
+Events never activate a user. Deduplicate them by UUID and event ID.
 
-Only box.create, box.start, box.exec, box.exec.completed, box.stop,
-box.remove, box.snapshot.create and box.clone can produce traces.
+Only `box.create`, `box.start`, `box.stop`, `box.remove`, `box.snapshot.create`
+and `box.clone` can produce traces. Command execution contributes counters
+such as `execution.start` and `execution.wait`. The client omits individual
+execution records, durations and exit codes, including when reading pending
+journals.
 Limit the uncompressed UTF-8 events array including punctuation to
 4,194,304 bytes.
 
@@ -375,8 +382,9 @@ A remote delete by name cannot supply a stable Box ID. It contributes
 to counts only. Runtime versions supply the version label for bindings
 built together. Independent SDK package versions are not detected.
 
-Before releasing new feature keys, confirm the destination accepts the
-updated registry and v1 requests. Test an isolated package with a loopback
+The sender owns the event names and feature registry. Adding or retiring
+a name requires no receiver release. Keep existing counter slots in place.
+Test an isolated package with a loopback
 receiver, verify its uploader is executable and cannot be replaced by
 other users, and confirm opt-out before enabling wider rollout.
 

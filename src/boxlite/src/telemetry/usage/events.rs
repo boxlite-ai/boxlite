@@ -104,6 +104,9 @@ pub(super) fn sample(paths: &[std::path::PathBuf], limit: usize) -> io::Result<V
     let mut groups = BTreeMap::<Uuid, (usize, Vec<Trace>)>::new();
     for path in paths {
         for trace in read_lines(path)? {
+            if !trace.context.valid() {
+                continue;
+            }
             let Some(id) = trace.event.box_ref else {
                 continue;
             };
@@ -145,6 +148,32 @@ mod tests {
     use super::*;
     use crate::telemetry::{Kind, Sdk, usage::counts::Backend};
     #[test]
+    fn sampling_omits_execution_lines_without_losing_the_box() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::acquire(&tmp.path().join("state")).unwrap();
+        let ctx = Context::new(Sdk::Python, Backend::Local).unwrap();
+        let mut event = Event::new(Kind::Create, true, None, Some(Uuid::new_v4()));
+        let path = state
+            .day_dir("url", event.timestamp.date_naive())
+            .join("active.jsonl");
+        state.append("url", &ctx, event.clone()).unwrap();
+        let mut line: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        for name in ["box.exec", "box.exec.completed"] {
+            line["event"] = name.into();
+            line["event_id"] = Uuid::new_v4().to_string().into();
+            writeln!(file, "{line}").unwrap();
+        }
+        event.event = Kind::Stop;
+        event.event_id = Uuid::new_v4();
+        state.append("url", &ctx, event).unwrap();
+        let traces = sample(&[path], LIMIT).unwrap();
+        let kinds: Vec<_> = traces.iter().map(|t| t.event.event).collect();
+        assert_eq!(kinds, [Kind::Create, Kind::Stop]);
+    }
+
+    #[test]
     fn sampling_is_grouped_inclusive_and_stable() {
         let tmp = tempfile::tempdir().unwrap();
         let state = State::acquire(&tmp.path().join("state")).unwrap();
@@ -152,13 +181,13 @@ mod tests {
         let id = state.reference("local", "original-box-id").unwrap();
         assert_eq!(id, state.reference("local", "original-box-id").unwrap());
         assert_ne!(id, state.reference("cloud", "original-box-id").unwrap());
-        let event = Event::new(Kind::Exec, true, None, Some(id));
+        let event = Event::new(Kind::Start, true, None, Some(id));
         let path = state
             .day_dir("url", event.timestamp.date_naive())
             .join("active.jsonl");
         state.append("url", &ctx, event.clone()).unwrap();
         state
-            .append("url", &ctx, Event::completed(event.event_id, id, 1, 2))
+            .append("url", &ctx, Event::new(Kind::Stop, true, None, Some(id)))
             .unwrap();
         assert!(
             !fs::read_to_string(&path)
@@ -183,7 +212,7 @@ mod tests {
             state.identity().unwrap();
             let id = state.reference("cloud", "box").unwrap();
             for _ in 0..32 {
-                let event = Event::new(Kind::Exec, true, None, Some(id));
+                let event = Event::new(Kind::Start, true, None, Some(id));
                 state.append("url", &ctx, event).unwrap();
             }
         };

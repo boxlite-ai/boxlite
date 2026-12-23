@@ -15,10 +15,9 @@ pub use config::{Settings, preference, set_preference, settings};
 pub(crate) use event::{Kind, Trigger};
 pub use http::ENDPOINT;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::LazyLock, time::Instant};
+use std::{path::Path, sync::LazyLock};
 use tokio::sync::watch;
 use usage::Usage;
-use uuid::Uuid;
 
 const USAGE_VERSION: u8 = 1;
 static PROCESS: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(true).0);
@@ -65,26 +64,5 @@ impl Telemetry {
         if let Some(id) = id {
             self.0.trace(kind, id, success, trigger);
         }
-    }
-    pub(crate) fn accepted(&self, id: &BoxID) -> Option<Execution> {
-        self.0.accepted(id)
-    }
-}
-
-pub(crate) struct Execution {
-    pub(super) parent: Uuid,
-    pub(super) box_ref: Uuid,
-    pub(super) started: Instant,
-    pub(super) usage: Usage,
-}
-
-impl Execution {
-    pub(crate) fn completed(self, code: i32) {
-        self.usage.complete(
-            self.parent,
-            self.box_ref,
-            self.started.elapsed().as_millis() as u64,
-            code,
-        );
     }
 }

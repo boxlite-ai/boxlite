@@ -17,7 +17,7 @@ fn environment_controls_override_saved_settings_before_storage() {
         assert_eq!(config.disabled_by, Some(name.as_str()));
         assert_eq!(config.interval_hours, 6);
         let collector = Telemetry(usage::Usage::test(home, Sdk::Python));
-        assert!(collector.accepted(&BoxIDMint::mint()).is_none());
+        collector.record(Kind::Create, Some(&BoxIDMint::mint()), true, None);
         assert_eq!(std::fs::read_dir(home).unwrap().count(), 1);
         return;
     }

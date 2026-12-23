@@ -8,15 +8,10 @@ use super::{
 };
 use crate::{
     BoxID,
-    telemetry::{Execution, Kind, Trigger, event::Event},
+    telemetry::{Kind, Trigger, event::Event},
 };
 use chrono::Utc;
-use std::{
-    io,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 pub(super) struct Series {
@@ -229,46 +224,22 @@ impl Usage {
             .is_some_and(|o| o.context.backend != counts::Backend::Local)
     }
 
-    pub(crate) fn trace(
-        &self,
-        kind: Kind,
-        id: &BoxID,
-        success: bool,
-        trigger: Option<Trigger>,
-    ) -> Option<(Uuid, Uuid)> {
-        let origin = self.0.as_ref()?;
+    pub(crate) fn trace(&self, kind: Kind, id: &BoxID, success: bool, trigger: Option<Trigger>) {
+        let Some(origin) = &self.0 else {
+            return;
+        };
         use sha2::{Digest, Sha256};
         let digest = Sha256::new()
             .chain_update(origin.namespace.as_bytes())
             .chain_update([0])
             .chain_update(id.as_str().as_bytes())
             .finalize();
-        let reference = Uuid::from_slice(&digest[..16]).ok()?;
+        let Ok(reference) = Uuid::from_slice(&digest[..16]) else {
+            return;
+        };
         let event = Event::new(kind, success, trigger, Some(reference));
-        let event_id = event.event_id;
-        origin.submit(Record::Trace(event)).ok()??;
-        Some((event_id, reference))
-    }
-
-    pub(crate) fn accepted(&self, id: &BoxID) -> Option<Execution> {
-        let (parent, box_ref) = self.trace(Kind::Exec, id, true, None)?;
-        Some(Execution {
-            parent,
-            box_ref,
-            started: Instant::now(),
-            usage: self.clone(),
-        })
-    }
-
-    pub(crate) fn complete(&self, parent: Uuid, reference: Uuid, elapsed: u64, code: i32) {
-        if let Some(origin) = &self.0
-            && origin
-                .submit(Record::Trace(Event::completed(
-                    parent, reference, elapsed, code,
-                )))
-                .is_err()
-        {
-            tracing::debug!("completion trace not recorded");
+        if origin.submit(Record::Trace(event)).is_err() {
+            tracing::debug!("trace not recorded");
         }
     }
 

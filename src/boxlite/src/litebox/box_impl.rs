@@ -639,14 +639,6 @@ impl BoxImpl {
     }
 
     pub(crate) async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
-        self.exec_inner(command).await.inspect_err(|_| {
-            self.runtime
-                .telemetry
-                .record(Kind::Exec, Some(self.id()), false, None);
-        })
-    }
-
-    async fn exec_inner(&self, command: BoxCommand) -> BoxliteResult<Execution> {
         use boxlite_shared::constants::executor as executor_const;
 
         // Check if box is stopped before proceeding (via stop(), runtime shutdown, or force remove)
@@ -686,9 +678,7 @@ impl BoxImpl {
 
         let mut exec_interface = live.guest_session.execution().await?;
         let result = exec_interface
-            .exec_observed(command, self.exec_shutdown_token.clone(), || {
-                self.runtime.telemetry.accepted(self.id())
-            })
+            .exec(command, self.exec_shutdown_token.clone())
             .await;
 
         // Instrument metrics
@@ -2738,13 +2728,7 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         mut command: BoxCommand,
         max_output_bytes: Option<usize>,
     ) -> BoxliteResult<SyncExecResult> {
-        let (timeout, limit) = command
-            .sync_exec_limits(max_output_bytes)
-            .inspect_err(|_| {
-                self.runtime
-                    .telemetry
-                    .record(Kind::Exec, Some(self.id()), false, None);
-            })?;
+        let (timeout, limit) = command.sync_exec_limits(max_output_bytes)?;
         // Let the host deadline fire first, but keep a guest fallback on cancellation.
         command.timeout = Some(timeout + Duration::from_secs(5));
         let mut execution = None;

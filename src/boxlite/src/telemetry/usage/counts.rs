@@ -53,6 +53,54 @@ pub(super) struct Context {
 }
 
 impl Context {
+    // Recheck persisted data in the uploader, including a frozen retry.
+    pub(super) fn valid(&self) -> bool {
+        let version = |s: &str| {
+            let digits =
+                |n: &str| (1..=5).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+            s == "unknown"
+                || s.split_once('.')
+                    .is_some_and(|(a, b)| digits(a) && digits(b))
+        };
+        matches!(self.ci.as_str(), "yes" | "no" | "unknown")
+            && version(&self.runtime_version)
+            && match (
+                self.source.as_str(),
+                self.sdk,
+                &self.sdk_version,
+                &self.cli_version,
+            ) {
+                ("cli", None, None, Some(v)) => version(v),
+                (
+                    "sdk",
+                    Some(Sdk::Python | Sdk::Go | Sdk::Node | Sdk::Rust | Sdk::C),
+                    Some(v),
+                    None,
+                ) => version(v),
+                _ => false,
+            }
+    }
+
+    pub(super) fn classify(&self, counts: &BTreeMap<String, u64>) -> io::Result<bool> {
+        if counts.is_empty() || !self.valid() {
+            return Err(io::Error::other("invalid telemetry batch"));
+        }
+        let mut has_activity = false;
+        for (key, n) in counts {
+            let Some((_, class)) = FEATURES.iter().find(|(name, _)| *name == key) else {
+                return Err(io::Error::other("unregistered telemetry feature"));
+            };
+            if !(1..=i64::MAX as u64).contains(n)
+                || (key.starts_with("cli.") && self.source != "cli")
+                || (key.starts_with("sdk.") && self.source != "sdk")
+            {
+                return Err(io::Error::other("invalid telemetry counter"));
+            }
+            has_activity |= *class == "A";
+        }
+        Ok(has_activity)
+    }
+
     pub(super) fn filename(&self) -> io::Result<String> {
         Ok(format!("delta-{}.mmap", digest(&serde_json::to_vec(self)?)))
     }

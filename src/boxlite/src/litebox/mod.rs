@@ -195,10 +195,6 @@ impl LiteBox {
         let mut execution = self.box_backend.exec(command).await?;
         self.usage.count(&keys);
         execution.usage = self.usage.clone();
-        if self.usage.remote() {
-            execution.trace =
-                std::sync::Arc::new(parking_lot::Mutex::new(self.usage.accepted(&self.id)));
-        }
         Ok(execution)
     }
 
@@ -226,11 +222,6 @@ impl LiteBox {
         let keys = usage_options::exec(&command, true, limit.is_some());
         let result = self.box_backend.exec_sync(command, limit).await?;
         self.usage.count(&keys);
-        if self.usage.remote()
-            && let Some(trace) = self.usage.accepted(&self.id)
-        {
-            trace.completed(result.exit_code);
-        }
         Ok(result)
     }
 

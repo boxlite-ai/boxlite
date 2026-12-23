@@ -9,10 +9,6 @@ pub(crate) enum Kind {
     Create,
     #[serde(rename = "box.start")]
     Start,
-    #[serde(rename = "box.exec")]
-    Exec,
-    #[serde(rename = "box.exec.completed")]
-    Completed,
     #[serde(rename = "box.stop")]
     Stop,
     #[serde(rename = "box.remove")]
@@ -46,12 +42,6 @@ pub(super) struct Event {
     pub box_ref: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<Trigger>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exec_event_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
 }
 
 fn millis<S: Serializer>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -72,18 +62,6 @@ impl Event {
             success,
             box_ref,
             trigger,
-            exec_event_id: None,
-            duration_ms: None,
-            exit_code: None,
-        }
-    }
-
-    pub fn completed(parent: Uuid, box_ref: Uuid, duration_ms: u64, code: i32) -> Self {
-        Self {
-            exec_event_id: Some(parent),
-            duration_ms: Some(duration_ms),
-            exit_code: Some(code),
-            ..Self::new(Kind::Completed, code == 0, None, Some(box_ref))
         }
     }
 }

@@ -35,6 +35,16 @@ fn valid_zone(zone: &str) -> bool {
 }
 
 impl<'a> Marker<'a> {
+    fn valid(&self) -> bool {
+        self.activity.context.valid()
+            && self.activity.target.as_ref().is_none_or(|target| {
+                matches!(
+                    target.os.as_str(),
+                    "linux" | "macos" | "windows" | "unknown"
+                ) && matches!(target.arch.as_str(), "x86_64" | "aarch64" | "unknown")
+            })
+    }
+
     fn new(activity: &'a Active) -> Self {
         let Some(target) = &activity.target else {
             return Self {
@@ -61,19 +71,22 @@ impl<'a> Marker<'a> {
 struct CountReport<'a> {
     day: chrono::NaiveDate,
     batch_id: Uuid,
+    has_activity: bool,
     #[serde(flatten)]
     context: &'a Context,
     counts: &'a std::collections::BTreeMap<String, u64>,
 }
 
-impl<'a> From<&'a Batch> for CountReport<'a> {
-    fn from(batch: &'a Batch) -> Self {
-        Self {
+impl<'a> TryFrom<&'a Batch> for CountReport<'a> {
+    type Error = io::Error;
+    fn try_from(batch: &'a Batch) -> io::Result<Self> {
+        Ok(Self {
+            has_activity: batch.end.context.classify(&batch.counts)?,
             day: batch.end.day,
             batch_id: batch.batch_id,
             context: &batch.end.context,
             counts: &batch.counts,
-        }
+        })
     }
 }
 
@@ -165,7 +178,11 @@ impl Sender<'_> {
                 break;
             }
             self.post(Payload::PendingDays(
-                pending.series.iter().map(CountReport::from).collect(),
+                pending
+                    .series
+                    .iter()
+                    .map(CountReport::try_from)
+                    .collect::<io::Result<_>>()?,
             ))
             .await?;
             pending.series =
@@ -240,9 +257,12 @@ pub async fn send(home: &Path) -> io::Result<()> {
     };
     let (marker, through) = match due {
         Due::First(active) => {
-            let result = sender
-                .post(Payload::ActiveToday(Marker::new(&active)))
-                .await;
+            let marker = Marker::new(&active);
+            let result = if marker.valid() {
+                sender.post(Payload::ActiveToday(marker)).await
+            } else {
+                Err(io::Error::other("invalid telemetry marker"))
+            };
             (result, day - chrono::Duration::days(1))
         }
         Due::Periodic => (Ok(()), day),
@@ -261,6 +281,36 @@ mod tests {
     };
 
     #[test]
+    fn activity_uses_only_this_delta_and_validates_all_keys() {
+        let mut batch = Batch {
+            end: super::super::counts::Snapshot {
+                day: Utc::now().date_naive(),
+                series_id: Uuid::new_v4(),
+                context: Context::new(Sdk::Python, Backend::Cloud).unwrap(),
+                counts: [("execution.start".into(), 10)].into(),
+            },
+            batch_id: Uuid::new_v4(),
+            counts: [("execution.wait".into(), 1), ("opt.exec.async".into(), 1)].into(),
+        };
+        assert!(!CountReport::try_from(&batch).unwrap().has_activity);
+        batch.counts.insert("execution.start".into(), 1);
+        assert!(CountReport::try_from(&batch).unwrap().has_activity);
+        for (key, n) in [
+            ("unknown", 1),
+            ("cli.exec", 1),
+            ("file.upload", 0),
+            ("file.upload", u64::MAX),
+        ] {
+            batch.counts.insert(key.into(), n);
+            assert!(CountReport::try_from(&batch).is_err());
+            batch.counts.remove(key);
+        }
+        batch.end.context = Context::new(Sdk::Cli, Backend::SelfHosted).unwrap();
+        batch.counts.insert("sdk.simplebox.exec".into(), 1);
+        assert!(CountReport::try_from(&batch).is_err());
+    }
+
+    #[test]
     fn timezone_rejects_paths_and_unbounded_labels() {
         for name in ["Etc/UTC", "Asia/Shanghai", "Etc/GMT+8", &"A".repeat(128)] {
             assert!(valid_zone(name));
@@ -275,6 +325,22 @@ mod tests {
         ] {
             assert!(!valid_zone(name));
         }
+    }
+
+    #[test]
+    fn marker_rechecks_persisted_context_and_host_labels() {
+        use crate::telemetry::usage::schedule::Target;
+        let mut active = Active {
+            day: Utc::now().date_naive(),
+            context: Context::new(Sdk::Python, Backend::Cloud).unwrap(),
+            target: Some(Target::current()),
+        };
+        assert!(Marker::new(&active).valid());
+        active.target.as_mut().unwrap().os = "host".into();
+        assert!(!Marker::new(&active).valid());
+        active.target = None;
+        active.context.runtime_version = "local build".into();
+        assert!(!Marker::new(&active).valid());
     }
 
     #[test]

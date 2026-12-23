@@ -199,7 +199,6 @@ impl BoxCommand {
 #[derive(Clone)]
 pub struct Execution {
     pub(super) usage: crate::telemetry::usage::Usage,
-    pub(super) trace: std::sync::Arc<parking_lot::Mutex<Option<crate::telemetry::Execution>>>,
     id: ExecutionId,
     inner: std::sync::Arc<tokio::sync::Mutex<ExecutionInner>>,
     /// Result-channel state held on a separate lock so a parked `wait()`
@@ -292,7 +291,6 @@ impl Execution {
         Self {
             id: execution_id,
             usage: Default::default(),
-            trace: Default::default(),
             inner: std::sync::Arc::new(tokio::sync::Mutex::new(inner)),
             wait_state: std::sync::Arc::new(wait_state),
             output_drops: None,
@@ -350,9 +348,8 @@ impl Execution {
                     #[cfg(feature = "rest")]
                     WaitReceiver::Remote(rx) => rx.recv().await,
                 };
-                if let Some(Ok(result))=&received {
+                if matches!(&received, Some(Ok(_))) {
                     self.usage.count(&["execution.wait"]);
-                    if let Some(trace)=self.trace.lock().take() {trace.completed(result.exit_code);}
                 }
                 received.unwrap_or_else(|| Err(BoxliteError::Internal(
                     "execution status is no longer observable (the session ended or the connection was lost)".into(),

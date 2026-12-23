@@ -204,6 +204,7 @@ fn detached_upload() {
         .find(|r| r["sdk"] == "python" && r["backend"] == "local")
         .unwrap();
     assert_eq!(row["counts"]["execution.start"], 101);
+    assert_eq!(row["has_activity"], true);
     let dest = fs::read_dir(state.join("pending"))
         .unwrap()
         .next()

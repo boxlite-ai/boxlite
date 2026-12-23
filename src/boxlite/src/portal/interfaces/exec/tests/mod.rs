@@ -411,7 +411,7 @@ async fn wait_for_exit_future_sends_shutdown_sentinel_when_wait_polls_cancel_bef
             shutdown: shutdown.clone(),
         },
         "cancel-in-poll",
-        super::ExitSink::existing(result_tx),
+        result_tx,
         &shutdown,
     )
     .await;
@@ -1425,66 +1425,4 @@ async fn exec_stream_empty_output_finished_and_post_process_exited_eof_or_shutdo
     shutdown.cancel();
     assert!(within_deadline(exec.result_rx.recv()).await.is_none());
     assert!(fixture.waits.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn telemetry_only_completes_a_guest_exit_even_when_both_results_are_minus_one() {
-    let receiver = crate::telemetry::receiver::Receiver::bind().await;
-    let home = tempfile::tempdir().unwrap();
-    let collector = Arc::new(receiver.start(home.path(), crate::telemetry::Sdk::Rust));
-    let id = crate::BoxIDMint::mint();
-    for cancel in [true, false] {
-        let mut fixture = RpcFixture::with_exec_stream(true).await;
-        let mut interface = fixture.interface.clone();
-        let shutdown = CancellationToken::new();
-        let cancel_rpc = shutdown.clone();
-        let observer = collector.clone();
-        let id = id.clone();
-        let task = tokio::spawn(async move {
-            interface
-                .exec_observed(BoxCommand::new("private-command"), cancel_rpc, || {
-                    observer.accepted(&id)
-                })
-                .await
-        });
-        let (_, frames) = within_deadline(fixture.streams.recv()).await.unwrap();
-        receiver.idle().await;
-        send_frame(
-            &frames,
-            ExecStreamEvent::Started(ExecResponse {
-                execution_id: "private-exec-id".into(),
-                ..Default::default()
-            }),
-        );
-        let mut exec = within_deadline(task).await.unwrap().unwrap();
-        let start = receiver.next().await;
-        assert_eq!(start.body["events"][0]["event"], "box.exec");
-        assert!(!start.body.to_string().contains("private-"));
-        let parent = start.body["events"][0]["event_id"].clone();
-        if cancel {
-            shutdown.cancel();
-        } else {
-            drop(frames);
-            let wait = fixture.next_wait().await;
-            wait.result
-                .send(Ok(WaitResponse {
-                    signal: 1,
-                    error_message: "private-diagnostic".into(),
-                    ..Default::default()
-                }))
-                .unwrap();
-        }
-        let result = within_deadline(exec.result_rx.recv()).await.unwrap();
-        assert_eq!(result.exit_code, -1);
-        if !cancel {
-            let exit = receiver.next().await;
-            assert!(!exit.body.to_string().contains("private-"));
-            let event = &exit.body["events"][0];
-            assert_eq!(event["event"], "box.exec.completed");
-            assert_eq!(event["exec_event_id"], parent);
-            assert_eq!(event["exit_code"], -1);
-            assert_eq!(event["success"], false);
-        }
-        receiver.idle().await;
-    }
 }
