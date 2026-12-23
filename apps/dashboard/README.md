@@ -2106,10 +2106,25 @@ Check the reply, rename the session and reopen it. During a long task, use
 **Stop** interrupts the current task. Opening another session releases the event
 subscription. It does not delete history.
 
-**Recent** lists every hosted session recorded while the switch was enabled,
-including those also shown in **Working** and **Needs you**. It excludes closed
-sessions and deleted Boxes. Stopped Boxes remain listed. Status checks skip them.
-A queued message does not hide an approval on the active OpenCode turn.
+### Find a session
+
+Search by session, provider or Box. Counts reflect your search and the latest
+completed status scan.
+
+- **Recent** lists each session once, excluding closed sessions and deleted
+  Boxes. It includes stopped Boxes and sessions with unavailable status.
+- **Needs you** takes priority over **Working** when an agent is waiting
+  for input, even if another instruction is queued.
+
+### Review a request
+
+Opening a session shows the pending request without sending a response.
+Review the requested file before choosing **Allow once** or **Deny**.
+If a response fails, check the latest status before retrying.
+
+OpenCode accepts a text reply for a single string field with a key.
+Other forms require structured answers that the dashboard cannot send.
+If OpenCode rejects a reply, the dashboard shows the error without retrying.
 
 For a running Box, open a session and select **Load earlier turns** to read
 older messages. Both providers use `GET …/agents/{agentId}/turns` (newest
