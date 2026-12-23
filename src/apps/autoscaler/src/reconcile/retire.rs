@@ -117,6 +117,9 @@ impl Controller {
         };
         let mut progress = json!({"target":next});
         if status == "deleting" {
+            if rt.settings.gcp.is_mock_pool() {
+                return Err("mock retirement cannot authorize a destructive plan".into());
+            }
             obs.fresh()?;
             if !d.can_finish
                 || !vm.labeled()

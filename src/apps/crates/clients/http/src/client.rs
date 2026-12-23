@@ -35,14 +35,37 @@ fn invalid(message: &'static str) -> Error {
 impl Client {
     /// Plain HTTP is supported only for loopback services. No ambient credentials.
     pub fn local(base: &str, config: Config) -> Result<Self, Error> {
-        Self::build(base, config, None)
+        Self::build(base, config, None, None)
     }
 
     pub fn authenticated(base: &str, config: Config, auth: Credentials) -> Result<Self, Error> {
-        Self::build(base, config, Some(auth))
+        Self::build(base, config, Some(auth), None)
     }
 
-    fn build(base: &str, config: Config, auth: Option<Credentials>) -> Result<Self, Error> {
+    /// Trust only this internal authority for this client. Other origins keep their own pools.
+    pub fn authenticated_with_ca(
+        base: &str,
+        config: Config,
+        auth: Credentials,
+        pem: &[u8],
+    ) -> Result<Self, Error> {
+        if !base.starts_with("https://") {
+            return Err(invalid("private CA requires HTTPS"));
+        }
+        let ca = reqwest::Certificate::from_pem_bundle(pem)
+            .map_err(|e| invalid("invalid private CA").with_source(e))?;
+        if ca.is_empty() {
+            return Err(invalid("missing private CA"));
+        }
+        Self::build(base, config, Some(auth), Some(ca))
+    }
+
+    fn build(
+        base: &str,
+        config: Config,
+        auth: Option<Credentials>,
+        roots: Option<Vec<reqwest::Certificate>>,
+    ) -> Result<Self, Error> {
         let url = Url::parse(base).map_err(|_| invalid("invalid HTTP base"))?;
         let loopback = url
             .host_str()
@@ -63,14 +86,21 @@ impl Client {
         {
             return Err(invalid("positive HTTP timeouts and concurrency required"));
         }
-        let pool = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(config.connect)
             .timeout(config.request)
             .pool_idle_timeout(config.idle)
-            .pool_max_idle_per_host(config.max_in_flight)
+            .pool_max_idle_per_host(config.max_in_flight);
+        if let Some(roots) = roots {
+            builder = builder.tls_built_in_root_certs(false);
+            for ca in roots {
+                builder = builder.add_root_certificate(ca);
+            }
+        }
+        let pool = builder
             .build()
             .map_err(|e| invalid("build HTTP pool").with_source(e))?;
         let gate = Shutdown::new(config.max_in_flight);

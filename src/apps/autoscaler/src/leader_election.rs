@@ -173,7 +173,7 @@ impl Election {
         let path = PathBuf::from(ACCOUNT);
         let ns = std::fs::read_to_string(path.join("namespace"))?;
         let pod = std::env::var("POD_UID")?;
-        if ns.trim() != format!("cp-{env}") || Uuid::parse_str(&pod)?.is_nil() {
+        if ns.trim() != crate::namespace(env) || Uuid::parse_str(&pod)?.is_nil() {
             return Err("wrong namespace or pod identity".into());
         }
         let ca = Certificate::from_pem(&std::fs::read(path.join("ca.crt"))?)?;
@@ -212,7 +212,7 @@ impl Election {
         {
             return Err("invalid deployment environment".into());
         }
-        let namespace = format!("cp-{env}");
+        let namespace = crate::namespace(env);
         let url = origin.join(&format!(
             "apis/coordination.k8s.io/v1/namespaces/{namespace}/leases/{LEASE}"
         ))?;

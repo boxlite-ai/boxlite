@@ -1,0 +1,160 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+const MOCK: &str = "mock-v1.0.0";
+
+fn ultra() -> Config {
+    serde_json::from_str(
+        &include_str!("../../../tests/fixtures/gcp.json")
+            .replace("next-dev-v1", "ultra-runner-v1")
+            .replace("next-dev", "ultra")
+            .replace("dev", "ultra")
+            .replace("example-next", "boxlite-dev-project")
+            .replace("example-releases", "ultra-mock-releases"),
+    )
+    .unwrap()
+}
+
+fn manifest() -> Value {
+    let mut value: Value = serde_json::from_slice(MANIFEST).unwrap();
+    value["tag"] = json!(MOCK);
+    value["mock_environment"] = json!("ultra");
+    let a = &mut value["runner_next"];
+    a["package_uri"] = json!(format!(
+        "gs://ultra-mock-releases/releases/{MOCK}/runner-next.tar.gz"
+    ));
+    for field in ["system_image", "data_image"] {
+        a[field]["path"] = json!(format!(
+            "projects/boxlite-dev-project/global/images/ultra-mock-{}",
+            field.split('_').next().unwrap()
+        ));
+    }
+    value
+}
+
+fn isolated(value: Value) -> (Cloud, String) {
+    let mut c = Cloud::local(ultra(), "http://127.0.0.1:1").unwrap();
+    let sha = format!("{:x}", Sha256::digest(value.to_string().as_bytes()));
+    c.transport.mock = Some(Arc::new(move |method, path, _, _| {
+        assert_eq!(method, Method::GET);
+        if path.ends_with("release-candidate.json") {
+            return Ok(serde_json::to_vec(&value)?);
+        }
+        if path.ends_with("instanceTemplates/ultra-runner-v1") {
+            return Ok(include_str!("../../../tests/fixtures/template.json")
+                .replace("next-dev-v1", "ultra-runner-v1")
+                .replace("next-dev", "ultra")
+                .replace("cp-dev-runner", "ultra-runner")
+                .replace("example-next", "boxlite-dev-project")
+                .into_bytes());
+        }
+        Ok(serde_json::to_vec(
+            &json!({"diskSizeGb":"20","status":"READY","id":if path.ends_with("-system"){"1234"}else{"1235"}}),
+        )?)
+    }));
+    (c, sha)
+}
+
+#[test]
+fn no_existing_stage_can_select_ultra_resources() {
+    assert_eq!(crate::namespace("ultra"), "ultra");
+    for stage in ["dev", "stage", "prod"] {
+        assert_eq!(crate::namespace(stage), format!("cp-{stage}"));
+        let mut crossed = ultra();
+        crossed.environment = stage.into();
+        crossed.pool_id = format!("{stage}-us-east5-next");
+        crossed.endpoints.api = format!("https://api.{stage}.internal:8443");
+        crossed.endpoints.envoy = format!("redis://envoy.{stage}.internal:6379");
+        crossed.endpoints.otlp = format!("http://otel.{stage}.internal:4318");
+        assert!(crossed.validate().is_err());
+    }
+    for field in ["network", "subnet", "project", "template", "bucket"] {
+        let mut bad = serde_json::to_value(ultra()).unwrap();
+        bad[field] = json!("stage");
+        assert!(
+            serde_json::from_value::<Config>(bad)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn mock_artifacts_and_batches_are_scoped() {
+    let (c, sha) = isolated(manifest());
+    let release = c.prepare(MOCK, &sha).await.unwrap();
+    let candidate = cloud().capacity(NOW).await.unwrap().candidates.remove(1);
+    let b = release.batch("p1", REQUEST, &candidate, 1).unwrap();
+    assert_eq!(b.body["namePattern"], "ultra-next-p1-####");
+    assert_eq!(
+        b.body["instanceProperties"]["labels"]["boxlite-stage"],
+        "ultra"
+    );
+    for field in ["namePattern", "sourceInstanceTemplate", "count"] {
+        let mut changed = b.clone();
+        changed.body[field] = json!("stage");
+        assert!(c.submit(&changed).await.is_err());
+    }
+    let receipt = Receipt {
+        operation_id: "op".into(),
+        operation_group_id: "group".into(),
+    };
+    let op = json!({"operationGroupId":"group","status":"DONE","operationType":"insert","targetId":"1",
+        "targetLink":"projects/boxlite-dev-project/zones/us-east5-a/instances/ultra-next-p1-0001"});
+    assert_eq!(b.report(&[], Some(receipt), &[op]).unwrap().unknown, 1);
+    for key in [
+        "mock_environment",
+        "system_image",
+        "data_image",
+        "package_uri",
+    ] {
+        let mut v = manifest();
+        if key == "mock_environment" {
+            v[key] = json!("dev");
+        } else if key == "package_uri" {
+            v["runner_next"][key] =
+                json!("gs://ultra-mock-releases/releases/v1/runner-next.tar.gz");
+        } else {
+            v["runner_next"][key]["path"] =
+                json!("projects/example-images/global/images/runner-v1");
+        }
+        let (c, sha) = isolated(v);
+        assert!(c.prepare(MOCK, &sha).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn shared_project_rejects_foreign_vms_and_synthetic_deletion() {
+    let (c, _) = isolated(manifest());
+    let mut value: Value = serde_json::from_str(
+        &vm(1)
+            .to_string()
+            .replace("next-p1", "ultra-next-p1")
+            .replace("example-next", "boxlite-dev-project"),
+    )
+    .unwrap();
+    value["labels"]["boxlite-stage"] = json!("ultra");
+    value["labels"]["boxlite-host"] = json!("1");
+    value["networkInterfaces"] = json!([{"network":"projects/boxlite-dev-project/global/networks/ultra","subnetwork":"projects/boxlite-dev-project/regions/us-east5/subnetworks/ultra"}]);
+    value["serviceAccounts"] =
+        json!([{"email":"ultra-runner@boxlite-dev-project.iam.gserviceaccount.com"}]);
+    let target = Vm::parse(&c.config, &value).unwrap();
+    assert!(c.delete(&target, REQUEST).await.is_err());
+    assert!(
+        c.resize_guarded(&target, 1024, REQUEST, || Ok(()))
+            .await
+            .is_err()
+    );
+    for key in [
+        "/labels/boxlite-stage",
+        "/serviceAccounts/0/email",
+        "/networkInterfaces/0/network",
+        "/networkInterfaces/0/subnetwork",
+        "/name",
+    ] {
+        let mut changed = value.clone();
+        *changed.pointer_mut(key).unwrap() = json!("stage");
+        assert!(Vm::parse(&c.config, &changed).is_err());
+    }
+}

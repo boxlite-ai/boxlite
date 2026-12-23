@@ -35,7 +35,10 @@ impl Pods {
     pub async fn list(&self, env: &str) -> Result<Vec<String>> {
         Key::Regions.name(env)?;
         let token = tokio::fs::read_to_string(format!("{ACCOUNT}/token")).await?;
-        let url = format!("https://kubernetes.default.svc/api/v1/namespaces/cp-{env}/pods");
+        let url = format!(
+            "https://kubernetes.default.svc/api/v1/namespaces/{}/pods",
+            crate::namespace(env)
+        );
         let mut cursor = String::new();
         let mut pods = BTreeSet::new();
         for _ in 0..32 {

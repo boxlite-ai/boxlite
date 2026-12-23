@@ -5,6 +5,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+mod ultra;
+
 const TAG: &str = "v1.0.0";
 const SHA: &str = include_str!("../../tests/fixtures/release-candidate.sha256");
 const MANIFEST: &[u8] = include_bytes!("../../tests/fixtures/release-candidate.json");

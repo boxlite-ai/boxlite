@@ -57,8 +57,9 @@ impl Validate for Settings {
             || self.pool.config_version != self.gcp.config_version
             || !matches!(
                 self.gcp.environment.as_str(),
-                "dev" | "stage" | "prod" | "local"
+                "dev" | "stage" | "prod" | "local" | "ultra"
             )
+            || (self.gcp.is_mock_pool() && self.pool.max_instances.min(region.max_instances) > 2)
             || !matches!(self.mode.as_str(), "observe" | "scale_out" | "auto")
             || self.slices.is_empty()
             || self.slices.len() > 256
@@ -91,7 +92,9 @@ impl Validate for Settings {
 impl Settings {
     fn successor(&self, old: &Self) -> Result<()> {
         self.pool.accept_after(&old.pool)?;
-        if self.gcp.pool_id != old.gcp.pool_id
+        if self.gcp.environment != old.gcp.environment
+            || self.gcp.pool_id != old.gcp.pool_id
+            || self.gcp.is_mock_pool() != old.gcp.is_mock_pool()
             || self.gcp.project != old.gcp.project
             || self.gcp.endpoints != old.gcp.endpoints
             || (self != old && self.pool.config_version <= old.pool.config_version)
@@ -190,11 +193,13 @@ pub async fn run() -> Result<()> {
     let pods = Arc::new(Pods::in_cluster()?);
     let cloud = Cloud::workload(cfg.clone())?;
     let token = required("CP_API_TOKEN")?;
-    let api = cp_http::Client::authenticated(
-        &cfg.endpoints.api,
-        Default::default(),
-        Arc::new(move || Ok(token.clone())),
-    )?;
+    let auth: cp_http::Credentials = Arc::new(move || Ok(token.clone()));
+    let api = if cfg.environment == "ultra" && env::var_os("CP_API_CA_FILE").is_some() {
+        let ca = tokio::fs::read(required("CP_API_CA_FILE")?).await?;
+        cp_http::Client::authenticated_with_ca(&cfg.endpoints.api, Default::default(), auth, &ca)?
+    } else {
+        cp_http::Client::authenticated(&cfg.endpoints.api, Default::default(), auth)?
+    };
     let listener = TcpListener::bind("0.0.0.0:8080").await?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let db = Database::connect(&required("CP_DATABASE_URL")?, &Default::default()).await?;
