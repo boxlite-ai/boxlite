@@ -8,7 +8,7 @@
 # - Python: pytest with -m "not integration"
 # - Node.js: vitest unit project
 # - Go: SDK, networking bridge, runner, image service and Secret Server; API: Jest with Postgres and Redis
-# - Dashboard: vitest with jsdom, v8 coverage
+# - Dashboard: Vitest coverage, browser journeys, Lighthouse and production sign-in
 # - Plugins: Python package tests and real CLI check/dist commands
 # - Nix: the flake dev shell builds the CLI and boots a box (non-blocking)
 name: Test
@@ -1357,6 +1357,7 @@ jobs:
       - name: Install Chromium for the dashboard
         run: yarn playwright-core install --with-deps --no-shell chromium
       - name: Check the rendered dashboard and Lighthouse budgets
+        id: quality
         working-directory: .
         timeout-minutes: 15
         run: make test:apps:dashboard:quality
@@ -1368,6 +1369,11 @@ jobs:
           path: target/dashboard-quality/
           retention-days: 7
           if-no-files-found: warn
+      - name: Check sign-in from the production dashboard build
+        if: ${{ !cancelled() && (steps.quality.outcome == 'success' || steps.quality.outcome == 'failure') }}
+        working-directory: .
+        timeout-minutes: 10
+        run: make test:apps:dashboard:production
 
   plugins:
     name: Plugin package coverage

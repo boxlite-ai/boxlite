@@ -124,6 +124,7 @@ help:
 	@echo "    make test:apps:dashboard    - Run Dashboard tests (FILTER=<pattern>)"
 	@echo "    make test:apps:dashboard:auth0 - Check Auth0 Forms and sign-in flows in a local browser"
 	@echo "    make test:apps:dashboard:quality - Run browser, accessibility and Lighthouse checks"
+	@echo "    make test:apps:dashboard:production - Check production dashboard packaging and sign-in in Chromium"
 
 	@echo "    make test:apps:ci-listener  - Run shared CI state contracts (optional local PostgreSQL)"
 	@echo "    make test:apps:github-ci-runner - Run standalone Listener boundary tests"

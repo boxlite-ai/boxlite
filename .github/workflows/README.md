@@ -375,18 +375,21 @@ require a separate `codecov/patch` status for every entry.
 
 ### Dashboard browser checks
 
-When selected, `Dashboard Tests` runs the browser phase on the same worker after coverage.
-The quality step has a 15-minute timeout. A failure blocks `Test (conclusion)`.
+When selected, `Dashboard Tests` runs two browser checks on the same worker after coverage.
+Either check can block `Test (conclusion)`.
 
 ```text
 Dashboard Tests
   |-- Unit tests --> Codecov
-  +-- Optimized preview on loopback --> mock worker --> fixture data
-        |-- Playwright + axe --> screenshots and violations
-        +-- Lighthouse CI    --> desktop and mobile reports
-                                 |
-                                 +-- dashboard-quality artifact (7 days)
+  |-- Mock preview (15 min) --> Playwright + axe and Lighthouse
+  |                             +-- dashboard-quality artifact (7 days)
+  +-- Production build (10 min) --> error page --> Console --> intercepted sign-in
 ```
+
+The production check runs after a passing or failing mock preview. It skips cancelled runs and skipped previews.
+
+Chromium follows **Return to BoxLite** and verifies the sign-in client ID and return address against a test identity provider.
+The check also rejects a production bundle containing `mockServiceWorker.js`.
 
 Playwright checks both themes across the Boxes list, cards and details. It exercises status filters, search, audit events and terminal sizing.
 
