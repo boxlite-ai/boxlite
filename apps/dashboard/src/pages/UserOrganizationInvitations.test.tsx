@@ -9,7 +9,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from 'react-router-dom'
 import { toast } from 'sonner'
-import { clear } from 'suspend-react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -86,7 +85,6 @@ describe('review regressions: UserOrganizationInvitations', () => {
 
   beforeEach(() => {
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    clear()
     vi.resetAllMocks()
     sessionStorage.clear()
     localStorage.clear()
@@ -137,6 +135,10 @@ describe('review regressions: UserOrganizationInvitations', () => {
           {strict ? <StrictMode>{page}</StrictMode> : page}
         </QueryClientProvider>,
       )
+    })
+    await vi.waitFor(async () => {
+      await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+      expect(host.querySelector('[data-testid="location"]')).not.toBeNull()
     })
   }
 

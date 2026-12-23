@@ -189,6 +189,21 @@ If the early request exhausts its retries before the application loads, the prov
 Registration can refresh the configuration.
 Mock builds wait for the service worker before requesting configuration.
 
+For a signed-in visit, measure the first visible Box name separately from the public frame.
+
+```text
+configuration → sign-in → registration check → organizations → selection → inventory → first visible Box name
+```
+
+Configuration and organizations render the same public frame while their queries are pending.
+Suspending either read can delay the next request until React retries the render, even after a fast response.
+Keep the organization query scoped to the account and wait for a successful read on each mount.
+
+An empty list opens organization setup. A failed initial read goes to the error boundary.
+
+To investigate a slow first row, compare the end of each response with the start of the next request in the Network panel.
+In the fleet preview, also check the `boxlite-fleet-ready` mark. It tracks the named fixture `worker-4` with no open dialog.
+
 Keep the bootstrap group first in [Vite](vite.config.mts). Rolldown assigns shared dependencies to the first matching group.
 Keep application helpers out of bootstrap so URL cleanup runs independently.
 
@@ -774,7 +789,9 @@ The walkthrough uses a dedicated `quickstart-code` type style: 14px monospaced
 text, 24px line height, normal letter spacing and preserved indentation. The
 10px tracked label style is reserved for labels. Code panes scroll horizontally
 instead of wrapping commands; longer sections show up to 420px before scrolling.
+
 File and local-terminal headers keep copy actions separate from the code.
+Keyboard users can focus and scroll the plain code while syntax highlighting loads, then focus the highlighted pane.
 
 Installation commands use the package manager's current release without fixed
 version numbers. Python uses `--upgrade` to update existing installations. Rust
