@@ -23,6 +23,8 @@ import { BoxUsagePeriod } from '../../usage/entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../../usage/entities/box-usage-period-archive.entity'
 import { RunnerService } from '../services/runner.service'
 import { JobService } from '../services/job.service'
+import { migrationSecretDelivery, SecretCredentialService } from '../services/secret-credential.service'
+import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 import { JobStateHandlerService } from '../services/job-state-handler.service'
 import { Job } from '../entities/job.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -93,6 +95,12 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
+    const runner = dataSource.createQueryRunner()
+    try {
+      await new AddSecretCredential1794873600000().up(runner)
+    } finally {
+      await runner.release()
+    }
     boxes = dataSource.getRepository(Box)
     migrations = dataSource.getRepository(BoxMigration)
     jobs = dataSource.getRepository(Job)
@@ -670,6 +678,109 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     })
     await manager.submitMigrationJobs()
   }
+
+  async function importWithSecrets(secrets: Box['secrets'], secretServer: boolean) {
+    const box = await parked('delivery')
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const job = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    const bindings = { secretNames: ['token'], secretServer }
+    await boxes.update(box.id, { secrets })
+    await dataSource.query(
+      `UPDATE box_migration m SET "updatedAt" = b."updatedAt", archive = m.archive || $2::jsonb
+       FROM box b WHERE b.id = $1 AND m."boxId" = b.id`,
+      [box.id, JSON.stringify({ bindings })],
+    )
+    await jobs.update(job.id, {
+      status: JobStatus.IN_PROGRESS,
+      payload: JSON.stringify({ ...job.getPayload(), bindings }),
+    })
+    const restore = await jobs.findOneByOrFail({ id: job.id })
+    return { box, restore }
+  }
+
+  it('delivers inline secrets only during the active import without persisting them on the job', async () => {
+    const secrets = [
+      { name: 'token', hosts: ['api.example.test'], headers: { Authorization: 'Bearer {value}' }, value: randomUUID() },
+    ]
+    const { box, restore } = await importWithSecrets(secrets, false)
+    expect(JSON.parse((await migrationSecretDelivery(dataSource.manager, restore)) ?? '')).toMatchObject({ secrets })
+    expect((await jobs.findOneByOrFail({ id: restore.id })).payload).not.toContain(secrets[0].value)
+    await migrations.update(box.id, { activeJobId: null })
+    expect(await migrationSecretDelivery(dataSource.manager, restore)).toBe(restore.payload)
+  })
+
+  it.each([
+    'active',
+    'stale box',
+    'stale job',
+    'wrong target',
+    'wrong sequence',
+    'cancel after issue',
+    'retarget after issue',
+    'finish after issue',
+    'change box after issue',
+    'replace job after issue',
+    'change sequence after issue',
+    'change operation after issue',
+    'disable target after issue',
+    'change target box after issue',
+  ])('limits Secret Server delivery to the active import (%s)', async (scenario) => {
+    const secretId = randomUUID()
+    const { box, restore } = await importWithSecrets(
+      [{ name: 'token', hosts: ['api.example.test'], headers: { Authorization: 'Bearer {value}' }, secretId }],
+      true,
+    )
+    if (scenario === 'stale box') await boxes.update(box.id, { name: 'changed' })
+    if (scenario === 'stale job') await migrations.update(box.id, { activeJobId: randomUUID() })
+    if (scenario === 'wrong target') await migrations.update(box.id, { runnerId: randomUUID() })
+    if (scenario === 'wrong sequence') await migrations.update(box.id, { targetSequence: 2 })
+    const delivery = await migrationSecretDelivery(dataSource.manager, restore)
+    expect((await jobs.findOneByOrFail({ id: restore.id })).payload).toEqual(restore.payload)
+    expect(restore.payload).not.toContain(secretId)
+    const { secretCredential, secrets } = JSON.parse(delivery ?? '')
+    expect(secrets).toBeUndefined()
+    if (scenario !== 'active' && !scenario.endsWith('after issue')) {
+      expect(secretCredential).toBeUndefined()
+      expect(await dataSource.query('SELECT id FROM secret_credential')).toHaveLength(0)
+      return
+    }
+    expect(secretCredential?.token).toMatch(/^bxsc_/)
+    const credentials = new SecretCredentialService(dataSource)
+    const consume = (runnerId: string) => credentials.consume(secretCredential.token, runnerId)
+    expect(await consume(drainingRunnerId)).toEqual({ active: false })
+    if (scenario === 'cancel after issue')
+      await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+    if (scenario === 'retarget after issue') await migrations.update(box.id, { runnerId: randomUUID() })
+    if (scenario === 'finish after issue')
+      await jobs.update(restore.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
+    if (scenario === 'change box after issue') await boxes.update(box.id, { pending: true })
+    if (scenario === 'replace job after issue') await migrations.update(box.id, { activeJobId: randomUUID() })
+    if (scenario === 'change sequence after issue') await migrations.update(box.id, { targetSequence: 2 })
+    if (scenario === 'change operation after issue') await migrations.update(box.id, { operationId: randomUUID() })
+    if (scenario === 'disable target after issue')
+      await dataSource.getRepository(Runner).update(targetRunnerId, { state: RunnerState.DISABLED })
+    if (scenario === 'change target box after issue')
+      await jobs.update(restore.id, { payload: JSON.stringify({ ...restore.getPayload(), targetBoxId: randomUUID() }) })
+    const attempts = await Promise.all([
+      consume(targetRunnerId),
+      new SecretCredentialService(observer).consume(secretCredential.token, targetRunnerId),
+    ])
+    if (scenario !== 'active') {
+      expect(attempts.map((result) => result.active)).toEqual([false, false])
+      return
+    }
+    expect(attempts.flatMap((r) => (r.active ? r.grants : []))).toEqual([{ secret_id: secretId }])
+    expect(attempts.filter((r) => r.active)).toMatchObject([
+      {
+        runner_id: targetRunnerId,
+        organization_id: organizationId,
+        box_id: box.id,
+        grants: [{ secret_id: secretId }],
+      },
+    ])
+  })
 
   it('checks the destination before assigning an Agent archive and never repeats the export while blocked', async () => {
     const box = await parked()

@@ -160,7 +160,9 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       } as any,
       {} as any,
     )
-    const config = { get: (key: string) => (key === 'checkpoint' ? settings : undefined) } as ConfigService
+    const config = {
+      get: (key: string) => (key === 'checkpoint' ? settings : key === 'boxOtel.endpointUrl' ? endpoint : undefined),
+    } as ConfigService
     service = new CheckpointService(dataSource, config, jobService, cache as any, archiveStore as never)
     receiver = new CheckpointJobReceiver(
       dataSource,
@@ -178,6 +180,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       repository,
       runnerSelection as never,
       events as unknown as EventEmitter2,
+      config as never,
     )
   })
 
@@ -191,6 +194,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   })
 
   beforeEach(async () => {
+    endpoint = undefined
     jobNotifications.length = 0
     uploadNotifications.lpush.mockReset().mockResolvedValue(1)
     await dataSource.query(
@@ -805,6 +809,25 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     expect(await boxes.findOneBy({ name: 'invalid-image-target' })).toBeNull()
     expect(await jobs.countBy({ type: JobType.IMPORT_CHECKPOINT })).toBe(0)
   })
+
+  let endpoint: string | undefined
+  it.each(['https://collector.example/v1', undefined])(
+    'builds the new Box environment with endpoint %s',
+    async (url) => {
+      endpoint = url
+      const checkpoint = await readyCheckpoint()
+      const target = await recovery.createBox(organization, checkpoint.id, 'telemetry', undefined)
+      const job = await jobs.findOneByOrFail({ type: JobType.IMPORT_CHECKPOINT, resourceId: target.id })
+      const operation = await dataSource.getRepository(CheckpointOperation).findOneByOrFail({ jobId: job.id })
+      expect(job.getPayload().platformEnv).toStrictEqual({
+        BOXLITE_BOX_ID: target.id,
+        BOXLITE_ORGANIZATION_ID: organizationId,
+        BOXLITE_REGION_ID: target.region,
+        ...(url ? { BOXLITE_OTEL_ENDPOINT: url } : {}),
+      })
+      expect(operation.platformEnv).toEqual(job.getPayload().platformEnv)
+    },
+  )
 
   it('creates a fresh target after source deletion with inherited settings and new platform identity', async () => {
     const checkpoint = await readyCheckpoint()

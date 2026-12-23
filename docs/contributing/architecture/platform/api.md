@@ -863,9 +863,17 @@ without values. The token uses 32 random bytes and expires 15 minutes after issu
 Boxes without secrets receive no credential. START_BOX reuses runtime state.
 
 The `secret_credential` table stores SHA-256 of the complete token, bound to the
-runner, Box, organization, and granted secret IDs. The job payload temporarily
-stores the bearer token; COMPLETED and FAILED updates remove it in the same
-transaction. Run migration `1794873600000` before deploying the API.
+runner, Box, organization, and granted secret IDs. A CREATE_BOX job temporarily
+stores the bearer token until a COMPLETED or FAILED update removes it
+atomically. Run migration `1794873600000` before deploying the API.
+
+The [Runner drain](#drain-a-runner) credential helper accepts an active
+import claim. It returns credentials separately from the stored job.
+The stored job contains no token or secret values.
+
+Issuance and redemption check the active job, operation, target sequence,
+Box version and assigned Runner. Ending the import, canceling drain or
+disabling the target prevents redemption.
 
 `POST /internal/v1/credentials/introspect` accepts `{token, runner_id}`.
 One conditional PostgreSQL UPDATE checks the runner, expiry and unused state
@@ -875,7 +883,7 @@ Invalid requests return only `{active:false}`; a wrong runner does not consume
 the credential. A second valid request is inactive and logs the credential ID
 as a replay warning. Recording logical Box deletion revokes its credentials in
 that same transaction, including deletion during checkpoint recovery. Physical
-deletion also cascades to credentials. Issuance locks the Box row and checks its
+deletion also cascades to credentials. CREATE_BOX issuance locks the Box row and checks its
 runner, organization and deletion state, so deletion cannot leave a newly issued
 credential behind. Credential insertion and CREATE_BOX job insertion share one
 transaction; a rejected duplicate job leaves no extra credential. The `box_id`

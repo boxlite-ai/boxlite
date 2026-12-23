@@ -847,6 +847,15 @@ The existing scheduler selects a compatible ready v2 runner; creation skips the
 warm pool. Box admission, the import operation and its job commit together, so
 quota, name conflicts or a checkpoint deleted during admission leave no job.
 
+Checkpoint creation of a new Box sets
+`BOXLITE_BOX_ID`, `BOXLITE_ORGANIZATION_ID` and `BOXLITE_REGION_ID` from
+the destination Box. The API includes `BOXLITE_OTEL_ENDPOINT` only when
+`BOX_OTEL_ENDPOINT_URL` is configured.
+
+Restore replaces the archived platform variables, drops the previous
+trace parent and trace state, and keeps ordinary environment variables.
+Retries use the values selected for that operation.
+
 `DELETE /api/v1/checkpoints/{id-or-name}` requires Box write permission and
 returns 204 after object and metadata deletion. It refuses active capture and
 pending or failed import use. `force=true` ignores absence only. Object deletion
