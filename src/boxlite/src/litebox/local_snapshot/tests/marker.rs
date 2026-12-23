@@ -37,7 +37,6 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
     Qcow2Helper::create_disk(&disk, true).unwrap().leak();
     let snapshots_dir = bx.config.box_home.join("snapshots");
     let first_dir = snapshots_dir.join("first");
-    let first_disk = first_dir.join("disk.qcow2");
     let marker = bx.config.box_home.join(".snapshot_pending");
 
     // WAL permits snapshot reads and the disk fork, but holds the first INSERT.
@@ -47,21 +46,27 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
         .unwrap();
     let first =
         tokio::spawn(async move { a.snapshots().create(Default::default(), "first").await });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !first_disk.exists() {
+    // The two-phase pending relation write happens before the disk fork and
+    // blocks behind the external writer; once the marker exists the first
+    // snapshot holds the box disk admission and is waiting on the DB.
+    let pending: serde_json::Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(&marker)
+                && let Ok(value) = serde_json::from_slice(&bytes)
+            {
+                break value;
+            }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("first snapshot did not reach the disk fork");
+    .expect("first snapshot did not record its pending intent");
 
     let locker = bx.disk_locker().unwrap();
     assert!(LockGuard::try_new(locker.as_ref()).is_none());
     let snapshots = b.snapshots();
     let mut second = Box::pin(snapshots.create(Default::default(), "second"));
     assert!(futures::poll!(&mut second).is_pending());
-    let pending: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
     assert_eq!(pending["snapshot_dir"], first_dir.to_str().unwrap());
     assert!(!snapshots_dir.join("second").exists());
 

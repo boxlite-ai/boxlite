@@ -8,6 +8,7 @@
 
 pub(crate) mod base_disk;
 mod boxes;
+pub(crate) mod disk_backing;
 mod images;
 pub(crate) mod migration;
 mod schema;
@@ -28,6 +29,10 @@ pub(crate) use boxes::BoxOrigin;
 pub use boxes::BoxStore;
 pub(crate) use boxes::mounts::Mounts;
 pub(crate) use boxes::outbound::SaveError;
+pub(crate) use disk_backing::{
+    BackingOwnerKind, DiskBackingStore, NewBackingRelation, PendingRelationOp,
+    canonical_path_string,
+};
 pub use images::{CachedImage, ImageIndexStore};
 pub(crate) use snapshot::SnapshotStore;
 

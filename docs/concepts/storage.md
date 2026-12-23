@@ -94,10 +94,29 @@ Attempt guest freeze → SIGSTOP → synchronous QCOW2 copy → SIGCONT → thaw
 
 On a single-threaded Tokio runtime, other tasks on that thread wait for the copy to finish.
 
-Removing a box can reclaim its clone base when no registered box or managed
-disk still uses it. A clone being registered or an incomplete disk check leaves
-the base in place. If the batch fails before any clone registers, the base can
-remain on disk.
+Removing a box reclaims unreferenced clone bases before it removes the box's
+snapshots, so a base that backs onto a source snapshot is collected while its
+parent still exists. Only bases with no registered box or managed disk left are
+reclaimed: a clone being registered, a surviving clone, or a recorded disk
+dependency leaves the base in place. If the batch fails before any clone registers,
+the base can remain on disk.
+
+A snapshot disk that a surviving box or clone base still backs onto is retained
+with its directory and dependency record when the owning box is force-removed.
+Runtime recovery keeps that directory while a dependency remains and removes it
+once the last dependent base is collected.
+
+Dependency checks read `disk_backing` rows and their `pending`/`committed` state.
+Before a disk mutation, affected rows are written as `pending`.
+Each mutation is committed only after its filesystem operation succeeds.
+
+When all relevant rows are committed, checks normally rely on the database alone.
+Any pending row, whether in flight or left by a crash, forces independent qcow2 header-chain scans.
+Startup orphan-base GC always keeps that header-chain guard as a safety net.
+Those scans are fail-closed and keep the disk on error.
+
+Startup recovery resolves pending rows by inspecting only their affected disk headers.
+Unreadable headers stay pending so later checks remain fail-closed.
 
 ## Box archive formats
 

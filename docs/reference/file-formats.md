@@ -123,9 +123,15 @@ separate manifest formats and version namespaces; see
 
 ## SQLite database
 
-BoxLite keeps box configuration and state (`box_config`, `box_state`), the image index
-(`image_index`), base disks (`base_disk`), and snapshots in one SQLite database. There are no
-per-box configuration files.
+BoxLite stores box configuration and state (`box_config`, `box_state`) in SQLite.
+It also stores the image index (`image_index`) and base disks (`base_disk`).
+Snapshots and QCOW2 backing relations (`disk_backing`) live in the same database.
+
+There are no per-box configuration files.
+The `disk_backing` table records each disk's backing path and `pending`/`committed` state.
+Mutations write pending rows before touching disk files and commit them after success.
+
+Checks trust committed rows and fall back to qcow2 header scans while pending rows exist.
 
 `box_config` indexes `id` (primary key) and `name` (`UNIQUE`), so box lookups by exact ID,
 exact name, and non-empty ID prefix run as indexed queries rather than full-table scans.

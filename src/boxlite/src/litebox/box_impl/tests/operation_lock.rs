@@ -1702,10 +1702,16 @@ async fn snapshot_create_restore_remove_and_marker_failure_release_admission() {
         Err(BoxliteError::InvalidState(_))
     ));
     assert_disk_admission_released(&bx);
-    // Detach the live disk using the production flattener, making removal safe.
+    // Detach the live disk using the production flattener, making removal safe,
+    // then synchronize the dependency index (the single DB write entry).
     let flat = runtime.layout.temp_dir().join("flat.qcow2");
     Qcow2Helper::flatten(&disk, &flat).unwrap();
     std::fs::rename(&flat, &disk).unwrap();
+    runtime
+        .snapshot_mgr
+        .disk_backing()
+        .sync_from_disk(crate::db::BackingOwnerKind::Box, bx.id().as_str(), &disk)
+        .unwrap();
     snapshots.remove(&snapshot.name).await.unwrap();
     assert!(snapshots.get(&snapshot.name).await.unwrap().is_none());
     assert!(!snapshot.disk_info.as_path().exists());
@@ -1938,4 +1944,572 @@ async fn stop_commit_tolerates_record_removed_after_lifecycle_admission() {
     assert!(!bx.auto_removed.load(Ordering::Acquire));
     assert!(runtime.box_manager.box_by_id(bx.id()).unwrap().is_none());
     assert_disk_admission_released(&bx);
+}
+
+/// Clone, then delete the clone and the source box normally: the clone base
+/// must be reclaimed before the source snapshot chain it backs onto.
+#[tokio::test]
+async fn clone_then_source_removal_reclaims_shared_base() {
+    use crate::disk::{read_backing_chain, read_backing_file_path};
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let bx = disk_test_backend(&source);
+    let disk = create_disk_for_test(&bx);
+    let snap = source
+        .snapshots()
+        .create(Default::default(), "S1")
+        .await
+        .unwrap();
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    let clone_bx = disk_test_backend(&clone);
+    let clone_disk = clone_bx.config.box_home.join("disks/disk.qcow2");
+    let chain = read_backing_chain(&clone_disk).unwrap();
+    assert_eq!(chain.len(), 2);
+    let base_a = chain[0].clone();
+    let s1 = snap.disk_info.to_path_buf();
+    assert_eq!(
+        s1.canonicalize().unwrap(),
+        std::path::PathBuf::from(read_backing_file_path(&base_a).unwrap().unwrap())
+            .canonicalize()
+            .unwrap(),
+        "base A must back onto the source snapshot S1"
+    );
+
+    runtime.remove_box(clone.id(), false).unwrap();
+    assert!(base_a.exists(), "source box still references base A");
+    runtime.remove_box(source.id(), false).unwrap();
+    assert!(
+        !base_a.exists(),
+        "base A leaked after clone-then-source removal"
+    );
+    assert!(
+        !s1.exists(),
+        "unreferenced source snapshot should be removed"
+    );
+    assert!(
+        runtime
+            .base_disk_mgr
+            .store()
+            .find_by_base_path(base_a.to_str().unwrap())
+            .unwrap()
+            .is_none(),
+        "base A row leaked after clone-then-source removal"
+    );
+    assert!(
+        !disk.exists(),
+        "source box directory should be gone when nothing was retained"
+    );
+
+    // Unrelated Box B can still remove a dependency-free snapshot and GC.
+    let b = persistent_disk_test_box(&runtime).await;
+    let b_bx = disk_test_backend(&b);
+    create_disk_for_test(&b_bx);
+    let _b1 = b
+        .snapshots()
+        .create(Default::default(), "B1")
+        .await
+        .unwrap();
+    let b2 = b
+        .snapshots()
+        .create(Default::default(), "B2")
+        .await
+        .unwrap();
+    b.snapshots().restore("B1").await.unwrap();
+    b.snapshots()
+        .remove(&b2.name)
+        .await
+        .expect("unrelated box B cannot remove dependency-free snapshot");
+    runtime
+        .base_disk_mgr
+        .gc_orphans(&runtime.layout.boxes_dir())
+        .expect("GC completes");
+}
+
+/// Deferred base GC must not delete the parent snapshot while the surviving
+/// base still backs onto it.
+#[tokio::test]
+async fn deferred_base_gc_retains_referenced_source_snapshot() {
+    use crate::disk::read_backing_chain;
+    use crate::lock::OwnedLockGuard;
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let bx = disk_test_backend(&source);
+    create_disk_for_test(&bx);
+    let snap = source
+        .snapshots()
+        .create(Default::default(), "S1")
+        .await
+        .unwrap();
+    let s1 = snap.disk_info.to_path_buf();
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    let clone_disk = disk_test_backend(&clone)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    let chain = read_backing_chain(&clone_disk).unwrap();
+    let base_a = chain[0].clone();
+    runtime.remove_box(clone.id(), false).unwrap();
+
+    // Hold another box's disk admission so base GC is skipped for this removal.
+    let other = persistent_disk_test_box(&runtime).await;
+    let other_bx = disk_test_backend(&other);
+    create_disk_for_test(&other_bx);
+    let _holder = OwnedLockGuard::new_async(other_bx.disk_locker().unwrap()).await;
+
+    runtime.remove_box(source.id(), false).unwrap();
+    assert!(base_a.exists(), "GC was expected to be deferred");
+    assert!(
+        s1.exists(),
+        "deferred GC deleted the snapshot still referenced by base A"
+    );
+    assert_eq!(
+        read_backing_chain(&base_a).unwrap(),
+        vec![s1.canonicalize().unwrap()],
+        "base A's backing chain is incomplete after source removal"
+    );
+
+    // Restarting the runtime preserves the retained snapshot directory.
+    drop(_holder);
+    drop(bx);
+    drop(other_bx);
+    drop(clone);
+    drop(source);
+    drop(other);
+    runtime.shutdown(None).await.unwrap();
+    drop(runtime);
+    let recovered = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        s1.exists(),
+        "runtime recovery deleted the retained snapshot still used by base A"
+    );
+    assert_eq!(
+        read_backing_chain(&base_a).unwrap(),
+        vec![s1.canonicalize().unwrap()]
+    );
+    recovered.shutdown(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn force_remove_source_preserves_live_clone_backing_chain() {
+    use crate::disk::read_backing_chain;
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let bx = disk_test_backend(&source);
+    create_disk_for_test(&bx);
+    source
+        .snapshots()
+        .create(Default::default(), "S1")
+        .await
+        .unwrap();
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    let clone_bx = disk_test_backend(&clone);
+    let clone_disk = clone_bx.config.box_home.join("disks/disk.qcow2");
+    let chain = read_backing_chain(&clone_disk).unwrap();
+    assert_eq!(chain.len(), 2);
+    let base_a = chain[0].clone();
+    let s1 = chain[1].clone();
+
+    runtime.remove_box(source.id(), true).unwrap();
+    assert_eq!(
+        read_backing_chain(&clone_disk).unwrap(),
+        chain,
+        "force removing the source box broke the live clone's backing chain"
+    );
+    assert!(chain.iter().all(|path| path.exists()));
+    assert!(
+        runtime.get(source.id().as_str()).await.unwrap().is_none(),
+        "source box row should be removed"
+    );
+
+    // Runtime restart must keep the retained snapshot for the clone.
+    let clone_id = clone.id().clone();
+    drop(bx);
+    drop(clone_bx);
+    drop(clone);
+    drop(source);
+    runtime.shutdown(None).await.unwrap();
+    drop(runtime);
+    let recovered = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        read_backing_chain(&clone_disk).unwrap(),
+        chain,
+        "recovery deleted a snapshot still referenced by the clone base"
+    );
+    assert!(chain.iter().all(|path| path.exists()));
+
+    // Removing the clone reclaims base A; the retained snapshot directory is
+    // cleaned on the next recovery once nothing references it.
+    recovered.remove_box(&clone_id, false).unwrap();
+    assert!(!base_a.exists());
+    recovered.shutdown(None).await.unwrap();
+    drop(recovered);
+    let final_runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        !s1.exists(),
+        "orphaned source snapshot directory should be cleaned after its last dependent is gone"
+    );
+    final_runtime.shutdown(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn force_removed_source_chain_does_not_block_other_box_gc() {
+    use crate::disk::read_backing_chain;
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let source_bx = disk_test_backend(&source);
+    create_disk_for_test(&source_bx);
+    source
+        .snapshots()
+        .create(Default::default(), "S1")
+        .await
+        .unwrap();
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    let clone_disk = disk_test_backend(&clone)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    let chain = read_backing_chain(&clone_disk).unwrap();
+    assert_eq!(chain.len(), 2);
+
+    // Force-removing the source must retain S1 for the live clone; a dangling
+    // base left here would make unrelated base GC fail closed below.
+    runtime.remove_box(source.id(), true).unwrap();
+    assert_eq!(read_backing_chain(&clone_disk).unwrap(), chain);
+    assert!(chain.iter().all(|path| path.exists()));
+
+    let other = persistent_disk_test_box(&runtime).await;
+    let other_bx = disk_test_backend(&other);
+    create_disk_for_test(&other_bx);
+    let other_clone = other.clone_box(Default::default(), None).await.unwrap();
+    let other_clone_disk = disk_test_backend(&other_clone)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    let other_base = read_backing_chain(&other_clone_disk).unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    runtime.remove_box(other_clone.id(), false).unwrap();
+    runtime.remove_box(other.id(), false).unwrap();
+    assert!(
+        !other_base.exists(),
+        "an unrelated box's clone base must still be reclaimed by GC"
+    );
+}
+
+#[tokio::test]
+async fn two_phase_snapshot_and_clone_ops_commit_without_pending_rows() {
+    use crate::disk::read_backing_chain;
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let source_bx = disk_test_backend(&source);
+    create_disk_for_test(&source_bx);
+    let snap = source
+        .snapshots()
+        .create(Default::default(), "S1")
+        .await
+        .unwrap();
+    let disk_backing = runtime.snapshot_mgr.disk_backing();
+    assert!(!disk_backing.has_pending().unwrap());
+    let snap_canonical = crate::db::canonical_path_string(&snap.disk_info.to_path_buf());
+    let snap_owners = disk_backing.owners_depending_on(&snap_canonical).unwrap();
+    assert!(
+        snap_owners.iter().any(|owner| owner.owner_kind == "box"
+            && owner.owner_id == source.id().as_str()
+            && owner.state == "committed"),
+        "snapshot create must commit the box -> snapshot relation: {snap_owners:?}"
+    );
+
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    assert!(!disk_backing.has_pending().unwrap());
+    let clone_disk = disk_test_backend(&clone)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    let chain = read_backing_chain(&clone_disk).unwrap();
+    let base = chain[0].clone();
+    let base_canonical = crate::db::canonical_path_string(&base);
+    let base_owners = disk_backing.owners_depending_on(&base_canonical).unwrap();
+    for box_id in [source.id().as_str(), clone.id().as_str()] {
+        assert!(
+            base_owners.iter().any(|owner| owner.owner_kind == "box"
+                && owner.owner_id == box_id
+                && owner.state == "committed"),
+            "clone relations must be committed for {box_id}: {base_owners:?}"
+        );
+    }
+
+    runtime.remove_box(source.id(), true).unwrap();
+    assert!(!disk_backing.has_pending().unwrap());
+    assert_eq!(read_backing_chain(&clone_disk).unwrap(), chain);
+    assert!(chain.iter().all(|path| path.exists()));
+
+    runtime.remove_box(clone.id(), false).unwrap();
+    assert!(!disk_backing.has_pending().unwrap());
+    assert!(!base.exists());
+    assert!(
+        disk_backing
+            .owners_depending_on(&base_canonical)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn source_removal_retries_base_gc_after_snapshot_cleanup() {
+    use crate::disk::read_backing_chain;
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let source_bx = disk_test_backend(&source);
+    create_disk_for_test(&source_bx);
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    let clone_disk = disk_test_backend(&clone)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    let base = read_backing_chain(&clone_disk).unwrap().remove(0);
+    source
+        .snapshots()
+        .create(Default::default(), "S1")
+        .await
+        .unwrap();
+
+    runtime.remove_box(clone.id(), false).unwrap();
+    assert!(
+        base.exists(),
+        "source and snapshot still reference the base"
+    );
+
+    runtime.remove_box(source.id(), false).unwrap();
+    assert!(
+        !base.exists(),
+        "base retained only by the removed snapshot must be retried and collected"
+    );
+    assert!(
+        runtime
+            .base_disk_mgr
+            .store()
+            .find_by_base_path(base.to_str().unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn force_remove_source_retains_two_snapshot_ancestor_chain() {
+    use crate::disk::read_backing_chain;
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let source_bx = disk_test_backend(&source);
+    create_disk_for_test(&source_bx);
+    source
+        .snapshots()
+        .create(Default::default(), "S1")
+        .await
+        .unwrap();
+    source
+        .snapshots()
+        .create(Default::default(), "S2")
+        .await
+        .unwrap();
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    let clone_disk = disk_test_backend(&clone)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    let chain = read_backing_chain(&clone_disk).unwrap();
+    assert_eq!(chain.len(), 3, "expected clone -> base -> S2 -> S1");
+
+    runtime.remove_box(source.id(), true).unwrap();
+    assert_eq!(read_backing_chain(&clone_disk).unwrap(), chain);
+    assert!(chain.iter().all(|path| path.exists()));
+
+    let clone_id = clone.id().clone();
+    drop(source_bx);
+    drop(clone);
+    drop(source);
+    runtime.shutdown(None).await.unwrap();
+    drop(runtime);
+    let recovered = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        read_backing_chain(&clone_disk).unwrap(),
+        chain,
+        "ancestor snapshot chain must survive restart"
+    );
+    assert!(
+        recovered.box_manager.box_by_id(&clone_id).unwrap().is_some(),
+        "clone remains registered"
+    );
+    recovered.shutdown(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn clone_provision_succeeds_when_relation_commit_fails() {
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let source_bx = disk_test_backend(&source);
+    create_disk_for_test(&source_bx);
+    let source_id = source.id().as_str().to_string();
+    let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER fail_clone_commit BEFORE UPDATE ON disk_backing \
+         WHEN NEW.state = 'committed' AND NEW.owner_kind = 'box' AND NEW.owner_id != '{source_id}' \
+         BEGIN SELECT RAISE(ABORT, 'injected commit failure'); END;"
+    ))
+    .unwrap();
+
+    let clone = source
+        .clone_box(Default::default(), None)
+        .await
+        .expect("persisted clone must not be reported as failed when relation commit fails");
+    assert!(
+        runtime.get(clone.id().as_str()).await.unwrap().is_some(),
+        "clone box remains visible after commit failure"
+    );
+    assert!(
+        runtime.snapshot_mgr.disk_backing().has_pending().unwrap(),
+        "relation stays pending for recovery"
+    );
+}
+
+#[tokio::test]
+async fn orphan_snapshot_cleanup_reclaims_parent_base_after_restart() {
+    use crate::disk::read_backing_chain;
+    use crate::runtime::options::BoxliteOptions;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let original = persistent_disk_test_box(&runtime).await;
+    let original_bx = disk_test_backend(&original);
+    create_disk_for_test(&original_bx);
+    let clone_b = original.clone_box(Default::default(), None).await.unwrap();
+    let b_bx = disk_test_backend(&clone_b);
+    let b_disk = b_bx.config.box_home.join("disks/disk.qcow2");
+    let base0 = read_backing_chain(&b_disk).unwrap().remove(0);
+
+    clone_b
+        .snapshots()
+        .create(Default::default(), "S1")
+        .await
+        .unwrap();
+    clone_b
+        .snapshots()
+        .create(Default::default(), "S2")
+        .await
+        .unwrap();
+    let final_clone = clone_b.clone_box(Default::default(), None).await.unwrap();
+
+    runtime.remove_box(original.id(), true).unwrap();
+    runtime.remove_box(clone_b.id(), true).unwrap();
+    runtime.remove_box(final_clone.id(), false).unwrap();
+    assert!(
+        base0.exists(),
+        "base retained by retained snapshots before recovery cleanup"
+    );
+
+    let b_id = clone_b.id().clone();
+    drop(original_bx);
+    drop(b_bx);
+    drop(original);
+    drop(clone_b);
+    drop(final_clone);
+    runtime.shutdown(None).await.unwrap();
+    drop(runtime);
+
+    let recovered = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        !base0.exists(),
+        "parent base must be reclaimed after orphan snapshot rows are cleaned"
+    );
+    assert!(
+        recovered
+            .base_disk_mgr
+            .store()
+            .find_by_base_path(base0.to_str().unwrap())
+            .unwrap()
+            .is_none(),
+        "base record must be reclaimed with its file"
+    );
+    assert_eq!(recovered.box_manager.box_by_id(&b_id).unwrap().is_none(), true);
+    recovered.shutdown(None).await.unwrap();
 }

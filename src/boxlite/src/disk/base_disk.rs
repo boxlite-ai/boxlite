@@ -78,6 +78,7 @@ use crate::disk::constants::filenames as disk_filenames;
 pub(crate) struct BaseDiskManager {
     bases_dir: PathBuf,
     store: BaseDiskStore,
+    disk_backing: crate::db::DiskBackingStore,
 }
 
 impl BaseDiskManager {
@@ -91,7 +92,17 @@ impl BaseDiskManager {
         let bases_dir = bases_dir
             .canonicalize()
             .unwrap_or_else(|_| bases_dir.clone());
-        Self { bases_dir, store }
+        let disk_backing = crate::db::DiskBackingStore::new(store.db().clone());
+        Self {
+            bases_dir,
+            store,
+            disk_backing,
+        }
+    }
+
+    /// The raw-header backing index (DB dependency store).
+    pub(crate) fn disk_backing(&self) -> &crate::db::DiskBackingStore {
+        &self.disk_backing
     }
 
     /// Expose the underlying store for direct queries (list, find, etc.).
@@ -181,6 +192,42 @@ impl BaseDiskManager {
             }
         }
         Ok(false)
+    }
+
+    /// Header-scan guard: true when any QCOW2 outside `excluded_box_home`
+    /// references `candidate` directly or transitively. Fail-closed.
+    pub(crate) fn external_backing_dependency(
+        &self,
+        boxes_dir: &Path,
+        excluded_box_home: &Path,
+        candidate: &Path,
+    ) -> bool {
+        external_backing_dependency(&self.bases_dir, boxes_dir, excluded_box_home, candidate)
+    }
+
+    /// True when the database records an external owner outside `dir` that
+    /// backs onto a path inside `dir`.
+    pub(crate) fn dir_has_backing_dependents(&self, dir: &Path) -> BoxliteResult<bool> {
+        let canonical = crate::db::canonical_path_string(dir);
+        self.disk_backing.has_external_backing_under(&canonical)
+    }
+
+    /// Header-chain fallback for retained snapshots in an orphaned directory.
+    pub(crate) fn orphan_dir_has_external_dependency(
+        &self,
+        boxes_dir: &Path,
+        orphan_dir: &Path,
+    ) -> bool {
+        for entry in walkdir::WalkDir::new(orphan_dir).into_iter().flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_file() || !path.extension().is_some_and(|ext| ext == "qcow2") {
+                continue;
+            }
+            if self.external_backing_dependency(boxes_dir, orphan_dir, path) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Every base file something still depends on, following chains to the end.
@@ -371,7 +418,13 @@ impl BaseDiskManager {
                 return Ok(0);
             }
         };
-        let referenced = self.referenced_backing_paths(boxes_dir)?;
+        let mut referenced = self.referenced_backing_paths(boxes_dir)?;
+        referenced.extend(
+            self.disk_backing
+                .live_backing_paths()?
+                .into_iter()
+                .map(PathBuf::from),
+        );
         let now = SystemTime::now();
 
         let mut removed = 0;
@@ -430,12 +483,29 @@ impl BaseDiskManager {
                 size_mb = metadata.len() / (1024 * 1024),
                 "GC: removing orphaned base disk (no DB record, no overlay reference)"
             );
+            let canonical = crate::db::canonical_path_string(&path);
+            let pending = match self
+                .disk_backing
+                .begin_relation_op(std::slice::from_ref(&canonical), &[])
+            {
+                Ok(op) => op,
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "GC: could not mark base rows pending");
+                    continue;
+                }
+            };
             match fs::remove_file(&path) {
                 Ok(()) => {
+                    if let Err(error) = pending.commit() {
+                        tracing::warn!(path = %path.display(), %error, "GC: could not clean base backing rows");
+                    }
                     removed += 1;
                     reclaimed_bytes += metadata.len();
                 }
-                Err(e) => tracing::warn!("GC: failed to remove {}: {}", path.display(), e),
+                Err(e) => {
+                    let _ = pending.abort_before_fs();
+                    tracing::warn!("GC: failed to remove {}: {}", path.display(), e);
+                }
             }
         }
 
@@ -469,6 +539,27 @@ impl BaseDiskManager {
 
         // Fork: move container → bases/{id}.qcow2, create COW child at original path
         let base_file = self.bases_dir.join(format!("{}.qcow2", base_disk_id));
+        let container_canonical = crate::db::canonical_path_string(&container);
+        let base_canonical = crate::db::canonical_path_string(&base_file);
+        let old_backing = super::read_backing_file_path(&container)?
+            .map(|path| crate::db::canonical_path_string(Path::new(&path)));
+        let mut new_relations = vec![crate::db::NewBackingRelation {
+            backing_path: base_canonical.clone(),
+            owner_kind: crate::db::BackingOwnerKind::Box,
+            owner_id: source_box_id.to_string(),
+            owner_disk_path: container_canonical.clone(),
+        }];
+        if let Some(backing) = old_backing {
+            new_relations.push(crate::db::NewBackingRelation {
+                backing_path: backing,
+                owner_kind: crate::db::BackingOwnerKind::Base,
+                owner_id: base_disk_id.as_str().to_string(),
+                owner_disk_path: base_canonical,
+            });
+        }
+        let pending = self
+            .disk_backing
+            .begin_relation_op(&[container_canonical], &new_relations)?;
         let forked = super::fork_qcow2(&container, &base_file)?;
         let disk_info = super::DiskInfo::from(&forked);
         // forked is persistent (won't be deleted on drop)
@@ -487,6 +578,7 @@ impl BaseDiskManager {
 
         // Track the source box's dependency on this base disk.
         self.store.add_ref(&disk.id, source_box_id)?;
+        self.disk_backing.commit_relation_op(pending)?;
 
         Ok(disk)
     }
@@ -514,6 +606,14 @@ impl BaseDiskManager {
 
         // Read parent BEFORE deleting file (we need the qcow2 header)
         let base_file = record.disk_info().to_path_buf();
+        let base_canonical = crate::db::canonical_path_string(&base_file);
+        let owners = match self.disk_backing.live_owners_depending_on(&base_canonical) {
+            Ok(owners) => owners,
+            Err(_) => return,
+        };
+        if !owners.is_empty() {
+            return;
+        }
         match self.has_backing_dependency(boxes_dir, &base_file) {
             Ok(false) => {}
             Ok(true) => return,
@@ -523,21 +623,41 @@ impl BaseDiskManager {
             }
         }
         let parent = match self.find_parent_base(&base_file) {
-            Ok(parent) => parent,
+            Ok(parent) => parent.or_else(|| {
+                self.disk_backing
+                    .backing_of_owner_disk(&base_canonical)
+                    .ok()
+                    .flatten()
+                    .map(PathBuf::from)
+            }),
             Err(error) => {
                 tracing::warn!(%base_disk_id, %error, "Could not inspect backing chain before deleting base");
                 return;
             }
         };
 
-        // Delete DB record and file
+        // Mark the base's own outgoing edge pending before deleting files.
+        let pending = match self
+            .disk_backing
+            .begin_relation_op(std::slice::from_ref(&base_canonical), &[])
+        {
+            Ok(op) => op,
+            Err(error) => {
+                tracing::warn!(%base_disk_id, %error, "Could not mark base backing row pending");
+                return;
+            }
+        };
         if let Err(error) = self.store.delete(record.id()) {
+            let _ = self.disk_backing.abort_relation_before_fs(pending);
             tracing::warn!(%base_disk_id, %error, "Could not remove base record");
             return;
         }
         if let Err(error) = fs::remove_file(&base_file) {
             tracing::warn!(%base_disk_id, %error, "Could not remove base file");
             return;
+        }
+        if let Err(error) = self.disk_backing.commit_relation_op(pending) {
+            tracing::warn!(%base_disk_id, %error, "Could not finalize base backing rows");
         }
 
         tracing::info!(
@@ -598,6 +718,70 @@ impl BaseDiskManager {
             _ => None,
         }
     }
+}
+
+/// Header-scan guard: true when any QCOW2 outside `excluded_box_home`
+/// references `candidate` directly or transitively. Fail-closed.
+pub(crate) fn external_backing_dependency(
+    bases_dir: &Path,
+    boxes_dir: &Path,
+    excluded_box_home: &Path,
+    candidate: &Path,
+) -> bool {
+    let Ok(candidate) = candidate.canonicalize() else {
+        return false;
+    };
+    let excluded = excluded_box_home
+        .canonicalize()
+        .unwrap_or_else(|_| excluded_box_home.to_path_buf());
+
+    let boxes = walkdir::WalkDir::new(boxes_dir)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 1 {
+                let path = entry.path();
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                return canonical != excluded;
+            }
+            entry.depth() != 2
+                || entry.file_name() == "disks"
+                || entry.file_name() == super::constants::dirs::SNAPSHOTS_DIR
+        });
+    let bases = walkdir::WalkDir::new(bases_dir).min_depth(1).max_depth(1);
+    for entry in boxes.chain(bases) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(%error, "Keeping dependency after incomplete disk walk");
+                return true;
+            }
+        };
+        let path = entry.path();
+        if entry.file_type().is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            tracing::warn!(path = %path.display(), "Keeping dependency beneath symlink");
+            return true;
+        }
+        if path == candidate
+            || entry.file_type().is_dir()
+            || !path.extension().is_some_and(|ext| ext == "qcow2")
+        {
+            continue;
+        }
+        match super::qcow2::chain_references(path, &candidate) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    path = %path.display(),
+                    "Keeping dependency after incomplete disk inspection"
+                );
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

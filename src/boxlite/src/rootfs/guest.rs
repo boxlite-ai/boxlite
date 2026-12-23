@@ -590,9 +590,8 @@ impl GuestRootfsManager {
     ///
     /// Queries the DB for all rootfs entries, then determines which to keep:
     /// - The current minimal rootfs entry (name == `current_minimal_key`)
-    /// - Entries whose base_path any box overlay backs onto (see
-    ///   [`BaseDiskManager::referenced_backing_paths`], which covers both
-    ///   `disk.qcow2` and `disks/guest-rootfs.qcow2`)
+    /// - Entries whose base_path any box overlay backs onto according to the
+    ///   header-chain scan OR the `disk_backing` dependency index
     fn gc_inner(
         &self,
         boxes_dir: &Path,
@@ -607,13 +606,21 @@ impl GuestRootfsManager {
             return Ok(0);
         }
 
-        // Collect all referenced backing file paths from box qcow2 overlays.
-        let referenced = self.base_disk_mgr.referenced_backing_paths(boxes_dir)?;
+        // Keep entries referenced by either independent guard: the
+        // fail-closed qcow2 header-chain scan or the disk_backing index.
+        let mut referenced = self.base_disk_mgr.referenced_backing_paths(boxes_dir)?;
+        referenced.extend(
+            self.base_disk_mgr
+                .disk_backing()
+                .live_backing_paths()?
+                .into_iter()
+                .map(PathBuf::from),
+        );
 
         tracing::info!(
             referenced_count = referenced.len(),
             total_records = records.len(),
-            "gc_inner: scanned boxes for references"
+            "gc_inner: collected referenced backings from dependency index"
         );
 
         let mut removed = 0;
@@ -623,9 +630,10 @@ impl GuestRootfsManager {
         for record in &records {
             let base_path = PathBuf::from(record.base_path());
             let version_key = record.name().unwrap_or("");
+            let base_canonical = PathBuf::from(crate::db::canonical_path_string(&base_path));
 
             // Keep entries referenced by existing boxes
-            if referenced.contains(&base_path) {
+            if referenced.contains(&base_canonical) {
                 preserved_referenced += 1;
                 continue;
             }
@@ -1133,6 +1141,10 @@ mod tests {
         std::fs::write(&qcow2_path, &buf).unwrap();
 
         let base_disk_mgr = BaseDiskManager::new(bases_dir, store);
+        base_disk_mgr
+            .disk_backing()
+            .sync_from_disk(crate::db::BackingOwnerKind::Box, "box-1", &qcow2_path)
+            .unwrap();
         let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
 
         let removed = mgr.gc_inner(&boxes_dir, None).unwrap();
@@ -1331,5 +1343,43 @@ mod tests {
             );
             prev = next;
         }
+    }
+
+    #[test]
+    fn test_gc_prunes_stale_committed_owner_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bases_dir = dir.path().join("bases");
+        let boxes_dir = dir.path().join("boxes");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        std::fs::create_dir_all(&boxes_dir).unwrap();
+        let store = test_store();
+        let stale_file = bases_dir.join("oldrootfs.ext4");
+        std::fs::write(&stale_file, "old rootfs").unwrap();
+        insert_rootfs_record(
+            &store,
+            "old00001",
+            "img-oldguest",
+            stale_file.to_str().unwrap(),
+        );
+        let base_mgr = BaseDiskManager::new(bases_dir, store);
+        // Migration backfilled a committed row for a legacy guest-rootfs overlay
+        // that startup subsequently removed; the owner file is gone.
+        let missing_owner = boxes_dir
+            .join("box-1")
+            .join("disks")
+            .join("guest-rootfs.qcow2");
+        base_mgr
+            .disk_backing()
+            .record(
+                &crate::db::canonical_path_string(&stale_file),
+                crate::db::BackingOwnerKind::Box,
+                "box-1",
+                &crate::db::canonical_path_string(&missing_owner),
+            )
+            .unwrap();
+        let mgr = GuestRootfsManager::new(base_mgr, dir.path().to_path_buf());
+        let removed = mgr.gc_inner(&boxes_dir, None).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!stale_file.exists());
     }
 }

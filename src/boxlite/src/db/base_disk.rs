@@ -87,6 +87,12 @@ impl BaseDiskStore {
         Self { db }
     }
 
+    /// Borrow the underlying database handle (to build sibling stores, e.g.
+    /// a `DiskBackingStore` sharing the same connection).
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
+    }
+
     /// Insert a new base disk record.
     ///
     /// Serializes `BaseDisk` to JSON and extracts queryable columns.
