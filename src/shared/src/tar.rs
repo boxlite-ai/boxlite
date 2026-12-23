@@ -14,6 +14,9 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+#[cfg(target_os = "linux")]
+mod confined;
+
 // ── Pack ──────────────────────────────────────────────────────────
 
 /// Controls how a source path is packed into a tar archive.
@@ -280,23 +283,40 @@ fn unpack_blocking(tar_path: &Path, dest: &Path, opts: &UnpackContext) -> Boxlit
     let mut tar_file = std::fs::File::open(tar_path).map_err(|e| {
         BoxliteError::Storage(format!("failed to open tar {}: {}", tar_path.display(), e))
     })?;
-    land(&mut tar_file, dest, opts, None, &|_| Ok(()), None, None)
+    land(
+        &mut tar_file,
+        dest,
+        opts,
+        Host(dest),
+        &|_| Ok(()),
+        None,
+        None,
+    )
+}
+
+/// Paths are relative to the selected destination. An empty name denotes
+/// the destination itself, including before the first entry decides its shape.
+trait Extraction {
+    fn metadata(&self, name: &Path, follow: bool) -> io::Result<std::fs::Metadata>;
+    fn prepare(&mut self, landing: &Landing, opts: &UnpackContext) -> BoxliteResult<()>;
+    fn create_dir(&self, name: &Path) -> io::Result<()>;
+    fn unpack<R: Read>(&self, entry: &mut tar::Entry<'_, R>, landed: &Landed) -> io::Result<()>;
 }
 
 /// Extract a tar archive read from `reader` to `dest`, each entry where
-/// [`Landing`] places it, once `refuse` has passed where it lands. Objects
-/// this copy creates go to `owner` at creation; objects that predate the
-/// copy keep their owner.
+/// [`Landing`] places it, once `refuse` has passed where it lands.
 fn extract_from_reader<R: Read>(
     reader: R,
     dest: &Path,
     opts: &UnpackContext,
-    owner: Option<&UnpackOwner>,
+    mut target: impl Extraction,
     refuse: &Refusal<'_>,
     mut report: Option<&mut UnpackReport>,
     cancelled: Option<&AtomicBool>,
 ) -> BoxliteResult<()> {
-    let mut landing = Landing::new(dest, opts.force_directory, (dest.exists(), dest.is_dir()));
+    let metadata = target.metadata(Path::new(""), true).ok();
+    let state = (metadata.is_some(), metadata.is_some_and(|m| m.is_dir()));
+    let mut landing = Landing::new(dest, opts.force_directory, state);
     let mut archive = tar::Archive::new(reader);
     archive.set_overwrite(opts.overwrite);
     let mut seen = HashSet::new();
@@ -316,13 +336,9 @@ fn extract_from_reader<R: Read>(
         }
         if undecided && landing.decided() {
             if !opts.overwrite {
-                // Components trim a terminal separator before the no-follow
-                // lookup. Asked once the first entry decided: an empty
-                // archive touches nothing, and a refusal still precedes any
-                // write.
-                check_copy_destination(dest.components().as_path(), true)?;
+                check_copy_destination(&target, dest, Path::new(""), true)?;
             }
-            landing.prepare(opts, owner)?;
+            target.prepare(&landing, opts)?;
         }
         let Some(landed) = placed else {
             continue;
@@ -332,7 +348,7 @@ fn extract_from_reader<R: Read>(
             continue;
         }
         if let Some(report) = report.as_deref_mut() {
-            record_paths(report, &mut seen, Some(dest), &landed.name);
+            record_paths(report, &mut seen, &target, &landed.name);
         }
         if !opts.overwrite {
             let directory = entry_is_directory(&file);
@@ -341,22 +357,18 @@ fn extract_from_reader<R: Read>(
                     if let std::collections::hash_map::Entry::Vacant(slot) =
                         directory_origins.entry(path.clone())
                     {
-                        let target = dest.join(&path);
-                        let created = match std::fs::create_dir(&target) {
+                        let created = match target.create_dir(&path) {
                             Ok(()) => true,
                             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                                check_copy_destination(&target, true)?;
+                                check_copy_destination(&target, dest, &path, true)?;
                                 false
                             }
                             Err(error) => return Err(copy_unpack_error(error)),
                         };
-                        if created {
-                            hand_over(&target, owner).map_err(copy_unpack_error)?;
-                        }
                         slot.insert(created);
                     }
                 } else {
-                    check_copy_destination(&dest.join(&path), false)?;
+                    check_copy_destination(&target, dest, &path, false)?;
                 }
             }
             if directory && directory_origins.get(&landed.name) == Some(&false) {
@@ -366,20 +378,9 @@ fn extract_from_reader<R: Read>(
         if entry_is_directory(&file) {
             directories.push((file, landed));
         } else {
-            unpack_at(&mut file, dest, &landed, owner).map_err(copy_unpack_error)?;
-            // A hard link adds a name to an inode whose owner must be preserved.
-            if file.header().entry_type().is_hard_link() {
-                continue;
-            }
-            // An entry that lands as the destination itself has an empty
-            // name; `dest.join("")` would append a trailing separator, which
-            // turns a no-follow chown of a symlink into ENOTDIR.
-            let landed_path = if landed.name.as_os_str().is_empty() {
-                dest.to_path_buf()
-            } else {
-                dest.join(&landed.name)
-            };
-            hand_over(&landed_path, owner).map_err(copy_unpack_error)?;
+            target
+                .unpack(&mut file, &landed)
+                .map_err(copy_unpack_error)?;
         }
     }
     // A root landing as `dest` sorts last, so its mode comes last.
@@ -387,16 +388,9 @@ fn extract_from_reader<R: Read>(
     check_unpack_cancelled(cancelled)?;
     for (mut dir, landed) in directories {
         check_unpack_cancelled(cancelled)?;
-        let target = if landed.name.as_os_str().is_empty() {
-            dest.to_path_buf()
-        } else {
-            dest.join(&landed.name)
-        };
-        let preexisting = target.symlink_metadata().is_ok();
-        unpack_at(&mut dir, dest, &landed, owner).map_err(copy_unpack_error)?;
-        if !preexisting {
-            hand_over(&target, owner).map_err(copy_unpack_error)?;
-        }
+        target
+            .unpack(&mut dir, &landed)
+            .map_err(copy_unpack_error)?;
     }
     if let Some(report) = report {
         report.destination_written =
@@ -417,12 +411,12 @@ fn land<R: Read>(
     reader: &mut R,
     dest: &Path,
     opts: &UnpackContext,
-    owner: Option<&UnpackOwner>,
+    target: impl Extraction,
     refuse: &Refusal<'_>,
     report: Option<&mut UnpackReport>,
     cancelled: Option<&AtomicBool>,
 ) -> BoxliteResult<()> {
-    extract_from_reader(&mut *reader, dest, opts, owner, refuse, report, cancelled)?;
+    extract_from_reader(&mut *reader, dest, opts, target, refuse, report, cancelled)?;
     // Extraction can finish before the byte stream ends: tar-rs stops at the
     // archive end marker. Drain the raw stream so a terminal producer error
     // cannot become success.
@@ -538,9 +532,8 @@ impl Landing {
         Ok(Shape::File(name))
     }
 
-    /// Ready the destination for what the first entry decided, handing
-    /// directories this creates to `owner`.
-    fn prepare(&self, opts: &UnpackContext, owner: Option<&UnpackOwner>) -> BoxliteResult<()> {
+    /// Ready the host destination for what the first entry decided.
+    fn prepare(&self, opts: &UnpackContext) -> BoxliteResult<()> {
         let dest = &self.dest;
         if self.lands_a_file() {
             if let Some(parent) = dest
@@ -553,7 +546,7 @@ impl Landing {
                         dest.display()
                     )));
                 }
-                create_parents_owned(parent, owner).map_err(copy_unpack_error)?;
+                create_parents(parent).map_err(copy_unpack_error)?;
             }
         } else if !self.dest_exists {
             if !opts.mkdir_parents {
@@ -562,7 +555,7 @@ impl Landing {
                     dest.display()
                 )));
             }
-            create_parents_owned(dest, owner).map_err(copy_unpack_error)?;
+            create_parents(dest).map_err(copy_unpack_error)?;
         }
         if self.dest_exists && !self.dest_is_dir && !opts.overwrite {
             return Err(BoxliteError::AlreadyExists(format!(
@@ -696,14 +689,13 @@ fn unpack_at<R: Read>(
     entry: &mut tar::Entry<'_, R>,
     dest: &Path,
     landed: &Landed,
-    owner: Option<&UnpackOwner>,
 ) -> io::Result<()> {
     if landed.name.as_os_str().is_empty() {
         return entry.unpack(dest).map(drop);
     }
     let path = dest.join(&landed.name);
     let parent = path.parent().unwrap_or(dest);
-    create_dirs_inside(dest, parent, owner)?;
+    create_dirs_inside(dest, parent)?;
     let base = inside(dest, parent)?;
     match &landed.link {
         // `Entry::unpack` would resolve the target from the working directory.
@@ -719,81 +711,56 @@ fn unpack_at<R: Read>(
     }
 }
 
-fn check_copy_destination(path: &Path, directory: bool) -> BoxliteResult<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if !(directory && metadata.is_dir()) => Err(BoxliteError::AlreadyExists(
-            format!("destination {} exists and overwrite=false", path.display()),
-        )),
+struct Host<'a>(&'a Path);
+
+impl Extraction for Host<'_> {
+    fn metadata(&self, name: &Path, follow: bool) -> io::Result<std::fs::Metadata> {
+        let path = if name.as_os_str().is_empty() {
+            self.0.to_path_buf()
+        } else {
+            self.0.join(name)
+        };
+        if follow {
+            path.metadata()
+        } else {
+            path.components().as_path().symlink_metadata()
+        }
+    }
+
+    fn create_dir(&self, name: &Path) -> io::Result<()> {
+        std::fs::create_dir(self.0.join(name))
+    }
+
+    fn prepare(&mut self, landing: &Landing, opts: &UnpackContext) -> BoxliteResult<()> {
+        landing.prepare(opts)
+    }
+
+    fn unpack<R: Read>(&self, entry: &mut tar::Entry<'_, R>, landed: &Landed) -> io::Result<()> {
+        unpack_at(entry, self.0, landed)
+    }
+}
+
+fn check_copy_destination(
+    target: &impl Extraction,
+    dest: &Path,
+    name: &Path,
+    directory: bool,
+) -> BoxliteResult<()> {
+    match target.metadata(name, false) {
+        Ok(metadata) if !(directory && metadata.is_dir()) => {
+            Err(BoxliteError::AlreadyExists(format!(
+                "destination {} exists and overwrite=false",
+                dest.join(name).components().as_path().display()
+            )))
+        }
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(copy_unpack_error(error)),
         _ => Ok(()),
     }
 }
 
-/// The guest rootfs stays pinned for the entire ownership handoff.
-struct UnpackOwner {
-    rootfs: PathBuf,
-    anchor: std::fs::File,
-    uid: u32,
-    gid: u32,
-}
-
-/// Resolve every parent inside the rootfs; do not follow the leaf symlink.
-fn hand_over(path: &Path, owner: Option<&UnpackOwner>) -> io::Result<()> {
-    let Some(owner) = owner else {
-        return Ok(());
-    };
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-        let relative = path
-            .strip_prefix(&owner.rootfs)
-            .map_err(|_| io::Error::from_raw_os_error(nix::libc::EXDEV))?;
-        let leaf = relative
-            .file_name()
-            .ok_or_else(|| io::Error::from_raw_os_error(nix::libc::EINVAL))?;
-        let parent = relative
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty());
-        let how = nix::fcntl::OpenHow::new()
-            .flags(
-                nix::fcntl::OFlag::O_PATH
-                    | nix::fcntl::OFlag::O_DIRECTORY
-                    | nix::fcntl::OFlag::O_CLOEXEC,
-            )
-            .resolve(
-                nix::fcntl::ResolveFlag::RESOLVE_IN_ROOT
-                    | nix::fcntl::ResolveFlag::RESOLVE_NO_MAGICLINKS,
-            );
-        let fd = nix::fcntl::openat2(
-            owner.anchor.as_raw_fd(),
-            parent.unwrap_or(Path::new(".")),
-            how,
-        )?;
-        // SAFETY: openat2 returns a fresh descriptor owned by this scope.
-        let parent = unsafe { OwnedFd::from_raw_fd(fd) };
-        nix::unistd::fchownat(
-            Some(parent.as_raw_fd()),
-            Path::new(leaf),
-            Some(nix::unistd::Uid::from_raw(owner.uid)),
-            Some(nix::unistd::Gid::from_raw(owner.gid)),
-            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-        )
-        .map_err(io::Error::from)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (path, &owner.rootfs, &owner.anchor, owner.uid, owner.gid);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "guest ownership requires Linux",
-        ))
-    }
-}
-
 /// Create the directories missing above `dir` (up to and including it),
-/// outermost first, handing each one this creates to `owner`.
-fn create_parents_owned(dir: &Path, owner: Option<&UnpackOwner>) -> io::Result<()> {
+/// outermost first.
+fn create_parents(dir: &Path) -> io::Result<()> {
     let missing: Vec<&Path> = dir
         .ancestors()
         .take_while(|dir| !dir.as_os_str().is_empty())
@@ -803,15 +770,13 @@ fn create_parents_owned(dir: &Path, owner: Option<&UnpackOwner>) -> io::Result<(
         std::fs::create_dir(dir).map_err(|e| {
             io::Error::new(e.kind(), format!("{e} when creating {}", dir.display()))
         })?;
-        hand_over(dir, owner)?;
     }
     Ok(())
 }
 
 /// Create the directories missing down to `dir`, each once its parent
-/// resolves inside `dest`, as tar-rs's `ensure_dir_created` does, handing
-/// each one this creates to `owner`.
-fn create_dirs_inside(dest: &Path, dir: &Path, owner: Option<&UnpackOwner>) -> io::Result<()> {
+/// resolves inside `dest`, as tar-rs's `ensure_dir_created` does.
+fn create_dirs_inside(dest: &Path, dir: &Path) -> io::Result<()> {
     let missing: Vec<&Path> = dir
         .ancestors()
         .take_while(|dir| dir.symlink_metadata().is_err())
@@ -823,7 +788,6 @@ fn create_dirs_inside(dest: &Path, dir: &Path, owner: Option<&UnpackOwner>) -> i
         std::fs::create_dir_all(dir).map_err(|e| {
             io::Error::new(e.kind(), format!("{e} when creating dir {}", dir.display()))
         })?;
-        hand_over(dir, owner)?;
     }
     Ok(())
 }
@@ -850,18 +814,11 @@ fn inside(dest: &Path, path: &Path) -> io::Result<PathBuf> {
     )))
 }
 
-/// Record `path` — sanitized, plus every directory its name implies,
-/// outermost first — in `report`, deduplicated through `seen`. A tar need not
-/// carry an entry for a directory it puts files in, and extraction conjures
-/// the missing ones regardless (`tar-0.4.45/src/entry.rs`,
-/// `ensure_dir_created`), so the implied directories are reported too: the
-/// guest hands the box user only what the report names. When `existing_root`
-/// is present, directories that predate their first archive occurrence are
-/// also recorded before extraction can create or replace them.
+/// Record each landing and its implied directories before creating them.
 fn record_paths(
     report: &mut UnpackReport,
     seen: &mut HashSet<PathBuf>,
-    existing_root: Option<&Path>,
+    target: &impl Extraction,
     path: &Path,
 ) {
     let Some(sanitized) = sanitize_entry_path(path) else {
@@ -869,10 +826,8 @@ fn record_paths(
     };
     for step in implied_dirs_then_self(&sanitized) {
         if seen.insert(step.clone()) {
-            if let Some(root) = existing_root {
-                if root.join(&step).is_dir() {
-                    report.preexisting_dirs.push(step.clone());
-                }
+            if target.metadata(&step, true).is_ok_and(|m| m.is_dir()) {
+                report.preexisting_dirs.push(step.clone());
             }
             report.entry_paths.push(step);
         }
@@ -1033,17 +988,6 @@ where
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelUnpackOnDrop(Arc::clone(&cancelled));
     let unpack = tokio::task::spawn_blocking(move || {
-        let owner = owner
-            .map(|(rootfs, uid, gid)| {
-                std::fs::File::open(&rootfs).map(|anchor| UnpackOwner {
-                    rootfs,
-                    anchor,
-                    uid,
-                    gid,
-                })
-            })
-            .transpose()
-            .map_err(copy_unpack_error)?;
         let cancel_flag = Arc::clone(&cancelled);
         let mut reader = PipeReader {
             rx,
@@ -1051,15 +995,31 @@ where
             cancelled,
         };
         let mut report = UnpackReport::default();
-        land(
-            &mut reader,
-            &dest,
-            &opts,
-            owner.as_ref(),
-            &refuse,
-            Some(&mut report),
-            Some(&cancel_flag),
-        )?;
+        let output = Some(&mut report);
+        let cancel = Some(cancel_flag.as_ref());
+        match owner {
+            None => land(
+                &mut reader,
+                &dest,
+                &opts,
+                Host(&dest),
+                &refuse,
+                output,
+                cancel,
+            )?,
+            #[cfg(target_os = "linux")]
+            Some((rootfs, uid, gid)) => {
+                let target =
+                    confined::Guest::new(&rootfs, &dest, uid, gid).map_err(copy_unpack_error)?;
+                land(&mut reader, &dest, &opts, target, &refuse, output, cancel)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            Some(_) => {
+                return Err(BoxliteError::Storage(
+                    "guest extraction requires Linux".into(),
+                ))
+            }
+        }
         Ok(report)
     });
     let result = unpack.await;
@@ -1070,8 +1030,8 @@ where
 }
 
 /// Upload into a guest's rootfs directory, handing every object this copy
-/// creates to the box user. Ownership resolves parents inside the pinned
-/// `rootfs`; ordinary host unpacking keeps `unpack_stream`/`unpack`. The
+/// creates to the box user. Resolve the request inside the pinned `rootfs`
+/// and archive entries beneath the selected destination directory. The
 /// caller supplies the container's uid and gid and holds its mount gate for the
 /// transfer; `refuse` receives each entry's landing path relative to `dest`.
 pub async fn unpack_stream_owned<F>(
@@ -1092,6 +1052,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod owned_dest;
     mod streaming;
 
     use super::*;
@@ -2057,7 +2019,7 @@ mod tests {
             reader,
             tmp.path(),
             &uc(false, true, true),
-            None,
+            Host(tmp.path()),
             &|_| Ok(()),
             None,
             None,

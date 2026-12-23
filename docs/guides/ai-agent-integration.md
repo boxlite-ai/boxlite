@@ -478,6 +478,11 @@ not exist creates `DEST` holding the contents of `SRC`; copying it to an existin
 puts it at `DEST/SRC`. Spell the source `SRC/.` to copy the contents in both cases. A copy
 writes straight into `DEST`, so one that fails partway keeps what it already wrote.
 
+**Destination links in `copy_in` resolve inside the box.** For example, if `/lib` points
+to `/usr/lib`, copying to `/lib/tool` writes to the box's `/usr/lib/tool`. Relative
+links resolve from their parent directory and stop at the box's root. When copying a
+tree, archive entries and hard link targets must stay within the destination directory.
+
 **Ownership (`copy_in` only):** files arriving in the box are owned by its exec user (the
 image's `USER`, or the `user` you set on `BoxOptions`), so an agent running as a non-root
 user can read them without any `chmod`/`chown` of its own. Directories created to hold the
