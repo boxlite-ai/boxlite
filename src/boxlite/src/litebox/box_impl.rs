@@ -2118,7 +2118,7 @@ fn fence_box_paused(
     box_id: &BoxID,
     state: &RwLock<BoxState>,
     runtime: &crate::runtime::rt_impl::RuntimeImpl,
-) {
+) -> bool {
     let mut guard = state.write();
     let mut snapshot = guard.clone();
     snapshot.force_status(BoxStatus::Paused);
@@ -2128,15 +2128,22 @@ fn fence_box_paused(
             %error,
             "failed to persist paused fence after checkpoint resume failure; keeping previous in-memory state"
         );
-        return;
+        return false;
     }
     *guard = snapshot;
+    true
 }
 
-fn paused_fence_error(error: BoxliteError, box_id: &BoxID) -> BoxliteError {
-    let note = format!(
-        "box {box_id} remains fenced as paused because VM resume failed; call stop() to clean up"
-    );
+fn paused_fence_error(error: BoxliteError, box_id: &BoxID, fence_persisted: bool) -> BoxliteError {
+    let note = if fence_persisted {
+        format!(
+            "box {box_id} remains fenced as paused because VM resume failed; call stop() to clean up"
+        )
+    } else {
+        format!(
+            "VM resume failed and persisting paused state for box {box_id} also failed; call stop() to clean up"
+        )
+    };
     match error {
         BoxliteError::Engine(msg) => BoxliteError::Engine(format!("{msg}; {note}")),
         BoxliteError::InvalidState(msg) => BoxliteError::InvalidState(format!("{msg}; {note}")),
@@ -2254,9 +2261,11 @@ impl BoxImpl {
             }));
 
             let vm_left_paused = resume_failed.load(Ordering::Acquire);
-            if vm_left_paused {
-                fence_box_paused(&box_id, &state, &runtime);
-            }
+            let fence_persisted = if vm_left_paused {
+                fence_box_paused(&box_id, &state, &runtime)
+            } else {
+                false
+            };
 
             // Pause/resume can reset host vsock connections.
             // Reset the cached H2 channel so subsequent RPCs on this handle reconnect.
@@ -2269,7 +2278,7 @@ impl BoxImpl {
                 let error = result.err().unwrap_or_else(|| {
                     BoxliteError::Engine("VM resume failed after checkpoint capture".into())
                 });
-                return Err(paused_fence_error(error, &box_id));
+                return Err(paused_fence_error(error, &box_id, fence_persisted));
             }
             result?;
 
@@ -3988,9 +3997,9 @@ mod tests {
         let before = bx.state.read().clone();
         let db_before = bx.runtime.box_manager.update_box(bx.id()).unwrap();
 
-        with_save_box_failure(bx, || {
-            fence_box_paused(bx.id(), &bx.state, &bx.runtime);
-        });
+        let fence_persisted =
+            with_save_box_failure(bx, || fence_box_paused(bx.id(), &bx.state, &bx.runtime));
+        assert!(!fence_persisted);
 
         let after = bx.state.read().clone();
         assert_eq!(after.status, before.status);
@@ -4000,6 +4009,21 @@ mod tests {
         assert_eq!(db_after.status, db_before.status);
         assert_eq!(db_after.pid, db_before.pid);
         assert_eq!(db_after.started_at, db_before.started_at);
+
+        let unpersisted_err = paused_fence_error(
+            BoxliteError::Engine("resume failed".into()),
+            bx.id(),
+            fence_persisted,
+        );
+        let unpersisted_msg = unpersisted_err.to_string();
+        assert!(!unpersisted_msg.contains("remains fenced as paused"));
+        assert!(unpersisted_msg.contains("persisting paused state"));
+        assert!(unpersisted_msg.contains("also failed"));
+
+        let persisted_err =
+            paused_fence_error(BoxliteError::Engine("resume failed".into()), bx.id(), true);
+        let persisted_msg = persisted_err.to_string();
+        assert!(persisted_msg.contains("remains fenced as paused"));
     }
 }
 
