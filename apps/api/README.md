@@ -2745,7 +2745,8 @@ Audit metadata excludes command arguments, including the entire `cmd` and `entry
 fields on Box creation, as well as file contents, SSH secrets, tunnel tokens,
 attach tickets, and raw configuration bodies. Terminal resize, file download, metrics,
 runner/box/job callbacks, preview readiness and access exchanges, and onboarding helpers
-receive no new audit. Webhook portal access remains unchanged.
+receive no new audit. Webhook callback saves, removals, tests and signing secret
+requests record the organization ID. Audit metadata omits callback URLs and secrets.
 MCP calls inherit the target REST operation's audit without a second MCP record.
 Attach-ticket metadata accepts only string execution IDs; invalid objects and arrays
 are excluded before request validation runs.

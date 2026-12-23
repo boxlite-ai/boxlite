@@ -141,6 +141,7 @@ flowchart LR
     subgraph tenancy["Tenancy · access · audit"]
         t_org["organization"]
         t_orguser["organization_user"]
+        t_callback["organization_webhook"]
         t_role["organization_role"]
         t_invite["organization_invitation"]
         t_assign["organization_role_assignment"]
@@ -175,6 +176,7 @@ flowchart LR
     end
 
     t_orguser ==>|"organizationId"| t_org
+    t_callback ==>|"organizationId"| t_org
     t_role ==>|"organizationId"| t_org
     t_invite ==>|"organizationId"| t_org
     t_assign ==>|"organizationId, userId"| t_orguser
@@ -230,6 +232,7 @@ referred pointing at an id that no longer resolves.
 | From                                     | Column(s)                    | To                             | Enforcement | On delete |
 | ---------------------------------------- | ---------------------------- | ------------------------------ | ----------- | --------- |
 | `organization_user`                      | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
+| `organization_webhook`                   | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_role`                      | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_invitation`                | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_role_assignment`           | `organizationId`, `userId`   | `organization_user` (PK)       | foreign key | `CASCADE` |
@@ -321,6 +324,14 @@ state inline.
 
 The partial index `organization_referred_by_organization_idx` covers organizations with
 a non-null `referredByOrganizationId`. Deleting the inviter preserves the recorded ID.
+
+### `organization_webhook`
+
+One optional [callback](../../../../apps/api/src/webhook/README.md#organization-callback)
+per organization. The primary key is `organizationId`. The API encrypts `url`
+and `appliedUrl` and records the Svix endpoint ID, revision, synchronization status,
+retry count and last error code. A partial index on non-null `nextRetryAt` speeds
+up retry scans. Svix holds the signing secret.
 
 ### `organization_activation_facts`
 

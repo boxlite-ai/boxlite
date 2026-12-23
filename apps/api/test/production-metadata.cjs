@@ -52,4 +52,5 @@ test('production API discovers the permission and lifecycle migrations', async (
   assert.ok(names.includes('AddSecretReadScope1796169600001'), 'missing read permission migration')
   assert.ok(names.includes('BoxSecretCleanup1796083200000'), 'missing cleanup migration')
   assert.ok(names.includes('AddWebhookScope1797200000000'), 'missing webhook permission migration')
+  assert.ok(names.includes('AddOrganizationWebhook1797900000000'), 'missing organization callback migration')
 })

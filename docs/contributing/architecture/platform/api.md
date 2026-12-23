@@ -552,11 +552,17 @@ Platform operators register and manage runners through the administrator API. Ru
 </details>
 
 <details>
-<summary><b>Webhooks and audit</b> · 8 routes</summary>
+<summary><b>Webhooks and audit</b> · 14 routes</summary>
 
 | Method | Path                                                                         | What it does                                               |
 | ------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Returns a Svix portal token and URL to an authorized caller. |
+| `GET` | `/webhooks/organizations/{organizationId}/callback` | Reads the callback and its synchronization status. |
+| `PUT` | `/webhooks/organizations/{organizationId}/callback` | Saves the organization's single callback URL. |
+| `DELETE` | `/webhooks/organizations/{organizationId}/callback` | Removes the managed subscription. |
+| `POST` | `/webhooks/organizations/{organizationId}/callback/test` | Requests a signed test through Svix. |
+| `GET` | `/webhooks/organizations/{organizationId}/callback/tests/{testId}` | Reports the delivery result for that revision. |
+| `GET` | `/webhooks/organizations/{organizationId}/callback/signing-secret` | Reveals the endpoint signing secret. |
+| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access` | Returns a Svix portal token and URL only to a system administrator API key. |
 | `POST` | `/webhooks/organizations/{organizationId}/send`                          | Sends a webhook event to the organization.                 |
 | `GET`  | `/webhooks/organizations/{organizationId}/messages/{messageId}/attempts` | Lists delivery attempts for a webhook message.             |
 | `GET`  | `/webhooks/status`                                                       | Reports webhook service status.                            |
@@ -566,10 +572,10 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records; `userVisible=true` keeps the console's events; `targetType`, `targetId` and `action` narrow them to one resource type, resource or action. |
 
 With Svix configured, every organization has webhook access by default.
-Portal access and initialization status require an owner session, a key from
+Callback management and initialization status require an owner session, a key from
 the organization with `write:webhooks`, or a system administrator key.
 The scope allows subscriptions to Box and Volume events without separate read scopes.
-The first portal request or event creates the application if needed, using
+The first callback save or event creates the application if needed, using
 the organization ID as its UID. Existing subscriptions keep the same UID.
 See [webhook access and compatibility](../../../../apps/api/src/webhook/README.md).
 
@@ -647,8 +653,8 @@ release fetched over HTTPS.
 
 Socket.IO and webhook events share four names but not their delivery: Socket.IO
 broadcasts to the organization's room over the authenticated WebSocket, while
-webhook events are delivered as signed HTTP requests through Svix to endpoints
-the organization manages in its consumer portal. Payload schemas are published
+Svix delivers signed HTTP requests to the callback configured in
+Organization Settings. Payload schemas are published
 in a `webhooks` block that
 [`openapi-webhooks.ts`](../../../../apps/api/src/openapi-webhooks.ts) adds to the generated
 `openapi.3.1.0.json` only — not to the checked-in `openapi.yaml` named above.

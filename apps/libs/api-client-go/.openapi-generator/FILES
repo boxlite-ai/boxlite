@@ -141,6 +141,7 @@ model_runner_service_health.go
 model_runner_state.go
 model_save_onboarding_dto.go
 model_save_prompt_draft_dto.go
+model_save_webhook_callback.go
 model_send_webhook_dto.go
 model_turnstile_config.go
 model_update_box_state_dto.go
@@ -158,8 +159,11 @@ model_user_public_key.go
 model_volume_dto.go
 model_volume_state.go
 model_webhook_app_portal_access.go
+model_webhook_callback.go
+model_webhook_callback_test_.go
 model_webhook_controller_get_status_200_response.go
 model_webhook_event.go
 model_webhook_initialization_status.go
+model_webhook_signing_secret.go
 response.go
 utils.go

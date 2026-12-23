@@ -35,7 +35,7 @@ export const API_KEY_PERMISSION_HELP: Record<string, string> = {
   'write:images': 'Includes creating and deleting image aliases.',
   'write:members': 'Includes member and invitation management, and API key revocation.',
   'write:webhooks':
-    'Manage endpoints and signing secrets, replay deliveries, and receive organization-wide Box and Volume events even without the corresponding read permissions.',
+    'Manage the callback URL, send tests, view its signing secret, and receive organization-wide Box and Volume events even without the corresponding read permissions.',
 }
 export const SUPPORTED_API_KEY_PERMISSIONS = Object.values(Permission).filter(
   (permission) => permission !== Permission.UNKNOWN_DEFAULT_OPEN_API,
