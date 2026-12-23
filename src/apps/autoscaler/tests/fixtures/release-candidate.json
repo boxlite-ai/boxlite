@@ -1,0 +1,23 @@
+{
+  "tag": "v1.0.0",
+  "sha": "3333333333333333333333333333333333333333",
+  "runner": {
+    "manifest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+    "archive": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  "runner_next": {
+    "pool": "next",
+    "binary_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "package_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "package_uri": "gs://example-releases/releases/v1.0.0/runner-next.tar.gz",
+    "template_version": "v1",
+    "system_image": {
+      "path": "projects/example-images/global/images/runner-v1",
+      "id": "1234"
+    },
+    "data_image": {
+      "path": "projects/example-images/global/images/ext4-v1",
+      "id": "1235"
+    }
+  }
+}

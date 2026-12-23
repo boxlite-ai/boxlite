@@ -1,0 +1,369 @@
+use super::*;
+use chrono::{DateTime, Utc};
+use cp_contracts::types::Resources;
+use futures_util::{StreamExt, TryStreamExt, stream};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Candidate {
+    pub machine: String,
+    pub zone: String,
+    pub physical: Resources,
+    pub cost: u64,
+    pub charges: BTreeMap<String, u64>,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Budget {
+    pub candidates: Vec<Candidate>,
+    pub remaining: BTreeMap<String, u64>,
+    pub sampled_ms: u64,
+}
+
+impl Budget {
+    /// Inventory can move ahead of both a cached quota read and a delayed
+    /// monitoring sample. Reserve visible hosts only across this lag boundary.
+    /// The caller charges hourly cost separately for every live instance.
+    pub fn deduct_lag(&mut self, vm: &Vm, c: &Candidate) {
+        for (key, amount) in &c.charges {
+            let delayed = key == "vpc" || key.contains('/');
+            let horizon = self
+                .sampled_ms
+                .saturating_sub(if delayed { 300_000 } else { 0 });
+            if key != "cost"
+                && vm.creation_ms.is_none_or(|t| t >= horizon)
+                && let Some(left) = self.remaining.get_mut(key)
+            {
+                *left = left.saturating_sub(*amount);
+            }
+        }
+    }
+
+    pub fn refresh_due(&self, now_ms: u64, peak: bool, quota_error: bool) -> bool {
+        quota_error
+            || now_ms < self.sampled_ms
+            || now_ms - self.sampled_ms >= if peak { 60_000 } else { 300_000 }
+    }
+
+    pub fn bottleneck<'a>(&self, c: &'a Candidate) -> Option<(&'a str, u64)> {
+        c.charges
+            .iter()
+            .filter_map(|(k, v)| {
+                self.remaining
+                    .get(k)
+                    .copied()
+                    .unwrap_or_default()
+                    .checked_div(*v)
+                    .map(|n| (k.as_str(), n))
+            })
+            .min_by_key(|(_, n)| *n)
+    }
+
+    pub fn limit(&self, c: &Candidate) -> u32 {
+        self.bottleneck(c).map_or(0, |(_, n)| n.min(5000) as u32)
+    }
+
+    /// Reserve every applicable dimension together. This includes earlier
+    /// batches that are still absent from quota usage samples.
+    pub fn reserve(&mut self, c: &Candidate, count: u32) -> Result<()> {
+        if let Some((key, limit)) = self.bottleneck(c) {
+            if limit < u64::from(count) {
+                return Err(format!("insufficient {key}: {limit} hosts available").into());
+            }
+        } else {
+            return Err("missing candidate charges".into());
+        }
+        for (key, units) in &c.charges {
+            if *units > 0 {
+                *self.remaining.get_mut(key).ok_or("unknown budget")? -= units * u64::from(count);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn quota(resource: &Value, key: &str) -> Result<u64> {
+    let entry = array(&resource["quotas"])?
+        .iter()
+        .find(|q| {
+            q["metric"]
+                .as_str()
+                .is_some_and(|m| m.replace('-', "_") == key)
+        })
+        .ok_or_else(|| format!("missing {key} quota"))?;
+    let read = |v: &Value| {
+        v.as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .ok_or("invalid quota sample")
+    };
+    Ok((read(&entry["limit"])?.floor() - read(&entry["usage"])?.ceil()).max(0.) as u64)
+}
+
+// N1/E2 and M4/M4N each draw from one shared CPU quota.
+pub(super) fn cpu_family(machine: &str) -> Result<&str> {
+    let family = machine.split_once('-').ok_or("missing VM family")?.0;
+    Ok(match family {
+        "n1" | "e2" => "shared",
+        "m4n" => "m4",
+        "" | "shared" => return Err("invalid VM family".into()),
+        name => name,
+    })
+}
+
+fn dimension<'a>(
+    infos: &'a [Value],
+    metric: &str,
+    location: &str,
+    family: Option<&str>,
+) -> Result<(&'a str, u64)> {
+    for page in infos {
+        for info in array(&page["quotaInfos"])? {
+            let Some(id) = info["metric"].as_str() else {
+                continue;
+            };
+            let suffix = id
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .replace('-', "_")
+                .to_ascii_lowercase();
+            if suffix != metric
+                && !(metric.starts_with("hdb_")
+                    && info["metricDisplayName"].as_str().is_some_and(|display| {
+                        display.starts_with("Hyperdisk Balanced ")
+                            && display
+                                .to_ascii_lowercase()
+                                .contains(metric.rsplit('_').next().unwrap_or_default())
+                    }))
+            {
+                continue;
+            }
+            // Cloud Quotas returns more specific overrides before defaults.
+            for entry in array(&info["dimensionsInfos"])? {
+                if !array(&entry["applicableLocations"])?
+                    .iter()
+                    .any(|s| s == location)
+                {
+                    continue;
+                }
+                if entry["dimensions"].as_object().is_some_and(|dims| {
+                    dims.iter().any(|(k, v)| match k.as_str() {
+                        "zone" | "region" => v != location,
+                        "vm_family" => !v
+                            .as_str()
+                            .zip(family)
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
+                        _ => true,
+                    })
+                }) {
+                    continue;
+                }
+                return Ok((id, number(&entry["details"]["value"])?));
+            }
+        }
+    }
+    Err(format!("missing {metric} limit in {location}").into())
+}
+
+impl Cloud {
+    async fn usage(&self, filter: String, now_ms: u64) -> Result<u64> {
+        let timestamp = |ms: u64| -> Result<String> {
+            Ok(DateTime::<Utc>::from_timestamp_millis(ms.try_into()?)
+                .ok_or("invalid clock")?
+                .to_rfc3339())
+        };
+        let path = format!("v3/projects/{}/timeSeries", self.config.project);
+        let pages = self
+            .transport
+            .pages(
+                Service::Monitoring,
+                &path,
+                &[
+                    ("filter", &filter),
+                    (
+                        "interval.startTime",
+                        &timestamp(now_ms.saturating_sub(300_000))?,
+                    ),
+                    ("interval.endTime", &timestamp(now_ms)?),
+                ],
+            )
+            .await?;
+        let mut observed = None;
+        for page in pages {
+            for series in array(&page["timeSeries"])? {
+                let point = array(&series["points"])?
+                    .first()
+                    .ok_or("empty quota series")?;
+                let stamp = DateTime::parse_from_rfc3339(
+                    point["interval"]["endTime"]
+                        .as_str()
+                        .ok_or("unstamped quota")?,
+                )?
+                .timestamp_millis();
+                let age = now_ms
+                    .checked_sub(stamp.try_into()?)
+                    .ok_or("future quota")?;
+                if age > 300_000 || observed.is_some() {
+                    return Err("stale or ambiguous quota data".into());
+                }
+                observed = Some(number(&point["value"]["int64Value"])?);
+            }
+        }
+        observed.ok_or_else(|| "unknown quota usage".into())
+    }
+
+    async fn shape(&self, m: &Machine) -> Result<Option<Candidate>> {
+        let c = &self.config;
+        let s = &c.storage;
+        let mt = format!("/zones/{}/machineTypes/{}", m.zone, m.machine);
+        let dt = format!("/zones/{}/diskTypes/hyperdisk-balanced", m.zone);
+        let (machine, disk) = tokio::try_join!(self.get(&mt), self.get(&dt))?;
+        if machine["name"] != m.machine
+            || disk["name"] != "hyperdisk-balanced"
+            || machine["zone"] != m.zone
+        {
+            return Err("unverified zonal shape".into());
+        }
+        if machine["deprecated"].is_object() || disk["deprecated"].is_object() {
+            return Ok(None);
+        }
+        let cpus = number(&machine["guestCpus"])?;
+        let memory_mib = number(&machine["memoryMb"])?;
+        if cpus == 0 || memory_mib == 0 {
+            return Err("empty machine".into());
+        }
+        let family = cpu_family(&m.machine)?;
+        Ok(Some(Candidate {
+            machine: m.machine.clone(),
+            zone: m.zone.clone(),
+            cost: m.cost,
+            capabilities: m.capabilities.clone(),
+            physical: Resources {
+                cpu_milli: cpus.checked_mul(1000).ok_or("CPU overflow")?,
+                memory_mib,
+                disk_bytes: s.data_gib << 30,
+            },
+            charges: BTreeMap::from([
+                ("vm".into(), 1),
+                ("ip".into(), 1),
+                ("vpc".into(), 1),
+                ("cpu".into(), cpus),
+                (format!("cpu/{family}"), cpus),
+                ("gib".into(), s.boot_gib + s.data_gib),
+                (format!("iops/{}", m.zone), 3000 + s.iops),
+                (format!("throughput/{}", m.zone), 140 + s.throughput_mibps),
+                ("cost".into(), m.cost),
+            ]),
+        }))
+    }
+
+    pub async fn capacity(&self, now_ms: u64) -> Result<Budget> {
+        let c = &self.config;
+        let region_path = format!("/regions/{}", c.region);
+        let subnet_path = format!("{region_path}/subnetworks/{}", c.subnet);
+        let info_path = format!(
+            "v1/projects/{}/locations/global/services/compute.googleapis.com/quotaInfos",
+            c.project
+        );
+        let network_path = format!("/global/networks/{}", c.network);
+        let (project, region, subnet, network, infos) = tokio::try_join!(
+            self.get(""),
+            self.get(&region_path),
+            self.compute(
+                Method::GET,
+                &subnet_path,
+                &[("views", "WITH_UTILIZATION")],
+                None
+            ),
+            self.get(&network_path),
+            self.transport.pages(Service::Quotas, &info_path, &[])
+        )?;
+        if last(&subnet["network"])? != c.network
+            || region["name"] != c.region
+            || subnet["name"] != c.subnet
+            || network["name"] != c.network
+        {
+            return Err("unexpected network or region".into());
+        }
+        let ips = array(&subnet["utilizationDetails"]["ipv4Utilizations"])?
+            .iter()
+            .find(|range| range["rangeName"].as_str().unwrap_or_default().is_empty())
+            .ok_or("missing primary range")?;
+        let network_id = number(&network["id"])?;
+        let vpc_filter = |kind: &str| {
+            format!(
+                "metric.type = \"compute.googleapis.com/quota/instances_per_vpc_network/{kind}\" AND resource.labels.network_id = \"{network_id}\""
+            )
+        };
+        let (limit, used) = tokio::try_join!(
+            self.usage(vpc_filter("limit"), now_ms),
+            self.usage(vpc_filter("usage"), now_ms)
+        )?;
+        let mut remaining = BTreeMap::from([
+            ("vm".to_string(), quota(&region, "INSTANCES")?),
+            ("cpu".into(), quota(&project, "CPUS_ALL_REGIONS")?),
+            ("gib".into(), quota(&region, "HDB_TOTAL_GB")?),
+            ("ip".into(), number(&ips["totalFreeIp"])?),
+            ("vpc".into(), limit.saturating_sub(used)),
+            ("cost".into(), c.hourly_budget_micros),
+        ]);
+        let candidates = stream::iter(&c.machines)
+            .map(|m| self.shape(m))
+            .buffered(8)
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        for candidate in &candidates {
+            let family = cpu_family(&candidate.machine)?;
+            let key = format!("cpu/{family}");
+            if let std::collections::btree_map::Entry::Vacant(entry) = remaining.entry(key) {
+                // Legacy regional quotas such as N2_CPUS have no vm_family
+                // dimension. Never manufacture a dimensional allowance for them.
+                let regional = match family {
+                    "shared" => Some("CPUS".to_owned()),
+                    "n2" | "n2d" | "c2" | "c2d" | "c3" | "m1" | "m2" | "m3" | "t2a" | "t2d"
+                    | "a2" => Some(format!("{}_CPUS", family.to_ascii_uppercase())),
+                    _ => None,
+                };
+                if let Some(metric) = regional {
+                    entry.insert(quota(&region, &metric)?);
+                } else {
+                    let (_, limit) =
+                        dimension(&infos, "cpus_per_vm_family", &c.region, Some(family))?;
+                    let filter = format!(
+                        "metric.type = \"compute.googleapis.com/quota/cpus_per_vm_family/usage\" AND resource.labels.location = \"{}\" AND metric.labels.vm_family = \"{}\"",
+                        c.region,
+                        family.to_ascii_uppercase()
+                    );
+                    entry.insert(limit.saturating_sub(self.usage(filter, now_ms).await?));
+                }
+            }
+            for kind in ["iops", "throughput"] {
+                let key = format!("{kind}/{}", candidate.zone);
+                if remaining.contains_key(&key) {
+                    continue;
+                }
+                let (metric, limit) =
+                    dimension(&infos, &format!("hdb_total_{kind}"), &candidate.zone, None)?;
+                let filter = format!(
+                    "metric.type = \"serviceruntime.googleapis.com/quota/allocation/usage\" AND resource.type = \"consumer_quota\" AND resource.labels.location = \"{}\" AND metric.labels.quota_metric = \"{metric}\"",
+                    candidate.zone
+                );
+                remaining.insert(key, limit.saturating_sub(self.usage(filter, now_ms).await?));
+            }
+        }
+        for (k, safety) in &c.safety {
+            let amount = remaining
+                .get_mut(k)
+                .ok_or("unknown quota safety dimension")?;
+            *amount = amount.saturating_sub(*safety);
+        }
+        Ok(Budget {
+            candidates,
+            remaining,
+            sampled_ms: now_ms,
+        })
+    }
+}
