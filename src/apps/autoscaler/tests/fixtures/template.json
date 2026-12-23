@@ -1,0 +1,59 @@
+{
+  "name": "next-dev-v1",
+  "id": "2234",
+  "properties": {
+    "machineType": "n4-standard-64",
+    "advancedMachineFeatures": {
+      "enableNestedVirtualization": true
+    },
+    "networkInterfaces": [
+      {
+        "subnetwork": "projects/example-next/regions/us-east5/subnetworks/next-dev",
+        "network": "projects/example-next/global/networks/next-dev"
+      }
+    ],
+    "serviceAccounts": [
+      {
+        "email": "cp-dev-runner@example-next.iam.gserviceaccount.com"
+      }
+    ],
+    "metadata": {
+      "items": [
+        {
+          "key": "enable-osconfig",
+          "value": "TRUE"
+        },
+        {
+          "key": "startup-script",
+          "value": "systemctl start runner-next"
+        }
+      ]
+    },
+    "disks": [
+      {
+        "boot": true,
+        "autoDelete": true,
+        "deviceName": "boot",
+        "mode": "READ_WRITE",
+        "type": "PERSISTENT",
+        "interface": "NVME",
+        "initializeParams": {
+          "diskType": "hyperdisk-balanced",
+          "diskSizeGb": "100"
+        }
+      },
+      {
+        "boot": false,
+        "autoDelete": false,
+        "deviceName": "data",
+        "mode": "READ_WRITE",
+        "type": "PERSISTENT",
+        "interface": "NVME",
+        "initializeParams": {
+          "diskType": "hyperdisk-balanced",
+          "diskSizeGb": "640"
+        }
+      }
+    ]
+  }
+}

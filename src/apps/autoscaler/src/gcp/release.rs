@@ -1,0 +1,312 @@
+use super::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Image {
+    pub path: String,
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CandidateManifest {
+    tag: String,
+    sha: String,
+    runner_next: Artifact,
+}
+#[derive(Debug, Deserialize)]
+struct Artifact {
+    pool: String,
+    binary_digest: String,
+    package_sha256: String,
+    package_uri: String,
+    template_version: String,
+    system_image: Image,
+    data_image: Image,
+}
+
+#[derive(Debug)]
+pub struct Release {
+    config: Config,
+    tag: String,
+    manifest_sha256: String,
+    artifact: Artifact,
+    template_id: String,
+    overrides: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Batch {
+    pub project: String,
+    pub region: String,
+    pub pool_id: String,
+    pub plan_id: String,
+    pub request_id: String,
+    pub config_version: u64,
+    pub template_id: String,
+    pub candidate: Candidate,
+    pub count: u32,
+    pub tag: String,
+    pub manifest_sha256: String,
+    pub binary_digest: String,
+    pub system_image: Image,
+    pub data_image: Image,
+    pub body: Value,
+}
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Cloud {
+    pub async fn prepare(&self, tag: &str, sha: &str) -> Result<Release> {
+        let c = &self.config;
+        if !tag.split('.').all(name) || tag.len() > 128 || !hex(sha, 64) {
+            return Err("invalid stable pointer".into());
+        }
+        let key = format!("releases/{tag}/release-candidate.json");
+        let raw = self
+            .transport
+            .bytes(
+                Service::Storage,
+                Method::GET,
+                &["storage", "v1", "b", &c.bucket, "o", &key],
+                &[("alt", "media")],
+                None,
+            )
+            .await?;
+        if format!("{:x}", Sha256::digest(&raw)) != sha {
+            return Err("candidate manifest bytes changed".into());
+        }
+        let candidate: CandidateManifest = serde_json::from_slice(&raw)?;
+        let a = candidate.runner_next;
+        if candidate.tag != tag
+            || !hex(&candidate.sha, 40)
+            || a.pool != "next"
+            || a.template_version != c.template_version
+            || !hex(&a.package_sha256, 64)
+            || !a
+                .binary_digest
+                .strip_prefix("sha256:")
+                .is_some_and(|s| hex(s, 64))
+            || !a
+                .package_uri
+                .strip_prefix(&format!("gs://{}/releases/", c.bucket))
+                .and_then(|tail| tail.strip_suffix("/runner-next.tar.gz"))
+                .is_some_and(|version| version.split('.').all(name))
+            || a.system_image.id == a.data_image.id
+        {
+            return Err("candidate and Runner artifact disagree".into());
+        }
+        let template_path = format!("/global/instanceTemplates/{}", c.template);
+        let (template, (), ()) = tokio::try_join!(
+            self.get(&template_path),
+            self.check_image(&a.system_image, c.storage.boot_gib),
+            self.check_image(&a.data_image, c.storage.data_gib)
+        )?;
+        let id = template["id"]
+            .as_str()
+            .filter(|id| identity(id))
+            .ok_or("missing template id")?;
+        if template["name"] != c.template {
+            return Err("unexpected GCE template".into());
+        }
+        let overrides = properties(c, &template["properties"], &a)?;
+        Ok(Release {
+            config: c.clone(),
+            tag: tag.to_string(),
+            manifest_sha256: sha.to_string(),
+            artifact: a,
+            template_id: id.into(),
+            overrides,
+        })
+    }
+
+    async fn check_image(&self, image: &Image, size: u64) -> Result<()> {
+        let parts: Vec<_> = image.path.split('/').collect();
+        let ["projects", project, "global", "images", resource] = parts.as_slice() else {
+            return Err("expected immutable image path".into());
+        };
+        if !name(project) || !name(resource) || !identity(&image.id) {
+            return Err("invalid image reference".into());
+        }
+        let actual = self
+            .transport
+            .json(
+                Service::Compute,
+                Method::GET,
+                &format!("compute/v1/{}", image.path),
+                &[],
+                None,
+            )
+            .await?;
+        if actual["id"] != image.id
+            || actual["status"] != "READY"
+            || number(&actual["diskSizeGb"])? > size
+        {
+            return Err("image identity, readiness or size mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
+    let [nic] = array(&p["networkInterfaces"])?.as_slice() else {
+        return Err("expected single private NIC".into());
+    };
+    let [account] = array(&p["serviceAccounts"])?.as_slice() else {
+        return Err("expected one Runner service account".into());
+    };
+    let email = format!(
+        "cp-{}-runner@{}.iam.gserviceaccount.com",
+        c.environment, c.project
+    );
+    if p["advancedMachineFeatures"]["enableNestedVirtualization"] != true
+        || account["email"] != email
+        || nic
+            .get("ipv6AccessConfigs")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        || !p["labels"]["boxlite-host"].is_null()
+        || nic
+            .get("accessConfigs")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        || !nic["network"].as_str().is_some_and(|s| {
+            s.ends_with(&format!(
+                "projects/{}/global/networks/{}",
+                c.project, c.network
+            ))
+        })
+        || !nic["subnetwork"].as_str().is_some_and(|s| {
+            s.ends_with(&format!(
+                "projects/{}/regions/{}/subnetworks/{}",
+                c.project, c.region, c.subnet
+            ))
+        })
+    {
+        return Err("template lacks nested virtualization, identity or private network".into());
+    }
+    let mut items = array(&p["metadata"]["items"])?.clone();
+    let mut keys = HashSet::new();
+    for item in &items {
+        let key = item["key"].as_str().ok_or("template metadata key")?;
+        let lower = key.to_ascii_lowercase();
+        if [
+            "password",
+            "token",
+            "secret",
+            "private-key",
+            "ssh-keys",
+            "credential",
+        ]
+        .iter()
+        .any(|s| lower.contains(s) && lower != "block-project-ssh-keys")
+        {
+            return Err("sensitive template metadata cannot be frozen in a plan".into());
+        }
+        if !keys.insert(key) || matches!(key, "boxlite-api" | "boxlite-envoy" | "boxlite-otlp") {
+            return Err("duplicate or prebound Runner endpoint".into());
+        }
+    }
+    for (role, url) in [
+        ("api", &c.endpoints.api),
+        ("envoy", &c.endpoints.envoy),
+        ("otlp", &c.endpoints.otlp),
+    ] {
+        items.push(json!({"key":format!("boxlite-{role}"),"value":url}));
+    }
+    // JSON merge patch replaces arrays wholesale. Preserve attachment,
+    // encryption and retention settings from the infrastructure template.
+    let mut disks = array(&p["disks"])?.clone();
+    if disks.len() != 2 || disks[0]["deviceName"] == disks[1]["deviceName"] {
+        return Err("expected independent boot/data disks".into());
+    }
+    for (i, disk) in disks.iter_mut().enumerate() {
+        let boot = i == 0;
+        if disk["boot"].as_bool().unwrap_or(false) != boot
+            || !disk["deviceName"].is_string()
+            || (!boot && (disk["deviceName"] != "data" || disk["autoDelete"] != false))
+            || !disk["autoDelete"].is_boolean()
+            || disk.get("source").is_some()
+            || disk["initializeParams"].get("sourceSnapshot").is_some()
+            || last(&disk["initializeParams"]["diskType"])? != "hyperdisk-balanced"
+        {
+            return Err("incompatible template disk".into());
+        }
+        let (image, size, iops, throughput) = if boot {
+            (&a.system_image, c.storage.boot_gib, 3000, 140)
+        } else {
+            (
+                &a.data_image,
+                c.storage.data_gib,
+                c.storage.iops,
+                c.storage.throughput_mibps,
+            )
+        };
+        let init = &mut disk["initializeParams"];
+        init["diskType"] = json!("hyperdisk-balanced");
+        init["sourceImage"] = json!(image.path);
+        init["diskSizeGb"] = json!(size.to_string());
+        init["provisionedIops"] = json!(iops.to_string());
+        init["provisionedThroughput"] = json!(throughput.to_string());
+    }
+    Ok(json!({"metadata":{"items":items},"disks":disks}))
+}
+
+impl Release {
+    pub fn binary_digest(&self) -> &str {
+        &self.artifact.binary_digest
+    }
+
+    pub fn batch(
+        &self,
+        plan_id: &str,
+        request_id: &str,
+        candidate: &Candidate,
+        count: u32,
+    ) -> Result<Batch> {
+        let c = &self.config;
+        if !name(plan_id)
+            || plan_id.len() > 49
+            || uuid::Uuid::parse_str(request_id)?.is_nil()
+            || !(1..=5000).contains(&count)
+            || !c.machines.iter().any(|m| {
+                m.machine == candidate.machine
+                    && m.zone == candidate.zone
+                    && m.cost == candidate.cost
+            })
+        {
+            return Err("invalid or unqualified Runner batch".into());
+        }
+        let mut properties = self.overrides.clone();
+        properties["machineType"] = json!(candidate.machine);
+        properties["labels"] = json!({"boxlite-stage":c.environment,"boxlite-pool":"next","boxlite-role":"runner","boxlite-plan":plan_id});
+        // A solver allocation debits zonal performance quotas. Pin each
+        // regional batch to that allocation and let GCE deliver partially.
+        let zone = format!("zones/{}", candidate.zone);
+        let body = json!({
+            "count":count.to_string(),"minCount":"1","namePattern":format!("next-{plan_id}-####"),
+            "sourceInstanceTemplate":format!("projects/{}/global/instanceTemplates/{}",c.project,c.template),
+            "locationPolicy":{"targetShape":"ANY","locations":{zone:{"preference":"ALLOW"}}},
+            "instanceProperties":properties
+        });
+        Ok(Batch {
+            project: c.project.clone(),
+            region: c.region.clone(),
+            pool_id: c.pool_id.clone(),
+            plan_id: plan_id.into(),
+            request_id: request_id.into(),
+            config_version: c.config_version,
+            template_id: self.template_id.clone(),
+            candidate: candidate.clone(),
+            count,
+            tag: self.tag.clone(),
+            manifest_sha256: self.manifest_sha256.clone(),
+            binary_digest: self.artifact.binary_digest.clone(),
+            system_image: self.artifact.system_image.clone(),
+            data_image: self.artifact.data_image.clone(),
+            body,
+        })
+    }
+}

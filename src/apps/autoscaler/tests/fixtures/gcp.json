@@ -1,0 +1,66 @@
+{
+  "environment": "dev",
+  "project": "example-next",
+  "region": "us-east5",
+  "pool_id": "dev-us-east5-next",
+  "config_version": 1,
+  "network": "next-dev",
+  "subnet": "next-dev",
+  "bucket": "example-releases",
+  "template": "next-dev-v1",
+  "template_version": "v1",
+  "endpoints": {
+    "api": "https://api.dev.internal:8443",
+    "envoy": "redis://envoy.dev.internal:6379",
+    "otlp": "http://otel.dev.internal:4318"
+  },
+  "storage": {
+    "boot_gib": 100,
+    "data_gib": 640,
+    "iops": 3600,
+    "throughput_mibps": 290
+  },
+  "machines": [
+    {
+      "machine": "n4-standard-64",
+      "zone": "us-east5-a",
+      "cost": 3320000,
+      "capabilities": [
+        "kvm",
+        "nfs"
+      ]
+    },
+    {
+      "machine": "n4-standard-32",
+      "zone": "us-east5-a",
+      "cost": 1720000,
+      "capabilities": [
+        "kvm",
+        "nfs"
+      ]
+    },
+    {
+      "machine": "n4-standard-64",
+      "zone": "us-east5-b",
+      "cost": 3320000,
+      "capabilities": [
+        "kvm",
+        "nfs"
+      ]
+    },
+    {
+      "machine": "n4-standard-32",
+      "zone": "us-east5-b",
+      "cost": 1720000,
+      "capabilities": [
+        "kvm",
+        "nfs"
+      ]
+    }
+  ],
+  "safety": {
+    "ip": 4,
+    "vm": 2
+  },
+  "hourly_budget_micros": 500000000
+}

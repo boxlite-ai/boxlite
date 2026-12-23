@@ -15,6 +15,7 @@ pub struct Demand {
     pub resources: Resources,
 }
 
+pub mod gcp;
 pub mod leader_election;
 pub mod plan_store;
 pub mod runtime;

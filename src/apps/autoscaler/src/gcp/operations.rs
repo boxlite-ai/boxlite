@@ -1,0 +1,243 @@
+use super::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Receipt {
+    pub operation_id: String,
+    pub operation_group_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Failure {
+    Stock,
+    Quota,
+    Rejected,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Report {
+    pub receipt: Option<Receipt>,
+    pub delivered: Vec<Vm>,
+    pub failed: u32,
+    pub unknown: u32,
+    pub failures: Vec<Failure>,
+}
+
+fn reason(op: &Value) -> Result<Failure> {
+    let code = op["error"]["errors"][0]["code"]
+        .as_str()
+        .ok_or("missing GCE failure code")?;
+    Ok(
+        if code.contains("RESOURCE_POOL_EXHAUSTED") || code.contains("STOCKOUT") {
+            Failure::Stock
+        } else if code.contains("QUOTA")
+            || code.contains("IP_SPACE_EXHAUSTED")
+            || code.contains("IP_RANGE_EXHAUSTED")
+        {
+            Failure::Quota
+        } else if code.contains("PERMISSION")
+            || code.contains("FORBIDDEN")
+            || code.contains("INVALID")
+            || code.contains("AUTH")
+        {
+            Failure::Rejected
+        } else {
+            Failure::Other
+        },
+    )
+}
+
+impl Batch {
+    fn receipt(&self, operation: &Value) -> Result<Receipt> {
+        if operation["clientOperationId"] != self.request_id
+            || operation["operationType"] != "bulkInsert"
+            || last(&operation["region"])? != self.region
+        {
+            return Err("bulk receipt scope mismatch".into());
+        }
+        Ok(Receipt {
+            operation_id: operation["name"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+                .ok_or("missing operation name")?
+                .to_string(),
+            operation_group_id: operation["operationGroupId"]
+                .as_str()
+                .filter(|s| name(s))
+                .ok_or("missing operation group")?
+                .to_string(),
+        })
+    }
+
+    pub(super) fn report(
+        &self,
+        inventory: &[Vm],
+        receipt: Option<Receipt>,
+        operations: &[Value],
+    ) -> Result<Report> {
+        let mut delivered = vec![];
+        let mut names = BTreeMap::new();
+        for vm in inventory.iter().filter(|v| v.plan_id == self.plan_id) {
+            if vm.project != self.project
+                || vm.machine != self.candidate.machine
+                || vm.zone != self.candidate.zone
+                || names.insert(vm.name.clone(), vm.id.clone()).is_some()
+            {
+                return Err("unexpected instance for Runner plan".into());
+            }
+            delivered.push(vm.clone());
+        }
+        let mut failed = BTreeMap::new();
+        let mut successful = BTreeMap::new();
+        if let Some(saved) = &receipt {
+            for op in operations {
+                if op["operationGroupId"] != saved.operation_group_id {
+                    return Err("cross-group result".into());
+                }
+                if op["operationType"] != "insert" || op["status"] != "DONE" {
+                    continue;
+                }
+                let target = last(&op["targetLink"])?;
+                if !target.starts_with(&format!("next-{}-", self.plan_id))
+                    || !op["targetLink"].as_str().is_some_and(|uri| {
+                        uri.ends_with(&format!(
+                            "/zones/{}/instances/{target}",
+                            self.candidate.zone
+                        ))
+                    })
+                {
+                    return Err("operation target does not match plan".into());
+                }
+                if op.get("error").is_some() {
+                    let cause = reason(op)?;
+                    if failed
+                        .insert(target, cause)
+                        .is_some_and(|prev| prev != cause)
+                    {
+                        return Err("conflicting insert failures".into());
+                    }
+                } else {
+                    let id = op["targetId"]
+                        .as_str()
+                        .filter(|s| identity(s))
+                        .ok_or("missing operation target ID")?;
+                    if names.get(target).is_some_and(|observed| observed != id)
+                        || successful.insert(target, id).is_some_and(|prev| prev != id)
+                    {
+                        return Err("GCE operation and actual instance disagree".into());
+                    }
+                }
+            }
+        }
+        // A success not visible in the inventory may still be starting.
+        // A name appearing in both sets is never evidence of released quota.
+        failed
+            .retain(|target, _| !names.contains_key(*target) && !successful.contains_key(*target));
+        let known = names.len()
+            + successful
+                .keys()
+                .filter(|target| !names.contains_key(**target))
+                .count()
+            + failed.len();
+        if known > self.count as usize {
+            return Err("more results than requested".into());
+        }
+        let unknown = self.count - delivered.len() as u32 - failed.len() as u32;
+        Ok(Report {
+            receipt,
+            delivered,
+            failed: failed.len() as u32,
+            unknown,
+            failures: failed.into_values().collect(),
+        })
+    }
+}
+
+impl Cloud {
+    fn check_batch(&self, batch: &Batch) -> Result<()> {
+        let c = &self.config;
+        let labels = &batch.body["instanceProperties"]["labels"];
+        if batch.project != c.project
+            || batch.region != c.region
+            || batch.pool_id != c.pool_id
+            || labels["boxlite-plan"] != batch.plan_id
+            || labels["boxlite-stage"] != c.environment
+            || labels["boxlite-pool"] != "next"
+            || labels["boxlite-role"] != "runner"
+            || uuid::Uuid::parse_str(&batch.request_id)?.is_nil()
+        {
+            return Err("unexpected Runner batch".into());
+        }
+        Ok(())
+    }
+
+    /// Call only after a durable transition of a newly prepared plan.
+    pub async fn submit(&self, batch: &Batch) -> Result<Receipt> {
+        self.check_batch(batch)?;
+        if batch.config_version != self.config.config_version {
+            return Err("stale unsent plan".into());
+        }
+        let path = format!("/regions/{}/instances/bulkInsert", batch.region);
+        let result = self
+            .compute(
+                Method::POST,
+                &path,
+                &[("requestId", &batch.request_id)],
+                Some(&batch.body),
+            )
+            .await?;
+        batch.receipt(&result)
+    }
+
+    /// Read-only even when GCE no longer retains an operation. Absence is
+    /// insufficient to release capacity or mint another request ID.
+    pub async fn reconcile(
+        &self,
+        batch: &Batch,
+        saved: Option<&Receipt>,
+        inventory: &[Vm],
+    ) -> Result<Report> {
+        self.check_batch(batch)?;
+        let receipt = if let Some(saved) = saved {
+            let root = self
+                .get(&format!(
+                    "/regions/{}/operations/{}",
+                    batch.region, saved.operation_id
+                ))
+                .await?;
+            if batch.receipt(&root)? != *saved {
+                return Err("operation changed".into());
+            }
+            saved.clone()
+        } else {
+            let roots = self
+                .aggregated(
+                    "operations",
+                    &format!("clientOperationId = \"{}\"", batch.request_id),
+                )
+                .await?;
+            let mut matches = roots
+                .iter()
+                .filter(|op| op["operationType"] == "bulkInsert");
+            let Some(first) = matches.next() else {
+                return batch.report(inventory, None, &[]);
+            };
+            let receipt = batch.receipt(first)?;
+            for op in matches {
+                if batch.receipt(op)? != receipt {
+                    return Err("multiple operations for request ID".into());
+                }
+            }
+            receipt
+        };
+        let children = self
+            .aggregated(
+                "operations",
+                &format!("operationGroupId = \"{}\"", receipt.operation_group_id),
+            )
+            .await?;
+        batch.report(inventory, Some(receipt), &children)
+    }
+}
