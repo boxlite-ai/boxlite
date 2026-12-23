@@ -69,6 +69,8 @@ help:
 	@echo "    make test:integration:sdk   - Run SDK integration suites (Python + Node + C)"
 	@echo "    make test:unit:rust         - Run Rust unit tests (nextest when available)"
 	@echo "    make test:telemetry         - Test SDK and CLI usage reporting with loopback receivers"
+	@echo "    make test:telemetry:embedded - Verify uploader-only extraction from a release client"
+	@echo "    make test:telemetry:embedded:latency - Include first uploader extraction in the latency test"
 	@echo "    make test:telemetry:latency - Measure the client recording cost on an idle host"
 	@echo "    make test:docker:dind       - Run real Docker/Compose acceptance (DOCKER_ACCEPTANCE_ARGS)"
 	@echo "    make fmt:docker / lint:docker - Format/check Docker acceptance scripts"

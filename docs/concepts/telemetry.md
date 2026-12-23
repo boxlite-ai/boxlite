@@ -381,9 +381,19 @@ It never re-executes a host Python, Node.js or Go program.
 For a client invoked as `./client`, a relative image path must resolve to
 the running executable before the launcher can use its absolute directory.
 The directory and helper must still pass ownership and permission checks.
-The launcher checks for a sibling or a helper under `runtime/` before
-looking in the embedded runtime. Ship the matching helper alongside the
-client to avoid extracting the full runtime on a remote client's first call.
+A single-file release needs no separate uploader installation. The launcher
+prefers a trusted sibling or a helper under `runtime/`, then reuses a
+complete VM cache if it contains the matching uploader.
+
+With no usable copy, the client extracts only the embedded uploader into
+`boxlite/uploaders/<version-commit-hash>/` under the local data directory.
+The client closes its private temporary file before publishing it by atomic
+rename. VM discovery uses a separate `boxlite/runtimes/` cache and may
+later extract a second copy of the uploader.
+
+Concurrent clients can publish together. Cleanup takes an exclusive lock
+and uses the runtime cache expiry rules. If the cleaner still holds the
+lock after a 1 ms retry budget, the client leaves the upload pending.
 
 The official HTTPS API origin is classified as Cloud. Other HTTP(S)
 origins are classified as self-hosted. Custom Cloud domains require a
@@ -464,6 +474,12 @@ clients report `self_hosted` or `cloud` according to the configured origin.
 For one user on one UTC day, the matrix expects 18 first-use markers,
 18 count series and one distinct user. The client test selects origins
 without calling a Cloud account.
+
+Run `make test:telemetry:embedded` to check a single-file release without
+a sibling helper. It verifies remote reporting, subsequent VM discovery
+and reuse of the complete cache. Run `make test:telemetry:embedded:latency`
+to include first extraction in the 100-process measurement. The regular
+`make test:telemetry:latency` target uses a packaged sibling.
 
 Run `make test:telemetry` for both the client and CLI suites. They use
 loopback listeners and require no database or external service. Run

@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const NAME: &str = "boxlite-telemetry-upload";
+use crate::runtime::constants::filenames::TELEMETRY_UPLOADER as NAME;
 
 fn trusted(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
@@ -31,8 +31,7 @@ fn client_image() -> Option<PathBuf> {
 }
 
 fn executable() -> Option<PathBuf> {
-    // A separately packaged helper avoids unpacking a full VM runtime
-    // just to upload usage from a remote client.
+    // Prefer the helper shipped alongside the client.
     if let Some(lib) = client_image()
         && let Some(dir) = lib.parent()
         && trusted(dir)
@@ -45,12 +44,12 @@ fn executable() -> Option<PathBuf> {
         }
     }
     #[cfg(feature = "embedded-runtime")]
-    if let Some(runtime) = crate::runtime::embedded::EmbeddedRuntime::get() {
-        let dir = runtime.dir();
-        let path = dir.join(NAME);
-        if trusted(dir) && trusted(&path) && path.is_file() {
-            return Some(path);
-        }
+    if let Some(path) = crate::runtime::embedded::uploader::resolve()
+        && trusted(path.parent()?)
+        && trusted(&path)
+        && path.is_file()
+    {
+        return Some(path);
     }
     None
 }

@@ -11,13 +11,15 @@
 //! same-version builds with different assets from sharing a stale cache; the
 //! commit lets a cache directory say which checkout produced it.
 
+pub(crate) mod uploader;
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-// Build.rs generates: pub const MANIFEST: &[(&str, u32, &[u8])] = &[...];
+// Build.rs generates: pub static MANIFEST: &[(&str, u32, &[u8])] = &[...];
 include!(concat!(env!("OUT_DIR"), "/embedded_manifest.rs"));
 
 /// Embedded runtime binary cache.
@@ -123,7 +125,7 @@ impl EmbeddedRuntime {
             #[cfg(unix)]
             Self::set_permissions(
                 &path,
-                if *name == "boxlite-telemetry-upload" {
+                if *name == crate::runtime::constants::filenames::TELEMETRY_UPLOADER {
                     0o700
                 } else {
                     *mode
@@ -135,8 +137,7 @@ impl EmbeddedRuntime {
         // Line 1: version (human-readable). Line 2: build profile, read back by
         // `ttl_for_stamp` so each dir is pruned by the TTL of the profile that
         // created it. `\n` separated; readers use `str::lines` (CRLF-tolerant).
-        let stamp_body = format!("{}\n{}\n", crate::VERSION, env!("BOXLITE_BUILD_PROFILE"));
-        std::fs::write(tmp.join(".complete"), stamp_body)
+        std::fs::write(tmp.join(".complete"), Self::stamp_body())
             .map_err(|e| BoxliteError::Storage(format!("write stamp: {}", e)))?;
 
         // Atomic rename: loser detects winner's dir and cleans up.
@@ -200,6 +201,10 @@ impl EmbeddedRuntime {
     }
 
     // ── Helpers ─────────────────────────────────────────────────────
+
+    fn stamp_body() -> String {
+        format!("{}\n{}\n", crate::VERSION, env!("BOXLITE_BUILD_PROFILE"))
+    }
 
     fn versioned_dir() -> BoxliteResult<PathBuf> {
         let data_dir = dirs::data_local_dir()

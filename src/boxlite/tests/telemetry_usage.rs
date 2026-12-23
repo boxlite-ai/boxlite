@@ -1,5 +1,5 @@
-//! Exercise the packaged sibling helper with short-lived, isolated clients.
-//! All HTTP stays on loopback. No runtime or guest is required.
+//! Exercise packaged and embedded helpers with short-lived, isolated clients.
+//! All HTTP stays on loopback. No guest is booted.
 #[path = "common/telemetry.rs"]
 mod support;
 
@@ -15,6 +15,163 @@ use std::{
     time::{Duration, Instant},
 };
 use support::{advance_deadline, child, package_client, receive, until};
+
+fn data_dir(root: &Path) -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        root.join("Library/Application Support")
+    } else {
+        root.join(".local/share")
+    }
+}
+
+#[cfg(feature = "embedded-runtime")]
+#[test]
+#[ignore = "requires a release runtime with the uploader embedded"]
+fn embedded_uploader_leaves_vm_assets_packed() {
+    if env::var_os("BOXLITE_TEST_DISCOVER_VM").is_some() {
+        let _finder = boxlite::util::RuntimeBinaryFinder::from_env();
+        return;
+    }
+    let (_tmp, root, listener, _) = package_client();
+    let name = "boxlite-telemetry-upload";
+    fs::remove_file(root.join(name)).unwrap();
+    let data = data_dir(&root);
+    let status = child(&root, &listener, "detached_upload")
+        .env("BOXLITE_TEST_USAGE_CHILD", "cloud")
+        .env("XDG_DATA_HOME", &data)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        receive(&listener, "204 No Content")["active_today"]["backend"],
+        "cloud"
+    );
+
+    let storage = data.join("boxlite");
+    if let Ok(dirs) = fs::read_dir(storage.join("runtimes")) {
+        for dir in dirs.flatten() {
+            assert!(
+                !dir.path().join("boxlite-guest").exists(),
+                "telemetry extracted a guest"
+            );
+        }
+    }
+    let mut dirs = fs::read_dir(storage.join("uploaders")).unwrap();
+    let cache = dirs.next().unwrap().unwrap().path();
+    assert!(dirs.next().is_none());
+    let mut files: Vec<_> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(files, [".complete", name]);
+    let mode = fs::metadata(cache.join(name)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+
+    // Disjoint caches let subsequent VM discovery publish its full manifest.
+    let status = child(
+        &root,
+        &listener,
+        "embedded_uploader_leaves_vm_assets_packed",
+    )
+    .arg("--ignored")
+    .env("BOXLITE_TEST_DISCOVER_VM", "1")
+    .env("XDG_DATA_HOME", &data)
+    .status()
+    .unwrap();
+    assert!(status.success());
+    let full = storage.join("runtimes").join(cache.file_name().unwrap());
+    for file in [".complete", "boxlite-guest", "boxlite-shim", name] {
+        assert!(full.join(file).is_file(), "missing {file}");
+    }
+    fs::remove_dir_all(&cache).unwrap();
+    let upload = |sdk| {
+        assert!(
+            child(&root, &listener, "detached_upload")
+                .env("BOXLITE_TEST_USAGE_CHILD", sdk)
+                .env("XDG_DATA_HOME", &data)
+                .status()
+                .unwrap()
+                .success()
+        );
+        receive(&listener, "204 No Content")
+    };
+    assert_eq!(upload("go")["active_today"]["sdk"], "go");
+    assert!(!cache.exists(), "full cache should supply the helper");
+    fs::remove_file(full.join(name)).unwrap();
+    assert_eq!(upload("cli")["active_today"]["source"], "cli");
+    assert!(cache.join(name).is_file());
+    assert!(!full.join(name).exists());
+}
+
+#[cfg(all(feature = "embedded-runtime", target_os = "linux"))]
+#[test]
+#[ignore = "requires a release runtime with the uploader embedded"]
+fn embedded_uploader_rechecks_the_cache_between_processes() {
+    use std::os::unix::fs::symlink;
+
+    let (_tmp, root, listener, _) = package_client();
+    let name = "boxlite-telemetry-upload";
+    fs::remove_file(root.join(name)).unwrap();
+    let parent = data_dir(&root).join("boxlite/uploaders");
+    let launch = |id: &str| {
+        let state = root.join(id);
+        let mut process = child(&root, &listener, "detached_upload")
+            .env("BOXLITE_TEST_USAGE_CHILD", "cloud")
+            .env("XDG_STATE_HOME", &state)
+            .spawn()
+            .unwrap();
+        assert!(until(|| process.try_wait().unwrap()).success());
+        assert!(state.join("boxlite/telemetry/pending").is_dir());
+    };
+    let upload = |id| {
+        launch(id);
+        assert_eq!(
+            receive(&listener, "204 No Content")["active_today"]["sdk"],
+            "python"
+        );
+    };
+    upload("cold");
+    let cache = fs::read_dir(&parent)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let helper = cache.join(name);
+    let original = fs::read(&helper).unwrap();
+
+    // The client must return even when a cleaner is paused.
+    let guard = fs::File::open(&parent).unwrap();
+    guard.lock().unwrap();
+    launch("busy");
+    guard.unlock().unwrap();
+    assert!(listener.accept().is_err());
+
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o722)).unwrap();
+    launch("unsafe");
+    assert_eq!(
+        fs::metadata(&helper).unwrap().permissions().mode() & 0o777,
+        0o722
+    );
+    fs::rename(&helper, root.join("target")).unwrap();
+    symlink(root.join("target"), &helper).unwrap();
+    launch("link");
+    assert!(helper.is_symlink());
+    assert!(listener.accept().is_err());
+
+    fs::remove_file(&helper).unwrap();
+    let orphan = cache.join(".partial-abandoned");
+    fs::write(&orphan, b"partial").unwrap();
+    upload("missing");
+    assert!(!orphan.exists());
+    assert!(fs::read(&helper).unwrap() == original);
+    fs::remove_file(&helper).unwrap();
+    fs::write(&helper, b"partial").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    upload("truncated");
+    assert!(fs::read(&helper).unwrap() == original);
+}
 
 #[test]
 fn relative_client_finds_its_packaged_uploader() {
@@ -356,6 +513,11 @@ fn latency_budget() {
         return;
     }
     let (_tmp, root, listener, state) = package_client();
+    let sibling = root.join("boxlite-telemetry-upload");
+    let embedded = env::var_os("BOXLITE_TEST_EMBEDDED_UPLOAD").is_some();
+    if embedded {
+        fs::remove_file(&sibling).unwrap();
+    }
     let gate = fs::File::create(root.join("start")).unwrap();
     let burst = |name| {
         gate.lock().unwrap();
@@ -399,11 +561,28 @@ fn latency_budget() {
     let mut over = burst("install");
     let first = receive(&listener, "204 No Content");
     assert_eq!(first["active_today"]["sdk"], "rust");
+    let helper = if embedded {
+        let cache = data_dir(&root).join("boxlite");
+        assert!(
+            fs::read_dir(cache.join("runtimes"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let version = fs::read_dir(cache.join("uploaders"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        version.path().join("boxlite-telemetry-upload")
+    } else {
+        sibling
+    };
+    assert!(helper.is_file());
     // Finish the first uploader's history scan before simulating the next day.
     // No measured child is running during this barrier.
     #[cfg(target_os = "linux")]
     until(|| {
-        let helper = root.join("boxlite-telemetry-upload");
         if !state.join("sender.lock").exists() {
             return None;
         }
@@ -453,7 +632,7 @@ fn latency_budget() {
     );
     let marker = receive(&listener, "204 No Content");
     assert_eq!(marker["active_today"]["sdk"], "python");
-    let mut upload = Command::new(root.join("boxlite-telemetry-upload"))
+    let mut upload = Command::new(&helper)
         .env_clear()
         .env("HOME", &root)
         .env("XDG_STATE_HOME", &root)
