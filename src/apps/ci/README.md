@@ -25,7 +25,7 @@ returns nonzero. No cloud credentials or shared database are needed.
 
 | Target | Prerequisites | Scope and cleanup |
 | --- | --- | --- |
-| `make cp-scaler-ha-test` | Rust, Python 3.11+, local Docker, kind, kubectl | Two controllers compete on a real Lease using a private kubeconfig. A temporary PostgreSQL 16 container and a loopback GCE service test handoff, receipt loss and fencing. The harness stops its proxy, container and cluster. Keep the log and sanitized requests in `target/cp-local/scaler-ha-*/`. |
+| `make cp-scaler-ha-test` | Rust, Python 3.11+, local Docker, kind, kubectl | Two processes compete on a real Lease using a private kubeconfig. The test kills the leader and blocks the next database takeover until a lock is released. A temporary PostgreSQL 16 container and a loopback GCE service test handoff, receipt loss and fencing. The harness stops its proxy, container and cluster. Keep the log and sanitized requests in `target/cp-local/scaler-ha-*/`. |
 | `make cp-scaler-policy-test` | Rust, Python 3.11 or 3.12 with `ortools==9.14.6206`, Docker Compose v2 | Exercises injected clocks, real GLOP and the [isolated local suite](../local/README.md) for Autoscaler, including PostgreSQL, Valkey and Envoy. It invokes `cp-local-down` on errors too. |
 | `make cp-release-test` | Python 3.11+, local files and advisory file locks | Executes the six Pulumi programs against mock providers and tests manifest, database, configuration, service and Runner jobs using injected dependencies. Temporary directories are removed on exit. |
 

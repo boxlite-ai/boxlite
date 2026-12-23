@@ -142,10 +142,11 @@ def check():
         cleanup.callback(run, "kind", "delete", "cluster", "--name", name, "--kubeconfig", kube)
         run("kind", "create", "cluster", "--name", name, "--kubeconfig", kube, "--wait", "90s")
         kube_cmd = ["kubectl", "--kubeconfig", kube, "--context", f"kind-{name}"]
-        run(*kube_cmd, "create", "namespace", "cp-local-ha")
-        lease = {"kind": "Lease", "apiVersion": "coordination.k8s.io/v1",
-                 "metadata": {"name": "autoscaler-next", "namespace": "cp-local-ha"}, "spec": {}}
-        run(*kube_cmd, "create", "-f", "-", input=json.dumps(lease))
+        for namespace in ("cp-local-ha", "cp-local-process"):
+            run(*kube_cmd, "create", "namespace", namespace)
+            lease = {"kind": "Lease", "apiVersion": "coordination.k8s.io/v1",
+                     "metadata": {"name": "autoscaler-next", "namespace": namespace}, "spec": {}}
+            run(*kube_cmd, "create", "-f", "-", input=json.dumps(lease))
         proxy_port = port()
         proxy = subprocess.Popen([*kube_cmd, "proxy", "--address", "127.0.0.1",
                                   "--port", str(proxy_port)])
@@ -178,6 +179,7 @@ def check():
                    CP_SCALER_READ_TOKEN=secrets.token_hex(32),
                    CP_SCALER_OPS_TOKEN=secrets.token_hex(32),
                    CP_SCALER_RELEASE_TOKEN=secrets.token_hex(32))
+        env.pop("CP_HA_REPLICA", None)
         result = subprocess.run(["make", "cp-test", "CRATE=cp-autoscaler",
                                  "CP_TEST_ARGS=--test ha -- --ignored --nocapture"],
                                 env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
