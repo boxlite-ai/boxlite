@@ -1070,6 +1070,10 @@ An empty, repeated or unsupported `lookup` returns `400`.
 Omitting the selector keeps ID-then-name resolution. The selector participates
 in request replay, so changing it requires a new idempotency key.
 
+After accepting Start, the server checks readiness against the admitted ID.
+If that Box disappears, a different Box with a matching name cannot supply
+either the success response or a deletion error.
+
 Deploy the hosted API change to every replica before enabling clients.
 Older servers can ignore the selector. Never retry a strict operation without it.
 

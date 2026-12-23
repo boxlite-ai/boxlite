@@ -60,6 +60,29 @@ function makeWaiterWithStalledActivity() {
 }
 
 describe('BoxStateWaiterService', () => {
+  it('diagnoses a missing admitted Box before inspecting a namesake pending deletion', async () => {
+    const { waiter, boxService } = makeWaiter()
+    const namesake = {
+      id: 'other',
+      name: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.DESTROYED,
+    }
+    boxService.findOneByIdOrName.mockImplementation(BoxService.prototype.findOneByIdOrName.bind(boxService))
+    boxService.boxRepository = {
+      findOne: async ({ where }: { where: { name?: string } }) => (where.name === namesake.name ? namesake : null),
+    }
+    boxService.jobRepository.findOne = jest.fn().mockResolvedValue(null)
+
+    const initial = { id: 'box-1', admitted: true } as const
+    await expect(waiter.waitForStarted('box-1', 'org-1', 30, undefined, initial)).rejects.toMatchObject({
+      status: 500,
+      response: { boxId: 'box-1', code: 'internal' },
+    })
+    expect(boxService.jobRepository.findOne).not.toHaveBeenCalled()
+  })
+
   it('rejects a namesake returned while waiting for an admitted Box', async () => {
     const { waiter, boxService } = makeWaiter()
     boxService.findOneByIdOrName.mockResolvedValue({ id: 'different', name: 'box-1', state: BoxState.STARTED })

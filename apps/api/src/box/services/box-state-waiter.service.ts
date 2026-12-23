@@ -229,10 +229,13 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     // Only a fresh read skips the cache; the others stay on the normal returnDestroyed=false lane.
     const lookup = async (fresh = false) => {
       try {
-        const box = fresh
-          ? await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-          : await this.boxService.findOneByIdOrName(boxId, organizationId)
-        if (initialBox?.admitted && box.id !== boxId) throw new NotFoundException()
+        if (!initialBox?.admitted) {
+          return fresh
+            ? await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
+            : await this.boxService.findOneByIdOrName(boxId, organizationId)
+        }
+        const box = await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, !fresh, 'id')
+        if (box.id !== boxId) throw new NotFoundException()
         return box
       } catch (error) {
         if (!(error instanceof NotFoundException)) throw error

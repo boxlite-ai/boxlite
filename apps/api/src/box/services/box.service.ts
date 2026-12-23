@@ -1269,29 +1269,30 @@ export class BoxService {
     returnDestroyed?: boolean,
     lockTimeoutMs?: number,
     useCache = true,
+    lookup: 'id' | 'id-or-name' = 'id-or-name',
   ): Promise<Box> {
     // A locked lookup runs with cache:false and carries its own lock budget;
     // coalescing it would hand one read/lock window to every waiter that
     // arrived while it was in flight, so only identical cacheable reads share
     // a lane.
-    if (!useCache || lockTimeoutMs !== undefined) {
-      return this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, false)
-    }
+    const cacheable = useCache && lockTimeoutMs === undefined
+    const load = () =>
+      this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, cacheable, lookup)
+    if (!cacheable) return load()
 
-    const key = JSON.stringify([boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs])
+    const key = JSON.stringify([boxIdOrName, organizationId, returnDestroyed, lookup])
     const singleflight = (this.boxLookupSingleflight ??= new Singleflight())
-    const box = await singleflight.run(key, () =>
-      this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, true),
-    )
+    const box = await singleflight.run(key, load)
     return copyEntity(box)
   }
 
   private async loadOneByIdOrName(
     boxIdOrName: string,
-    organizationId?: string,
-    returnDestroyed?: boolean,
-    lockTimeoutMs?: number,
-    useCache = true,
+    organizationId: string | undefined,
+    returnDestroyed: boolean | undefined,
+    lockTimeoutMs: number | undefined,
+    useCache: boolean,
+    lookup: 'id' | 'id-or-name',
   ): Promise<Box> {
     const stateFilter = returnDestroyed ? {} : { state: Not(BoxState.DESTROYED) }
     const organizationFilter = organizationId ? { organizationId } : {}
@@ -1311,7 +1312,7 @@ export class BoxService {
         : undefined,
     })
 
-    if (!box) {
+    if (!box && lookup === 'id-or-name') {
       box = await this.boxRepository.findOne({
         lockTimeoutMs,
         where: {
