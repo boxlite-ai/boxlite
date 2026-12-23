@@ -15,10 +15,14 @@ pub struct Demand {
     pub resources: Resources,
 }
 
+pub mod admin;
 pub mod gcp;
 pub mod leader_election;
+mod observations;
 pub mod plan_store;
+pub mod policy;
 pub mod runtime;
+mod solver;
 pub mod valkey_source;
 pub fn effective(
     now: u64,
@@ -26,6 +30,23 @@ pub fn effective(
     rows: &[Waiting],
     grants: &[OrganizationQuota],
 ) -> Option<Demand> {
+    let operations = eligible(now, region, rows, grants)?;
+    Some(Demand {
+        count: operations.len(),
+        resources: operations
+            .into_iter()
+            .try_fold(Resources::default(), |sum, op| {
+                sum.checked_add(op.requested)
+            })?,
+    })
+}
+
+fn eligible<'a>(
+    now: u64,
+    region: &str,
+    rows: &'a [Waiting],
+    grants: &[OrganizationQuota],
+) -> Option<Vec<&'a CreateOperation>> {
     let mut remaining = HashMap::new();
     for grant in grants {
         let slice = (&grant.org_id, &grant.slice_id);
@@ -36,10 +57,7 @@ pub fn effective(
             return None;
         }
     }
-    let mut total = Demand {
-        count: 0,
-        resources: Resources::default(),
-    };
+    let mut total = Vec::new();
     let mut seen = HashMap::new();
     for row in rows {
         let op = &row.operation;
@@ -70,8 +88,7 @@ pub fn effective(
             continue;
         }
         *available -= 1;
-        total.count += 1;
-        total.resources = total.resources.checked_add(op.requested)?;
+        total.push(op);
     }
     remaining
         .values()
