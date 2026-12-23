@@ -1670,6 +1670,205 @@ a TLS name or port.
 The runner replays earlier output from its 256 KiB per-stream backlog.
 A wait that expires returns `complete: false` with the output so far.
 
+### Drain a runner
+
+Before draining, confirm the intended API and Worker versions are ready.
+Wait for all older instances to exit and their migration jobs to finish.
+Zero HTTP traffic does not stop background timers on a live instance.
+Keep the deployment stable until cleanup finishes.
+
+A system administrator can call `PATCH /api/admin/runners/{id}/draining` with
+`{"draining": true}`. New scheduling queries exclude the draining Runner. Ordinary placement on
+another API replica can use its cached candidates for up to two seconds.
+An assignment selected before drain may still finish. Wait for those
+writes to settle before deleting the Runner.
+
+`GET /api/admin/runners/{id}/draining` returns its drain flag and the state or
+blocking reason for each assigned Box and outstanding migration. This read
+bypasses the Runner lookup cache so another API replica sees a committed
+drain cancellation. Rejected receipts retain a reason during rollback.
+
+Warm pool claims, top-ups and cleanup check the committed Runner state
+visible to their SQL statement. Once drain is visible, the pool skips that
+Runner for claims and top-ups. These writes take no additional Runner lock.
+
+A write overlapping a drain change can still see the previous state.
+For example, a creation can land during drain, a claim can finish, or
+a deletion can proceed during cancellation. A completed claim protects
+the tenant Box because cleanup also checks ownership in the delete request.
+
+The two writes below are independent examples on the same timeline.
+
+```text
+Time ─────────────────────────────────────────────────────────────────▶
+
+Runner A    Drain begins ────────▶ Drain commits
+                                       │
+Top-up      Reads eligible ────────────┼─▶ Finishes creation
+                                       │   └─ Unassigned → delete on next sweep
+Claim       Reads eligible ────────────┼─▶ Transfers ownership
+                                       │   └─ Tenant owns Box → keep
+New claim                              └─▶ Reads draining → skip A
+```
+
+Drain requests deletion of unassigned stock even when the Redis counter
+reset fails. The caller still receives the reset error. The minute sweep
+picks up stock that finishes creating after the initial pass while the
+Runner remains draining. A successful tenant claim prevents deletion.
+A Box claimed during the transition follows the tenant's ordinary 72-hour
+rule, measured from the tenant's continuous compute usage.
+
+The pool checks each region and specification every ten seconds. It counts
+matching stock on other eligible Runners, including pending creations, and
+replaces only the deficit. Canceling drain restores eligibility without
+reversing a deletion request.
+
+A tenant Box that stops on a draining Runner enters migration immediately, regardless
+of uptime. Stop receipts and runtime exits update the Box and its last activity
+in one SQL statement. If the source is draining, that statement also registers
+the migration using the exact timestamp returned by the Box write. The API
+requests export after commit. If drain begins after the statement takes its
+snapshot, the start guard protects the Box until the minute sweep registers it.
+
+A manual start on the draining source returns HTTP 409
+and a proxy wake leaves the Box stopped. Retry on the new owner or cancel
+drain to allow starts on the source.
+
+Every minute the API also checks for Boxes already stopped when drain began
+and Boxes with at least 72 hours of continuous compute usage. It joins adjacent
+current and archived usage periods for the same Box and organization.
+
+The scan ignores inverted intervals and never counts them toward uptime.
+Any gap in the last 72 hours prevents a forced stop. Activity, label edits and
+the time drain began do not reset this clock.
+
+Before queuing a forced stop, the API checks archive configuration, source
+capability, active checkpoint and migration work, and an eligible destination.
+Volumes or secrets block transfer.
+
+The source checks the original image digest and the mounts that disk export
+would include. The result belongs to that Runner and Box version. Missing
+mount information cannot authorize a forced stop.
+
+```text
+72 hours → A checks image and mounts
+           ├─ Missing digest or unsupported mount → keep running
+           ├─ No mounts ────────────────────────────────┐
+           └─ Supported Agent mounts → B prepares tools │
+                                      ├─ unavailable → try another target or wait
+                                      └─ ready ─────────┤
+                                                        ▼
+                                    recheck eligibility → stop → register migration
+```
+
+The API matches the target's check to this Box and source job. A positive
+check lasts at most three minutes. A failed check delays that target for
+five minutes and gives untested candidates priority. A failed source check
+also waits five minutes before retrying the same Box version. A new version
+needs a fresh check. Migration can probe
+eligible Runners beyond the top ten. A pending check occupies only its
+Runner's slot, so another target can respond if that Runner goes offline.
+
+A retry removes older finished checks that it supersedes. An Agent retry
+keeps checks for other destinations. Capture, restore and cleanup dispatches
+retire obsolete checks for the Box. Pending and running probes and actual
+backup jobs are excluded from this pruning.
+
+A blocked running Box stays up.
+Checking capacity does not reserve the target. If capacity disappears after
+stop, the Box waits on its source.
+
+The Box keeps its public ID and organization. The source captures
+a disk archive under `CHECKPOINT_ARCHIVE_PREFIX`. A compatible v2 Runner in
+the same region verifies the archive and restores it under that ID.
+
+For a stopped Box with Agent mounts, the API checks the destination against
+the actual export job before assigning a restore sequence. While tools are
+unavailable, the source keeps the archive and the API retries preparation.
+Before the first assignment, the API checks that the probe is still valid
+after reading the locked Runner. Retries stay on the same Runner.
+The import checks the tools again before writing the candidate.
+
+A stopped source with an unsupported mount or missing digest reports a
+persistent block after cleanup. Changing the source Box or canceling drain
+releases it. Check the reason with the drain status endpoint.
+
+For Box X on Runner A, the API checks the import receipt and the source Box
+stamp before switching ownership to Runner B.
+
+```text
+A owns X when the API starts the migration
+  │
+  ├─ EXPORT_BOX ──▶ A uploads the stopped disk to shared storage
+  │                 API saves the receipt, then A releases its local archive
+  └─ IMPORT_BOX ──▶ B downloads, verifies and restores the disk
+                    │
+                    ▼
+            API checks B's result, eligibility and X's source state
+              ├─ Verified success, unchanged source ─▶ Switch X to B
+              │  A discards the old disk and archive, even if drain was canceled
+              ├─ Missing receipt or transient error ─▶ Retry on B during drain
+              ├─ Three consecutive failed restores ──▶ Clean B, then the archive on A
+              └─ Invalid receipt, changed source or failure after cancellation
+                 └─▶ Preserve the user's source state
+                     B removes the candidate, then A removes the archive
+```
+
+The API counts consecutive failure receipts for the same operation and
+target sequence. A timeout or lost receipt breaks the streak and keeps
+the import on B. After three failures, A keeps ownership while B removes
+the candidate and A removes the archive.
+
+Only after both cleanups succeed can the next drain cycle start a fresh
+operation. It prefers compatible Runners that have not recently rolled back
+this Box version. If B is the only candidate, it can be selected again.
+
+The migration worker checks pending exports and imports every ten seconds.
+It skips retries for one minute when a source cannot start capture, no
+compatible target is available, or all target Agent checks are in backoff.
+The filter runs before choosing the next 100 rows and looking up candidates.
+Concurrent API replicas may still select the same rows. If another replica
+has updated the check time, the later writer skips the stale snapshot.
+If the source loses capture capability before claiming its job, drain status
+reports the reason. The same pending job can resume when capability returns.
+A busy Box is skipped for this pass so other transfers can advance.
+The next scan retries it. The same rule applies when a scan replays a
+completion receipt. Direct completion callbacks wait for the current writer.
+Before deleting a Runner, the API checks scheduling, assignments and pending
+migration work while holding the existing Runner lock.
+If drain is canceled before A claims the export, the worker fails the
+pending job and releases the migration. No archive needs cleanup. If a
+poll wins, the worker waits for the result and cleans up as usual.
+
+If B loses eligibility before claiming the first import, the worker fails
+that pending job and releases B for source cleanup. If a poll wins the
+race or a previous attempt could have run, B stays assigned for reconciliation.
+
+The decommission scan expires unclaimed source image and destination Agent
+checks on retired or missing Runners and on Runners that have lost the
+required capability. This includes checks queued after retirement. Real
+captures, restores and claimed checks are excluded from probe expiry.
+
+The transfer works with the tenant checkpoint endpoint disabled and consumes
+no checkpoint quota.
+
+Set `draining` to `false` to cancel. If the API already dispatched the import,
+it still accepts a verified success. A failed import after cancellation
+triggers rollback.
+
+Deleting X or starting it on A after canceling drain invalidates a pending
+switch. A stop already queued can still finish after cancellation.
+
+After a successful switch, A stays available until it reclaims the old disk
+and archive.
+A missing runtime record cannot complete discard while the old disk directory
+still exists. The next cleanup pass checks the captured native ID again.
+
+Before switching protocol versions, cancel active drains, let all migration
+jobs and cleanup finish, and stop old migration workers. The schema migration
+checks for outstanding work in either direction. Configure a shared
+`gs://bucket/prefix/` and grant both Runners access to its migration objects.
+
 ## Runner API
 
 **Service:** `apps/runner` · **Base path:** `/` · **Port:** `3003` in

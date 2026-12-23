@@ -7,7 +7,7 @@
 import { Inject, Injectable, InternalServerErrorException, Logger } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { In, MoreThan, Not, Repository } from 'typeorm'
+import { In, MoreThan, Not, Raw, Repository } from 'typeorm'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { BoxRepository } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
@@ -94,12 +94,14 @@ export class BoxWarmPoolService {
     if (warmPoolItem) {
       const availabilityScoreThreshold = this.getRequiredConfig<number>('runnerScore.thresholds.availability')
 
-      // Build subquery to find excluded runners (unschedulable OR low score)
+      // Build subquery to find excluded runners (draining, unschedulable or low score)
       const excludedRunnersSubquery = this.runnerRepository
         .createQueryBuilder('runner')
         .select('runner.id')
         .where('runner.region = :region')
-        .andWhere('(runner.unschedulable = true OR runner.availabilityScore < :scoreThreshold)')
+        .andWhere(
+          '(runner.draining = true OR runner.unschedulable = true OR runner.availabilityScore < :scoreThreshold)',
+        )
 
       const spec = warmPoolSpecOfRow(warmPoolItem)
       const queryBuilder = this.boxRepository
@@ -161,6 +163,7 @@ export class BoxWarmPoolService {
     return this.boxRepository.count({
       where: {
         ...warmPoolBoxWhere(spec),
+        runnerId: Raw((column) => `${column} IN (SELECT id FROM runner WHERE NOT draining AND NOT unschedulable)`),
         organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
         desiredState: BoxDesiredState.STARTED,
         state: Not(In([BoxState.ERROR])),

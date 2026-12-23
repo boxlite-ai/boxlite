@@ -455,9 +455,9 @@ Each Node/platform smoke job downloads that build's `dist` and imports it beside
 After the matrix passes, the packaging job collects the staged npm tarballs for release.
 
 Linux x64 runs each full Go suite once with the default device permissions. It defers the named native metadata, configured-box SSH usage and runner SIGTERM tests to a KVM step.
-That step also runs the Runner checkpoint ownership and native disk transfer tests with `boxlite_integration`.
+That step also runs the Runner checkpoint ownership, cross-Runner disk transfer, Agent mount and rollback tests with `boxlite_integration`.
 It reuses the Go build, adds its results to the SDK and runner coverage profiles, and restores the original device permissions.
-The native SDK job enables `boxlite_runner` for `make coverage:go:checkpoint` so the same restore tests measure the Go bridge and the Rust implementation.
+The native SDK job enables `boxlite_runner` for `make coverage:go:checkpoint` so the restore and mount tests measure the Go bridge and the Rust implementation.
 The SSH usage drain must return an empty batch without starting the box.
 Go vet and golangci-lint then reuse its native SDK build.
 Go module-download caches hash the repository's nested `go.mod` and `go.sum` files;

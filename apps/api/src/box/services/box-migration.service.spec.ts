@@ -31,6 +31,7 @@ function createService(
   ;(service as any).logger = logger
   ;(service as any).runnerRepository = { find: runnerFind }
   ;(service as any).boxRepository = { markParkedBoxesForExport }
+  ;(service as any).longRunningBoxes = jest.fn().mockResolvedValue([])
   ;(service as any).redisLockProvider = { lock, unlock }
 
   return { service, runnerFind, markParkedBoxesForExport, lock, unlock, logger }

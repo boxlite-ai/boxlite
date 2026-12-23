@@ -13,11 +13,11 @@ const DirectCreateCapability = "direct-create-v1"
 
 // CompiledCapabilities lists what this binary supports regardless of runtime
 // state: filestore NFS mounting, the atomic readOnly/subpath contract,
-// synchronous exec, and the internal direct-create intake. All are compiled
+// synchronous exec, direct create, and checkpoint migration. All are compiled
 // in, so the first heartbeat after an upgrade already advertises them — and a
 // rolled-back binary stops advertising on its first poll and heartbeat alike.
 func CompiledCapabilities() []string {
-	return []string{"filestore", DirectCreateCapability, VolumeMountOptionsCapability, SyncExecCapability}
+	return []string{"filestore", DirectCreateCapability, VolumeMountOptionsCapability, SyncExecCapability, "checkpoint-migration"}
 }
 
 type RunnerMetrics struct {

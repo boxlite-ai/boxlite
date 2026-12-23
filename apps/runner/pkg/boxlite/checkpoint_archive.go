@@ -229,14 +229,14 @@ func (c *Client) checkpointImportArchive(source *checkpoint.DownloadedArchive, e
 		if err := validateCheckpointImportMemory(data, source.Artifact); err != nil {
 			return nil, err
 		}
-		if source.Artifact.NormalizedKind() == checkpoint.KindDisk {
+		if source.Artifact.NormalizedKind() == checkpoint.KindDisk && source.Artifact.SourceNativeID == "" {
 			var err error
 			data, err = c.rebindAgentBundle(data)
 			if err != nil {
 				return nil, err
 			}
 		}
-		return checkpointImportManifest(data, source.Artifact.PinnedImage, env)
+		return c.checkpointImportManifest(data, source.Artifact, env)
 	})
 }
 
@@ -299,8 +299,8 @@ func prepareImportArchive(path string, rewrite func([]byte) ([]byte, error)) (_ 
 	return output.Name(), nil
 }
 
-func checkpointImportManifest(data []byte, image string, env map[string]string) ([]byte, error) {
-	pinned, err := checkpoint.PinImage(image, "")
+func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artifact, env map[string]string) ([]byte, error) {
+	pinned, err := checkpoint.PinImage(artifact.PinnedImage, "")
 	if err != nil {
 		return nil, err
 	}
@@ -319,6 +319,12 @@ func checkpointImportManifest(data []byte, image string, env map[string]string) 
 	var options map[string]json.RawMessage
 	if err := json.Unmarshal(manifest["box_options"], &options); err != nil || options == nil {
 		return nil, fmt.Errorf("checkpoint manifest has no editable box_options")
+	}
+	// Only migration exports retain the captured native ID.
+	if artifact.SourceNativeID != "" {
+		if err := c.rebindMigrationAgents(options); err != nil {
+			return nil, err
+		}
 	}
 	var variables [][2]string
 	if err := json.Unmarshal(options["env"], &variables); err != nil && len(options["env"]) != 0 {
@@ -343,4 +349,106 @@ func checkpointImportManifest(data []byte, image string, env map[string]string) 
 		return nil, err
 	}
 	return json.Marshal(manifest)
+}
+
+type migrationBind struct {
+	Host     string `json:"host_path"`
+	Guest    string `json:"guest_path"`
+	ReadOnly bool   `json:"read_only"`
+	Cloud    *bool  `json:"cloud_volume"`
+}
+
+// Compare archive paths literally. Never resolve them on the destination.
+func migrationAgentBinds(root string, binds []migrationBind) bool {
+	for _, v := range binds {
+		if !v.ReadOnly || (v.Cloud != nil && *v.Cloud) {
+			return false
+		}
+	}
+	switch len(binds) {
+	case 1:
+		prefix := filepath.Join(root, agentTarget, ".bundles") + "/"
+		return binds[0].Guest == agentTarget && (binds[0].Host == filepath.Join(root, agentTarget) || hasMountDigest(binds[0].Host, prefix))
+	case 2:
+		// These versions identify the split layout in existing archives,
+		// independently of the releases installed on this Runner.
+		codex, openCode := binds[0], binds[1]
+		if codex.Guest == openCodeTarget {
+			codex, openCode = openCode, codex
+		}
+		return codex.Cloud != nil && openCode.Cloud != nil &&
+			codex.Guest == codexTarget && openCode.Guest == openCodeTarget &&
+			openCode.Host == filepath.Join(root, openCodeTarget, "2.2.2/linux-amd64") &&
+			hasMountDigest(codex.Host, filepath.Join(root, codexTarget, "0.177.4/linux-amd64-"))
+	default:
+		return false
+	}
+}
+
+func hasMountDigest(path, prefix string) bool {
+	hash, ok := strings.CutPrefix(path, prefix)
+	return ok && len(hash) == 64 && strings.Trim(hash, "0123456789abcdef") == ""
+}
+
+func (c *Client) migrationBinds(options map[string]json.RawMessage) ([]migrationBind, error) {
+	if raw, ok := options["mounts"]; ok {
+		var mounts []json.RawMessage
+		if err := json.Unmarshal(raw, &mounts); err != nil || mounts == nil || len(mounts) != 0 {
+			return nil, checkpoint.ErrMigrationMounts
+		}
+	}
+	raw, ok := options["volumes"]
+	if !ok {
+		return nil, nil
+	}
+	var volumes []migrationBind
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&volumes); err != nil || volumes == nil {
+		return nil, checkpoint.ErrMigrationMounts
+	}
+	if len(volumes) == 0 {
+		return nil, nil
+	}
+	root, _ := c.agentRoot()
+	if !migrationAgentBinds(root, volumes) {
+		return nil, checkpoint.ErrMigrationMounts
+	}
+	return volumes, nil
+}
+
+func (c *Client) CheckMigrationAgents() error {
+	_, err := c.prepareMigrationAgents()
+	return err
+}
+
+func (c *Client) prepareMigrationAgents() (agentMounts, error) {
+	plan, err := c.planAgentMounts(nil)
+	if err != nil {
+		return agentMounts{}, fmt.Errorf("check migration Agent directory: %w", err)
+	}
+	// A source snapshot cannot tell us which tools the Box used.
+	if !plan.openCode {
+		return agentMounts{}, fmt.Errorf("migration requires OpenCode on the destination")
+	}
+	root, owner := c.agentRoot()
+	if err := checkAgentDirectory(filepath.Join(root, codexTarget), owner); err != nil {
+		return agentMounts{}, fmt.Errorf("migration requires Codex on the destination: %w", err)
+	}
+	return plan, nil
+}
+
+func (c *Client) rebindMigrationAgents(options map[string]json.RawMessage) error {
+	binds, err := c.migrationBinds(options)
+	if err != nil || len(binds) == 0 {
+		return err
+	}
+	plan, err := c.prepareMigrationAgents()
+	if err != nil {
+		return err
+	}
+	options["volumes"], err = json.Marshal([]migrationBind{{
+		Host: plan.source, Guest: agentTarget, ReadOnly: true, Cloud: new(bool),
+	}})
+	return err
 }

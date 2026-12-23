@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -34,11 +35,9 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	}
 	payload := <-payloads
 	got, present := payload["capabilities"].([]any)
-	if !present || len(got) != 4 || got[0] != "filestore" || got[1] != "direct-create-v1" || got[2] != "volume-mount-options" || got[3] != "sync-exec" {
-		t.Fatalf(
-			"capabilities = %v (present=%t), want [filestore direct-create-v1 volume-mount-options sync-exec]; body = %v",
-			got, present, payload,
-		)
+	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"}
+	if !present || !slices.Equal(got, want) {
+		t.Fatalf("capabilities = %v (present=%t), want %v; body = %v", got, present, want, payload)
 	}
 }
 

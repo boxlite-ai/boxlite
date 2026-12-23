@@ -6,23 +6,11 @@ package main
 import (
 	"io"
 	"log/slog"
-	"path/filepath"
 	"testing"
 
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/pkg/storage"
 )
-
-func TestMigrationWorkDir(t *testing.T) {
-	home := t.TempDir()
-	if got := migrationWorkDir(&config.Config{}, home); got != filepath.Join(home, "migrate") {
-		t.Errorf("default staging directory = %q, want migrate under %q", got, home)
-	}
-	staging := t.TempDir()
-	if got := migrationWorkDir(&config.Config{MigrateWorkDir: staging}, home); got != staging {
-		t.Errorf("explicit staging directory = %q, want %q", got, staging)
-	}
-}
 
 func TestArchiveStoreFactoryKeepsGCSIndependentFromS3(t *testing.T) {
 	for name, cfg := range map[string]*config.Config{

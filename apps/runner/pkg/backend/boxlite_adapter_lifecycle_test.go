@@ -36,7 +36,7 @@ func TestRunnerClientAdapterLifecycle(t *testing.T) {
 		t.Fatalf("before import: exists=%t, %v", exists, err)
 	}
 	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
-	if err := a.ImportBox(ctx, id, writeStoppedBoxArchive(t, image)); err != nil {
+	if err := client.ImportBox(ctx, id, writeStoppedBoxArchive(t, image)); err != nil {
 		t.Fatal(err)
 	}
 	if exists, err := a.BoxExists(ctx, id); !exists || err != nil {
@@ -63,12 +63,19 @@ func TestRunnerClientAdapterLifecycle(t *testing.T) {
 		t.Fatalf("rejected operations changed the imported box: %+v, %v", info, err)
 	}
 	dest := t.TempDir()
-	archive, err := a.ExportBox(ctx, id, dest)
-	if err != nil || filepath.Dir(archive) != dest {
-		t.Fatalf("ExportBox = %q, %v", archive, err)
+	capture, err := a.ExportCheckpoint(ctx, id, dest, checkpoint.KindDisk)
+	if err != nil || filepath.Dir(capture.ArchivePath) != dest || capture.SourceNativeID == "" {
+		t.Fatalf("ExportCheckpoint = %+v, %v", capture, err)
 	}
-	if stat, err := os.Stat(archive); err != nil || stat.Size() == 0 {
+	if stat, err := os.Stat(capture.ArchivePath); err != nil || stat.Size() == 0 {
 		t.Fatalf("exported archive = %v, %v", stat, err)
+	}
+	if pin, mounts, err := a.MigrationSource(ctx, id); err == nil || pin != "" || mounts != "" {
+		t.Fatalf("running preflight accepted a stopped source: %q %q %v", pin, mounts, err)
+	}
+	migration, err := a.ExportMigration(ctx, id, t.TempDir())
+	if err != nil || migration.SourceNativeID != capture.SourceNativeID || migration.PinnedImage != image || migration.RequiresAgents {
+		t.Fatalf("migration did not capture the same stopped disk: %+v, %v", migration, err)
 	}
 	if err := a.RetireCheckpointTarget(ctx, id); err != nil {
 		t.Fatal(err)

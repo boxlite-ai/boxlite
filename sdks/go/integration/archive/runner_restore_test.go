@@ -4,6 +4,7 @@ package archive_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -72,5 +73,38 @@ func TestCheckpointNativeRunnerOwnership(t *testing.T) {
 	restored.Close()
 	if restored.RunnerMatchesRestore(key) {
 		t.Error("closed handle verified ownership")
+	}
+}
+
+func TestCheckpointNativeRunnerExportMounts(t *testing.T) {
+	ctx := t.Context()
+	rt, err := boxlite.NewRuntime(boxlite.WithHomeDir(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	host := t.TempDir()
+	bx, err := rt.Create(ctx, "example.invalid/app:1", boxlite.WithBindMountReadOnly(host, "/opt/tools"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	fields, err := bx.Mount().RunnerExportMounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var binds []struct {
+		Host     string `json:"host_path"`
+		Guest    string `json:"guest_path"`
+		ReadOnly bool   `json:"read_only"`
+	}
+	if err := json.Unmarshal(fields["volumes"], &binds); err != nil {
+		t.Fatal(err)
+	}
+	if len(binds) != 1 || binds[0].Host != host || binds[0].Guest != "/opt/tools" || !binds[0].ReadOnly {
+		t.Fatalf("export changed the read-only bind: %+v", binds)
+	}
+	if len(fields) != 2 || string(fields["mounts"]) != "[]" {
+		t.Fatalf("unexpected export fields: %v", fields)
 	}
 }

@@ -12,6 +12,7 @@ export const BoxEvents = {
   ADMITTED: 'box.admitted',
   STARTED: 'box.started',
   STOPPED: 'box.stopped',
+  MIGRATION_OPENED: 'box.migration.opened',
   DESTROYED: 'box.destroyed',
   INBOUND_MODE_UPDATED: 'box.inbound-mode.updated',
   ORGANIZATION_UPDATED: 'box.organization.updated',
