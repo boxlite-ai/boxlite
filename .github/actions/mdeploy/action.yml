@@ -19,6 +19,9 @@ inputs:
   version:
     description: Stable release selector or empty for a commit
     default: ''
+  runner-version:
+    description: Independently verified Runner release for dev acceptance
+    default: ''
   runner-build-version:
     description: Workspace version of the commit used to build the staged Runner
     default: ''
@@ -80,7 +83,7 @@ runs:
       env:
         RELEASE_PINS: ${{ inputs.registry-digests }}
         IMAGE_TAG: ${{ inputs.image-tag }}
-        VERSION: ${{ inputs.version }}
+        VERSION: ${{ inputs.runner-version || inputs.version }}
         SHA: ${{ inputs.sha }}
         COMPONENTS: ${{ inputs.components }}
         RUNNER_BUILD_VERSION: ${{ inputs.runner-build-version }}

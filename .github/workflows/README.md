@@ -82,6 +82,10 @@ PRODUCT RELEASE (version PR merged)     start-product-release → tag merged com
                                                                               ├─▶ crates.io
                                                                               └─▶ verify public C SDK downloads → Go tag
 
+PUBLISH API (dispatch from main)         mbuild-release → publish service images to GHCR → dev approval
+                                        → mdeploy-all checks production Runner and clients → deploy pair to dev → cloud E2E pass
+                                        → prod approval → recheck production Runner → deploy API to prod
+
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
                                         repair ──▶ Release files (recover missing files from manifest) ──▶ package registry or Go module tag
                                         build-only ──▶ artifacts from the selected source
@@ -128,7 +132,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
 | `start-product-release.yml` | merged PR to main | — | Tags the verified merge commit, creates the GitHub draft, notifies #release and dispatches publication. |
-| `mbuild-release.yml` | dispatch | — | Owns product builds, GHCR publication, dev acceptance, draft attachment, package publication and approved prod deployment. Also dispatches individual component builds and publications. |
+| `mbuild-release.yml` | dispatch | — | Owns full release and component publication. [`publish-api`](../../apps/infra/docs/release.md#publish-api) tests service images against the production Runner release before a scoped production deployment. |
 | `e2e-local.yml` | push, `pull_request_target`, dispatch | — | VM-based tests on a self-hosted GCP VM runner. Needs `/dev/kvm`; PRs need the `e2e-local` label |
 | `build-box-images.yml` | PR, push, dispatch | — | Builds changed flavors for both arches; shared inputs and manual runs build every flavor |
 | `release-box-images.yml` | `apps/box-images/v*` tag, dispatch | — | Publishes the curated box image flavors to GHCR |
@@ -675,6 +679,9 @@ review their independent `stage`/`source_stage` choices and capability checks as
 
 The current [deployment runbook](../../apps/infra/docs/deployment.md) owns setup and apply instructions.
 The release callback reads `BACKOFFICE_ADMIN_API_URL` from the deployment GitHub Environment. See [release environment preparation](../../apps/infra/docs/release.md#prepare-the-environment-for-preview-or-apply) for its format and failure policy.
+
+For [publish-api](../../apps/infra/docs/release.md#publish-api), set `PROD_BACKOFFICE_ADMIN_API_URL` only on the dev Environment.
+Each approved job checks the production Runner using dev's dedicated variable or prod's own `BACKOFFICE_ADMIN_API_URL`.
 Stage declarations travel through `BOXLITE_MSTAGE_BOXLITE_APP_CONFIG` on the matching GitHub Environment;
 [setup-infra](../actions/setup-infra/action.yml) restores the ignored `.mstage.config.json` for each job.
 

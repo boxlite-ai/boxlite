@@ -1,6 +1,6 @@
 ## TL;DR
 
-Merge the version PR to build a draft release, test its files on dev and publish the verified version.
+Use the version PR for a full product release or choose [publish-api](#publish-api) to test and promote API changes with the production Runner.
 
 ## Release runbook
 
@@ -35,7 +35,7 @@ After checking the tag, its commit on main and the Cargo workspace version, `mbu
 
 Configure the package trusted publisher for PyPI and each npm package with `mbuild-release.yml` as the workflow filename. The prod GitHub Environment needs required reviewers.
 
-### What runs
+### What runs in a full release
 
 | Stage | Outputs and checks |
 | --- | --- |
@@ -95,6 +95,65 @@ gh workflow run mdeploy-all.yml --ref main -f stage=prod -f ref=v0.17.4 \
 An apply requires a separate run with `apply=true` and a separate approval for `deploy prod · v0.17.4 · api`.
 Recheck the release digest, workflow commit and prepared configuration against the preview.
 
+### Publish API
+
+In **mbuild-release**, select `main`, choose `command=publish-api`, and enter an existing stable tag whose commit is on main and matches its Cargo workspace version.
+Leave `source-ref` blank and `build-only` unchecked.
+The automatic version PR workflow still selects `publish` and requests both production components.
+
+For example, if the API tag is `v0.17.4` and production reports Runner `0.17.3`, the run follows this path.
+
+```text
+Build missing v0.17.4 service images in GHCR
+  → dev approval → look up Runner v0.17.3 and verify its Linux clients
+  → deploy API v0.17.4 + Runner v0.17.3 to dev → cloud E2E using v0.17.3 clients
+  → prod approval → recheck the pair → update API v0.17.4 and retain the installed Runner
+```
+
+The command skips tag creation, GitHub drafts and releases, package publication, and Runner, CLI and SDK builds.
+Cloud E2E compiles its test drivers against the selected SDK sources.
+On GCP, the production API deployment includes the bundled Console, App Worker and pending API migrations.
+
+#### Prerequisites and failure handling
+
+Configure required reviewers on both the dev and prod GitHub Environments.
+Set `PROD_BACKOFFICE_ADMIN_API_URL` only on dev to the same HTTPS base as prod's `BACKOFFICE_ADMIN_API_URL`, including `/api/admin`.
+Keep dev's own `BACKOFFICE_ADMIN_API_URL` pointed at its deployment callback.
+
+1. After dev approval, `mdeploy-all` calls `GET /v1/release/runner-version` on the production admin base.
+   It sends a GitHub OIDC bearer with audience `urn:boxlite:backoffice:prod:runner-version`.
+2. The service must verify the main `mbuild-release.yml` caller, including its local `mdeploy-all.yml` job, and return a single recent production version.
+   A valid response looks like `{"stage":"prod","runnerVersion":"0.17.3"}`. Missing, mixed or stale production evidence must fail the lookup.
+3. Before preparing dev, the job verifies the public Runner release manifest, tag commit, GHCR archive and uploaded Linux x64 clients.
+   These comprise the CLI, C SDK, CPython 3.12 wheel and both Node tarballs. E2E verifies downloaded bytes against their recorded SHA-256 digests.
+4. Dev records both stable tags and their digests for E2E and production.
+   Missing releases or clients stop deployment before the environment callback. The service images may already exist in GHCR.
+5. The dev deployment, passing cloud E2E and acceptance receipt must share one run attempt. A waiver cannot authorize promotion.
+   To repeat E2E, rerun the dev deployment and its dependent jobs together.
+6. A production-only retry can reuse a matching receipt.
+   After each production approval, `mdeploy-all` uses prod's `BACKOFFICE_ADMIN_API_URL` to check the accepted `runner_version` again.
+   A version or digest mismatch stops the API deployment.
+
+#### Verify the GCP Runner fleet
+
+The deployer checks the fleet after dev apply, before writing production stack configuration and again when the production API program starts.
+It needs read access to GCE instances, regional zones, OS Config assignments and per-instance reports.
+
+The inventory check stops if the checkpoint lacks a canary assignment or GCE lists a zone without a name.
+Running instance names, IDs, zones, Runner labels, assignment filters and live revisions must match the Pulumi checkpoint.
+
+Each batch can use a different kernel and health port. The deployer checks that the validation and enforcement scripts agree on both settings.
+It uses the verified settings to reconstruct and compare the complete validator for that batch.
+
+Each assignment must use a recognized validator that checks the running executable at `/proc/<pid>/exe` against the installed binary digest and the pinned release.
+The check accepts the final validator from a [manual GCP rollback](runners.md#upgrade-or-roll-back-a-release) when its commit and both digests match the selected Runner.
+It rejects interim policies and validators that resolve a version at runtime.
+
+After all batches converge, the deployer reads every report again. Each must show compliance with the selected revision and be at most 90 minutes old at the final check.
+
+If a host is ahead or its policy cannot verify the running binary, reconcile the fleet separately.
+If the Runner version changes, start a fresh run for the new pair. This path never requests a forced downgrade.
+
 ### Prepare the environment for preview or apply
 
 Both entry points prepare the selected GitHub Environment while holding the stage lock. A preview can write the approved mstage configuration. Confirm a protected stage before requesting preview or apply.
@@ -129,7 +188,8 @@ Before the protected job becomes eligible, its prerequisite binds the run and at
 
 Verification blocks both **Attach verified release files** and production approval when acceptance is missing. See the verification error and job summary for recovery steps. **Re-run failed jobs** alone can reuse the failed test result without opening a fresh review.
 
-To retry dev cloud E2E, confirm that shared dev still serves the candidate from the successful apply and stays on it throughout the test. If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
+Before retrying E2E for a full release, confirm that shared dev still serves the candidate and will do so throughout the test.
+If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
 
 Re-run **E2E suite (dev)** in the same release run. The new test receipt carries its own attempt, and an eligible failure requires a fresh protected review for that evidence.
 

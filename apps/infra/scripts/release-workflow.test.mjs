@@ -9,6 +9,7 @@ import test from 'node:test'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 import { selectRelease } from './release-selection.mjs'
+import './tests/publish-api.mjs'
 
 const readWorkflow = (name) =>
   load(readFileSync(new URL('../../../.github/workflows/' + name + '.yml', import.meta.url), 'utf8'))
@@ -261,7 +262,7 @@ test('release admission checks caller, tag, reviewers and deployment attempt bef
     assert.notEqual(run(guard.run, overrides), 0)
   assert.equal(run(guard.run, { STAGE: 'dev', ACCEPTED_ATTEMPT: '', GH_EXIT: '1' }), 0)
   const cloud = readWorkflow('e2e-cloud')
-  const e2eGuard = cloud.jobs.e2e.steps.find((step) => step.env?.DEPLOYMENT_ATTEMPT)
+  const e2eGuard = cloud.jobs.e2e.steps.find((step) => step.id === 'release_commit')
   for (const [attempt, sha, expected] of [
     ['2', base.RELEASE_SHA, 0],
     ['1', base.RELEASE_SHA, 0],
@@ -601,15 +602,16 @@ test('completed builds unlock dev and dev acceptance independently unlocks prod 
   for (const index of [download, validate, upload]) {
     const stageCandidate = new Function('inputs', 'return ' + prepare.steps[index].if)
     assert.ok(stageCandidate({ stage: 'dev', release_sha: 'release-commit' }))
+    assert.ok(!stageCandidate({ stage: 'dev', release_sha: 'release-commit', use_production_runner: true }))
     assert.ok(!stageCandidate({ stage: 'prod', release_sha: 'release-commit' }))
     assert.ok(!stageCandidate({ stage: 'dev' }))
   }
   for (const key of ['candidate_id', 'candidate_digest', 'registry_digests']) {
-    assert.equal(rollout.on.workflow_call.outputs[key].value, '$' + '{{ jobs.resolve.outputs.' + key + ' }}')
+    assert.equal(rollout.on.workflow_call.outputs[key].value, '$' + '{{ jobs.plan.outputs.' + key + ' }}')
     assert.equal(jobs.prod.with[key], '$' + '{{ needs.dev.outputs.' + key + ' }}')
   }
   for (const key of ['candidate_id', 'candidate_digest']) {
-    assert.equal(rollout.jobs.e2e.with[key], '$' + '{{ needs.resolve.outputs.' + key + ' }}')
+    assert.equal(rollout.jobs.e2e.with[key], '$' + '{{ needs.plan.outputs.' + key + ' }}')
   }
   assert.equal(jobs.dev.with.release_images, '$' + '{{ needs.resolve.outputs.artifacts }}')
   assert.equal(prepare.steps[validate].env.IMAGES, '$' + '{{ inputs.release_images }}')

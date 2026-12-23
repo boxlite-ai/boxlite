@@ -4,6 +4,9 @@ set -euo pipefail
 
 component=${1:?usage: install-e2e-release.sh validate|python|node|cli|c}
 tag=${RELEASE_TAG:-}
+if [[ -n "${RELEASE_ASSET_DIR:-}" ]]; then
+    tag=$(jq -er --arg tag "$tag" 'select(.tag == $tag) | .runner.tag // .tag' "$RELEASE_ASSET_DIR/release-candidate.json")
+fi
 if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
     echo 'RELEASE_TAG must be a stable vX.Y.Z tag' >&2
     exit 2
@@ -15,7 +18,6 @@ esac
 
 if [[ "$component" == validate ]]; then
     if [[ -n "${RELEASE_ASSET_DIR:-}" ]]; then
-        jq -e --arg tag "$tag" '.tag == $tag' "$RELEASE_ASSET_DIR/release-candidate.json" >/dev/null
         exit 0
     fi
     published=$(gh release view "$tag" --repo boxlite-ai/boxlite \

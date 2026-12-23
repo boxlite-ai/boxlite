@@ -7,8 +7,7 @@
  * `runner:build`'s demands are invisible in its own tests: the tree has to be
  * the commit being staged, its submodules have to be there, and on GCP the
  * upload goes through a CLI nothing else here installs. A release rollout
- * compiles nothing — `stack/runner-binary.ts` downloads the tarball the GitHub
- * Release already carries — so the staging steps are skipped.
+ * uses the Runner archive pinned in GHCR, so the staging steps are skipped.
  */
 
 import assert from 'node:assert/strict'
@@ -67,7 +66,7 @@ test('a release rollout compiles no runner at all', () => {
   const plan = source.slice(source.indexOf('- name: Decide'))
   assert.match(
     plan.slice(0, plan.indexOf('printf')),
-    /if \[ -n "\$VERSION" \]; then\n(?:[^\n]*\n)*?\s*echo "\$VERSION installs the Runner pinned by its release candidate from GHCR"/,
+    /if \[ -n "\$VERSION" \]; then\s+echo "Install Runner \$\{RUNNER_VERSION:-\$VERSION\} by digest from GHCR"/,
     'the plan compiles a runner for a released version',
   )
 })

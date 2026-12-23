@@ -297,6 +297,14 @@ Omitting `--version` selects the checkout's version. The release downgrade guard
 `--allow-downgrade` for an intentional rollback. Commit builds are installed through deployment.
 Read each host's outcome; a skipped or bootstrapping host is not proof it serves the target version.
 
+When you specify only a version for a GCP rollback, `runner:update` reads `release-candidate.json`
+once from the GitHub release. It checks the commit against the release tag and validates the
+Runner manifest and archive digests before writing any policy. Missing or inconsistent release
+data stops the rollback before Pulumi starts.
+
+Every batch and the boot script use the same commit and digests. The final policy lets
+[`publish-api` verify the fleet](release.md#verify-the-gcp-runner-fleet) without repeating the rollback.
+
 ## Scale out
 
 `RUNNERS` controls the declared fleet count. Set it in the encrypted stage store, update the digest,

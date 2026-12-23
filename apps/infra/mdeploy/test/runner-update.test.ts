@@ -14,10 +14,11 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { RunnerUpdateError, compareHostsIn, updateRunners, type Host } from '../src/runner-update.ts'
-import type { CommandResult, RunCommand } from '../src/upgrade-runners.ts'
+import { verifyAssignmentInventory } from '../src/gcp-runner-inventory.ts'
+import { verifyReleaseReports, type CommandResult, type RunCommand } from '../src/upgrade-runners.ts'
 
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { kernelDeployment } from '../stack/runner-kernel.ts'
@@ -126,10 +127,12 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
   }
 }
 
-const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws', hasGrant = false) =>
+const drive = (
+  argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws', hasGrant = false, environment: NodeJS.ProcessEnv = {},
+) =>
   updateRunners({
     argv,
-    environment: { MSTAGE_CONFIG: EXAMPLE },
+    environment: { MSTAGE_CONFIG: EXAMPLE, ...environment },
     cwd: new URL('../..', import.meta.url).pathname,
     log: () => {},
     checkLogin: async () => 0,
@@ -147,7 +150,7 @@ const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws', has
         run('pulumi', ['up', batch.name, batch.zone, JSON.stringify(batch.rolloutPolicies ?? batch.osPolicies)])
         batch.waitForCompliance('new-revision')
       }
-      run('pulumi', ['boot', manual.binary.identity])
+      run('pulumi', ['boot', manual.binary.identity, JSON.stringify(manual.binary.release)])
       for (const batch of batches.filter(b => b.rolloutPolicies)) {
         run('pulumi', ['confirm', batch.name, batch.zone, JSON.stringify(batch.osPolicies)])
       }
@@ -211,7 +214,8 @@ test('the version is the checkout’s unless one is named, and it is always a re
   assert.doesNotMatch(withoutVersion ?? '', /\+[0-9a-f]{40}/, 'never a build identity')
 })
 
-test('the downgrade force reaches the payload only when it is asked for', async () => {
+test('the downgrade force reaches the payload only when it is asked for', async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('AWS resolves the release on the host'))
   // The whole reason this tool exists: the deploy path cannot set this, so a
   // stage cannot be left in a state where downgrades are quietly permitted.
   const decode = (calls: string[][]): string => {
@@ -426,6 +430,24 @@ test('GCP refuses a stopped runner in a third zone before writing any assignment
   assert.equal(calls.filter(call => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
 })
 
+test('assignment inventory requires a canary before querying GCP', () => {
+  const run: RunCommand = () => assert.fail('cannot query GCP without a canary')
+  assert.throws(() => verifyAssignmentInventory([], 'test', 'asia-southeast1', run), {
+    name: 'RunnerUpdateError', message: /canary/,
+  })
+})
+
+test('assignment inventory rejects an empty zone before listing its policies', () => {
+  const batch = { name: 'runner-binary', zone: 'asia-southeast1-a' }
+  const run: RunCommand = (_, args) => {
+    assert.equal(args[1], 'regions')
+    return ok(JSON.stringify({ zones: ['projects/test/zones/'] }))
+  }
+  assert.throws(() => verifyAssignmentInventory([batch], 'test', 'asia-southeast1', run), {
+    name: 'RunnerUpdateError', message: /zone/,
+  })
+})
+
 test('GCP refuses a fleet assignment in a zone with no matching VM before any update', async () => {
   const calls: string[][] = []
   const base = gcpFleet(calls)
@@ -440,7 +462,8 @@ test('GCP refuses a fleet assignment in a zone with no matching VM before any up
   assert.equal(calls.filter(call => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
 })
 
-test('ordinary release with a grant waits for GCE startup without allowing downgrades', async () => {
+test('ordinary release with a grant waits for GCE startup without allowing downgrades', async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('ordinary upgrades resolve the release on the host'))
   const calls: string[][] = []
   const result = await drive(['--stage', 'dev2', '--version', '1.2.4'], gcpFleet(calls), 'gcp', true)
   assert.equal(result, 0)
@@ -454,24 +477,129 @@ test('ordinary release with a grant waits for GCE startup without allowing downg
   }
 })
 
-test('manual rollback publishes its selected boot target after policy compliance through the stage stack', async () => {
+function rollbackRelease(t: TestContext) {
+  const receipt = {
+    tag: 'v1.2.1', sha: 'd'.repeat(40),
+    runner: { manifest: 'sha256:' + 'e'.repeat(64), archive: 'sha256:' + 'f'.repeat(64) },
+  }
+  const reads: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url)
+    if (url === 'https://github.com/boxlite-ai/boxlite/releases/download/v1.2.1/release-candidate.json')
+      return Response.json(receipt)
+    assert.equal(url, 'https://api.github.com/repos/boxlite-ai/boxlite/commits/refs%2Ftags%2Fv1.2.1')
+    return Response.json({ sha: receipt.sha })
+  })
+  return { receipt, reads }
+}
+
+test('manual rollback publishes its selected boot target after policy compliance through the stage stack', async t => {
+  const { receipt, reads } = rollbackRelease(t)
   const calls: string[][] = []
   const result = await drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], gcpFleet(calls), 'gcp')
   assert.equal(result, 0)
   assert.deepEqual(calls.filter(call => call[0] === 'pulumi').map(call => call[1]), ['up', 'up', 'boot', 'confirm', 'confirm'])
+  const boot = calls.find(call => call[1] === 'boot')?.[3]
+  assert.ok(boot)
+  assert.deepEqual(JSON.parse(boot), { tag: receipt.tag, pins: { sha: receipt.sha, ...receipt.runner } })
+  assert.equal(reads.length, 2, 'read the receipt and tag once for the entire fleet')
   for (const first of calls.filter(call => call[1] === 'up')) {
     const final = calls.find(call => call[1] === 'confirm' && call[2] === first[2])
     assert.ok(final)
     const validator = (call: string[]) => publishedPolicy(call).osPolicies[0].resourceGroups[0].resources.at(-1).exec.validate.script
     assert.notEqual(validator(first), validator(final))
     assert.ok(validator(first).startsWith(validator(final)))
+    for (const call of [first, final]) {
+      const { validate, enforce } = publishedPolicy(call).osPolicies[0].resourceGroups[0].resources.at(-1).exec
+      for (const { script } of [validate, enforce]) {
+        assert.ok(script.includes("RUNNER_MANIFEST='" + receipt.runner.manifest + "'"))
+        assert.ok(script.includes("RUNNER_ARCHIVE='" + receipt.runner.archive + "'"))
+        assert.ok(script.includes("RUNNER_REVISION='" + receipt.sha + "'"))
+        assert.doesNotMatch(script, /release-candidate\.json/)
+      }
+    }
   }
   assert.ok(calls.every(call => !(call[0] === 'gcloud' && call[4] === 'update')))
 })
 
+test('API promotion recognizes only the completed rollback with the accepted pins and executable check', async t => {
+  const { receipt, reads } = rollbackRelease(t)
+  const calls: string[][] = []
+  const cloud = gcpFleet(calls)
+  const environment = { BOXLITE_RELEASE_DIGESTS: JSON.stringify(receipt) }
+  await drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], cloud, 'gcp', true, environment)
+  assert.deepEqual(reads, [], 'retain the supplied release pins')
+  checkRollbackReports(calls, cloud, receipt)
+})
+
+function checkRollbackReports(calls: string[][], cloud: RunCommand, receipt: ReturnType<typeof rollbackRelease>['receipt']) {
+  const release = { tag: receipt.tag, pins: { sha: receipt.sha, ...receipt.runner } }
+  const final = calls.filter(call => call[1] === 'confirm')
+  assert.equal(final.length, 2)
+  for (const update of final) {
+    const [, , assignment, zone] = update
+    assert.ok(assignment && zone)
+    const pending = calls.find(call => call[1] === 'up' && call[2] === assignment)
+    assert.ok(pending)
+    function check(osPolicies: unknown) {
+      verifyReleaseReports([{
+        assignment, zone, targets: ['host'], project: 'test', revision: 'new-revision',
+        release, identity: '1.2.1', osPolicies: 'binary', sleep() {}, log() {},
+        run(file, args) {
+          assert.equal(file, 'gcloud')
+          assert.equal(args[3], 'describe')
+          if (args[2] === 'os-policy-assignments') return ok(JSON.stringify({ revisionId: 'new-revision', osPolicies }))
+          return ok(JSON.stringify({ ...JSON.parse(cloud(file, args).stdout), updateTime: new Date().toISOString() }))
+        },
+      }])
+    }
+    check(publishedPolicy(update).osPolicies)
+    assert.throws(() => check(publishedPolicy(pending).osPolicies), /does not verify/)
+    for (const value of [receipt.sha, receipt.runner.manifest, receipt.runner.archive, '/proc/$pid/exe']) {
+      const { osPolicies } = publishedPolicy(update)
+      const validate = osPolicies[0].resourceGroups[0].resources.at(-1).exec.validate
+      validate.script = validate.script.replaceAll(value, 'changed')
+      assert.throws(() => check(osPolicies), /does not verify/)
+    }
+    const { osPolicies } = publishedPolicy(update)
+    const enforce = osPolicies[0].resourceGroups[0].resources.at(-1).exec.enforce
+    enforce.script = enforce.script.replace(/KERNEL_HEALTH='[^']+'/g, "KERNEL_HEALTH='http://127.0.0.1:5001/'")
+    assert.throws(() => check(osPolicies), /kernel/i)
+  }
+}
+
+test('an unavailable or mismatched rollback release stops before any Pulumi operation', async t => {
+  const receipt = {
+    tag: 'v1.2.1', sha: 'd'.repeat(40),
+    runner: { manifest: 'sha256:' + 'e'.repeat(64), archive: 'sha256:' + 'f'.repeat(64) },
+  }
+  for (const [name, response, commit] of [
+    ['missing receipt', new Response(null, { status: 404 }), receipt.sha],
+    ['invalid receipt', new Response('not JSON'), receipt.sha],
+    ['different version', Response.json({ ...receipt, tag: 'v1.2.2' }), receipt.sha],
+    ['different Runner commit', Response.json({
+      ...receipt, runner: { ...receipt.runner, tag: receipt.tag, sha: 'b'.repeat(40) },
+    }), receipt.sha],
+    ['moved tag', Response.json(receipt), 'c'.repeat(40)],
+    ['missing archive', Response.json({ ...receipt, runner: { manifest: receipt.runner.manifest } }), receipt.sha],
+    ['invalid digest', Response.json({ ...receipt, runner: { ...receipt.runner, manifest: 'invalid' } }), receipt.sha],
+    ['unavailable tag', Response.json(receipt), null],
+  ] as const) {
+    const calls: string[][] = []
+    const request = t.mock.method(globalThis, 'fetch', async (url: string) => {
+      if (url.endsWith('/release-candidate.json')) return response
+      return commit ? Response.json({ sha: commit }) : new Response(null, { status: 503 })
+    })
+    await assert.rejects(drive(['--stage', 'dev2', '--version', '1.2.1', '--allow-downgrade'], gcpFleet(calls), 'gcp'),
+      /v1\.2\.1/, name)
+    assert.ok(!calls.some(call => call[0] === 'pulumi'), name)
+    request.mock.restore()
+  }
+})
 
 for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kernel', 'validator health override', 'enforcer health override'] as const) {
-  test(`manual rollback preflights each batch's kernel: ${scenario}`, async () => {
+  test(`manual rollback preflights each batch's kernel: ${scenario}`, async t => {
+    const { receipt } = rollbackRelease(t)
     const calls: string[][] = []
     const cloud = gcpFleet(calls)
     const installed = resolveRunnerBinary({ configRoot: new URL('../..', import.meta.url).pathname, environment: { VERSION: '1.2.3' } })
@@ -512,10 +640,12 @@ for (const scenario of ['deployed pins', 'inconsistent kernel', 'ambiguous kerne
       assert.ok(swap.enforce.script.includes(expected.enforce), 'enforcer must retain its deployed kernel')
       assert.match(swap.enforce.script, /TARGET="1\.2\.1"/)
     }
+    checkRollbackReports(calls, cloud, receipt)
   })
 }
 
 test('manual rollback names a stopped canary with the wrong installed version and withholds the fleet and boot steps', async t => {
+  rollbackRelease(t)
   const dir = mkdtempSync(join(tmpdir(), 'runner-rollback-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const executable = join(dir, 'boxlite-runner')
