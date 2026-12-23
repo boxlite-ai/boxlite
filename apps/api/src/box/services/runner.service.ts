@@ -50,6 +50,7 @@ import { runnerLookupCacheKeyById, RUNNER_LOOKUP_CACHE_TTL_MS } from '../utils/r
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 import { BoxMigration } from '../entities/box-migration.entity'
+import { migrationSecretBlock, ownsMigrationVolumes } from '../utils/migration-bindings'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import {
   canReceive,
@@ -983,6 +984,8 @@ export class RunnerService {
           'disk',
           'secrets',
           'volumes',
+          'appId',
+          'environmentId',
         ],
         loadEagerRelations: false,
       }),
@@ -1019,7 +1022,7 @@ export class RunnerService {
     const imageReasons = {
       blocked: IMAGE_BLOCK,
       mounts: MOUNT_BLOCK,
-      checking: 'Checking the original image digest for migration',
+      checking: 'Checking the source disk, restart configuration and mounts',
       ready: 'Source image verified. Waiting for the next drain scan',
     }
     const checkpointing = new Set(busy.map((row) => row.boxId))
@@ -1034,13 +1037,26 @@ export class RunnerService {
         const check = checks.get(box.id)
         const candidates = targets.filter((r) => canReceive(box, r)).map((r) => r.id)
         reason = exportBlockReason(box, runner, this.configService.get('checkpoint.archivePrefix'))
+        reason ??= migrationSecretBlock(box, !!this.configService.get('secretServer.enabled'))
+        if (!reason && !(await ownsMigrationVolumes(this.dataSource.manager, box)))
+          reason = 'Box volume is unavailable or unauthorized'
         if (!reason) {
           if (checkpointing.has(box.id)) reason = 'Box has an active checkpoint job'
           else if (!candidates.length) reason = 'No compatible target runner'
           else if (typeof check === 'object' && 'retryAt' in check)
             reason = 'Source image or mount check failed. Waiting to retry'
           else if (typeof check === 'object') {
-            reason = (await migrationAgentTarget(this.dataSource.manager, box.id, candidates, check.agentsFor)).reason
+            reason = check.agentsFor
+              ? (
+                  await migrationAgentTarget(
+                    this.dataSource.manager,
+                    box.id,
+                    candidates,
+                    check.agentsFor,
+                    check.bindings,
+                  )
+                ).reason
+              : imageReasons.ready
           } else {
             reason = check
               ? imageReasons[check]

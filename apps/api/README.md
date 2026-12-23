@@ -822,15 +822,19 @@ permission, and reads require organization membership under the Box read policy.
 Checkpoint operations stay outside the MCP OAuth allowlist, like export/import.
 The `checkpoints` collection name is reserved and cannot be claimed as an application subdomain.
 
-Both kinds require a source on a ready v2 runner, without volumes or secrets.
+Both public checkpoint kinds require a source on a ready v2 runner without
+volumes or secrets. [Runner drain](../../docs/contributing/architecture/platform/api.md#drain-a-runner)
+can reauthorize external bindings for a migration that keeps the same Box ID.
+A new Box created from a checkpoint cannot inherit those bindings.
+
 A source state mismatch returns HTTP 409 with `code: "invalid_state"`.
 Checkpoint capture does not automatically stop the source. Creating a checkpoint
-holds the source's `BOX` job slot until native export completes. The completion
-transaction clears its checkpoint ownership marker and creates an
-`UPLOAD_CHECKPOINT` job under `CHECKPOINT`, so upload does not hold the source's
-job slot. Only a matching successful upload makes the checkpoint `ready`. Runner
-failures or invalid archive metadata make it `failed`; they do not recreate or
-destroy the source.
+holds the source's `BOX` job slot until native export completes.
+
+The completion transaction clears the ownership marker and creates an
+`UPLOAD_CHECKPOINT` job under `CHECKPOINT`, freeing the source's job slot.
+Only a matching successful upload makes the checkpoint `ready`. Runner
+failures or invalid archive metadata mark it `failed` and leave the source intact.
 
 The checkpoint persists its captured execution settings and immutable archive
 identity. It has no source Box foreign key: deleting the source after export
@@ -847,7 +851,7 @@ The existing scheduler selects a compatible ready v2 runner; creation skips the
 warm pool. Box admission, the import operation and its job commit together, so
 quota, name conflicts or a checkpoint deleted during admission leave no job.
 
-Checkpoint creation of a new Box sets
+Checkpoint creation of a new Box and same-Box migration both set
 `BOXLITE_BOX_ID`, `BOXLITE_ORGANIZATION_ID` and `BOXLITE_REGION_ID` from
 the destination Box. The API includes `BOXLITE_OTEL_ENDPOINT` only when
 `BOX_OTEL_ENDPOINT_URL` is configured.
