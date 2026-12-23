@@ -46,8 +46,8 @@ dedicated machine with a local disk and run one scenario at a time. These
 examples create synthetic records and can saturate a small system.
 
 The default scenario offers one million items in 60 seconds. A batch of 100
-items is one HTTP request where the protocol supports it. The HTTP create,
-audit and object metadata cases issue one request per item. Record the offered
+items is one HTTP request where the protocol supports it. The HTTP create
+and object metadata cases issue one request per item. Record the offered
 count, successes by the deadline, later completions, errors, admission
 rejections and unsent work separately. Latency is measured from the scheduled
 arrival of successful work. Never use a low latency percentile to excuse drops.
@@ -65,12 +65,10 @@ processes here run separate backends and use separate SQLite databases.
 | `make cp-load CP_LOAD=http_load` | Individual authenticated requests to Hyper, an in-memory create handler and response checks |
 | `make cp-load CP_LOAD=runner_load` | One local SQLite WAL with full synchronization, zero simulated startup delay, capacity receipts and reopen checks |
 | `make cp-load CP_LOAD=commerce_load CP_LOAD_ARGS='usage 5000 1 32'` | Commerce usage or `snapshot` batches |
-| `make cp-load CP_LOAD=pubsub_load CP_LOAD_ARGS='5000 1 32'` | Publish batches and check per-message receipts |
 | `make cp-load CP_LOAD=clickhouse_load CP_LOAD_ARGS='5000 1 32'` | Read synthetic RowBinary rows for a trace with the official ClickHouse client |
 | `make cp-load CP_LOAD=telemetry_load CP_LOAD_ARGS='5000 1 32'` | Export logs, spans and gauges to an in-process recorder |
 | `make cp-load CP_LOAD=http_batch_load CP_LOAD_ARGS='5000 1 32'` | Send batches of synthetic JSON items |
 | `make cp-load CP_LOAD=storage_load CP_LOAD_ARGS='5000 1 64'` | Read single-object metadata |
-| `make cp-load CP_LOAD=audit_load CP_LOAD_ARGS='5000 1 64'` | Write individual audit entries |
 | `make cp-demand-load` | One complete million-row backlog in memory with a fixed clock, no cloud provisioning |
 
 Set `CP_HTTP_ITEMS` for `http_load` or `CP_RUNNER_ITEMS` for `runner_load` per process. The
@@ -80,10 +78,10 @@ Use `TMPDIR` on a real disk when comparing Runner durability.
 eight batches. The product of this limit and batch size cannot exceed 512
 starts. Report both settings when comparing different process counts.
 
-The seven examples from `commerce_load` through `audit_load` use in-process
+The five examples from `commerce_load` through `storage_load` use in-process
 receivers. Their optional numbers specify items, seconds and concurrency.
 Commerce takes a required first argument, either `usage` or `snapshot`.
-The first five examples in that group require multiples of 100 items.
+The first four examples in that group require multiples of 100 items.
 `http_batch_load` posts a JSON array to its recorder. Use `http_load` to test
 the API's individual Box creation requests.
 
@@ -126,8 +124,7 @@ and remove the disposable services after the test.
 - The separate `cloud_roundtrip` smoke check accesses real endpoints only
   with explicit opt-in and short-lived credentials. See
   [its entry point](examples/cloud_roundtrip.rs) for the required fresh
-  resources. Run it once, then remove its object, bucket, subscription and
-  topic. The high-volume recorders never publish to those endpoints.
+  GCS bucket. Run it once, then remove the object and bucket.
 
 A passing component probe establishes only that boundary. It cannot establish
 the rate of a combined control plane, a real VMM, managed failover or the

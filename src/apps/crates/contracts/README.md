@@ -26,14 +26,14 @@ Missing samples cannot authorize a create or scale-in.
 Host identity, ledger generation and capacity stream generation advance
 independently. An ACK proves admission. Only verified contiguous capacity
 events advance CapacityAck. Only a verified primary commit permits a 201.
-A Pub/Sub acknowledgement concerns its own delivery. Replay preserves the
+Replay preserves the
 original result bytes even when a new RPC request ID is assigned.
 
 ## Compatibility
 
 Run `make cp-compat`. The [v1 fixtures](tests/fixtures/v1) pin field
 numbers, reserved positions, enums, binary requests and replies, operation
-identity, and audit, usage and billing envelopes. Keep old samples and add a
+identity and resource encodings. Archived JSON envelopes are historical fixtures only. Keep old samples and add a
 new directory for an incompatible experiment. Preserve unknown optional
 fields on replay and reject unsupported required capabilities.
 

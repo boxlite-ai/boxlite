@@ -1,125 +1,124 @@
-//! API audit facts. A broker receipt ends publication for this fact only.
-use cp_common::error::{Error, Kind};
-use cp_contracts::events::{BusinessEvent, Fact};
-use cp_pubsub::{Client, Message};
-use std::fmt;
+//! API request audit is separate from sampled operational telemetry.
+use serde_json::json;
+use std::{
+    io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug)]
-pub enum Action {
-    Admission,
-    Create,
-    Start,
-    Stop,
-    Delete,
-    Exec,
-    Attach,
+/// Only categorical actions and identifiers can enter the audit stream.
+/// Never pass headers, paths, command arguments or response bodies.
+pub(crate) struct RequestAudit {
+    pub id: Uuid,
+    pub action: &'static str,
+    pub org_id: Option<String>,
+    pub operation_id: Option<String>,
+    pub box_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Outcome {
-    Accepted,
-    Denied,
-    Rejected,
-    Succeeded,
-    Failed,
-    Timeout,
-    Cancelled,
-    Unknown,
-}
-
-/// Retain this value across failed or cancelled publication attempts. Only
-/// identifiers and categorical facts belong here. Never pass a request body.
-#[must_use = "retain this audit event until publication is confirmed"]
-pub struct PendingAudit {
-    topic: String,
-    message: Message,
-    receipt: Option<String>,
-}
-
-impl fmt::Debug for PendingAudit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PendingAudit")
-            .field("confirmed", &self.receipt.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-impl PendingAudit {
-    pub fn new(
-        topic: &str,
-        org_id: &str,
-        operation_id: &str,
-        action: Action,
-        outcome: Outcome,
-    ) -> Result<Self, Error> {
-        if [topic, org_id, operation_id]
-            .iter()
-            .any(|s| s.trim().is_empty())
-        {
-            return Err(Error::new(Kind::Rejected, "missing audit identity"));
+impl RequestAudit {
+    pub fn new() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            action: "admission",
+            org_id: None,
+            operation_id: None,
+            box_id: None,
         }
-        let action = match action {
-            Action::Admission => "admission",
-            Action::Create => "create",
-            Action::Start => "start",
-            Action::Stop => "stop",
-            Action::Delete => "delete",
-            Action::Exec => "exec",
-            Action::Attach => "attach",
+    }
+
+    fn line(&self, status: u16) -> String {
+        // A timeout cannot establish what happened on the Runner.
+        let outcome = match status {
+            401 | 403 => "denied",
+            408 | 500..=599 => "unknown",
+            400..=499 => "rejected",
+            _ => "accepted",
         };
-        let outcome = match outcome {
-            Outcome::Accepted => "accepted",
-            Outcome::Denied => "denied",
-            Outcome::Rejected => "rejected",
-            Outcome::Succeeded => "succeeded",
-            Outcome::Failed => "failed",
-            Outcome::Timeout => "timeout",
-            Outcome::Cancelled => "cancelled",
-            Outcome::Unknown => "unknown",
-        };
-        let event = BusinessEvent {
-            version: 1,
-            event_id: Uuid::new_v4().to_string(),
-            org_id: org_id.into(),
-            operation_id: operation_id.into(),
-            occurred_at_ms: chrono::Utc::now().timestamp_millis() as u64,
-            fact: Fact::Audit {
-                action: action.into(),
-                outcome: outcome.into(),
-            },
-        };
-        let data = serde_json::to_vec(&event)
-            .map_err(|_| Error::new(Kind::Permanent, "encode audit event"))?;
-        Ok(Self {
-            topic: topic.into(),
-            message: Message {
-                event_id: event.event_id,
-                data,
-            },
-            receipt: None,
+        let mut record = json!({
+            "kind":"request_audit", "event_id":self.id.to_string(),
+            "occurred_at_ms":chrono::Utc::now().timestamp_millis(),
+            "action":self.action, "http_status":status, "outcome":outcome,
+            "org_id":self.org_id, "operation_id":self.operation_id, "box_id":self.box_id,
         })
+        .to_string();
+        record.push('\n');
+        record
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct AuditStats {
+    pub dropped: AtomicU64,
+    pub write_errors: AtomicU64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Audit {
+    tx: mpsc::SyncSender<String>,
+    pub stats: Arc<AuditStats>,
+}
+
+impl Audit {
+    pub fn start(
+        mut output: impl Write + Send + 'static,
+    ) -> io::Result<(Self, oneshot::Receiver<()>)> {
+        let (tx, rx) = mpsc::sync_channel::<String>(1024);
+        let (done, drained) = oneshot::channel();
+        let stats = Arc::new(AuditStats::default());
+        let worker = stats.clone();
+        std::thread::Builder::new()
+            .name("api-audit".into())
+            .spawn(move || {
+                for line in rx {
+                    if output
+                        .write_all(line.as_bytes())
+                        .and_then(|_| output.flush())
+                        .is_err()
+                    {
+                        worker.write_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let _ = done.send(());
+            })?;
+        Ok((Self { tx, stats }, drained))
     }
 
-    pub fn event_id(&self) -> &str {
-        &self.message.event_id
-    }
-
-    pub fn receipt(&self) -> Option<&str> {
-        self.receipt.as_deref()
-    }
-
-    /// Attempt publication once. Cancellation or an ambiguous write retains
-    /// the exact encoded envelope and leaves the receipt unset.
-    pub async fn publish(&mut self, broker: &Client) -> Result<(), Error> {
-        if self.receipt.is_none() {
-            let result = broker
-                .publish(&self.topic, std::slice::from_ref(&self.message))
-                .await
-                .pop()
-                .ok_or_else(|| Error::new(Kind::UnknownWrite, "missing audit receipt"))??;
-            self.receipt = Some(result);
+    pub fn record(&self, request: RequestAudit, status: u16) {
+        if self.tx.try_send(request.line(status)).is_err() {
+            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_queue_never_blocks_requests() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let audit = Audit {
+            tx,
+            stats: Arc::default(),
+        };
+        audit.record(RequestAudit::new(), 403);
+        audit.record(RequestAudit::new(), 504);
+        assert_eq!(audit.stats.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn write_failure_is_counted_and_shutdown_drains_the_queue() {
+        let (audit, drained) = Audit::start(&mut [] as &'static mut [u8]).unwrap();
+        let stats = audit.stats.clone();
+        audit.record(RequestAudit::new(), 201);
+        drop(audit);
+        drained.await.unwrap();
+        assert_eq!(stats.write_errors.load(Ordering::Relaxed), 1);
     }
 }

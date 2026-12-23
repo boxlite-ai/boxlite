@@ -30,7 +30,7 @@ make cp-local-down
 ```
 
 Set `CP_GROUP` on both startup and integration to provision only one group. Other choices
-are `database`, `valkey`, `pubsub`, `clickhouse`, and the default `all`. Set a distinct `CP_RUN_DIR` for
+are `database`, `valkey`, `clickhouse`, and the default `all`. Set a distinct `CP_RUN_DIR` for
 another session. The runner refuses to replace an active project. After an interruption,
 run `make cp-local-down` using the same directory. The command scopes cleanup to the
 generated project name and its volumes, then removes the temporary password and endpoints.
@@ -39,7 +39,6 @@ generated project name and its volumes, then removes the temporary password and 
 | --- | --- | --- |
 | PostgreSQL 16 | Empty database migrated on startup | Lost commit acknowledgment, targeted uniqueness conflict, pool exhaustion and backend termination |
 | Valkey and Redis | Separate three-primary clusters behind independent Envoy instances | Partial pipeline error, same-slot Lua, proxy restart, readback and rotation |
-| Pub/Sub | Official emulator | Delivery, redelivery and acknowledgment |
 | OTLP | Collector forwarding to the sample receiver | Correlated spans, logs and metrics |
 
 Host mappings use loopback and fixed per-run ports so Envoy restarts preserve the client
@@ -53,7 +52,7 @@ Use `make cp-local-up CP_GROUP=clickhouse`, then
 `make cp-integration CP_GROUP=clickhouse` and `make cp-local-down`.
 The project starts ClickHouse and a second Collector with a database exporter.
 Tests query logs, spans and gauges using a temporary local user. The API group
-also checks the original SDK trace through that database and audit redelivery
-through the official emulator. Commerce, GCS and Cloud Logging use loopback
+also checks the original SDK trace through that database and captures API audit JSON locally.
+Commerce and GCS use loopback
 protocol servers. The full suite repeats admission, alignment, entitlement
 cache and creation checks against the separate Redis Cluster through Envoy.

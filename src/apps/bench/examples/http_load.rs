@@ -109,7 +109,13 @@ async fn post(client: Client, n: usize) -> Outcome {
 
 async fn http(plan: Plan) -> Probe<Value> {
     let backend = Echo::default();
-    let server = HttpServer::bind(LOCAL.into(), Limits::default(), backend.clone()).await?;
+    let server = HttpServer::bind_with_audit(
+        LOCAL.into(),
+        Limits::default(),
+        backend.clone(),
+        std::io::sink(),
+    )
+    .await?;
     let client = Client::authenticated(
         &format!("http://{}", server.addr()),
         cp_http::Config {

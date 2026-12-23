@@ -21,7 +21,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-cp-pubsub.workspace = true
 cp-storage.workspace = true
 cp-http.workspace = true
 serde_json.workspace = true

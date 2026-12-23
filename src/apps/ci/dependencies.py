@@ -8,11 +8,11 @@ import sys
 MANIFEST = "src/apps/Cargo.toml"
 LIBRARIES = {
     "cp-contracts", "cp-common", "cp-rpc", "cp-database",
-    "cp-valkey", "cp-pubsub", "cp-storage", "cp-http",
+    "cp-valkey", "cp-storage", "cp-http",
     "cp-commerce",
 }
 NETWORK = {"reqwest", "hyper", "redis", "deadpool", "rusqlite", "r2d2", "bb8"}
-SERVICES = {"cp-audit", "cp-runner", "cp-api", "cp-autoscaler"}
+SERVICES = {"cp-runner", "cp-api", "cp-autoscaler"}
 
 
 def violations(package, dependencies):
@@ -33,7 +33,7 @@ def violations(package, dependencies):
             invalid.add(dep)
         if package == "cp-runner" and (dep == "cp-database" or dep.startswith("sqlx")):
             invalid.add(dep)
-        if package == "cp-autoscaler" and dep in {"cp-pubsub", "cp-storage"}:
+        if package == "cp-autoscaler" and dep == "cp-storage":
             invalid.add(dep)
         if package in SERVICES and dep in SERVICES:
             invalid.add(dep)

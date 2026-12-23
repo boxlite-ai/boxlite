@@ -4,7 +4,6 @@ members = [
     "api",
     "runner",
     "autoscaler",
-    "consumers/audit",
     "crates/contracts",
     "crates/common",
     "crates/rpc",
@@ -25,12 +24,10 @@ cp-common = { path = "crates/common" }
 cp-rpc = { path = "crates/rpc" }
 cp-database = { path = "crates/clients/database" }
 cp-valkey = { path = "crates/clients/valkey" }
-cp-pubsub = { path = "crates/clients/pubsub" }
 cp-storage = { path = "crates/clients/storage" }
 cp-http = { path = "crates/clients/http" }
 cp-commerce = { path = "crates/clients/commerce" }
 cp-api = { path = "api" }
-cp-audit = { path = "consumers/audit" }
 cp-runner = { path = "runner" }
 boxlite-rest = { package = "boxlite", path = "../boxlite", default-features = false, features = ["rest"] }
 base64 = "0.22"

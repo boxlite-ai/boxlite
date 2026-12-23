@@ -62,6 +62,7 @@ pub(crate) async fn route<B: Backend>(
     state: State<B>,
     mut request: Request<Incoming>,
     who: Identity,
+    audit: &mut crate::audit::RequestAudit,
 ) -> Result<Output, ApiError> {
     let path = request.uri().path().to_owned();
     let uri = path
@@ -99,10 +100,12 @@ pub(crate) async fn route<B: Backend>(
     let limit = state.limits.bytes;
     match (request.method().as_str(), fields) {
         ("POST", []) => {
+            audit.action = "create";
             let keyed = key.is_some();
             let operation_id =
                 cp_contracts::scheduling::operation_id(&who.org_id, &who.caller_id, key)
                     .map_err(|_| BAD_REQUEST)?;
+            audit.operation_id = Some(operation_id.clone());
             let query = request.uri().query().unwrap_or("").to_owned();
             let body = body(request, limit, false).await?;
             let request_hash = replay::fingerprint(&query, &body)?;
@@ -119,9 +122,15 @@ pub(crate) async fn route<B: Backend>(
                     },
                 )
                 .await?;
+            audit.box_id = created["box_id"]
+                .as_str()
+                .filter(|id| segment(id))
+                .map(str::to_owned);
             Ok(json_response(201, created))
         }
         ("POST", [id, "exec"]) if segment(id) => {
+            audit.action = "exec";
+            audit.box_id = Some((*id).to_owned());
             let body = body(request, limit, false).await?;
             if !body["command"].as_str().is_some_and(|c| !c.is_empty()) {
                 return Err(BAD_REQUEST);
@@ -137,6 +146,8 @@ pub(crate) async fn route<B: Backend>(
             Ok(json_response(if sync { 200 } else { 201 }, output))
         }
         ("POST", [id, "stop"]) if segment(id) => {
+            audit.action = "stop";
+            audit.box_id = Some((*id).to_owned());
             body(request, limit, true).await?;
             Ok(json_response(
                 200,
@@ -144,6 +155,8 @@ pub(crate) async fn route<B: Backend>(
             ))
         }
         ("GET", [id, "executions", exec, "attach"]) if segment(id) && segment(exec) => {
+            audit.action = "attach";
+            audit.box_id = Some((*id).to_owned());
             if key.is_some() {
                 return Err(BAD_REQUEST);
             }

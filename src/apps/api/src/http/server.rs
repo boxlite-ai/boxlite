@@ -17,6 +17,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub struct HttpServer {
     addr: SocketAddr,
     stop: CancellationToken,
+    pub audit_stats: Arc<crate::audit::AuditStats>,
     task: JoinHandle<io::Result<()>>,
 }
 
@@ -25,6 +26,16 @@ impl HttpServer {
         addr: SocketAddr,
         limits: Limits,
         backend: B,
+    ) -> io::Result<Self> {
+        Self::bind_with_audit(addr, limits, backend, io::stdout()).await
+    }
+
+    /// Use a dedicated output for isolated tests and benchmarks.
+    pub async fn bind_with_audit<B: Backend>(
+        addr: SocketAddr,
+        limits: Limits,
+        backend: B,
+        output: impl io::Write + Send + 'static,
     ) -> io::Result<Self> {
         if limits.connections == 0
             || !(1..=Semaphore::MAX_PERMITS).contains(&limits.requests)
@@ -37,7 +48,10 @@ impl HttpServer {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let stop = CancellationToken::new();
+        let (audit, drained) = crate::audit::Audit::start(output)?;
+        let audit_stats = audit.stats.clone();
         let state = State {
+            audit,
             backend,
             limits: limits.clone(),
             slots: Arc::new(Semaphore::new(limits.requests)),
@@ -80,11 +94,18 @@ impl HttpServer {
                     result?;
                 }
                 state.tunnels.wait().await;
+                drop(state);
+                drained.await.map_err(io::Error::other)?;
                 Ok::<_, io::Error>(())
             })
             .await?
         });
-        Ok(Self { addr, stop, task })
+        Ok(Self {
+            addr,
+            stop,
+            task,
+            audit_stats,
+        })
     }
 
     pub fn addr(&self) -> SocketAddr {

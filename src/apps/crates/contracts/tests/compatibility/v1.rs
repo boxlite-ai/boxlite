@@ -1,5 +1,4 @@
 use cp_contracts::{
-    events::BusinessEvent,
     redis::{HashRecord, Key, slot},
     rpc::*,
     samples::*,
@@ -133,12 +132,7 @@ fn cancel_deadline_trace_and_errors() {
     }
 }
 #[test]
-fn event_version_and_identity() {
-    let e = BusinessEvent::decode(fixture!("audit.json")).unwrap();
-    assert_eq!(e.event_id, "event-1");
-    let mut newer = e.clone();
-    newer.version += 1;
-    assert!(BusinessEvent::decode(&serde_json::to_vec(&newer).unwrap()).is_err());
+fn operation_identity() {
     let key = Some("01234567-1234-4333-8999-111111111111");
     assert_eq!(
         operation_id("org", "user", key).unwrap(),
@@ -212,35 +206,4 @@ fn no_invented_samples_and_exact_integer_limits() {
     );
     p.regions.push(p.regions[0].clone());
     assert!(p.validate().is_err());
-}
-
-#[test]
-fn usage_and_billing_reference_the_same_run() {
-    use cp_contracts::events::Fact;
-    let usage = BusinessEvent::decode(fixture!("usage.json")).unwrap();
-    let mut billing = BusinessEvent::decode(fixture!("billing.json")).unwrap();
-    let Fact::Usage {
-        instance_id,
-        run_epoch,
-        resources,
-        duration_ms,
-    } = usage.fact
-    else {
-        panic!()
-    };
-    assert_eq!((resources, duration_ms), (unit(), 10));
-    let Fact::Billing {
-        instance_id: id,
-        run_epoch: epoch,
-        usage_event_id,
-    } = &mut billing.fact
-    else {
-        panic!()
-    };
-    assert_eq!(
-        (&*id, *epoch, &*usage_event_id),
-        (&instance_id, run_epoch, &usage.event_id)
-    );
-    usage_event_id.clear();
-    assert!(BusinessEvent::decode(&serde_json::to_vec(&billing).unwrap()).is_err());
 }

@@ -1,43 +1,22 @@
-# API audit publication
+# API request audit
 
-Create one `cp_api::audit::PendingAudit` for each admission decision or request
-result. A permission denial can originate entirely in the API. A successful
-creation becomes a fact after the primary commit. Hand the event to a worker
-that owns a shared `cp_pubsub::Client`. The HTTP handler does not wait for
-Cloud Logging or a subscription acknowledgement.
+The HTTP server sends one JSON line per completed request to stdout, excluding
+health probes. The GKE node logging agent collects stdout for Cloud Logging.
+Operational telemetry uses OTLP separately. Do not export raw audit records to ClickHouse.
 
-```rust
-use cp_api::audit::{Action, Outcome, PendingAudit};
+The request ID is the audit event ID. Keyed creates retain their operation ID
+across retries. Each request gets its own event ID. The record includes HTTP status,
+action, timestamp and available organization, operation and Box identifiers.
+It excludes tokens, headers, command arguments, request bodies and response bodies.
 
-let mut pending = PendingAudit::new(topic, org_id, operation_id, Action::Admission, Outcome::Denied)?;
-let result = pending.publish(&broker).await;
-if pending.receipt().is_none() {
-    retry_queue.push_back(pending);
-}
-result?;
-```
+An accepted HTTP request does not establish a final execution outcome. Timeouts
+and server errors are recorded as unknown. Verified execution follow-ups must be
+recorded separately under the same operation ID when reconciliation is integrated.
 
-Use server-verified identifiers. Action and outcome are enums. The producer
-accepts no command, token, request body or free-form failure reason. The v1
-business event contains organization and operation IDs, so restrict access
-to the topic. Debug output reveals only confirmation state.
+The request path never waits on the logging agent. The writer buffers up to 1,024
+lines and counts queue drops and write failures in `HttpServer::audit_stats`.
+Shutdown drains the writer within the server drain deadline. Abrupt termination
+can lose buffered events. A successful local write cannot confirm cloud delivery.
 
-A failed or cancelled attempt leaves the original UUID, timestamp and bytes
-available for retry. Reuse the same pending value with bounded backoff.
-A broker receipt stops publication for that fact. Publishing a confirmed
-value again skips the network. The pending value lives in memory. Recovery
-after process failure before publication still requires durable storage.
-
-The [audit consumer](../consumers/audit/README.md) pulls independently.
-It hashes both identifiers and uses the event UUID as Cloud Logging
-`insertId`. Only a confirmed log write permits acknowledgement. Neither
-confirmation advances Runner capacity or deletes startup results.
-
-## Local checks
-
-Run `make cp-test CRATE=cp-integration-tests CP_TEST_ARGS='--test audit'` for the HTTP
-retry test. With the [local environment](../local/README.md) running,
-`make cp-integration CP_GROUP=api` exercises the official Pub/Sub emulator
-and a loopback Cloud Logging server. The first write returns 503. Allow at
-least ten seconds for the lease to expire and the original event to return.
-The test publishes once and checks identical log entries on redelivery.
+Run `make cp-test CRATE=cp-api` for HTTP correlation, overload, timeouts and writer
+failure. The tests use a local writer and do not require cloud credentials.

@@ -1,3 +1,4 @@
+use crate::audit::{Audit, RequestAudit};
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, header::AUTHORIZATION};
 use http_body_util::Full;
@@ -7,7 +8,6 @@ use std::{convert::Infallible, sync::Arc};
 use tokio::{sync::Semaphore, time::timeout};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::{ServiceBuilder, ServiceExt, service_fn};
-use uuid::Uuid;
 
 use crate::{ApiError, Backend, Limits, http::route};
 
@@ -33,6 +33,7 @@ fn error(err: ApiError) -> Output {
 #[derive(Clone)]
 pub(crate) struct State<B> {
     pub backend: B,
+    pub audit: Audit,
     pub limits: Limits,
     pub slots: Arc<Semaphore>,
     pub stop: CancellationToken,
@@ -44,32 +45,41 @@ pub(crate) async fn serve<B: Backend>(
     state: State<B>,
     request: Request<Incoming>,
 ) -> Result<Output, Infallible> {
-    let id = HeaderValue::from_str(&Uuid::new_v4().to_string()).expect("UUID header");
-    let service = ServiceBuilder::new()
-        .map_response(move |mut response: Output| {
-            response.headers_mut().insert("x-request-id", id.clone());
-            response
-        })
-        .service(service_fn(move |request| {
-            let state = state.clone();
-            async move {
-                let Ok(_permit) = state.slots.clone().try_acquire_owned() else {
-                    return Ok(error(ApiError::new(429, "resource_exhausted")));
-                };
-                let response = timeout(state.limits.timeout, dispatch(state, request)).await;
-                Ok(match response {
+    let service = ServiceBuilder::new().service(service_fn(move |request: Request<Incoming>| {
+        let state = state.clone();
+        async move {
+            let probe =
+                request.method() == "GET" && matches!(request.uri().path(), "/healthz" | "/readyz");
+            let mut audit = RequestAudit::new();
+            let mut output = if let Ok(_permit) = state.slots.clone().try_acquire_owned() {
+                match timeout(
+                    state.limits.timeout,
+                    dispatch(state.clone(), request, &mut audit),
+                )
+                .await
+                {
                     Ok(Ok(response)) => response,
                     Ok(Err(err)) => error(err),
                     Err(_) => error(ApiError::new(504, "deadline_exceeded")),
-                })
+                }
+            } else {
+                error(ApiError::new(429, "resource_exhausted"))
+            };
+            let id = HeaderValue::from_str(&audit.id.to_string()).expect("UUID header");
+            output.headers_mut().insert("x-request-id", id);
+            if !probe {
+                state.audit.record(audit, output.status().as_u16());
             }
-        }));
+            Ok(output)
+        }
+    }));
     service.oneshot(request).await
 }
 
 async fn dispatch<B: Backend>(
     state: State<B>,
     request: Request<Incoming>,
+    audit: &mut RequestAudit,
 ) -> Result<Output, ApiError> {
     if state.stop.is_cancelled() {
         return Err(ApiError::new(503, "draining"));
@@ -88,5 +98,6 @@ async fn dispatch<B: Backend>(
     if who.org_id.is_empty() || who.caller_id.is_empty() {
         return Err(ApiError::new(403, "forbidden"));
     }
-    route(state, request, who).await
+    audit.org_id = Some(who.org_id.clone());
+    route(state, request, who, audit).await
 }

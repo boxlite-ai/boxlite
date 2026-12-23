@@ -6,7 +6,6 @@ service-to-service imports out of production code.
 
 | Target | Boundary |
 | --- | --- |
-| [audit](tests/audit.rs) | API publication, Pub/Sub redelivery and acknowledgement after a successful Cloud Logging write |
 | [clickhouse](tests/clickhouse.rs) | Disposable tables from the pinned exporter schema, trace filters and metric units |
 | [collector](tests/collector.rs) | OTLP export, log and span correlation, gauges and redaction |
 | [sdk_runner_flow](tests/sdk_runner_flow.rs) | REST SDK, API admission, RPC, simulated Runner, PostgreSQL commit and correlated telemetry |
