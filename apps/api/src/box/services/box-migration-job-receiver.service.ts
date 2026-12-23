@@ -14,6 +14,7 @@ import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { validateArchive } from '../utils/checkpoint-archive'
+import { ownsMigrationVolumes } from '../utils/migration-bindings'
 import { canReceive, lockMigration, migrationJobs, IMAGE_BLOCK, MOUNT_BLOCK } from '../utils/runner-migration'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 
@@ -91,6 +92,8 @@ export class BoxMigrationJobReceiver {
               ...archive,
               sourceNativeId: result.sourceNativeId,
               requiresAgents: result.requiresAgents === true,
+              ...(payload.bindings ? { bindings: payload.bindings } : {}),
+              ...(result.requiresImage === true ? { requiresImage: true } : {}),
             }
           } else if (success) {
             reason = 'Invalid migration export receipt'
@@ -107,13 +110,14 @@ export class BoxMigrationJobReceiver {
             result?.targetSequence === m.targetSequence &&
             typeof result?.nativeId === 'string' &&
             result.nativeId.length > 0
-          if (
-            !undisturbed ||
-            !canReceive(box, target) ||
-            (success && (!valid || !target || !(await moveBinding(em, box, m, target, result.nativeId as string))))
-          ) {
+          if (!undisturbed || !canReceive(box, target) || (success && !valid)) {
             m.state = State.PENDING_ROLLBACK
             if (success && !valid) reason = 'Invalid migration import receipt'
+          } else if (success && !(await ownsMigrationVolumes(em, box))) {
+            m.state = State.PENDING_ROLLBACK
+            reason = 'Box volume is missing, unavailable or unauthorized'
+          } else if (success && (!target || !(await moveBinding(em, box, m, target, result.nativeId as string)))) {
+            m.state = State.PENDING_ROLLBACK
           } else if (success) {
             const stamped = await em
               .createQueryBuilder()
