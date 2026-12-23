@@ -169,6 +169,11 @@ Promise.all([fetch("http://127.0.0.1:8080/"),
         container["volumeMounts"] = [{"name": "config", "mountPath": "/etc/boxlite", "readOnly": True}]
         for init in pod.get("initContainers", []):
             init["volumeMounts"] = container["volumeMounts"]
+    if env == "ultra" and component == "autoscaler":
+        container["env"] += [
+            {"name": "CP_WORKLOAD_ACCOUNT", "valueFrom": {"fieldRef": {"fieldPath": "spec.serviceAccountName"}}},
+            {"name": "CP_RELEASE_CHANNEL", "value": "mock" if mock else "release"},
+        ]
     if mock and component == "autoscaler":
         pod["volumes"].append({"name": "ca", "secret": {"secretName": "ultra-api-ca"}})
         container["volumeMounts"].append({"name": "ca", "mountPath": "/etc/boxlite/ultra", "readOnly": True})

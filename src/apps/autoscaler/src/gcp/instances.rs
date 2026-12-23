@@ -44,6 +44,9 @@ impl Vm {
             .as_str()
             .ok_or("missing Runner plan")?;
         if c.environment == "ultra" {
+            if labels["boxlite-channel"] != c.channel() {
+                return Err("ultra VM belongs to a different release channel".into());
+            }
             let [nic] = array(&v["networkInterfaces"])?.as_slice() else {
                 return Err("unexpected ultra interface count".into());
             };

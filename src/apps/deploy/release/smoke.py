@@ -40,6 +40,7 @@ def inspect_host(client, options, original):
             and not nic.get("accessConfigs") and not nic.get("ipv6AccessConfigs")
             and nic["network"].endswith(f"/{project}/global/networks/ultra")
             and nic["subnetwork"].endswith(f"/{project}/regions/{client.region}/subnetworks/ultra")
+            and host["channel"] == vm["labels"].get("boxlite-channel") == "mock"
             and host["labels"].items() <= vm["labels"].items()
             and [d["source"] for d in vm["disks"]] == host["disks"],
             "Conflicting host identity, network, label or disk")

@@ -91,6 +91,13 @@ async fn mock_artifacts_and_batches_are_scoped() {
         b.body["instanceProperties"]["labels"]["boxlite-stage"],
         "ultra"
     );
+    assert_eq!(
+        b.body["instanceProperties"]["labels"]["boxlite-channel"],
+        "mock"
+    );
+    let mut wrong = b.clone();
+    wrong.body["instanceProperties"]["labels"]["boxlite-channel"] = json!("release");
+    assert!(c.submit(&wrong).await.is_err());
     for field in ["namePattern", "sourceInstanceTemplate", "count"] {
         let mut changed = b.clone();
         changed.body[field] = json!("stage");
@@ -139,6 +146,11 @@ async fn shared_project_rejects_foreign_vms_and_synthetic_deletion() {
     value["networkInterfaces"] = json!([{"network":"projects/boxlite-dev-project/global/networks/ultra","subnetwork":"projects/boxlite-dev-project/regions/us-east5/subnetworks/ultra"}]);
     value["serviceAccounts"] =
         json!([{"email":"ultra-runner@boxlite-dev-project.iam.gserviceaccount.com"}]);
+    assert!(Vm::parse(&c.config, &value).is_err());
+    value["labels"]["boxlite-channel"] = json!("mock");
+    let mut regular = c.config.clone();
+    regular.bucket = "ultra-artifacts".into();
+    assert!(Vm::parse(&regular, &value).is_err());
     let target = Vm::parse(&c.config, &value).unwrap();
     assert!(c.delete(&target, REQUEST).await.is_err());
     assert!(

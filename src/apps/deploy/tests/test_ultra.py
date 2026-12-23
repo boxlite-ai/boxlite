@@ -53,6 +53,7 @@ def node():
     data = json.loads(json.dumps(data).replace("/projects/p/", "/projects/" + PROJECT + "/")
                       .replace("next-p1-0001", "ultra-next-p1-0001"))
     data["labels"]["boxlite-stage"] = "ultra"
+    data["labels"]["boxlite-channel"] = "mock"
     return data
 
 
@@ -105,6 +106,13 @@ class Ultra(TestCase):
             docs = manifests.resources(req, mock, stacks())
             self.assertTrue(all(d["metadata"]["namespace"] == "ultra" for d in docs))
             self.assertTrue(all(d["metadata"]["labels"]["boxlite-stage"] == "ultra" for d in docs))
+            if component == "autoscaler":
+                pod = docs[-1]["spec"]["template"]["spec"]
+                values = {e["name"]: e for e in pod["containers"][0]["env"]}
+                self.assertEqual(pod["serviceAccountName"], "autoscaler-next")
+                self.assertEqual(values["CP_WORKLOAD_ACCOUNT"]["valueFrom"]["fieldRef"]["fieldPath"],
+                                 "spec.serviceAccountName")
+                self.assertEqual(values["CP_RELEASE_CHANNEL"]["value"], "mock")
             if component == "api":
                 pod = docs[-1]["spec"]["template"]["spec"]
                 self.assertEqual(pod["containers"][1]["image"], mock["images"]["envoy"])
@@ -142,7 +150,7 @@ class Ultra(TestCase):
             return dict(zones=[target["zone"]])
         self.assertEqual(list(discover(get, PROJECT, "us-east5", "ultra")), ["1"])
         self.assertTrue(assignment_id("id", 1, "ultra").startswith("ultra-next-"))
-        for change in ({"boxlite-host": "2"}, {"boxlite-stage": "dev"}, {"boxlite-pool": "old"}):
+        for change in ({"boxlite-channel": ""}, {"boxlite-host": "2"}, {"boxlite-stage": "dev"}, {"boxlite-pool": "old"}):
             with patch.dict(target["labels"], change), self.assertRaises(Blocked):
                 discover(get, PROJECT, "us-east5", "ultra")
 

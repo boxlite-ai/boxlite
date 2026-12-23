@@ -17,6 +17,7 @@ help:
 	@echo "  New control plane:"
 	@echo "    make cp-scaler-ha-test      - Lease and PostgreSQL handoff with fake Compute"
 	@echo "    make cp-scaler-policy-test  - Scaling decisions and isolated Envoy integration"
+	@echo "    make cp-ultra-test          - Local ultra release, policy and mock service checks"
 	@echo "    make cp-release-test        - Offline release and infrastructure rehearsals"
 	@echo ""
 	@echo "  Code Quality:"

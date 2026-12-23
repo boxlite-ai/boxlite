@@ -108,6 +108,14 @@ impl Config {
         self.bucket.starts_with("ultra-mock-")
     }
 
+    pub(crate) fn channel(&self) -> &'static str {
+        if self.is_mock_pool() {
+            "mock"
+        } else {
+            "release"
+        }
+    }
+
     fn zone(&self, z: &str) -> bool {
         z.strip_prefix(&self.region).is_some_and(|suffix| {
             suffix.len() == 2 && suffix.starts_with('-') && name(&suffix[1..])
@@ -120,6 +128,7 @@ impl Config {
                 || self.network != "ultra"
                 || self.subnet != "ultra"
                 || self.template != format!("ultra-runner-{}", self.template_version)
+                || !name(&self.bucket)
                 || !self.bucket.starts_with("ultra-")
             {
                 return Err("ultra requires its own network, template and release bucket in boxlite-dev-project".into());

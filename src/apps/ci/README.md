@@ -29,6 +29,21 @@ returns nonzero. No cloud credentials or shared database are needed.
 | `make cp-scaler-policy-test` | Rust, Python 3.11 or 3.12 with `ortools==9.14.6206`, Docker Compose v2 | Exercises injected clocks, real GLOP and the [isolated local suite](../local/README.md) for Autoscaler, including PostgreSQL, Valkey and Envoy. It invokes `cp-local-down` on errors too. |
 | `make cp-release-test` | Python 3.11+, local files and advisory file locks | Executes the six Pulumi programs against mock providers and tests manifest, database, configuration, service and Runner jobs using injected dependencies. Temporary directories are removed on exit. |
 
+The local `make cp-ultra-test` target combines the release and policy tests
+with the standalone [mock processes](../tests/mocks/) and `make cp-ultra-artifacts`.
+The latter builds two mock Runner versions for the local CPU and verifies
+each running executable against its package, including the return to v1.
+Run this target separately from other builds of the debug mock Runner.
+Linux image building and OS Config still require separate verification.
+The policy suite runs
+the real scaler reader against their snapshots via Envoy and Valkey. The
+`cp-scaler-ha-test` suite separately checks the 60-second and 10-minute
+deletion windows using a disposable database. CI invokes the underlying
+checks individually. The [ultra configuration](../deploy/jobs/mstage.ultra.example.json)
+starts disabled in observe mode. Only an ultra mock bucket can opt in to
+accelerated scale-in. Test decisions cannot authorize a real VM deletion.
+The mock suite does not certify the production API, Runner, or OS Config.
+
 Keep OR-Tools separate from the Pulumi SDK to avoid conflicting protobuf
 versions. The policy target automatically uses the following local environment
 when present. Otherwise it uses the Python interpreter on PATH.

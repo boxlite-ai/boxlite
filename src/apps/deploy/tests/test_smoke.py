@@ -132,6 +132,7 @@ class Smoke(TestCase):
                 entry.validate(dict(c.request, **field))
         for obj, change in ((c.request["options"], {"instance_id": "3"}),
                             (c.vm, {"disk_generation": 1}),
+                            (c.vm["labels"], {"boxlite-channel": "release"}),
                             (c.vm["networkInterfaces"][0], {"accessConfigs": [{"type": "ONE_TO_ONE_NAT"}]}),
                             (c.vm["networkInterfaces"][0], {"network": "stage"}),
                             (c.vm, {"serviceAccounts": [{"email": "other"}]})):

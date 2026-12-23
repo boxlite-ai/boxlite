@@ -168,6 +168,7 @@ impl Cloud {
             || batch.body["namePattern"]
                 != format!("{}####", vm_prefix(&c.environment, &batch.plan_id))
             || batch.tag.starts_with("mock-") != c.is_mock_pool()
+            || c.environment == "ultra" && labels["boxlite-channel"] != c.channel()
             || labels["boxlite-plan"] != batch.plan_id
             || labels["boxlite-stage"] != c.environment
             || labels["boxlite-pool"] != "next"

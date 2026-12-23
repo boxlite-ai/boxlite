@@ -116,6 +116,8 @@ impl Cloud {
                 .strip_prefix(&format!("gs://{}/releases/", c.bucket))
                 .and_then(|tail| tail.strip_suffix("/runner-next.tar.gz"))
                 .is_some_and(|version| version.split('.').all(name))
+            || mock
+                && a.package_uri != format!("gs://{}/releases/{tag}/runner-next.tar.gz", c.bucket)
             || a.system_image.id == a.data_image.id
         {
             return Err("candidate and Runner artifact disagree".into());
@@ -151,6 +153,11 @@ impl Cloud {
         };
         if !name(project) || !name(resource) || !identity(&image.id) {
             return Err("invalid image reference".into());
+        }
+        if self.config.environment == "ultra"
+            && (*project != self.config.project || !resource.starts_with("ultra-"))
+        {
+            return Err("image outside the ultra project or release channel".into());
         }
         let actual = self
             .transport
@@ -304,6 +311,9 @@ impl Release {
         let mut properties = self.overrides.clone();
         properties["machineType"] = json!(candidate.machine);
         properties["labels"] = json!({"boxlite-stage":c.environment,"boxlite-pool":"next","boxlite-role":"runner","boxlite-plan":plan_id});
+        if c.environment == "ultra" {
+            properties["labels"]["boxlite-channel"] = json!(c.channel());
+        }
         // A solver allocation debits zonal performance quotas. Pin each
         // regional batch to that allocation and let GCE deliver partially.
         let zone = format!("zones/{}", candidate.zone);
