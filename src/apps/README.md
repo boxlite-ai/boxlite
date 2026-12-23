@@ -1,5 +1,13 @@
 # Cloud workspace
 
+> --- Rewrite this quote block if million-boxes project is on the next stage.
+> 
+> BoxLite project structure may be not so clear in this time, since we have next-gen arch under developing and still need to keep the old version in maintain.
+> 
+> `src/apps/` this directory is specifically for million-boxes project, considered as next generation of boxlite control-plane.
+> 
+> If million-boxes project is completely published, the old codes may be removed in the future.
+
 This virtual workspace owns its Cargo.lock and release profile. The repository
 root builds the Runtime separately. Keep public wire types in `crates/contracts`
 and process configuration in `crates/common`. Only the Runner may link the
