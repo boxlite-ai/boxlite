@@ -198,12 +198,6 @@ run `make coverage:infra` in a separate, path-filtered job whose failures block
 `Test (conclusion)`. It preserves tooling typechecks and all infrastructure suites, collects
 TypeScript source coverage with c8, and uploads `target/coverage/infra/lcov.info` using OIDC
 under the `infra` flag. These changes cannot select the empty-upload path.
-
-The infrastructure check scans all tracked paths for words such as `test` and
-`spec`. If a production file matches, add its exact path to the `production`
-list in [workflow-checks.test.ts](../../apps/infra/deployment/workflow-checks.test.ts).
-This keeps models such as `WebhookCallbackTest` eligible for coverage.
-
 The `nix` job builds the CLI in the flake dev shell, with the runner's
 environment and Rust homes dropped, and boots `alpine:latest`. It runs when the
 flake or an input of `make cli` changes (Make recipes, build scripts,
