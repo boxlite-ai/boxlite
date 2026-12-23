@@ -10,10 +10,13 @@ use std::{
 use boxlite_hypervisor::{KvmVm, X86Vm};
 use vm_memory::GuestAddress;
 
-use super::image::{Header, expect_eof};
+use super::{
+    image::{Header, expect_eof},
+    state::VcpuRecord,
+};
 use crate::{
     Error, RestoreConfig, Result, Vm,
-    cpu_features::X86MemoryCaps,
+    cpu_features::{X86MemoryCaps, check_snapshot_cpu_compat},
     devices::{
         Filesystem, add_hotplug_device, add_restorable_devices, add_slot_device,
         console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
@@ -66,13 +69,18 @@ where
     H: X86Vm + 'static,
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
-    from_paths_with_devices(state_path, memory_path, |ranges, _| prepare(ranges), None)
+    from_paths_with_devices(
+        state_path,
+        memory_path,
+        |ranges, _, _| prepare(ranges),
+        None,
+    )
 }
 
 fn from_paths_with_devices<H, C>(
     state_path: &Path,
     memory_path: &Path,
-    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>) -> Result<C>,
+    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>, &[VcpuRecord]) -> Result<C>,
     devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
 ) -> Result<Vm<H>>
 where
@@ -113,11 +121,13 @@ where
 fn prepare_kvm(
     ranges: &[(GuestAddress, usize)],
     hotplug: Option<&HotplugSnapshot>,
+    vcpus: &[VcpuRecord],
 ) -> Result<impl FnOnce() -> boxlite_hypervisor::Result<KvmVm> + use<>> {
     let prepared = KvmVm::prepare()?;
-    let caps = X86MemoryCaps::from_cpuid(prepared.supported_cpuid())
-        .map_err(Error::HostMemoryCapability)?;
+    let supported_cpuid = prepared.supported_cpuid();
+    let caps = X86MemoryCaps::from_cpuid(supported_cpuid).map_err(Error::HostMemoryCapability)?;
     check_gpa_limit(ranges, caps.physical_end)?;
+    check_snapshot_cpu_compat(vcpus, supported_cpuid).map_err(Error::Snapshot)?;
     if let Some(snapshot) = hotplug {
         let available_slots = prepared.memory_slots_after(ranges.iter().map(|&(_, size)| size));
         HotplugWindow::validate_restored(snapshot, ranges, caps.physical_end, available_slots)
@@ -157,7 +167,7 @@ where
         state_reader,
         None,
         |ranges, _, _, hotplug| read_ram_and_hotplug(ranges, hotplug, memory_reader),
-        |ranges, _| prepare(ranges),
+        |ranges, _, _| prepare(ranges),
         None,
     )
 }
@@ -181,7 +191,7 @@ where
         state_reader,
         memory_len,
         |ranges, _, _, hotplug| read_ram_and_hotplug(ranges, hotplug, memory_reader),
-        prepare,
+        |ranges, hotplug, _| prepare(ranges, hotplug),
         Some((config, console)),
     )
 }
@@ -202,7 +212,7 @@ fn read_ram_and_hotplug(
     Ok((ram, restored_hotplug))
 }
 
-fn from_header_with_devices<H, C>(
+pub(super) fn from_header_with_devices<H, C>(
     header: Header,
     state_reader: &mut impl Read,
     memory_file_len: Option<u64>,
@@ -212,7 +222,7 @@ fn from_header_with_devices<H, C>(
         u64,
         Option<HotplugSnapshot>,
     ) -> Result<(GuestRam, Option<RestoredHotplug>)>,
-    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>) -> Result<C>,
+    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>, &[VcpuRecord]) -> Result<C>,
     devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
 ) -> Result<Vm<H>>
 where
@@ -261,7 +271,7 @@ where
     if let Some((config, _)) = &devices {
         config.validate()?;
     }
-    let create = prepare(&ranges, machine.hotplug.as_ref())?;
+    let create = prepare(&ranges, machine.hotplug.as_ref(), &machine.vcpus)?;
     let (ram, restored_hotplug) = load_ram(
         &ranges,
         header.ram_len,
