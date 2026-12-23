@@ -5,6 +5,7 @@
  */
 
 import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
+import { fireEvent, screen } from '@testing-library/dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -15,6 +16,7 @@ const state = vi.hoisted(() => ({
   status: 'ready' as 'loading' | 'ready' | 'error',
   permissions: new Set<string>(['read:audit_logs']),
   getOrganizationAuditLogs: vi.fn(),
+  url: vi.fn(),
 }))
 vi.mock('@/hooks/useApi', () => ({
   useApi: () => ({ auditApi: { getOrganizationAuditLogs: state.getOrganizationAuditLogs } }),
@@ -37,7 +39,7 @@ describe('AuditLogsView', () => {
     await act(async () =>
       root.render(
         <QueryClientProvider client={client}>
-          <NuqsTestingAdapter hasMemory searchParams={searchParams}>
+          <NuqsTestingAdapter hasMemory searchParams={searchParams} onUrlUpdate={state.url}>
             <AuditLogsView target={target} refreshSignal={refreshSignal} />
           </NuqsTestingAdapter>
         </QueryClientProvider>,
@@ -49,6 +51,7 @@ describe('AuditLogsView', () => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
     HTMLElement.prototype.scrollIntoView = vi.fn()
     state.status = 'ready'
+    state.url.mockClear()
     state.permissions = new Set(['read:audit_logs'])
     state.getOrganizationAuditLogs
       .mockReset()
@@ -105,6 +108,50 @@ describe('AuditLogsView', () => {
       undefined,
       undefined,
     ])
+  })
+
+  async function openTimeRange(name: string | RegExp) {
+    const picker = screen.getByRole<HTMLButtonElement>('button', { name })
+    await act(async () => vi.waitFor(() => expect(picker.disabled).toBe(false)))
+    await act(async () => picker.click())
+    return screen.getByRole<HTMLButtonElement>('button', { name: 'Apply time range' })
+  }
+
+  it('keeps exact audit endpoints across the repeated hour when applying an unchanged interval', async () => {
+    const from = '2026-11-01T05:45:00.123Z'
+    const to = '2026-11-01T06:15:00.456Z'
+    await render(undefined, undefined, `?from=${from}&to=${to}`)
+    const apply = await openTimeRange(/2026/)
+    expect(apply.disabled).toBe(false)
+    await act(async () => apply.click())
+    await act(async () => vi.waitFor(() => expect(state.url).toHaveBeenCalledOnce()))
+    expect(Object.fromEntries(state.url.mock.calls[0][0].searchParams)).toEqual({ from, to })
+  })
+
+  it('prevents incomplete and reversed audit times, then applies equal times together', async () => {
+    await render()
+    const apply = await openTimeRange('Select date range')
+    const edit = (label: string, value: string) =>
+      act(() => {
+        fireEvent.change(screen.getByLabelText(label), { target: { value } })
+      })
+    edit('From', '')
+    expect(apply.disabled).toBe(true)
+    expect(screen.getByText('Enter both times.')).toBeTruthy()
+    edit('From', '10:30')
+    edit('To', '09:00')
+    expect(apply.disabled).toBe(true)
+    expect(screen.getByText('End must be at or after start.')).toBeTruthy()
+    expect(state.url).not.toHaveBeenCalled()
+    edit('To', '10:30')
+    await act(async () => apply.click())
+    await act(async () => vi.waitFor(() => expect(state.url).toHaveBeenCalledOnce()))
+    const { searchParams, options } = state.url.mock.calls[0][0]
+    const [, , , from, to] = state.getOrganizationAuditLogs.mock.calls[1]
+    expect([from.getHours(), from.getMinutes()]).toEqual([10, 30])
+    expect(to).toEqual(from)
+    expect(Object.fromEntries(searchParams)).toEqual({ from: from.toISOString(), to: to.toISOString() })
+    expect(options.history).toBe('push')
   })
 
   it('asks for permission instead of reading logs without read:audit_logs', async () => {
@@ -186,6 +233,7 @@ describe('AuditLogsView', () => {
       setValue.call(input, ' box-9 ')
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    expect(host.textContent).toContain('Loading audit events…')
     await act(async () => new Promise((resolve) => setTimeout(resolve, 400)))
     await act(async () =>
       vi.waitFor(() =>

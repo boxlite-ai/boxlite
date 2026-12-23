@@ -75,8 +75,11 @@ export interface DateRangePickerRef {
   getCurrentRange: () => DateRange
 }
 
-function atTime(date: Date, time: string) {
+function atTime(selected: Date | undefined, time: string, today: Date) {
   if (!time) return undefined
+  // An unchanged wall time may name the second occurrence of a repeated hour.
+  if (selected && time === format(selected, 'HH:mm:ss')) return selected
+  const date = selected ?? today
   const [hours, minutes, seconds = 0] = time.split(':').map(Number)
   return new Date(date.getFullYear(), date.getMonth(), date.getDate(), hours, minutes, seconds)
 }
@@ -150,8 +153,8 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
     }
 
     const today = new Date()
-    const from = atTime(internalRange.from ?? today, fromTime)
-    const to = atTime(internalRange.to ?? today, toTime)
+    const from = atTime(internalRange.from, fromTime, today)
+    const to = atTime(internalRange.to, toTime, today)
     const validRange = !!from && !!to && from <= to
 
     const formatRange = (range: DateRange) => {

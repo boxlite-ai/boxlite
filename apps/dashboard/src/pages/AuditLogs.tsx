@@ -268,7 +268,7 @@ function AuditLogsContent({ target, refreshSignal = 0, filters, update }: AuditL
 
   const {
     data = EMPTY_AUDIT_LOGS,
-    isLoading,
+    isPending: isLoading,
     isRefetching,
     isPlaceholderData,
     error,

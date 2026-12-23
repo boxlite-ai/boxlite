@@ -49,6 +49,15 @@ const Apps: React.FC = () => {
   const mutation = useAppMutation()
   const restore = useRestoreApp()
   const [filter, setFilter] = useResourceFilter()
+  // Opening a card or its menu item cancels any queued nuqs write to this list entry.
+  function commitFilterBeforeNavigation(event: React.MouseEvent) {
+    if (!(event.target instanceof Element && event.target.closest('a, [role="menuitem"]'))) return
+    const url = new URL(window.location.href)
+    if ((url.searchParams.get('q') ?? '') === filter) return
+    if (filter) url.searchParams.set('q', filter)
+    else url.searchParams.delete('q')
+    window.history.replaceState(window.history.state, '', url)
+  }
   const [createOpen, setCreateOpen] = useState(false)
   const cannotCreate = !canWrite
     ? 'You need App write permission to create Apps.'
@@ -70,7 +79,7 @@ const Apps: React.FC = () => {
   const attention = apps.filter((app) => app.status === 'failed').length
 
   return (
-    <div className="resource-page flex-1">
+    <div className="resource-page flex-1" onClickCapture={commitFilterBeforeNavigation}>
       <header className="resource-page-header mb-0">
         <h1 className="resource-title">Applet</h1>
         <AppletAgentGuideLink />
