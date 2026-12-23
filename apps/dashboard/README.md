@@ -139,11 +139,16 @@ The first command checks both mobile and desktop. The second isolates mobile. Ea
 An anonymous browser opens `/dashboard/boxes` and follows the **Continue to BoxLite** prompt when present.
 It checks for an authorization request to `auth.boxlite.ai` and closes without entering credentials or saving the login journey.
 
-Three fresh Chrome sessions then set the signed-out tab state before loading `https://app.boxlite.ai/`.
-Each run must render the sign-in card at that address and provide every metric for the requested device.
+Three fresh Chrome sessions then open `https://app.boxlite.ai/ci/dashboard-shell`.
+This intentionally unmatched path loads the production bundle and configuration without redirecting to hosted sign-in.
+
+The server must serve the app successfully. The Console must render its **404** heading and **Go to Dashboard** button at that address.
+Each run must provide every metric for the requested device.
 
 Inspect the HTML and JSON reports for individual runs and `summary.json` for the medians and budget warnings.
 These checks cover public entry only. They cannot verify authenticated access to Boxes.
+
+The `landmark-one-main` warning points to the [page-not-found screen](src/pages/NotFound.tsx), which lacks a main landmark.
 
 ## Create Box sizing
 

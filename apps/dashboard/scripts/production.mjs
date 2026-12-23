@@ -7,6 +7,8 @@ import puppeteer from 'puppeteer-core'
 import { liveSummary, readMetrics } from './lighthouse.mjs'
 
 const consoleUrl = 'https://app.boxlite.ai/'
+// An unmatched path loads the deployed application and configuration without opening hosted sign-in.
+const shellUrl = consoleUrl + 'ci/dashboard-shell'
 const devices = process.env.DEVICE ? [process.env.DEVICE] : ['mobile', 'desktop']
 
 // Discard this anonymous browser before collecting reports. Authorization URLs carry transient state.
@@ -38,30 +40,20 @@ async function measure(device, output, run) {
   const browser = await puppeteer.launch({ channel: 'chrome' })
   try {
     const page = await browser.newPage()
-    // The Console checks this per-tab intent before starting automatic sign-in.
-    await page.evaluateOnNewDocument((url) => {
-      if (location.href === url) {
-        sessionStorage.setItem('boxlite-just-logged-out', JSON.stringify({ signedOut: true, returnTo: '/dashboard' }))
-      }
-    }, consoleUrl)
     const flags = { onlyCategories: ['performance', 'accessibility'], output: 'html' }
-    const { lhr, report } = await lighthouse(consoleUrl, flags, device === 'desktop' ? desktop : undefined, page)
-    const metrics = readMetrics(lhr, device, consoleUrl)
-    const signedOut = await page.evaluate(() => {
-      const heading = document.querySelector('main h1')
+    const { lhr, report } = await lighthouse(shellUrl, flags, device === 'desktop' ? desktop : undefined, page)
+    const metrics = readMetrics(lhr, device, shellUrl)
+    const rendered = await page.evaluate(() => {
+      const heading = document.querySelector('h1')
       return (
         heading?.checkVisibility() &&
-        heading.innerText.trim() === 'Sign in to BoxLite' &&
-        !document.querySelector('[role="alert"]') &&
-        [...document.querySelectorAll('main button')].some(
-          (button) =>
-            button.checkVisibility() &&
-            !button.disabled &&
-            ['Sign in', 'Continue to BoxLite'].includes(button.innerText.trim()),
+        heading.innerText.trim() === '404' &&
+        [...document.querySelectorAll('button')].some(
+          (button) => button.checkVisibility() && !button.disabled && button.innerText.trim() === 'Go to Dashboard',
         )
       )
     })
-    assert.ok(signedOut, 'Expected the signed-out Console')
+    assert.ok(rendered, 'Expected the Console to render its page-not-found screen')
     await writeFile(new URL(`run-${run}.html`, output), report)
     await writeFile(new URL(`run-${run}.json`, output), JSON.stringify(lhr))
     return metrics

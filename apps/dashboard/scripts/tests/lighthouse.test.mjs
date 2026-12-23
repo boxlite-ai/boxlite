@@ -26,8 +26,8 @@ function reports() {
   }))
 }
 
-test('live metrics require the exact signed-out page and device, without the mock fleet marker', () => {
-  const url = 'https://app.boxlite.ai/'
+test('live metrics require the exact Console shell URL and device, without the mock fleet marker', () => {
+  const url = 'https://app.boxlite.ai/ci/dashboard-shell'
   const [report] = reports()
   delete report.audits['user-timings']
   assert.throws(() => readMetrics(report, 'mobile', url))
@@ -37,6 +37,9 @@ test('live metrics require the exact signed-out page and device, without the moc
   assert.throws(() => liveSummary([sample, sample]))
   assert.throws(() => liveSummary([sample, sample, {}]))
   report.finalDisplayedUrl = 'https://auth.boxlite.ai/'
+  assert.throws(() => readMetrics(report, 'mobile', url))
+  report.finalDisplayedUrl = url
+  report.runtimeError = { code: 'ERRORED_DOCUMENT_REQUEST' }
   assert.throws(() => readMetrics(report, 'mobile', url))
 })
 

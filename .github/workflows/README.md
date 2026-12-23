@@ -423,10 +423,13 @@ The [deployment workflow](mdeploy-all.yml) also calls it after a successful tagg
 Tagged production API apply in plan ─┐
 Daily schedule or manual dispatch ───┴─> mobile and desktop jobs
                                        ├─> Boxes deep link → authorization request
-                                       └─> signed-out Console → three Lighthouse runs
+                                       └─> Console shell → three Lighthouse runs
 ```
 
 Previews, runner-only deployments and other stages skip the call. Both jobs run without production credentials.
+
+Lighthouse opens an unmatched path to measure the deployed Console shell without following the sign-in redirect.
+The mock browser checks measure the populated Boxes page.
 
 The jobs run alongside result notification and can extend the deployment workflow by up to 15 minutes of execution.
 Live failures and budget misses produce warnings. The mock checks remain mandatory.
