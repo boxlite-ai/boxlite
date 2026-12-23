@@ -218,11 +218,19 @@ for (const [path, suites] of [
   ['src/cli/web/favicon.svg', ['rust', 'dashboard']],
   ['src/cli/web/logo.svg', ['rust', 'dashboard']],
   ['apps/infra/auth0/branding/tenant.json', ['api', 'infra']],
+  ['apps/infra/auth0/branding/forms.css', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/page.html', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/prompts/en/login.json', ['dashboard', 'infra']],
+  ['apps/infra/auth0/tests/interrupt-login.mjs', ['dashboard', 'infra']],
+  ['apps/infra/bootstrap/auth0/account-link-form/link-form.css', ['dashboard', 'infra']],
+  ['apps/dashboard/src/index.css', ['dashboard', 'infra']],
+  ['apps/dashboard/console-theme.json', ['dashboard', 'infra']],
   ['apps/dashboard/public/auth0/boxlite-black-c4762aa9.png', ['api', 'dashboard', 'infra']],
   ['apps/dashboard/public/auth0/boxlite-light-160fe74b.png', ['dashboard', 'infra']],
   ['.github/assets/boxlite-banner-dark.png', ['infra']],
+  ['.github/workflows/auth0-branding.yml', ['infra']],
 ] as const) {
-  test(`Scout changes run the suites that read ${path}`, () => {
+  test(`Branding changes run the suites that read ${path}`, () => {
     assert.deepEqual(testSuites([path]), suites)
     assert.ok(acceptsFiles('test.yml', 'push', [path]))
   })

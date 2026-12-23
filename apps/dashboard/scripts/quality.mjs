@@ -33,7 +33,8 @@ function prepareFleet() {
 }
 
 async function checkAccessibility(page, name) {
-  await page.addScriptTag({ path: require.resolve('axe-core/axe.min.js') })
+  // Run the audit in the browser without inserting scripts into the static error page.
+  await page.evaluate(await readFile(require.resolve('axe-core/axe.min.js'), 'utf8'))
   const violations = await page.evaluate(async () => {
     const runOnly = { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] }
     return (await window.axe.run(document, { runOnly })).violations
@@ -119,6 +120,30 @@ async function checkSidebarMotion(page) {
   await toggle.click()
   assert.equal(await page.locator('.workspace').evaluate((el) => el.getAnimations().length), 0)
   await page.getByRole('button', { name: 'Show sidebar' }).click()
+}
+
+async function checkAccountEntry(browser) {
+  const page = await browser.newPage({ viewport: { width: 320, height: 568 }, reducedMotion: 'reduce' })
+  try {
+    await page.goto(new URL('/auth-error.html?error_description=UNTRUSTED', fleetUrl).href)
+    await page.getByRole('heading', { name: 'Sign-in didn’t finish' }).waitFor()
+    assert.equal(await page.locator('script').count(), 0)
+    assert.doesNotMatch(await page.locator('body').innerText(), /UNTRUSTED/)
+    await page.keyboard.press('Tab')
+    assert.ok(
+      await page.getByRole('link', { name: 'Return to BoxLite' }).evaluate((link) => link.matches(':focus-visible')),
+    )
+    await checkAccessibility(page, 'auth-error')
+
+    await page.goto(new URL('/logout', fleetUrl).href)
+    await page.getByRole('heading', { name: 'Sign in to BoxLite' }).waitFor()
+    await checkAccessibility(page, 'sign-in')
+    await page.getByRole('button', { name: 'Use another account' }).click()
+    await page.getByRole('alert').waitFor()
+    await checkAccessibility(page, 'sign-in-error')
+  } finally {
+    await page.close()
+  }
 }
 
 async function checkSidebar(browser) {
@@ -375,6 +400,7 @@ const server = await preview({
 try {
   const browser = await chromium.launch({ executablePath })
   try {
+    await checkAccountEntry(browser)
     await checkSidebar(browser)
     await checkMobileRoutes(browser)
     await checkInspectorFocus(browser, fleetUrl)

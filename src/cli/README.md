@@ -237,6 +237,10 @@ with `boxlite auth login`. Three login methods are supported:
 | `browser`   | Local developer machine with a desktop browser         | OIDC access token    |
 | `device`    | SSH session / headless container with no browser       | OIDC access token    |
 
+After browser sign-in, return to your terminal to confirm the result. The local
+callback page receives the response before the CLI exchanges it for tokens.
+It loads no remote resources and displays no authentication parameters.
+
 Create a named context with `auth login`, then select it once with
 `boxlite context use NAME`. Subsequent commands use that context automatically.
 `BOXLITE_API_KEY` overrides the selected context's bearer credential; its URL and

@@ -826,7 +826,7 @@ test\:apps\:infra: _ensure-infra-deps
 PHONY_TARGETS += test\:apps\:infra\:auth0
 test\:apps\:infra\:auth0: _ensure-infra-deps
 	@cd apps/infra && npm run --silent typecheck:tooling
-	@cd apps/infra && node --import tsx --test bootstrap/auth0*.test.ts bootstrap/configure-auth0-login.test.ts
+	@cd apps/infra && node --conditions=development --import tsx --test auth0/*.test.ts auth0/tests/*.test.ts bootstrap/auth0*.test.ts bootstrap/configure-auth0-login.test.ts
 
 test\:apps\:mdeploy: _ensure-infra-deps
 	@cd apps/infra && npm run --silent typecheck:mdeploy
@@ -856,8 +856,12 @@ test\:apps\:api: _ensure-apps-deps
 test\:apps\:dashboard: _ensure-apps-deps
 	@cd apps && yarn nx run dashboard:test --run $(if $(FILTER),--testNamePattern '$(FILTER)',)
 
-PHONY_TARGETS += test\:apps\:dashboard\:quality
-test\:apps\:dashboard\:quality: _ensure-apps-deps
+PHONY_TARGETS += test\:apps\:dashboard\:auth0 test\:apps\:dashboard\:quality
+test\:apps\:dashboard\:auth0: _ensure-apps-deps
+	@cd apps && node --import tsx --test dashboard/scripts/tests/auth0.test.mjs infra/auth0/tests/hosted-login.spec.ts
+
+test\:apps\:dashboard\:quality:
+	@$(MAKE) test:apps:dashboard:auth0
 	@cd apps && node --test dashboard/scripts/tests/lighthouse.test.mjs
 	@cd apps && yarn nx run-many --target=build --projects=api-client,analytics-api-client,shared-contracts
 	@cd apps/dashboard && VITE_ENABLE_MOCKING=true VITE_BASE_API_URL=/api VITE_API_URL=/api \

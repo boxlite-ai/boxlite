@@ -216,7 +216,7 @@ struct CallbackData {
 async fn callback_handler(
     State(state): State<CallbackState>,
     Query(query): Query<CallbackQuery>,
-) -> Html<&'static str> {
+) -> Html<String> {
     let outcome: Result<CallbackData> = match query {
         CallbackQuery {
             error: Some(error),
@@ -242,11 +242,24 @@ async fn callback_handler(
         let _ = tx.send(outcome);
     }
 
-    if success {
-        Html(SUCCESS_HTML)
+    // Token exchange follows the redirect. Only the terminal knows the final result.
+    let (title, detail) = if success {
+        (
+            "Return to your terminal",
+            "You can close this tab. Check your terminal to confirm that BoxLite signed you in.",
+        )
     } else {
-        Html(FAILURE_HTML)
-    }
+        (
+            "Sign-in didn’t finish",
+            "Check your terminal for details. Run <code>boxlite auth login</code> to try again.",
+        )
+    };
+    Html(format!(
+        include_str!("../../../../web/auth-return.html"),
+        logo = include_str!("../../../../web/logo.svg"),
+        title = title,
+        detail = detail,
+    ))
 }
 
 /// Bind the callback listener on exactly `port`. Fails loudly if the port
@@ -283,65 +296,31 @@ fn tokens_from_response(resp: &openidconnect::core::CoreTokenResponse) -> OidcTo
     }
 }
 
-// Two embedded HTML pages: one for success, one for the rare hit-this-then-
-// something-failed case. Keeping them inline (vs. include_str!) means
-// reviewers see the full surface in one file.
-//
-// These are the last screen of `boxlite auth login`, sitting directly after
-// the hosted login, so they carry the console's tokens: #13161B page, #1A1D24
-// card, #2A2F3A hairline, square corners, 13px/1.45 mono. No webfont link —
-// the page is served from loopback during authentication and must not depend
-// on the network, so it rides the local mono stack and degrades to whatever
-// the OS has.
-const SUCCESS_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>BoxLite — Login complete</title>
-  <style>
-    body{font-family:'IBM Plex Mono',ui-monospace,'SFMono-Regular','SF Mono',monospace;
-         font-size:13px;line-height:1.45;
-         display:flex;align-items:center;justify-content:center;
-         height:100vh;margin:0;background:#13161B;color:#FFFFFF}
-    .card{background:#1A1D24;border:1px solid #2A2F3A;padding:32px;text-align:center;max-width:400px}
-    h1{margin:0 0 8px;font-size:16px;font-weight:500;letter-spacing:-0.025em}
-    p{margin:0;color:#8C919C}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Login complete</h1>
-    <p>You can close this tab and return to your terminal.</p>
-  </div>
-</body>
-</html>"#;
-
-const FAILURE_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>BoxLite — Login failed</title>
-  <style>
-    body{font-family:'IBM Plex Mono',ui-monospace,'SFMono-Regular','SF Mono',monospace;
-         font-size:13px;line-height:1.45;
-         display:flex;align-items:center;justify-content:center;
-         height:100vh;margin:0;background:#13161B;color:#FFFFFF}
-    .card{background:#1A1D24;border:1px solid #2A2F3A;padding:32px;text-align:center;max-width:400px}
-    h1{margin:0 0 8px;font-size:16px;font-weight:500;letter-spacing:-0.025em;color:#E05548}
-    p{margin:0;color:#8C919C}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Login failed</h1>
-    <p>Return to your terminal — the CLI has the details.</p>
-  </div>
-</body>
-</html>"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn browser_guidance_matches_callback_without_echoing_credentials() {
+        for (received, valid) in [("expected", true), ("wrong", false)] {
+            let (tx, rx) = oneshot::channel();
+            let state = CallbackState {
+                tx: Arc::new(std::sync::Mutex::new(Some(tx))),
+                expected_state: "expected".into(),
+            };
+            let query = CallbackQuery {
+                code: Some("private-code".into()),
+                state: Some(received.into()),
+                error: None,
+                error_description: None,
+            };
+            let Html(page) = callback_handler(State(state), Query(query)).await;
+            assert_eq!(rx.await.unwrap().is_ok(), valid);
+            assert_eq!(page.contains("Return to your terminal"), valid);
+            assert_eq!(page.contains("boxlite auth login"), !valid);
+            assert!(!page.contains("private-code") && !page.contains("<script"));
+        }
+    }
 
     /// The chosen port must round-trip into the redirect URI we hand the
     /// IdP — a mismatch here is what causes Dex to silently reject the

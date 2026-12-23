@@ -46,6 +46,9 @@ Configure the package trusted publisher for PyPI and each npm package with `mbui
 | Publish | **Verify dev E2E acceptance** checks for passing tests or a recorded [waiver](#review-a-failed-dev-e2e) before prod approval. In parallel, publication waits for this check, the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
+The [Auth0 check](identity-and-mail.md#independent-branding-updates) compares live production settings with main after each successful GitHub release publication.
+Only differences need approval. Publication stays independent even when branding assets are still pending.
+
 Releases whose artifact declaration includes `secret-server` publish its image to GHCR. GCP dev, stage and prod deploy it alongside the API.
 
 The C SDK and Runner workflows each load CI configuration and validate the build commit in one preparation job. Full publication verifies the acceptance receipt produced within its own workflow run. Once its own attachments succeed, npm and PyPI can start. Finalization requires both to succeed.
