@@ -7,30 +7,43 @@ import LoadingFallback from '@/components/LoadingFallback'
 import { AccountEntryLayout } from '@/components/SetupLayout'
 import { AsciiButton } from '@/components/ascii'
 import { RoutePath } from '@/enums/RoutePath'
-import { getSignInIntent, isLogoutReturn, prepareSignIn, safeReturnTo } from '@/lib/auth-session'
+import {
+  getSignInIntent,
+  isLogoutReturn,
+  leaveSignIn,
+  openHostedSignIn,
+  prepareSignIn,
+  safeReturnTo,
+} from '@/lib/auth-session'
 import { readReferralCode, REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Navigate, useLocation } from 'react-router-dom'
 
-const LandingPage: React.FC = () => {
+const LandingPage = ({ switchFailed = false }: { switchFailed?: boolean }) => {
   const { signinRedirect, removeUser, user, isAuthenticated, isLoading, error, activeNavigator } = useAuth()
   const location = useLocation()
   const redirecting = useRef(false)
   const intent = getSignInIntent()
   const [opening, setOpening] = useState(false)
-  const [failure, setFailure] = useState(false)
-  const errorCode = (error?.innerError as { error?: string } | undefined)?.error
-  const cancelled = errorCode === 'access_denied'
+  const [failure, setFailure] = useState(switchFailed)
+  const cause = error?.innerError as { error?: string; error_description?: string; form?: unknown } | undefined
+  // Policy denials and failed token requests can also report access_denied.
+  const cancelled =
+    error?.source === 'signinCallback' &&
+    cause?.error === 'access_denied' &&
+    !cause.form &&
+    (!cause.error_description || cause.error_description === 'User did not authorize the request')
   const params = new URLSearchParams(location.search)
   const isAccountRoute = location.pathname === RoutePath.LANDING || location.pathname === RoutePath.LOGOUT
+  const savedDestination = error || failure ? intent?.returnTo : undefined
   const returnTo =
     location.pathname === RoutePath.LANDING && params.has(REFERRAL_CODE_PARAM)
       ? `${RoutePath.DASHBOARD}?${REFERRAL_CODE_PARAM}=${readReferralCode(params) ?? ''}`
-      : safeReturnTo(isAccountRoute ? intent?.returnTo : location.pathname + location.search + location.hash)
+      : safeReturnTo(isAccountRoute ? savedDestination : location.pathname + location.search + location.hash)
 
   const signIn = useCallback(
-    async (chooseAccount = true) => {
+    async (prompt?: 'login') => {
       if (redirecting.current) return
       redirecting.current = true
       setOpening(true)
@@ -38,12 +51,7 @@ const LandingPage: React.FC = () => {
       try {
         prepareSignIn(returnTo)
         if (user) await removeUser()
-        // The context wrapper returns null on failure rather than rejecting.
-        const result: unknown = await signinRedirect({
-          ...(chooseAccount ? { prompt: 'login' } : {}),
-          state: { returnTo },
-        })
-        if (result !== null) return
+        if ((await openHostedSignIn(signinRedirect, returnTo, prompt)) !== null) return
       } catch {
         // A failed navigation returns to the same manual recovery surface.
       }
@@ -54,45 +62,51 @@ const LandingPage: React.FC = () => {
     [signinRedirect, removeUser, user, returnTo],
   )
 
-  const automaticSignIn = !isLoading && !isAuthenticated && !error && !activeNavigator && !intent && !failure
+  const pending = isLoading || activeNavigator || isLogoutReturn()
+  const automaticSignIn = !pending && !isAuthenticated && !error && !failure && !opening
+  const started = useRef(false)
   useEffect(() => {
-    // StrictMode can replay this effect after a synchronous failure, before the next render.
-    if (automaticSignIn && !getSignInIntent()) void signIn(false)
-  }, [automaticSignIn, signIn])
-
-  useEffect(() => {
-    const restoreEntry = (event: PageTransitionEvent) => {
-      if (!event.persisted) return
-      redirecting.current = false
-      setOpening(false)
+    if (cancelled) {
+      if (!redirecting.current) {
+        redirecting.current = true
+        leaveSignIn()
+      }
+    } else if (automaticSignIn && !started.current) {
+      started.current = true
+      void signIn(intent?.signedOut ? 'login' : undefined)
     }
-    window.addEventListener('pageshow', restoreEntry)
-    return () => window.removeEventListener('pageshow', restoreEntry)
-  }, [])
+  }, [automaticSignIn, cancelled, signIn, intent?.signedOut])
 
-  if (opening || (!failure && !error && (isLoading || activeNavigator || automaticSignIn || isLogoutReturn())))
-    return <LoadingFallback />
-  if (isAuthenticated && !error && !intent) return <Navigate to={returnTo} replace />
+  if (opening || cancelled || (!failure && !error && pending)) return <LoadingFallback />
+  if (!failure && !error) return isAuthenticated ? <Navigate to={returnTo} replace /> : <LoadingFallback />
+  if (error?.source === 'signoutCallback') {
+    return (
+      <AccountEntryLayout
+        size="compact"
+        title="Sign-out couldn’t be confirmed"
+        descriptionRole="alert"
+        description="Your sign-in provider may still have an active session."
+      >
+        <a href={RoutePath.LOGOUT} className="block text-body underline underline-offset-4">
+          Retry sign-out
+        </a>
+      </AccountEntryLayout>
+    )
+  }
 
   return (
-    <AccountEntryLayout
-      size="recovery"
-      title="Sign in to BoxLite"
-      description={intent?.signedOut ? 'You’re signed out.' : undefined}
-    >
-      {(failure || (error && !cancelled)) && (
-        <p role="alert" className="mt-4 text-body text-destructive-foreground">
-          {errorCode === 'mock_auth_unavailable'
-            ? 'Account switching requires the real sign-in service. This preview uses a test identity.'
-            : 'We couldn’t sign you in. Please try again.'}
-        </p>
-      )}
-      <AsciiButton variant="primary" onClick={() => void signIn(false)} className="mt-6 h-12 w-full">
+    <AccountEntryLayout size="recovery" title="Sign in to BoxLite">
+      <p role="alert" className="mt-4 text-body text-destructive-foreground">
+        {cause?.error === 'mock_auth_unavailable'
+          ? 'Account switching requires the real sign-in service. This preview uses a test identity.'
+          : 'We couldn’t sign you in. Please try again.'}
+      </p>
+      <AsciiButton variant="primary" onClick={() => void signIn()} className="mt-6 h-12 w-full">
         Sign in
       </AsciiButton>
       <AsciiButton
         variant="quiet"
-        onClick={() => void signIn(true)}
+        onClick={() => void signIn('login')}
         className="mt-2 h-12 w-full text-[color:var(--link)]"
       >
         Use another account

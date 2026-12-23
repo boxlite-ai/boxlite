@@ -7,7 +7,7 @@ import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { useOwnerPlanQuery, useOwnerTrialEligibilityQuery } from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
-import { prepareSignIn } from '@/lib/auth-session'
+import { openHostedSignIn, prepareSignIn } from '@/lib/auth-session'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { isAxiosError } from 'axios'
 import { useAuth } from 'react-oidc-context'
@@ -32,7 +32,7 @@ export function PlansSection() {
   function signInAgain() {
     const returnTo = location.pathname + location.search + location.hash
     prepareSignIn(returnTo)
-    void signinRedirect({ state: { returnTo } })
+    void openHostedSignIn(signinRedirect, returnTo)
   }
   return (
     <section className="plans-section">

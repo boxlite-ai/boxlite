@@ -137,10 +137,11 @@ async function checkAccountEntry(browser) {
 
     await page.goto(new URL('/logout', fleetUrl).href)
     await page.getByRole('heading', { name: 'Sign in to BoxLite' }).waitFor()
-    await checkAccessibility(page, 'sign-in')
+    assert.match(await page.getByRole('main').innerText(), /Account switching requires the real sign-in service/)
+    await checkAccessibility(page, 'sign-in-error')
     await page.getByRole('button', { name: 'Use another account' }).click()
     await page.getByRole('alert').waitFor()
-    await checkAccessibility(page, 'sign-in-error')
+    await checkAccessibility(page, 'account-switch-error')
   } finally {
     await page.close()
   }

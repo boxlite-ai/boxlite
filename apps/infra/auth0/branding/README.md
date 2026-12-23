@@ -101,7 +101,7 @@ unless a [managed English field](prompts/en) replaces them.
 
 | Separate surface | Styling and review |
 | --- | --- |
-| [Console entry](../../../dashboard/src/pages/LandingPage.tsx) | Direct sign-in, registration consent, signed-out recovery, retry, cancellation and switching |
+| [Console entry](../../../dashboard/src/pages/LandingPage.tsx) | Direct sign-in, registration consent, homepage on Back or Cancel, error retry and account switching |
 | [Verification](../../bootstrap/auth0/email-verification-form.json) | Form CSS for the address, code, errors, resend and cooldown |
 | [Account linking](../../bootstrap/auth0/account-link-form.json) | Form CSS for read-only email, password, code handoff, cancel, error and focus |
 | [Tenant error](../../../dashboard/auth-error.html) | Script-free recovery document with no query reflection. Set its URL during [setup](../../docs/identity-and-mail.md#set-up-each-environment-once) |

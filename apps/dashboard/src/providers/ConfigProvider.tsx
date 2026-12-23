@@ -5,12 +5,19 @@
  */
 
 import { takeSignupSource } from '@/lib/signup-attribution'
-import { completeSignIn, finishLogout, isLogoutReturn, safeReturnTo } from '@/lib/auth-session'
+import {
+  completeSignIn,
+  finishLogout,
+  isLogoutReturn,
+  isSignInEntry,
+  leaveSignIn,
+  safeReturnTo,
+} from '@/lib/auth-session'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { BoxliteConfiguration } from '@boxlite-ai/api-client'
 import { useSuspenseQuery } from '@tanstack/react-query'
 import { WebStorageStateStore } from 'oidc-client-ts'
-import { ReactNode, useMemo } from 'react'
+import { ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { AuthProvider, AuthProviderProps } from 'react-oidc-context'
 import { ConfigContext } from '../contexts/ConfigContext'
 import { MockAuthProvider } from '../mocks/MockAuthProvider'
@@ -35,6 +42,34 @@ type Props = {
 }
 
 export function ConfigProvider(props: Props) {
+  const [returnedFromSignIn] = useState(() => {
+    if (!isSignInEntry()) return false
+    const navigation = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined
+    return navigation?.type === 'back_forward'
+  })
+  const leaving = useRef(false)
+  useEffect(() => {
+    function goHome() {
+      if (leaving.current) return
+      leaving.current = true
+      leaveSignIn()
+    }
+    if (returnedFromSignIn) {
+      goHome()
+      return
+    }
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && isSignInEntry()) goHome()
+    }
+    window.addEventListener('pageshow', onPageShow)
+    return () => window.removeEventListener('pageshow', onPageShow)
+  }, [returnedFromSignIn])
+
+  // A history return must not wait for configuration or initialize the provider.
+  return returnedFromSignIn ? null : <ConfiguredAuth {...props} />
+}
+
+function ConfiguredAuth(props: Props) {
   const { data: config } = useSuspenseQuery({
     queryKey: queryKeys.config.all,
     queryFn: async ({ signal }) => {

@@ -4,7 +4,9 @@
 
 An account that still needs setup stays outside the Console navigation until its
 next destination is known. Fresh visits open hosted sign-in directly.
-The [recovery card](../../README.md#sign-in-to-boxlite) centers Scout above the heading and account actions.
+
+Back and Cancel return to the homepage. A sign-in failure shows the
+[recovery card](../../README.md#sign-in-to-boxlite) with Scout above the heading and account actions.
 
 Sign-out recovery, verification, account confirmation and organization selection share the header and left-aligned heading in `AccountEntryLayout`.
 Registration uses a 560px outer container.
@@ -72,4 +74,4 @@ use case is not treated as proof that every onboarding step is complete.
 
 The login organization chooser uses the compact account entry shell and the same `OrganizationChoices` rows as the Dashboard organization switcher. Both show organization name, full ID and default marker with identical row density and feedback; the entry header retains the signed-in email.
 
-The short signed-out form is vertically centered below the header, with a small upward optical adjustment on larger screens. Registration remains top-aligned; short viewports can scroll naturally.
+The sign-in error card is centered in the viewport. Registration remains top-aligned. Short viewports can scroll naturally.
