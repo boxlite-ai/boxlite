@@ -5,18 +5,23 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
+from release import candidate
 from jobs import migrate, regions, telemetry
 from kubernetes import manifests
 
 
 def scope(env, stacks):
-    gke = stacks["gke"]
-    region, project = gke["region"], gke["project"]
-    if (env not in ("dev", "stage", "prod") or gke["namespace"] != "cp-" + env
+    gke = stacks.get("gke")
+    context = gke or stacks["alloydb"]
+    region, project = context["region"], context["project"]
+    expected = "ultra" if env == "ultra" else "cp-" + env
+    if (env not in ("dev", "stage", "prod", "ultra")
+            or (gke and gke["namespace"] != expected)
+            or (env == "ultra" and (project != candidate.ULTRA_PROJECT or (gke and gke["cluster"] != expected)))
             or any(s["environment"] != env or s["region"] != region or s["project"] != project
                    or s["module"] != name for name, s in stacks.items())):
         raise ValueError("inconsistent stack outputs")
-    return gke
+    return context
 
 
 def command(argv, data=None, timeout=120):
@@ -40,7 +45,9 @@ class Cluster:
         if not raw:
             return None
         resource = json.loads(raw)
-        if resource["metadata"]["labels"].get("boxlite-pool") != "next":
+        meta = resource["metadata"]
+        if (meta["labels"].get("boxlite-pool") != "next" or (self.env == "ultra"
+                and (meta.get("namespace") != "ultra" or meta["labels"].get("boxlite-stage") != "ultra"))):
             raise RuntimeError("refusing to adopt resource outside the next pool")
         return resource
 
@@ -62,8 +69,11 @@ class Cluster:
                       data=json.dumps(obj))
 
     def config(self, name, raw, immutable):
+        labels = {"boxlite-pool": "next"}
+        if self.env == "ultra":
+            labels["boxlite-stage"] = "ultra"
         self.apply(dict(kind="ConfigMap", apiVersion="v1", immutable=immutable,
-                        metadata=dict(name=name, namespace=self.ns, labels={"boxlite-pool": "next"}),
+                        metadata=dict(name=name, namespace=self.ns, labels=labels),
                         data={"pool.json": raw}))
 
     def redis(self, *args, origin=None):
@@ -129,6 +139,20 @@ def deploy(request, manifest, stacks, cluster):
     component = request["component"]
     previous = cluster.get("Deployment", name)
     before = previous["spec"]["template"]["spec"]["containers"][0]["image"] if previous else None
+    if request["environment"] == "ultra" and component in {"api", "autoscaler"}:
+        config = cluster.get("ConfigMap", "ultra-pool")
+        settings = json.loads(config["data"]["pool.json"])
+        regions.validate_scope(settings)
+        if settings["gcp"]["environment"] != "ultra":
+            raise ValueError("unexpected ultra pool")
+        candidate.check_channel(manifest, "ultra", settings["gcp"]["bucket"])
+        channel = dep["metadata"]["labels"]["boxlite-channel"]
+        for doc in docs:
+            existing = cluster.get(doc["kind"], doc["metadata"]["name"])
+            if existing and existing["metadata"]["labels"].get("boxlite-channel") != channel:
+                raise ValueError("refusing to replace another channel")
+        if component == "api" and channel == "mock" and cluster.get("hpa", "api"):
+            raise ValueError("unexpected HPA on mock API")
     if component == "api" and "replicas" in dep["spec"] and cluster.get("hpa", "api"):
         cluster.kube("delete", "hpa", "api", "--wait=true")
     for obj in docs:
@@ -151,7 +175,7 @@ def deploy(request, manifest, stacks, cluster):
         cluster.probe_cache()
         result["dual_entry"] = True
     if component in ("api", "autoscaler"):
-        current = cluster.get("ConfigMap", "cp-pool")
+        current = cluster.get("ConfigMap", regions.config_name(request["environment"]))
         version = json.loads(current["data"]["pool.json"])["pool"]["config_version"]
         result["loaded"] = cluster.version(version, [component])
     return result
@@ -165,7 +189,7 @@ def configure(request, manifest, stacks, cluster):
         raise ValueError("configuration version must increase")
     if request["action"] == "rollback":
         source = regions.integer(opts["previous_version"], 1, expected - 1)
-        previous = cluster.get("ConfigMap", f"cp-pool-v{source}")
+        previous = cluster.get("ConfigMap", f"{regions.config_name(env)}-v{source}")
         if not previous["immutable"]:
             raise ValueError("rollback requires an immutable prior snapshot")
         settings = json.loads(previous["data"]["pool.json"])
@@ -176,7 +200,7 @@ def configure(request, manifest, stacks, cluster):
             raise ValueError("wrong rollback scope")
         # A rollback of a placement policy is a new revision of that policy.
         # Readers reject both backwards config and backwards policy numbers.
-        prior = cluster.get("ConfigMap", f"cp-pool-v{expected}")
+        prior = cluster.get("ConfigMap", f"{regions.config_name(env)}-v{expected}")
         active = json.loads(prior["data"]["pool.json"])
         if (not prior["immutable"] or active["pool"]["config_version"] != expected
                 or active["gcp"]["pool_id"] != cloud["pool_id"]):
@@ -189,6 +213,11 @@ def configure(request, manifest, stacks, cluster):
     else:
         stage = json.loads(regions.MSTAGE.read_bytes())["stages"][env]["deploy"]
         settings = regions.compile_pool(env, stage, stacks, version)
+    regions.validate_scope(settings)
+    if env == "ultra":
+        candidate.check_channel(manifest, env, settings["gcp"]["bucket"])
+        if settings["gcp"]["bucket"] != stacks["runner-infra"]["bucket"]:
+            raise ValueError("ultra release bucket changed")
     if request["action"] == "preview":
         return {"snapshot": settings}
     bootstrap = opts.get("bootstrap") is True

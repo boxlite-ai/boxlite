@@ -21,7 +21,7 @@ for key, var, role, schemes in [
         if response.headers.get("Metadata-Flavor") != "Google":
             raise RuntimeError("untrusted metadata")
         value = response.read(1024).decode("ascii")
-    m = re.fullmatch(rf"{schemes}://{role}\.(dev|stage|prod)\.internal:([0-9]+)/?", value)
+    m = re.fullmatch(rf"{schemes}://{role}\.(dev|stage|prod|ultra)\.internal:([0-9]+)/?", value)
     if not m or not 1 <= int(m[2]) <= 65535:
         raise RuntimeError("invalid Runner endpoint")
     stages.add(m[1])
@@ -37,4 +37,10 @@ if not os.path.samefile(source.strip(), device):
     raise RuntimeError("unexpected data disk")
 # The data image can be smaller than the attached Hyperdisk.
 subprocess.run(["resize2fs", device], check=True)
-(root / "runner.env").write_text("".join(lines))
+mock = pathlib.Path("/opt/boxlite/bin/mock-runner-env")
+if mock.exists():
+    if stages != {"ultra"}:
+        raise RuntimeError("mock Runner outside ultra")
+    subprocess.run([mock], check=True)
+else:
+    (root / "runner.env").write_text("".join(lines))

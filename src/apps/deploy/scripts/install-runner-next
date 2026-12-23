@@ -4,6 +4,11 @@ set -euo pipefail
 umask 077
 [[ $# == 3 && $1 =~ ^gs://[a-z0-9.-]+/[a-zA-Z0-9_./-]+$ && $1 != *'..'* ]]
 [[ $2 =~ ^[0-9a-f]{64}$ && $3 =~ ^sha256:[0-9a-f]{64}$ ]]
+if [[ -x /opt/boxlite/bin/mock-runner-env ]]; then
+  [[ $1 =~ ^gs://ultra-mock-[a-z0-9-]+/releases/mock-[a-z0-9.-]+/runner-next\.tar\.gz$ ]]
+else
+  [[ $1 != gs://ultra-mock-* && $1 != */releases/mock-* ]]
+fi
 path=/opt/boxlite/bin/runner-next
 exec 9>/run/lock/boxlite-runner-next.lock
 flock -w 60 9

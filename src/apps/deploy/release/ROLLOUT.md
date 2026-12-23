@@ -38,7 +38,7 @@ action changes. The controller owns pool_control and its revision checks.
 
 ## Internal commands
 
-Every command accepts `--env dev|stage|prod --project PROJECT --region REGION
+Every command accepts `--env dev|stage|prod|ultra --project PROJECT --region REGION
 --release-id UUID`. Run mutating helpers only inside the deployment entry
 point's exclusive environment lock.
 

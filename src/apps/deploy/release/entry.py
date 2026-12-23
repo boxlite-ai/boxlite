@@ -9,16 +9,23 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 from infra import run as infra
-from release import candidate
+from release import candidate, smoke
 from release.rollout import write_record
 from release.runner_clients import Clients
 
 INFRA = {*infra.DEPENDENCIES, "all"}
 SERVICES = {*candidate.CONFIG, "runner", "regions", "migrate"}
-ENVIRONMENTS = {"dev", "stage", "prod"}
+ENVIRONMENTS = {"dev", "stage", "prod", "ultra"}
+REQUIRED_STACKS = {
+    "api": ("gke",), "autoscaler": ("gke",), "envoy": ("gke", "valkey"),
+    "otel-collector": ("gke", "observability"), "hyperdx": ("gke", "observability"),
+    "regions": ("gke", "network", "observability", "runner-infra"),
+    "migrate": ("alloydb",),
+}
 
 
 def validate(request):
@@ -28,6 +35,8 @@ def validate(request):
     allowed = {"apply", "preview"} if component in INFRA else {"preview", "deploy", "rollback"}
     if component == "runner":
         allowed |= {"bind", "abort"}
+        if env == "ultra" and request.get("tag", "").startswith("mock-"):
+            allowed.add("mock-smoke")
     if (env not in ENVIRONMENTS or component not in INFRA | SERVICES or action not in allowed
             or (component == "migrate" and action == "rollback")):
         raise ValueError("unsupported target or action")
@@ -37,8 +46,13 @@ def validate(request):
     candidate.match(candidate.HASH, request["sha256"])
     if component in SERVICES:
         candidate.match(candidate.TAG, request["tag"])
+        if request["tag"].startswith("mock-") and env != "ultra":
+            raise ValueError("mock candidates are restricted to ultra")
     if not isinstance(request.get("options"), dict):
         raise ValueError("options must be an object")
+    if action == "mock-smoke" and (request["options"].get("bootstrap") is not True
+            or not request["options"].get("previous_tag", "").startswith("mock-")):
+        raise ValueError("mock-smoke requires an isolated bootstrap and previous mock version")
 
 
 def check_pause(request, status):
@@ -75,7 +89,11 @@ def transaction(root, request, status, *, initializing=False):
         identity = {k: request[k] for k in ("environment", "component", "release_id", "tag", "sha256")}
         if active.exists() and json.loads(active.read_bytes()) != identity:
             raise RuntimeError("resume the unfinished release first")
-        if initializing:
+        if request["action"] == "mock-smoke":
+            if not initializing:
+                raise RuntimeError("mock-smoke requires bootstrap")
+            smoke.authorize(directory, request, time.time())
+        elif initializing:
             # An offline scaler is never positive evidence of a new pool.
             ticket = directory / "initializing.json"
             if (request["component"] == "runner" or (directory / "initialized").exists()
@@ -118,7 +136,7 @@ def bind(client, request):
     return dict(before=before, after=after)
 
 
-def runner(request, work, path, client):
+def runner(request, work, path, client, manifest):
     action = request["action"]
     if action == "bind":
         return bind(client, request)
@@ -126,7 +144,9 @@ def runner(request, work, path, client):
         return dict(status=client.scaler("status"), hosts=client.discover())
     options = request["options"]
     old_tag, old_hash = options["previous_tag"], options["previous_sha256"]
-    previous, _ = candidate.download(old_tag, old_hash, work / "previous")
+    previous, old = candidate.download(old_tag, old_hash, work / "previous", environment=client.env)
+    if action == "mock-smoke":
+        return smoke.rehearse(client, work, request, old, manifest)
     command = [sys.executable, "-B", str(candidate.APPS / "deploy/release/rollout.py"),
                "--env", client.env, "--project", client.project, "--region", client.region,
                "--release-id", client.release_id, "--state", str(work / "rollout.json"),
@@ -149,15 +169,17 @@ def perform(request, work, client):
         if "resume" in request["options"]:
             raise ValueError("only a local failure receipt may authorize Stack recovery")
         failure = work / (request["request_id"] + ".failure.json")
-        if component == "all" and request["action"] == "apply" and failure.exists():
+        if (component == "all" or request["environment"] == "ultra") and request["action"] == "apply" and failure.exists():
             request = dict(request, options=dict(request["options"], resume=json.loads(failure.read_bytes())))
         return infra.run(request, {}, {})
-    path, manifest = candidate.download(request["tag"], request["sha256"], work / "candidate" / request["tag"])
+    path, manifest = candidate.download(request["tag"], request["sha256"], work / "candidate" / request["tag"],
+                                        environment=request["environment"])
     candidate.validate(manifest)
     if component == "runner":
-        return runner(request, work, path, client)
+        return runner(request, work, path, client, manifest)
     from jobs.components import run
-    stacks = infra.outputs(request["environment"])
+    stacks = (infra.outputs("ultra", REQUIRED_STACKS[component]) if request["environment"] == "ultra"
+              else infra.outputs(request["environment"]))
     if any(s["region"] != client.region or s["project"] != client.project for s in stacks.values()):
         raise RuntimeError("Stack outputs belong to a different project or region")
     return run(request, manifest, stacks)
@@ -175,6 +197,15 @@ def main():
         raise ValueError("deployment identity does not match environment")
     project = candidate.match("[a-z0-9-]+", os.environ["CP_GCP_PROJECT"])
     region = candidate.match("[a-z0-9-]+", os.environ["CP_REGION"])
+    if env == "ultra":
+        role = "infra" if request["component"] in INFRA else "release"
+        if os.environ[f"CP_{role.upper()}_IDENTITY"] != f"ultra-{role}@{candidate.ULTRA_PROJECT}.iam.gserviceaccount.com":
+            raise ValueError("unexpected ultra deployment account")
+        if role == "release":
+            mock = request["tag"].startswith("mock-")
+            bucket = candidate.match("ultra-[a-z0-9-]+", os.environ["CP_RELEASE_BUCKET"])
+            if mock != bucket.startswith("ultra-mock-"):
+                raise ValueError("wrong ultra channel for this agent")
     client = Clients(env, project, region, request["release_id"])
     def status():
         value = client.scaler("status")

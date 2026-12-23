@@ -1,6 +1,7 @@
 """Read immutable candidate bytes. Changing whitespace changes the pool pointer."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,6 +17,10 @@ CONFIG = {
 IMAGE = r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}"
 TAG = r"[a-z0-9][a-z0-9.-]{0,127}"
 HASH = r"[a-f0-9]{64}"
+ULTRA_PROJECT = "boxlite-dev-project"
+MOCK_BUCKET = r"ultra-mock-[a-z0-9][a-z0-9-]*"
+MOCK_REGISTRY = r"[a-z0-9-]+-docker\.pkg\.dev/boxlite-dev-project/ultra-mock-[a-z0-9-]+"
+MOCK_DISK = "projects/boxlite-dev-project/global/images/ultra-mock-"
 
 
 def match(pattern, text):
@@ -63,15 +68,53 @@ def parse(raw, tag, sha256):
     return data
 
 
-def download(tag, expected, directory):
+def check_channel(manifest, environment, bucket):
+    """Reject mismatches between the trusted release scope and any test artifact."""
+    mock = manifest["tag"].startswith("mock-")
+    runner = manifest["runner_next"]
+    if mock:
+        if environment != "ultra" or manifest.get("mock_environment") != "ultra":
+            raise ValueError("mock artifacts require ultra")
+        match(MOCK_BUCKET, bucket)
+        match(rf"gs://{re.escape(bucket)}/releases/{re.escape(manifest['tag'])}/runner-next\.tar\.gz",
+              runner["package_uri"])
+        for key in ("system_image", "data_image"):
+            match(re.escape(MOCK_DISK) + r"[a-z0-9-]+", runner[key]["path"])
+        for component in ("api", "autoscaler"):
+            match(MOCK_REGISTRY + f"/{component}@sha256:" + HASH, manifest["images"][component])
+    elif ("mock_environment" in manifest or (environment == "ultra" and bucket.startswith("ultra-mock-"))
+          or runner["package_uri"].startswith("gs://ultra-mock-")
+          or "/releases/mock-" in runner["package_uri"]
+          or any("/global/images/ultra-mock-" in runner[k]["path"] for k in ("system_image", "data_image"))
+          or any("/ultra-mock-" in v for v in manifest.get("images", {}).values())):
+        raise ValueError("test artifacts cannot enter a regular release")
+    if environment == "ultra" and not runner["package_uri"].startswith(
+            "gs://" + match("ultra-[a-z0-9-]+", bucket) + "/releases/"):
+        raise ValueError("ultra requires its own artifact bucket")
+    if environment == "ultra" and not mock:
+        for kind in ("system_image", "data_image"):
+            match("projects/boxlite-dev-project/global/images/ultra-[a-z0-9-]+", runner[kind]["path"])
+    return mock
+
+
+def download(tag, expected, directory, *, environment=None):
     folder = Path(directory)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "release-candidate.json"
-    if not path.exists():
+    mock = match(TAG, tag).startswith("mock-")
+    bucket = os.environ.get("CP_RELEASE_BUCKET", "")
+    if mock and environment != "ultra":
+        raise ValueError("mock tag outside ultra")
+    if not path.exists() and mock:
+        uri = f"gs://{match(MOCK_BUCKET, bucket)}/releases/{tag}/{path.name}"
+        subprocess.run(["gcloud", "storage", "cp", uri, path], check=True, timeout=120)
+    elif not path.exists():
         subprocess.run(["gh", "release", "download", match(TAG, tag), "--repo",
                         "boxlite-ai/boxlite", "--pattern", path.name, "--dir", folder],
                        check=True, timeout=120)
-    return path, parse(path.read_bytes(), tag, expected)
+    manifest = parse(path.read_bytes(), tag, expected)
+    check_channel(manifest, environment, bucket)
+    return path, manifest
 
 
 def snapshots():

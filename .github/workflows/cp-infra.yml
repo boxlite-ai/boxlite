@@ -2,7 +2,7 @@ name: Manage next-pool infrastructure
 on:
   workflow_dispatch:
     inputs:
-      environment: {type: choice, required: true, options: [dev, stage, prod]}
+      environment: {type: choice, required: true, options: [dev, stage, prod, ultra]}
       component:
         type: choice
         required: true
@@ -17,14 +17,14 @@ permissions:
   id-token: write
 
 concurrency:
-  group: ${{ inputs.action == 'preview' && format('cp-preview-{0}', github.run_id) || format('cp-core-{0}', inputs.environment) }}
+  group: ${{ inputs.action == 'preview' && format('cp-preview-{0}', github.run_id) || inputs.environment == 'ultra' && 'ultra' || format('cp-core-{0}', inputs.environment) }}
   cancel-in-progress: false
 
 jobs:
   infra:
     if: github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
     environment: ${{ inputs.environment }}
-    runs-on: [self-hosted, linux, x64, cp-infra, 'cp-${{ inputs.environment }}']
+    runs-on: [self-hosted, linux, x64, cp-infra, "${{ inputs.environment == 'ultra' && 'ultra' || format('cp-{0}', inputs.environment) }}"]
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
@@ -33,6 +33,14 @@ jobs:
           persist-credentials: false
       - name: Compile matching management client
         run: make cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--release --bin cp-scaler'
+      - name: Verify shared project and deployment identity
+        if: inputs.environment == 'ultra'
+        env:
+          PROJECT: ${{ vars.CP_GCP_PROJECT }}
+          IDENTITY: ${{ vars.CP_INFRA_IDENTITY }}
+        run: |
+          test "$PROJECT" = boxlite-dev-project
+          test "$IDENTITY" = ultra-infra@boxlite-dev-project.iam.gserviceaccount.com
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.CP_WIF }}
@@ -44,6 +52,7 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           RELEASE_ID: ${{ inputs.release_id }}
           OPTIONS: ${{ inputs.options }}
+          CP_INFRA_IDENTITY: ${{ vars.CP_INFRA_IDENTITY }}
           CP_ENVIRONMENT: ${{ inputs.environment }}
           CP_GCP_PROJECT: ${{ vars.CP_GCP_PROJECT }}
           CP_REGION: ${{ vars.CP_REGION }}
