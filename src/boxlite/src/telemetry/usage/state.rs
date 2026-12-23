@@ -103,7 +103,8 @@ impl State {
     }
 
     pub fn producer(root: &Path) -> io::Result<Self> {
-        let file = Self::prepare(root)?;
+        Self::prepare(root)?;
+        let file = open_private(&root.join("writers.lock"))?;
         file.try_lock_shared()?;
         Ok(Self {
             _lock: file,
@@ -112,7 +113,7 @@ impl State {
     }
 
     pub fn pause_writers(&self) -> io::Result<File> {
-        let file = Self::prepare(&self.root)?;
+        let file = open_private(&self.root.join("writers.lock"))?;
         file.lock()?;
         Ok(file)
     }

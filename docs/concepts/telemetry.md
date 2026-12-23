@@ -289,8 +289,10 @@ pair's activity from these counts.
 Each enabled client checks its reporting settings and writes a bounded
 record to a local Unix socket. One detached collector serves concurrent
 clients with the same user state, destination and interval. The socket
-lives inside the private user directory. The BoxLite home path is used
-locally to recheck settings and never enters the HTTP request.
+lives inside the private user directory. Clients lock the open directory
+briefly to elect one process to bind the socket. A separate `writers.lock`
+lets a preference change pause local writes independently of startup.
+The BoxLite home path stays local and lets the collector recheck settings.
 
 The collector drains complete records even after clients exit. It uses
 the caller's UTC timestamp, updates mmap counters, appends JSONL and

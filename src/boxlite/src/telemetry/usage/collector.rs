@@ -67,13 +67,12 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 }
 
 fn open(root: &Path, home: &Path, path: &Path) -> io::Result<UnixStream> {
-    State::prepare(root)?;
+    let guard = State::prepare(root)?;
     if let Ok(stream) = connect(path) {
         return Ok(stream);
     }
     // A burst needs one bind. The other processes share the read lock,
     // which is released before launching the helper or starting any I/O.
-    let guard = state::open_private(&root.join("collector.lock"))?;
     if guard.try_lock().is_err() {
         guard.lock_shared()?;
         return connect(path);
