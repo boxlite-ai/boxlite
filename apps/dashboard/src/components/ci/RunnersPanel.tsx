@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 import { useEffect, useState } from 'react'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -30,7 +31,7 @@ export function RunnersPanel() {
   const { selectedOrganization } = useSelectedOrganization()
   const organization = selectedOrganization!.id
   const [page, setPage] = useState(1)
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter(128)
   const name = filter.trim()
   const runners = useQuery({
     queryKey: ['ci-runners', organization, name, page],

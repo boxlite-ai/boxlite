@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { BoxliteError } from '@/api/errors'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -85,7 +86,7 @@ async function renderPanel(entry = '/dashboard/images/registries') {
   document.body.appendChild(host)
   root = createRoot(host)
   await act(async () =>
-    root?.render(React.createElement(MemoryRouter, { initialEntries: [entry] }, React.createElement(RegistriesPanel))),
+    root?.render(React.createElement(MemoryRouter, { initialEntries: [entry] }, withQueryState(<RegistriesPanel />))),
   )
 }
 

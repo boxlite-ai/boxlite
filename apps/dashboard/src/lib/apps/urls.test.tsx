@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { ApiClient } from '@/api/apiClient'
 import AppDetailsPage from '@/components/apps/AppDetails'
 import { LiveCard } from '@/components/apps/OverviewHero'
@@ -104,7 +105,7 @@ describe('cloud App URL availability', () => {
           <MemoryRouter initialEntries={[path]}>
             {children ?? (
               <Routes>
-                <Route path="/dashboard/apps" element={<AppsPage />} />
+                <Route path="/dashboard/apps" element={withQueryState(<AppsPage />)} />
                 <Route path="/dashboard/apps/:appId" element={<AppDetailsPage />} />
               </Routes>
             )}

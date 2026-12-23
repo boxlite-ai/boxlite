@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
 import { act } from 'react'
 import { createRoot, Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -102,11 +103,13 @@ describe('CI page', () => {
       root!.render(
         <QueryClientProvider client={cache}>
           <MemoryRouter initialEntries={[path]}>
-            <Routes>
-              <Route path="/dashboard/ci" element={<CiPage tab="runners" />} />
-              <Route path="/dashboard/ci/connects" element={<CiPage tab="connects" />} />
-            </Routes>
-            <Location />
+            <NuqsTestingAdapter hasMemory>
+              <Routes>
+                <Route path="/dashboard/ci" element={<CiPage tab="runners" />} />
+                <Route path="/dashboard/ci/connects" element={<CiPage tab="connects" />} />
+              </Routes>
+              <Location />
+            </NuqsTestingAdapter>
           </MemoryRouter>
         </QueryClientProvider>,
       ),

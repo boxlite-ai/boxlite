@@ -3,6 +3,7 @@
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { VolumeResourceIcon } from '@/components/ResourceStateIcon'
 
 import {
@@ -123,7 +124,7 @@ const Volumes: React.FC = () => {
   const canCreateBox = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const canDelete = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_VOLUMES)
 
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter()
   const [createOpen, setCreateOpen] = useState(false)
   const [newName, setNewName] = useState('')
   const [newStorageBackend, setNewStorageBackend] = useState<CreateVolumeStorageBackendEnum>(

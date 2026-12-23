@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { useState } from 'react'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { Checkpoint, CheckpointStatus } from '@/api/checkpoint-types'
@@ -56,7 +57,7 @@ function CheckpointPage() {
     checkpoints.data?.map((checkpoint) => checkpoint.source_box_id) ?? [],
   )
   const remove = useDeleteCheckpointMutation()
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter()
   const [createOpen, setCreateOpen] = useState(false)
   const [pendingBox, setPendingBox] = useState<Checkpoint | null>(null)
   const [pendingDelete, setPendingDelete] = useState<Checkpoint | null>(null)

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { CreateApiKeyDialog } from '@/components/CreateApiKeyDialog'
 import {
   ResourceFilter,
@@ -31,7 +32,7 @@ const Keys: React.FC = () => {
   const { user } = useAuth()
   const { apiUrl } = useConfig()
   const [loadingKeys, setLoadingKeys] = useState<Record<string, boolean>>({})
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter()
 
   const {
     selectedOrganization,

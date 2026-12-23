@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -97,7 +98,7 @@ describe('Checkpoint inventory', () => {
       root.render(
         <QueryClientProvider client={client}>
           <MemoryRouter>
-            <TooltipProvider>{content}</TooltipProvider>
+            <TooltipProvider>{withQueryState(content)}</TooltipProvider>
           </MemoryRouter>
         </QueryClientProvider>,
       ),

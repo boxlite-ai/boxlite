@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { Button } from '@/components/ui/button'
 import { StatCard } from '@/components/ascii'
 import { AppCards } from '@/components/apps/AppCards'
@@ -47,7 +48,7 @@ const Apps: React.FC = () => {
   const { data: apps = [], isLoading, error, refetch } = appsQuery
   const mutation = useAppMutation()
   const restore = useRestoreApp()
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter()
   const [createOpen, setCreateOpen] = useState(false)
   const cannotCreate = !canWrite
     ? 'You need App write permission to create Apps.'

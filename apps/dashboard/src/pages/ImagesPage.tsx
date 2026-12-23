@@ -27,15 +27,16 @@ const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
   usePageTitle(title)
   const navigate = useNavigate()
   const { search } = useLocation()
+  const registryParams = new URLSearchParams(search)
+  registryParams.delete('q')
+  const registryLink = RoutePath.IMAGE_REGISTRIES + (registryParams.size ? '?' + registryParams : '')
   const [showImageHelp, setShowImageHelp] = useState(false)
 
   return (
     <Tabs
       className="page-container resource-inventory gap-0"
       value={tab}
-      onValueChange={(value) =>
-        navigate(value === 'registries' ? `${RoutePath.IMAGE_REGISTRIES}${search}` : RoutePath.IMAGES)
-      }
+      onValueChange={(value) => navigate(value === 'registries' ? registryLink : RoutePath.IMAGES)}
     >
       <header className="resource-page-header">
         <h1 className="resource-title">{title}</h1>
@@ -71,10 +72,7 @@ const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
           <ol className="list-inside list-decimal space-y-1">
             <li>
               For a private image, connect its registry in{' '}
-              <Link
-                to={`${RoutePath.IMAGE_REGISTRIES}${search}`}
-                className="text-foreground underline underline-offset-4"
-              >
+              <Link to={registryLink} className="text-foreground underline underline-offset-4">
                 Private registries
               </Link>
               . Public images need no credentials.

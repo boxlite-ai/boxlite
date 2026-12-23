@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import {
   ResourceFilterEmptyState,
   ResourceEmptyState,
@@ -173,7 +174,7 @@ function normalizePrefix(value: string): string {
  * nor test it, so the row shows what was given, not whether it still works.
  */
 export function RegistriesPanel() {
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter()
   const [searchParams, setSearchParams] = useSearchParams()
   const { selectedOrganization, organizationMembers, authenticatedUserHasPermission } = useSelectedOrganization()
   const { data: inventory, error: listError, isFetching, refetch } = useRegistriesQuery()
@@ -208,7 +209,9 @@ export function RegistriesPanel() {
     if (host && canWrite && REGISTRY_HOSTNAME.test(host)) {
       setForm({ ...EMPTY_FORM, registryHost: host })
       setFormOpen(true)
-      setSearchParams({}, { replace: true })
+      const remaining = new URLSearchParams(searchParams)
+      remaining.delete('connect')
+      setSearchParams(remaining, { replace: true })
     }
   }, [searchParams, canWrite, setSearchParams])
 

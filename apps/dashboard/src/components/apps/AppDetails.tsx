@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { LoadingStatus } from '@/components/LoadingStatus'
 import { Button } from '@/components/ui/button'
 import {
@@ -107,7 +108,8 @@ function AppDetails() {
   const tab: AppTab = isTab(tabParam) ? tabParam : 'overview'
   const section = sectionParam === 'database' ? 'connection' : sectionParam
 
-  const { data: app, isLoading, isError, error, refetch, isFetching } = useAppQuery(appId)
+  const { data: app, isLoading, isError, error, refetch, isFetching, isPlaceholderData } = useAppQuery(appId)
+  usePageTitle(!isPlaceholderData && app?.name ? app.name : 'Applet')
   useRefreshOnDeployDone(app)
   const mutation = useAppMutation()
   const restoreApp = useRestoreApp()

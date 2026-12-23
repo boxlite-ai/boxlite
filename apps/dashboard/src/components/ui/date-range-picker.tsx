@@ -75,6 +75,12 @@ export interface DateRangePickerRef {
   getCurrentRange: () => DateRange
 }
 
+function atTime(date: Date, time: string) {
+  if (!time) return undefined
+  const [hours, minutes, seconds = 0] = time.split(':').map(Number)
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), hours, minutes, seconds)
+}
+
 export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerProps>(
   (
     {
@@ -92,8 +98,12 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
   ) => {
     const [isOpen, setIsOpen] = useState(false)
     const [selectedQuickRange, setSelectedQuickRange] = useState<string | null>(defaultSelectedQuickRange ?? null)
-    const [fromTime, setFromTime] = useState<string>('00:00:00')
-    const [toTime, setToTime] = useState<string>('23:59:59')
+    const [fromTime, setFromTime] = useState(() =>
+      !defaultSelectedQuickRange && value?.from ? format(value.from, 'HH:mm:ss') : '00:00:00',
+    )
+    const [toTime, setToTime] = useState(() =>
+      !defaultSelectedQuickRange && value?.to ? format(value.to, 'HH:mm:ss') : '23:59:59',
+    )
 
     // Internal state to track the current selection for preview
     const [internalRange, setInternalRange] = useState<DateRange>(value || { from: undefined, to: undefined })
@@ -139,16 +149,10 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
       }
     }
 
-    const handleTimeChange = (time: string, isFrom: boolean) => {
-      if (isFrom) {
-        setFromTime(time)
-      } else {
-        setToTime(time)
-      }
-
-      // Removed immediate application - only apply when button is clicked
-      // Time changes are now stored in state but not sent to parent until Apply is clicked
-    }
+    const today = new Date()
+    const from = atTime(internalRange.from ?? today, fromTime)
+    const to = atTime(internalRange.to ?? today, toTime)
+    const validRange = !!from && !!to && from <= to
 
     const formatRange = (range: DateRange) => {
       // If a quick range is selected, show its label
@@ -198,13 +202,16 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
             </div>
           </Button>
         </PopoverTrigger>
-        <PopoverContent className="w-auto p-0" align={contentAlign}>
-          <div className="flex">
+        <PopoverContent
+          className="w-auto max-w-[calc(100vw-1rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-0"
+          align={contentAlign}
+        >
+          <div className="flex flex-col sm:flex-row">
             {/* Quick ranges panel */}
             {quickRangesEnabled && (
-              <div className="w-64 p-4 border-r">
+              <div className="w-full border-b p-3 sm:w-64 sm:border-b-0 sm:border-r sm:p-4">
                 <div className="text-body font-medium mb-3 text-center">Quick ranges</div>
-                <div className="space-y-1 max-h-[400px] overflow-y-auto overflow-x-hidden [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-muted-foreground/20 [&::-webkit-scrollbar-thumb]:rounded-full">
+                <div className="space-y-1 max-h-32 sm:max-h-[400px] overflow-y-auto overflow-x-hidden [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-muted-foreground/20 [&::-webkit-scrollbar-thumb]:rounded-full">
                   <button
                     className={cn(
                       'w-full text-left px-3 py-2 text-body rounded-md transition-colors',
@@ -257,8 +264,9 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
                       <label className="w-8 text-body font-medium text-foreground text-left">From</label>
                       <Input
                         type="time"
+                        aria-label="From"
                         value={fromTime}
-                        onChange={(e) => handleTimeChange(e.target.value, true)}
+                        onChange={(e) => setFromTime(e.target.value)}
                         step="1"
                         className="w-2/3"
                       />
@@ -267,8 +275,9 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
                       <label className="w-8 text-body font-medium text-foreground text-left">To</label>
                       <Input
                         type="time"
+                        aria-label="To"
                         value={toTime}
-                        onChange={(e) => handleTimeChange(e.target.value, false)}
+                        onChange={(e) => setToTime(e.target.value)}
                         step="1"
                         className="w-2/3"
                       />
@@ -277,22 +286,19 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
                 </div>
               )}
 
-              {/* Action buttons */}
+              {!validRange && (
+                <p className="mt-2 text-meta text-destructive-foreground" role="status">
+                  {!fromTime || !toTime ? 'Enter both times.' : 'End must be at or after start.'}
+                </p>
+              )}
               <div className="flex justify-center mt-4">
                 <Button
                   variant="default"
                   size="sm"
                   className="w-auto px-4"
+                  disabled={!validRange}
                   onClick={() => {
-                    const applyTimeToDate = (date: Date, timeStr: string) => {
-                      const [hours, minutes, seconds] = timeStr.split(':').map((str) => parseInt(str, 10))
-                      return new Date(date.getFullYear(), date.getMonth(), date.getDate(), hours, minutes, seconds || 0)
-                    }
-                    const finalRange: DateRange = {
-                      from: applyTimeToDate(internalRange.from || new Date(), fromTime),
-                      to: applyTimeToDate(internalRange.to || new Date(), toTime),
-                    }
-                    onChange?.(finalRange)
+                    onChange?.({ from, to })
                     setIsOpen(false)
                   }}
                 >

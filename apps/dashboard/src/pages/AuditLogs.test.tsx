@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -32,11 +33,13 @@ describe('AuditLogsView', () => {
 
   let client: QueryClient
 
-  async function render(target?: { type: string; id: string }, refreshSignal?: number) {
+  async function render(target?: { type: string; id: string }, refreshSignal?: number, searchParams = '') {
     await act(async () =>
       root.render(
         <QueryClientProvider client={client}>
-          <AuditLogsView target={target} refreshSignal={refreshSignal} />
+          <NuqsTestingAdapter hasMemory searchParams={searchParams}>
+            <AuditLogsView target={target} refreshSignal={refreshSignal} />
+          </NuqsTestingAdapter>
         </QueryClientProvider>,
       ),
     )
@@ -59,6 +62,49 @@ describe('AuditLogsView', () => {
   afterEach(() => {
     act(() => root.unmount())
     host.remove()
+  })
+
+  it('restores the exact audit interval and resource in the first request, ignoring URL cursors', async () => {
+    const from = '2026-12-01T13:00:00.000Z'
+    const to = '2026-12-03T14:30:00.000Z'
+    await render(
+      undefined,
+      undefined,
+      '?targetType=box&action=stop&targetId=abc&cursor=ignored&from=' + from + '&to=' + to,
+    )
+    expect(state.getOrganizationAuditLogs.mock.calls[0]).toEqual([
+      'org-1',
+      1,
+      25,
+      new Date(from),
+      new Date(to),
+      undefined,
+      true,
+      'box',
+      'abc',
+      'stop',
+    ])
+  })
+
+  it.each([
+    'targetType=volume&targetId=a%0Ab',
+    'targetType=volume&targetId=a%0Db',
+    'targetType=volume&action=start&from=bad&to=2026-12-01T00:00:00.000Z',
+    'targetType=volume&action=constructor&from=2026-12-03T00:00:00.000Z&to=2026-12-01T00:00:00.000Z',
+  ])('keeps the valid resource and drops malformed filters in %s', async (params) => {
+    await render(undefined, undefined, params)
+    expect(state.getOrganizationAuditLogs.mock.calls[0]).toEqual([
+      'org-1',
+      1,
+      25,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      'volume',
+      undefined,
+      undefined,
+    ])
   })
 
   it('asks for permission instead of reading logs without read:audit_logs', async () => {
