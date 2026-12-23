@@ -761,7 +761,7 @@ jobs:
     uses: ./.github/workflows/mdeploy-all.yml
     with:
       stage: dev
-      allow_e2e_override: ${{ needs.resolve.outputs.mode == 'release' }}
+      allow_e2e_override: true
       use_production_runner: ${{ needs.resolve.outputs.mode == 'api' }}
       ref: ${{ inputs.tag }}
       release_sha: ${{ needs.resolve.outputs.sha }}
@@ -779,7 +779,9 @@ jobs:
     name: Request review of failed dev E2E
     needs: [resolve, dev]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.resolve.outputs.mode == 'release' || (needs.resolve.outputs.mode == 'api' &&
+      needs.dev.outputs.runner_version != '' && needs.dev.outputs.deployment_attempt == needs.dev.outputs.e2e_attempt)) &&
       needs.dev.result == 'success' && needs.dev.outputs.e2e_result == 'failure' &&
       needs.dev.outputs.failure_evidence_id != '' && needs.dev.outputs.e2e_attempt == github.run_attempt }}
     runs-on: boxlite
@@ -809,6 +811,7 @@ jobs:
       - name: Notify release reviewers of failed tests
         continue-on-error: true
         env:
+          RUNNER_VERSION: ${{ needs.dev.outputs.runner_version }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: node apps/infra/scripts/release-pipeline.mjs override-request
 
@@ -878,10 +881,6 @@ jobs:
           if [[ -n "$E2E_ATTEMPT" && "$E2E_RESULT" == success && "$ACCEPTED_ATTEMPT" == "$E2E_ATTEMPT" ]]; then
             exit 0
           fi
-          if [[ "$MODE" == api ]]; then
-            echo '::error::publish-api requires a passing dev cloud E2E receipt'
-            exit 1
-          fi
           if [[ -n "$E2E_ATTEMPT" && "$E2E_RESULT" == failure && "$REQUEST_RESULT" == success &&
                 "$REVIEW_RESULT" == success && "$WAIVER_ATTEMPT" == "$E2E_ATTEMPT" ]]; then
             exit 0
@@ -892,6 +891,9 @@ jobs:
             problem="Dev E2E failed on attempt $E2E_ATTEMPT without a valid waiver (request $REQUEST_RESULT, review $REVIEW_RESULT)."
           fi
           recovery="Confirm dev still serves this candidate. Re-run E2E suite (dev) in this run. If it fails again, review release-e2e-override and enter a reason before approving."
+          if [[ "$MODE" == api ]]; then
+            recovery="Re-run the dev deployment together with cloud E2E. Review any new failure in release-e2e-override."
+          fi
           echo "::error title=Dev acceptance blocked::$problem $recovery"
           printf '### Dev acceptance blocked\n\n%s\n\n%s\n' "$problem" "$recovery" >> "$GITHUB_STEP_SUMMARY"
           exit 1
@@ -1298,12 +1300,12 @@ jobs:
     needs: [resolve, dev, e2e-override, verify]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.verify.result == 'success' && needs.dev.result == 'success' &&
-      ((needs.resolve.outputs.mode == 'release' && (needs.dev.outputs.accepted_attempt != '' ||
-      (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != ''))) ||
-      (needs.resolve.outputs.mode == 'api' && needs.dev.outputs.runner_version != '' &&
-      needs.dev.outputs.e2e_result == 'success' && needs.dev.outputs.accepted_attempt != '' &&
-      needs.dev.outputs.deployment_attempt == needs.dev.outputs.e2e_attempt &&
-      needs.dev.outputs.e2e_attempt == needs.dev.outputs.accepted_attempt)) }}
+      (needs.resolve.outputs.mode == 'release' || (needs.resolve.outputs.mode == 'api' &&
+      needs.dev.outputs.runner_version != '' && needs.dev.outputs.deployment_attempt == needs.dev.outputs.e2e_attempt)) &&
+      ((needs.dev.outputs.e2e_result == 'success' && needs.dev.outputs.accepted_attempt != '' &&
+      needs.dev.outputs.e2e_attempt == needs.dev.outputs.accepted_attempt) ||
+      (needs.dev.outputs.e2e_result == 'failure' && needs.e2e-override.result == 'success' &&
+      needs.e2e-override.outputs.attempt != '' && needs.dev.outputs.e2e_attempt == needs.e2e-override.outputs.attempt)) }}
     permissions: *rollout-permissions
     uses: ./.github/workflows/mdeploy-all.yml
     with:

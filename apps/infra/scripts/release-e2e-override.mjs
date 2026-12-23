@@ -95,7 +95,9 @@ export function approveFailedTests(evidence, history, env, binding) {
   assert.equal(pins.sha, SHA)
   assert.deepEqual(evidence.images, pins.images)
   assert.deepEqual(evidence.runner, pins.runner)
-  for (const name of Object.values(linuxClients(TAG)).flat()) assert.match(evidence.clients[name], /^sha256:[a-f0-9]{64}$/)
+  const clientTag = pins.runner.tag ?? TAG
+  for (const name of Object.values(linuxClients(clientTag)).flat()) assert.match(evidence.clients[name], /^sha256:[a-f0-9]{64}$/)
+  if (pins.runner.tag) assert.deepEqual(evidence.clients, pins.runner.clients, 'Tested clients differ from the selected Runner release')
 
   const { reviews, reviewers } = history
   const previous = new Set(binding.reviewIds)

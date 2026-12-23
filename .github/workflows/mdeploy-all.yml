@@ -431,17 +431,18 @@ jobs:
           USE_PRODUCTION_RUNNER: ${{ inputs.use_production_runner }}
           RUNNER_VERSION: ${{ inputs.runner_version }}
           COMPONENTS: ${{ inputs.components }}
-          OVERRIDE: ${{ inputs.allow_e2e_override || inputs.e2e_waived }}
+          ALLOW_E2E_OVERRIDE: ${{ inputs.allow_e2e_override }}
+          E2E_WAIVED: ${{ inputs.e2e_waived }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/mbuild-release.yml@refs/heads/main" &&
              "$GITHUB_REF" == refs/heads/main && -n "$VERSION" && "$RELEASE_SHA" == "$RESOLVED" ]] ||
             { echo '::error::Release caller or published commit mismatch'; exit 1; }
           if [[ "${USE_PRODUCTION_RUNNER:-}" == true ]]; then
-            [[ "$STAGE/$COMPONENTS" == dev/api+runner && -z "${RUNNER_VERSION:-}" && "$OVERRIDE" == false ]] ||
+            [[ "$STAGE/$COMPONENTS" == dev/api+runner && -z "${RUNNER_VERSION:-}" && "$E2E_WAIVED" == false ]] ||
               { echo '::error::Select the live production Runner only for dev acceptance'; exit 1; }
           elif [[ -n "${RUNNER_VERSION:-}" ]]; then
-            [[ "$RUNNER_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$OVERRIDE" == false &&
+            [[ "$RUNNER_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$ALLOW_E2E_OVERRIDE" == false &&
                "$STAGE/$COMPONENTS" == prod/api ]] ||
               { echo '::error::Only the production API deployment can use the Runner accepted in dev'; exit 1; }
           fi
@@ -503,7 +504,7 @@ jobs:
           jq -e --arg decision "$decision" --argjson pins "$PINS" --argjson run "$GITHUB_RUN_ID" --argjson id "$CANDIDATE" --argjson attempt "$ACCEPTED_ATTEMPT" \
             --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" --arg runner "${RUNNER_VERSION:-}" \
             '($runner == ($pins.runner.tag // "")) and
-            ($runner == "" or (.status == "passed" and .images == $pins.images and .runner == $pins.runner and
+            ($runner == "" or (.images == $pins.images and .runner == $pins.runner and
               .clients == $pins.runner.clients and $pins.tag == $tag and $pins.sha == $sha)) and
             .status == $decision and (.status == "passed" or (
               all(.approval.review_id, .approval.reviewer, .approval.reason; type == "string" and length > 0) and

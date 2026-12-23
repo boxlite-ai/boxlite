@@ -15,6 +15,7 @@ import { waitForPolicyCompliance } from '../../mdeploy/src/upgrade-runners.ts'
 import { resolveRunnerBinary } from '../../mdeploy/stack/runner-binary.ts'
 import { renderPolicyScripts } from '../../mdeploy/stack/runner-upgrade.ts'
 import { productionRunnerTag } from '../release-environment.mjs'
+import { approveFailedTests, subject } from '../release-e2e-override.mjs'
 import { selectRelease } from '../release-selection.mjs'
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url))
@@ -59,7 +60,7 @@ test('the automatic Runner selection requires configured dev reviewers', t => {
   const input = {
     GITHUB_WORKFLOW_REF: env.GITHUB_REPOSITORY + '/.github/workflows/mbuild-release.yml@refs/heads/main',
     GITHUB_REF: 'refs/heads/main', VERSION: env.TAG, RELEASE_SHA: env.SHA, RESOLVED: env.SHA,
-    STAGE: 'dev', COMPONENTS: 'api+runner', USE_PRODUCTION_RUNNER: 'true', RUNNER_VERSION: '', OVERRIDE: 'false',
+    STAGE: 'dev', COMPONENTS: 'api+runner', USE_PRODUCTION_RUNNER: 'true', RUNNER_VERSION: '', E2E_WAIVED: 'false',
   }
   tool('gh', `[[ "$*" == "api repos/$GITHUB_REPOSITORY/environments/dev" ]]
     echo "$REVIEWERS"`)
@@ -171,15 +172,15 @@ test('publish-api requires a tag and its only producers are service images', () 
     if (id === 'publish') assert.ok(!enabled.includes('dev'))
   }
   const failed = run('publish-api', '', 'failure')
-  assert.ok(!failed.enabled.includes('prod') && !failed.enabled.includes('request-e2e-override'))
+  assert.deepEqual(failed.enabled, ['resolve', 'publish', 'dev', 'request-e2e-override', 'e2e-override', 'verify'])
   const full = run('publish')
   for (const id of ['publish', 'build-runner-binary', 'publish-runner', 'dev', 'prod', 'attach', 'npm', 'pypi', 'finalize'])
     assert.ok(full.enabled.includes(id), 'full release skipped ' + id)
   for (const id of ['build-wheels', 'build-runtime', 'build-c', 'build-node', 'publish-runner'])
     assert.ok(!run('publish', id).enabled.includes('dev'), 'missing producer ' + id)
-  for (const [context, scope, override, tag] of [[api, 'api', 'false', 'v1.2.3'], [full, 'api+runner', 'true', '']]) {
+  for (const [context, scope, tag] of [[api, 'api', 'v1.2.3'], [full, 'api+runner', '']]) {
     assert.equal(evaluate(build.jobs.prod.with.components, context).coerceString(), scope)
-    assert.equal(evaluate(build.jobs.dev.with.allow_e2e_override, context).coerceString(), override)
+    assert.equal(build.jobs.dev.with.allow_e2e_override, true)
     assert.equal(evaluate(build.jobs.dev.with.use_production_runner, context).coerceString(), String(!!tag))
     assert.equal(build.jobs.dev.with.runner_version, undefined)
     assert.equal(evaluate(build.jobs.prod.with.runner_version, context).coerceString(), tag)
@@ -203,6 +204,45 @@ test('publish-api binds deployment, cloud E2E and acceptance while allowing a la
   assert.deepEqual(decide('1', '2', '2', 'release'), { verified: true, prod: 'true' })
   for (const artifacts of [['1', '2', '2'], ['', '2', '2'], ['2', '1', '2'], ['2', '2', '1']])
     assert.deepEqual(decide(...artifacts), { verified: false, prod: 'false' }, JSON.stringify(artifacts))
+})
+
+test('API review binds the failed dev deployment and allows only a matching prod retry', t => {
+  const { shell } = fixture(t)
+  const { verify, prod } = build.jobs
+  const github = { ref: 'refs/heads/main', run_attempt: '2' }
+  const outputs = { runner_version: 'v0.17.3', deployment_attempt: '2', e2e_attempt: '2',
+    e2e_result: 'failure', failure_evidence_id: '42', accepted_attempt: '' }
+  const review = { result: 'success', outputs: { attempt: '2' } }
+  const needs = {
+    resolve: { outputs: { mode: 'api' } }, dev: { result: 'success', outputs }, verify: { result: 'success' },
+    'request-e2e-override': { result: 'success' }, 'e2e-override': review,
+  }
+  const value = expr => evaluate(expr, { github, needs }).coerceString()
+  const request = () => value(build.jobs['request-e2e-override'].if)
+  const check = () => {
+    const step = verify.steps[0]
+    const env = Object.fromEntries(Object.entries(step.env).map(([key, expr]) => [key, value(expr)]))
+    return [shell(step, env).status === 0, value(prod.if)]
+  }
+  assert.equal(request(), 'true')
+  assert.deepEqual(check(), [true, 'true'])
+  assert.equal(value(prod.with.e2e_waived), 'true')
+  assert.equal(value(prod.with.accepted_attempt), '2')
+  assert.equal(value(prod.with.components), 'api')
+  outputs.deployment_attempt = '1'
+  assert.equal(request(), 'false')
+  assert.deepEqual(check(), [false, 'false'])
+  outputs.deployment_attempt = '2'
+  github.run_attempt = '3'
+  assert.equal(request(), 'false')
+  assert.deepEqual(check(), [true, 'true'])
+  review.outputs.attempt = '1'
+  assert.deepEqual(check(), [false, 'false'])
+  review.outputs.attempt = '2'
+  for (const result of ['failure', 'cancelled', 'skipped']) {
+    review.result = result
+    assert.deepEqual(check(), [false, 'false'])
+  }
 })
 
 test('production lookup accepts only an authenticated HTTPS response for one stable production version', async () => {
@@ -299,7 +339,8 @@ test('release-only inputs reject manual or commit callers and never invoke eithe
   tool('gh', `echo '{"protection_rules":[{"type":"required_reviewers","reviewers":[{}]}]}'`)
   const base = {
     GITHUB_WORKFLOW_REF: env.GITHUB_REPOSITORY + '/.github/workflows/mbuild-release.yml@refs/heads/main',
-    GITHUB_REF: 'refs/heads/main', VERSION: env.TAG, RELEASE_SHA: env.SHA, RESOLVED: env.SHA, OVERRIDE: 'false',
+    GITHUB_REF: 'refs/heads/main', VERSION: env.TAG, RELEASE_SHA: env.SHA, RESOLVED: env.SHA,
+    ALLOW_E2E_OVERRIDE: 'false', E2E_WAIVED: 'false',
     STAGE: 'dev', COMPONENTS: 'api+runner',
   }
   const plan = deploy.jobs.plan.steps.find(step => step.id === 'plan')
@@ -307,17 +348,18 @@ test('release-only inputs reject manual or commit callers and never invoke eithe
     const input = { ...base, STAGE: stage, COMPONENTS: components,
       USE_PRODUCTION_RUNNER: String(stage === 'dev'), RUNNER_VERSION: stage === 'dev' ? '' : env.RUNNER_VERSION }
     ok(shell(guard, input))
+    ok(shell(guard, { ...input, ALLOW_E2E_OVERRIDE: String(stage === 'dev'), E2E_WAIVED: String(stage === 'prod') }))
     ok(shell(plan, { ...input, RUNNER_VERSION: env.RUNNER_VERSION, LINE: 'release', IMAGE_TAG: env.TAG + '-' + env.SHA }))
     assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'api=release-import\nrunner=skip\n')
   }
   for (const changes of [
     { VERSION: '' }, { RELEASE_SHA: env.RUNNER_SHA }, { RUNNER_VERSION: env.RUNNER_VERSION },
-    { STAGE: 'prod' }, { COMPONENTS: 'api' }, { OVERRIDE: 'true' },
+    { STAGE: 'prod' }, { COMPONENTS: 'api' }, { E2E_WAIVED: 'true' },
     { GITHUB_REF: 'refs/heads/test' }, { GITHUB_WORKFLOW_REF: base.GITHUB_WORKFLOW_REF.replace('mbuild-release', 'mdeploy-all') },
   ]) assert.notEqual(shell(guard, { ...base, USE_PRODUCTION_RUNNER: 'true', RUNNER_VERSION: '', ...changes }).status, 0, JSON.stringify(changes))
   for (const changes of [
     { RUNNER_VERSION: env.RUNNER_SHA }, { RUNNER_VERSION: 'v1.02.3' }, { RUNNER_VERSION: 'v0.17.3-beta' },
-    { COMPONENTS: 'api+runner' }, { STAGE: 'dev', COMPONENTS: 'api+runner' }, { OVERRIDE: 'true' },
+    { COMPONENTS: 'api+runner' }, { STAGE: 'dev', COMPONENTS: 'api+runner' }, { ALLOW_E2E_OVERRIDE: 'true' },
   ]) assert.notEqual(shell(guard, { ...base, STAGE: 'prod', COMPONENTS: 'api', ...changes }).status, 0, JSON.stringify(changes))
 })
 
@@ -439,6 +481,31 @@ test('published Runner selection binds old clients to a new API without rebuildi
   for (const change of [{ clients: {} }, { images: {} }, { runner: pins }, { tag: record.tag }, { status: 'waived' }]) {
     write('acceptance.json', { ...accepted, ...change })
     assert.notEqual(shell(guard, acceptedEnv).status, 0, JSON.stringify(change))
+  }
+
+  ok(shell(writer, { DECISION: 'failed', CANDIDATE: '77', DIGEST: fingerprint, RELEASE_TAG: env.TAG }))
+  const failed = read('acceptance.json')
+  const request = { ...env, ...acceptedEnv, E2E_ATTEMPT: '2', EVIDENCE_ID: '99' }
+  const history = { environment: 'E', reviewers: [{ type: 'User', reviewer: { node_id: 'U' } }],
+    reviews: [{ id: 'R', state: 'APPROVED', comment: 'known flaky assertion', user: { id: 'U', login: 'operator' } }] }
+  const binding = { subject: subject(request), environment: 'E', reviewIds: [] }
+  const approve = evidence => approveFailedTests(evidence, history, request, binding)
+  const waived = approve(failed)
+  assert.equal(waived.status, 'waived')
+  const changed = { ...failed.clients, [clients[0]]: digest('changed') }
+  assert.throws(() => approve({ ...failed, clients: changed }))
+  assert.throws(() => approve({ ...failed, runner: { ...failed.runner, tag: env.TAG } }))
+  const retry = { ...acceptedEnv, E2E_WAIVED: 'true', GITHUB_RUN_ATTEMPT: '3' }
+  for (const job of [deploy.jobs.resolve, deploy.jobs.plan]) {
+    const check = job.steps.find(step => step.name === guard.name)
+    write('acceptance.json', waived)
+    ok(shell(check, retry))
+    assert.notEqual(shell(check, acceptedEnv).status, 0)
+    for (const change of [{ clients: changed }, { images: {} }, { runner: pins }, { attempt: 1 },
+      { approval: {} }, { approval: { ...waived.approval, reason: '' } }, { status: 'passed' }]) {
+      write('acceptance.json', { ...waived, ...change })
+      assert.notEqual(shell(check, retry).status, 0, JSON.stringify(change))
+    }
   }
 })
 

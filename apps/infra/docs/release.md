@@ -128,7 +128,8 @@ Keep dev's own `BACKOFFICE_ADMIN_API_URL` pointed at its deployment callback.
    These comprise the CLI, C SDK, CPython 3.12 wheel and both Node tarballs. E2E verifies downloaded bytes against their recorded SHA-256 digests.
 4. Dev records both stable tags and their digests for E2E and production.
    Missing releases or clients stop deployment before the environment callback. The service images may already exist in GHCR.
-5. The dev deployment, passing cloud E2E and acceptance receipt must share one run attempt. A waiver cannot authorize promotion.
+5. The dev deployment, cloud E2E and acceptance receipt must share one run attempt.
+   A completed test failure requires a [reviewed waiver](#review-a-failed-dev-e2e) for the tested API and Runner pair.
    To repeat E2E, rerun the dev deployment and its dependent jobs together.
 6. A production-only retry can reuse a matching receipt.
    After each production approval, `mdeploy-all` uses prod's `BACKOFFICE_ADMIN_API_URL` to check the accepted `runner_version` again.
@@ -176,10 +177,10 @@ An unreadable pinned version or latest-only tool also sends one advisory and rea
 
 ### Review a failed dev E2E
 
-During a full release on `main`, all three dev test lanes must produce JUnit results. If a test fails, the release webhook sends **View failed E2E logs** and **Review E2E waiver** to Release Slack. A deployment failure, missing client, missing report, pytest setup error or cancellation stops the release.
+For `publish` and `publish-api` on `main`, all three dev test lanes must produce JUnit results. If an assertion fails, the release webhook sends **View failed E2E logs** and **Review E2E waiver** to Release Slack. A deployment failure, missing client, missing report, pytest setup error or cancellation stops the release.
 
 1. Inspect the failed attempt, then open **Review deployments → release-e2e-override** in the same run.
-2. Check the tag, commit, attempt, failure evidence and E2E logs in the run summary. Enter the reason in the review comment and approve. Publication resumes and production still requires its own Environment approval.
+2. Check the tag, commit, attempt, evidence and logs before approving with a reason. Production still requires separate approval. Only a full release resumes package publication.
 3. The release summary records **dev E2E 失败，已人工豁免 (dev E2E failed, manually waived)**. The acceptance receipt retains the candidate ID and digest, tag, SHA, attempt, failed artifact ID, GitHub review ID, reviewer and reason.
 
 Before the protected job becomes eligible, its prerequisite binds the run and attempt to the candidate and immutable evidence artifact. It records every existing waiver review ID. After approval the job verifies the same binding and requires exactly one new approved review by a user configured as a required reviewer, with a nonblank reason. Rejection, ambiguity or incomplete GitHub history blocks the release.
@@ -191,7 +192,11 @@ Verification blocks both **Attach verified release files** and production approv
 Before retrying E2E for a full release, confirm that shared dev still serves the candidate and will do so throughout the test.
 If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
 
-Re-run **E2E suite (dev)** in the same release run. The new test receipt carries its own attempt, and an eligible failure requires a fresh protected review for that evidence.
+For a full release, re-run **E2E suite (dev)** in the same release run. A new failure needs a fresh review.
+
+For `publish-api`, re-run the dev deployment and its dependent cloud tests together.
+A waiver for API `v0.17.4` with Runner `v0.17.3` requires the exact Linux client hashes from `v0.17.3`.
+A change to the production Runner or the tested artifacts still blocks rollout.
 
 The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
 
