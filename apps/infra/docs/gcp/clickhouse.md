@@ -91,15 +91,27 @@ ORDER BY Timestamp
 ```
 
 The reader skips existing bytes on first discovery at startup. It follows new daily
-files and saves offsets under `/var/lib/boxlite-runner-logs`. The 256 MiB queue bound
-counts serialized requests. Database overhead and offsets need extra disk space.
-A full queue pauses reading. Rotation can delete unread data and a restart can replay
-an entry. Stopping the service preserves state. Disable reconciliation before a
-manual rollback and stop readers before reverting central routing.
+files and saves offsets under `/var/lib/boxlite-runner-logs`.
+
+The 256 MiB queue bound counts serialized requests. Database overhead and
+offsets need extra disk space. A full queue pauses reading.
+
+Rotation can delete unread data and a restart can replay an entry.
+Stopping the service preserves state. Keep the state directory across
+upgrades.
+
+A receiver with no saved file offsets starts at the end of existing
+files, so it can skip logs written while it was stopped. Disable reconciliation
+before a manual rollback and stop readers before reverting central routing.
 
 Treat the queue and table as sensitive. The reader masks credential values and
-recognized diagnostic excerpts. A console line beginning with a tracing timestamp
-and severity may appear as a separate record and lose the surrounding excerpt's mask.
+recognized diagnostic excerpts. On guest readiness timeout, the runtime logs
+the console path and byte count and leaves guest output in the local console file.
+
+Upgrade the runtime on each Runner. Older runtimes can copy guest output into
+diagnostics, where a timestamp and severity can make the reader treat a guest
+line as a separate record. Updating the reader alone cannot prevent this.
+
 Inspect the local fallback count at `127.0.0.1:9464/metrics` and compare real
 multiline records with the original files before expanding a rollout.
 
@@ -154,7 +166,20 @@ The second case keeps the central Collector
 offline, waits for queue admission, kills the reader and moves the source files
 out of its globs. Only the persistent queue can supply the records after restart.
 
-Both cases start the reader before Runner and allow the initial scan to finish.
+Both Box cases start the reader before Runner and allow the initial scan to finish.
 Records written before that scan can be skipped by `start_at: end`. These tests
 use temporary local services and do not check cloud rollout ordering, tenant
 credentials or ClickStack permissions.
+
+Three more cases exercise the log pipeline without a VM.
+
+- With the central Collector offline, check the persisted queue for masked
+  authorization, cookie, URL and stderr records. Hide the files and verify
+  replay into ClickHouse without any of the synthetic secret values.
+- Run the disable policy with a test-only service controller that stops the
+  child reader. Check ordinary OTLP delivery while it is stopped and internal
+  delivery after restart. Saved offsets may allow catch-up after restart.
+- Give the real BoxLite exporter a loopback configuration API and OTLP sink.
+  Send ordinary, internal and ordinary requests with one test token. Check
+  both ordinary deliveries and verify that the internal marker appears only
+  in the internal table and never at the sink.

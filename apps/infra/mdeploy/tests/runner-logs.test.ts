@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
+import { createServer as createHttpServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
@@ -12,6 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { load } from 'js-yaml'
 import { clickHouseStartupScript } from '../stack/providers/gcp/clickhouse.ts'
 import { runnerLogConfig } from '../stack/runner-log-config.ts'
+import { runnerLogPolicy } from '../stack/runner-log-service.ts'
 
 const host = '127.0.0.1'
 const collector = new URL('../../../otel-collector/', import.meta.url)
@@ -83,7 +85,7 @@ function logTables() {
   return tables
 }
 
-async function startPipeline(t: TestContext, offline: boolean) {
+async function startPipeline(t: TestContext, offline: boolean, configApi = 'http://127.0.0.1:1/api') {
   const [db, otlp, health, grpc, metrics, api, stats] = await ports(7)
   const dir = mkdtempSync(join(tmpdir(), 'runner-logs-'))
   const launch = services(t, dir)
@@ -119,7 +121,7 @@ async function startPipeline(t: TestContext, offline: boolean) {
   const startCenter = () => launch('boxlite-otel-collector',
     ['--config', 'base.yaml', '--config', fileURLToPath(new URL('internal-logs.yaml', collector))],
     { CLICKHOUSE_ENDPOINT: database, CLICKHOUSE_USERNAME: 'default', CLICKHOUSE_PASSWORD: password,
-      BOXLITE_API_URL: 'http://127.0.0.1:1/api' }, 'http://' + host + ':' + health + '/health/status')
+      BOXLITE_API_URL: configApi }, 'http://' + host + ':' + health + '/health/status')
   if (!offline) await startCenter()
 
   const config = JSON.parse(runnerLogConfig())
@@ -283,3 +285,105 @@ async function run(t: TestContext, offline: boolean) {
 
 test('real Box startup and failed image pull route diagnostics only to the internal table', t => run(t, false))
 test('a killed reader recovers offline diagnostics without the source files', t => run(t, true))
+
+test('credentials are masked before queue persistence and stay masked after replay', async t => {
+  const { home, dir, reader, startCenter, startReader, sql } = await startPipeline(t, true)
+  const secret = randomUUID()
+  const timestamp = new Date().toISOString()
+  const runtime = join(home, 'logs', 'boxlite.log')
+  const logs = join(home, 'boxes', 'probe', 'logs')
+  mkdirSync(logs, { recursive: true })
+  const shim = join(logs, 'boxlite-shim.log')
+  writeFileSync(runtime, `${timestamp} INFO request Authorization: Bearer a-${secret}\n  b-${secret}\n` +
+    `${timestamp} WARN session Cookie: c-${secret}\n`)
+  writeFileSync(shim, `${timestamp} INFO pull https://d-${secret}@example.invalid/path\n` +
+    `${timestamp} ERROR failed stderr: e-${secret}\n`)
+  const expected = ['request Authorization: [REDACTED]', 'session Cookie: [REDACTED]',
+    'pull https://[REDACTED]@example.invalid/path', 'failed stderr: [REDACTED]']
+  const state = join(dir, 'state')
+  const persisted = () => Buffer.concat(readdirSync(state).map(file => readFileSync(join(state, file))))
+  await eventually('four masked queue records', async () => {
+    const data = persisted()
+    return expected.every(value => data.includes(value))
+  })
+  await stop(reader, 'SIGKILL')
+  assert.equal(persisted().includes(secret), false)
+  for (const file of [runtime, shim]) renameSync(file, file + '.hidden')
+  await startCenter()
+  await startReader()
+  await eventually('masked replay', async () => await sql('SELECT count() FROM ' + internal) === '4')
+  const rows = await sql('SELECT Body, LogAttributes, ResourceAttributes FROM ' + internal)
+  assert.equal(rows.includes(secret), false)
+  for (const value of expected) assert.ok(rows.includes(value), value)
+})
+
+async function sendLog(endpoint: string, body: string, headers: Record<string, string> = {}) {
+  const response = await fetch(endpoint + '/v1/logs', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{
+      timeUnixNano: String(BigInt(Date.now()) * 1000000n), body: { stringValue: body },
+    }] }] }] }), signal: AbortSignal.timeout(5000),
+  })
+  assert.equal(response.status, 200, await response.text())
+}
+
+test('disabling the reader stops file ingestion while ordinary OTLP continues', async t => {
+  const { reader, endpoint, sql, home, startReader } = await startPipeline(t, false)
+  const file = join(home, 'logs', 'boxlite.log')
+  const write = (label: string) => appendFileSync(file, new Date().toISOString() + ' INFO ' + label + '\n')
+  write('before-stop')
+  await eventually('active reader', async () => await sql('SELECT count() FROM ' + internal) === '1')
+  const exit = once(reader, 'exit', { signal: AbortSignal.timeout(5000) })
+  // Restrict the production policy to the test child, even on a live Runner host.
+  const result = spawnSync('/bin/bash', ['-c', `
+    systemctl() {
+      [[ "$*" == "disable --now boxlite-runner-logs" ]] && kill -TERM "$READER_PID"
+    }
+    ${runnerLogPolicy(false).enforce}`], { env: { PATH: '/nonexistent', READER_PID: String(reader.pid) } })
+  assert.equal(result.status, 100)
+  await exit
+  write('while-stopped')
+  await sendLog(endpoint, 'ordinary-during-stop')
+  await eventually('ordinary delivery', async () =>
+    await sql("SELECT count() FROM otel.otel_logs WHERE Body='ordinary-during-stop'") === '1')
+  assert.equal(await sql('SELECT count() FROM ' + internal), '1')
+  await startReader()
+  await delay(1000)
+  write('after-start')
+  await eventually('reader resumed', async () =>
+    await sql("SELECT count() FROM " + internal + " WHERE endsWith(Body, 'after-start')") === '1')
+})
+
+test('only ordinary requests reach a tenant with a working Box token', async t => {
+  const token = randomUUID()
+  const forwarded: Buffer[] = []
+  const server = createHttpServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/organizations/otel-config/by-box-auth-token/' + token) {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ endpoint: tenant }))
+    } else if (req.method === 'POST' && req.url === '/v1/logs') {
+      const chunks: Buffer[] = []
+      req.on('data', chunk => chunks.push(chunk))
+      req.on('end', () => {
+        forwarded.push(Buffer.concat(chunks))
+        res.writeHead(200).end()
+      })
+    } else res.writeHead(404).end()
+  })
+  server.listen(0, host)
+  await once(server, 'listening')
+  t.after(() => { server.close() })
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const tenant = 'http://' + host + ':' + address.port
+  const { endpoint, sql } = await startPipeline(t, false, tenant)
+  const headers = { 'box-auth-token': token }
+  await sendLog(endpoint, 'ordinary-first', headers)
+  await eventually('tenant control', async () => forwarded.some(data => data.includes('ordinary-first')))
+  await sendLog(endpoint, 'private-marker', { ...headers, 'X-BoxLite-Log-Source': 'internal' })
+  await eventually('internal delivery', async () =>
+    await sql("SELECT count() FROM " + internal + " WHERE Body='private-marker'") === '1')
+  await sendLog(endpoint, 'ordinary-last', headers)
+  await eventually('tenant still reachable', async () => forwarded.some(data => data.includes('ordinary-last')))
+  assert.equal(await sql("SELECT count() FROM otel.otel_logs WHERE Body='private-marker'"), '0')
+  assert.equal(forwarded.some(data => data.includes('private-marker')), false)
+})
