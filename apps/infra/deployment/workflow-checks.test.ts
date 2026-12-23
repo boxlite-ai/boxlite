@@ -110,6 +110,29 @@ for (const [name, job, downloads] of [
   })
 }
 
+test('dashboard production checks run after a passing or failing preview, but skip cancellation and failed setup', () => {
+  const jobs = workflow('test.yml').jobs
+  const steps = jobs.dashboard.steps
+  const preview = steps.find((step: any) => step.run === 'make test:apps:dashboard:quality')
+  const production = steps.find((step: any) => step.run === 'make test:apps:dashboard:production')
+  assert.ok(preview?.id && production && steps.indexOf(preview) < steps.indexOf(production))
+  assert.equal(production['working-directory'], '.')
+  assert.ok(!production['continue-on-error'])
+  assert.ok(jobs['test-conclusion'].needs.includes('dashboard'))
+
+  const expression = production.if.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const cancelled = { name: 'cancelled', minArgs: 0, maxArgs: 0 }
+  const guard = new Parser(new Lexer(expression).lex().tokens, ['steps'], [cancelled]).parse()
+  for (const outcome of ['success', 'failure', 'skipped']) {
+    const context = JSON.parse(JSON.stringify({ steps: { [preview.id]: { outcome } } }), data.reviver)
+    for (const stopped of [false, true]) {
+      const functions = new Map([['cancelled', { ...cancelled, call: () => new data.BooleanData(stopped) }]])
+      const result = new Evaluator(guard, context, functions).evaluate()
+      assert.equal(result.coerceString(), String(!stopped && outcome !== 'skipped'), outcome)
+    }
+  }
+})
+
 for (const [name, job, matrix] of [
   ['release-box-images.yml', 'release', false],
   ['test.yml', 'api', false],

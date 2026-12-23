@@ -77,11 +77,27 @@ Compare the [missing focus ring](review-assets/inspector-focus/before.png) with 
 
 ## Dashboard quality checks
 
-Install Chromium once with `cd apps && yarn playwright-core install --no-shell chromium`.
-Run `make test:apps:dashboard:quality` from the repository root. Keep loopback port 4173 free.
+Install Chromium once with `(cd apps && yarn playwright-core install --no-shell chromium)`.
+From the repository root, run the same two browser checks as [Dashboard Tests](../../.github/workflows/README.md#dashboard-browser-checks).
+
+| Command | What it checks |
+| --- | --- |
+| `make test:apps:dashboard:quality` | Signed-in journeys, accessibility and Lighthouse on a mock workspace. Keep loopback port 4173 free. |
+| `make test:apps:dashboard:production` | Production packaging and the sign-in request from a fresh browser. No account or credentials required. |
+
+The production check builds `apps/dist/apps/dashboard` with the [API image's configuration](../api/Dockerfile).
+It rejects the mock worker and follows **Return to BoxLite** from the error page.
+
+```text
+/auth-error.html → Console → /%BOXLITE_BASE_API_URL%/config → test provider → authorization request
+```
+
+The placeholder stays in the bundle until the API starts.
+Playwright intercepts configuration and identity provider traffic to verify the client ID and return address without a live login.
+
+### Mock workspace
 
 Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
-The production build uses a separate directory and excludes the mock worker.
 
 Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters, reload, Back and automated accessibility.
 It also checks Box selection, audit history, terminal sizing and returning to the list.
@@ -118,7 +134,7 @@ Check the public frame before access, then verify the selected tabs, keyboard sc
 The Linux runner provides 64 MiB of shared memory at `/dev/shm`.
 Lighthouse launches Chrome with `--disable-dev-shm-usage` to use temporary files for shared memory on Linux.
 
-Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
+Each mock run replaces `target/dashboard-quality`. Check the screenshots, axe reports and the five Lighthouse reports for each device.
 
 These lab checks use a returning mock user. They cannot establish live authentication, API latency or complete accessibility.
 
