@@ -218,11 +218,19 @@ for (const [path, suites] of [
   ['src/cli/web/favicon.svg', ['rust', 'dashboard']],
   ['src/cli/web/logo.svg', ['rust', 'dashboard']],
   ['apps/infra/auth0/branding/tenant.json', ['api', 'infra']],
+  ['apps/infra/auth0/branding/forms.css', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/page.html', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/prompts/en/login.json', ['dashboard', 'infra']],
+  ['apps/infra/auth0/tests/interrupt-login.mjs', ['dashboard', 'infra']],
+  ['apps/infra/bootstrap/auth0/account-link-form/link-form.css', ['dashboard', 'infra']],
+  ['apps/dashboard/src/index.css', ['dashboard', 'infra']],
+  ['apps/dashboard/console-theme.json', ['dashboard', 'infra']],
   ['apps/dashboard/public/auth0/boxlite-black-c4762aa9.png', ['api', 'dashboard', 'infra']],
   ['apps/dashboard/public/auth0/boxlite-light-160fe74b.png', ['dashboard', 'infra']],
   ['.github/assets/boxlite-banner-dark.png', ['infra']],
+  ['.github/workflows/auth0-branding.yml', ['infra']],
 ] as const) {
-  test(`Scout changes run the suites that read ${path}`, () => {
+  test(`Branding changes run the suites that read ${path}`, () => {
     assert.deepEqual(testSuites([path]), suites)
     assert.ok(acceptsFiles('test.yml', 'push', [path]))
   })
@@ -782,8 +790,10 @@ test('every test source is ignored, so a test-only change still qualifies for th
     'apps/dashboard/src/components/apps/spec.tsx',    // renders the App spec editor
     'apps/libs/api-client-go/model_inbound_network_spec.go',   // generated client model
     'apps/libs/api-client-go/model_outbound_network_spec.go',  // generated client model
+    'apps/libs/api-client-go/model_webhook_callback_test_.go', // generated client model
     'apps/libs/api-client/src/models/inbound-network-spec.ts', // generated client model
     'apps/libs/api-client/src/models/outbound-network-spec.ts', // generated client model
+    'apps/libs/api-client/src/models/webhook-callback-test.ts', // generated client model
     'make/test.mk',                                  // the recipes it calls
     'scripts/setup/setup-test.sh',                   // installs test tooling
     'sdks/go/images_cgo_test_support_dev.go',        // dev-tag cgo bridge, shipped

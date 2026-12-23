@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <link rel="stylesheet" href="/src/index.css" />
+    <link rel="icon" href="/icon.svg" />
+    <title>Sign-in interrupted · BoxLite</title>
+  </head>
+  <body class="flex min-h-svh bg-background p-4 font-sans text-foreground">
+    <main class="m-auto w-full max-w-[400px] rounded-surface border border-border bg-card p-6 text-center sm:p-10">
+      <img class="mx-auto" width="48" height="48" src="/auth0/scout-774b20cf.png" alt="BoxLite" />
+      <h1 class="mt-5 text-section font-bold">Sign-in didn’t finish</h1>
+      <p class="mt-3 text-body text-muted-foreground">
+        Start again from the app or terminal where you requested access.
+      </p>
+      <a
+        href="/"
+        rel="noreferrer"
+        class="mt-6 flex min-h-12 items-center justify-center rounded-control bg-primary px-4 text-body font-bold text-primary-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
+        Return to BoxLite
+      </a>
+    </main>
+  </body>
+</html>

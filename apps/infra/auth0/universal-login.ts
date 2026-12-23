@@ -2,15 +2,18 @@
 // Copyright (c) 2026 BoxLite AI
 
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { checkContrast, consoleFont, consolePixels } from './console-theme.js'
 
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000
 const DEFAULT_READBACK_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_ASSET_BYTES = 5 * 1024 * 1024
 const STAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/
 const PROMPT_PART_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+export const ACCOUNT_LINK_LOGO = '/auth0/boxlite-link-9100f302.png'
 
 type JsonPrimitive = string | number | boolean | null
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject
@@ -69,6 +72,7 @@ export type BrandingChange = ThemeChange | TenantChange | PromptChange
 export interface PreparedBranding {
   target: BrandingTarget
   changes: BrandingChange[]
+  enrolled: boolean
   checks: string[]
   sourceDigest: string
   remoteDigest: string
@@ -250,19 +254,74 @@ function requireRelativeAsset(name: string, value: JsonValue | undefined, stackO
   return url.href
 }
 
-export function prepareTheme(raw: JsonObject, target: BrandingTarget) {
-  const theme = withoutComments(raw) as JsonObject
-  if (!isObject(theme.colors) || !isObject(theme.fonts) || !isObject(theme.widget)) {
-    throw new Error('branding/theme.json needs colors, fonts, and widget objects')
+// The Console declares its dark palette as HSL channels or six-digit hex.
+// Auth0 needs concrete hex colors before the browser sees a prompt.
+function consoleColors(css: string) {
+  const tokens = new Map<string, string>()
+  for (const [, block] of css.matchAll(/(?:^|\s)\.dark\s*\{([^{}]*)\}/g)) {
+    for (const [, key, value] of block.matchAll(/(--[\w-]+)\s*:\s*([^;]+)(?:;|$)/g)) tokens.set(key, value.trim())
   }
-  const fonts = theme.fonts
-  const widget = theme.widget
-  theme.widget = { ...widget, logo_url: requireRelativeAsset('widget.logo_url', widget.logo_url, target.stackOrigin) }
-  if (fonts.font_url !== undefined) {
-    theme.fonts = {
-      ...fonts,
-      font_url: requireRelativeAsset('fonts.font_url', fonts.font_url, target.stackOrigin),
+  return (key: JsonValue) => {
+    if (typeof key !== 'string' || !key.startsWith('--')) throw new Error('expected a Console color role')
+    const visited = new Set<string>()
+    let value = tokens.get(key) ?? ''
+    for (;;) {
+      const alias = /^var\(\s*(--[\w-]+)\s*\)$/.exec(value)?.[1]
+      if (!alias) break
+      if (visited.has(alias)) throw new Error('cyclic Console color ' + alias)
+      visited.add(alias)
+      value = tokens.get(alias) ?? ''
     }
+    if (/^#[\da-f]{6}$/i.test(value)) return value.toUpperCase()
+    const hsl = /^(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)%\s+(\d+(?:\.\d+)?)%$/.exec(value)
+    if (!hsl) throw new Error(`missing or unsupported dark Console color ${key}`)
+    const [hue, saturation, lightness] = hsl.slice(1).map(Number)
+    if (hue > 360 || saturation > 100 || lightness > 100) throw new Error(`invalid Console HSL color ${key}`)
+    // CSS Color 4, HSL to sRGB. Offsets select the red, green and blue channels.
+    const light = lightness / 100
+    const amplitude = (saturation / 100) * Math.min(light, 1 - light)
+    const channel = (offset: number) => {
+      const k = (offset + hue / 30) % 12
+      const intensity = light - amplitude * Math.max(-1, Math.min(k - 3, 9 - k, 1))
+      return Math.round(255 * intensity)
+        .toString(16)
+        .padStart(2, '0')
+    }
+    return `#${channel(0)}${channel(8)}${channel(4)}`.toUpperCase()
+  }
+}
+
+export function prepareTheme(
+  raw: JsonObject,
+  target: BrandingTarget,
+  css = readFileSync(join(import.meta.dirname, '../../dashboard/src/index.css'), 'utf8'),
+  metrics?: string,
+) {
+  const theme = withoutComments(raw) as JsonObject
+  const { colors, fonts, borders, widget, page_background: page } = theme
+  if (!isObject(colors) || !isObject(fonts) || !isObject(borders) || !isObject(widget) || !isObject(page)) {
+    throw new Error('incomplete Console branding/theme.json')
+  }
+  css = css.replace(/\/\*[\s\S]*?\*\//g, '')
+  const resolveColor = consoleColors(css)
+  for (const key of Object.keys(colors)) {
+    if (key !== 'captcha_widget_theme') colors[key] = resolveColor(colors[key])
+  }
+  page.background_color = resolveColor(page.background_color)
+  checkContrast(colors)
+  const { control, surface, body, section } = consolePixels(metrics)
+  borders.button_border_radius = borders.input_border_radius = control
+  borders.widget_corner_radius = surface
+  if (target.stage === 'prod') widget.logo_position = 'none'
+  widget.logo_url = requireRelativeAsset('widget.logo_url', widget.logo_url, target.stackOrigin)
+  fonts.font_url = requireRelativeAsset('fonts.font_url', consoleFont(css), target.stackOrigin)
+  // Auth0 expresses sizes relative to one reference, with a maximum of 150%.
+  const reference = Math.max(body, Math.ceil(section / 1.5))
+  fonts.reference_text_size = reference
+  for (const key of ['title', 'subtitle', 'body_text', 'buttons_text', 'input_labels', 'links']) {
+    const role = fonts[key]
+    if (!isObject(role)) throw new Error('missing Console font role ' + key)
+    role.size = Math.round((100 * (key === 'title' ? section : body)) / reference)
   }
   return theme
 }
@@ -283,15 +342,26 @@ function prepareTenant(raw: JsonObject, target: BrandingTarget) {
 function validatePromptText(prompt: string, text: JsonObject) {
   if (Object.keys(text).length === 0) throw new Error(`the ${prompt} prompt document is empty`)
   for (const [screen, screenText] of Object.entries(text)) {
-    if (!screen.trim() || !isObject(screenText) || Object.keys(screenText).length === 0) {
+    if (!PROMPT_PART_PATTERN.test(screen) || !isObject(screenText) || Object.keys(screenText).length === 0) {
       throw new Error(`the ${prompt} prompt has an invalid '${screen}' screen`)
     }
     for (const [key, value] of Object.entries(screenText)) {
-      if (!key.trim() || typeof value !== 'string' || !value.trim()) {
+      if (!PROMPT_PART_PATTERN.test(key) || typeof value !== 'string' || !value.trim() || /[<>]/.test(value)) {
         throw new Error(`the ${prompt} prompt has invalid text '${screen}.${key}'`)
       }
     }
   }
+}
+
+// Auth0 PUT replaces every screen for a prompt and language.
+export function mergePromptText(current: JsonObject, overrides: JsonObject) {
+  const merged = { ...current }
+  for (const [screen, fields] of Object.entries(overrides)) {
+    const existing = current[screen] ?? {}
+    if (!isObject(existing) || !isObject(fields)) throw new Error('invalid Auth0 prompt screen')
+    merged[screen] = { ...existing, ...fields }
+  }
+  return merged
 }
 
 export class FileBrandingSource implements BrandingSource {
@@ -311,6 +381,7 @@ export class FileBrandingSource implements BrandingSource {
     const sourceParts = [
       `targets.json:${targetsContents}`,
       `branding/theme.json:${themeContents}`,
+      canonicalJson(theme),
       `branding/tenant.json:${tenantContents}`,
     ]
     const prompts: PromptText[] = []
@@ -347,13 +418,14 @@ export class FileBrandingSource implements BrandingSource {
   }
 }
 
-async function readBoundedBody(response: Response, url: string, maxBytes: number) {
+async function readBoundedBody(response: Response, url: string, maxBytes: number, prefix: string) {
   const declaredLength = Number(response.headers.get('content-length'))
   if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     await response.body?.cancel()
     throw new Error(`the Universal Login asset ${url} exceeds the ${maxBytes}-byte download limit`)
   }
-  if (!response.body) return 0
+  if (!response.body) throw new Error(`the Universal Login asset ${url} returned an empty body`)
+  const hash = createHash('sha256')
   const reader = response.body.getReader()
   let length = 0
   try {
@@ -361,6 +433,7 @@ async function readBoundedBody(response: Response, url: string, maxBytes: number
       const { done, value } = await reader.read()
       if (done) break
       length += value.byteLength
+      hash.update(value)
       if (length > maxBytes) {
         await reader.cancel()
         throw new Error(`the Universal Login asset ${url} exceeds the ${maxBytes}-byte download limit`)
@@ -369,7 +442,8 @@ async function readBoundedBody(response: Response, url: string, maxBytes: number
   } finally {
     reader.releaseLock()
   }
-  return length
+  if (!length) throw new Error(`the Universal Login asset ${url} returned an empty body`)
+  if (!hash.digest('hex').startsWith(prefix)) throw new Error(`asset digest mismatch for ${url}`)
 }
 
 const ASSET_CONTENT_TYPES: Record<string, string> = { '.png': 'image/png', '.woff2': 'font/woff2' }
@@ -448,6 +522,10 @@ export class HttpBrandingVerifier implements BrandingVerifier {
   }
 
   private async verifyAsset(target: BrandingTarget, url: string, signal?: AbortSignal) {
+    const path = url.slice(target.stackOrigin.length)
+    const prefix = /^\/auth0\/[\w-]+-([a-f0-9]{8})\.(?:woff2|png)$/.exec(path)?.[1]
+    if (!url.startsWith(target.stackOrigin) || !prefix)
+      throw new Error('expected a versioned asset on the selected dashboard')
     let response: Response
     try {
       response = await this.fetch(url, {
@@ -480,12 +558,11 @@ export class HttpBrandingVerifier implements BrandingVerifier {
       await response.body?.cancel()
       throw cause
     }
-    const bodyLength = await readBoundedBody(response, url, this.maxAssetBytes)
-    if (bodyLength === 0) throw new Error(`the Universal Login asset ${url} returned an empty body`)
+    await readBoundedBody(response, url, this.maxAssetBytes, prefix)
   }
 }
 
-function projectManaged(remote: JsonObject, desired: JsonObject): JsonObject {
+export function projectManaged(remote: JsonObject, desired: JsonObject): JsonObject {
   return Object.fromEntries(
     Object.entries(desired).map(([key, desiredValue]) => {
       const remoteValue = remote[key]
@@ -545,10 +622,10 @@ function remoteDigest(remote: RemoteBranding, desired: LoadedBranding) {
   ])
 }
 
-function changesFor(remote: RemoteBranding, desired: LoadedBranding): BrandingChange[] {
+function changesFor(remote: RemoteBranding, desired: LoadedBranding, enrolled: boolean): BrandingChange[] {
   const changes: BrandingChange[] = []
   const managedTheme = projectManagedTheme(remote.theme, desired.theme)
-  if (remote.theme === null || !isDeepStrictEqual(managedTheme, desired.theme)) {
+  if (!enrolled && (remote.theme === null || !isDeepStrictEqual(managedTheme, desired.theme))) {
     const id = themeId(remote.theme)
     changes.push({
       kind: 'theme',
@@ -563,16 +640,18 @@ function changesFor(remote: RemoteBranding, desired: LoadedBranding): BrandingCh
   if (!isDeepStrictEqual(managedTenant, desired.tenant)) {
     changes.push({ kind: 'tenant', resource: 'tenant', before: managedTenant, after: desired.tenant })
   }
+  if (enrolled) return changes
   for (const prompt of desired.prompts) {
     const before = remote.prompts.get(promptKey(prompt.prompt, prompt.language)) ?? {}
-    if (!isDeepStrictEqual(before, prompt.text)) {
+    const after = mergePromptText(before, prompt.text)
+    if (!isDeepStrictEqual(before, after)) {
       changes.push({
         kind: 'prompt',
         resource: promptResource(prompt.prompt, prompt.language),
         prompt: prompt.prompt,
         language: prompt.language,
         before,
-        after: prompt.text,
+        after,
       })
     }
   }
@@ -601,10 +680,12 @@ export class UniversalLoginBranding {
     const desired = await this.source.load(stage)
     const checks = await this.verifier.verify(desired.target, desired.assetUrls, signal)
     const remote = await readRemote(this.gateway, desired, signal)
+    const enrolled = ['dev', 'prod'].includes(desired.target.stage) && remote.theme?.displayName === 'boxlite-console'
     return {
+      enrolled,
       target: desired.target,
       checks,
-      changes: changesFor(remote, desired),
+      changes: changesFor(remote, desired, enrolled),
       sourceDigest: desired.sourceDigest,
       remoteDigest: remoteDigest(remote, desired),
     }

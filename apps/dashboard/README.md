@@ -90,7 +90,15 @@ At 360px tall, Playwright checks scrolling, reopening after reload and resizing 
 It also checks Escape, focus return and accessibility in the open drawer at 375px and 1023px wide.
 
 At 375px, it waits for populated Checkpoints, Images, registries, image details, Quickstart, Applet, members and invitations before running axe.
+
 At 320px, it checks both Audit views, Applet details, provider sign-in, billing usage and history, and the profile menu.
+
+It checks the signed-out card, account-switch error and static sign-in error page at this width too.
+The error page must ignore query text, load without scripts and expose a keyboard-accessible return link.
+
+Run `make test:apps:dashboard:auth0` to check the [production layout](../infra/auth0/branding/README.md#production-page-layout)
+with tall, narrow and right-to-left prompts, the styled Forms and a login flow with intercepted browser traffic.
+The [branding workflow](../infra/docs/identity-and-mail.md#independent-branding-updates) checks the deployed identity provider.
 
 Check the public frame before access, then verify the selected tabs, keyboard scrolling and action names against the rendered page.
 [Dashboard Tests](../../.github/workflows/README.md#dashboard-browser-checks) also enforces Lighthouse budgets.
@@ -1383,9 +1391,17 @@ Usage on Images and Domains wraps as needed. Private registries supports local f
 
 Billing pagers retain Previous on a failed later page with unknown totals. Cached Images refresh failures identify the retained rows as previously loaded data. Unknown invoice statuses preserve the upstream text. Create Box pricing and validation scroll inside the body while header and action footer remain visible.
 
-Fresh links and expired sessions start hosted sign-in once. Cancellation, failed
-authentication or an intentional exit in the same tab leaves **Sign in** and
-**Use another account** available for recovery. Reload and Back keep that choice.
+### Sign in to BoxLite
+
+Fresh visits and expired sessions start hosted sign-in directly.
+The registration form shows the Terms of Service and Privacy Policy when required.
+
+Cancellation, failed authentication or returning to the Console after sign-out
+shows a recovery card up to 400px wide. A decorative Scout sits above the heading.
+Choose **Sign in** or **Use another account**.
+
+Cancellation returns quietly, while a failed attempt shows an error above the actions.
+Reload and Back keep the manual choice.
 
 ## Console navigation
 

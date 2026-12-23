@@ -96,7 +96,14 @@ describe('account entry regression', () => {
     root = createRoot(container)
     await mount()
     expect(auth.signinRedirect).not.toHaveBeenCalled()
-    expect(container.querySelector('button')).not.toBeNull()
+    expect(container.querySelector('main h1')?.textContent).toBe('Sign in to BoxLite')
+    expect(container.querySelector('main img[alt=""][aria-hidden="true"]')).not.toBeNull()
+    expect(container.querySelector('img[alt="BoxLite"]')).toBeNull()
+    expect(container.textContent).toContain('You’re signed out.')
+    expect([...container.querySelectorAll('button')].map((button) => button.textContent)).toEqual([
+      'Sign in',
+      'Use another account',
+    ])
   })
   it('replaces pending actions with loading and prevents duplicate requests', async () => {
     markJustLoggedOut()

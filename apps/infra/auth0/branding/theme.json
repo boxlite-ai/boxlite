@@ -1,72 +1,68 @@
 {
   "_comment": [
-    "Auth0 Universal Login theme mapped from apps/dashboard/src/index.css.",
-    "Apply with npm run auth0:universal-login -- apply --stage <name>.",
+    "Read dark colors and the primary sans face from the Console stylesheet.",
+    "Use console-theme.json for text sizes and corner radii.",
+    "Provision the theme once, then use the Auth0 branding workflow.",
     "Keys beginning with _ are stripped before the Management API call.",
     "Asset paths are resolved only from the selected target's stackOrigin.",
-    "This is the complete Auth0 Free-plan contract: page-template geometry is paid-only."
+    "The production page template places the brand and the widget independently."
   ],
 
   "displayName": "boxlite-console",
 
   "colors": {
-    "widget_background": "#1A1D24",
-    "widget_border": "#2A2F3A",
-    "header": "#FFFFFF",
-    "body_text": "#FFFFFF",
-    "input_labels_placeholders": "#8C919C",
-    "icons": "#8C919C",
-    "input_background": "#13161B",
-    "input_border": "#2A2F3A",
-    "input_filled_text": "#FFFFFF",
-    "primary_button": "#FFFFFF",
-    "primary_button_label": "#13161B",
-    "secondary_button_border": "#2A2F3A",
-    "secondary_button_label": "#FFFFFF",
-    "links_focused_components": "#00B0F0",
-    "base_focus_color": "#00B0F0",
-    "base_hover_color": "#232833",
-    "error": "#E05548",
-    "success": "#5AD67D",
-    "read_only_background": "#232833",
+    "widget_background": "--card",
+    "widget_border": "--border",
+    "header": "--card-foreground",
+    "body_text": "--card-foreground",
+    "input_labels_placeholders": "--muted-foreground",
+    "icons": "--muted-foreground",
+    "input_background": "--field-surface",
+    "input_border": "--border-hover",
+    "input_filled_text": "--foreground",
+    "primary_button": "--primary",
+    "primary_button_label": "--primary-foreground",
+    "secondary_button_border": "--border-hover",
+    "secondary_button_label": "--foreground",
+    "links_focused_components": "--link",
+    "base_focus_color": "--ring",
+    "base_hover_color": "--control-hover",
+    "error": "--destructive-foreground",
+    "success": "--success-foreground",
+    "read_only_background": "--secondary",
     "captcha_widget_theme": "dark"
   },
 
   "borders": {
-    "buttons_style": "sharp",
-    "inputs_style": "sharp",
-    "button_border_radius": 1,
-    "input_border_radius": 1,
-    "widget_corner_radius": 1,
+    "buttons_style": "rounded",
+    "inputs_style": "rounded",
     "button_border_weight": 1,
     "input_border_weight": 1,
-    "widget_border_weight": 1,
+    "widget_border_weight": 0,
     "show_widget_shadow": false
   },
 
   "fonts": {
-    "font_url": "/auth0/ibm-plex-mono-400-ba204497.woff2",
-    "reference_text_size": 13,
-    "title": { "bold": false, "size": 123 },
-    "subtitle": { "bold": false, "size": 92 },
-    "body_text": { "bold": false, "size": 100 },
-    "buttons_text": { "bold": false, "size": 100 },
-    "input_labels": { "bold": false, "size": 100 },
-    "links": { "bold": false, "size": 100 },
-    "links_style": "normal"
+    "title": { "bold": true },
+    "subtitle": { "bold": false },
+    "body_text": { "bold": false },
+    "buttons_text": { "bold": true },
+    "input_labels": { "bold": false },
+    "links": { "bold": false },
+    "links_style": "underlined"
   },
 
   "page_background": {
-    "background_color": "#13161B",
+    "background_color": "--background",
     "background_image_url": "",
     "page_layout": "center"
   },
 
   "widget": {
-    "header_text_alignment": "center",
-    "logo_position": "center",
-    "logo_height": 96,
-    "logo_url": "/auth0/boxlite-light-160fe74b.png",
-    "social_buttons_layout": "top"
+    "header_text_alignment": "left",
+    "logo_position": "left",
+    "logo_height": 48,
+    "logo_url": "/auth0/scout-774b20cf.png",
+    "social_buttons_layout": "bottom"
   }
 }

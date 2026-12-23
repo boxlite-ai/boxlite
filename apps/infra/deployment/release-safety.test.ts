@@ -1820,7 +1820,13 @@ test('every workflow that selects a deployment Environment does so from an allow
       // Automatic plugin publication has one fixed credential environment.
       // Reusable deploy workflows inherit an allowlisted stage from their callers.
       const byHand = workflow.on?.workflow_dispatch !== undefined
-      if (workflow.on?.workflow_run !== undefined) {
+      if (entry === 'auth0-branding.yml') {
+        assert.ok(jobName === 'dev' || jobName === 'prod', `${where} is not an approved branding stage`)
+        assert.equal(environment, 'auth0-' + jobName, `${where} must use its own Environment`)
+        assert.equal(job.env.STAGE, jobName)
+        assert.equal(job.needs, jobName === 'dev' ? 'check' : 'dev')
+        assert.equal(job.steps[0].with.ref, '${{ github.sha }}')
+      } else if (workflow.on?.workflow_run !== undefined) {
         assert.deepEqual(Object.keys(workflow.on), ['workflow_run'], `${where} can also be triggered outside its builder`)
         assert.equal(entry, 'publish-plugins.yml', `${where} is not an allowed automatic publisher`)
         assert.equal(environment, 'boxlite-plugin-ghcr', `${where} must use the fixed plugin environment`)
@@ -1859,14 +1865,8 @@ test('every workflow that selects a deployment Environment does so from an allow
 
   assert.deepEqual(
     [...swept].sort(),
-    // mdeploy-all.yml is the one rollout path: it applies the stack and stages
-    // a runner itself, because a second job on one Environment is a second
-    // wait on its reviewers — which is why mdeploy.yml and mrunner.yml are
-    // gone. mbuild.yml is its commit line and mbuild-release.yml its release
-    // line. Listed here deliberately: the point of pinning the set is that a
-    // seventh deploy workflow is a reviewed addition rather than one that
-    // appeared.
-    ['build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
+    // Adding another workflow with access to a deployment Environment requires review.
+    ['auth0-branding.yml', 'build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
     'the swept set no longer matches the deployment workflows',
   )
 })

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'" />
+    <title>{title} · BoxLite</title>
+    <style>
+      body {{ margin: 0; display: flex; min-height: 100svh; background: #081725; color: #f0f6fa; font: 13px/20px system-ui, sans-serif }}
+      main {{ margin: auto; padding: 16px; width: min(100%, 400px) }}
+      section {{ text-align: center; background: #112739; border: 1px solid #2c4457; border-radius: 12px; padding: clamp(24px, 6vw, 40px) }}
+      svg {{ width: 48px; height: 48px }}
+      h1 {{ margin: 20px 0 12px; font-size: 20px; line-height: 1.25; letter-spacing: -0.01em }}
+      p {{ margin: 0; color: #9ab3c5 }}
+      code {{ color: #98e2fc; white-space: nowrap }}
+      @media (prefers-color-scheme: light) {{
+        body, section {{ background: #fff; color: #0d3042; border-color: #cddde5 }}
+        p {{ color: #4c6775 }}
+        code {{ color: #005a77 }}
+      }}
+    </style>
+  </head>
+  <body>
+    <main>
+      <section>
+        {logo}
+        <h1>{title}</h1>
+        <p>{detail}</p>
+      </section>
+    </main>
+  </body>
+</html>
