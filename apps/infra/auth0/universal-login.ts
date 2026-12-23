@@ -150,7 +150,7 @@ function withoutComments(value: JsonValue): JsonValue {
   )
 }
 
-function canonicalJson(value: JsonValue | undefined): string {
+export function canonicalJson(value: JsonValue | undefined): string {
   if (value === undefined) return '{"$boxlite":"missing"}'
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
   if (!isObject(value)) return JSON.stringify(value)

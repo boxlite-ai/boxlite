@@ -3,10 +3,11 @@ name: Auth0 branding
 on:
   push:
     branches: [main]
-    # The release retry compares these same paths against the last verified revision.
+    # Check the same inputs against main again after approval.
     paths:
       - '.github/workflows/auth0-branding.yml'
       - 'apps/infra/deployment/auth0-branding.ts'
+      - 'apps/infra/scripts/release-publication-evidence.mjs'
       - 'apps/infra/auth0/branding/*.json'
       - 'apps/infra/auth0/branding/forms.css'
       - 'apps/infra/auth0/branding/page.html'
@@ -51,8 +52,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.path == '.github/workflows/mbuild-release.yml' &&
       github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.event == 'workflow_dispatch' &&
-      github.event.workflow_run.conclusion == 'success'))
+      github.event.workflow_run.event == 'workflow_dispatch'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -66,93 +66,81 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: ./.github/actions/setup-infra
+      - &setup
+        uses: ./.github/actions/setup-infra
       - id: retry
         env:
           GH_TOKEN: ${{ github.token }}
           BUILDER_ID: ${{ github.event.workflow_run.workflow_id }}
+          BUILDER_RUN: ${{ github.event.workflow_run.id }}
+          BUILDER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: node --import tsx deployment/auth0-branding.ts --pending >> "$GITHUB_OUTPUT"
-      - name: Check both public stacks
-        if: steps.retry.outputs.pending == 'true'
-        run: node --conditions=development --import tsx auth0/sync-branding.ts --assets
-      - name: Exercise the production template offline
-        if: steps.retry.outputs.pending == 'true'
-        env:
-          AUTH0_FIXTURE_CHROME: '1'
-        run: node --import tsx --test auth0/tests/hosted-login.spec.ts
 
-  dev:
+  plan:
     needs: check
     if: github.ref == 'refs/heads/main' && needs.check.outputs.pending == 'true'
-    environment: auth0-dev
-    env:
-      STAGE: dev
+    environment: auth0-plan
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions: &write-stage
-      contents: read
-      id-token: write
+    timeout-minutes: 10
     outputs:
-      verified: ${{ steps.apply.outputs.verified }}
+      changed: ${{ steps.preview.outputs.changed }}
+      digest: ${{ steps.preview.outputs.digest }}
     steps:
       - *checkout
-      - &setup
-        uses: ./.github/actions/setup-infra
-        with:
-          stages: ${{ env.STAGE }}
-          stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
-      - &config
-        id: config
-        run: npm run --silent mbuild inspect -- --stage "$STAGE" >> "$GITHUB_OUTPUT"
-      - &aws
-        if: steps.config.outputs.kind == 'ecr'
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/boxlite-${{ env.STAGE }}-auth0-archive
-          aws-region: ${{ steps.config.outputs.region }}
-          role-session-name: auth0-${{ github.run_id }}
-      - &gcp
-        if: steps.config.outputs.kind == 'artifact-registry'
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.AUTH0_ARCHIVE_SERVICE_ACCOUNT }}
-      - &current
-        name: Reject a superseded revision after approval
-        run: node --import tsx deployment/auth0-branding.ts --current
-      - id: apply
-        env:
+      - *setup
+      - id: preview
+        name: Compare managed production settings with read-only access
+        env: &tenant
+          STAGE: prod
           AUTH0_BRANDING_CLIENT_ID: ${{ vars.AUTH0_BRANDING_CLIENT_ID }}
           AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
           AUTH0_VERIFICATION_FORM_ID: ${{ vars.AUTH0_VERIFICATION_FORM_ID }}
           AUTH0_LINK_FORM_ID: ${{ vars.AUTH0_LINK_FORM_ID }}
-          AUTH0_BRANDING_TEST_EMAIL: ${{ secrets.AUTH0_BRANDING_TEST_EMAIL }}
-          AUTH0_BRANDING_TEST_PASSWORD: ${{ secrets.AUTH0_BRANDING_TEST_PASSWORD }}
+        run: node --conditions=development --import tsx auth0/sync-branding.ts --preview
+
+  dev:
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      verified: ${{ steps.layout.outputs.verified }}
+      digest: ${{ needs.plan.outputs.digest }}
+    steps:
+      - *checkout
+      - *setup
+      - name: Check both public stacks
+        run: node --conditions=development --import tsx auth0/sync-branding.ts --assets
+      - name: Exercise the production template offline
+        env:
+          AUTH0_FIXTURE_CHROME: '1'
+        run: node --import tsx --test auth0/tests/hosted-login.spec.ts
+      - id: layout
+        name: Preview production layout on real dev sign-in and signup
         run: |
-          node --conditions=development --import tsx auth0/sync-branding.ts --apply
+          node --conditions=development --import tsx auth0/sync-branding.ts --dev-preview
           echo "verified=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
   prod:
     needs: dev
     if: github.ref == 'refs/heads/main' && needs.dev.outputs.verified == github.sha
     environment: auth0-prod
-    env:
-      STAGE: prod
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions: *write-stage
+    timeout-minutes: 20
+    env:
+      VERIFIED_DEV_SHA: ${{ needs.dev.outputs.verified }}
+      AUTH0_PLAN_DIGEST: ${{ needs.dev.outputs.digest }}
     steps:
       - *checkout
       - *setup
-      - *config
-      - *aws
-      - *gcp
-      - *current
-      - id: apply
-        env:
-          VERIFIED_DEV_SHA: ${{ needs.dev.outputs.verified }}
-          AUTH0_BRANDING_CLIENT_ID: ${{ vars.AUTH0_BRANDING_CLIENT_ID }}
-          AUTH0_BRANDING_CLIENT_SECRET: ${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}
-          AUTH0_VERIFICATION_FORM_ID: ${{ vars.AUTH0_VERIFICATION_FORM_ID }}
-          AUTH0_LINK_FORM_ID: ${{ vars.AUTH0_LINK_FORM_ID }}
-        run: node --conditions=development --import tsx auth0/sync-branding.ts --apply
+      - name: Reject a superseded revision after approval
+        run: node --import tsx deployment/auth0-branding.ts --current
+      - name: Recheck the plan, apply changes and verify public pages
+        timeout-minutes: 8
+        env: *tenant
+        run: exec node --conditions=development --import tsx auth0/sync-branding.ts --apply
+      - name: Recover interrupted updates from the private runner snapshot
+        if: failure() || cancelled()
+        timeout-minutes: 4
+        env: *tenant
+        run: exec node --conditions=development --import tsx auth0/sync-branding.ts --restore

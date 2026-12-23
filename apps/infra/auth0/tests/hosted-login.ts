@@ -2,13 +2,93 @@
 // Copyright (c) 2026 BoxLite AI
 
 import { setTimeout as wait } from 'node:timers/promises'
-import { chromium, type Page } from 'playwright-core'
+import { chromium, type Locator, type Page } from 'playwright-core'
 import loginPrompt from '../branding/prompts/en/login-id.json' with { type: 'json' }
 import passwordPrompt from '../branding/prompts/en/login-password.json' with { type: 'json' }
 import signupPrompt from '../branding/prompts/en/signup-id.json' with { type: 'json' }
 import { pageTemplate } from '../page-template.js'
 import targets from '../targets.json' with { type: 'json' }
-import { parseTarget, type JsonObject } from '../universal-login.js'
+import { FileBrandingSource, parseTarget, type JsonObject } from '../universal-login.js'
+
+async function checkLayout(page: Page, button: Locator, custom: boolean) {
+  const desktop = page.viewportSize()
+  if (!desktop) throw new Error('Missing browser viewport')
+  for (const viewport of [desktop, { width: 320, height: 640 }]) {
+    await page.setViewportSize(viewport)
+    const usable = await button.evaluate(async (element, custom) => {
+      await document.fonts.ready
+      if (!(element instanceof HTMLButtonElement) || element.disabled) return false
+      // Auth0 also includes a hidden password field on the identifier screen.
+      const field = element.form?.querySelector(
+        location.pathname === '/u/login/password' ? 'input[type=password]' : 'input[name=username], input[name=email]',
+      )
+      const prompt = custom ? element.closest('#bl-prompt') : document.body
+      if (!(field instanceof HTMLInputElement) || field.disabled || !prompt?.contains(field)) return false
+      const bounds = prompt.getBoundingClientRect()
+      return (
+        document.documentElement.scrollWidth <= innerWidth &&
+        [field, element].every((control) => {
+          if (!control.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false
+          const { left, right, width, height } = control.getBoundingClientRect()
+          return (
+            width > 0 && height > 0 && left >= Math.max(0, bounds.left) && right <= Math.min(innerWidth, bounds.right)
+          )
+        })
+      )
+    }, custom)
+    if (!usable) throw new Error('Unusable hosted form')
+    const showScene = viewport.width > 900
+    if (
+      custom &&
+      (!(await page.locator('#bl-brand svg').isVisible()) ||
+        (await page.locator('#bl-scene').isVisible()) !== showScene)
+    )
+      throw new Error('Unexpected page layout')
+  }
+  await page.setViewportSize(desktop)
+}
+
+// This anonymous tab is discarded after preview. Keep Auth0's live widget and its styles,
+// but replace the native full-page container with the proposed production layout.
+export async function verifyDevPreview(page: Page) {
+  const { theme } = await new FileBrandingSource().load('prod')
+  const template = pageTemplate(theme).replace('{%- auth0:head -%}', '')
+  const target = parseTarget(targets, 'dev')
+  const issuer = new URL(target.publicOidcIssuer).origin
+  let screen = 'sign-in'
+  try {
+    await page.goto(target.stackOrigin + '/dashboard/images', { waitUntil: 'domcontentloaded' })
+    for (const path of ['/u/login/identifier', '/u/signup/identifier']) {
+      await page.waitForURL((url) => url.origin === issuer && url.pathname === path)
+      await page.getByRole('main').evaluate((widget, source) => {
+        const shell = new DOMParser().parseFromString(source, 'text/html')
+        const slot = shell.getElementById('bl-prompt')
+        const style = shell.head.querySelector('style')
+        if (!slot || !style) throw new Error('Missing production layout')
+        slot.replaceChildren(widget)
+        document.head.append(style)
+        document.body.replaceWith(shell.body)
+      }, template)
+      const form = page.locator('#bl-prompt form').filter({ has: page.getByRole('textbox') })
+      await checkLayout(page, form.getByRole('button'), true)
+      if (path === '/u/login/identifier') {
+        screen = 'signup'
+        const href = await page.locator('#bl-prompt a[href*="/u/signup/identifier"]').getAttribute('href')
+        const signup = new URL(href ?? '', page.url())
+        if (
+          signup.origin !== issuer ||
+          signup.pathname !== '/u/signup/identifier' ||
+          signup.username ||
+          signup.password
+        )
+          throw new Error()
+        await page.goto(signup.href, { waitUntil: 'domcontentloaded' })
+      }
+    }
+  } catch {
+    throw new Error('Dev preview failed at ' + screen)
+  }
+}
 
 async function checkPrompt(page: Page, title: string, action: string, theme: JsonObject) {
   await page.getByRole('heading', { name: title, exact: true }).waitFor()
@@ -22,10 +102,7 @@ async function checkPrompt(page: Page, title: string, action: string, theme: Jso
   }
   const matches = await button.evaluate(
     async (element, expected) => {
-      if (expected.custom) {
-        const mark = document.querySelector('#bl-brand svg')
-        if (!mark?.getBoundingClientRect().height || !element.closest('#bl-prompt')) return false
-      } else {
+      if (!expected.custom) {
         const logo = [...document.images].find((image) => image.currentSrc === expected.logo)
         if (!logo || logo.getBoundingClientRect().height !== expected.height) return false
         await logo.decode()
@@ -56,18 +133,7 @@ async function checkPrompt(page: Page, title: string, action: string, theme: Jso
     },
   )
   if (!matches) throw new Error('Unexpected hosted theme')
-  if (widget.logo_position !== 'none') return
-
-  const desktop = page.viewportSize()
-  const scene = page.locator('#bl-scene')
-  if (!desktop || !(await scene.isVisible())) throw new Error('Missing desktop illustration')
-  await page.setViewportSize({ width: 320, height: 640 })
-  const fits = await button.evaluate((element) => {
-    const { left, right } = element.getBoundingClientRect()
-    return document.documentElement.scrollWidth <= innerWidth && left >= 0 && right <= innerWidth
-  })
-  if (!fits || (await scene.isVisible())) throw new Error('Unexpected mobile layout')
-  await page.setViewportSize(desktop)
+  await checkLayout(page, button, widget.logo_position === 'none')
 }
 
 // Pin the controls to the checked document. A locator could resolve again after navigation.
@@ -205,7 +271,7 @@ export async function verifyHostedLogin(
   }
 }
 
-export async function runHostedLogin(env: NodeJS.ProcessEnv, theme: JsonObject, signal?: AbortSignal) {
+async function withBrowser(verify: (page: Page) => Promise<void>, signal?: AbortSignal) {
   if (process.env.DEBUG || process.env.NODE_DEBUG || process.env.PWDEBUG)
     throw new Error('Disable browser debug logging')
   signal?.throwIfAborted()
@@ -222,11 +288,19 @@ export async function runHostedLogin(env: NodeJS.ProcessEnv, theme: JsonObject, 
     signal?.throwIfAborted()
     const page = await browser.newPage({ locale: 'en-US', serviceWorkers: 'block', acceptDownloads: false })
     page.setDefaultTimeout(20000)
-    await verifyHostedLogin(page, env, theme, (ms) => wait(ms, undefined, { signal }))
+    await verify(page)
     signal?.throwIfAborted()
-    console.log('Verified hosted login')
   } finally {
     signal?.removeEventListener('abort', interrupt)
     await browser.close()
   }
+}
+
+export async function runDevPreview() {
+  await withBrowser(verifyDevPreview)
+}
+
+export async function runHostedLogin(env: NodeJS.ProcessEnv, theme: JsonObject, signal?: AbortSignal) {
+  await withBrowser((page) => verifyHostedLogin(page, env, theme, (ms) => wait(ms, undefined, { signal })), signal)
+  console.log('Verified hosted login')
 }

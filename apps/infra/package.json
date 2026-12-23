@@ -42,7 +42,6 @@
   },
   "devDependencies": {
     "@actions/expressions": "0.3.61",
-    "@aws-sdk/client-s3": "3.1127.0",
     "@google-cloud/secret-manager": "^7.0.0",
     "@google-cloud/storage": "^8.0.1",
     "@pulumi/aws": "^7.24.0",

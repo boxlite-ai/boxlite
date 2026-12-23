@@ -11,7 +11,7 @@ import loginPrompt from '../branding/prompts/en/login-id.json' with { type: 'jso
 import passwordPrompt from '../branding/prompts/en/login-password.json' with { type: 'json' }
 import signupPrompt from '../branding/prompts/en/signup-id.json' with { type: 'json' }
 import targets from '../targets.json' with { type: 'json' }
-import { verifyHostedLogin } from './hosted-login.js'
+import { verifyDevPreview, verifyHostedLogin } from './hosted-login.js'
 import { pageTemplate } from '../page-template.js'
 import { FileBrandingSource, type JsonObject } from '../universal-login.js'
 
@@ -41,8 +41,8 @@ const dev = {
   AUTH0_BRANDING_TEST_PASSWORD: 'fake-password',
 }
 
-async function exercise(env: NodeJS.ProcessEnv, fault = '', error?: string) {
-  const stage = env.STAGE === 'prod' ? 'prod' : 'dev'
+async function exercise(env: NodeJS.ProcessEnv | 'preview', fault = '', error?: string) {
+  const stage = env !== 'preview' && env.STAGE === 'prod' ? 'prod' : 'dev'
   const { stackOrigin, publicOidcIssuer, apiOrigin } = targets[stage]
   const issuer = new URL(publicOidcIssuer).origin
   const login = '/u/login/identifier'
@@ -70,21 +70,25 @@ async function exercise(env: NodeJS.ProcessEnv, fault = '', error?: string) {
   const prompt = (path: string) => {
     const copy = path === signup ? signUp : path === login ? signIn : passwordPrompt['login-password']
     const title = text(copy.title) + (fault === 'copy' ? ' (stale)' : '')
-    const button = text(copy.buttonText)
+    const button = fault === 'translated' ? 'Weiter' : text(copy.buttonText)
     const override = fault === 'form' && path === password ? 'formaction="https://other.test/"' : ''
     const head = `<style>
       @font-face{font-family:Scout;src:url(${font})}
       body{font-family:Scout;background:${background}}main{background:${colors.widget_background}}
       ${fault === 'overflow' ? 'form{min-width:400px}' : ''}
+      ${fault === 'signup overflow' && path === signup ? '#bl-prompt form{min-width:400px}' : ''}
+      ${fault === 'invisible' ? '@media(max-width:320px){#bl-prompt input{opacity:0}}' : ''}
       button{background:${fault === 'color' ? 'transparent' : colors.primary_button};color:${colors.primary_button_label};border-radius:${radius}px}
     </style>`
     const logo = stage === 'dev' ? `<img src="${widget.logo_url}" height="${widget.logo_height}">` : ''
-    const markup = `<main>${logo}
-    <h1>${title}</h1><form method="post" action="${path}">
+    const markup = `<main><section>${logo}
+    <h1>${fault === 'translated' ? 'Konto' : title}</h1><form method="post" action="${path}">
       <button name="action" value="default" aria-hidden="true" tabindex="-1" style="opacity:0">${button}</button>
-      <input name="${path === password ? 'password' : 'username'}" type="${path === password ? 'password' : 'text'}">
+      <input name="${path === password ? 'password' : path === signup ? 'email' : 'username'}" type="${path === password ? 'password' : 'text'}">
+      ${path === login ? '<input type="password" hidden>' : ''}
       <button name="action" value="default" ${override}>${button}</button></form>
-    <a href="${signup}">${text(signIn.signupActionLinkText)}</a><a href="${login}">${text(signUp.loginActionLinkText)}</a></main>`
+    <a href="${fault === 'foreign signup' ? 'https://other.test' : ''}${signup}">${fault === 'translated' ? 'Registrieren' : text(signIn.signupActionLinkText)}</a>
+    <a href="${login}">${text(signUp.loginActionLinkText)}</a></section></main>`
     if (stage === 'prod' && fault !== 'missing page') {
       const template = pageTemplate(theme)
         .replace('{%- auth0:head -%}', () => head)
@@ -146,10 +150,16 @@ async function exercise(env: NodeJS.ProcessEnv, fault = '', error?: string) {
         })
       return route.abort()
     })
-    const result = verifyHostedLogin(page, env, theme, async (ms: number) => {
-      pauses.push(ms)
-    })
-    if (error) await assert.rejects(result, { message: 'Hosted login failed at ' + error })
+    const result =
+      env === 'preview'
+        ? verifyDevPreview(page)
+        : verifyHostedLogin(page, env, theme, async (ms: number) => {
+            pauses.push(ms)
+          })
+    if (error)
+      await assert.rejects(result, {
+        message: (env === 'preview' ? 'Dev preview' : 'Hosted login') + ' failed at ' + error,
+      })
     else await result
     if (fault === 'propagating') assert.equal(pauses.length, 1)
     return { posts, sessions }
@@ -160,6 +170,19 @@ async function exercise(env: NodeJS.ProcessEnv, fault = '', error?: string) {
 
 test('a fresh Console visit requires a direct redirect without an intermediate sign-in button', async () => {
   assert.deepEqual((await exercise(dev, 'interstitial', 'hosted sign-in')).posts, [])
+})
+
+test('dev rejects a prompt that overflows on phones before entering credentials', async () => {
+  assert.deepEqual((await exercise(dev, 'overflow', 'hosted sign-in')).posts, [])
+})
+
+test('the anonymous preview wraps both live dev forms without depending on their copy or submitting them', async () => {
+  assert.deepEqual(await exercise('preview', 'translated'), { posts: [], sessions: 0 })
+  assert.deepEqual(await exercise('preview', 'overflow', 'sign-in'), { posts: [], sessions: 0 })
+  assert.deepEqual(await exercise('preview', 'invisible', 'sign-in'), { posts: [], sessions: 0 })
+  assert.deepEqual(await exercise('preview', 'signup overflow', 'signup'), { posts: [], sessions: 0 })
+  assert.deepEqual(await exercise('preview', 'foreign signup', 'signup'), { posts: [], sessions: 0 })
+  assert.deepEqual(await exercise('preview', 'interstitial', 'sign-in'), { posts: [], sessions: 0 })
 })
 
 test('dev signs in with the selected account and checks its identity again after reload', async () => {

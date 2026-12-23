@@ -11,13 +11,8 @@
     #bl-brand { gap:10px; color:@@body_text@@; font:700 23px/1 system-ui,sans-serif; letter-spacing:-.045em; }
     #bl-prompt { margin:auto; width:100%; min-width:0; max-width:400px; display:grid;
       grid-template-columns:minmax(0,1fr); justify-items:center; }
-    #bl-prompt > div, #bl-prompt main {
-      width:100%; min-width:0; min-height:0; background:transparent; padding:0;
-    }
-    #bl-prompt main > section, #bl-prompt main > section > div { max-width:100%; min-width:0; }
-    @media(max-width:420px) {
-      #bl-prompt main > section > div > div > :is(header, div) { padding-inline:24px; }
-    }
+    #bl-prompt main { display:block; width:100%; min-height:0; padding:0; }
+    #bl-prompt :is(section, div) { max-width:100%; }
     #bl-prompt h1 { font-size:clamp(26px,2vw,32px); line-height:1.18; letter-spacing:-.035em; }
     /*@@SANS@@*/
     #bl-links { gap:24px; font:13px/24px system-ui,sans-serif; }

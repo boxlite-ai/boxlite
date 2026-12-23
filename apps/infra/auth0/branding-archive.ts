@@ -1,40 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 BoxLite AI
 
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { Storage } from '@google-cloud/storage'
-import { runnerArtifactsBucket } from 'mdeploy/runner-binary'
-import { loadConfig } from 'mstage/config'
-import { resolveHome } from 'mstage/home'
-import { resolveScope } from 'mstage/scope'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join } from 'node:path'
 
 export interface BrandingArchive {
   create(key: string, data: string): Promise<void>
+  read(key: string): string | undefined
 }
 
-// Use the private state bucket on GCP. AWS restricts state to SST keys,
-// so use the stage's private artifact bucket outside the Runner prefix.
-export async function openArchive(stage: string): Promise<BrandingArchive> {
-  const config = loadConfig()
-  const scope = resolveScope({ options: { stage }, config, environment: process.env })
-  if (scope.roleArn) throw new Error('The Auth0 archive writer forbids role chaining')
-  const home = await resolveHome({ scope })
-  const { identity } = home
-  if (identity.home === 'aws') {
-    const { tenant: accountId } = await identity.whoami()
-    if (!accountId || !/^\d{12}$/.test(accountId)) throw new Error('Invalid deployment account')
-    const Bucket = runnerArtifactsBucket({ app: config.app, stage, accountId })
-    const s3 = new S3Client({ region: scope.region, credentials: identity.credentials })
-    return {
-      async create(Key, Body) {
-        await s3.send(new PutObjectCommand({ Bucket, Key, Body, IfNoneMatch: '*' }))
-      },
-    }
+// Keep tenant data out of public Actions artifacts. The cleanup step runs on this same runner.
+export function openArchive(root = process.env.RUNNER_TEMP): BrandingArchive {
+  if (!root || !isAbsolute(root)) throw new Error('Missing private runner directory')
+  const file = (key: string) => {
+    if (!/^auth0-branding\/(dev|prod)\/[1-9]\d*-[1-9]\d*\/(before|verified|restored|attempt-\d+)\.json$/.test(key))
+      throw new Error('Invalid recovery key')
+    return join(root, key)
   }
-  const bucket = new Storage({ projectId: scope.project ?? undefined }).bucket(await home.stateBucket())
   return {
     async create(key, data) {
-      await bucket.file(key).save(data, { resumable: false, preconditionOpts: { ifGenerationMatch: 0 } })
+      const path = file(key)
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+      writeFileSync(path, data, { mode: 0o600, flag: 'wx', flush: true })
+    },
+    read(key) {
+      const path = file(key)
+      return existsSync(path) ? readFileSync(path, 'utf8') : undefined
     },
   }
 }

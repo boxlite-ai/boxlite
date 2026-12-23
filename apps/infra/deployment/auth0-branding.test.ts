@@ -25,22 +25,8 @@ for (const name of ['mbuild-release', 'mdeploy-all']) {
 }
 
 const branding = workflow('auth0-branding')
-const { check, dev, prod } = branding.jobs
+const { check, plan, dev, prod } = branding.jobs
 
-test('snapshot writers use separate environments and identities from deployment', () => {
-  for (const [stage, job] of Object.entries({ dev, prod })) {
-    assert.equal(job.environment, 'auth0-' + stage)
-    assert.equal(job.env.STAGE, stage)
-    const aws = job.steps.find((step: any) => step.uses?.startsWith('aws-actions/'))
-    const gcp = job.steps.find((step: any) => step.uses?.startsWith('google-github-actions/auth@'))
-    assert.equal(
-      aws.with['role-to-assume'],
-      'arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/boxlite-${{ env.STAGE }}-auth0-archive',
-    )
-    assert.equal(gcp.with.service_account, '${{ vars.AUTH0_ARCHIVE_SERVICE_ACCOUNT }}')
-    assert.doesNotMatch(JSON.stringify(job), /github-deploy|GCP_DEPLOYER/)
-  }
-})
 const repository = 'boxlite-ai/boxlite'
 const main = 'refs/heads/main'
 const release = {
@@ -56,7 +42,7 @@ function allowed(expression: string, context: Record<string, unknown>) {
   return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString() === 'true'
 }
 
-test('only trusted main runs and successful main release dispatches can start preflight', () => {
+test('only trusted main runs and main release dispatches can start preflight', () => {
   assert.deepEqual(Object.keys(branding.on).sort(), ['push', 'workflow_dispatch', 'workflow_run'])
   assert.deepEqual(branding.on.push.branches, ['main'])
   assert.deepEqual(branding.on.workflow_run, {
@@ -78,56 +64,79 @@ test('only trusted main runs and successful main release dispatches can start pr
     { head_branch: 'other' },
     { path: '.github/workflows/other.yml' },
     { event: 'pull_request' },
-    { conclusion: 'failure' },
   ])
     assert.equal(trigger('workflow_run', upstream), false)
+  assert.equal(trigger('workflow_run', { conclusion: 'failure' }), true)
   assert.equal(trigger('pull_request'), false)
   assert.doesNotMatch(JSON.stringify(branding), /download-artifact|workflow_run\.head_sha/)
 })
 
-test('retry skips only verified production inputs and always checks manual dispatches', () => {
-  const event = { GITHUB_EVENT_NAME: 'workflow_run', BUILDER_ID: '17' }
-  const revision = 'a'.repeat(40)
-  const run = { ...release, id: 2, run_attempt: 3, head_sha: revision }
-  const history =
-    (conclusion: string, runs = [{ ...run, id: 3 }, run]) =>
-    (path: string) => {
-      if (path === 'workflows/mbuild-release.yml') return { id: 17 }
-      if (path === 'workflows/auth0-branding.yml/runs?branch=main&status=completed&per_page=20&page=1')
-        return { workflow_runs: runs }
-      if (path === 'runs/3/attempts/3/jobs') return { jobs: [{ name: 'prod', conclusion: 'skipped' }] }
-      assert.equal(path, 'runs/2/attempts/3/jobs')
-      return { jobs: [{ name: 'prod', conclusion }] }
-    }
-  const unexpected = () => assert.fail('unexpected API or Git read')
-  assert.equal(
-    pending(event, history('success'), (ref) => {
-      assert.equal(ref, revision)
-      return false
+const builder = { GITHUB_EVENT_NAME: 'workflow_run', BUILDER_ID: '17', BUILDER_RUN: '24', BUILDER_ATTEMPT: '3' }
+
+test('only release events require a trusted builder and a positive run and attempt', async () => {
+  const unexpected = () => assert.fail('unexpected API read')
+  for (const GITHUB_EVENT_NAME of ['push', 'workflow_dispatch'])
+    assert.equal(await pending({ GITHUB_EVENT_NAME }, unexpected), true)
+  for (const invalid of [
+    { GITHUB_EVENT_NAME: 'pull_request' },
+    { BUILDER_ID: '' },
+    { BUILDER_RUN: '../42' },
+    { BUILDER_ATTEMPT: '0' },
+    { BUILDER_ATTEMPT: undefined },
+  ])
+    await assert.rejects(pending({ ...builder, ...invalid }, unexpected), /Unexpected branding trigger/)
+  await assert.rejects(
+    pending(builder, () => 18),
+    /Unexpected branding trigger/,
+  )
+  await assert.rejects(
+    pending(builder, () => {
+      throw new Error('denied')
     }),
-    false,
-  )
-  assert.equal(
-    pending(event, history('success'), () => true),
-    true,
-  )
-  for (const result of ['failure', 'cancelled', 'skipped'])
-    assert.equal(pending(event, history(result), unexpected), true)
-  assert.equal(pending(event, history('success', []), unexpected), true)
-  assert.equal(pending(event, history('success', [{ ...run, head_branch: 'other' }]), unexpected), true)
-  assert.throws(() => pending({ ...event, BUILDER_ID: '18' }, history('success')), /Unexpected branding trigger/)
-  assert.throws(
-    () =>
-      pending(event, () => {
-        throw new Error('denied')
-      }),
     /denied/,
   )
-  for (const GITHUB_EVENT_NAME of ['push', 'workflow_dispatch'])
-    assert.equal(pending({ GITHUB_EVENT_NAME }, unexpected), true)
 })
 
-test('post-approval freshness and retries compare only the watched main inputs', (t) => {
+test('each published release checks live branding even with unchanged inputs and a failed sibling', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'auth0-release-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  writeFileSync(
+    join(cwd, 'gh'),
+    `#!/bin/sh
+case "$*" in
+  'api repos/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml') echo '{"id":17}' ;;
+  'api --paginate --slurp repos/boxlite-ai/boxlite/actions/runs/24/attempts/3/jobs?per_page=20') echo "$JOBS" ;;
+  *) exit 1 ;;
+esac
+`,
+    { mode: 0o755 },
+  )
+  const published = { name: workflow('mbuild-release').jobs.finalize.name, status: 'completed', conclusion: 'success' }
+  const failed = { ...published, name: 'Production deployment', conclusion: 'failure' }
+  const checkRelease = (...pages: (typeof published)[][]) => {
+    const result = spawnSync(process.execPath, ['--import', 'tsx', 'deployment/auth0-branding.ts', '--pending'], {
+      cwd: dirname(import.meta.dirname),
+      encoding: 'utf8',
+      env: {
+        ...builder,
+        PATH: cwd + ':' + process.env.PATH,
+        JOBS: JSON.stringify(pages.map((jobs) => ({ jobs }))),
+        NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE,
+      },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  assert.equal(checkRelease([failed], [published]), 'pending=true')
+  assert.equal(checkRelease([published], [failed]), 'pending=true')
+  for (const conclusion of ['skipped', 'failure', 'cancelled'])
+    assert.equal(checkRelease([{ ...published, conclusion }]), 'pending=false', conclusion)
+  assert.equal(checkRelease([{ ...published, status: 'in_progress' }]), 'pending=false')
+  assert.equal(checkRelease([failed]), 'pending=false')
+  assert.equal(checkRelease([published], [published]), 'pending=false')
+})
+
+test('post-approval freshness compares only the watched main inputs', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'auth0-workflow-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const git = (...args: string[]) =>
@@ -149,18 +158,7 @@ test('post-approval freshness and retries compare only the watched main inputs',
   git('checkout', '--quiet', '--detach')
   const docs = tree('apps/infra/auth0/branding/README.md')
   git('update-ref', main, docs)
-  writeFileSync(
-    join(cwd, 'gh'),
-    `#!/bin/sh
-case "$1 $2" in
-  'api repos/boxlite-ai/boxlite/actions/workflows/mbuild-release.yml') echo '{"id":17}' ;;
-  'api repos/boxlite-ai/boxlite/actions/workflows/auth0-branding.yml/runs?'*) echo '{"workflow_runs":[]}' ;;
-  *) exit 1 ;;
-esac
-`,
-    { mode: 0o755 },
-  )
-  const cli = (mode: string, builder = '17') =>
+  const cli = (mode: string) =>
     spawnSync(process.execPath, ['--import', 'tsx', 'deployment/auth0-branding.ts', mode], {
       cwd: dirname(import.meta.dirname),
       encoding: 'utf8',
@@ -169,17 +167,9 @@ esac
         GIT_DIR: join(cwd, '.git'),
         GIT_WORK_TREE: cwd,
         GIT_ALLOW_PROTOCOL: 'file',
-        GITHUB_EVENT_NAME: 'workflow_run',
-        BUILDER_ID: builder,
         NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE,
       },
     })
-  const retry = cli('--pending')
-  assert.equal(retry.status, 0, retry.stderr)
-  assert.equal(retry.stdout, 'pending=true\n')
-  const denied = cli('--pending', '18')
-  assert.equal(denied.status, 1)
-  assert.match(denied.stderr, /Unexpected branding trigger/)
   assert.match(cli('--invalid').stderr, /Expected --pending or --current/)
   const current = cli('--current')
   assert.equal(current.status, 0, current.stderr)
@@ -201,36 +191,63 @@ esac
   assert.throws(() => inputsChanged('--upload-pack=other', cwd), /Invalid branding comparison/)
 })
 
-test('public assets and offline fixture gate both protected writes at one revision', () => {
+test('only nonempty plans reach the live dev preview and protected production writer', () => {
   assert.deepEqual(branding.concurrency, { group: 'auth0-branding', 'cancel-in-progress': false, queue: 'max' })
-  assert.deepEqual(Object.keys(branding.jobs), ['check', 'dev', 'prod'])
+  assert.deepEqual(Object.keys(branding.jobs), ['check', 'plan', 'dev', 'prod'])
+  assert.deepEqual(branding.permissions, { contents: 'read' })
   assert.deepEqual(check.permissions, { contents: 'read', actions: 'read' })
-  assert.doesNotMatch(JSON.stringify(check), /secrets\.|--apply/)
+  for (const job of [check, plan, dev, prod])
+    assert.deepEqual(job.steps[0].with, { ref: '${{ github.sha }}', 'persist-credentials': false })
+  assert.doesNotMatch(JSON.stringify([check, dev]), /secrets\.|--apply/)
   assert.equal(check.outputs.pending, '${{ steps.retry.outputs.pending }}')
-  const [retry, assets, fixture] = check.steps.slice(-3)
+  const retry = check.steps.at(-1)
   assert.equal(retry.env.BUILDER_ID, '${{ github.event.workflow_run.workflow_id }}')
+  assert.equal(retry.env.BUILDER_RUN, '${{ github.event.workflow_run.id }}')
+  assert.equal(retry.env.BUILDER_ATTEMPT, '${{ github.event.workflow_run.run_attempt }}')
   assert.equal(retry.run, 'node --import tsx deployment/auth0-branding.ts --pending >> "$GITHUB_OUTPUT"')
-  assert.match(assets.run, /sync-branding.ts --assets$/)
-  assert.match(fixture.run, /--test auth0\/tests\/hosted-login.spec.ts$/)
-  for (const step of [assets, fixture]) {
-    assert.equal(step.if, "steps.retry.outputs.pending == 'true'")
-    assert.equal(step['continue-on-error'], undefined)
-  }
+  assert.equal(plan.environment, 'auth0-plan')
+  assert.equal(prod.environment, 'auth0-prod')
+  assert.equal(plan.outputs.changed, '${{ steps.preview.outputs.changed }}')
+  assert.equal(plan.outputs.digest, '${{ steps.preview.outputs.digest }}')
+  assert.match(plan.steps.at(-1).run, /--preview$/)
+  assert.doesNotMatch(JSON.stringify(plan), /--apply|--restore/)
   const github = { ref: main, sha: 'a'.repeat(40) }
-  const ready = (pending: string) => allowed(dev.if, { github, needs: { check: { outputs: { pending } } } })
+  const ready = (pending: string) => allowed(plan.if, { github, needs: { check: { outputs: { pending } } } })
+  const preview = (changed: string) => allowed(dev.if, { github, needs: { plan: { outputs: { changed } } } })
   const promote = (verified: string) => allowed(prod.if, { github, needs: { dev: { outputs: { verified } } } })
   assert.ok(ready('true') && !ready('false'))
+  assert.ok(preview('true') && !preview('false') && !preview(''))
   assert.ok(promote(github.sha) && !promote('b'.repeat(40)) && !promote(''))
-  for (const job of [check, dev, prod])
-    assert.deepEqual(job.steps[0].with, { ref: '${{ github.sha }}', 'persist-credentials': false })
-  for (const job of [dev, prod]) {
-    assert.deepEqual(job.permissions, { contents: 'read', 'id-token': 'write' })
-    assert.equal(job.steps.at(-2).run, 'node --import tsx deployment/auth0-branding.ts --current')
-    assert.match(job.steps.at(-1).run, /^node --conditions=development --import tsx auth0\/sync-branding.ts --apply/)
-    assert.equal(job.steps.at(-1).env.AUTH0_BRANDING_CLIENT_SECRET, '${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}')
+  assert.equal(dev.needs, 'plan')
+  const [assets, fixture, layout] = dev.steps.slice(-3)
+  assert.match(assets.run, /sync-branding\.ts --assets$/)
+  assert.match(fixture.run, /--test auth0\/tests\/hosted-login.spec.ts$/)
+  assert.match(layout.run, /--dev-preview\necho "verified=\$GITHUB_SHA" >> "\$GITHUB_OUTPUT"/)
+  for (const step of [assets, fixture, layout]) assert.equal(step['continue-on-error'], undefined)
+  assert.equal(dev.outputs.verified, '${{ steps.layout.outputs.verified }}')
+  assert.equal(dev.outputs.digest, '${{ needs.plan.outputs.digest }}')
+  assert.equal(prod.env.AUTH0_PLAN_DIGEST, '${{ needs.dev.outputs.digest }}')
+  assert.equal(prod.env.VERIFIED_DEV_SHA, '${{ needs.dev.outputs.verified }}')
+  assert.equal(prod.steps.at(-3).run, 'node --import tsx deployment/auth0-branding.ts --current')
+  for (const step of [plan.steps.at(-1), prod.steps.at(-2), prod.steps.at(-1)]) {
+    assert.equal(step.env.STAGE, 'prod')
+    assert.equal(step.env.AUTH0_BRANDING_CLIENT_SECRET, '${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}')
   }
-  assert.equal(dev.outputs.verified, '${{ steps.apply.outputs.verified }}')
-  assert.match(dev.steps.at(-1).run, /--apply\necho "verified=\$GITHUB_SHA" >> "\$GITHUB_OUTPUT"/)
-  assert.equal(prod.steps.at(-1).env.VERIFIED_DEV_SHA, '${{ needs.dev.outputs.verified }}')
-  assert.doesNotMatch(JSON.stringify(prod), /AUTH0_BRANDING_TEST_/)
+  assert.doesNotMatch(JSON.stringify(branding), /AUTH0_BRANDING_TEST_/)
+})
+
+test('the branding workflow cannot mint cloud publisher tokens', () => {
+  assert.doesNotMatch(JSON.stringify(branding), /id-token|google-github-actions|aws-actions|upload-artifact/)
+})
+
+test('a cancelled or timed-out apply has a separate recovery step in the same job', () => {
+  const apply = prod.steps.findIndex((step: any) => step.run?.includes('--apply'))
+  assert.ok(apply >= 0)
+  const recovery = prod.steps[apply + 1]
+  assert.ok(recovery, 'apply has no independent recovery step')
+  assert.equal(recovery.if, 'failure() || cancelled()')
+  assert.match(recovery.run, /sync-branding\.ts --restore$/)
+  assert.match(prod.steps[apply].run, /^exec node .* --apply$/)
+  assert.ok(prod['timeout-minutes'] > prod.steps[apply]['timeout-minutes'] + recovery['timeout-minutes'])
+  assert.equal(recovery.env.AUTH0_BRANDING_CLIENT_SECRET, '${{ secrets.AUTH0_BRANDING_CLIENT_SECRET }}')
 })

@@ -1821,10 +1821,10 @@ test('every workflow that selects a deployment Environment does so from an allow
       // Reusable deploy workflows inherit an allowlisted stage from their callers.
       const byHand = workflow.on?.workflow_dispatch !== undefined
       if (entry === 'auth0-branding.yml') {
-        assert.ok(jobName === 'dev' || jobName === 'prod', `${where} is not an approved branding stage`)
+        assert.ok(jobName === 'plan' || jobName === 'prod', `${where} is not an approved branding stage`)
         assert.equal(environment, 'auth0-' + jobName, `${where} must use its own Environment`)
-        assert.equal(job.env.STAGE, jobName)
-        assert.equal(job.needs, jobName === 'dev' ? 'check' : 'dev')
+        assert.equal(job.needs, jobName === 'plan' ? 'check' : 'dev')
+        assert.equal(job.steps.at(-1).env.STAGE, 'prod')
         assert.equal(job.steps[0].with.ref, '${{ github.sha }}')
       } else if (workflow.on?.workflow_run !== undefined) {
         assert.deepEqual(Object.keys(workflow.on), ['workflow_run'], `${where} can also be triggered outside its builder`)

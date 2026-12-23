@@ -49,11 +49,16 @@ function tenant(stage: 'dev' | 'prod' = 'dev') {
   }
   if (stage === 'prod') resources[pagePath] = { body: pageTemplate(previous), extra: true }
   const documents = new Map<string, string>()
+  const markers = new Map<string, string>()
   const archive = {
+    read(key: string) {
+      return documents.get(key) ?? markers.get(key)
+    },
     async create(key: string, data: string) {
       if (faults.archive && key.endsWith('verified.json')) throw new Error('could not save verification')
-      if (documents.has(key)) throw new Error('immutable archive')
-      documents.set(key, data)
+      const target = key.endsWith('before.json') || key.endsWith('verified.json') ? documents : markers
+      if (target.has(key)) throw new Error('immutable archive')
+      target.set(key, data)
     },
   }
   const writes: { path: string; patch: JsonObject }[] = []
@@ -122,6 +127,9 @@ function tenant(stage: 'dev' | 'prod' = 'dev') {
     writes,
     faults,
     documents,
+    markers,
+    restore: () =>
+      syncBranding(env, http, { archive, restore: true, verify: async () => assert.fail('unexpected browser') }),
     controller,
     http,
     preview: () => syncBranding(env, http),
@@ -390,4 +398,107 @@ test('public asset checks need no client and reject missing assets or unsupporte
   faults.badAsset = true
   await assert.rejects(checkAssets('dev', http), /digest mismatch/)
   await assert.rejects(checkAssets('stage', http), /invalid branding stage/)
+})
+
+test('a failed recovery preserves the original login failure and the conflicting resource', async () => {
+  const t = tenant('prod')
+  const failure = new Error('hosted check failed')
+  await assert.rejects(
+    t.run(async () => {
+      t.resources[pagePath].body = 'other owner'
+      throw failure
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof AggregateError, 'restore replaced the original error')
+      assert.equal(error.errors[0], failure)
+      assert.match(error.errors[1].message, /templates\/universal-login/)
+      return true
+    },
+  )
+  assert.equal(t.resources[pagePath].body, 'other owner')
+  assert.deepEqual(t.resources[verifyPath].style, { css: '' })
+})
+
+test('a dry run never exposes tenant identifiers and detects one changed prompt on the same commit', async (t) => {
+  const fixture = tenant('prod')
+  const messages: string[] = []
+  t.mock.method(console, 'log', (value: string) => messages.push(value))
+  await fixture.preview()
+  assert.doesNotMatch(messages.join('\n'), /ap_verify|ap_link|thm_1|test-secret/)
+  assert.equal(fixture.writes.length, 0)
+  await fixture.run()
+  messages.length = 0
+  await fixture.preview()
+  assert.equal(messages.filter((message) => message.startsWith('Would update')).length, 0)
+  const item = fixture.resources[login]['login-id'] as JsonObject
+  item.invitationTitle = 'Keep this invitation'
+  item.title = 'Managed drift'
+  await fixture.preview()
+  assert.equal(messages.filter((message) => message.startsWith('Would update')).length, 1)
+  assert.doesNotMatch(messages.join('\n'), /Managed drift|Keep this invitation/)
+  fixture.env.GITHUB_RUN_ATTEMPT = '2'
+  const count = fixture.writes.length
+  await fixture.run()
+  assert.deepEqual(
+    fixture.writes.slice(count).map((write) => write.path),
+    [login],
+  )
+  assert.equal((fixture.resources[login]['login-id'] as JsonObject).invitationTitle, 'Keep this invitation')
+})
+
+test('an obsolete plan cannot write a different live change after approval', async () => {
+  const t = tenant('prod')
+  Object.assign(t.env, { AUTH0_PLAN_DIGEST: '0'.repeat(64) })
+  await assert.rejects(t.run(), /plan changed/)
+  assert.deepEqual(t.writes, [])
+})
+
+test('recovery restores owned text while keeping new English overrides from the operator', async () => {
+  const t = tenant('prod')
+  t.resources[login] = { 'login-id': { title: 'Old title' } }
+  await assert.rejects(
+    t.run(async () => {
+      const screen = t.resources[login]['login-id'] as JsonObject
+      screen.invitationTitle = 'An operator update'
+      throw new Error('verification rejected')
+    }),
+  )
+  assert.deepEqual(t.resources[login], {
+    'login-id': { title: 'Old title', invitationTitle: 'An operator update' },
+  })
+})
+
+test('approval binds the exact targets and managed fields, excluding unrelated prompt text', async () => {
+  const t = tenant('prod')
+  const plan = await t.preview()
+  assert.ok(plan)
+  Object.assign(t.env, { AUTH0_PLAN_DIGEST: plan.digest })
+  t.resources[themePath].themeId = 'thm_2'
+  await assert.rejects(t.run(), /plan changed/)
+  assert.deepEqual(t.writes, [])
+  t.resources[themePath].themeId = 'thm_1'
+  t.resources[login] = { 'login-id': { invitationTitle: 'Private operator override' } }
+  assert.equal((await t.preview())?.digest, plan.digest)
+  await t.run()
+  assert.equal((t.resources[login]['login-id'] as JsonObject).invitationTitle, 'Private operator override')
+  for (const value of t.documents.values()) assert.doesNotMatch(value, /Private operator override/)
+})
+
+test('cleanup rejects a snapshot from a different revision and never replays a verified run', async () => {
+  const t = tenant('prod')
+  await t.run()
+  const count = t.writes.length
+  await t.restore()
+  const key = 'auth0-branding/prod/187-1/'
+  t.documents.delete(key + 'verified.json')
+  t.env.GITHUB_SHA = t.env.VERIFIED_DEV_SHA = 'b'.repeat(40)
+  await assert.rejects(t.restore(), /Mismatched branding snapshot/)
+  t.env.GITHUB_SHA = t.env.VERIFIED_DEV_SHA = 'a'.repeat(40)
+  const snapshot = t.documents.get(key + 'before.json')
+  assert.ok(snapshot)
+  const doc = JSON.parse(snapshot)
+  doc.resources[0].write = '/api/v2/users/not-a-theme'
+  t.documents.set(key + 'before.json', JSON.stringify(doc))
+  await assert.rejects(t.restore(), /Invalid recovery target/)
+  assert.equal(t.writes.length, count)
 })
