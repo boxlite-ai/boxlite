@@ -122,6 +122,35 @@ Each run replaces `target/dashboard-quality`. Check the screenshots, axe reports
 
 These lab checks use a returning mock user. They cannot establish live authentication, API latency or complete accessibility.
 
+### Console startup
+
+The browser can download the public frame while the bootstrap script clears the GitHub callback URL.
+Only then can the frame run. Its static dependencies stay separate from the application and optional routes.
+
+```text
+HTML ─┬─ bootstrap → clear callback ─┐
+      └─ preload frame ─────────────┴─ render public frame ─┬─ read public configuration ─┐
+                                                          └─ load application ─────────┴─ check access → Boxes
+```
+
+On a cold visit to `/dashboard/boxes` in production, check the Network panel.
+The frame should download once and the configuration request should start before the main script finishes.
+
+The configuration provider shares the pending or cached result.
+Registration can refresh it.
+Mock builds wait for the service worker before requesting configuration.
+
+Keep the bootstrap group first in [Vite](vite.config.mts). Rolldown assigns shared dependencies to the first matching group.
+Keep application helpers out of bootstrap so URL cleanup runs independently.
+
+The browser checks allow 25 startup scripts before interaction.
+The static sign-in error page must work without any scripts or module preloads.
+Returning from hosted sign-in with Back skips the configuration read and goes home.
+
+Compare the five Lighthouse reports per device, including the `boxlite-fleet-ready` mark for populated rows.
+That mark records browser time in the trace.
+Lighthouse simulates paint times separately.
+
 ## Create Box sizing
 
 New Box presents six named presets from 0.125 to 4 vCPU, retaining the existing
