@@ -1,0 +1,289 @@
+use super::{Command, Inventory, Result, Snapshot};
+use crate::plan_store::{Control, NewPlan};
+use serde_json::{Value, json};
+
+pub(super) struct Change {
+    pub control: Control,
+    pub plan: Option<NewPlan>,
+    pub replace: Option<&'static str>,
+    pub result: Value,
+}
+
+impl Command {
+    pub(super) fn pointer(&self) -> Result<(&str, &str)> {
+        let tag = self.tag.as_deref().ok_or("tag required")?;
+        let hash = self.sha256.as_deref().ok_or("sha256 required")?;
+        if tag.is_empty()
+            || tag.len() > 128
+            || !tag.as_bytes()[0].is_ascii_alphanumeric()
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err("invalid release pointer".into());
+        }
+        Ok((tag, hash))
+    }
+}
+
+pub(super) fn decide(
+    action: &str,
+    cmd: &Command,
+    state: &Snapshot,
+    inventory: Option<&Inventory>,
+    now: u64,
+) -> Result<Change> {
+    let mut c = state.control.clone();
+    let mut plan = None;
+    let mut replace = None;
+    let mut result = json!({"action":action,"request_id":cmd.request_id,"status":"completed","release_id":cmd.release_id});
+    let expiry = match cmd.ttl_ms {
+        Some(0) => return Err("nonpositive ttl".into()),
+        Some(t) => Some(now.checked_add(t).ok_or("expiration overflow")?),
+        None => None,
+    };
+    let renewal = expiry.or_else(|| now.checked_add(900_000));
+    let active = c.pause_state == "active";
+    let release = cmd
+        .release_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 128);
+    let owner = release && c.release_id == cmd.release_id;
+    let paused = owner && c.pause_state == "paused" && c.renew_until_ms.is_some_and(|t| t > now);
+    if cmd.expected_revision.is_some_and(|rev| rev != c.revision) {
+        return Err("stale pool revision".into());
+    }
+    let inv = || {
+        inventory
+            .filter(|i| i.min_instances <= i.max_instances && i.config_version > 0)
+            .ok_or("invalid inventory or limits")
+    };
+    match action {
+        "reserve" | "scale" | "drain" if active => {
+            let i = inv()?;
+            let mut spec = NewPlan {
+                plan_id: cmd.request_id.clone(),
+                request_id: cmd.request_id.clone(),
+                action: action.into(),
+                target_count: 1,
+                config_version: i.config_version,
+                request_spec: json!({"reason":cmd.reason}),
+                expires_at_ms: expiry,
+            };
+            if action == "drain" {
+                let runner = cmd.runner.as_ref().ok_or("runner required")?;
+                if !i.verified
+                    || i.ready
+                        <= i.min_instances
+                            .max(state.manual("floor", now).unwrap_or_default())
+                    || c.stable_candidate_tag.is_none()
+                    || i.mode != "auto"
+                    || state.has_inflight()
+                {
+                    return Err("unsafe drain".into());
+                }
+                spec.request_spec = i.runners.get(runner).ok_or("unknown runner")?.clone();
+                if spec.request_spec["runner_id"] != *runner
+                    || spec.request_spec["stage"] != "planned"
+                {
+                    return Err("ambiguous drain identity".into());
+                }
+                spec.request_spec["plan_id"] = json!(spec.plan_id);
+                result["status"] = json!("in_progress");
+            } else {
+                let requested = cmd.count.ok_or("count required")?;
+                let target = requested.clamp(i.min_instances, i.max_instances);
+                let kind = if action == "reserve" {
+                    "floor"
+                } else {
+                    "takeover"
+                };
+                replace = Some(kind);
+                spec.action = kind.into();
+                spec.target_count = target;
+                result["requested"] = json!(requested);
+                result["target"] = json!(target);
+                if requested != target {
+                    result["limited_by"] = json!(if requested < target {
+                        "minInstances"
+                    } else {
+                        "maxInstances"
+                    });
+                }
+            }
+            plan = Some(spec);
+        }
+        "auto" if active => replace = Some("takeover"),
+        "suspend-scale-in" if active => {
+            c.scale_in_suspended = true;
+            c.suspend_until_ms = expiry;
+        }
+        "resume-scale-in" if active => {
+            c.scale_in_suspended = false;
+            c.suspend_until_ms = None;
+        }
+        "pause" if active && release && c.stable_candidate_tag.is_some() => {
+            c.pause_state = "pausing".into();
+            c.pause_reason = Some(cmd.reason.clone());
+            c.pause_request_id = Some(cmd.request_id.clone());
+            c.release_id = cmd.release_id.clone();
+            c.paused_at_ms = Some(now);
+            c.renew_until_ms = renewal;
+            c.pause_tag = c.stable_candidate_tag.clone();
+            c.pause_sha256 = c.stable_manifest_sha256.clone();
+            result["status"] = json!("in_progress");
+        }
+        "renew" if owner && !active => c.renew_until_ms = renewal,
+        "set-stable" if release && !state.has_inflight() => {
+            cmd.pointer()?;
+            let i = inv()?;
+            let initial = c.stable_candidate_tag.is_none();
+            if !i.verified
+                || i.inflight != 0
+                || i.ready != i.instances
+                || (initial
+                    && (!active
+                        || i.mode != "observe"
+                        || i.instances != 0
+                        || !state.plans.is_empty()))
+                || (!initial && (!paused || i.instances == 0))
+                || cmd.expected_revision != Some(c.revision)
+                || cmd.expected_tag != c.stable_candidate_tag
+                || cmd.expected_sha256 != c.stable_manifest_sha256
+            {
+                return Err("stable pointer precondition failed".into());
+            }
+            c.stable_candidate_tag = cmd.tag.clone();
+            c.stable_manifest_sha256 = cmd.sha256.clone();
+        }
+        "resume" if paused && !state.has_inflight() => {
+            cmd.pointer()?;
+            let i = inv()?;
+            let original = c.pause_tag == cmd.tag && c.pause_sha256 == cmd.sha256;
+            if cmd.tag != c.stable_candidate_tag
+                || cmd.sha256 != c.stable_manifest_sha256
+                || !i.verified
+                || i.ready != i.instances
+                || i.inflight != 0
+                || !match cmd.outcome.as_deref() {
+                    Some("ABORTED") => original && cmd.no_dispatch == Some(true),
+                    Some("SUCCESS") => !original,
+                    Some("ROLLED_BACK") => original,
+                    _ => false,
+                }
+            {
+                return Err("unconfirmed release outcome".into());
+            }
+            c.pause_state = "active".into();
+            c.release_id = None;
+            c.pause_request_id = None;
+            c.pause_reason = None;
+            c.paused_at_ms = None;
+            c.renew_until_ms = None;
+            c.pause_tag = None;
+            c.pause_sha256 = None;
+        }
+        _ => return Err("command denied by pool state or owner".into()),
+    }
+    Ok(Change {
+        control: c,
+        plan,
+        replace,
+        result,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::Role;
+
+    #[test]
+    fn ownership_expiry_and_rollback_guard_the_switch() -> Result<()> {
+        let mut state = Snapshot {
+            control: Control {
+                revision: 1,
+                pause_state: "active".into(),
+                scale_in_suspended: true,
+                stable_candidate_tag: None,
+                stable_manifest_sha256: None,
+                suspend_until_ms: None,
+                renew_until_ms: None,
+                release_id: None,
+                pause_reason: None,
+                pause_request_id: None,
+                paused_at_ms: None,
+                pause_tag: None,
+                pause_sha256: None,
+                writer_term: None,
+            },
+            plans: vec![],
+        };
+        let mut i = Inventory {
+            mode: "observe".into(),
+            instances: 0,
+            inflight: 0,
+            ready: 0,
+            deficit: 0,
+            config_version: 1,
+            min_instances: 4,
+            max_instances: 100,
+            verified: true,
+            runners: Default::default(),
+        };
+        let mut cmd = Command {
+            release_id: Some("upgrade".into()),
+            tag: Some("v1".into()),
+            sha256: Some("a".repeat(64)),
+            expected_revision: Some(1),
+            ttl_ms: Some(50),
+            count: Some(120),
+            ..Default::default()
+        };
+        assert!(
+            !Role::Read.allows("pause")
+                && !Role::Ops.allows("set-stable")
+                && !Role::Release.allows("scale")
+        );
+        assert_eq!(
+            decide("scale", &cmd, &state, Some(&i), 0)?.result["target"],
+            100
+        );
+        i.instances = 1;
+        assert!(decide("set-stable", &cmd, &state, Some(&i), 0).is_err());
+        i.instances = 0;
+        state.control = decide("set-stable", &cmd, &state, Some(&i), 0)?.control;
+        state.control = decide("pause", &cmd, &state, None, 1)?.control;
+        assert!(decide("scale", &cmd, &state, Some(&i), 2).is_err());
+        state.control.pause_state = "paused".into();
+        cmd.expected_tag = cmd.tag.clone();
+        cmd.expected_sha256 = cmd.sha256.clone();
+        cmd.tag = Some("v2".into());
+        cmd.sha256 = Some("b".repeat(64));
+        assert!(decide("set-stable", &cmd, &state, Some(&i), 5).is_err());
+        i.instances = 1;
+        i.ready = 1;
+        assert!(decide("set-stable", &cmd, &state, Some(&i), 51).is_err());
+        cmd.release_id = Some("old".into());
+        assert!(decide("renew", &cmd, &state, None, 52).is_err());
+        cmd.release_id = Some("upgrade".into());
+        state.control = decide("renew", &cmd, &state, None, 53)?.control;
+        state.control = decide("set-stable", &cmd, &state, Some(&i), 54)?.control;
+        assert!(decide("set-stable", &cmd, &state, Some(&i), 54).is_err());
+        cmd.outcome = Some("ABORTED".into());
+        assert!(decide("resume", &cmd, &state, Some(&i), 55).is_err());
+        std::mem::swap(&mut cmd.expected_tag, &mut cmd.tag);
+        std::mem::swap(&mut cmd.expected_sha256, &mut cmd.sha256);
+        state.control = decide("set-stable", &cmd, &state, Some(&i), 56)?.control;
+        cmd.outcome = Some("ROLLED_BACK".into());
+        let control = decide("resume", &cmd, &state, Some(&i), 57)?.control;
+        assert!(control.scale_in_suspended);
+        assert_eq!(control.stable_candidate_tag.as_deref(), Some("v1"));
+        assert_eq!(control.pause_state, "active");
+        Ok(())
+    }
+}
