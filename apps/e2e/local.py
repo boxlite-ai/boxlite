@@ -676,7 +676,7 @@ def reap_unrecoverable_boxes():
             raise Failure("unrecoverable box processes survived startup cleanup")
 
 
-def start(env):
+def start(env, *, start_runner=None):
     """Restart host services after reaping only unrecoverable owned guests."""
     stop_host()
     reap_unrecoverable_boxes()
@@ -690,6 +690,9 @@ def start(env):
             ("registry-proxy", "REGISTRY_PROXY", "/health"),
             ("runner", "RUNNER", "/"),
             ("proxy", "PROXY", "/health")):
+        if name == "runner" and start_runner is not None:
+            start_runner()
+            continue
         start_process(
             name, [STATE / "bin" / name], STATE,
             f"{endpoint(port)}{health}", env, 90)
@@ -726,6 +729,10 @@ def wait_dependencies(env):
     wait_command(["psql", "-h", "127.0.0.1", "-p", str(PORTS["POSTGRES"]),
                   "-U", "boxlite", "-d", "boxlite_e2e", "-c", "select 1"], env)
     wait_command(["redis-cli", "-h", "127.0.0.1", "-p", str(PORTS["REDIS"]), "ping"], env)
+    wait_http_dependencies()
+
+
+def wait_http_dependencies():
     for address in (endpoint("REGISTRY") + "/v2/",
                     ISSUER + "/.well-known/openid-configuration",
                     endpoint("RUSTFS") + "/health", endpoint("GCS") + "/storage/v1/b"):

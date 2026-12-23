@@ -31,6 +31,56 @@ function context(event: string, draft = false, selected = true) {
   return { github, cancelled: () => false, needs: { changes: { result: 'success', outputs } } }
 }
 
+test('native KVM and dual Runner have independent timeouts', () => {
+  const steps = workflow().jobs.go.steps
+  const native = steps.find((step: any) => step.run?.includes('make _coverage-go-kvm'))
+  const dual = steps.find((step: any) => step.run?.includes('bash apps/e2e/run_dual_runner.sh'))
+  assert.equal(native['timeout-minutes'], 5)
+  assert.doesNotMatch(native.run, /timeout 5m/)
+  assert.equal(dual['timeout-minutes'], 30)
+})
+
+test('dual Runner and Node select Go prerequisites only for relevant changes or full runs', () => {
+  const { changes, go } = workflow().jobs
+  const filter = changes.steps.find((step: any) => step.id === 'filter')
+  const rules = loadYaml(filter.with.filters) as Record<string, string[]>
+  const dual = go.steps.find((step: any) => step.run?.includes('bash apps/e2e/run_dual_runner.sh'))
+  const node = go.steps.find((step: any) => step.uses?.startsWith('actions/setup-node'))
+  for (const [event, path, expectGo, expectDual] of [
+    ['pull_request', 'apps/e2e/cases/test_domains.py', false, false],
+    ['pull_request', 'apps/e2e/README.md', false, false],
+    ['pull_request', 'apps/e2e/cases/test_checkpoints.py', true, true],
+    ['push', 'apps/infra/mdeploy/runner-codex/setup.sh', true, true],
+    ['merge_group', 'apps/runner/pkg/boxlite/agent_mounts.go', true, true],
+    ['pull_request', 'apps/runner/pkg/boxlite/agent_archive.go', true, true],
+    ['pull_request', 'apps/e2e/run_dual_runner.sh', true, true],
+    ['pull_request', 'apps/e2e/dual_runner.py', true, true],
+    ['pull_request', 'apps/e2e/local.py', false, false],
+    ['pull_request', 'apps/api/src/box/services/checkpoint-recover.service.ts', false, false],
+    ['pull_request', 'apps/api/src/box/services/box-migration.service.ts', false, false],
+    ['pull_request', 'apps/runner/pkg/runner/v2/executor/migrate.go', true, false],
+    ['pull_request', 'apps/runner/pkg/checkpoint/restore.go', true, false],
+    ['pull_request', 'sdks/go/checkpoints.go', true, false],
+    ['pull_request', 'sdks/python/src/checkpoints.rs', false, false],
+    ['pull_request', 'src/boxlite/src/agents/home.sh', true, true],
+    ['pull_request', '.github/workflows/test.yml', true, false],
+    ['pull_request', 'apps/secret-server/internal/encryption/cipher.go', true, false],
+    ['pull_request', 'sdks/go/options.go', true, false],
+    ['pull_request', 'apps/runner/pkg/boxlite/ssh.go', true, false],
+    ['schedule', '', true, true],
+    ['workflow_dispatch', '', true, true],
+  ] as const) {
+    const outputs = Object.fromEntries(['go', 'dual_runner'].map(key => [key, String(picomatch(rules[key])(path))]))
+    const ctx = context(event, false, false)
+    for (const key of ['go', 'dual_runner']) {
+      const selected = evaluate(changes.outputs[key], { github: ctx.github, steps: { filter: { outputs } } })
+      ctx.needs.changes.outputs[key] = String(selected)
+    }
+    assert.equal(evaluate(go.if, ctx), expectGo, `${event} ${path}`)
+    for (const step of [node, dual]) assert.equal(evaluate(step.if, ctx), expectDual, `${event} ${path}`)
+  }
+})
+
 test('joining a native stack starts the required Test workflow', () => {
   const types = workflow().on.pull_request.types ?? ['opened', 'synchronize', 'reopened']
   assert.ok(types.includes('stacked'), 'stacked must start Test when an existing PR joins a native stack')

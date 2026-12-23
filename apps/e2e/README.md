@@ -1057,3 +1057,52 @@ has ten minutes to move the stopped Box. The test starts the same Box on the
 destination, checks the Agent mount and marker, and verifies user volume
 identity, data and write access for the volume case. The suite leaves supplied
 Boxes and checkpoints in place. The environment owner handles drain and cleanup.
+
+### Dual Runner CI
+
+The Linux x64 Go Tests job gives native KVM checks five minutes and the
+eleven dual Runner cases a separate 30 minutes. Each step restores the
+original KVM permissions on exit. The `dual_runner` filter in
+`.github/workflows/test.yml` selects the Go prerequisites, Node setup and
+dual Runner cases for changes to Agent installation, mount planning,
+legacy bundle rebinding or the suite itself. Changes confined to shared
+E2E helpers, generic checkpoint or migration code, SDKs or the workflow
+do not select the suite. Weekly and manual runs include both steps.
+
+Drafts defer Test. Compose waits for PostgreSQL and Redis using their
+container health checks. Runner A starts with the published Linux x64
+v0.17.2 binary. Setup verifies the
+archive against a pinned SHA-256 digest before extraction and reads the
+matching Agent installation files from a sparse checkout. Both versions
+use the restored debug runtime. Only the current Runner links against
+the job's Go archive.
+
+The dual Runner step calls `apps/e2e/run_dual_runner.sh` to verify the
+disposable GitHub host before installing dependencies, build the clients and
+services, stage both Agent layouts and launch pytest. The session fixture
+`runner_pair` starts the stack before the REST client reads credentials,
+shares it across the checkpoint cases and tears it down even on failure.
+Only the CI launcher enables this fixture with `BOXLITE_E2E_DUAL_RUNNER=1`.
+
+The suite uses a fresh GitHub-hosted machine
+with KVM, FUSE, Docker Compose and systemd. The two services have separate
+VM homes and private mounts at `/opt/boxlite`. They share the checkout's
+local API, database, S3 storage and checkpoint emulator.
+
+1. Runner A captures an agent-free disk, then installs historical releases
+   and creates the bundle-based fixtures. The upgrade keeps A's snapshots.
+2. Runner B starts with only the current tools. Before each transfer the
+   suite excludes the source from local scheduling. A restore on the wrong
+   Runner fails immediately. The tests check actual placement and guest data.
+3. The migration cases stop each source Box and drain A. The API's normal
+   migration worker moves it to B. The volume case checks data and writes.
+
+The same v0.17.2 archive boots three distinct Boxes on B. A separate case
+moves A's old bundles aside during a restore and restart, then puts them
+back even on failure. Another creates and retrieves a Codex conversation
+through the SDK and checks the installed CLI version through Box exec.
+These checks use no model credentials.
+
+Download `agent-lifecycle-junit` to inspect all eleven cases. A missing or skipped required case fails the job. Only the disposable
+job controls scheduling. Running the ordinary cloud suite retains its existing
+opt-in fixtures and bounded retries.

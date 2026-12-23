@@ -111,7 +111,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | --- | --- | --- | --- |
 | `config.yml` | `workflow_call` | call-only | Loads `.github/ci-config.json` before build matrices expand |
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language and for the `apps/` workspace, plus the installer smoke test. `Lint (conclusion)` is the required check |
-| `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
+| `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Linux x64 Go Tests selects [dual Runner cases](../../apps/e2e/README.md#dual-runner-ci) for Agent installation, mounts, legacy bundle compatibility and suite changes, plus weekly and manual runs. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | [`coderabbit.yml`](coderabbit.yml) | PR (target), merge_group | — | Reads the CodeRabbit App result for ready PR heads using the workflow on main. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
