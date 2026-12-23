@@ -186,13 +186,19 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
   }
 
   return (
-    <section aria-labelledby="webhook" className="space-y-4 rounded-surface border border-border p-5 text-body">
-      <div>
-        <h2 id="webhook" className="text-em font-semibold">
-          Callback
-        </h2>
-        <p className="mt-1 text-muted-foreground">
-          Receive Box and Volume events for this organization at one HTTPS URL.
+    <section aria-labelledby="webhook" className="space-y-4 rounded-surface border border-border p-4 text-body sm:p-5">
+      <div className="space-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 id="webhook" className="text-em font-semibold">
+            Callback URL
+          </h2>
+          {active &&
+            !query.isError &&
+            (dirty ? <Badge variant="outline">Unsaved changes</Badge> : <Badge variant="info">Configured</Badge>)}
+        </div>
+        <p className="text-muted-foreground">
+          Receive Box and Volume events at one public HTTPS address.{' '}
+          {active && !query.isError && (dirty ? 'Save changes before testing.' : 'Test sends a signed ping.')}
         </p>
       </div>
       {query.isError ? (
@@ -218,15 +224,9 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
               if (!disabled && url.trim() && (dirty || data.status === 'failed')) void run('save')
             }}
           >
-            <div className="flex items-center justify-between">
-              <label className="text-em" htmlFor="webhook-url">
-                Callback URL
-              </label>
-              {active &&
-                (dirty ? <Badge variant="outline">Unsaved changes</Badge> : <Badge variant="success">Active</Badge>)}
-            </div>
             <Input
               id="webhook-url"
+              aria-labelledby="webhook"
               type="url"
               placeholder="https://example.com/webhooks/boxlite"
               autoComplete="off"
@@ -259,10 +259,10 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
             )}
             <div className="flex flex-wrap items-center gap-2">
               {active && (
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <Button
                     type="button"
-                    variant="outline"
+                    variant={dirty ? 'outline' : 'default'}
                     disabled={disabled || dirty || testing}
                     aria-busy={testing}
                     onClick={() => void run('test')}
@@ -287,7 +287,11 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
                     <Trash2 aria-hidden="true" />
                   </Button>
                 )}
-                <Button type="submit" disabled={disabled || !url.trim() || (!dirty && data.status !== 'failed')}>
+                <Button
+                  type="submit"
+                  variant={active && !dirty ? 'outline' : 'default'}
+                  disabled={disabled || !url.trim() || (!dirty && data.status !== 'failed')}
+                >
                   {busy === 'save' ? 'Saving…' : 'Save'}
                 </Button>
               </div>
@@ -307,7 +311,10 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
           {delivery && !testing && <DeliveryResult {...result} />}
           {active && !dirty && (
             <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
-              <span className="mr-auto text-em">Signing secret</span>
+              <div className="mr-auto min-w-40 flex-1">
+                <h3 className="text-em font-semibold">Signing secret</h3>
+                <p className="mt-1 text-meta text-muted-foreground">Use this key to verify incoming requests.</p>
+              </div>
               {secret && (
                 <>
                   <Input aria-label="Signing secret" className="ph-no-capture font-mono" value={secret} readOnly />

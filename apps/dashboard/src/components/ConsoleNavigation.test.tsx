@@ -208,12 +208,13 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(profileAvatar().getAttribute('aria-hidden')).toBe('true')
   })
 
-  it('places Webhooks immediately after Audit for an owner', () => {
+  it('places Webhooks immediately after API Keys for an owner', () => {
     organizationState.role = 'owner'
     renderRoute('/dashboard/webhooks')
     const current = document.querySelector('nav [aria-current="page"]')
     expect(current?.textContent).toBe('Webhooks')
-    expect(current?.previousElementSibling?.textContent).toBe('Audit')
+    expect(current?.previousElementSibling?.textContent).toBe('API Keys')
+    expect(current?.nextElementSibling?.getAttribute('href')).toBe('/dashboard/billing')
   })
 
   it.each([
@@ -272,14 +273,16 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(new Set(destinations).size).toBe(destinations.length)
   })
 
-  it('puts API Keys and the owner balance in the drawer without duplicate header links', async () => {
+  it('groups Webhooks with API Keys in the drawer even without Audit access', async () => {
     organizationState.role = 'owner'
+    organizationState.permissions.clear()
     await openDrawer()
-    for (const path of ['keys', 'billing']) {
+    for (const path of ['keys', 'webhooks', 'billing']) {
       const links = document.querySelectorAll(`a[href="/dashboard/${path}"]`)
       expect(links).toHaveLength(1)
       expect(links[0].closest('[role="group"]')?.getAttribute('aria-label')).toBe('Management')
     }
+    expect(document.querySelector('nav a[href="/dashboard/keys"]')?.nextElementSibling?.textContent).toBe('Webhooks')
     expect(document.querySelector('nav a[href="/dashboard/billing"]')?.textContent).toContain('$12.34 left')
   })
 

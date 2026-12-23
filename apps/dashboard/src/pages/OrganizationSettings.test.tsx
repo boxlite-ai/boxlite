@@ -116,6 +116,7 @@ describe('Organization settings', () => {
     vi.useRealTimers()
     document.body.innerHTML = ''
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     vi.clearAllMocks()
   })
 
@@ -238,6 +239,57 @@ describe('Organization settings', () => {
     expect(webhook.testWebhookCallback).not.toHaveBeenCalled()
   })
 
+  it('filters recent messages locally and lets an owner inspect and copy the failed delivery IDs', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    const event = { timestamp: '2026-12-12T08:30:05.000Z', eventType: 'box.state.updated', resourceId: 'box_42' }
+    mocks.api.getWebhookMessages.mockResolvedValueOnce([
+      { ...event, id: 'msg_sent', status: 'success' },
+      { ...event, id: 'msg_failed', status: 'failed' },
+      { ...event, id: 'msg_waiting', status: 'pending' },
+    ])
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await openCallbacks()
+    const history = await vi.waitFor(() => {
+      const section = document.querySelector('[aria-labelledby="recent-messages"]')
+      if (!section?.textContent?.includes('box_42')) throw Error('Missing recent Box messages')
+      return section
+    })
+    expect(document.body.textContent).toContain('Configured')
+    expect(history.querySelectorAll('summary')).toHaveLength(3)
+    await clickCallback('Failed (1)')
+    expect(history.querySelectorAll('summary')).toHaveLength(1)
+    const details = history.querySelector('details')
+    const summary = details?.querySelector('summary')
+    if (!details || !summary) throw Error('Missing failed delivery details')
+    await act(async () => summary.click())
+    expect(details.open).toBe(true)
+    expect(details.textContent).toContain('msg_failed')
+    await clickCallback('Copy message ID')
+    await clickCallback('Copy resource ID')
+    expect(writeText.mock.calls).toEqual([['msg_failed'], ['box_42']])
+    await clickCallback('All (3)')
+    expect(history.querySelectorAll('summary')).toHaveLength(3)
+    expect(mocks.api.getWebhookMessages).toHaveBeenCalledTimes(1)
+    expect(webhook.testWebhookCallback).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes a signed test without a resource from an empty failed filter', async () => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    mocks.api.getWebhookMessages.mockResolvedValue([
+      { id: 'msg_ping', timestamp: '2026-12-12T08:30:05.000Z', status: 'success', eventType: 'svix.ping' },
+    ])
+    await openCallbacks()
+    await vi.waitFor(() => expect(document.body.textContent).toContain('svix.ping'))
+    expect(document.querySelector('summary')?.textContent).toContain('Test')
+    expect(document.querySelector('[aria-label="Copy resource ID"]')).toBeNull()
+    await clickCallback('Failed (0)')
+    expect(document.body.textContent).toContain('No failed messages')
+    expect(document.querySelector('summary')).toBeNull()
+    await clickCallback('All (1)')
+    expect(document.querySelector('summary')?.textContent).toContain('svix.ping')
+  })
+
   it('keeps the callback usable when history fails and clears messages on organization changes', async () => {
     webhook.getWebhookCallback.mockResolvedValue({ data: initial })
     mocks.api.getWebhookMessages
@@ -248,6 +300,7 @@ describe('Organization settings', () => {
     await openCallbacks()
     await vi.waitFor(() => expect(document.body.textContent).toContain('Could not load messages'))
     expect(callbackButton('Test').disabled).toBe(false)
+    expect(document.querySelector<HTMLInputElement>('#webhook-url')?.disabled).toBe(false)
     await clickCallback('Refresh messages')
     await vi.waitFor(() => expect(document.body.textContent).toContain('svix.ping'))
     mocks.selection.selectedOrganization = { id: 'org-2', name: 'Next' }
