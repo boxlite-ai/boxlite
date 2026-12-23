@@ -1,6 +1,6 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { describe, it, expect } from 'vitest'
-import { groupFor, readAgentEvents } from './agent-console'
+import { inGroup, groupFor, readAgentEvents } from './agent-console'
 
 describe('Agents console preview', () => {
   it('puts an approval ahead of running work and leaves unknown sessions in Recent', () => {
@@ -9,6 +9,12 @@ describe('Agents console preview', () => {
     )
     expect(groupFor({ status: 'running', id: 'two' })).toBe('Working')
     expect(groupFor()).toBe('Recent')
+  })
+  it('keeps working, blocked, stopped and completed sessions in Recent', () => {
+    for (const status of ['running', 'queued', 'waiting_input', 'completed', 'unknown'])
+      expect(inGroup('Recent', { id: 'a', status })).toBe(true)
+    expect(inGroup('Recent')).toBe(true)
+    expect(inGroup('Working', { id: 'a', status: 'waiting_input' })).toBe(false)
   })
   it('reads Unicode across split chunks and ignores SSE heartbeats', async () => {
     const bytes = new TextEncoder().encode(': ping\n\nevent: agent\ndata: {"kind":"text","data":"你好"}\n\n')

@@ -23,7 +23,11 @@ export type NativeMessage = {
   input?: unknown
   error?: unknown
 }
-export type Snapshot = { messages: NativeMessage[]; queue: NativeMessage[] }
+export type HistoryTurn = { id: string; status?: string; items: NativeMessage[] }
+export type Snapshot = { items: HistoryTurn[]; queue: NativeMessage[]; next_page_token?: string }
+export function inGroup(group: string, turn?: Turn) {
+  return group === 'Recent' || groupFor(turn) === group
+}
 
 export const agentPath = (org: string, e: Entry) =>
   '/v1/' +

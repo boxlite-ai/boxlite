@@ -1,14 +1,13 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import {
   BadRequestException,
-  Body,
+  BadGatewayException,
   Controller,
   Get,
   Injectable,
   Logger,
   NotFoundException,
   Param,
-  Patch,
   UseGuards,
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
@@ -67,15 +66,27 @@ export class AgentIndex {
       `SELECT a.box_id, a.agent_id, a.title, a.provider, a.turn_id, a.updated_at,
       b.name AS box_name, b.state AS box_state FROM console_agent a JOIN box b
       ON b.id=a.box_id AND b."organizationId"=a.org_id WHERE a.org_id=$1 AND ($2::text IS NULL OR a.box_id=$2)
-      AND b.state NOT IN ('destroyed','destroying') ORDER BY a.updated_at DESC, a.agent_id LIMIT 100`,
+      AND b.state NOT IN ('destroyed','destroying') ORDER BY a.updated_at DESC, a.box_id, a.agent_id`,
       [org, box ?? null],
     )
     return { items }
   }
 
-  async rename(org: string, box: string, agent: string, title: unknown) {
+  async rename(org: string, box: string, agent: string, title: unknown, sync: (name: string) => Promise<void>) {
     if (typeof title !== 'string' || !title.trim() || title.length > 120)
       throw new BadRequestException('Use 1–120 characters')
+    const [entry] = await this.db.query(
+      'SELECT provider FROM console_agent WHERE org_id=$1 AND box_id=$2 AND agent_id=$3',
+      [org, box, agent],
+    )
+    if (!entry) throw new NotFoundException()
+    if (entry.provider === 'opencode') {
+      try {
+        await sync(title.trim())
+      } catch {
+        throw new BadGatewayException('Could not confirm the OpenCode title. Check the session and retry.')
+      }
+    }
     const rows = await this.db.query(
       `WITH changed AS (UPDATE console_agent SET title=$4
       WHERE org_id=$1 AND box_id=$2 AND agent_id=$3 RETURNING title) SELECT title FROM changed`,
@@ -97,16 +108,5 @@ export class AgentConsoleController {
   list(@AuthContext() auth: OrganizationAuthContext, @Param('boxId') box?: string) {
     requireConsole()
     return this.index.list(auth.organizationId, box)
-  }
-
-  @Patch('boxes/:boxId/agents/:agentId')
-  rename(
-    @AuthContext() auth: OrganizationAuthContext,
-    @Param('boxId') box: string,
-    @Param('agentId') agent: string,
-    @Body('title') title: unknown,
-  ) {
-    requireConsole()
-    return this.index.rename(auth.organizationId, box, agent, title)
   }
 }

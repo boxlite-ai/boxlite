@@ -2106,8 +2106,21 @@ Check the reply, rename the session and reopen it. During a long task, use
 **Stop** interrupts the current task. Opening another session releases the event
 subscription. It does not delete history.
 
-The preview records successful hosted creates while enabled. It lists up to 100
-recent entries and samples the latest known turn of up to 20 running OpenCode
-sessions. The detail pane reads the latest 50 OpenCode messages and inbox
-from the Box. Labels belong to the console. Codex supports live interaction
-and the latest indexed result, without OpenCode history or inbox operations.
+**Recent** lists every hosted session recorded while the switch was enabled,
+including those also shown in **Working** and **Needs you**. It excludes closed
+sessions and deleted Boxes. Stopped Boxes remain listed. Status checks skip them.
+A queued message does not hide an approval on the active OpenCode turn.
+
+For a running Box, open a session and select **Load earlier turns** to read
+older messages. Both providers use `GET …/agents/{agentId}/turns` (newest
+first or `order=asc` for oldest first, default 20, `pageSize` 1–100). Pass `next_page_token` back as
+`pageToken`. Each turn includes its items in chronological order. Read one
+turn with `GET …/agents/{agentId}/turns/{turnId}/items`. History stays in
+the Box. Codex reads a native thread snapshot (64 MiB maximum). OpenCode
+uses native message pages (16 MiB per page). If the service is offline or
+the read exceeds its limits, the page reports unavailable history.
+
+Renaming an OpenCode session updates its native title before saving the
+console label. If the second write fails, retry the same title. A change made
+directly in OpenCode does not refresh the saved label. Codex labels are
+console-only. Queue and Promote are OpenCode actions.

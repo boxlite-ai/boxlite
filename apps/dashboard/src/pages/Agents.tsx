@@ -1,6 +1,6 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { useEffect, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
@@ -12,7 +12,7 @@ import { cn } from '@/lib/utils'
 import {
   agentPath,
   describePart,
-  groupFor,
+  inGroup,
   readAgentEvents,
   type Entry,
   type Turn,
@@ -53,22 +53,21 @@ function Workspace({ org }: { org: string }) {
     refetchInterval: 15000,
     queryFn: async ({ signal }) => {
       const states: Record<string, Turn> = {}
-      const todo = entries
-        .filter((e) => e.box_state === 'started' && e.turn_id && e.provider === 'opencode')
-        .slice(0, 20)
+      const todo = entries.filter((e) => e.box_state === 'started')
+
       await Promise.all(
         Array.from({ length: 4 }, async () => {
           while (todo.length && !signal.aborted) {
             const e = todo.shift()!
             try {
               states[keyOf(e)] = (
-                await http.get<Turn>(agentPath(org, e) + '/turns/' + encodeURIComponent(e.turn_id!) + '/observe', {
+                await http.get<Turn>(agentPath(org, e) + '/status', {
                   signal,
                   timeout: 4500,
                 })
               ).data
             } catch {
-              states[keyOf(e)] = { id: e.turn_id!, status: 'unknown' }
+              states[keyOf(e)] = { id: e.turn_id ?? '', status: 'unknown' }
             }
           }
         }),
@@ -119,7 +118,7 @@ function Workspace({ org }: { org: string }) {
             </p>
           )}
           {groups.map((group) => {
-            const rows = visible.filter((e) => groupFor(observations.data?.[keyOf(e)]) === group)
+            const rows = visible.filter((e) => inGroup(group, observations.data?.[keyOf(e)]))
             return (
               rows.length > 0 && (
                 <section key={group}>
@@ -297,7 +296,7 @@ function Conversation({
   const native = entry.provider === 'opencode'
   const [text, write] = useState('')
   const [last, setLast] = useState<Turn>()
-  const [transcript, append] = useState<string[]>([])
+
   const [events, activity] = useState<string[]>([])
   const [online, connected] = useState(false)
   const [attempt, retry] = useState(0)
@@ -306,25 +305,25 @@ function Conversation({
   const [editing, rename] = useState(false)
   const [newName, setName] = useState(label(entry))
   const bottom = useRef<HTMLDivElement>(null)
-  const history = useQuery({
+  const history = useInfiniteQuery({
     queryKey: ['agent-history', path],
-    enabled: running && native,
+    enabled: running,
     retry: false,
     gcTime: 0,
-    queryFn: async ({ signal }) => (await http.get<Snapshot>(path + '/preview', { signal })).data,
+    initialPageParam: '',
+    getNextPageParam: (page: Snapshot) => page.next_page_token,
+    queryFn: async ({ signal, pageParam }) =>
+      (await http.get<Snapshot>(path + '/turns', { signal, params: { pageToken: pageParam } })).data,
   })
-  const messages = history.data?.messages ?? []
-  const queued = history.data?.queue ?? []
-  const current = messages.find((m) => m.type === 'user')?.id
-  const turnId = current ?? last?.id ?? entry.turn_id
+  const turns = history.data?.pages.flatMap((p) => p.items).reverse() ?? []
+  const queued = history.data?.pages[0]?.queue ?? []
   const detail = useQuery<Turn>({
-    queryKey: ['agent-turn', path, turnId],
-    enabled: running && !!turnId,
+    queryKey: ['agent-turn', path],
+    enabled: running,
     retry: false,
     gcTime: 0,
-    refetchInterval: (q) => (q.state.data && groupFor(q.state.data) === 'Recent' ? false : 3500),
-    queryFn: async ({ signal }) =>
-      (await http.get<Turn>(path + '/turns/' + encodeURIComponent(turnId!), { signal })).data,
+    refetchInterval: 5000,
+    queryFn: async ({ signal }) => (await http.get<Turn>(path + '/status', { signal })).data,
   })
   const turn = detail.data ?? last
   const active = turn && ['running', 'waiting_input'].includes(turn.status)
@@ -375,7 +374,7 @@ function Conversation({
   }, [path, http, attempt, running, cache])
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'nearest' })
-  }, [messages.length, transcript.length, turn?.status])
+  }, [turns.at(-1)?.id, turns.at(-1)?.items.length, turn?.status])
   async function run(action: () => Promise<void>) {
     if (busy) return
     lock(true)
@@ -383,8 +382,8 @@ function Conversation({
     try {
       await action()
       refresh()
-      if (native) void history.refetch()
-      if (turnId) void detail.refetch()
+      void history.refetch()
+      void detail.refetch()
     } catch (e) {
       report(problem(e) + ' Check the current state before retrying.')
     } finally {
@@ -401,8 +400,6 @@ function Conversation({
         const sent = (await http.post<Turn>(path + '/turns', { text: message })).data
         setLast(sent)
       }
-      if (!native)
-        append((old) => [...old, ...(turn?.result?.text ? ['Agent · ' + turn.result.text] : []), 'You · ' + message])
       activity([])
       write('')
     })
@@ -478,54 +475,51 @@ function Conversation({
                   </Button>
                 </p>
               )}
-              {!native && (
-                <p className="text-meta text-muted-foreground">
-                  Codex · This preview shows the current conversation and latest saved result.
-                </p>
+              {history.hasNextPage && (
+                <Button variant="outline" disabled={history.isFetchingNextPage} onClick={() => history.fetchNextPage()}>
+                  {history.isFetchingNextPage ? 'Loading…' : 'Load earlier turns'}
+                </Button>
               )}
-              {!messages.length && !transcript.length && !turn && (
+              {history.isSuccess && !turns.length && !queued.length && (
                 <p className="py-10 text-center text-muted-foreground">Send a task to get started.</p>
               )}
-              {messages
-                .slice()
-                .reverse()
-                .map((m, i) => {
-                  const content = m.content ?? m.text ?? m.error
-                  if (!content) return null
-                  return (
-                    <article
-                      key={m.id || i}
-                      className={cn(
-                        'max-w-full whitespace-pre-wrap text-body leading-relaxed',
-                        m.type === 'user' && 'ml-auto rounded-xl bg-muted px-4 py-3',
-                      )}
-                    >
-                      <h3 className="mb-1 text-meta font-semibold text-muted-foreground">
-                        {m.type === 'user' ? 'You' : entry.provider}
-                      </h3>
-                      {(Array.isArray(content) ? content : [content]).map((part, j) =>
-                        part && typeof part === 'object' && part.type !== 'text' ? (
-                          <details key={j} className="my-2 rounded-control border border-border p-3">
-                            <summary className="cursor-pointer font-mono text-meta">
-                              {String(part.tool ?? part.type ?? 'Details')}
-                            </summary>
-                            <pre className="mt-2 whitespace-pre-wrap text-meta">{describePart(part)}</pre>
-                          </details>
-                        ) : (
-                          <span key={j}>{describePart(part)}</span>
-                        ),
-                      )}
-                    </article>
-                  )
-                })}
-              {transcript.map((t, i) => (
-                <p key={i} className="whitespace-pre-wrap">
-                  {t}
-                </p>
+              {turns.map((t) => (
+                <section key={t.id} className="grid gap-3 border-t border-border pt-4">
+                  <h2 className="text-meta text-muted-foreground">
+                    Turn · {t.id.slice(-8)} {t.id === turn?.id ? turn.status : t.status}
+                  </h2>
+                  {t.items.map((m, i) => {
+                    const content = m.content ?? m.text ?? m.error ?? (m.type === 'idle' ? null : m)
+                    if (!content) return null
+                    return (
+                      <article
+                        key={m.id || i}
+                        className={cn(
+                          'max-w-full whitespace-pre-wrap text-body leading-relaxed',
+                          m.type === 'user' && 'ml-auto rounded-xl bg-muted px-4 py-3',
+                        )}
+                      >
+                        <h3 className="mb-1 text-meta font-semibold text-muted-foreground">
+                          {m.type === 'user' ? 'You' : entry.provider}
+                        </h3>
+                        {(Array.isArray(content) ? content : [content]).map((part, j) =>
+                          part && typeof part === 'object' && part.type !== 'text' ? (
+                            <details key={j} className="my-2 rounded-control border border-border p-3">
+                              <summary className="cursor-pointer font-mono text-meta">
+                                {String(part.tool ?? part.type ?? 'Details')}
+                              </summary>
+                              <pre className="mt-2 whitespace-pre-wrap text-meta">{describePart(part)}</pre>
+                            </details>
+                          ) : (
+                            <span key={j}>{describePart(part)}</span>
+                          ),
+                        )}
+                      </article>
+                    )
+                  })}
+                </section>
               ))}
-              {(!native || history.isError) && turn?.result?.text && (
-                <p className="whitespace-pre-wrap">{turn.result.text}</p>
-              )}
+              {history.isError && turn?.result?.text && <p className="whitespace-pre-wrap">{turn.result.text}</p>}
               {turn?.result?.error != null && <p role="alert">{describePart(turn.result.error)}</p>}
               {detail.isError && (
                 <p role="alert">

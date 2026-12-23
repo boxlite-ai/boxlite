@@ -67,7 +67,10 @@ func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, looku
 	agentResources().register(group, lookup)
 	const agent = "/:boxId/agents/:agentId"
 	const turn = agent + "/turns/:turnId"
-	group.GET(agent+"/preview", agentPreview)
+	group.GET(agent+"/status", agentPreview)
+	group.GET(agent+"/turns", agentPreview)
+	group.GET(turn+"/items", agentPreview)
+	group.PATCH(agent, agentPreview)
 	group.POST(turn+"/promote", agentPreview)
 	group.POST(agent+"/close", lookup.control(closeAgent))
 	group.POST(agent+"/turns", lookup.send)
