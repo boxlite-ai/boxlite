@@ -222,7 +222,7 @@ export const sendSlack = async (webhook, payload, request = fetch) => {
   if (!response.ok) throw new Error('Slack notification failed: HTTP ' + response.status)
 }
 
-async function sendRunSlack({ payload, environment, phase }) {
+async function sendRunSlack({ payload, environment, phase, requestedBy }) {
   const {
     SLACK_WEBHOOK_URL: webhook,
     GITHUB_REPOSITORY,
@@ -238,10 +238,13 @@ async function sendRunSlack({ payload, environment, phase }) {
   if (run.id !== runId || !run.display_title || typeof run.display_title !== 'string') {
     throw new Error('GitHub returned no title for the sending workflow run')
   }
+  const showRequester =
+    GITHUB_ACTOR?.toLowerCase() === 'boxlite-backoffice-deployments[bot]' &&
+    /^[A-Za-z0-9][A-Za-z0-9._+-]{0,38}$/.test(requestedBy ?? '')
   const fields = [
     ['Workflow', GITHUB_WORKFLOW],
     ['Run', run.display_title],
-    ['GitHub actor', GITHUB_ACTOR],
+    showRequester ? ['Backoffice actor', requestedBy] : ['GitHub actor', GITHUB_ACTOR],
     ['Environment', environment],
     ['Phase', phase],
   ].map(([label, value]) => ({ type: 'plain_text', text: label + '\n' + value }))
@@ -253,6 +256,7 @@ function notifyApproval(runId, environment, phase, title) {
   return sendRunSlack({
     environment,
     phase,
+    requestedBy: process.env.DEPLOY_REQUESTED_BY,
     payload: {
       text: title,
       blocks: [
@@ -311,6 +315,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       await sendRunSlack({
         environment,
         phase: 'Deployment result',
+        requestedBy: process.env.DEPLOY_REQUESTED_BY,
         payload: {
           text: title,
           blocks: [
