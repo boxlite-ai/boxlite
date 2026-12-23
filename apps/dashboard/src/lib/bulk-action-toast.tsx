@@ -4,97 +4,64 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ExternalToast, toast } from 'sonner'
+import { toast, type Action } from 'sonner'
+import { BoxliteError } from '@/api/errors'
+import type { BoxBulkAction } from './utils/box'
 
-type ToastId = string | number
-
-type BulkActionToastOptions = Omit<ExternalToast, 'id'>
-
-interface BulkActionResultOptions {
-  successTitle: string
-  errorTitle: string
-  warningTitle: string
-  canceledTitle: string
+function failureReason(error: unknown) {
+  if (!(error instanceof BoxliteError) || !error.statusCode) return 'Request failed'
+  const reason: Record<number, string> = {
+    403: 'Permission denied',
+    404: 'Box not found',
+    409: 'State conflict',
+    429: 'Too many requests',
+  }
+  return `${reason[error.statusCode] ?? 'Request failed'} (HTTP ${error.statusCode})`
 }
 
-interface BulkActionToast {
-  id: ToastId
-  loading: (message: string, options?: BulkActionToastOptions) => void
-  success: (message: string, options?: BulkActionToastOptions) => void
-  error: (message: string, options?: BulkActionToastOptions) => void
-  warning: (message: string, options?: BulkActionToastOptions) => void
-  info: (message: string, options?: BulkActionToastOptions) => void
-  result: (result: { successCount: number; failureCount: number }, options: BulkActionResultOptions) => void
-  dismiss: () => void
-}
-
-export function createBulkActionToast(initialMessage: string, options?: BulkActionToastOptions): BulkActionToast {
-  const id = toast.loading(initialMessage, {
-    ...options,
-  })
+export function createBulkActionToast(action: BoxBulkAction, total: number, cancel: () => void) {
+  let accepted = 0
+  const failures: string[] = []
+  const stop: Action = {
+    label: 'Cancel',
+    onClick: (event) => {
+      event.preventDefault()
+      cancel()
+      toast.loading('Finishing the current request…', { id, action: null })
+    },
+  }
+  const id = toast.loading(`${action} requested for ${total}`, { action: stop })
 
   return {
-    id,
-
-    loading(message: string, opts?: BulkActionToastOptions) {
-      toast.loading(message, { ...opts, id })
+    sending() {
+      toast.loading(`${action} · ${accepted + failures.length + 1} of ${total}`, { id, action: stop })
     },
-
-    success(message: string, opts?: BulkActionToastOptions) {
-      toast.success(message, {
-        action: null,
-        ...opts,
+    accepted() {
+      accepted++
+    },
+    failed(name: string, error: unknown) {
+      failures.push(`${name} — ${failureReason(error)}`)
+    },
+    finish() {
+      const skipped = total - accepted - failures.length
+      const summary = `${action} · ${accepted} accepted, ${failures.length} failed, ${skipped} skipped`
+      const report =
+        failures.length === total ? toast.error : skipped || failures.length ? toast.warning : toast.success
+      report(summary, {
         id,
-      })
-    },
-
-    error(message: string, opts?: BulkActionToastOptions) {
-      toast.error(message, {
         action: null,
-        ...opts,
-        id,
+        ...(failures.length && {
+          duration: Infinity,
+          closeButton: true,
+          description: (
+            <ul className="max-h-40 overflow-y-auto break-all" tabIndex={0} aria-label="Failed requests">
+              {failures.map((failure) => (
+                <li key={failure}>{failure}</li>
+              ))}
+            </ul>
+          ),
+        }),
       })
-    },
-
-    warning(message: string, opts?: BulkActionToastOptions) {
-      toast.warning(message, {
-        action: null,
-        ...opts,
-        id,
-      })
-    },
-
-    info(message: string, opts?: BulkActionToastOptions) {
-      toast.message(message, {
-        action: null,
-        ...opts,
-        id,
-      })
-    },
-
-    result(
-      { successCount, failureCount }: { successCount: number; failureCount: number },
-      opts: BulkActionResultOptions,
-    ) {
-      const processedCount = successCount + failureCount
-      const allSucceeded = processedCount > 0 && failureCount === 0
-      const allFailed = processedCount > 0 && successCount === 0
-
-      if (allSucceeded) {
-        this.success(opts.successTitle)
-      } else if (allFailed) {
-        this.error(opts.errorTitle)
-      } else if (processedCount > 0) {
-        this.warning(opts.warningTitle, {
-          description: `${successCount} succeeded. ${failureCount} failed.`,
-        })
-      } else {
-        this.info(opts.canceledTitle)
-      }
-    },
-
-    dismiss() {
-      toast.dismiss(id)
     },
   }
 }

@@ -935,16 +935,41 @@ prompt is pasted into someone's shell, not into this app.
 
 ## Selection follows the action, not the row count
 
-A table's checkbox column exists to arm a bulk action, so a row that no bulk
-action can touch is not selectable. `VolumeTable` is the worked example: delete
-is its only bulk action, so `enableRowSelection` asks
-`isVolumeDeletable(row.original)` and the checkbox renders disabled for volumes
-already deleted or on their way out.
+Check a Box in List or Card view, or choose **Select page** to check every eligible Box on this page.
+Use Tab and Space to toggle a checkbox. Inspecting a Box leaves the checkboxes alone.
 
-Gating only the count instead — leaving the row selectable and filtering later —
-produces a toast that offers "Delete 0" and a confirmation for "these 0 selected
-volumes". If a new bulk action arrives with a different eligibility rule, the
-predicate becomes the union of them; it must never go back to a bare boolean.
+| Action | Eligible Boxes | Required permission |
+| --- | --- | --- |
+| **Start** | Stopped | Write Boxes |
+| **Stop** | Running | Write Boxes |
+| **Delete** | Available for deletion | Delete Boxes |
+
+A Box needs at least one available action to be selectable. Busy Boxes and those being deleted cannot be checked.
+
+Each button counts its own targets. With both permissions, checking one running and one stopped Box offers **Start 1**, **Stop 1** and **Delete 2**.
+
+**Delete** lists the names for confirmation. Deletion permanently removes each listed Box and everything on its disk.
+
+A refresh locks actions until it succeeds. If the deletion list changes, review the names again.
+
+**Clear** unchecks all Boxes. Changing the filter, page, page size or organization also clears the selection.
+
+Submitting an action clears its targets and sends one request at a time.
+For example, select two stopped Boxes named `batch` and `worker`.
+
+| Step | Operator or server | Dashboard |
+| --- | --- | --- |
+| 1 | Choose **Start 2** | Sends the request for `batch` and queues `worker` |
+| 2 | Choose **Cancel** before the reply | Waits for the request already sent |
+| 3 | The server accepts the request for `batch` | Skips `worker` and reports one accepted, zero failed and one skipped |
+
+Leaving the page or switching organization also stops the queue.
+If a refresh still locks the list when a request finishes, the dashboard skips the remaining requests.
+Review the refreshed list before retrying.
+
+The result counts requests accepted, failed and skipped. Failed requests include the Box name and a reason.
+
+Acceptance means the server received the request. Check each Box’s status to follow the operation.
 
 ## Empty-state presentation
 
