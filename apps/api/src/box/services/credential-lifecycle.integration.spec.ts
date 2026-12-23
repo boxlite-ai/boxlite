@@ -7,6 +7,8 @@ import { SecretCredentialService } from './secret-credential.service'
 import { BoxService } from './box.service'
 import { JobService } from './job.service'
 import { Job } from '../entities/job.entity'
+import { BoxMigration } from '../entities/box-migration.entity'
+import { Runner } from '../entities/runner.entity'
 import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
 import { JobType } from '../enums/job-type.enum'
 import { JobStatus } from '../enums/job-status.enum'
@@ -43,7 +45,7 @@ import { BoxEvents } from '../constants/box-events.constants'
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema,
-      entities: [Job, Box, BoxLastActivity, BoxCheckpointState],
+      entities: [Job, Box, BoxLastActivity, BoxCheckpointState, BoxMigration, Runner],
       entitySkipConstructor: true,
       extra: { application_name: schema, options: `-c search_path=${schema},public` },
     }).initialize()
