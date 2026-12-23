@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { RunnerUpdateError, compareHostsIn, updateRunners, type Host } from '../src/runner-update.ts'
+import { verifyAssignmentInventory } from '../src/gcp-runner-inventory.ts'
 import type { CommandResult, RunCommand } from '../src/upgrade-runners.ts'
 
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
@@ -424,6 +425,24 @@ test('GCP refuses a stopped runner in a third zone before writing any assignment
   }
   await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /runner-3 must be running/)
   assert.equal(calls.filter(call => (call[0] === 'pulumi' || call[4] === 'update')).length, 0)
+})
+
+test('assignment inventory requires a canary before querying GCP', () => {
+  const run: RunCommand = () => assert.fail('cannot query GCP without a canary')
+  assert.throws(() => verifyAssignmentInventory([], 'test', 'asia-southeast1', run), {
+    name: 'RunnerUpdateError', message: /canary/,
+  })
+})
+
+test('assignment inventory rejects an empty zone before listing its policies', () => {
+  const batch = { name: 'runner-binary', zone: 'asia-southeast1-a' }
+  const run: RunCommand = (_, args) => {
+    assert.equal(args[1], 'regions')
+    return ok(JSON.stringify({ zones: ['projects/test/zones/'] }))
+  }
+  assert.throws(() => verifyAssignmentInventory([batch], 'test', 'asia-southeast1', run), {
+    name: 'RunnerUpdateError', message: /zone/,
+  })
 })
 
 test('GCP refuses a fleet assignment in a zone with no matching VM before any update', async () => {

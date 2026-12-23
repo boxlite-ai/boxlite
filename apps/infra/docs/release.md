@@ -129,6 +129,8 @@ On GCP, the production API deployment includes the bundled Console, App Worker a
 
 The deployer checks the fleet after dev apply, before writing production stack configuration and again when the production API program starts.
 It needs read access to GCE instances, regional zones, OS Config assignments and per-instance reports.
+
+The inventory check stops if the checkpoint lacks a canary assignment or GCE lists a zone without a name.
 Running instance names, IDs, zones, Runner labels, assignment filters and live revisions must match the Pulumi checkpoint.
 
 Each assignment must use a recognized validator that checks the running executable at `/proc/<pid>/exe` against the installed binary digest and the pinned release.

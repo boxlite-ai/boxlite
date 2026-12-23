@@ -195,6 +195,8 @@ export const updateRunners = async ({
   // `resolveScope` refuses a missing --stage itself, and names the stages this
   // repository declares while doing it.
   const scope = resolveScope({ options: options as Options, config, environment })
+  const { stage } = scope
+  if (!stage) throw new RunnerUpdateError('A stage is required to update runners')
 
   // Same gate a deploy applies, for the same reason: this restarts every runner
   // in the fleet, and boxes on a host take the restart.
@@ -206,7 +208,7 @@ export const updateRunners = async ({
   // question: a repository with stages in both clouds declares both, and
   // without the stage an expired session in the cloud this fleet does not live
   // in would refuse the roll.
-  const signedIn = await checkLogin({ argv: ['login', '--stage', scope.stage as string], environment, cwd, log })
+  const signedIn = await checkLogin({ argv: ['login', '--stage', stage], environment, cwd, log })
   if (signedIn !== 0) throw new RunnerUpdateError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
 
   const version = (options.version as string | undefined)?.trim()
@@ -239,7 +241,7 @@ export const updateRunners = async ({
   const { env: credentials } = await home.identity.childEnvironment()
   const run = injectedRun ?? spawnWith({ ...environment, ...credentials })
 
-  const prefix = runnerNamePrefix({ app: config.app, stage: scope.stage as string })
+  const prefix = runnerNamePrefix({ app: config.app, stage })
   const hosts = selected(
     home.identity.home === 'aws'
       ? awsHosts(scope.region as string, run, prefix)
@@ -248,7 +250,7 @@ export const updateRunners = async ({
           region: scope.region as string,
           run,
           prefix,
-          stage: scope.stage as string,
+          stage,
         }).sort(compareHostsIn(prefix)),
     named,
   )
@@ -274,13 +276,17 @@ export const updateRunners = async ({
           'the assignment pointing at a single machine after the roll',
       )
     }
-    if (hosts[0]!.target !== prefix)
+    if (hosts[0]?.target !== prefix)
       throw new RunnerUpdateError(`the canary ${prefix} must be running before rolling the fleet`)
-    const labels = hosts.map((host) => host.policyLabel)
-    if (labels.some((label) => !label) || new Set(labels).size !== labels.length) {
-      throw new RunnerUpdateError('GCP runner labels must be present and unique; reconcile the fleet through mdeploy')
-    }
-    const batches = runnerPolicyBatches({ app: config.app, stage: scope.stage as string }, hosts, host => host.zone!)
+    const labels = new Set<string>()
+    const members = hosts.map(({ target, zone, policyLabel }) => {
+      if (!zone || !policyLabel || labels.has(policyLabel)) {
+        throw new RunnerUpdateError('GCP runners need a zone and unique labels; reconcile the fleet through mdeploy')
+      }
+      labels.add(policyLabel)
+      return { target, zone, labels: runnerLabelsKey(stage, policyLabel) }
+    })
+    const batches = runnerPolicyBatches({ app: config.app, stage }, members, host => host.zone)
     verifyAssignmentInventory(batches, scope.project as string, scope.region as string, run)
     // Preflight every batch before the first write, including migration from
     // the original assignment that selected the entire fleet.
@@ -297,7 +303,7 @@ export const updateRunners = async ({
       ])
       if (!result.ok) throw new RunnerUpdateError(`could not read ${batch.name}; run mdeploy before runner:update`)
       const policy = JSON.parse(result.stdout)
-      const expected = batch.hosts.map(host => runnerLabelsKey(scope.stage!, host.policyLabel!))
+      const expected = batch.hosts.map(host => host.labels)
       if (
         !matchesRunnerFilter(policy.instanceFilter, expected) ||
         policy.rollout?.minWaitDuration !== batch.rollout.minWaitDuration ||

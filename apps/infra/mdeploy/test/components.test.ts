@@ -592,6 +592,12 @@ test('API updates require a consistent installed Runner across all fleet zones',
   }
 })
 
+function checkpointOutputs(resources: Checkpoint, name: string) {
+  const { outputs } = resourceNamed(resources, name)
+  assert.ok(outputs, `Missing checkpoint outputs for ${name}`)
+  return outputs
+}
+
 function apiPromotion() {
   const runner = { ...runnerPins, tag: 'v1.2.3', sha: 'a'.repeat(40) }
   const pins = { tag: 'v1.2.4', sha: 'b'.repeat(40), images: allImages, runner }
@@ -600,14 +606,19 @@ function apiPromotion() {
   const a = region + '-a', b = region + '-b'
   const runnerZones = new Map([['Runner', a], ['Runner-runner-2', b]])
   const resources = runnerState(2, false, { installed, runnerZones })
-  const hosts = resources.filter(r => r.type.endsWith('/instance:Instance')).map((vm, index) => {
+  const hosts = resources.filter(r => r.type.endsWith('/instance:Instance')).map(({ inputs, outputs }, index) => {
+    assert.ok(outputs?.name && inputs?.zone && inputs.labels, 'Expected a named Runner with a zone and labels')
     const id = String(100 + index)
-    Object.assign(vm.outputs!, { instanceId: id })
-    return { id, name: vm.outputs!.name!, labels: { ...vm.inputs!.labels! }, zone: vm.inputs!.zone!, status: 'RUNNING' }
+    outputs.instanceId = id
+    return { id, name: outputs.name, labels: { ...inputs.labels }, zone: inputs.zone, status: 'RUNNING' }
   })
-  const assignments = resources.filter(r => r.type.endsWith('/osPolicyAssignment:OsPolicyAssignment')).map(policy => ({
-    ...structuredClone(policy.inputs), name: policy.outputs!.name!, revisionId: policy.outputs!.revisionId!,
-  }))
+  const assignments = resources.filter(r => r.type.endsWith('/osPolicyAssignment:OsPolicyAssignment')).map(({ inputs, outputs }) => {
+    assert.ok(outputs?.name && outputs.revisionId && inputs?.instanceFilter, 'Expected a scoped Runner policy revision')
+    return { ...structuredClone(inputs), name: outputs.name, revisionId: outputs.revisionId }
+  })
+  const [canary, peer] = hosts
+  const [canaryPolicy, fleetPolicy] = assignments
+  assert.ok(canary && peer && canaryPolicy && fleetPolicy, 'Expected two Runner hosts and two policies')
   const events: string[] = []
   const logs: string[] = []
   const state = { resources, hosts, assignments, events, logs, pins, afterConfig() {}, afterFleetReport() {},
@@ -617,17 +628,19 @@ function apiPromotion() {
     const ok = (value: unknown) => ({ ok: true, status: 0, stderr: '', stdout: typeof value === 'string' ? value : JSON.stringify(value) })
     if (args[1] === 'instances') return ok(hosts)
     if (args[1] === 'regions') return ok({ zones: [a, b] })
-    const zone = args.find(arg => arg.startsWith('--location='))!.split('=')[1]
+    const zone = args.find(arg => arg.startsWith('--location='))?.slice('--location='.length)
+    assert.ok(zone, 'Missing policy location')
     const local = assignments.filter(policy => policy.location === zone)
     if (args[3] === 'list') return ok(local.map(({ name }) => ({ name })))
-    const policy = local.find(p => p.name === args[4])!
+    const policy = local.find(p => p.name === args[4])
+    assert.ok(policy, `Missing policy ${args[4]} in ${zone}`)
     if (args[2] === 'os-policy-assignments') return ok(args.includes('--format=json') ? policy : policy.revisionId)
     assert.equal(args[2], 'os-policy-assignment-reports')
-    const canary = zone === a
-    if (!canary) state.afterFleetReport()
+    const isCanary = zone === a
+    if (!isCanary) state.afterFleetReport()
     return ok({ osPolicyAssignment: '/' + policy.name + '@' + policy.revisionId,
-      updateTime: new Date(canary ? state.canaryTime : Date.now()).toISOString(),
-      osPolicyCompliances: [{ osPolicyId: 'runner-enrolled-binary', complianceState: canary ? state.canaryState : 'COMPLIANT' }] })
+      updateTime: new Date(isCanary ? state.canaryTime : Date.now()).toISOString(),
+      osPolicyCompliances: [{ osPolicyId: 'runner-enrolled-binary', complianceState: isCanary ? state.canaryState : 'COMPLIANT' }] })
   }
   const deploy = () => pulumiDeploy({
     components: 'api', intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
@@ -653,7 +666,7 @@ function apiPromotion() {
       up: program, preview: program, destroy: program, refresh: program,
     }),
   })
-  return { state, deploy }
+  return { state, deploy, canary, peer, canaryPolicy, fleetPolicy }
 }
 
 test('scoped API promotion verifies the released fleet before Pulumi writes', async () => {
@@ -668,17 +681,18 @@ test('scoped API promotion verifies the released fleet before Pulumi writes', as
 test('promotion reconciles live GCE hosts and assignments with the checkpoint before configuration', async t => {
   for (const change of ['extra host', 'missing host', 'new instance', 'wrong label', 'wrong zone', 'missing policy', 'orphan policy', 'filter', 'live revision']) {
     await t.test(change, async () => {
-      const { state: { hosts, assignments, events }, deploy } = apiPromotion()
+      const { state, deploy, canary, peer, canaryPolicy, fleetPolicy } = apiPromotion()
+      const { hosts, assignments, events } = state
       switch (change) {
-        case 'extra host': hosts.push({ ...hosts[0]!, name: hosts[0]!.name + '-extra' }); break
+        case 'extra host': hosts.push({ ...canary, name: canary.name + '-extra' }); break
         case 'missing host': hosts.pop(); break
-        case 'new instance': hosts[0]!.id = '999'; break
-        case 'wrong label': hosts[0]!.labels['boxlite-runner'] = 'other'; break
-        case 'wrong zone': hosts[1]!.zone = hosts[0]!.zone; break
+        case 'new instance': canary.id = '999'; break
+        case 'wrong label': canary.labels['boxlite-runner'] = 'other'; break
+        case 'wrong zone': peer.zone = canary.zone; break
         case 'missing policy': assignments.pop(); break
-        case 'orphan policy': assignments.push({ ...assignments[1]!, location: hosts[0]!.zone }); break
-        case 'filter': assignments[0]!.instanceFilter!.all = true; break
-        case 'live revision': assignments[0]!.revisionId = 'outside'; break
+        case 'orphan policy': assignments.push({ ...fleetPolicy, location: canary.zone }); break
+        case 'filter': canaryPolicy.instanceFilter = { ...canaryPolicy.instanceFilter, all: true }; break
+        case 'live revision': canaryPolicy.revisionId = 'outside'; break
       }
       await assert.rejects(deploy(), /fleet|assignments?|revision|policy|digests/i)
       assert.deepEqual(events, [])
@@ -701,26 +715,28 @@ test('the last batch cannot mask a changed canary report', async t => {
 test('the API program checks the same release, hosts and policy revisions again', async t => {
   for (const change of ['different release', 'changed checkpoint and live revision', 'live revision', 'extra host', 'replaced host', 'new zone']) {
     await t.test(change, async () => {
-      const { state, deploy } = apiPromotion()
+      const { state, deploy, canary, peer, canaryPolicy, fleetPolicy } = apiPromotion()
       state.afterConfig = () => {
-        const { assignments, hosts, resources } = state
+        const { hosts, resources } = state
         if (change === 'different release') {
-          for (const policy of resources.filter(r => r.name.startsWith('RunnerBinary')))
-            policy.inputs!.description = 'BoxLite runner binary 1.2.4'
-        } else if (change === 'extra host') hosts.push({ ...hosts[0]!, name: hosts[0]!.name + '-extra' })
+          for (const policy of resources.filter(r => r.name.startsWith('RunnerBinary'))) {
+            assert.ok(policy.inputs)
+            policy.inputs.description = 'BoxLite runner binary 1.2.4'
+          }
+        } else if (change === 'extra host') hosts.push({ ...canary, name: canary.name + '-extra' })
         else if (change === 'replaced host') {
-          hosts[0]!.id = '999'
-          Object.assign(resourceNamed(resources, 'Runner').outputs!, { instanceId: hosts[0]!.id })
+          canary.id = '999'
+          checkpointOutputs(resources, 'Runner').instanceId = canary.id
         } else if (change === 'new zone') {
-          const next = hosts[0]!.zone
-          hosts[1]!.zone = next
-          assignments[1]!.location = next
+          const next = canary.zone
+          peer.zone = next
+          fleetPolicy.location = next
           state.resources = runnerState(2, false, { runnerZones: new Map([['Runner', next], ['Runner-runner-2', next]]) })
-          Object.assign(resourceNamed(state.resources, 'Runner').outputs!, { instanceId: hosts[0]!.id })
-          Object.assign(resourceNamed(state.resources, 'Runner-runner-2').outputs!, { instanceId: hosts[1]!.id })
+          checkpointOutputs(state.resources, 'Runner').instanceId = canary.id
+          checkpointOutputs(state.resources, 'Runner-runner-2').instanceId = peer.id
         } else {
-          assignments[0]!.revisionId = 'changed'
-          if (change !== 'live revision') resourceNamed(resources, 'RunnerBinary').outputs!.revisionId = 'changed'
+          canaryPolicy.revisionId = 'changed'
+          if (change !== 'live revision') checkpointOutputs(resources, 'RunnerBinary').revisionId = 'changed'
         }
       }
       assert.equal(await deploy(), 1, state.logs.join('\n'))

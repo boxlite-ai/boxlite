@@ -70,13 +70,15 @@ export function verifyAssignmentInventory(
   region: string,
   run: RunCommand,
 ): void {
+  const canary = batches[0]?.name
+  if (!canary) throw new RunnerUpdateError('Cannot check runner assignments without a canary')
   const inventory = run('gcloud', ['compute', 'regions', 'describe', region, `--project=${project}`, '--format=json(zones)'])
   if (!inventory.ok) throw new RunnerUpdateError(`Could not discover zones in ${region}`)
   const { zones } = JSON.parse(inventory.stdout) as { zones: string[] }
-  const canary = batches[0]!.name
   const expected = new Set(batches.map(batch => `${batch.zone}/${batch.name}`))
   for (const location of zones) {
-    const zone = location.split('/').at(-1)!
+    const zone = location.split('/').at(-1)
+    if (!zone) throw new RunnerUpdateError(`Missing zone name in the ${region} inventory`)
     const listed = run('gcloud', [
       'compute', 'os-config', 'os-policy-assignments', 'list',
       `--project=${project}`, `--location=${zone}`, '--format=json(name)',
