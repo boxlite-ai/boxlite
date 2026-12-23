@@ -71,6 +71,11 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	}
 	declared := make(chan string, 2)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jobs/active" {
+			declared <- r.Header.Get("X-BoxLite-Runner-Capabilities")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.URL.Path != "/jobs/poll" {
 			w.WriteHeader(http.StatusNotFound)
 			return
