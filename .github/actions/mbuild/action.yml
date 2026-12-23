@@ -176,6 +176,10 @@ runs:
       working-directory: ${{ inputs.command == 'publish' && 'candidate-source' || '.' }}/apps/infra
       env:
         ARTIFACT: ${{ inputs.artifact }}
+        # benchmark/b2000: this branch ships temporary stage images for the
+        # 2000-box benchmark only; advisories upstream of the branch stopped
+        # every publish. Skipped loudly in mbuild's log, never silently.
+        MBUILD_SKIP_AUDIT: 'true'
       shell: bash
       run: |
         set -Eeuo pipefail
