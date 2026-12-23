@@ -54,6 +54,7 @@ enum LaunchMode {
 pub(super) struct NativeVmmInstance {
     mode: LaunchMode,
     console: Option<PathBuf>,
+    release_builtin_assets: bool,
 }
 
 impl NativeVmmInstance {
@@ -61,7 +62,7 @@ impl NativeVmmInstance {
         spec: InstanceSpec,
         builtin_boot_assets: BuiltinBootAssets,
     ) -> VmmResult<Self> {
-        let mode = match spec.checkpoint_restore.clone() {
+        let (mode, release_builtin_assets) = match spec.checkpoint_restore.clone() {
             Some(files) => {
                 let config = build_restore_config(&spec)?;
                 tracing::info!(
@@ -71,9 +72,10 @@ impl NativeVmmInstance {
                     memory = %files.memory_path.display(),
                     "native VM restore configured"
                 );
-                LaunchMode::Restore { files, config }
+                (LaunchMode::Restore { files, config }, false)
             }
             None => {
+                let release_builtin_assets = builtin_boot_assets.is_rodata_backed();
                 let config = build_config_with(&spec, builtin_boot_assets)?;
                 tracing::info!(
                     vcpus = config.vcpu_count,
@@ -82,12 +84,13 @@ impl NativeVmmInstance {
                     kernel = %config.kernel,
                     "native VM configured"
                 );
-                LaunchMode::Boot(config)
+                (LaunchMode::Boot(config), release_builtin_assets)
             }
         };
         Ok(Self {
             mode,
             console: spec.console_output,
+            release_builtin_assets,
         })
     }
 }
@@ -98,7 +101,11 @@ impl VmInstance for NativeVmmInstance {
     }
 
     fn run(self: Box<Self>, ctx: RunContext) -> VmmResult<VmExitReason> {
-        let Self { mode, console } = *self;
+        let Self {
+            mode,
+            console,
+            release_builtin_assets,
+        } = *self;
         let sink: Box<dyn io::Write + Send> = match &console {
             Some(path) => Box::new(File::create(path).map_err(|error| {
                 BoxliteError::Engine(format!(
@@ -112,7 +119,22 @@ impl VmInstance for NativeVmmInstance {
         let (mut vm, has_vsock) = match mode {
             LaunchMode::Boot(config) => {
                 let has_vsock = config.vsock.is_some();
+                let builtin_kernel = release_builtin_assets
+                    .then(|| config.kernel.as_bytes())
+                    .flatten();
+                let builtin_initramfs = release_builtin_assets
+                    .then(|| config.initramfs.as_ref().and_then(BootBlob::as_bytes))
+                    .flatten();
                 let vm = Vm::new(config, sink).map_err(map_vmm_error)?;
+                // `Vm::new` has copied embedded boot assets into guest RAM; drop
+                // their clean file-backed `.rodata` page-table entries before
+                // entering the VM.
+                if release_builtin_assets {
+                    release_builtin_asset_pages([
+                        ("kernel", builtin_kernel),
+                        ("initramfs", builtin_initramfs),
+                    ]);
+                }
                 (vm, has_vsock)
             }
             LaunchMode::Restore { files, config } => {
@@ -135,6 +157,49 @@ impl VmInstance for NativeVmmInstance {
             VmExit::GuestReset => VmExitReason::GuestReset,
             _ => VmExitReason::Unknown,
         })
+    }
+}
+
+/// Drops clean file-backed page-table entries for embedded boot assets after
+/// `Vm::new` finishes copying them into guest RAM.
+fn release_builtin_asset_pages(assets: [(&'static str, Option<&'static [u8]>); 2]) {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` queries a read-only system parameter.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        tracing::debug!(
+            page_size,
+            "Skipping builtin asset page release: invalid page size"
+        );
+        return;
+    }
+    let page_size = page_size as usize;
+
+    for (name, asset) in assets {
+        let Some(bytes) = asset else {
+            continue;
+        };
+        let Some((start, len)) = crate::vmm::engine::interior_page_aligned_range(
+            bytes.as_ptr() as usize,
+            bytes.len(),
+            page_size,
+        ) else {
+            continue;
+        };
+        // SAFETY: Called only when `BuiltinBootAssets::from_embedded_rodata`
+        // asserted that every slice points at an immutable, read-only,
+        // file-backed `.rodata` mapping (such as `include_bytes!` in a
+        // `pub static` item), and `[start, start + len)` is a strictly
+        // interior page-aligned subrange of `bytes`. Calling
+        // `madvise(MADV_DONTNEED)` drops only the clean file-backed page-table
+        // entries for that subrange; any later read would transparently
+        // re-fault identical bytes from the binary image. Never apply this to
+        // anonymous heap memory, where `MADV_DONTNEED` discards contents and
+        // zero-fills on re-fault.
+        let rc = unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            tracing::debug!(asset = name, len, %err, "madvise(MADV_DONTNEED) failed");
+        }
     }
 }
 
@@ -357,7 +422,7 @@ pub(crate) fn build_config_with(
     }
     let kernel = match spec.kernel.as_ref() {
         Some(prepared) => BootBlob::Path(prepared.path.clone()),
-        None => BootBlob::Bytes(builtin_boot_assets.kernel.ok_or_else(|| {
+        None => BootBlob::Bytes(builtin_boot_assets.kernel().ok_or_else(|| {
             BoxliteError::Engine(
                 "missing built-in native guest kernel in boxlite-shim; \
                  rebuild boxlite-shim on Linux x86_64 with the guest kernel \
@@ -369,7 +434,7 @@ pub(crate) fn build_config_with(
     let initramfs = Some(
         match spec.kernel.as_ref().and_then(|k| k.initramfs.as_ref()) {
             Some(path) => BootBlob::Path(path.clone()),
-            None => BootBlob::Bytes(builtin_boot_assets.initramfs.ok_or_else(|| {
+            None => BootBlob::Bytes(builtin_boot_assets.initramfs().ok_or_else(|| {
                 BoxliteError::Engine(
                     "missing built-in native guest initramfs in boxlite-shim; \
                  rebuild boxlite-shim on Linux x86_64 with the guest binaries \

@@ -212,10 +212,17 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
     let engine_kind = config.engine;
 
     // Initialize engine options with boot assets embedded in this shim binary.
-    let options = VmmConfig::default().with_builtin_boot_assets(BuiltinBootAssets {
-        kernel: builtin_assets::BUILTIN_KERNEL,
-        initramfs: builtin_assets::BUILTIN_INITRAMFS,
-    });
+    // SAFETY: `BUILTIN_KERNEL` and `BUILTIN_INITRAMFS` are emitted by
+    // `src/shim/build.rs` as `pub static` items referencing `include_bytes!`,
+    // so any `Some` slice points to immutable, read-only, file-backed `.rodata`
+    // mapping valid for the entire process lifetime.
+    let builtin_boot_assets = unsafe {
+        BuiltinBootAssets::from_embedded_rodata(
+            builtin_assets::BUILTIN_KERNEL,
+            builtin_assets::BUILTIN_INITRAMFS,
+        )
+    };
+    let options = VmmConfig::default().with_builtin_boot_assets(builtin_boot_assets);
 
     // Create engine using inventory pattern (no match statement needed!)
     // Engines auto-register themselves at compile time

@@ -85,6 +85,33 @@ request without a `vmm` asks for the default `libkrun` VMM, so it does not
 reuse a native box either. The REST runtime rejects `advanced.vmm` (`Unsupported`),
 and uploaded archives containing `advanced.vmm` are rejected on REST import.
 
+## Memory footprint
+
+Three mechanisms keep steady-state host RSS low for Linux x86_64 native boxes:
+
+- **Guest binary size optimization.** For release builds,
+  `scripts/build/build-guest.sh` passes `opt-level=z`, `codegen-units=1`, and
+  `lto=fat` to `cargo build` (each overridable via
+  `CARGO_PROFILE_RELEASE_OPT_LEVEL`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS`, and
+  `CARGO_PROFILE_RELEASE_LTO`). It keeps the default `panic=unwind` strategy
+  because `clone` and `zygote` in `boxlite-guest` rely on `catch_unwind`.
+- **Finer balloon free-page reporting.** The default native kernel command line
+  passes `page_reporting.page_reporting_order=6` (256 KiB reporting granularity)
+  so `virtio_balloon` reclaims fragmented free blocks after `free_initrd_mem()`.
+  Per Linux `mm/page_reporting.c` (`PAGE_REPORTING_CAPACITY (32) << order`),
+  this lowers the expected zone reporting watermark from 128 MiB (order 10) to
+  8 MiB (order 6). A custom `command_line` replaces the default command line and
+  overrides this setting.
+- **Releasing embedded boot assets after load.** `boxlite-shim` emits
+  `BUILTIN_KERNEL` and `BUILTIN_INITRAMFS` as `pub static` items so each
+  `include_bytes!` payload lives once in `.rodata`, and passes them through
+  `unsafe { BuiltinBootAssets::from_embedded_rodata(...) }`. Right after
+  `Vm::new()` copies those `BootBlob::Bytes` slices into guest RAM in
+  `NativeVmmInstance::run()`, and before `vm.run()`, the native engine calls
+  `madvise(MADV_DONTNEED)` on the strictly interior page-aligned subranges of
+  those read-only, file-backed `.rodata` mappings. Slices passed via the safe
+  `BuiltinBootAssets::new(...)` constructor are never advised.
+
 ## Nested KVM
 
 On Linux x86_64, rebuild the kernel with `make vmm:boot:host`, then rebuild

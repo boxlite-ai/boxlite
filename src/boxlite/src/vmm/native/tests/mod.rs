@@ -572,6 +572,7 @@ fn the_command_line_names_rdinit_the_agent_and_its_vsock_ports() {
     assert_eq!(
         build_cmdline(&spec, None),
         "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         page_reporting.page_reporting_order=6 \
          rdinit=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -603,6 +604,7 @@ fn each_environment_entry_stays_one_kernel_parameter() {
     assert_eq!(
         cmdline,
         "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         page_reporting.page_reporting_order=6 \
          rdinit=/boxlite/bin/boxlite-guest \"FOO=hello root=/dev/vda\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -770,27 +772,20 @@ fn build_config_uses_builtin_slices_and_reports_missing_assets() {
 
     let config = build_config_with(
         &spec,
-        BuiltinBootAssets {
-            kernel: Some(BUILTIN_KERNEL),
-            initramfs: Some(BUILTIN_INITRAMFS),
-        },
+        BuiltinBootAssets::new(Some(BUILTIN_KERNEL), Some(BUILTIN_INITRAMFS)),
     )
     .unwrap();
     assert_eq!(config.kernel, BootBlob::Bytes(BUILTIN_KERNEL));
     assert_eq!(config.initramfs, Some(BootBlob::Bytes(BUILTIN_INITRAMFS)));
     assert_eq!(
         config.cmdline,
-        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock rdinit=/init"
+        "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         page_reporting.page_reporting_order=6 rdinit=/init"
     );
 
-    let missing_kernel = build_config_with(
-        &spec,
-        BuiltinBootAssets {
-            kernel: None,
-            initramfs: Some(BUILTIN_INITRAMFS),
-        },
-    )
-    .unwrap_err();
+    let missing_kernel =
+        build_config_with(&spec, BuiltinBootAssets::new(None, Some(BUILTIN_INITRAMFS)))
+            .unwrap_err();
     assert!(
         matches!(
             &missing_kernel,
@@ -802,14 +797,8 @@ fn build_config_uses_builtin_slices_and_reports_missing_assets() {
         "unexpected missing kernel error: {missing_kernel:?}"
     );
 
-    let missing_initramfs = build_config_with(
-        &spec,
-        BuiltinBootAssets {
-            kernel: Some(BUILTIN_KERNEL),
-            initramfs: None,
-        },
-    )
-    .unwrap_err();
+    let missing_initramfs =
+        build_config_with(&spec, BuiltinBootAssets::new(Some(BUILTIN_KERNEL), None)).unwrap_err();
     assert!(
         matches!(
             &missing_initramfs,
@@ -833,10 +822,7 @@ fn build_config_uses_builtin_slices_and_reports_missing_assets() {
     });
     let disk_err = build_config_with(
         &disk_spec,
-        BuiltinBootAssets {
-            kernel: Some(BUILTIN_KERNEL),
-            initramfs: Some(BUILTIN_INITRAMFS),
-        },
+        BuiltinBootAssets::new(Some(BUILTIN_KERNEL), Some(BUILTIN_INITRAMFS)),
     )
     .unwrap_err();
     assert!(
@@ -857,10 +843,7 @@ fn build_config_explicit_kernel_overrides_builtin_slices() {
 
     let config = build_config_with(
         &spec,
-        BuiltinBootAssets {
-            kernel: Some(BUILTIN_KERNEL),
-            initramfs: Some(BUILTIN_INITRAMFS),
-        },
+        BuiltinBootAssets::new(Some(BUILTIN_KERNEL), Some(BUILTIN_INITRAMFS)),
     )
     .unwrap();
     assert_eq!(config.kernel, BootBlob::Path(explicit_kernel.path));
@@ -888,10 +871,10 @@ fn native_engine_forwards_builtin_boot_assets_to_vm_instance() {
         .expect("missing built-in kernel must fail");
     assert!(matches!(missing, BoxliteError::Engine(_)), "{missing:?}");
 
-    let options = VmmConfig::default().with_builtin_boot_assets(BuiltinBootAssets {
-        kernel: Some(BUILTIN_KERNEL),
-        initramfs: Some(BUILTIN_INITRAMFS),
-    });
+    let options = VmmConfig::default().with_builtin_boot_assets(BuiltinBootAssets::new(
+        Some(BUILTIN_KERNEL),
+        Some(BUILTIN_INITRAMFS),
+    ));
     assert!(Native::new(options).unwrap().create(spec).is_ok());
 }
 
@@ -926,14 +909,8 @@ fn diskless_builtin_initramfs_builds_config_and_rdinit_cmdline() {
     assert!(unsupported_requests(&spec).is_empty());
 
     // Without custom kernel.initramfs, build_config_with uses the embedded slice and attaches only vda.
-    let config = build_config_with(
-        &spec,
-        BuiltinBootAssets {
-            kernel: None,
-            initramfs: Some(BUILTIN_INITRAMFS),
-        },
-    )
-    .unwrap();
+    let config =
+        build_config_with(&spec, BuiltinBootAssets::new(None, Some(BUILTIN_INITRAMFS))).unwrap();
     assert_eq!(config.initramfs, Some(BootBlob::Bytes(BUILTIN_INITRAMFS)));
     assert_eq!(config.disks.len(), 1);
     assert_eq!(config.disks[0].block_id, "vda");
@@ -944,6 +921,7 @@ fn diskless_builtin_initramfs_builds_config_and_rdinit_cmdline() {
     assert_eq!(
         cmdline,
         "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         page_reporting.page_reporting_order=6 \
          rdinit=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -969,14 +947,8 @@ fn diskless_builtin_initramfs_builds_config_and_rdinit_cmdline() {
         .clone()
         .map(BootBlob::Path);
     spec.kernel = Some(kernel_with_custom_initramfs);
-    let config_with_override = build_config_with(
-        &spec,
-        BuiltinBootAssets {
-            kernel: None,
-            initramfs: Some(BUILTIN_INITRAMFS),
-        },
-    )
-    .unwrap();
+    let config_with_override =
+        build_config_with(&spec, BuiltinBootAssets::new(None, Some(BUILTIN_INITRAMFS))).unwrap();
     assert_eq!(config_with_override.initramfs, expected_custom);
     assert!(
         !config_with_override.cmdline.contains("root="),
@@ -1032,6 +1004,7 @@ fn diskless_initramfs_filters_rdinit_env_and_splits_custom_init_args() {
     assert_eq!(
         cmdline,
         "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         page_reporting.page_reporting_order=6 \
          rdinit=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );
@@ -1079,6 +1052,7 @@ fn malformed_env_keys_are_skipped_from_cmdline() {
     assert_eq!(
         cmdline,
         "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+         page_reporting.page_reporting_order=6 \
          rdinit=/boxlite/bin/boxlite-guest \"RUST_LOG=info\" \
          -- --listen vsock://2695 --notify vsock://2696"
     );

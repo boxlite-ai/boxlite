@@ -12,9 +12,14 @@ use crate::vmm::{InstanceSpec, guest_args};
 pub(crate) const MAX_CMDLINE_BYTES: usize = 2048;
 
 /// The command line when the box brings no custom one: virtio console, reset on
-/// panic and `reboot`, quiet boot without legacy timer/UART probes, and KVM pvclock.
-pub(crate) const DEFAULT_CMDLINE: &str =
-    "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock";
+/// panic and `reboot`, quiet boot without legacy timer/UART probes, KVM pvclock,
+/// and `page_reporting.page_reporting_order=6` (256 KiB granularity) so
+/// `virtio_balloon` reclaims fragmented blocks freed by `free_initrd_mem()`.
+/// Under Linux `mm/page_reporting.c` (`PAGE_REPORTING_CAPACITY (32) << order`),
+/// lowering the order from 10 to 6 lowers the expected zone reporting watermark
+/// from 128 MiB to 8 MiB.
+pub(crate) const DEFAULT_CMDLINE: &str = "console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock \
+     page_reporting.page_reporting_order=6";
 
 /// Kernel arguments prepended by `boxlite-vmm` when virtio-mem hotplug is enabled.
 /// Must match `boxlite_vmm::devices::HOTPLUG_CMDLINE`.
@@ -331,5 +336,70 @@ mod tests {
         let mut already_too_long = native_spec_with_custom_cmdline(None);
         set_custom_cmdline_for_target_len(&mut already_too_long, false, MAX_CMDLINE_BYTES);
         assert!(!hotplug_exceeds_cmdline_budget(&already_too_long));
+    }
+
+    #[test]
+    fn default_cmdline_sets_page_reporting_order_and_custom_overrides_it() {
+        let spec = native_spec_with_custom_cmdline(None);
+        let default = build_cmdline(&spec, None);
+        assert!(
+            default
+                .split_whitespace()
+                .any(|tok| tok == "page_reporting.page_reporting_order=6"),
+            "default cmdline missing page_reporting_order=6: {default}"
+        );
+
+        let custom_override = build_cmdline(
+            &spec,
+            Some("console=hvc0 page_reporting.page_reporting_order=9"),
+        );
+        assert!(
+            custom_override
+                .split_whitespace()
+                .any(|tok| tok == "page_reporting.page_reporting_order=9"),
+            "custom cmdline should keep its page_reporting_order: {custom_override}"
+        );
+        assert!(
+            !custom_override.contains("page_reporting.page_reporting_order=6"),
+            "custom cmdline should override default page_reporting_order: {custom_override}"
+        );
+
+        let custom_omitted = build_cmdline(&spec, Some("console=hvc0"));
+        assert!(
+            !custom_omitted.contains("page_reporting.page_reporting_order="),
+            "custom cmdline should replace DEFAULT_CMDLINE completely: {custom_omitted}"
+        );
+    }
+
+    #[test]
+    fn default_cmdline_stays_well_under_cmdline_budget() {
+        let mut spec = native_spec_with_custom_cmdline(None);
+        spec.guest_entrypoint.args = vec![
+            "--listen".into(),
+            "unix:///tmp/box.sock".into(),
+            "--notify".into(),
+            "unix:///tmp/ready.sock".into(),
+        ];
+        spec.network_backend_spec = Some(crate::net::NetworkBackendSpec {
+            socket_path: PathBuf::from("/tmp/net.sock"),
+            outbound_disabled: false,
+            allow_net: Vec::new(),
+            secrets: Vec::new(),
+            ca_cert_pem: None,
+            ca_key_pem: None,
+            rate_limit: Default::default(),
+        });
+
+        let without_hotplug = announced_cmdline_len(&spec, false);
+        let with_hotplug = announced_cmdline_len(&spec, true);
+        assert!(
+            with_hotplug > without_hotplug,
+            "hotplug cmdline should extend default cmdline: {with_hotplug} <= {without_hotplug}"
+        );
+        assert!(
+            with_hotplug < MAX_CMDLINE_BYTES / 2,
+            "default cmdline unexpectedly large: {with_hotplug} bytes (limit {MAX_CMDLINE_BYTES})"
+        );
+        assert!(!hotplug_exceeds_cmdline_budget(&spec));
     }
 }
