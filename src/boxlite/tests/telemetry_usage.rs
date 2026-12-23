@@ -242,7 +242,7 @@ fn detached_upload() {
     let rows = history["pending_days"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["day"], old.to_string());
-    assert_eq!(rows[0]["counts"]["execution.start"], 102);
+    assert_eq!(rows[0]["counts"]["execution.start"], 1);
     until(|| (!old_dir.exists()).then_some(()));
 }
 
@@ -574,4 +574,47 @@ fn latency_budget() {
         .unwrap();
     assert_eq!(row["counts"]["execution.start"], WORKERS * 2);
     assert_eq!(over, 0, "producer calls exceeded the wall-clock budget");
+}
+
+#[test]
+fn retry_freezes_delta_while_short_clients_keep_counting() {
+    let (_tmp, root, listener, state) = package_client();
+    let count = || {
+        assert!(
+            child(&root, &listener, "detached_upload")
+                .env("BOXLITE_TEST_USAGE_CHILD", "python")
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let upload = |status| {
+        advance_deadline(&state);
+        let mut sender = Command::new(root.join("boxlite-telemetry-upload"))
+            .arg(root.join("python"))
+            .env_clear()
+            .env("HOME", &root)
+            .env("XDG_STATE_HOME", &root)
+            .env(
+                "BOXLITE_TELEMETRY_URL",
+                format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
+            )
+            .spawn()
+            .unwrap();
+        let body = receive(&listener, status);
+        assert_eq!(sender.wait().unwrap().success(), status == "204 No Content");
+        body["pending_days"][0].clone()
+    };
+    count();
+    receive(&listener, "204 No Content");
+    let first = upload("503 Unavailable");
+    assert!(first["batch_id"].is_string());
+    assert!(first.get("series_id").is_none());
+    assert_eq!(first["counts"]["execution.start"], 1);
+    count();
+    count();
+    assert_eq!(upload("204 No Content"), first);
+    let second = upload("204 No Content");
+    assert_ne!(second["batch_id"], first["batch_id"]);
+    assert_eq!(second["counts"]["execution.start"], 2);
 }

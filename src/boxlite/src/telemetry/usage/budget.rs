@@ -23,8 +23,8 @@ fn reserved(dir: &Path, depth: u8) -> io::Result<u64> {
         } else if entry.file_name() == "active.jsonl" {
             bytes = bytes.next_multiple_of(CHUNK);
         } else if path.extension().is_some_and(|ext| ext == "mmap") {
-            // Reserve room for the acknowledgement and series metadata.
-            bytes += 16 * 1024;
+            // Reserve room for the acknowledgement, pending delta and metadata.
+            bytes += 48 * 1024;
         }
         size = size.saturating_add(bytes);
     }
@@ -46,7 +46,7 @@ impl State {
     }
 
     pub fn reserve_series(&self) -> io::Result<()> {
-        self.reserve(32 * 1024, TOTAL_LIMIT)
+        self.reserve(64 * 1024, TOTAL_LIMIT)
     }
 
     pub fn reserve_append(&self, current: u64, length: u64) -> io::Result<()> {

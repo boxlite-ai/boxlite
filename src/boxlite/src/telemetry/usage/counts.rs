@@ -21,7 +21,9 @@ use crate::telemetry::Sdk;
 
 const PAGE: usize = 4096;
 const HEADER: usize = 24;
-const TAG: &[u8; 8] = b"BLCOUNT1";
+// Older uploaders must skip delta pages, even when both versions run at once.
+const TAG: &[u8; 8] = b"BLCOUNT2";
+const CUMULATIVE_TAG: &[u8; 8] = b"BLCOUNT1";
 static FEATURES: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
     include_str!("features.tsv")
         .lines()
@@ -53,6 +55,14 @@ pub(super) struct Context {
 }
 
 impl Context {
+    pub(super) fn filename(&self, delta: bool) -> io::Result<String> {
+        let prefix = if delta { "delta-" } else { "" };
+        Ok(format!(
+            "{prefix}{}.mmap",
+            digest(&serde_json::to_vec(self)?)
+        ))
+    }
+
     pub fn new(client: Sdk, backend: Backend) -> Option<Self> {
         if matches!(client, Sdk::Serve | Sdk::Unknown) {
             return None;
@@ -111,8 +121,7 @@ impl State {
     ) -> io::Result<Page> {
         let slots = Page::slots(keys)?;
         let dir = self.day_dir(endpoint, day);
-        let id = digest(&serde_json::to_vec(context)?);
-        let path = dir.join(id).with_extension("mmap");
+        let path = dir.join(context.filename(true)?);
         if !path.try_exists()? {
             self.initialize(&path, || {
                 self.identity()?;
@@ -151,6 +160,11 @@ impl State {
             counts,
         })
     }
+}
+
+pub(super) fn is_delta(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"delta-"))
 }
 
 pub(super) struct Page(*mut libc::c_void, fs::File);
@@ -223,7 +237,8 @@ impl Page {
             return Err(io::Error::last_os_error());
         }
         let page = Self(ptr, file);
-        if &page.header()[..8] != TAG {
+        let tag = if is_delta(path) { TAG } else { CUMULATIVE_TAG };
+        if &page.header()[..8] != tag {
             return Err(io::Error::other("incompatible usage format"));
         }
         Ok(page)

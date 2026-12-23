@@ -1,18 +1,85 @@
 //! The sender swaps active journals under the journal lock, so later
 //! appends survive a slow POST. Counters remain writable during snapshots.
 use super::{
-    counts::{Snapshot, digest},
+    counts::{Snapshot, digest, is_delta},
     state::{self, State},
 };
 use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+use uuid::Uuid;
 
 pub(super) struct Pending {
-    pub series: Vec<Snapshot>,
+    pub series: Vec<Batch>,
     pub journals: Vec<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Batch {
+    pub end: Snapshot,
+    pub batch_id: Option<Uuid>,
+    pub counts: BTreeMap<String, u64>,
+}
+
+impl Batch {
+    fn prepare(path: &Path, end: Snapshot) -> io::Result<Option<Self>> {
+        let ack = state::read::<Snapshot>(&path.with_extension("ack"))?
+            .filter(|a| a.series_id == end.series_id);
+        let pending = path.with_extension("pending");
+        let delta = is_delta(path);
+        if delta && let Some(saved) = state::read::<Self>(&pending)? {
+            // A crash after saving the acknowledgement can leave both files.
+            if saved.end.series_id == end.series_id
+                && ack.as_ref().is_none_or(|a| a.counts != saved.end.counts)
+            {
+                if saved.batch_id.is_none()
+                    || saved.end.context != end.context
+                    || saved.end.day != end.day
+                {
+                    return Err(io::Error::other("invalid pending count batch"));
+                }
+                return Ok(Some(saved));
+            }
+            fs::remove_file(&pending)?;
+        }
+        if ack.as_ref().is_some_and(|a| a.counts == end.counts) {
+            if end.day < chrono::Utc::now().date_naive() {
+                remove_series(path)?;
+            }
+            return Ok(None);
+        }
+        let mut counts = end.counts.clone();
+        if delta && let Some(previous) = ack {
+            for (key, old) in previous.counts {
+                let value = counts.entry(key).or_default();
+                *value = value
+                    .checked_sub(old)
+                    .ok_or_else(|| io::Error::other("daily counter moved backwards"))?;
+            }
+            counts.retain(|_, n| *n != 0);
+        }
+        if counts.is_empty() {
+            return Ok(None);
+        }
+        let batch = Self {
+            end,
+            batch_id: delta.then(Uuid::new_v4),
+            counts,
+        };
+        if delta {
+            // A lost HTTP response must replay the same ID and payload even if writers advance.
+            state::save(&pending, &batch)?;
+        }
+        Ok(Some(batch))
+    }
+
+    fn path(&self, dir: &Path) -> io::Result<PathBuf> {
+        Ok(dir.join(self.end.context.filename(self.batch_id.is_some())?))
+    }
 }
 
 impl State {
@@ -54,16 +121,12 @@ impl State {
                         continue;
                     }
                 };
-                let ack = state::read::<Snapshot>(&path.with_extension("ack"))?;
-                if ack.is_some_and(|s| s.series_id == series.series_id && s.counts == series.counts)
-                {
-                    if day < chrono::Utc::now().date_naive() {
-                        remove_series(&path)?;
+                if batch.series.len() < 128 {
+                    match Batch::prepare(&path, series) {
+                        Ok(Some(row)) => batch.series.push(row),
+                        Ok(None) => (),
+                        Err(_) => tracing::debug!("could not prepare telemetry counts"),
                     }
-                    continue;
-                }
-                if !series.counts.is_empty() && batch.series.len() < 128 {
-                    batch.series.push(series);
                 }
             }
             // Freeze one day per upload. A failed upload reopens the exact
@@ -87,12 +150,16 @@ impl State {
         Ok(batch)
     }
 
-    pub fn confirm(&self, endpoint: &str, pending: &Pending, today: NaiveDate) -> io::Result<()> {
-        for series in &pending.series {
-            let dir = self.day_dir(endpoint, series.day);
-            let path = dir
-                .join(digest(&serde_json::to_vec(&series.context)?))
-                .with_extension("mmap");
+    pub fn confirm(
+        &self,
+        endpoint: &str,
+        pending: &Pending,
+        today: NaiveDate,
+    ) -> io::Result<Vec<Batch>> {
+        let mut remaining = Vec::new();
+        for batch in &pending.series {
+            let series = &batch.end;
+            let path = batch.path(&self.day_dir(endpoint, series.day))?;
             if !path.try_exists()? {
                 continue;
             }
@@ -100,25 +167,23 @@ impl State {
             if current.series_id != series.series_id {
                 continue;
             }
-            if series.day < today && current.counts == series.counts {
-                remove_series(&path)?;
-            } else {
-                let ack = path.with_extension("ack");
-                let mut merged = series.clone();
-                if let Some(old) = state::read::<Snapshot>(&ack)?
-                    && old.series_id == series.series_id
-                {
-                    for (key, n) in old.counts {
-                        let slot = merged.counts.entry(key).or_default();
-                        *slot = (*slot).max(n);
-                    }
+            // Save the submitted high-water marks, never values read after POST.
+            state::save(&path.with_extension("ack"), series)?;
+            if batch.batch_id.is_some() {
+                fs::remove_file(path.with_extension("pending"))?;
+            }
+            if series.day < today {
+                if current.counts == series.counts {
+                    remove_series(&path)?;
+                } else if let Some(next) = Batch::prepare(&path, current)? {
+                    // A historical retry may predate the last writes of that UTC day.
+                    remaining.push(next);
                 }
-                state::save(&ack, &merged)?;
             }
         }
         let mut dirs = std::collections::BTreeSet::new();
         for series in &pending.series {
-            dirs.insert(self.day_dir(endpoint, series.day));
+            dirs.insert(self.day_dir(endpoint, series.end.day));
         }
         for path in &pending.journals {
             if let Some(dir) = path.parent() {
@@ -133,7 +198,7 @@ impl State {
                 fs::remove_dir(dir)?;
             }
         }
-        Ok(())
+        Ok(remaining)
     }
 }
 
@@ -172,7 +237,7 @@ mod tests {
             .unwrap();
         let first = state.pending("url", old).unwrap();
         assert_eq!(first.series.len(), 1);
-        assert_eq!(first.series[0].day, old);
+        assert_eq!(first.series[0].end.day, old);
         let retry = state.pending("url", old).unwrap();
         assert_eq!(first.journals, retry.journals);
         state.confirm("url", &retry, today).unwrap();
@@ -184,8 +249,12 @@ mod tests {
             .unwrap();
         state.confirm("url", &now, today).unwrap();
         let latest = state.pending("url", today).unwrap();
-        assert_eq!(latest.series[0].counts["box.create"], 2);
+        assert_eq!(latest.series[0].counts["box.create"], 1);
         state.confirm("url", &latest, today).unwrap();
         assert!(state.pending("url", today).unwrap().series.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/delta.rs"]
+mod delta_tests;
