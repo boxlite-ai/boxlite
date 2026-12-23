@@ -219,6 +219,16 @@ impl ImageHandle {
         self.manager.pull_image(image_ref).await
     }
 
+    /// Check the selected build before a draining Runner stops its Box.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn pull_for_runner(&self, image_ref: &str) -> BoxliteResult<ImageObject> {
+        crate::images::restart_digest(image_ref)?;
+        let image = self.pull(image_ref).await?;
+        image.restart_config().await?;
+        Ok(image)
+    }
+
     /// List all locally cached images.
     ///
     /// Returns metadata for all images stored in the local cache.

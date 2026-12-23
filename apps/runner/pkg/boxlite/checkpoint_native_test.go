@@ -13,8 +13,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1039,8 +1042,15 @@ func migrationDiskDigest(t *testing.T, archive []byte) string {
 
 func migrationRunner(t *testing.T) *Client {
 	t.Helper()
+	if volumeMountBasePathOverride == "" {
+		useVolumeMountBasePath(t, t.TempDir())
+	}
 	home := t.TempDir()
-	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	opts := []sdk.RuntimeOption{sdk.WithHomeDir(home)}
+	if host := os.Getenv("BOXLITE_TEST_REGISTRY"); host != "" {
+		opts = append(opts, sdk.WithImageRegistry(sdk.ImageRegistry{Host: host, Transport: sdk.RegistryTransportHTTP, Search: true}))
+	}
+	rt, err := sdk.NewRuntime(opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1314,6 +1324,94 @@ func TestMigrationDirectAgentSource(t *testing.T) {
 	}
 	if err := recovery.verifyMigrationCandidate(ctx, bx); err == nil {
 		t.Fatal("replay treated an unreadable mount list as empty")
+	}
+}
+
+func TestMigrationPinnedIndex(t *testing.T) {
+	ctx := t.Context()
+	config := fmt.Sprintf(`{"architecture":%q,"os":"linux","rootfs":{"type":"layers","diff_ids":[]},"config":{"Cmd":["sleep","240"]}}`, runtime.GOARCH)
+	digest := func(s string) string { return "sha256:" + checkpointDigest([]byte(s)) }
+	const imageType = "application/vnd.oci.image.manifest.v1+json"
+	const indexType = "application/vnd.oci.image.index.v1+json"
+	image := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":%q,"size":%d},"layers":[]}`,
+		imageType, digest(config), len(config))
+	index := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"manifests":[{"mediaType":%q,"digest":%q,"size":%d,"platform":{"os":"linux","architecture":%q}}]}`,
+		indexType, imageType, digest(image), len(image), runtime.GOARCH)
+	objects := map[string]struct{ kind, contents string }{
+		"/v2/":                               {"application/json", "{}"},
+		"/v2/app/manifests/" + digest(index): {indexType, index},
+		"/v2/app/manifests/" + digest(image): {imageType, image},
+		"/v2/app/blobs/" + digest(config):    {"application/octet-stream", config},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		obj, ok := objects[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", obj.kind)
+		w.Header().Set("Docker-Content-Digest", digest(obj.contents))
+		_, _ = io.WriteString(w, obj.contents)
+	}))
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "http://")
+	t.Setenv("BOXLITE_TEST_REGISTRY", host)
+	pin := host + "/app@" + digest(index)
+	fixture := checkpointSourceFixture(t, pin)
+	c := migrationRunner(t)
+	images, err := c.runtime.Images()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer images.Close()
+	if err := images.RunnerCheckImage(ctx, pin); err != nil {
+		t.Fatal(err)
+	}
+	tagged := host + "/app:pinned@" + digest(index)
+	other := migrationRunner(t)
+	if _, err := other.PullImage(ctx, tagged); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+
+	for _, tc := range []struct {
+		runner *Client
+		ref    string
+	}{{c, pin}, {other, tagged}} {
+		id := uuid.NewString()
+		source, err := tc.runner.runtime.Import(ctx, checkpointSourceFixture(t, tc.ref).Path, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields, err := source.RunnerMigrationSource(ctx)
+		source.Close()
+		var verified string
+		if err != nil || json.Unmarshal(fields["cachedRestartPin"], &verified) != nil || verified != pin {
+			t.Errorf("source dropped the verified defaults for %s: pin=%q err=%v", tc.ref, verified, err)
+		}
+	}
+	importDisk := func() error {
+		name := uuid.NewString()
+		bx, err := c.runtime.RunnerMigrate(ctx, fixture.Path, name, name+"/1/"+uuid.NewString(), pin)
+		if err == nil {
+			bx.Close()
+		}
+		return err
+	}
+	if err := importDisk(); err != nil {
+		t.Errorf("preflight passed but import rejected the selected platform: %v", err)
+	}
+
+	// Keep the cached platform image, but break its link to the pinned index.
+	path := filepath.Join(c.homeDir, "images", "manifests", strings.Replace(digest(index), ":", "-", 1)+".json")
+	if err := os.WriteFile(path, []byte(strings.Replace(index, digest(image), digest("other"), 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := images.RunnerCheckImage(ctx, pin); err == nil {
+		t.Error("preflight accepted a build outside the pinned index")
+	}
+	if err := importDisk(); err == nil {
+		t.Error("import accepted a build outside the pinned index")
 	}
 }
 

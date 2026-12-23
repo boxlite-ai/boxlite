@@ -1476,7 +1476,7 @@ terminal job status; a rejected callback leaves it for replay. Cleanup removes
 the large archive while retaining a small record that prevents a late export
 job from capturing the changed source again.
 
-#### Native migration export
+#### Native migration archive
 
 `RunnerMigrationSource` reports local mount declarations and secret names.
 It returns a pin when the local cache verifies the recorded image configuration.
@@ -1485,6 +1485,18 @@ For a tag alone, it checks the first registry candidate without making a network
 `RunnerExport` flattens the system disk and omits host bindings and Box
 secrets before writing the manifest. Verified image defaults travel with
 their pin in the archive. An ordinary SDK export retains its own options.
+
+`RunnerCheckImage` verifies a digest and the manifest that an OCI index
+selects for this platform. If the source lacks the configuration,
+`RunnerMigrate` loads that exact build before publishing the imported disk.
+
+The runtime stores restart settings under the imported Box's directory.
+Reusing that disk reads the saved settings, checks the pin and applies
+Box overrides. Another migration can export them without registry access.
+
+Offline restart applies to the moved Box. A native clone gets a new home
+without these settings. Its first start needs access to the pinned image
+when the destination image cache is empty.
 
 Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
 Box's recorded image digest and effective export mounts. The Runner checks the
