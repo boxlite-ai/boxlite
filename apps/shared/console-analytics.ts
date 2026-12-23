@@ -38,7 +38,12 @@ export const consoleActions = [
   'view_custom_domains',
   'view_managed_domains',
 ]
-export const consoleEventNames = ['$pageview', 'console_control_click', 'console_onboarding_step'] as const
+export const consoleEventNames = [
+  '$pageview',
+  'console_control_click',
+  'console_onboarding_step',
+  'console_billing_step',
+] as const
 
 type OnboardingInteraction = { page: RoutePath; control?: string; selections?: readonly string[] }
 
@@ -47,7 +52,7 @@ const welcomeClick = { ...welcomeStep, control: 'button' }
 const subscriptionClick = { page: RoutePath.BILLING_PLAN_CHANGE, control: 'button' }
 const quickstartClick = { page: RoutePath.QUICKSTART, control: 'button' }
 
-const onboardingInteractions: Readonly<Record<string, OnboardingInteraction>> = {
+export const onboardingInteractions = {
   org_create_started: welcomeStep,
   org_name_submit_click: welcomeClick,
   use_case_submit_click: welcomeClick,
@@ -103,7 +108,7 @@ const onboardingInteractions: Readonly<Record<string, OnboardingInteraction>> = 
       'k6',
     ],
   },
-}
+} as const satisfies Record<string, OnboardingInteraction>
 export const onboardingActions = Object.keys(onboardingInteractions)
 
 export function validOnboardingInteraction({
@@ -113,7 +118,7 @@ export function validOnboardingInteraction({
   selection,
 }: Pick<ConsoleInteraction, 'page' | 'action' | 'control' | 'selection'>): boolean {
   if (!action || !Object.hasOwn(onboardingInteractions, action)) return false
-  const expected = onboardingInteractions[action]
+  const expected: OnboardingInteraction = onboardingInteractions[action as keyof typeof onboardingInteractions]
   if (expected.page !== page || expected.control !== control) return false
   return expected.selections
     ? selection !== undefined && expected.selections.includes(selection)
@@ -141,6 +146,7 @@ export type AnalyticsPreference = {
 }
 
 export type ConsoleInteraction = {
+  tracking_version?: 2
   event: (typeof consoleEventNames)[number]
   page: RoutePath
   occurredAt: string

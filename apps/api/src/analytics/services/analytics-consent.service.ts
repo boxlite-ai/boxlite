@@ -23,6 +23,7 @@ type Decision = {
 type ScopedDecision = Decision & {
   since: Date | null
   usage: boolean
+  usage_revision: string
   recordable: boolean
   reportable: boolean
   attributable: boolean
@@ -174,11 +175,16 @@ export class AnalyticsConsentService {
   }
 
   async consolePreference(userId: string, organizationId: string) {
+    // Compare checkout continuity across page loads without exposing the creator or their decision time.
+    // Hash before conversion to JS Dates so distinct decisions within a millisecond stay distinct.
     const [row]: ScopedDecision[] = await this.db.query(
       `SELECT person.allowed, person.notice_version, person.decided_at, person.recording, person.reports, person.signup,
          CASE WHEN person.allowed AND creator.allowed AND person.notice_version = $3 AND creator.notice_version = $3
               THEN greatest(person.decided_at, creator.decided_at) END AS since,
          owner.id IS NOT NULL AND person.allowed IS NOT FALSE AND creator.allowed IS NOT FALSE AS usage,
+         encode(sha256(convert_to(jsonb_build_array(
+           actor.id, o.id, owner.id, extract(epoch FROM person.decided_at), extract(epoch FROM creator.decided_at)
+         )::text, 'UTF8')), 'hex') AS usage_revision,
          person.recording IS NOT FALSE AND creator.recording IS NOT FALSE AS recordable,
          person.reports IS NOT FALSE AND creator.reports IS NOT FALSE AS reportable,
          person.signup IS NOT FALSE AND creator.signup IS NOT FALSE AS attributable
@@ -196,6 +202,7 @@ export class AnalyticsConsentService {
     return {
       ...preference(row),
       usage: row.usage,
+      usageRevision: row.usage ? row.usage_revision : null,
       recordingEnabled,
       reportsEnabled,
       signupEnabled: row.usage && row.attributable,

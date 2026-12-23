@@ -27,6 +27,7 @@ import {
   validOnboardingInteraction,
   type ConsoleInteraction,
 } from '../../../shared/console-analytics'
+import { parseConsoleStep } from '../../../shared/console-steps'
 import { v5 } from 'uuid'
 import {
   campaignLabel,
@@ -68,7 +69,11 @@ class ConsoleEvent {
   @IsISO8601({ strict: true }) occurredAt: string
   @IsOptional() @IsIn(consoleControls) control?: string
   @IsOptional() @IsIn(consolePages) destination?: RoutePath
-  @IsOptional() @IsIn([...consoleActions, ...onboardingActions]) action?: string
+  tracking_version?: number
+  surface?: string
+  @ValidateIf((input, value) => input.tracking_version === undefined && value !== undefined)
+  @IsIn([...consoleActions, ...onboardingActions])
+  action?: string
   @ValidateIf((_input, value) => value !== undefined) @IsString() selection?: string
   @IsOptional() @IsIn(billingTabs) billingTab?: string
 }
@@ -149,6 +154,33 @@ export class ConsoleAnalyticsController {
     @Body() input: ConsoleEvent,
   ) {
     await this.consent.requireMember(actor.userId, organizationId)
+    const payload = this.consolePayload(input)
+    this.analytics.capture(
+      {
+        ...payload,
+        distinctId: actor.userId,
+        groups: { organization: organizationId },
+      },
+      { users: [actor.userId], organizations: [organizationId] },
+    )
+  }
+
+  private consolePayload(input: ConsoleEvent) {
+    if (input.tracking_version !== undefined || input.surface !== undefined || input.event === 'console_billing_step') {
+      const { page, occurredAt, tracking_version, ...fields } = input
+      // Class fields without an initializer can be present as undefined after DTO transformation.
+      const parsed = parseConsoleStep(
+        page,
+        Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)),
+      )
+      if (tracking_version !== 2 || !parsed) throw new BadRequestException('Invalid Console step')
+      const { event, ...properties } = parsed
+      return {
+        event,
+        timestamp: new Date(occurredAt),
+        properties: { $pathname: page, tracking_version, ...properties },
+      }
+    }
     if (input.event === 'console_onboarding_step') {
       if (input.destination !== undefined || input.billingTab !== undefined || !validOnboardingInteraction(input)) {
         throw new BadRequestException('Invalid onboarding interaction')
@@ -159,28 +191,23 @@ export class ConsoleAnalyticsController {
       }
       if (input.event === 'console_control_click' && !input.control) throw new BadRequestException('Missing control')
     }
-    this.analytics.capture(
-      {
-        event: input.event,
-        distinctId: actor.userId,
-        groups: { organization: organizationId },
-        timestamp: new Date(input.occurredAt),
-        properties: {
-          $pathname: input.page,
-          ...(input.page === RoutePath.BILLING && input.billingTab && { billing_tab: input.billingTab }),
-          ...(input.event === 'console_control_click' && {
-            control: input.control,
-            action: input.action,
-            destination: input.destination,
-          }),
-          ...(input.event === 'console_onboarding_step' && {
-            action: input.action,
-            ...(input.control && { control: input.control }),
-            ...(input.selection && { selection: input.selection }),
-          }),
-        },
+    return {
+      event: input.event,
+      timestamp: new Date(input.occurredAt),
+      properties: {
+        $pathname: input.page,
+        ...(input.page === RoutePath.BILLING && input.billingTab && { billing_tab: input.billingTab }),
+        ...(input.event === 'console_control_click' && {
+          control: input.control,
+          action: input.action,
+          destination: input.destination,
+        }),
+        ...(input.event === 'console_onboarding_step' && {
+          action: input.action,
+          ...(input.control && { control: input.control }),
+          ...(input.selection && { selection: input.selection }),
+        }),
       },
-      { users: [actor.userId], organizations: [organizationId] },
-    )
+    }
   }
 }

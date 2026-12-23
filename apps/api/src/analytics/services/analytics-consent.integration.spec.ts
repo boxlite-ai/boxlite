@@ -549,6 +549,46 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     },
   )
 
+  it('scopes the default usage revision to member, organization and creator', async () => {
+    const before = await consent.consolePreference('member', org)
+    expect(before).toMatchObject({
+      usage: true,
+      enabledFrom: null,
+      usageRevision: expect.stringMatching(/^[a-f0-9]{64}$/),
+    })
+    expect((await consent.consolePreference('member', org)).usageRevision).toBe(before.usageRevision)
+
+    const other = randomUUID()
+    await db.query("INSERT INTO organization VALUES ($1, 'creator')", [other])
+    await db.query("INSERT INTO organization_user VALUES ($1, 'member'), ($1, 'creator')", [other])
+    const revision = (await consent.consolePreference('member', other)).usageRevision
+    expect(revision).not.toBe(before.usageRevision)
+    expect((await consent.consolePreference('creator', other)).usageRevision).not.toBe(revision)
+    await db.query('UPDATE organization SET "createdBy" = $1 WHERE id = $2', ['member', other])
+    expect((await consent.consolePreference('member', other)).usageRevision).not.toBe(revision)
+  })
+
+  it.each(['member', 'creator'])('invalidates checkout continuity after %s opts out and back in', async (subject) => {
+    await consent.setPreference(subject, 'usage', true)
+    const before = await consent.consolePreference('member', org)
+    await consent.setPreference(subject, 'usage', false)
+    expect(await consent.consolePreference('member', org)).toMatchObject({ usage: false, usageRevision: null })
+    await consent.setPreference(subject, 'usage', true)
+    const after = await consent.consolePreference('member', org)
+    expect(after).toMatchObject({ usage: true, usageRevision: expect.any(String) })
+    expect(after.usageRevision).not.toBe(before.usageRevision)
+    await consent.setPreference(subject, 'usage', true)
+    expect((await consent.consolePreference('member', org)).usageRevision).toBe(after.usageRevision)
+  })
+
+  it('distinguishes two decisions within the same millisecond', async () => {
+    await consent.setPreference('creator', 'usage', true)
+    await db.query("UPDATE product_analytics_consent SET decided_at = '2026-01-01 00:00:00.000001+00'")
+    const before = await consent.consolePreference('member', org)
+    await db.query("UPDATE product_analytics_consent SET decided_at = decided_at + interval '1 microsecond'")
+    expect((await consent.consolePreference('member', org)).usageRevision).not.toBe(before.usageRevision)
+  })
+
   it('retains usage denials from previous notices and requires a known organization creator', async () => {
     await db.query(
       "INSERT INTO product_analytics_consent (user_id, allowed, notice_version) VALUES ('creator',false,1)",
@@ -661,14 +701,19 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     }
   })
   it.each([
-    [true, true, 1],
-    [null, null, 1],
-    [true, null, 1],
-    [false, true, 0],
-    [true, false, 0],
-  ])(
-    'delivers onboarding with viewer choice %s and creator choice %s (%i requests)',
-    async (viewer, creator, count) => {
+    [true, true, 1, 'unversioned'],
+    [null, null, 1, 'unversioned'],
+    [true, null, 1, 'unversioned'],
+    [false, true, 0, 'unversioned'],
+    [true, false, 0, 'unversioned'],
+    [true, true, 1, 'v2'],
+    [null, null, 1, 'v2'],
+    [true, null, 1, 'v2'],
+    [false, true, 0, 'v2'],
+    [true, false, 0, 'v2'],
+  ] as const)(
+    'delivers onboarding with viewer choice %s and creator choice %s (%i requests, %s)',
+    async (viewer, creator, count, version) => {
       await consent.decide('member', viewer)
       await consent.decide('creator', creator)
       await delay(3)
@@ -686,13 +731,22 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       const console = new ConsoleAnalyticsController(consent, analytics)
       try {
         const occurredAt = new Date().toISOString()
+        const properties =
+          version === 'v2'
+            ? {
+                tracking_version: 2,
+                action: 'welcome_viewed',
+                surface: 'welcome_dialog',
+                visit_kind: 'first',
+                exposure_source: 'opened',
+              }
+            : { action: 'quickstart_template_selected', control: 'button', selection: 'node' }
+        const page = version === 'v2' ? RoutePath.BILLING : RoutePath.QUICKSTART
         await console.record({ userId: 'member' } as Parameters<typeof console.record>[0], org, {
           event: 'console_onboarding_step',
-          page: RoutePath.QUICKSTART,
+          page,
           occurredAt,
-          action: 'quickstart_template_selected',
-          control: 'button',
-          selection: 'node',
+          ...properties,
         })
         await analytics.onApplicationShutdown()
         expect(received).toHaveLength(count)
@@ -703,11 +757,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
                 event: 'console_onboarding_step',
                 timestamp: occurredAt,
                 distinct_id: 'member',
-                properties: {
-                  $groups: { organization: org },
-                  action: 'quickstart_template_selected',
-                  selection: 'node',
-                },
+                properties: { $groups: { organization: org }, $pathname: page, ...properties },
               },
             ],
           })
