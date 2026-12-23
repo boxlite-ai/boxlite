@@ -122,12 +122,27 @@ async function checkSidebarMotion(page) {
   await page.getByRole('button', { name: 'Show sidebar' }).click()
 }
 
+// Even a failed frame download must leave the callback URL clean.
+async function checkCallbackBootstrap(browser) {
+  const page = await browser.newPage()
+  try {
+    const callback = new URL('/settings/ci/callback?code=example&state=invalid', fleetUrl)
+    const frame = '**/assets/entry-*.js'
+    await page.route(frame, (route) => route.abort())
+    const [request] = await Promise.all([page.waitForRequest(frame), page.goto(callback.href)])
+    assert.equal(await request.headerValue('referer'), null)
+    assert.equal(page.url(), callback.origin + callback.pathname)
+  } finally {
+    await page.close()
+  }
+}
+
 async function checkAccountEntry(browser) {
   const page = await browser.newPage({ viewport: { width: 320, height: 568 }, reducedMotion: 'reduce' })
   try {
     await page.goto(new URL('/auth-error.html?error_description=UNTRUSTED', fleetUrl).href)
     await page.getByRole('heading', { name: 'Sign-in didn’t finish' }).waitFor()
-    assert.equal(await page.locator('script').count(), 0)
+    assert.equal(await page.locator('script, link[rel="modulepreload"]').count(), 0)
     assert.doesNotMatch(await page.locator('body').innerText(), /UNTRUSTED/)
     await page.keyboard.press('Tab')
     assert.ok(
@@ -256,12 +271,18 @@ async function checkView(browser, width, theme) {
   page.setDefaultTimeout(15000)
   await page.addInitScript((theme) => localStorage.setItem('boxlite-theme', theme), theme)
   try {
+    const scripts = []
+    page.on('request', (request) => {
+      if (request.resourceType() === 'script') scripts.push(request.url())
+    })
     // The public frame must occupy the same position before the main bundle arrives.
     let resume
     const ready = new Promise((resolve) => {
       resume = resolve
     })
-    await page.route('**/assets/main-*', async (route) => {
+    let holdingMain = false
+    await page.route('**/assets/main-*.js', async (route) => {
+      holdingMain = true
       await ready
       await route.continue()
     })
@@ -272,6 +293,7 @@ async function checkView(browser, width, theme) {
       const title = page.locator('.box-toolbar span.resource-title')
       await title.waitFor()
       await page.evaluate(() => document.fonts.ready)
+      assert.ok(holdingMain, name + ' must exercise a stalled application download')
       frame = await title.boundingBox()
       if (width < 665) {
         searchFrame = await page.locator('.box-entry-labels .resource-filter').boundingBox()
@@ -286,6 +308,20 @@ async function checkView(browser, width, theme) {
     const panel = page.getByRole('complementary', { name: 'Box details' })
     await table.getByRole('link', { name: 'web-api', exact: true }).waitFor()
     await page.evaluate(() => document.fonts.ready)
+    const frameScripts = scripts.filter((url) => new URL(url).pathname.startsWith('/assets/entry-'))
+    assert.equal(frameScripts.length, 1, name + ' must fetch the public frame once')
+    const preloaded = await page.evaluate(
+      ({ source, url }) => {
+        const initial = new DOMParser().parseFromString(source, 'text/html')
+        return [...initial.querySelectorAll('link[rel="modulepreload"]')].some((link) => link.href === url)
+      },
+      { source: html, url: frameScripts[0] },
+    )
+    assert.deepEqual(
+      { preloaded, withinBudget: scripts.length <= 25 },
+      { preloaded: true, withinBudget: true },
+      name + ' needs an HTML frame preload and at most 25 startup scripts, received ' + scripts.length,
+    )
     assert.ok(await page.locator('html.' + theme).count())
     if (searchFrame) {
       assert.deepEqual(
@@ -401,6 +437,7 @@ const server = await preview({
 try {
   const browser = await chromium.launch({ executablePath })
   try {
+    await checkCallbackBootstrap(browser)
     await checkAccountEntry(browser)
     await checkSidebar(browser)
     await checkMobileRoutes(browser)

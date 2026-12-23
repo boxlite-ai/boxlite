@@ -10,11 +10,11 @@ import {
   finishLogout,
   isLogoutReturn,
   isSignInEntry,
+  isSignInHistoryReturn,
   leaveSignIn,
   safeReturnTo,
 } from '@/lib/auth-session'
-import { queryKeys } from '@/hooks/queries/queryKeys'
-import { BoxliteConfiguration } from '@boxlite-ai/api-client'
+import { apiUrl, configQuery } from '@/hooks/queries/configQuery'
 import { useSuspenseQuery } from '@tanstack/react-query'
 import { WebStorageStateStore } from 'oidc-client-ts'
 import { ReactNode, useEffect, useMemo, useRef, useState } from 'react'
@@ -22,19 +22,6 @@ import { AuthProvider, AuthProviderProps } from 'react-oidc-context'
 import { ConfigContext } from '../contexts/ConfigContext'
 import { MockAuthProvider } from '../mocks/MockAuthProvider'
 
-/*
- * Where the control plane is called, and why the two branches differ.
- *
- * A stage supplies `VITE_BASE_API_URL` — the container replaces the token at
- * boot from `DASHBOARD_BASE_API_URL` — and that is the control plane's own
- * origin, `api.<domain>`. The balancer puts the container's `/api` prefix back
- * on that hostname, so routes are appended to it directly.
- *
- * Without it the dashboard is talking to an API on its own origin, which is
- * `vite dev` and `boxlite serve`. Nothing rewrites there, and the container
- * still mounts every route under `/api`, so this is the one case that adds it.
- */
-const apiUrl = import.meta.env.VITE_BASE_API_URL || `${window.location.origin}/api`
 const isMocking = import.meta.env.VITE_ENABLE_MOCKING === 'true'
 
 type Props = {
@@ -42,11 +29,7 @@ type Props = {
 }
 
 export function ConfigProvider(props: Props) {
-  const [returnedFromSignIn] = useState(() => {
-    if (!isSignInEntry()) return false
-    const navigation = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined
-    return navigation?.type === 'back_forward'
-  })
+  const [returnedFromSignIn] = useState(isSignInHistoryReturn)
   const leaving = useRef(false)
   useEffect(() => {
     function goHome() {
@@ -70,20 +53,7 @@ export function ConfigProvider(props: Props) {
 }
 
 function ConfiguredAuth(props: Props) {
-  const { data: config } = useSuspenseQuery({
-    queryKey: queryKeys.config.all,
-    queryFn: async ({ signal }) => {
-      const res = await fetch(`${apiUrl}/config`, { signal })
-      if (!res.ok) {
-        throw res
-      }
-      return res.json() as Promise<BoxliteConfiguration>
-    },
-    // App config (OIDC issuer, feature flags, domains) is fixed for a deploy.
-    // Keep it fresh for ordinary navigation; registration explicitly refreshes it.
-    staleTime: Infinity,
-    gcTime: Infinity,
-  })
+  const { data: config } = useSuspenseQuery(configQuery)
 
   const oidcConfig: AuthProviderProps = useMemo(() => {
     return {
