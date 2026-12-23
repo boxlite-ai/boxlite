@@ -188,9 +188,18 @@ impl VmHandle {
         Ok(self.run.identity.process)
     }
 
+    #[cfg(test)]
     pub(crate) async fn stop_after_guest(
         &self,
         remaining: Option<Duration>,
+    ) -> boxlite_shared::BoxliteResult<()> {
+        self.stop_after_guest_with_guard(remaining, ()).await
+    }
+
+    pub(crate) async fn stop_after_guest_with_guard<G: Send + 'static>(
+        &self,
+        remaining: Option<Duration>,
+        guard: G,
     ) -> boxlite_shared::BoxliteResult<()> {
         let started = tokio::time::Instant::now();
         if Self::engine_capabilities(self.run.identity.engine).control_stop {
@@ -209,13 +218,24 @@ impl VmHandle {
                 .await;
             }
         }
-        self.stop_by_signal(remaining.map(|left| left.saturating_sub(started.elapsed())))
-            .await
+        self.stop_by_signal_with_guard(
+            remaining.map(|left| left.saturating_sub(started.elapsed())),
+            guard,
+        )
+        .await
     }
 
     pub(crate) async fn stop_by_signal(
         &self,
         remaining: Option<Duration>,
+    ) -> boxlite_shared::BoxliteResult<()> {
+        self.stop_by_signal_with_guard(remaining, ()).await
+    }
+
+    pub(crate) async fn stop_by_signal_with_guard<G: Send + 'static>(
+        &self,
+        remaining: Option<Duration>,
+        guard: G,
     ) -> boxlite_shared::BoxliteResult<()> {
         let grace = Duration::from_secs(2);
         let timeout = remaining.map_or(grace, |left| (left / 2).min(grace));
@@ -225,9 +245,13 @@ impl VmHandle {
             ));
         }
         let vm = self.clone();
-        spawn_blocking(move || vm.stop_with_timeout(timeout))
-            .await
-            .map_err(VmmError::Worker)?
+        spawn_blocking(move || {
+            let result = vm.stop_with_timeout(timeout);
+            drop(guard);
+            result
+        })
+        .await
+        .map_err(VmmError::Worker)?
     }
 
     // Synchronous callers have no guest acknowledgment. Let the shim flush
@@ -346,6 +370,11 @@ mod devices {
                 response.map_err(|error| match error {
                     ControlError::Unsupported(_) => VmmError::Unsupported("device control"),
                     ControlError::InvalidInput(msg) => BoxliteError::InvalidArgument(msg).into(),
+                    ControlError::InvalidState(msg) => BoxliteError::InvalidState(msg).into(),
+                    ControlError::TimedOut(msg) => {
+                        io::Error::new(io::ErrorKind::TimedOut, msg).into()
+                    }
+                    ControlError::PauseCancelled(msg) => VmmError::PauseCancelled(msg),
                     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
                     ControlError::Mount(errno) => io::Error::from_raw_os_error(errno).into(),
                     ControlError::Failed(message) | ControlError::ShimShutdown(message) => {

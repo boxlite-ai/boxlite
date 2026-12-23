@@ -121,6 +121,18 @@ impl VmControl {
         }
     }
 
+    /// Requests a pause and waits up to `timeout` for every vCPU to park.
+    ///
+    /// Only if `Park` is still unconsumed when timeout handling reacquires the
+    /// lifecycle lock does it cancel that request and advance the lifecycle
+    /// epoch so later requests cannot reuse the cancelled epoch. Concurrent
+    /// [`Self::wait_paused`] waiters observing that cancelled epoch return
+    /// `InvalidState` even if a later epoch completes before they reacquire
+    /// the lock. An already accepted `Pausing` transition is left intact.
+    pub fn pause(&self, timeout: Duration) -> Result<()> {
+        self.lifecycle.pause(timeout)
+    }
+
     /// Waits for the current pause epoch, including a reserved or queued pause.
     /// A zero timeout checks the current condition while holding the lock.
     ///

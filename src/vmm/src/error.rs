@@ -22,6 +22,8 @@ pub enum ControlReason {
     NestedVirtualization,
     /// The operation did not complete before its deadline.
     DeadlineTimeout,
+    /// A pause request timed out before taking effect and was cancelled.
+    PauseCancelled,
     /// A terminal event interrupted the operation.
     TerminalOutcome,
 }
@@ -34,6 +36,7 @@ impl fmt::Display for ControlReason {
             Self::NestedVirtualization => "cannot export nested CPU state",
             Self::UnsupportedDevice => "the VM includes a device that does not support snapshots",
             Self::DeadlineTimeout => "vCPU acknowledgements are still incomplete",
+            Self::PauseCancelled => "timed out before taking effect and was cancelled",
             Self::TerminalOutcome => "the VM is stopping",
         })
     }

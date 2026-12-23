@@ -139,7 +139,7 @@ fn recovery_cleans_delivered_checkpoint_when_shim_died_before_write_all() {
 }
 
 #[test]
-fn recovery_fences_live_uncommitted_checkpoint_shim_as_paused() {
+fn recovery_cleans_live_uncommitted_checkpoint_shim_and_marks_stopped() {
     let (runtime, _temp) = create_test_runtime();
     let (pid, child) = spawn_dummy_process();
     let _child = ChildGuard(child);
@@ -154,17 +154,20 @@ fn recovery_fences_live_uncommitted_checkpoint_shim_as_paused() {
     let watchers = runtime.recover_boxes().unwrap();
     assert!(
         watchers.is_empty(),
-        "Paused shim must not get Running watcher"
+        "cleaned uncommitted checkpoint shim must not get Running watcher"
+    );
+    assert!(
+        !crate::util::is_process_alive(pid),
+        "live uncommitted checkpoint shim must be stopped during recovery"
     );
 
     let loaded = runtime.box_manager.update_box(&config.id).unwrap();
-    assert_eq!(loaded.status, BoxStatus::Paused);
-    assert_eq!(loaded.pid, Some(pid));
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
     assert_eq!(loaded.started_at, None);
     assert!(!loaded.pending_memory_restore);
-    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
-    assert!(layout.checkpoint_dir().join(MEMORY_FILENAME).exists());
-    assert!(layout.pid_file_path().exists());
+    assert!(!layout.checkpoint_dir().exists());
+    assert!(!layout.pid_file_path().exists());
 }
 
 /// Regression for #3482: a dead shim whose PID was reused by an unrelated live
@@ -986,4 +989,427 @@ fn recovery_keeps_remove_on_stop_paused_box_with_unverified_live_pid() {
     assert!(crate::util::is_process_alive(pid));
     assert!(runtime.box_manager.box_by_id(&cfg.id).unwrap().is_some());
     assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+}
+
+#[test]
+fn recovery_cleans_paused_box_without_checkpoint_dir_when_shim_live() {
+    let (runtime, _temp) = create_test_runtime();
+    let (pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let config = test_box_config_in_layout(false, &runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Paused;
+    state.pending_memory_restore = false;
+    state.pid = Some(pid);
+    state.started_at = Some(chrono::Utc::now());
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    assert!(!layout.checkpoint_dir().exists());
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let recovered = runtime
+        .recover_single_box(config.clone(), state)
+        .expect("recover_single_box should succeed");
+    assert!(
+        recovered.is_none(),
+        "Paused box without checkpoint/ must not be promoted to Running"
+    );
+    assert!(
+        !crate::util::is_process_alive(pid),
+        "live Paused shim must be stopped during recovery"
+    );
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert_eq!(loaded.started_at, None);
+    assert!(!loaded.pending_memory_restore);
+    assert!(!layout.checkpoint_dir().exists());
+    assert!(!layout.pid_file_path().exists());
+}
+
+fn jailed_restore_fixture(
+    runtime: &RuntimeImpl,
+    jailer_enabled: bool,
+) -> (BoxConfig, BoxState, BoxFilesystemLayout) {
+    let (mut config, mut state, layout) = staged_checkpoint(runtime);
+    config.options.advanced.security.jailer_enabled = jailer_enabled;
+    state.status = BoxStatus::Running;
+    state.pid = Some(999_999);
+    state.started_at = Some(chrono::Utc::now());
+    state.pending_memory_restore = true;
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    std::fs::write(layout.pid_file_path(), "999999\n1\n").unwrap();
+    runtime.box_manager.add_box(&config, &state).unwrap();
+    (config, state, layout)
+}
+
+#[test]
+fn recovery_reaps_live_jailed_cgroup_and_marks_stopped() {
+    let (runtime, _temp) = create_test_runtime();
+    for initial_status in [BoxStatus::Running, BoxStatus::Configured] {
+        let (config, mut state, layout) = jailed_restore_fixture(&runtime, true);
+        state.status = initial_status;
+        runtime.box_manager.save_box(&config.id, &state).unwrap();
+        let check_called = std::cell::Cell::new(false);
+        let reap_called = std::cell::Cell::new(false);
+
+        let recovered = runtime
+            .recover_single_box_with_cgroup_hooks(
+                config.clone(),
+                state,
+                |_| {
+                    check_called.set(true);
+                    Err(BoxliteError::InvalidState(
+                        "cgroup still has live processes: 1234".into(),
+                    ))
+                },
+                |_| {
+                    reap_called.set(true);
+                    Ok(())
+                },
+            )
+            .expect("reaped live cgroup should mark Stopped instead of failing recovery");
+        assert!(recovered.is_none());
+        assert!(check_called.get());
+        assert!(reap_called.get());
+
+        let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+        assert_eq!(loaded.status, BoxStatus::Stopped);
+        assert_eq!(loaded.pid, None);
+        assert_eq!(loaded.started_at, None);
+        assert!(!loaded.pending_memory_restore);
+        assert!(!layout.checkpoint_dir().exists());
+        assert!(!layout.pid_file_path().exists());
+    }
+}
+
+#[test]
+fn recovery_fences_jailed_box_as_paused_when_cgroup_reap_fails() {
+    let (runtime, _temp) = create_test_runtime();
+    let (config, state, layout) = jailed_restore_fixture(&runtime, true);
+    let check_called = std::cell::Cell::new(false);
+    let reap_called = std::cell::Cell::new(false);
+
+    let recovered = runtime
+        .recover_single_box_with_cgroup_hooks(
+            config.clone(),
+            state,
+            |_| {
+                check_called.set(true);
+                Err(BoxliteError::InvalidState(
+                    "cgroup still has live processes: 1234".into(),
+                ))
+            },
+            |_| {
+                reap_called.set(true);
+                Err(BoxliteError::InvalidState(
+                    "cgroup failed to drain in time".into(),
+                ))
+            },
+        )
+        .expect("failed cgroup reap should fence as Paused instead of failing recovery");
+    assert!(recovered.is_none());
+    assert!(check_called.get());
+    assert!(reap_called.get());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Paused);
+    assert_eq!(loaded.pid, None);
+    assert_eq!(loaded.started_at, None);
+    assert!(!loaded.pending_memory_restore);
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+    assert!(layout.pid_file_path().exists());
+}
+
+#[test]
+fn recovery_keeps_state_and_checkpoint_when_jailed_cgroup_check_fails() {
+    let (runtime, _temp) = create_test_runtime();
+    let (config, state, layout) = jailed_restore_fixture(&runtime, true);
+    let original_status = state.status;
+    let original_pid = state.pid;
+    let original_started_at = state.started_at;
+    let original_pending = state.pending_memory_restore;
+    let check_called = std::cell::Cell::new(false);
+    let reap_called = std::cell::Cell::new(false);
+
+    let recovered = runtime
+        .recover_single_box_with_cgroup_hooks(
+            config.clone(),
+            state,
+            |_| {
+                check_called.set(true);
+                Err(BoxliteError::Engine("failed to read cgroup.procs".into()))
+            },
+            |_| {
+                reap_called.set(true);
+                Ok(())
+            },
+        )
+        .expect("unverifiable cgroup should fail closed without failing recovery");
+    assert!(recovered.is_none());
+    assert!(check_called.get());
+    assert!(!reap_called.get());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, original_status);
+    assert_eq!(loaded.pid, original_pid);
+    assert_eq!(loaded.started_at, original_started_at);
+    assert_eq!(loaded.pending_memory_restore, original_pending);
+    assert!(layout.checkpoint_dir().join(STATE_FILENAME).exists());
+    assert!(layout.pid_file_path().exists());
+}
+
+#[test]
+fn recovery_proceeds_when_non_jailed_or_cgroup_empty() {
+    let (runtime, _temp) = create_test_runtime();
+
+    let (non_jailed_cfg, non_jailed_state, non_jailed_layout) =
+        jailed_restore_fixture(&runtime, false);
+    let non_jailed_called = std::cell::Cell::new(false);
+    let non_jailed_reap_called = std::cell::Cell::new(false);
+    let recovered = runtime
+        .recover_single_box_with_cgroup_hooks(
+            non_jailed_cfg.clone(),
+            non_jailed_state,
+            |_| {
+                non_jailed_called.set(true);
+                Err(BoxliteError::InvalidState("must not run".into()))
+            },
+            |_| {
+                non_jailed_reap_called.set(true);
+                Err(BoxliteError::InvalidState("must not run".into()))
+            },
+        )
+        .expect("non-jailed recovery should proceed");
+    assert!(recovered.is_none());
+    assert!(!non_jailed_called.get());
+    assert!(!non_jailed_reap_called.get());
+    let non_jailed_loaded = runtime.box_manager.update_box(&non_jailed_cfg.id).unwrap();
+    assert_eq!(non_jailed_loaded.status, BoxStatus::Stopped);
+    assert!(!non_jailed_loaded.pending_memory_restore);
+    assert!(!non_jailed_layout.checkpoint_dir().exists());
+    assert!(!non_jailed_layout.pid_file_path().exists());
+
+    let (jailed_cfg, jailed_state, jailed_layout) = jailed_restore_fixture(&runtime, true);
+    let jailed_called = std::cell::Cell::new(false);
+    let jailed_reap_called = std::cell::Cell::new(false);
+    let recovered = runtime
+        .recover_single_box_with_cgroup_hooks(
+            jailed_cfg.clone(),
+            jailed_state,
+            |_| {
+                jailed_called.set(true);
+                Ok(())
+            },
+            |_| {
+                jailed_reap_called.set(true);
+                Err(BoxliteError::InvalidState("must not run".into()))
+            },
+        )
+        .expect("jailed recovery with empty cgroup should proceed");
+    assert!(recovered.is_none());
+    assert!(jailed_called.get());
+    assert!(!jailed_reap_called.get());
+    let jailed_loaded = runtime.box_manager.update_box(&jailed_cfg.id).unwrap();
+    assert_eq!(jailed_loaded.status, BoxStatus::Stopped);
+    assert!(!jailed_loaded.pending_memory_restore);
+    assert!(!jailed_layout.checkpoint_dir().exists());
+    assert!(!jailed_layout.pid_file_path().exists());
+}
+
+#[tokio::test]
+async fn shutdown_cleans_up_db_only_paused_box_even_with_other_active_box() {
+    let (runtime, _temp) = create_test_runtime();
+
+    // Active non-detached handle held in memory.
+    let active_cfg = test_box_config_in_layout(false, &runtime);
+    let mut active_state = BoxState::new();
+    let active_lock = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(active_lock)
+        .unwrap();
+    active_state.set_lock_id(active_lock);
+    runtime
+        .box_manager
+        .add_box(&active_cfg, &active_state)
+        .unwrap();
+    let active_id = active_cfg.id.clone();
+    let (active_handle, _) = runtime.get_or_create_box_impl(active_cfg, active_state);
+
+    // DB-only non-detached Paused box with a verified live shim and checkpoint/.
+    let (paused_pid, paused_child) = spawn_dummy_process();
+    let _paused_child = ChildGuard(paused_child);
+    let (paused_cfg, mut paused_state, paused_layout) = staged_checkpoint(&runtime);
+    paused_state.status = BoxStatus::Paused;
+    paused_state.pending_memory_restore = false;
+    paused_state.pid = Some(paused_pid);
+    paused_state.started_at = Some(chrono::Utc::now());
+    let paused_lock = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(paused_lock)
+        .unwrap();
+    paused_state.set_lock_id(paused_lock);
+    write_pid_file_with_fingerprint(&paused_layout.pid_file_path(), paused_pid);
+    runtime
+        .box_manager
+        .add_box(&paused_cfg, &paused_state)
+        .unwrap();
+    assert!(runtime.cached_box_impl(&paused_cfg.id).is_none());
+
+    runtime.shutdown(Some(5)).await.unwrap();
+    drop(active_handle);
+
+    assert_eq!(
+        runtime.box_manager.update_box(&active_id).unwrap().status,
+        BoxStatus::Configured,
+        "shutdown must leave non-Paused Configured box untouched"
+    );
+
+    assert!(
+        !crate::util::is_process_alive(paused_pid),
+        "shutdown must stop DB-only Paused box shim even when another active box exists"
+    );
+    let loaded = runtime.box_manager.update_box(&paused_cfg.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert!(!loaded.pending_memory_restore);
+    assert!(!paused_layout.checkpoint_dir().exists());
+    assert!(!paused_layout.pid_file_path().exists());
+}
+
+#[test]
+fn shutdown_sync_cleans_up_verified_live_paused_box() {
+    let (runtime, _temp) = create_test_runtime();
+    let (paused_pid, paused_child) = spawn_dummy_process();
+    let _paused_child = ChildGuard(paused_child);
+
+    let (paused_cfg, mut paused_state, paused_layout) = staged_checkpoint(&runtime);
+    paused_state.status = BoxStatus::Paused;
+    paused_state.pending_memory_restore = false;
+    paused_state.pid = Some(paused_pid);
+    paused_state.started_at = Some(chrono::Utc::now());
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    paused_state.set_lock_id(lock_id);
+    write_pid_file_with_fingerprint(&paused_layout.pid_file_path(), paused_pid);
+    runtime
+        .box_manager
+        .add_box(&paused_cfg, &paused_state)
+        .unwrap();
+
+    runtime.shutdown_sync();
+
+    assert!(
+        !crate::util::is_process_alive(paused_pid),
+        "shutdown_sync must stop verified live Paused box shim"
+    );
+    let loaded = runtime.box_manager.update_box(&paused_cfg.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert_eq!(loaded.started_at, None);
+    assert!(!loaded.pending_memory_restore);
+    assert!(!paused_layout.checkpoint_dir().exists());
+    assert!(!paused_layout.pid_file_path().exists());
+}
+
+#[tokio::test]
+async fn shutdown_timeout_keeps_box_and_runtime_locks_until_paused_stop_worker_finishes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let (runtime, home) = create_test_runtime();
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn SIGTERM-ignoring process");
+    let mut ready_line = String::new();
+    BufReader::new(child.stdout.take().expect("stdout pipe"))
+        .read_line(&mut ready_line)
+        .expect("read ready signal");
+    assert_eq!(ready_line.trim(), "ready");
+    let paused_pid = child.id();
+    let _paused_child = ChildGuard(child);
+
+    let (paused_cfg, mut paused_state, paused_layout) = staged_checkpoint(&runtime);
+    paused_state.status = BoxStatus::Paused;
+    paused_state.pending_memory_restore = false;
+    paused_state.pid = Some(paused_pid);
+    paused_state.started_at = Some(chrono::Utc::now());
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    paused_state.set_lock_id(lock_id);
+    write_pid_file_with_fingerprint(&paused_layout.pid_file_path(), paused_pid);
+    runtime
+        .box_manager
+        .add_box(&paused_cfg, &paused_state)
+        .unwrap();
+    assert!(runtime.cached_box_impl(&paused_cfg.id).is_none());
+
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+
+    // Cancel shutdown while stop_by_signal's blocking worker is waiting in the 2s SIGTERM grace.
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        runtime.shutdown(None),
+    )
+    .await;
+    assert!(
+        timed_out.is_err(),
+        "shutdown should time out while SIGTERM-ignoring shim is in grace window"
+    );
+
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_none(),
+        "box lifecycle lock must remain held while detached stop worker is running"
+    );
+
+    drop(runtime);
+
+    assert!(
+        crate::runtime::lock::RuntimeLock::acquire(home.path()).is_err(),
+        "runtime lock must remain held after dropping runtime until detached stop worker finishes"
+    );
+
+    crate::BoxliteRuntime::drain_pending_rollbacks(Some(5))
+        .await
+        .expect("detached stop worker should finish and release locks");
+
+    assert!(
+        crate::runtime::lock::RuntimeLock::acquire(home.path()).is_ok(),
+        "runtime lock must be released after detached stop worker finishes"
+    );
+    assert!(
+        crate::lock::LockGuard::try_new(locker.as_ref()).is_some(),
+        "box lifecycle lock must be released after detached stop worker finishes"
+    );
+    assert!(
+        !crate::util::is_process_alive(paused_pid),
+        "paused shim process must be terminated and reaped once stop worker finishes"
+    );
 }

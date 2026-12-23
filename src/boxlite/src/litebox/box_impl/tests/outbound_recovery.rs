@@ -1071,3 +1071,29 @@ async fn outbound_sqlite_contention_yields_on_single_thread() {
     saved.unwrap();
     check_details(bx, &disabled()).await;
 }
+
+#[tokio::test]
+async fn outbound_rejects_persisted_paused_box() {
+    let (fixture, backend) = recording_box().await;
+    let bx = fixture.box_impl.as_ref();
+    let _child = install_shim(bx);
+    let mut paused = bx.state.read().clone();
+    paused.force_status(BoxStatus::Paused);
+    bx.runtime.box_manager.save_box(bx.id(), &paused).unwrap();
+    assert_eq!(bx.state.read().status, BoxStatus::Running);
+    assert_eq!(
+        bx.runtime.box_manager.update_box(bx.id()).unwrap().status,
+        BoxStatus::Paused
+    );
+
+    let err = bx
+        .update_outbound(disabled())
+        .await
+        .expect_err("persisted paused box must block outbound updates");
+    assert!(
+        matches!(err, BoxliteError::InvalidState(ref msg) if msg.contains("running box")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(bx.state.read().status, BoxStatus::Paused);
+    assert!(backend.0.lock().unwrap().writes.is_empty());
+}
