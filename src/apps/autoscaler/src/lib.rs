@@ -1,4 +1,5 @@
-//! Read-only scaling inputs. The single-region example uses one homogeneous machine type.
+//! Regional controller for the next pool. Only the example seeds test fixtures.
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 use cp_contracts::{runner::*, scheduling::*, types::Resources};
 use std::collections::{HashMap, HashSet};
 
@@ -14,6 +15,10 @@ pub struct Demand {
     pub resources: Resources,
 }
 
+pub mod leader_election;
+pub mod plan_store;
+pub mod runtime;
+pub mod valkey_source;
 pub fn effective(
     now: u64,
     region: &str,

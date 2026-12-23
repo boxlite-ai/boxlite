@@ -5,7 +5,7 @@ CP_PACKAGES := $(if $(CRATE),-p $(CRATE),--workspace)
 cp-test:
 	cargo test $(CP_MANIFEST) $(CP_PACKAGES) $(CP_TEST_ARGS)
 cp-build:
-	cargo build $(CP_MANIFEST) $(CP_PACKAGES)
+	cargo build $(CP_MANIFEST) $(CP_PACKAGES) $(CP_BUILD_ARGS)
 cp-run:
 	cargo run $(CP_MANIFEST) -p $(CRATE) $(CP_RUN_ARGS)
 cp-fmt:
@@ -23,7 +23,7 @@ cp-runner:
 cp-api:
 	$(if $(CP_DATABASE_URL),,python3 -B src/apps/local/with_endpoints.py )cargo test $(CP_MANIFEST) -p cp-api -p cp-integration-tests -- --ignored --nocapture
 cp-autoscaler:
-	cargo run $(CP_MANIFEST) -p cp-autoscaler
+	cargo run $(CP_MANIFEST) -p cp-autoscaler --example handoff_local
 include make/cp-bench.mk
 include make/cp-ci.mk
 include make/cp-peers.mk

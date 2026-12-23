@@ -22,3 +22,14 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+
+[[example]]
+name = "handoff_local"
+path = "examples/handoff_local/main.rs"
+test = true

@@ -49,6 +49,8 @@ pub struct RegisterRunner {
     pub event_seq: u64,
     #[prost(uint64, tag = "12")]
     pub acked_seq: u64,
+    #[prost(string, tag = "13")]
+    pub binary_digest: String,
 }
 #[derive(Clone, PartialEq, Eq, Message)]
 

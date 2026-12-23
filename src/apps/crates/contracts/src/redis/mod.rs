@@ -114,6 +114,10 @@ impl Field for String {
         Ok(())
     }
     fn read(k: &str, m: &Fields) -> Result<Self> {
+        // Pre-v3 records are readable but never prove the running version.
+        if k == "binary_digest" && !m.contains_key(k) {
+            return Ok(String::new());
+        }
         m.get(k).cloned().ok_or("missing hash field")
     }
 }
@@ -219,7 +223,8 @@ hash_record!(RunnerInfo {
     rpc_version,
     supported_wire_formats,
     capabilities,
-    image_digest
+    image_digest,
+    binary_digest
 });
 hash_record!(RunnerSnapshot {
     runner_id,

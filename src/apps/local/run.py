@@ -176,7 +176,7 @@ class Project:
             port = self.port("db", 5432)
             await_ready("db", lambda: "accepting connections" in self.compose(
                 "exec", "-T", "db", "pg_isready", "-h", LOOPBACK, "-U", "cp", "-d", "cp"))
-            migration = (HERE.parent / "migrations/0001_control_plane.sql").read_text()
+            migration = "\n".join(p.read_text() for p in sorted((HERE.parent / "migrations").glob("*.sql")))
             self.compose("exec", "-T", "db", "psql", "-X", "-v", "ON_ERROR_STOP=1",
                          "-1", "-U", "cp", "-d", "cp", stdin=migration)
             endpoints["CP_DATABASE_URL"] = f"postgres://cp:{password}@{LOOPBACK}:{port}/cp"

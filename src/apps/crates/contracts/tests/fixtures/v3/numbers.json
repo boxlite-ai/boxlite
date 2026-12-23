@@ -1,0 +1,192 @@
+{
+  "messages": {
+    "RegisterRunner": {
+      "1": "identity_proof:bytes",
+      "2": "process_id:string",
+      "3": "rpc_addr:string",
+      "4": "physical:Resources",
+      "5": "runtime_version:string",
+      "6": "rpc_version:string",
+      "7": "supported_wire_formats:string[]",
+      "8": "capabilities:string[]",
+      "9": "image_digest:string",
+      "10": "stream_epoch:uint64",
+      "11": "event_seq:uint64",
+      "12": "acked_seq:uint64",
+      "13": "binary_digest:string"
+    },
+    "RegisterReply": {
+      "1": "runner_id:string",
+      "2": "region_id:string",
+      "3": "-",
+      "4": "host_epoch:uint64",
+      "5": "ledger_epoch:uint64",
+      "6": "control_rev:uint64",
+      "7": "draining:bool",
+      "8": "capacity_ack:CapacityAck"
+    },
+    "ReservationRef": {
+      "1": "org_id:string",
+      "2": "operation_id:string",
+      "3": "box_id:string",
+      "4": "attempt_no:uint32",
+      "5": "hold_id:string",
+      "6": "region_id:string",
+      "7": "runner_id:string",
+      "8": "host_epoch:uint64",
+      "9": "ledger_epoch:uint64",
+      "10": "policy_version:uint64",
+      "11": "requested:Resources",
+      "12": "startup_estimate:Resources",
+      "13": "stream_epoch:uint64"
+    },
+    "RouteRef": {
+      "1": "org_id:string",
+      "2": "box_id:string",
+      "3": "runner_id:string",
+      "4": "host_epoch:uint64",
+      "5": "owner_version:uint64",
+      "6": "box_version:uint64",
+      "7": "instance_id:string?",
+      "8": "run_epoch:uint64",
+      "9": "execution_id:string?"
+    },
+    "RunnerResult": {
+      "1": "result_id:string",
+      "2": "operation_id:string",
+      "3": "attempt_no:uint32",
+      "4": "hold_id:string",
+      "5": "org_id:string",
+      "6": "box_id:string",
+      "7": "runner_id:string",
+      "8": "host_epoch:uint64",
+      "9": "kind:string",
+      "10": "instance_id:string?",
+      "11": "run_epoch:uint64?",
+      "12": "error_code:string?",
+      "13": "occurred_at_ms:uint64",
+      "14": "wire_version:uint32"
+    },
+    "CapacityEvent": {
+      "1": "event_seq:uint64",
+      "2": "operation_id:string",
+      "3": "attempt_no:uint32",
+      "4": "hold_id:string",
+      "5": "box_id:string",
+      "6": "kind:CapacityKind",
+      "7": "resources:Resources",
+      "8": "org_id:string",
+      "9": "origin_host_epoch:uint64",
+      "10": "origin_ledger_epoch:uint64"
+    },
+    "CapacityBatch": {
+      "1": "runner_id:string",
+      "2": "host_epoch:uint64",
+      "3": "ledger_epoch:uint64",
+      "4": "stream_epoch:uint64",
+      "5": "events:CapacityEvent[]"
+    },
+    "CapacityAck": {
+      "1": "runner_id:string",
+      "2": "host_epoch:uint64",
+      "3": "ledger_epoch:uint64",
+      "4": "stream_epoch:uint64",
+      "5": "applied_through:uint64"
+    },
+    "Control": {
+      "1": "runner_id:string",
+      "2": "host_epoch:uint64",
+      "3": "control_rev:uint64",
+      "4": "draining:bool"
+    },
+    "Item": {
+      "1": "reservation:ReservationRef",
+      "2": "request_hash:string",
+      "3": "control_rev:uint64",
+      "4": "required_caps:string[]",
+      "5": "traceparent:string",
+      "6": "payload:bytes",
+      "7": "route:RouteRef"
+    },
+    "Event": {
+      "1": "org_id:string",
+      "2": "operation_id:string",
+      "3": "attempt_no:uint32",
+      "4": "status:string",
+      "5": "result_bytes:bytes",
+      "6": "event_seq:uint64",
+      "7": "capacity_batch:CapacityBatch",
+      "8": "payload:bytes",
+      "9": "traceparent:string"
+    },
+    "Call": {
+      "1": "method:Method",
+      "2": "items:Item[]",
+      "3": "capacity_ack:CapacityAck",
+      "4": "capacity_batch:CapacityBatch",
+      "5": "control:Control",
+      "6": "register:RegisterRunner",
+      "7": "request_id:uint64",
+      "8": "timeout_ms:uint64",
+      "9": "trace:Trace",
+      "10": "cancel:bool",
+      "11": "inventory:InventoryRequest"
+    },
+    "Reply": {
+      "1": "events:Event[]",
+      "2": "capacity_ack:CapacityAck",
+      "3": "error:string",
+      "4": "register:RegisterReply",
+      "5": "request_id:uint64",
+      "6": "server_error:uint32",
+      "7": "inventory:InventoryPage"
+    },
+    "Trace": {
+      "1": "trace_id:bytes",
+      "2": "span_id:uint64",
+      "3": "sampled:bool"
+    },
+    "Resources": {
+      "1": "cpu_milli:uint64",
+      "2": "memory_mib:uint64",
+      "3": "disk_bytes:uint64"
+    },
+    "InventoryRequest": {
+      "1": "cursor:string?",
+      "2": "limit:uint32"
+    },
+    "InventoryEntry": {
+      "1": "reservation:ReservationRef",
+      "2": "accepted_seq:uint64",
+      "3": "state:string",
+      "4": "instance_id:string?",
+      "5": "run_epoch:uint64?"
+    },
+    "InventoryPage": {
+      "1": "entries:InventoryEntry[]",
+      "2": "next_cursor:string?",
+      "3": "runner_id:string",
+      "4": "host_epoch:uint64",
+      "5": "stream_epoch:uint64"
+    }
+  },
+  "enums": {
+    "Method": [
+      "Unspecified",
+      "Submit",
+      "Events",
+      "GetResults",
+      "ReportCapacity",
+      "Control",
+      "Exec",
+      "Stop",
+      "Register",
+      "ListInventory"
+    ],
+    "CapacityKind": [
+      "Unspecified",
+      "Accept",
+      "Release"
+    ]
+  }
+}
