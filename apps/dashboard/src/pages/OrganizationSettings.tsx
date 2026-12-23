@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { WebhookSettings } from '@/components/Webhooks/WebhookSettings'
 import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { TabIcon } from '@/components/ui/TabIcon'
 import { AsciiButton } from '@/components/ascii'
@@ -362,13 +361,7 @@ const OrganizationGeneral: React.FC = () => {
 
 const OrganizationSettings: React.FC = () => {
   usePageTitle('Organization')
-  const { webhooksEnabled } = useConfig()
-  const { selectedOrganization, authenticatedUserOrganizationMember, organizationMembersStatus } =
-    useSelectedOrganization()
-  const canManageWebhooks =
-    webhooksEnabled === true &&
-    organizationMembersStatus === 'ready' &&
-    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const { selectedOrganization } = useSelectedOrganization()
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedTab = searchParams.get('tab')
   const tab = selectedTab === 'member' || selectedTab === 'settings' ? selectedTab : 'general'
@@ -411,9 +404,6 @@ const OrganizationSettings: React.FC = () => {
         </TabsContent>
         <TabsContent value="settings" className="space-y-5 pt-6">
           <ProductAnalyticsSettings />
-          {canManageWebhooks && (
-            <WebhookSettings key={selectedOrganization.id} organizationId={selectedOrganization.id} />
-          )}
         </TabsContent>
         <TabsContent value="member" className="pt-6">
           <OrganizationMembers key={selectedOrganization.id} />

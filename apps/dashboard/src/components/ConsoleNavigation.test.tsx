@@ -11,7 +11,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { ConsoleNavigation } from './ConsoleNavigation'
 import { BoxFiltersControl } from './BoxTable/BoxFiltersControl'
 
-vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
+vi.mock('@/hooks/useConfig', () => ({
+  useConfig: () => ({ billingApiUrl: '/billing', webhooksEnabled: organizationState.webhooksEnabled }),
+}))
 vi.mock('@/hooks/queries/billingQueries', () => ({
   useOwnerWalletQuery: () => ({ isSuccess: true, data: { ongoingBalanceCents: 1234 } }),
   useOwnerPlanQuery: () => ({ isSuccess: true, data: null }),
@@ -47,6 +49,7 @@ const organizationState = vi.hoisted(() => {
   return {
     personal,
     role: 'member',
+    webhooksEnabled: true,
     organizations: [personal],
     onSelectOrganization: vi.fn(async () => true),
     permissions: new Set<string>(['read:apps', 'read:audit_logs']),
@@ -55,6 +58,7 @@ const organizationState = vi.hoisted(() => {
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: organizationState.personal,
+    organizationMembersStatus: 'ready',
     authenticatedUserOrganizationMember: { role: organizationState.role },
     onSelectOrganization: organizationState.onSelectOrganization,
     authenticatedUserHasPermission: (permission: string) => organizationState.permissions.has(permission),
@@ -88,6 +92,7 @@ describe('ConsoleNavigation primary navigation', () => {
   beforeEach(() => {
     compact = false
     organizationState.role = 'member'
+    organizationState.webhooksEnabled = true
     localStorage.clear()
     authState.profile = { sub: 'user-a', name: 'BoxLite User', email: 'user@example.com', picture: '' }
   })
@@ -201,6 +206,24 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(profileAvatar().textContent).toBe(initials)
     expect(!!profileAvatar().querySelector('svg')).toBe(!initials)
     expect(profileAvatar().getAttribute('aria-hidden')).toBe('true')
+  })
+
+  it('places Webhooks immediately after Audit for an owner', () => {
+    organizationState.role = 'owner'
+    renderRoute('/dashboard/webhooks')
+    const current = document.querySelector('nav [aria-current="page"]')
+    expect(current?.textContent).toBe('Webhooks')
+    expect(current?.previousElementSibling?.textContent).toBe('Audit')
+  })
+
+  it.each([
+    ['member', true],
+    ['owner', false],
+  ] as const)('hides Webhooks for %s when enabled is %s', (role, enabled) => {
+    organizationState.role = role
+    organizationState.webhooksEnabled = enabled
+    renderRoute('/dashboard/audit')
+    expect(document.querySelector('a[href="/dashboard/webhooks"]')).toBeNull()
   })
 
   it.each([

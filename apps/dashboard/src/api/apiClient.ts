@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import type { WebhookMessage } from '../../../shared/webhook-message'
 import type { FirstRunUseCase } from '@/lib/first-run'
 import { REFERRAL_CODE_HEADER } from '@/lib/referral'
 import type {
@@ -858,6 +859,14 @@ export class ApiClient {
 
   public get runnersApi() {
     return this._runnersApi
+  }
+
+  public async getWebhookMessages(organizationId: string, signal?: AbortSignal) {
+    const { data } = await this.http.get<WebhookMessage[]>(
+      `/webhooks/organizations/${encodeURIComponent(organizationId)}/callback/messages`,
+      { ...this.v1Config(), signal },
+    )
+    return data
   }
 
   public get webhooksApi() {

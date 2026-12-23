@@ -14,6 +14,7 @@ import { isAxiosError } from 'axios'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { useCopyToClipboard } from 'usehooks-ts'
+import { RecentMessages } from './RecentMessages'
 
 function accessError(error: unknown) {
   if (error instanceof BoxliteError) {
@@ -125,6 +126,12 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
   const delivery = active && !dirty && test?.revision === revision ? test?.result : undefined
   const result = useDeliveryStatus(organizationId, delivery)
   const testing = busy === 'test' || result.checking
+  const completedTestId = !testing ? delivery?.testId : undefined
+  useEffect(() => {
+    if (completedTestId)
+      void client.invalidateQueries({ queryKey: queryKeys.webhooks.messages(organizationId, revision) })
+  }, [client, completedTestId, organizationId, revision])
+
   const access = denied || accessError(query.error)
   if (access)
     return (
@@ -182,7 +189,7 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
     <section aria-labelledby="webhook" className="space-y-4 rounded-surface border border-border p-5 text-body">
       <div>
         <h2 id="webhook" className="text-em font-semibold">
-          Webhook
+          Callback
         </h2>
         <p className="mt-1 text-muted-foreground">
           Receive Box and Volume events for this organization at one HTTPS URL.
@@ -333,6 +340,7 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
           {error}
         </p>
       )}
+      {active && !dirty && !query.isError && <RecentMessages organizationId={organizationId} revision={revision} />}
     </section>
   )
 }

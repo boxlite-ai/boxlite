@@ -2,7 +2,7 @@
 
 Every existing and new organization can use webhooks when the deployment has
 [Svix](https://svix.com) configured. Owners manage one public HTTPS callback in
-[Organization Settings](../../../dashboard/README.md#webhook). BoxLite stores
+[Management → Webhooks](../../../dashboard/README.md#webhook). BoxLite stores
 the requested address and configures the endpoint through the Svix API.
 Svix signs and delivers both event notifications and tests.
 
@@ -88,6 +88,7 @@ All routes in this table are relative to `/api/webhooks/organizations/{organizat
 | `POST /callback/test` | Queue a signed test for the active callback. HTTP 202 includes a `testId`. |
 | `GET /callback/tests/{testId}` | Read the result for this organization and callback revision. |
 | `GET /callback/signing-secret` | Reveal the active endpoint's secret for signature verification. Treat the returned `key` as a credential. |
+| `GET /callback/messages` | Return up to ten recent messages for the active endpoint to the Dashboard. |
 | `DELETE /callback` | Remove the managed endpoint and local configuration. HTTP 204 confirms removal. |
 
 Use a public HTTPS URL up to 2,048 characters without credentials or a fragment.
@@ -109,6 +110,15 @@ serializes operations per organization. The worker scans due rows every 30 secon
 rechecks the revision under the lease and retries transient failures with backoff
 up to eight attempts. The stable endpoint UID and idempotency key protect retries
 when an acknowledgement is lost.
+
+For the Dashboard's message list, the API uses the organization's saved
+endpoint ID to request the ten most
+recent [endpoint messages](https://www.postman.com/svixdev/svix/request/gbsybhg/list-attempted-messages)
+from Svix. Each message appears once across retries. The response includes
+delivery status, event type, message ID, timestamp and any available Box or
+Volume ID and state transition. The API keeps raw payloads and Svix credentials
+off the client. BoxLite stores no message history. A history lookup can fail
+independently of a test or URL edit.
 
 Tests use the Svix endpoint example operation with `svix.ping`. The receiver
 should verify the signature and acknowledge the test payload `{"success":true}`
@@ -326,8 +336,8 @@ can produce `checkpoint_cancelled` before destruction begins.
 ### Testing
 
 Use a development organization and a receiver you control. Save the receiver
-in Settings and select **Test**. Verify the signature on the raw request
-body with the signing secret. Confirm that the reported HTTP status matches
+in **Management → Webhooks** and select **Test**. Verify the signature on the
+raw request body with the signing secret. Confirm that the reported HTTP status matches
 the receiver's response.
 
 ### Local Development

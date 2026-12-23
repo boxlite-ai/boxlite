@@ -44,6 +44,7 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
   let sensitive: string[]
   let failure: number
   let attempt: MessageStatus | undefined
+  let messages: unknown[]
   const calls: { route: string; body: unknown; query: URLSearchParams; key?: string }[] = []
   const server = createServer(async (req, res) => {
     let raw = ''
@@ -77,6 +78,9 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
         return reply({ key: 'whsec_test' })
       case 'POST /endpoint/ep_1/send-example':
         return reply({ id: 'msg_test', eventType: body.eventType }, 202)
+      case 'GET /endpoint/ep_1/msg':
+        if (failure) return reply({ detail: 'private upstream detail' }, failure)
+        return reply({ done: true, data: messages })
       case 'GET /attempt/msg/msg_test':
         if (failure) return reply({ detail: 'private upstream detail' }, failure)
         return reply({
@@ -136,6 +140,7 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
     sensitive = []
     failure = 0
     attempt = undefined
+    messages = []
     calls.length = 0
     org = { id: randomUUID(), name: 'Test' } as Organization
     await db.query('DELETE FROM organization')
@@ -206,6 +211,53 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
     failure = 422
     expect(await service.save(org, first)).toMatchObject({ status: 'failed', appliedUrl: second })
     expect((await row()).nextRetryAt).toBeNull()
+  })
+
+  it('limits the saved endpoint history to ten summaries without exposing message bodies', async () => {
+    await service.save(org, first)
+    messages = Array.from({ length: 11 }, (_, index) => ({
+      id: 'msg_' + index,
+      eventType: 'box.state.updated',
+      timestamp: new Date(1700000000000 - index * 1000),
+      status: index ? MessageStatus.Fail : MessageStatus.Success,
+      payload: index ? null : { id: 'ABCdef123456', oldState: 'started', newState: 'stopping', extra: 'private' },
+    }))
+    calls.length = 0
+    const result = await service.messages(org.id)
+    expect(calls.map((c) => c.route)).toEqual(['GET /endpoint/ep_1/msg'])
+    expect(Object.fromEntries(calls[0].query)).toMatchObject({
+      limit: '10',
+      with_content: 'true',
+      expanded_statuses: 'true',
+    })
+    expect(result).toHaveLength(10)
+    expect(result[0]).toEqual({
+      id: 'msg_0',
+      eventType: 'box.state.updated',
+      resourceId: 'ABCdef123456',
+      timestamp: '2023-11-14T22:13:20.000Z',
+      status: 'success',
+      oldState: 'started',
+      newState: 'stopping',
+    })
+    expect(result[9]).toEqual({
+      id: 'msg_9',
+      eventType: 'box.state.updated',
+      status: 'failed',
+      timestamp: '2023-11-14T22:13:11.000Z',
+    })
+    await expect(service.messages(randomUUID())).resolves.toEqual([])
+    expect(calls).toHaveLength(1)
+  })
+
+  it('distinguishes empty endpoint history from an upstream error', async () => {
+    await service.save(org, first)
+    await expect(service.messages(org.id)).resolves.toEqual([])
+    failure = 400
+    await expect(service.messages(org.id)).rejects.toMatchObject({
+      status: 503,
+      message: 'Webhook service temporarily unavailable.',
+    })
   })
 
   it('uses the signed endpoint example API, scopes results to the tested revision and never returns response content', async () => {

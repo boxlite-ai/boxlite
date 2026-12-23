@@ -11,6 +11,7 @@ import {
   LayoutGrid as LucideLayoutGrid,
   List as LucideList,
   Wallet as LucideWallet,
+  Webhook as LucideWebhook,
   AlertCircle as LucideAlertCircle,
   AlertCircleIcon as LucideAlertCircleIcon,
   AlertTriangle as LucideAlertTriangle,
@@ -323,6 +324,7 @@ export const ListFilter = thinIcon(LucideListFilter)
 export const LayoutGrid = thinIcon(LucideLayoutGrid)
 export const List = thinIcon(LucideList)
 export const Wallet = thinIcon(LucideWallet)
+export const Webhook = thinIcon(LucideWebhook)
 export const CloudUpload = thinIcon(LucideCloudUpload)
 export const Folder = thinIcon(LucideFolder)
 export const GitBranch = thinIcon(LucideGitBranch)

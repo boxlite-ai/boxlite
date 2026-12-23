@@ -48,6 +48,7 @@ describe('organization webhooks', () => {
     test: jest.fn(),
     result: jest.fn(),
     secret: jest.fn(),
+    messages: jest.fn(async () => []),
   }
   const adminHeaders = { authorization: 'Bearer admin' }
   const findOne = jest.fn((id: string) => (id?.toLowerCase() === organization.id ? organization : null))
@@ -218,6 +219,7 @@ describe('organization webhooks', () => {
         ['POST', '/test', 202],
         ['GET', '/tests/' + organization.id, 200],
         ['GET', '/signing-secret', 200],
+        ['GET', '/messages', 200],
       ] as const) {
         const response = await apiFetch(url + '/callback' + suffix, {
           method,

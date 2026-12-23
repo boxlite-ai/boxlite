@@ -15,14 +15,37 @@ import type Redis from 'ioredis'
 import { randomUUID } from 'node:crypto'
 import { ApiException, type EndpointOut, MessageStatus } from 'svix'
 import { LessThanOrEqual, Repository } from 'typeorm'
+import type { WebhookMessage } from '../../../../shared/webhook-message'
 import { RedisLockProvider, withRedisLockLease } from '../../box/common/redis-lock.provider'
 import { EncryptionService } from '../../encryption/encryption.service'
 import type { Organization } from '../../organization/entities/organization.entity'
 import { OrganizationService } from '../../organization/services/organization.service'
+import { WebhookEvent } from '../constants/webhook-events.constants'
 import type { WebhookCallbackDto, WebhookCallbackTestDto } from '../dto/webhook-callback.dto'
 import { OrganizationWebhook } from '../entities/organization-webhook.entity'
 import { parseCallbackUrl, validateCallbackUrl } from './callback-url'
 import { WebhookService } from './webhook.service'
+
+const historyLimit = 10
+const deliveryStatus: Record<MessageStatus, WebhookMessage['status']> = {
+  [MessageStatus.Success]: 'success',
+  [MessageStatus.Pending]: 'pending',
+  [MessageStatus.Sending]: 'sending',
+  [MessageStatus.Fail]: 'failed',
+  [MessageStatus.Canceled]: 'canceled',
+}
+
+// Payloads can expire while Svix still retains the message metadata.
+function resourceFields(eventType: string, payload: unknown) {
+  if (!payload || typeof payload !== 'object') return {}
+  const updated = eventType === WebhookEvent.BOX_STATE_UPDATED || eventType === WebhookEvent.VOLUME_STATE_UPDATED
+  if (!updated && eventType !== WebhookEvent.BOX_CREATED && eventType !== WebhookEvent.VOLUME_CREATED) return {}
+  const { id, oldState, newState } = payload as Record<string, unknown>
+  return {
+    ...(typeof id === 'string' && { resourceId: id }),
+    ...(updated && typeof oldState === 'string' && typeof newState === 'string' && { oldState, newState }),
+  }
+}
 
 const endpointUid = 'boxlite-default'
 const conflict = () =>
@@ -280,6 +303,29 @@ export class WebhookCallbackService {
     })
     if (!remote || remote.url !== (await this.encryption.decrypt(row.url))) throw conflict()
     return { endpoint: remote, row }
+  }
+
+  async messages(organizationId: string): Promise<WebhookMessage[]> {
+    const client = this.webhooks.getCallbackClient()
+    const row = await this.rows.findOneBy({ organizationId })
+    if (row?.syncStatus !== 'active' || !row.svixEndpointId) return []
+
+    const { data } = await client.messageAttempt
+      .listAttemptedMessages(organizationId, row.svixEndpointId, {
+        limit: historyLimit,
+        withContent: true,
+        expandedStatuses: true,
+      })
+      .catch(() => {
+        throw unavailable()
+      })
+    return data.slice(0, historyLimit).map(({ id, eventType, timestamp, status, payload }) => ({
+      id,
+      eventType,
+      timestamp: timestamp.toISOString(),
+      status: deliveryStatus[status] ?? 'unknown',
+      ...resourceFields(eventType, payload),
+    }))
   }
 
   async secret({ id }: Organization) {
