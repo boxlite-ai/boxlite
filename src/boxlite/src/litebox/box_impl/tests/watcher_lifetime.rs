@@ -88,6 +88,28 @@ async fn box_watcher_after_stop_persistence_failure() {
     assert_shim_exit(&runtime, &id, pid).await;
 }
 
+#[tokio::test]
+async fn failed_reattach_preserves_running_shim_and_watcher() {
+    let (_home, runtime) = runtime_for_watcher();
+    let (_child, id, pid) = running_box_with_standin(&runtime, false, 7, Vec::new());
+    let handle = runtime.get(id.as_str()).await.unwrap().unwrap();
+    let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+    let path = layout.pid_file_path();
+    let record = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        handle.stop().await.is_err(),
+        "a missing record cannot prove exit"
+    );
+    assert_eq!(
+        runtime.box_manager.update_box(&id).unwrap().status,
+        BoxStatus::Running
+    );
+    assert!(runtime.watchers.is_watching(&id));
+    std::fs::write(path, record).unwrap();
+    assert_shim_exit(&runtime, &id, pid).await;
+}
+
 async fn reject_shim_exit(
     runtime: &SharedRuntimeImpl,
     id: &BoxID,
@@ -410,4 +432,53 @@ async fn exit_without_reopening_lock(remove_on_stop: bool) {
             (BoxStatus::Stopped, Some(7))
         );
     }
+}
+
+#[tokio::test]
+async fn watcher_rechecks_record_after_waiting_for_admission() {
+    let (_home, runtime) = runtime_for_watcher();
+    let (_child, id, pid) = running_box_with_standin(&runtime, false, 7, vec![]);
+    let handle = runtime.get(id.as_str()).await.unwrap().unwrap();
+    let locker = runtime.box_locker(&id).unwrap().unwrap();
+    let admission = LockGuard::new_async(locker.as_ref()).await;
+    let run = BoxRun::from_state(&runtime.box_manager.update_box(&id).unwrap()).unwrap();
+    assert!(crate::util::kill_process(pid));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !runtime.watchers.exit_observed(&id, run) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let path = runtime
+        .layout
+        .box_layout(id.as_str(), false)
+        .unwrap()
+        .pid_file_path();
+    let original = std::fs::read(&path).unwrap();
+    let replacement = format!("{pid}\n1\n");
+    std::fs::write(&path, &replacement).unwrap();
+    drop(admission);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.watchers.is_watching(&id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        runtime.box_manager.update_box(&id).unwrap().status,
+        BoxStatus::Running
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+    assert!(
+        handle.stop().await.is_err(),
+        "retry must still reject the wrong fingerprint"
+    );
+    std::fs::write(path, original).unwrap();
+    handle.stop().await.unwrap();
+    assert_eq!(
+        runtime.box_manager.update_box(&id).unwrap().status,
+        BoxStatus::Stopped
+    );
 }

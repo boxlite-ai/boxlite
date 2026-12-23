@@ -3,9 +3,10 @@ package main
 // forked_tcp.go — TCP forwarder with AllowNet filtering + SNI/Host inspection.
 //
 // Fork of gvisor-tap-vsock@v0.8.7/pkg/services/forwarder/tcp.go.
-// Two paths:
-//   - Standard: IP/CIDR match or no filter → Dial (bounded by dialSem) → Accept → relay
-//   - Inspect: Accept → bounded TLS SNI or HTTP Host inspection → decide → Dial (bounded by dialSem) → relay
+// Address grants can use the standard path unless a hostname denial or
+// secret requires inspection. Bare hostname grants use HTTP on 80 and TLS
+// on 443. Port-qualified rules can require inspection on other ports.
+// Both paths bound upstream dials with dialSem.
 //
 // What the inspect path dials depends on what authorized the connection. An
 // IP/CIDR match dials the address the guest chose (NAT applied, as upstream
@@ -90,8 +91,7 @@ func resolveTCPDestination(localAddress tcpip.Address, nat map[tcpip.Address]tcp
 	}
 	natLock.Unlock()
 
-	addr4 := policyAddress.As4()
-	return net.IP(addr4[:]), dialAddress
+	return net.IP(policyAddress.AsSlice()), dialAddress
 }
 
 // tcpInspectRoute is the post-peek decision: what to do once the guest's
@@ -209,9 +209,16 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 		// while the actual outbound dial uses any NAT-translated address (for example 127.0.0.1).
 		destIP, dialAddress := resolveTCPDestination(localAddress, nat, natLock)
 		destPort := r.ID().LocalPort
+		original, _ := netip.AddrFromSlice(destIP)
+		translated, _ := netip.AddrFromSlice(dialAddress.AsSlice())
+		if dialer.guard.denies(original) || dialer.guard.denies(translated) ||
+			(original.Unmap().Is6() && !dialer.nativeEligible(original)) {
+			r.Complete(true)
+			return
+		}
 		target := egressTarget{
-			PolicyIP:     netip.AddrFrom4(localAddress.As4()),
-			ConnectionIP: netip.AddrFrom4(dialAddress.As4()),
+			PolicyIP:     original.Unmap(),
+			ConnectionIP: translated.Unmap(),
 			Port:         destPort,
 			Protocol:     "tcp",
 		}
@@ -275,7 +282,9 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan st
 			return outbound, nil
 		},
 	}
-	remote.HandleConn(gonet.NewTCPConn(&wq, ep))
+	guest := gonet.NewTCPConn(&wq, ep)
+	bindCloudPeer(outbound, guest)
+	remote.HandleConn(guest)
 }
 
 // inspectAndForward: Accept → Peek SNI/Host → decide → Dial → relay.
@@ -380,6 +389,7 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 		return
 	}
 
+	bindCloudPeer(outbound, guestConn)
 	// Step 5: Relay using tcpproxy.DialProxy (same as standardForward). The
 	// bufio.Reader wrapper replays the peeked bytes as DialProxy copies
 	// guest→server.

@@ -109,7 +109,7 @@ impl ShimHandler {
         if self.process.is_some() {
             self.stop()
         } else {
-            self.stop_run(run, Duration::from_secs(2))
+            self.stop_run(run, Duration::from_secs(2), true)
         }
     }
 
@@ -236,6 +236,7 @@ impl ShimHandler {
         &mut self,
         run: &VmIdentity,
         timeout: Duration,
+        reap_group: bool,
     ) -> BoxliteResult<()> {
         if self.stopped {
             return Ok(());
@@ -243,7 +244,9 @@ impl ShimHandler {
         run.verify_for_cleanup(self.pid)?;
         self.graceful_stop(run.process.start_time, timeout)?;
         run.check_record()?;
-        crate::jailer::reap_box(&self.box_id);
+        if reap_group {
+            crate::jailer::reap_box(&self.box_id);
+        }
         self.stopped = true;
         Ok(())
     }
@@ -846,6 +849,7 @@ impl ShimController {
         .with_shim_cache_dir(shim_cache_dir)
         .with_staged_shim(staged_shim)
         .with_nested_virtualization(config.nested_virtualization)
+        .with_network_launch(crate::net::gvproxy::link::launch(config).await?)
         .with_volume_access(config.volume_access.clone())
         .with_extra_ro_paths(collect_extra_ro_paths(config));
         let spawned = if permit.is_some() {

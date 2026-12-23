@@ -107,8 +107,14 @@ struct Registry {
     // A committed stop takes the token; its task still owns the slot until it exits.
     runs: HashMap<(BoxID, BoxRun), WatchedRun>,
     // Keep ownership from exit admission through the terminal write, including retries.
-    // Some owns a waitable child. None records an exit whose PID was released.
-    observed_exits: HashMap<(BoxID, BoxRun), Option<ProcessMonitor>>,
+    observed_exits: HashMap<(BoxID, BoxRun), ObservedExit>,
+}
+
+struct ObservedExit {
+    // A later explicit stop must compare the original fingerprint even after
+    // the watcher has returned or a non-child's PID has been released.
+    shim: PidRecord,
+    child: Option<ProcessMonitor>,
 }
 
 struct WatchedRun {
@@ -239,13 +245,16 @@ impl BoxWatchers {
         {
             return false;
         }
-        let child = registry
+        let observed = registry
             .observed_exits
             .entry(key)
-            .or_insert_with(|| ProcessMonitor::from_record(shim).waitable_child());
+            .or_insert_with(|| ObservedExit {
+                shim,
+                child: ProcessMonitor::from_record(shim).waitable_child(),
+            });
         // Shutdown may have drained existing reservations before this one arrived.
         if shutdown.is_cancelled()
-            && let Some(child) = child.take()
+            && let Some(child) = observed.child.take()
         {
             child.reap_exited_child();
         }
@@ -255,8 +264,18 @@ impl BoxWatchers {
     /// The watcher outlives individual SDK handles. A later PID file must
     /// never replace an admitted fingerprint for the same run.
     pub(crate) fn verified_shim(&self, id: &BoxID, run: BoxRun) -> Option<PidRecord> {
-        let shim = self.registry.lock().runs.get(&(id.clone(), run))?.shim;
-        shim.start_time.map(|_| shim)
+        self.tracked_shim(id, run)
+            .filter(|shim| shim.start_time.is_some())
+    }
+
+    pub(crate) fn tracked_shim(&self, id: &BoxID, run: BoxRun) -> Option<PidRecord> {
+        let registry = self.registry.lock();
+        let key = (id.clone(), run);
+        registry
+            .observed_exits
+            .get(&key)
+            .map(|exit| exit.shim)
+            .or_else(|| registry.runs.get(&key).map(|entry| entry.shim))
     }
 
     pub(crate) fn exit_observed(&self, id: &BoxID, run: BoxRun) -> bool {
@@ -277,7 +296,11 @@ impl BoxWatchers {
     ) {
         let mut registry = self.registry.lock();
         let key = (id.clone(), run);
-        if let Some(child) = registry.observed_exits.get_mut(&key).and_then(Option::take) {
+        if let Some(child) = registry
+            .observed_exits
+            .get_mut(&key)
+            .and_then(|exit| exit.child.take())
+        {
             child.reap_exited_child();
         }
         if settled && !shutdown.is_cancelled() {
@@ -291,7 +314,7 @@ impl BoxWatchers {
             .lock()
             .observed_exits
             .values_mut()
-            .filter_map(Option::take)
+            .filter_map(|exit| exit.child.take())
         {
             child.reap_exited_child();
         }
@@ -300,12 +323,16 @@ impl BoxWatchers {
     pub(crate) fn reap_committed_exit(&self, id: &BoxID, run: BoxRun) {
         let key = (id.clone(), run);
         let mut registry = self.registry.lock();
-        let child = registry.observed_exits.remove(&key).unwrap_or_else(|| {
-            Some(match registry.runs.get(&key) {
-                Some(watched) => ProcessMonitor::from_record(watched.shim),
-                None => ProcessMonitor::new(run.pid),
-            })
-        });
+        let child = registry
+            .observed_exits
+            .remove(&key)
+            .map(|exit| exit.child)
+            .unwrap_or_else(|| {
+                Some(match registry.runs.get(&key) {
+                    Some(watched) => ProcessMonitor::from_record(watched.shim),
+                    None => ProcessMonitor::new(run.pid),
+                })
+            });
         if let Some(child) = child {
             child.reap_exited_child();
         }

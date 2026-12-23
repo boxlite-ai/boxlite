@@ -124,6 +124,14 @@ impl Sandbox for SeatbeltSandbox {
         new_cmd.args(sandbox_args);
         new_cmd.arg(&binary);
         new_cmd.args(&args);
+        // sandbox-exec passes its environment to the shim, including explicit removals.
+        for (key, value) in cmd.get_envs() {
+            if let Some(value) = value {
+                new_cmd.env(key, value);
+            } else {
+                new_cmd.env_remove(key);
+            }
+        }
         *cmd = new_cmd;
     }
 

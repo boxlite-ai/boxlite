@@ -436,10 +436,11 @@ async fn stop_then_get_yields_uncancelled_exec_shutdown_token() {
     let old_box_impl: Arc<BoxImpl> = runtime.cached_box_impl(&box_id).unwrap();
     assert!(!old_box_impl.exec_token_for_test().is_cancelled());
 
-    // Simulate a running box without a live VM so stop() transitions it to Stopped.
+    let pid = record_exited_shim(&old_box_impl.layout);
     {
         let mut state = old_box_impl.state.write();
         state.status = BoxStatus::Running;
+        state.pid = Some(pid);
         runtime.box_manager.save_box(&box_id, &state).unwrap();
     }
 

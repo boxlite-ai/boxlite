@@ -193,13 +193,14 @@ impl VmHandle {
         &self,
         remaining: Option<Duration>,
     ) -> boxlite_shared::BoxliteResult<()> {
-        self.stop_after_guest_with_guard(remaining, ()).await
+        self.stop_after_guest_with_guard(remaining, (), true).await
     }
 
     pub(crate) async fn stop_after_guest_with_guard<G: Send + 'static>(
         &self,
         remaining: Option<Duration>,
         guard: G,
+        reap_group: bool,
     ) -> boxlite_shared::BoxliteResult<()> {
         let started = tokio::time::Instant::now();
         if Self::engine_capabilities(self.run.identity.engine).control_stop {
@@ -221,6 +222,7 @@ impl VmHandle {
         self.stop_by_signal_with_guard(
             remaining.map(|left| left.saturating_sub(started.elapsed())),
             guard,
+            reap_group,
         )
         .await
     }
@@ -229,13 +231,14 @@ impl VmHandle {
         &self,
         remaining: Option<Duration>,
     ) -> boxlite_shared::BoxliteResult<()> {
-        self.stop_by_signal_with_guard(remaining, ()).await
+        self.stop_by_signal_with_guard(remaining, (), true).await
     }
 
     pub(crate) async fn stop_by_signal_with_guard<G: Send + 'static>(
         &self,
         remaining: Option<Duration>,
         guard: G,
+        reap_group: bool,
     ) -> boxlite_shared::BoxliteResult<()> {
         let grace = Duration::from_secs(2);
         let timeout = remaining.map_or(grace, |left| (left / 2).min(grace));
@@ -246,7 +249,7 @@ impl VmHandle {
         }
         let vm = self.clone();
         spawn_blocking(move || {
-            let result = vm.stop_with_timeout(timeout);
+            let result = vm.stop_launcher(timeout, reap_group);
             drop(guard);
             result
         })
@@ -257,8 +260,17 @@ impl VmHandle {
     // Synchronous callers have no guest acknowledgment. Let the shim flush
     // through its signal handler before requesting engine shutdown.
     pub(crate) fn stop_with_timeout(&self, timeout: Duration) -> boxlite_shared::BoxliteResult<()> {
+        self.stop_launcher(timeout, true)
+    }
+
+    fn stop_launcher(
+        &self,
+        timeout: Duration,
+        reap_group: bool,
+    ) -> boxlite_shared::BoxliteResult<()> {
         tracing::debug!(pid = self.pid(), "VmHandle stopping shim");
-        self.handler()?.stop_run(&self.run.identity, timeout)
+        self.handler()?
+            .stop_run(&self.run.identity, timeout, reap_group)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

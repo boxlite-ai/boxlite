@@ -4,7 +4,7 @@ package main
 //
 // A hostname rule authorizes a NAME, never an address the guest chose. Once
 // SNI/Host inspection (forked_tcp.go) has matched the name, the gateway
-// resolves it itself through the host resolver and dials what it gets; the
+// resolves it through the configured resolver and dials what it gets. The
 // guest's destination IP cannot select the upstream socket. The hostname is
 // the authorization input: a guest that edits /etc/hosts or hard-codes an
 // attacker's address while presenting an allowed SNI still lands on the real
@@ -28,15 +28,14 @@ import (
 	logrus "github.com/sirupsen/logrus"
 )
 
-// resolveFunc is the host-resolver seam: hostname → addresses. Production
-// uses systemResolve; tests inject a deterministic one.
+// resolveFunc looks up a name using the host or managed resolver.
 type resolveFunc func(ctx context.Context, host string) ([]net.IP, error)
 
 // dialFunc is the socket seam, shaped like net.Dialer.DialContext.
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // egressTarget separates the business destination from its approved socket
-// address. A transport receives a literal IPv4 address and must not resolve
+// address. A transport receives a literal address and must not resolve
 // Hostname again; PolicyIP retains the guest's address before NAT or DNS.
 type egressTarget struct {
 	Hostname     string
@@ -62,33 +61,49 @@ type upstreamDial func(ctx context.Context) (net.Conn, error)
 // egressDialer owns controlled resolution and one selected transport. Configure
 // its seams before publishing it to forwarders; flows retain that instance.
 type egressDialer struct {
-	filter    *AllowNetFilter // an IP/CIDR rule may re-admit an address unroutableEgress refuses
-	boxSubnet *net.IPNet      // the virtual network itself is never a by-name destination
-	resolve   resolveFunc
-	dial      dialFunc
-	connect   connectFunc // nil selects the direct socket dialer
+	guard         platformGuard
+	nativeReady   func() bool
+	nativeSubnet  netip.Prefix
+	resolveFamily familyResolver
+	flows         *udpFlowPool
+	enabled       func() bool
+	filter        *AllowNetFilter // an IP/CIDR rule may re-admit an address unroutableEgress refuses
+	boxSubnet     *net.IPNet      // the virtual network itself is never a by-name destination
+	resolve       resolveFunc
+	dial          dialFunc
+	connect       connectFunc // nil selects the direct socket dialer
 }
 
 const (
-	// dnsPositiveCacheTTL bounds how long a successful host DNS lookup is reused
-	// within one egressDialer before re-querying the host resolver.
+	// Each dialer reuses positive answers from its selected resolver for this TTL.
 	dnsPositiveCacheTTL = 20 * time.Second
 
-	// dnsPositiveCacheMaxEntries caps cached hostnames per egressDialer to bound memory.
+	// All address families share this per-dialer entry limit.
 	dnsPositiveCacheMaxEntries = 256
 )
 
-func newEgressDialer(filter *AllowNetFilter, subnet string) (*egressDialer, error) {
+func (transport egressTransport) newDialer(filter *AllowNetFilter, subnet string) (*egressDialer, error) {
 	_, boxSubnet, err := net.ParseCIDR(subnet)
 	if err != nil {
 		return nil, fmt.Errorf("egress dialer: parse box subnet %q: %w", subnet, err)
 	}
-	cache := newDNSPositiveCache(systemResolve, dnsPositiveCacheTTL, dnsPositiveCacheMaxEntries)
+	if transport.resolve == nil {
+		transport.resolve = systemResolve
+	}
+	if transport.resolveFamily == nil {
+		transport.resolveFamily = hostResolver.LookupIP
+	}
+	if transport.dial == nil {
+		transport.dial = (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext
+	}
+	cache := newDNSPositiveCache(transport.resolve, dnsPositiveCacheTTL, dnsPositiveCacheMaxEntries)
 	return &egressDialer{
-		filter:    filter,
-		boxSubnet: boxSubnet,
-		resolve:   cache.lookup,
-		dial:      (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext,
+		filter:        filter,
+		boxSubnet:     boxSubnet,
+		resolve:       cache.lookup,
+		resolveFamily: cache.byFamily(transport.resolveFamily),
+		dial:          transport.dial,
+		connect:       transport.connect,
 	}, nil
 }
 
@@ -97,7 +112,7 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
-// dnsPositiveCache caches successful, non-empty host DNS lookups for a short
+// dnsPositiveCache caches successful, non-empty DNS lookups for a short
 // TTL. Errors and empty answers are never cached. SSRF/allowlist validation
 // still runs in egressDialer.candidates on every connection.
 type dnsPositiveCache struct {
@@ -120,7 +135,21 @@ func newDNSPositiveCache(resolve resolveFunc, ttl time.Duration, maxEntries int)
 }
 
 func (c *dnsPositiveCache) lookup(ctx context.Context, host string) ([]net.IP, error) {
-	key := strings.ToLower(host)
+	return c.lookupKey(ctx, strings.ToLower(host), host, c.resolve)
+}
+
+// Keep A and AAAA independent so a partial answer never hides a retry.
+// All query types share the dialer's entry limit.
+func (c *dnsPositiveCache) byFamily(resolve familyResolver) familyResolver {
+	return func(ctx context.Context, family, host string) ([]net.IP, error) {
+		key := family + "\x00" + strings.ToLower(host)
+		return c.lookupKey(ctx, key, host, func(ctx context.Context, host string) ([]net.IP, error) {
+			return resolve(ctx, family, host)
+		})
+	}
+}
+
+func (c *dnsPositiveCache) lookupKey(ctx context.Context, key, host string, resolve resolveFunc) ([]net.IP, error) {
 	now := c.now()
 
 	c.mu.Lock()
@@ -134,8 +163,8 @@ func (c *dnsPositiveCache) lookup(ctx context.Context, host string) ([]net.IP, e
 	}
 	c.mu.Unlock()
 
-	ips, err := c.resolve(ctx, host)
-	if err != nil || len(ips) == 0 {
+	ips, err := resolve(ctx, host)
+	if err != nil || len(ips) == 0 || ctx.Err() != nil {
 		return ips, err
 	}
 
@@ -185,15 +214,10 @@ func cloneIPs(src []net.IP) []net.IP {
 	return dst
 }
 
-// hostResolver is the host's own resolver (cgo / getaddrinfo, not Go's), the
-// same one gvisor-tap-vsock forwards guest queries through, so what the guest
-// was told and what the gateway dials come from one source.
+// Local links use the host resolver. Managed links use configured DNS endpoints.
 var hostResolver = &net.Resolver{PreferGo: false}
 
-// systemResolve is the production resolver every by-name path goes through. A
-// var, not a func, so a test can substitute it before anything is constructed
-// and observe a lookup made at box creation — the shape of the bug this design
-// removed (see TestStartupPerformsNoDNSLookups).
+// The local fallback is replaceable so tests can detect lookups during startup.
 var systemResolve resolveFunc = func(ctx context.Context, host string) ([]net.IP, error) {
 	addrs, err := hostResolver.LookupIPAddr(ctx, host)
 	if err != nil {
@@ -236,17 +260,41 @@ func (d *egressDialer) byAddress(target egressTarget) upstreamDial {
 }
 
 func (d *egressDialer) dialTarget(ctx context.Context, network string, target egressTarget) (net.Conn, error) {
-	target.Protocol = "tcp"
-	if d.connect != nil {
-		return d.connect(ctx, target)
+	target.ConnectionIP = target.ConnectionIP.Unmap()
+	target.PolicyIP = target.PolicyIP.Unmap()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return d.dial(ctx, network, target.address())
+	if target.PolicyIP.Is6() && !d.nativeEligible(target.PolicyIP) {
+		return nil, fmt.Errorf("native IPv6 unavailable")
+	}
+	if (d.enabled != nil && !d.enabled()) || d.guard.denies(target.PolicyIP) || d.guard.denies(target.ConnectionIP) ||
+		(target.ConnectionIP.Is6() && !d.nativeEligible(target.ConnectionIP)) ||
+		d.filter.deniesAddress(target.ConnectionIP.AsSlice(), target.Port) {
+		return nil, fmt.Errorf("egress destination denied")
+	}
+	if target.Protocol != "udp" {
+		target.Protocol = "tcp"
+	}
+	if d.nativeReady != nil || target.ConnectionIP.Is6() || d.guard.cloud || target.Protocol == "udp" {
+		network = socketFamily(target.Protocol, target.ConnectionIP)
+	}
+	return d.scopedDial(ctx, target, func() (net.Conn, error) {
+		if d.guard.cloud && target.ConnectionIP.Is6() {
+			if d.connect != nil {
+				return nil, fmt.Errorf("connector does not support managed source binding")
+			}
+			return d.guard.uplink.dial(ctx, network, target.address())
+		}
+		if d.connect != nil {
+			return d.connect(ctx, target)
+		}
+		return d.dial(ctx, network, target.address())
+	})
 }
 
 // DialHost resolves hostname on the host, drops addresses the box must not
-// reach, and dials the survivors in order until one connects. IPv4 only: the
-// guest network is IPv4-only (gvisor-tap-vsock virtualnetwork.go), and the
-// gateway process must not open a different address family on its behalf.
+// reach, and dials the survivors in order until one connects.
 func (d *egressDialer) DialHost(ctx context.Context, target egressTarget) (net.Conn, error) {
 	// One bound for the whole operation: the host lookup plus every candidate
 	// dial. It lives here rather than at the call site because the MITM path
@@ -278,7 +326,8 @@ func (d *egressDialer) DialHost(ctx context.Context, target egressTarget) (net.C
 		}
 		attemptCtx, cancelAttempt := context.WithDeadline(ctx,
 			candidateDeadline(time.Now(), deadline, len(ips)-i))
-		target.ConnectionIP = netip.AddrFrom4([4]byte(ip.To4()))
+		target.ConnectionIP, _ = netip.AddrFromSlice(ip)
+		target.ConnectionIP = target.ConnectionIP.Unmap()
 		conn, err := d.dialTarget(attemptCtx, "tcp4", target)
 		cancelAttempt()
 		if err == nil {
@@ -317,16 +366,24 @@ func candidateDeadline(now, deadline time.Time, remaining int) time.Time {
 }
 
 func (d *egressDialer) candidates(ctx context.Context, hostname string, port uint16) ([]net.IP, error) {
-	resolved, err := d.resolve(ctx, hostname)
+	resolved, err := d.lookup(ctx, hostname)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", hostname, err)
 	}
 	var ips []net.IP
 	for _, ip := range resolved {
-		ip4 := ip.To4()
-		if ip4 == nil {
+		address, ok := netip.AddrFromSlice(ip)
+		address = address.Unmap()
+		if !ok || d.guard.denies(address) || (address.Is6() && !d.nativeEligible(address)) {
 			continue
 		}
+		if address.Is6() {
+			if !d.filter.deniesAddress(ip, port) {
+				ips = append(ips, ip)
+			}
+			continue
+		}
+		ip4 := ip.To4()
 		if reason, refused := d.refuses(ip4, port); refused {
 			logrus.WithFields(logrus.Fields{
 				"hostname": hostname,
@@ -338,7 +395,7 @@ func (d *egressDialer) candidates(ctx context.Context, hostname string, port uin
 		ips = append(ips, ip4)
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("resolve %s: no dialable IPv4 address", hostname)
+		return nil, fmt.Errorf("resolve %s: no dialable address", hostname)
 	}
 	return ips, nil
 }

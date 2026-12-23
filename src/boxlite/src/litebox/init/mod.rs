@@ -1039,6 +1039,10 @@ mod required_start_safety_tests {
             std::fs::write(config.box_home.join("keep"), "original").unwrap();
             let mut state = BoxState::new();
             state.status = status;
+            if status == BoxStatus::Running {
+                let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+                state.pid = Some(crate::runtime::rt_impl::record_exited_shim(&layout));
+            }
             state.set_lock_id(runtime.lock_manager.allocate().unwrap());
             runtime.box_manager.add_box(&config, &state).unwrap();
             let mut handle = runtime.get(id.as_str()).await.unwrap().unwrap();
