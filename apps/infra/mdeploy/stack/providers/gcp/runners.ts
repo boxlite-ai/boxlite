@@ -481,8 +481,9 @@ udevadm trigger --name-match=kvm || true`,
         // the host ships telemetry to that instead of to the collector.
         $resolve(Object.values(request.environment)),
         token,
+        placement.cloudScope,
         request.registryProxyHost ?? '',
-      ]).apply(([apiUrl, otlpUrl, references, resolved, hostToken, proxyHost]) => {
+      ]).apply(([apiUrl, otlpUrl, references, resolved, hostToken, cloudScope, proxyHost]) => {
         const secrets = Object.keys(request.secrets).map((name, index) => ({
           name,
           ...splitSecretRef((references as string[])[index] as string),
@@ -521,7 +522,7 @@ udevadm trigger --name-match=kvm || true`,
           },
           platform: {
             ...platform,
-            unitEnvironment: { ...platform.unitEnvironment, GCP_ZONE: zone },
+            unitEnvironment: { ...platform.unitEnvironment, GCP_ZONE: zone, BOXLITE_GCP_NETWORK: cloudScope as string },
             startWrapper: startWrapper(secrets, Boolean(request.deploySecretFetch)),
           },
         })
@@ -566,20 +567,10 @@ udevadm trigger --name-match=kvm || true`,
         networkInterfaces: [
           {
             subnetwork: placement.subnetwork,
-            /*
-             * No external address, and so image pulls go out through Cloud
-             * NAT rather than each host's own.
-             *
-             * The AWS side gives a runner a public address because it pulls
-             * box images constantly and a shared NAT is a shared throughput
-             * ceiling. That reasoning does not survive contact with
-             * `constraints/compute.vmExternalIpAccess`: an organization that
-             * forbids external addresses refuses the instance outright —
-             * `Constraint … violated`, at create — so the choice is Cloud NAT
-             * or no fleet. Cloud NAT it is, and if the ceiling ever bites,
-             * the fix is more NAT addresses rather than a policy exemption
-             * per host.
-             */
+            ...(placement.runnerExternalIpv6 && {
+              stackType: 'IPV4_IPV6',
+              ipv6AccessConfigs: [{ networkTier: 'PREMIUM' }],
+            }),
           },
         ],
         serviceAccount: { email: placement.serviceAccount, scopes: ['cloud-platform'] },
@@ -728,10 +719,12 @@ udevadm trigger --name-match=kvm || true`,
         request.environment.BOXLITE_RUNNER_ENV ?? '',
         fetchUrl ?? null,
         enrolledIds ?? null,
-      ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl, secretFetchInstanceIds]) =>
+        placement.cloudScope,
+      ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl, secretFetchInstanceIds, cloudScope]) =>
         renderUnitEnvironmentPolicyScripts({
           apiUrl: apiUrl as string,
           otlpUrl: otlpUrl as string,
+          cloudScope: cloudScope as string,
           volumeBackend: VOLUME_BACKEND,
           registryProxyHost: (proxyHost as string) || null,
           runnerEnv: runnerEnv as string,

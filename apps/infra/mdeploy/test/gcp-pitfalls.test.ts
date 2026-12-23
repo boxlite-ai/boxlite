@@ -2057,7 +2057,7 @@ test('every host the policy names is a host the fleet created', () => {
    * deploy restarting its unit to the same missing line.
    */
   assert.match(runners, /GCP_PROJECT_ID: project,/)
-  assert.match(runners, /unitEnvironment: \{ \.\.\.platform.unitEnvironment, GCP_ZONE: zone \}/)
+  assert.match(runners, /unitEnvironment: \{ \.\.\.platform.unitEnvironment, GCP_ZONE: zone, BOXLITE_GCP_NETWORK: cloudScope as string \}/)
   assert.match(
     runners,
     /RUNNER_DATA_DISK_NAME: runnerDataDiskNameFor\(\{ app: \$app\.name, stage: \$app\.stage, host: slot\.nameTag \}\)/,
