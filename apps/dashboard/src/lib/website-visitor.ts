@@ -62,6 +62,14 @@ export function takeWebsiteVisitor(): string | undefined {
   }
 }
 
+export function clearWebsiteHubspotVisitor() {
+  try {
+    window.sessionStorage.removeItem(hubspotKey)
+  } catch {
+    // Browsers can disable tab storage.
+  }
+}
+
 /**
  * Returns the website's HubSpot visitor token once the organization allows signup attribution,
  * like `takeSignupSource`: a pending decision binds it to the first account that signs in, and a
@@ -80,7 +88,7 @@ export function takeWebsiteHubspotVisitor(subject: string, allowed: boolean | nu
       allowed === false ||
       (entry.subject && entry.subject !== subject)
     ) {
-      window.sessionStorage.removeItem(hubspotKey)
+      clearWebsiteHubspotVisitor()
       return
     }
     if (!allowed) {
@@ -90,10 +98,6 @@ export function takeWebsiteHubspotVisitor(subject: string, allowed: boolean | nu
     window.sessionStorage.removeItem(hubspotKey)
     return entry.token
   } catch {
-    try {
-      window.sessionStorage.removeItem(hubspotKey)
-    } catch {
-      // Browsers can disable tab storage.
-    }
+    clearWebsiteHubspotVisitor()
   }
 }

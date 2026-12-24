@@ -1,8 +1,7 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { Injectable, Logger } from '@nestjs/common'
-import { DataSource } from 'typeorm'
 import { TypedConfigService } from '../../config/typed-config.service'
-import { signupSourceLifetimeMs } from '../../../../shared/signup-attribution'
+import { AnalyticsConsentService } from './analytics-consent.service'
 
 /** HubSpot's anonymous visitor token, the `hubspotutk` cookie value. */
 export const hubspotVisitorToken = /^[0-9a-f]{32}$/
@@ -29,7 +28,7 @@ export class HubSpotSignupService {
   private readonly pageUri?: string
 
   constructor(
-    private readonly db: DataSource,
+    private readonly consent: AnalyticsConsentService,
     config: TypedConfigService,
   ) {
     const { portalId, signupFormId, region, accessToken } = config.get('hubspot') ?? {}
@@ -41,34 +40,27 @@ export class HubSpotSignupService {
     }
   }
 
-  get enabled(): boolean {
-    return !!this.url
-  }
-
-  /** Never throws: a HubSpot failure must not affect the Console. */
-  async link(userId: string, hutk: string): Promise<void> {
+  /** Never throws: a failure here must not affect the Console. A failed send is not retried. */
+  async link(userId: string, organizationId: string, hutk: string): Promise<void> {
     if (!this.url || !this.accessToken) return this.log({ outcome: 'skipped', reason: 'not_configured' })
     if (!hubspotVisitorToken.test(hutk)) return this.log({ outcome: 'skipped', reason: 'invalid_token' })
-    const [user]: { email: string | null; emailVerified: boolean; createdAt: Date }[] = await this.db.query(
-      'SELECT email, "emailVerified", "createdAt" FROM "user" WHERE id = $1',
-      [userId],
-    )
-    if (!user?.email || !user.emailVerified) return this.log({ outcome: 'skipped', reason: 'email_unverified' })
-    const age = Date.now() - new Date(user.createdAt).getTime()
-    if (!(age >= 0 && age < signupSourceLifetimeMs)) return this.log({ outcome: 'skipped', reason: 'not_new' })
+    let failure = 'claim_failed'
     try {
+      const email = await this.consent.claimHubSpotSignup(userId, organizationId)
+      if (!email) return this.log({ outcome: 'skipped', reason: 'claim_not_accepted' })
+      failure = 'unreachable'
       const response = await fetch(this.url, {
         method: 'POST',
         headers: { authorization: `Bearer ${this.accessToken}`, 'content-type': 'application/json' },
         body: JSON.stringify({
-          fields: [{ objectTypeId: '0-1', name: 'email', value: user.email }],
+          fields: [{ objectTypeId: '0-1', name: 'email', value: email }],
           context: { hutk, ...(this.pageUri && { pageUri: this.pageUri, pageName: 'BoxLite Console' }) },
         }),
         signal: AbortSignal.timeout(timeoutMs),
       })
       this.log({ outcome: response.ok ? 'delivered' : 'rejected', http_status: response.status })
     } catch {
-      this.log({ outcome: 'skipped', reason: 'unreachable' })
+      this.log({ outcome: 'skipped', reason: failure })
     }
   }
 

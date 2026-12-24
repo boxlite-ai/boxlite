@@ -88,6 +88,19 @@ for (const home of ['aws', 'gcp'] as const) {
     }
   })
 
+  test(`${home}: the HubSpot token reaches the API only as a secret reference, and is optional`, () => {
+    const HUBSPOT_ACCESS_TOKEN = JSON.stringify({ address: references[home] })
+    const held = assemble(home, { ...fixture(home), HUBSPOT_PORTAL_ID: '1', HUBSPOT_ACCESS_TOKEN })
+    assert.equal(held.secrets.HUBSPOT_ACCESS_TOKEN, references[home])
+    assert.equal(held.environment.HUBSPOT_ACCESS_TOKEN, undefined)
+    assert.equal(held.environment.HUBSPOT_PORTAL_ID, '1')
+    assert.equal(assemble(home, fixture(home)).secrets.HUBSPOT_ACCESS_TOKEN, undefined)
+    assert.throws(
+      () => assemble(home, { ...fixture(home), HUBSPOT_ACCESS_TOKEN: 'plaintext-credential' }),
+      (error: Error) => /HUBSPOT_ACCESS_TOKEN/.test(error.message) && !error.message.includes('plaintext-credential'),
+    )
+  })
+
   test(`${home}: Turnstile secret must be a reference for the selected cloud`, () => {
     for (const value of ['plaintext-credential', JSON.stringify({ address: references[home === 'aws' ? 'gcp' : 'aws'] })]) {
       assert.throws(

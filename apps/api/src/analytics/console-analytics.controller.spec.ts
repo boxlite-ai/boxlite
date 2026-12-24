@@ -27,7 +27,7 @@ describe('Console analytics HTTP boundary', () => {
   const org = 'a98b01ab-0a84-4b06-955a-2cfacf733f09'
   const capture = jest.fn()
   const analytics = { capture, enabled: true }
-  const hubspot = { enabled: true, link: jest.fn(async () => {}) }
+  const hubspot = { link: jest.fn(async () => {}) }
   const logs: string[] = []
   const exporter = new InMemoryLogRecordExporter()
   const provider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor(exporter)] })
@@ -361,19 +361,15 @@ describe('Console analytics HTTP boundary', () => {
     expect(capture).not.toHaveBeenCalled()
   })
 
-  it('links a HubSpot visitor only for a valid token under the signup attribution choice', async () => {
+  it('hands a HubSpot visitor to the signup link only for a signed-in member and a valid token', async () => {
     const path = `/analytics/organizations/${org}/hubspot-signup`
     const hutk = '0123456789abcdef0123456789abcdef'
     expect((await request(path, 'POST', undefined, { hutk })).status).toBe(401)
     for (const bad of [{}, { hutk: 'ABC' }, { hutk: hutk + '0' }]) {
       expect((await request(path, 'POST', bearer, bad)).status).toBe(400)
     }
-    consent.consolePreference.mockResolvedValueOnce({ allowed: true, enabledFrom: null, signupEnabled: false } as never)
-    expect((await request(path, 'POST', bearer, { hutk })).status).toBe(204)
     expect(hubspot.link).not.toHaveBeenCalled()
-    consent.consolePreference.mockResolvedValueOnce({ allowed: true, enabledFrom: null, signupEnabled: true } as never)
     expect((await request(path, 'POST', bearer, { hutk })).status).toBe(204)
-    expect(hubspot.link).toHaveBeenCalledWith('member', hutk)
-    expect(consent.consolePreference).toHaveBeenLastCalledWith('member', org)
+    expect(hubspot.link).toHaveBeenCalledWith('member', org, hutk)
   })
 })

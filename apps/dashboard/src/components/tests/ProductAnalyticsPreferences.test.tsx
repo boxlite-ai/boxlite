@@ -633,3 +633,15 @@ it.each([
   expect(hubspotLinks()).toEqual([])
   expect(takeWebsiteHubspotVisitor('person', true)).toBeUndefined()
 })
+
+it.each(['Usage analytics', attribution])('drops the held HubSpot visitor when %s is saved off', async (setting) => {
+  handedOver()
+  // Without a scoped decision the visitor stays pending, and no later read can settle it.
+  http.get.mockResolvedValueOnce({ data: { allowed: null, recording: true, reports: true, signup: true, usage: true } })
+  await mount()
+  http.get.mockRejectedValue(new Error('offline'))
+  await click(setting, 'switch')
+  expect(http.put).toHaveBeenCalledTimes(1)
+  expect(hubspotLinks()).toEqual([])
+  expect(takeWebsiteHubspotVisitor('person', true)).toBeUndefined()
+})

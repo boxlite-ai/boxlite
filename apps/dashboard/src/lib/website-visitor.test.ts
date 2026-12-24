@@ -2,6 +2,7 @@
 // @vitest-environment-options {"url": "https://app.boxlite.ai/"}
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { markJustLoggedOut } from './auth-session'
 import { captureSignupEntry, clearSignupSource, takeSignupSource } from './signup-attribution'
 import { captureWebsiteVisitor, takeWebsiteHubspotVisitor, takeWebsiteVisitor } from './website-visitor'
 
@@ -18,6 +19,14 @@ describe('website visitor hand-off', () => {
     clearSignupSource()
     vi.useRealTimers()
     window.history.replaceState(null, '', '/')
+  })
+
+  it('forgets a held HubSpot visitor when the account signs out', () => {
+    window.history.replaceState(null, '', `/#bl_hs=${hutk}`)
+    captureWebsiteVisitor()
+    takeWebsiteHubspotVisitor('person', undefined)
+    markJustLoggedOut()
+    expect(takeWebsiteHubspotVisitor('person', true)).toBeUndefined()
   })
 
   it('keeps the website ID for the tab once and strips it before auth reads the URL', () => {

@@ -2091,11 +2091,17 @@ A refusal, account switch or expiry discards the pending source. Earlier page vi
 
 #### HubSpot visit linking
 
-With marketing consent, boxlite.ai adds its HubSpot visitor token to Console links as `#bl_hs=<32 hex>`. The Console keeps it like a signup source. It binds to the first account, holds while the decision loads, and drops on refusal, another account or after 24 hours.
+With marketing consent, boxlite.ai adds its HubSpot visitor token to Console links as `#bl_hs=<32 hex>`. The Console keeps it like a signup source: it binds to the first account and holds while the decision loads. It drops on refusal, sign-out, another account or after 24 hours.
 
-Once `signupEnabled` is true, the Console posts the token once to `POST /analytics/organizations/:organizationId/hubspot-signup`. The API re-checks `signupEnabled` for that member and organization. It sends only when the user record has a verified email and the account is under 24 hours old.
+Once `signupEnabled` is true, the Console posts the token once to `POST /analytics/organizations/:organizationId/hubspot-signup`. The API then claims the send in one database statement. The claim succeeds only when all of these hold:
 
-The API then submits the record email and token to the HubSpot Forms API secure endpoint. HubSpot attaches that browser's earlier boxlite.ai visits to the contact. The browser never supplies the email.
+- Usage and signup choices are on for the member and the organization creator.
+- The user record has a verified email, and the account is under 24 hours old.
+- `product_analytics_consent.hubspot_claimed` is still false for the account. The claim sets it to true.
+
+So an account's email goes to HubSpot at most once, across tabs, organizations and API instances. A refusal saved before the claim starts prevents the send, and a later one can lose the race. A failed send is not retried.
+
+With a claim, the API submits the record email and token to the HubSpot Forms API secure endpoint. HubSpot attaches that browser's earlier boxlite.ai visits to the contact. The browser never supplies the email.
 
 ```mermaid
 sequenceDiagram
@@ -2111,9 +2117,8 @@ sequenceDiagram
     A-->>C: signupEnabled
     alt signupEnabled is true
         C->>A: POST hubspot-signup with token (once)
-        A->>A: Re-check signupEnabled for the member and organization
-        A->>D: Read email, verification and account age
-        opt HubSpot configured, still allowed, email verified, account under 24 hours old
+        A->>D: Claim the send if still allowed, verified, new and unclaimed
+        opt HubSpot configured and claim accepted
             A->>H: Submit record email and token (3-second timeout)
         end
         A-->>C: 204
@@ -2124,14 +2129,14 @@ sequenceDiagram
 
 | Setting | Meaning |
 | --- | --- |
-| `HUBSPOT_ACCESS_TOKEN` | Secret. A private app token with the `forms` scope |
+| `HUBSPOT_ACCESS_TOKEN` | Secret. A HubSpot service key or private app token with the `forms` scope. mdeploy accepts only a [secret reference](../infra/docs/configuration.md#hubspot-signup-linking) |
 | `HUBSPOT_PORTAL_ID` | Numeric portal ID |
 | `HUBSPOT_SIGNUP_FORM_ID` | GUID of a HubSpot form with an email field |
 | `HUBSPOT_REGION` | Portal region such as `na2`; empty or `na1` uses `api.hsforms.com`, others `api-<region>.hsforms.com` |
 
 Without the token, portal and form, the route answers 204 and sends nothing. A HubSpot error or a 3-second timeout never affects the Console.
 
-Filter info logs by `event.name = hubspot.signup`. Outcomes are `delivered` or `rejected` with `http_status`, or `skipped` with a `reason`. Logs never contain the email, token or access token.
+Filter info logs by `event.name = hubspot.signup`. Outcomes are `delivered` or `rejected` with `http_status`, or `skipped` with a `reason`: `not_configured`, `invalid_token`, `claim_not_accepted`, `claim_failed` or `unreachable`. Logs never contain the email, token or access token.
 
 Roll out in this order: the Console and API first, then the HubSpot settings, then boxlite.ai starts adding `bl_hs`. An older Console ignores a fragment that doesn't start with `#bl_ph=`. It would leave `bl_hs` in the URL and hide `bl_referrer` from signup attribution.
 

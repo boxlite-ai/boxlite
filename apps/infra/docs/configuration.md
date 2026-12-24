@@ -223,6 +223,19 @@ The Console sets `page_location` to the route template plus `utm_*` parameters, 
 npm run mstage env set -- GOOGLE_TAG_MANAGER_ID=GTM-XXXXXXX --stage dev
 ```
 
+## HubSpot signup linking
+
+`HUBSPOT_PORTAL_ID`, `HUBSPOT_SIGNUP_FORM_ID` and `HUBSPOT_REGION` are optional API settings. `HUBSPOT_ACCESS_TOKEN` is a [secret reference](../mstage/README.md#secret-references), and mdeploy rejects plain text. Without the token, portal and form, the API sends nothing; see [HubSpot visit linking](../../api/README.md#hubspot-visit-linking).
+
+Store the token in the stage's secret store, then write its pinned address:
+
+```bash
+npm run mstage env set -- HUBSPOT_PORTAL_ID=12345678 HUBSPOT_REGION=na2 --stage dev
+npm run mstage env set -- 'HUBSPOT_ACCESS_TOKEN={"address":"projects/PROJECT/secrets/NAME/versions/1"}' --json --stage dev
+```
+
+Set the reference only after deploying a release that lists the key in `env.selectGroup.secret`. An earlier release would pass the address to HubSpot as the token.
+
 ## Invitation link lifetime
 
 Set `ORGANIZATION_INVITATION_TTL_SECONDS` in the stage store to change the default
