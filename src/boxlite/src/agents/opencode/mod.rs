@@ -66,10 +66,6 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// History page size, and how many pages `turn` reads before giving up.
 const HISTORY_PAGE: usize = 50;
 const HISTORY_MAX_PAGES: usize = 20;
-/// Deepest subagent nesting searched for a pending request's owner. OpenCode's
-/// `experimental.subagent_depth` has no maximum, so this bound only ends a
-/// chain or cycle the server in the Box makes up; lookups are cached per read.
-const MAX_SUBAGENT_DEPTH: usize = MAX_FOLLOWED_SUBAGENTS;
 /// Subagent sessions one event stream follows, and one read of pending
 /// requests looks up. The server in the Box chooses their IDs, so both sets
 /// stay bounded.
@@ -733,18 +729,20 @@ struct TurnWindow<'a> {
     continued: &'a [String],
 }
 
-/// What deciding a child session's owner needs from its native record.
-#[derive(Clone, Default)]
-struct SubagentInfo {
-    parent: Option<String>,
+/// The agent's own child session that a subagent session descends from.
+#[derive(Clone)]
+struct AgentChild {
+    id: String,
     created: Option<f64>,
 }
 
 /// Resolves which child session of the agent a subagent request came from,
-/// and whether a turn claims that child.
+/// and whether a turn claims that child. One read looks up and walks each
+/// session once, and keeps only IDs that passed `is_session_id`.
 #[derive(Default)]
 struct SubagentOwners {
-    sessions: HashMap<String, SubagentInfo>,
+    /// Session to the agent's child above it; `None` when the agent owns neither.
+    children: HashMap<String, Option<AgentChild>>,
 }
 
 impl SubagentOwners {
@@ -769,49 +767,62 @@ impl SubagentOwners {
         session_id: &str,
         window: TurnWindow<'_>,
     ) -> BoxliteResult<bool> {
-        let mut current = session_id.to_owned();
-        for _ in 0..MAX_SUBAGENT_DEPTH {
-            let info = self.info(agent, &current).await?;
-            let Some(parent) = info.parent else {
-                return Ok(false);
-            };
-            if parent == agent.id {
-                if window.continued.contains(&current) {
-                    return Ok(true);
-                }
-                let created = info.created.unwrap_or(f64::MIN);
-                return Ok(created >= window.started
-                    && window.next_input.is_none_or(|next| created < next));
-            }
-            current = parent;
+        let Some(child) = self.child_above(agent, session_id).await? else {
+            return Ok(false);
+        };
+        if window.continued.contains(&child.id) {
+            return Ok(true);
         }
-        Ok(false)
+        let created = child.created.unwrap_or(f64::MIN);
+        Ok(created >= window.started && window.next_input.is_none_or(|next| created < next))
     }
 
-    async fn info(&mut self, agent: &Session, session_id: &str) -> BoxliteResult<SubagentInfo> {
-        // These IDs come from server JSON and end up in a request path.
-        if !is_session_id(session_id) {
-            return Ok(SubagentInfo::default());
-        }
-        if let Some(info) = self.sessions.get(session_id) {
-            return Ok(info.clone());
-        }
-        if self.sessions.len() >= MAX_FOLLOWED_SUBAGENTS {
-            return Err(BoxliteError::ResourceExhausted(format!(
-                "OpenCode named more than {MAX_FOLLOWED_SUBAGENTS} subagent sessions in pending requests"
-            )));
-        }
-        let native = agent
-            .server
-            .client
-            .get(&format!("/api/session/{session_id}"))
-            .await?;
-        let info = SubagentInfo {
-            parent: native["data"]["parentID"].as_str().map(str::to_owned),
-            created: native["data"]["time"]["created"].as_f64(),
+    /// Walks parents from `session_id` up to the agent's own child. OpenCode's
+    /// `experimental.subagent_depth` has no maximum, so the lookup budget is
+    /// what ends a chain the server in the Box makes up.
+    async fn child_above(
+        &mut self,
+        agent: &Session,
+        session_id: &str,
+    ) -> BoxliteResult<Option<AgentChild>> {
+        let mut walked = Vec::new();
+        let mut current = session_id.to_owned();
+        let child = loop {
+            // These IDs come from server JSON and end up in a request path.
+            if !is_session_id(&current) {
+                break None;
+            }
+            if let Some(known) = self.children.get(&current) {
+                break known.clone();
+            }
+            if self.children.len() >= MAX_FOLLOWED_SUBAGENTS {
+                return Err(BoxliteError::ResourceExhausted(format!(
+                    "OpenCode pending requests led to more than {MAX_FOLLOWED_SUBAGENTS} subagent sessions"
+                )));
+            }
+            // Entered before the lookup, so a parent cycle ends at this entry.
+            self.children.insert(current.clone(), None);
+            walked.push(current.clone());
+            let native = agent
+                .server
+                .client
+                .get(&format!("/api/session/{current}"))
+                .await?;
+            let Some(parent) = native["data"]["parentID"].as_str() else {
+                break None;
+            };
+            if parent == agent.id {
+                break Some(AgentChild {
+                    id: current,
+                    created: native["data"]["time"]["created"].as_f64(),
+                });
+            }
+            current = parent.to_owned();
         };
-        self.sessions.insert(session_id.to_owned(), info.clone());
-        Ok(info)
+        for session in walked {
+            self.children.insert(session, child.clone());
+        }
+        Ok(child)
     }
 }
 

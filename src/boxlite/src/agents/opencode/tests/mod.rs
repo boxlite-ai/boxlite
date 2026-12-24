@@ -1567,6 +1567,37 @@ async fn pending_requests_cannot_name_unbounded_subagent_sessions() {
 }
 
 #[tokio::test]
+async fn a_subagent_parent_cycle_is_looked_up_once_and_blocks_no_input() {
+    // The server in the Box writes these parents; `ses_b` also carries one no ID can be.
+    let page = history(vec![
+        assistant("msg_2", "tick", None),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let from = |id: &str, session: &str| {
+        json!({ "id": id, "sessionID": session, "action": "read", "resources": [],
+                "source": { "messageID": "msg_x" } })
+    };
+    let permissions =
+        json!({ "data": [from("per_1", "ses_a"), from("per_2", "ses_b"), from("per_3", "ses_c")] });
+    let (session, requests) = scripted_session(vec![
+        empty(),
+        page,
+        ok(permissions),
+        empty(),
+        ok(json!({ "data": { "id": "ses_a", "parentID": "ses_b" } })),
+        ok(json!({ "data": { "id": "ses_b", "parentID": "ses_a" } })),
+        ok(json!({ "data": { "id": "ses_c", "parentID": "x".repeat(MAX_NATIVE_ID_BYTES + 1) } })),
+    ]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.status, AgentStatus::Busy);
+    assert!(state.requests.is_empty(), "{:?}", state.requests);
+    assert_eq!(request_lines(&requests).len(), 7);
+}
+
+#[tokio::test]
 async fn an_input_delivered_between_the_two_reads_is_not_also_queued() {
     let inbox = ok(json!({ "data": [{ "id": "msg_1", "type": "user", "delivery": "queue" }] }));
     let page = history(vec![
