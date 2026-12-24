@@ -440,6 +440,8 @@ The [proposed Privacy Policy changes](console-privacy-notice.md) cover the four 
 
 boxlite.ai links into the Console with `#bl_ph=<anonymous ID>` once a visitor accepts statistics. Before sign-in, the Console keeps a valid ID for the tab and strips it from the URL, leaving any `bl_referrer` for signup attribution. It keeps the ID only when the referrer is the Console's parent domain, so links from email, other sites or tenant previews can't plant one.
 
+With marketing consent, the same fragment can carry `bl_hs=<HubSpot visitor token>`, with or without `bl_ph`. The Console applies the same referrer check and strips it. It sends the token once under signup attribution, so HubSpot can link earlier boxlite.ai visits; see [HubSpot visit linking](../api/README.md#hubspot-visit-linking).
+
 The Console's posthog-js uses the website's project key and `localStorage` persistence. It sets no cookie, because tenant previews on other boxlite.ai subdomains could read a shared one. It stays opted out until the account's choice loads.
 
 | Choice | Console behavior |

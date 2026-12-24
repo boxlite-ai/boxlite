@@ -2089,6 +2089,52 @@ Query visibility depends on subsequent ingestion.
 
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
 
+#### HubSpot visit linking
+
+With marketing consent, boxlite.ai adds its HubSpot visitor token to Console links as `#bl_hs=<32 hex>`. The Console keeps it like a signup source. It binds to the first account, holds while the decision loads, and drops on refusal, another account or after 24 hours.
+
+Once `signupEnabled` is true, the Console posts the token once to `POST /analytics/organizations/:organizationId/hubspot-signup`. The API re-checks `signupEnabled` for that member and organization. It sends only when the user record has a verified email and the account is under 24 hours old.
+
+The API then submits the record email and token to the HubSpot Forms API secure endpoint. HubSpot attaches that browser's earlier boxlite.ai visits to the contact. The browser never supplies the email.
+
+```mermaid
+sequenceDiagram
+    participant W as boxlite.ai
+    participant C as Console (browser tab)
+    participant A as API
+    participant D as PostgreSQL
+    participant H as HubSpot Forms API
+    W->>C: Link with #bl_hs=token
+    C->>C: Check referrer, keep token, strip it from the URL
+    C->>C: Sign-in binds token to the account
+    C->>A: GET the organization's consent
+    A-->>C: signupEnabled
+    alt signupEnabled is true
+        C->>A: POST hubspot-signup with token (once)
+        A->>A: Re-check signupEnabled for the member and organization
+        A->>D: Read email, verification and account age
+        opt HubSpot configured, still allowed, email verified, account under 24 hours old
+            A->>H: Submit record email and token (3-second timeout)
+        end
+        A-->>C: 204
+    else Refused
+        C->>C: Drop token
+    end
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `HUBSPOT_ACCESS_TOKEN` | Secret. A private app token with the `forms` scope |
+| `HUBSPOT_PORTAL_ID` | Numeric portal ID |
+| `HUBSPOT_SIGNUP_FORM_ID` | GUID of a HubSpot form with an email field |
+| `HUBSPOT_REGION` | Portal region such as `na2`; empty or `na1` uses `api.hsforms.com`, others `api-<region>.hsforms.com` |
+
+Without the token, portal and form, the route answers 204 and sends nothing. A HubSpot error or a 3-second timeout never affects the Console.
+
+Filter info logs by `event.name = hubspot.signup`. Outcomes are `delivered` or `rejected` with `http_status`, or `skipped` with a `reason`. Logs never contain the email, token or access token.
+
+Roll out in this order: the Console and API first, then the HubSpot settings, then boxlite.ai starts adding `bl_hs`. An older Console ignores a fragment that doesn't start with `#bl_ph=`. It would leave `bl_hs` in the URL and hide `bl_referrer` from signup attribution.
+
 ### Who asked: the operation context
 
 A service that records an event takes a required `ctx: Context` (`src/common/context/`) from its

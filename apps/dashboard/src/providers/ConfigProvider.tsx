@@ -5,6 +5,7 @@
  */
 
 import { takeSignupSource } from '@/lib/signup-attribution'
+import { takeWebsiteHubspotVisitor } from '@/lib/website-visitor'
 import { completeSignIn, finishLogout, isLogoutReturn, leaveSignIn, safeReturnTo } from '@/lib/auth-session'
 import { isSignInEntry, isSignInHistoryReturn } from '@/lib/sign-in-history'
 import { apiUrl, configQuery } from '@/hooks/queries/configQuery'
@@ -78,7 +79,10 @@ function ConfiguredAuth({ config, children }: Props & { config: BoxliteConfigura
       userStore: new WebStorageStateStore({ store: window.sessionStorage }),
       onSigninCallback: (user) => {
         if (!user) return
-        if (user.profile?.sub) takeSignupSource(user.profile.sub, undefined)
+        if (user.profile?.sub) {
+          takeSignupSource(user.profile.sub, undefined)
+          takeWebsiteHubspotVisitor(user.profile.sub, undefined)
+        }
         const state = user.state as { returnTo?: string } | undefined
         const targetUrl = safeReturnTo(state?.returnTo)
         completeSignIn()

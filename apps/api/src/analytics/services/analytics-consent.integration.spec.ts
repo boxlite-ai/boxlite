@@ -688,7 +688,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
         consent,
         noAccountFacts,
       )
-      const console = new ConsoleAnalyticsController(consent, analytics)
+      const console = new ConsoleAnalyticsController(consent, analytics, { enabled: false } as never)
       try {
         const occurredAt = new Date().toISOString()
         await console.record({ userId: 'member' } as Parameters<typeof console.record>[0], org, {

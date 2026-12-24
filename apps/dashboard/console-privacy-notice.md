@@ -14,15 +14,16 @@ Replace the product analytics and combined recording and error rows with these f
 | Usage analytics | Console pages and features you use, API operations with their result, duration and type of client, browser and device type, and visits to boxlite.ai linked to your account | Our servers, PostHog and Google Analytics |
 | Session recordings | A masked replay of Console navigation, clicks and scrolling, including selected Box settings | PostHog |
 | Error reports | Browser error type, the affected Console page and identifiers for your account and session | PostHog |
-| Signup attribution | The referring site, referral code or campaign that brought you to BoxLite and when you arrived | Your browser and the Console |
+| Signup attribution | The referring site, referral code or campaign that brought you to BoxLite and when you arrived. If you came from boxlite.ai with marketing cookies on, its HubSpot visitor ID and your account email | Your browser, the Console and HubSpot |
 
 ## Section 4. Who we share it with
 
-Replace the PostHog row.
+Replace the PostHog row and the HubSpot row.
 
 | Provider | Purpose | Location |
 | --- | --- | --- |
 | PostHog | Website statistics. Console usage analytics with account details, masked session recordings, browser error reports and signup attribution are on by default. Section 9 explains your choices. | USA |
+| HubSpot | Customer records. With signup attribution on, a new account's email and boxlite.ai HubSpot visitor ID, so earlier website visits join the contact. | USA |
 
 ## Section 9. Cookies
 
@@ -59,7 +60,9 @@ Without a saved opt-out, recording can start again. You can turn it off in Priva
 We can send PostHog one signup report with the source, campaign details and identifiers for your new account and organization.
 The report omits your arrival time. The 24-hour limit does not govern how long PostHog keeps the report.
 
-Turning off signup attribution before submission prevents that report.
+You may arrive from a boxlite.ai link with marketing cookies on. Then, within 24 hours of signup, we send HubSpot your account email and the website's HubSpot visitor ID once. HubSpot links your earlier boxlite.ai visits to your contact.
+
+Turning off signup attribution before submission prevents that report and the HubSpot link.
 Usage analytics may still include campaign information and links to prior website visits.
 
 Google tags in the Console follow regional consent settings.
