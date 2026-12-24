@@ -5,8 +5,8 @@
 
 import { MigrationInterface, QueryRunner } from 'typeorm'
 
-export class AddRunnerCpuModel1798000000000 implements MigrationInterface {
-  name = 'AddRunnerCpuModel1798000000000'
+export class AddRunnerCpuModel1798100000000 implements MigrationInterface {
+  name = 'AddRunnerCpuModel1798100000000'
   transaction = true
 
   private async guard(queryRunner: QueryRunner): Promise<void> {

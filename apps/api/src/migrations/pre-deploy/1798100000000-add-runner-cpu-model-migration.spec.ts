@@ -4,12 +4,12 @@
  */
 
 import { QueryRunner } from 'typeorm'
-import { AddRunnerCpuModel1798000000000 } from './1798000000000-add-runner-cpu-model-migration'
+import { AddRunnerCpuModel1798100000000 } from './1798100000000-add-runner-cpu-model-migration'
 
-describe('AddRunnerCpuModel1798000000000', () => {
+describe('AddRunnerCpuModel1798100000000', () => {
   it('adds nullable cpu metadata columns without defaults and drops them in reverse order', async () => {
     const runner = { query: jest.fn() } as unknown as QueryRunner
-    const migration = new AddRunnerCpuModel1798000000000()
+    const migration = new AddRunnerCpuModel1798100000000()
 
     await migration.up(runner)
     expect(runner.query).toHaveBeenNthCalledWith(1, "SET LOCAL lock_timeout = '5s'")
