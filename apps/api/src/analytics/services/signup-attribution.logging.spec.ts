@@ -8,6 +8,7 @@ import type { DataSource } from 'typeorm'
 import type { TypedConfigService } from '../../config/typed-config.service'
 import { signupAttributionEvent } from '../signup-attribution-log'
 import { AnalyticsConsentService } from './analytics-consent.service'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 import { readPostHogRequest } from '../../../test/posthog-request'
 
@@ -97,8 +98,13 @@ describe('Signup attribution logging', () => {
       analytics = new AnalyticsService(
         { get: (key: keyof typeof config) => config[key] } as TypedConfigService,
         consent,
+        noAccountFacts,
       )
-      const disabled = new AnalyticsService({ get: () => undefined } as unknown as TypedConfigService, consent)
+      const disabled = new AnalyticsService(
+        { get: () => undefined } as unknown as TypedConfigService,
+        consent,
+        noAccountFacts,
+      )
       const event = {
         event: signupAttributionEvent,
         uuid: '2dfd7b11-7b07-4efb-ad36-16afd0db4cd1',

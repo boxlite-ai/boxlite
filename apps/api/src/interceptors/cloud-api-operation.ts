@@ -7,6 +7,7 @@ import { VOLUME_STORAGE_BACKENDS } from '../box/dto/create-volume.dto'
 import { CustomHeaders } from '../common/constants/header.constants'
 import { AuthContextType, isOrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { SystemRole } from '../user/enums/system-role.enum'
+import { clientFamily } from './client-family'
 
 // Keys are registered Express route templates. Never construct one from the URL.
 const operations = new Map(
@@ -104,16 +105,20 @@ export function observeCloudApiOperation(
     : label === 'sdk' || label === 'dashboard'
       ? label
       : 'unattributed'
+  const family = clientFamily(request.get('user-agent'))
   // Proxied handlers can return before the runner has supplied the HTTP result.
   const finish = () => {
     response.off('close', close)
     const status = response.statusCode
     if (status < 200 || (status >= 300 && status < 400) || status >= 600) return
     try {
-      const properties: Record<string, string> = {
+      const properties: Record<string, string | number> = {
         'api.operation': operation,
         'http.status_class': Math.floor(status / 100) + 'xx',
+        'http.status_code': status,
+        duration_ms: Math.max(0, Date.now() - startedAt),
         'client.source': source,
+        'client.family': family,
       }
       if (operation === 'volume.create') {
         const { storageBackend = 'standard' } = request.body ?? {}

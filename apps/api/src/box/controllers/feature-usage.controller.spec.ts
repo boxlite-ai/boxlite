@@ -9,6 +9,7 @@ import { getRepositoryToken } from '@nestjs/typeorm'
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from '../../analytics/services/analytics.service'
 import { AnalyticsConsentService } from '../../analytics/services/analytics-consent.service'
 import { TypedConfigService } from '../../config/typed-config.service'
@@ -121,6 +122,7 @@ describe('authenticated Cloud feature usage ingestion', () => {
             return true
           },
         } as AnalyticsConsentService,
+        noAccountFacts,
       )
       expect(await (await send(observations.slice(0, 100))).json()).toEqual({ accepted: 100 })
       expect(consentChecks).toBe(100)

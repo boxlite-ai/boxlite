@@ -419,7 +419,7 @@ Each switch shows the signed-in account's choice, which also applies to organiza
 
 | Switch | Default | What turning it off does |
 | --- | --- | --- |
-| Usage analytics | On | Stops all analytics and preserves the other three switches. |
+| Usage analytics | On | Stops all analytics, including API usage and [account facts](../api/README.md#account-facts), and preserves the other three switches. |
 | Session recordings | On | Stops only masked replay. |
 | Error reports | On | Stops only redacted browser errors. |
 | Signup attribution | On | Stops sharing the referring site or campaign. |
