@@ -67,6 +67,12 @@ fn embedded_uploader_leaves_vm_assets_packed() {
     assert_eq!(files, [".complete", name]);
     let mode = fs::metadata(cache.join(name)).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
+    if let Some(expected) = env::var_os("BOXLITE_TEST_UPLOADER") {
+        assert!(
+            fs::read(cache.join(name)).unwrap() == fs::read(expected).unwrap(),
+            "embedded uploader differs from the telemetry profile build"
+        );
+    }
 
     // Disjoint caches let subsequent VM discovery publish its full manifest.
     let status = child(

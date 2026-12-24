@@ -54,3 +54,11 @@ debug = true
 [profile.release]
 strip = "symbols"
 lto = "thin"
+
+# Keep the embedded uploader small without changing host binaries or SDKs.
+[profile.telemetry]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

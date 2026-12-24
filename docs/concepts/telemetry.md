@@ -375,8 +375,14 @@ Redirects and automatic HTTP retries are disabled. A timeout, lost
 response or non-204 status leaves the affected counts or traces pending.
 An attempted marker consumes its daily slot even on failure.
 
-Build the helper with `make build:telemetry`. Release runtimes include
-`boxlite-telemetry-upload`. A missing helper leaves pending records on disk.
+Build the debug helper with `make build:telemetry`. For releases,
+`make build:telemetry PROFILE=release` builds
+`target/telemetry/boxlite-telemetry-upload`. Runtime packages and single-file
+clients use this size-optimized helper. Its Cargo profile aborts on panic
+and applies only to the uploader build. The CLI and SDKs keep their normal
+release settings.
+
+A missing helper leaves pending records on disk.
 It never re-executes a host Python, Node.js or Go program.
 For a client invoked as `./client`, a relative image path must resolve to
 the running executable before the launcher can use its absolute directory.

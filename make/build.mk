@@ -127,4 +127,4 @@ build\:apps\:cloud-app-artifacts:
 
 PHONY_TARGETS += build\:telemetry
 build\:telemetry:
-	@cargo build -p boxlite --no-default-features --bin boxlite-telemetry-upload $(if $(filter release,$(PROFILE)),--release)
+	@cargo build -p boxlite --no-default-features --bin boxlite-telemetry-upload $(if $(filter release,$(PROFILE)),--profile telemetry)
