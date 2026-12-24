@@ -128,7 +128,7 @@ impl SpawnedChild {
 /// ownership is transferred to `SpawnedShim`.
 struct ChildGuard(Option<SpawnedChild>);
 
-/// Runtime supplies this only for a restore. It cannot outlive the caller's
+/// Runtime supplies this for a restore or a managed boot. It cannot outlive the caller's
 /// cleanup guard and is consumed immediately before the first config write.
 pub(super) type BeforeWrite<'a> = Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'a>;
 
@@ -501,7 +501,9 @@ impl<'a> ShimSpawner<'a> {
     ) -> BoxliteResult<()> {
         let Some(stdin) = stdin else {
             return if permit.is_some() {
-                Err(BoxliteError::Engine("missing restore config pipe".into()))
+                Err(BoxliteError::Engine(
+                    "missing authorized config pipe".into(),
+                ))
             } else {
                 Ok(())
             };
@@ -542,7 +544,8 @@ impl<'a> ShimSpawner<'a> {
         config_json: &str,
         detach: bool,
     ) -> BoxliteResult<SpawnedShim> {
-        self.spawn_with_permit(config_json, detach, None).await
+        self.spawn_with_permit(config_json, detach, None, false)
+            .await
     }
 
     pub(super) async fn spawn_with_permit(
@@ -550,8 +553,9 @@ impl<'a> ShimSpawner<'a> {
         config_json: &str,
         detach: bool,
         permit: Option<BeforeWrite<'_>>,
+        restoring: bool,
     ) -> BoxliteResult<SpawnedShim> {
-        let require_cgroup = permit.is_some() && self.options.advanced.security.jailer_enabled;
+        let require_cgroup = restoring && self.options.advanced.security.jailer_enabled;
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
         let prepare = async {
             jail.prepare_async(require_cgroup).await?;
@@ -806,7 +810,7 @@ mod tests {
         // Make stderr_file_path a directory so spawn_child fails before fork/exec on all platforms.
         std::fs::create_dir_all(layout.stderr_file_path()).unwrap();
         let failed = spawner
-            .spawn_with_permit("config", true, Some(permit()))
+            .spawn_with_permit("config", true, Some(permit()), true)
             .await;
         assert!(failed.is_err());
     }

@@ -816,11 +816,18 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       void this.creationQuota.trackCommitted(box.organizationId, box.id)
     }
 
-    await this.invalidateLookupCacheOnUpdate(box, previousBox)
-    this.emitUpdateEvents(box, previousBox, params.cause)
-    await this.afterBoxWrite(box, previousBox)
-
+    await this.publishCommittedUpdate(box, previousBox, params.cause)
     return box
+  }
+
+  async publishCommittedUpdate(
+    box: Box,
+    previousBox: OrganizationActivitySource & Pick<Box, 'name' | 'authToken' | 'inboundEnabled'>,
+    cause?: BoxStateCause,
+  ): Promise<void> {
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
+    this.emitUpdateEvents(box, previousBox, cause)
+    await this.afterBoxWrite(box, previousBox)
   }
 
   private async withCreationAdmission(
