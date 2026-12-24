@@ -155,9 +155,7 @@ export class ConsoleAnalyticsController {
     @Param('organizationId', ParseUUIDPipe) organizationId: string,
     @Body() input: HubSpotSignupInput,
   ) {
-    if (!this.hubspot.enabled) return
-    const { signupEnabled } = await this.consent.consolePreference(actor.userId, organizationId)
-    if (signupEnabled) await this.hubspot.link(actor.userId, input.hutk)
+    await this.hubspot.link(actor.userId, organizationId, input.hutk)
   }
 
   @Post('organizations/:organizationId/console-events')

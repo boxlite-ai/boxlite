@@ -5,6 +5,7 @@ import { recordBusinessEvent } from '../../common/utils/business-event.util'
 import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 import { ConsoleAnalyticsController } from '../console-analytics.controller'
+import { HubSpotSignupService } from './hubspot-signup.service'
 import { RoutePath } from '../../../../shared/console-routes'
 import { ConfigService } from '@nestjs/config'
 import { configuration } from '../../config/configuration'
@@ -18,6 +19,7 @@ import { ProductAnalyticsConsent1795420800000 } from '../../migrations/pre-deplo
 import { AddSignupClaim1795996800000 } from '../../migrations/pre-deploy/1795996800000-add-signup-claim-migration'
 import { AddRecordingPreference1797800000000 } from '../../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
 import { RestrictLegacyGrants1797868800000 } from '../../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
+import { AddHubSpotClaim1798100000000 } from '../../migrations/pre-deploy/1798100000000-add-hubspot-claim-migration'
 import { analyticsConsentCacheKey, AnalyticsConsentService } from './analytics-consent.service'
 import { readPostHogRequest } from '../../../test/posthog-request'
 
@@ -47,7 +49,9 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       ...options,
       extra: { max: 3, options: '-c search_path=' + schema, application_name: schema },
     }).initialize()
-    await db.query('CREATE TABLE "user" (id varchar PRIMARY KEY, "createdAt" timestamptz DEFAULT now())')
+    await db.query(
+      'CREATE TABLE "user" (id varchar PRIMARY KEY, "createdAt" timestamptz DEFAULT now(), email varchar, "emailVerified" boolean DEFAULT false)',
+    )
     await db.query('CREATE TABLE organization (id uuid PRIMARY KEY, "createdBy" varchar)')
     await db.query(
       'CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar, "isDefaultForUser" boolean DEFAULT false)',
@@ -58,6 +62,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       await new AddSignupClaim1795996800000().up(runner)
       await new AddRecordingPreference1797800000000().up(runner)
       await new RestrictLegacyGrants1797868800000().up(runner)
+      await new AddHubSpotClaim1798100000000().up(runner)
     } finally {
       await runner.release()
     }
@@ -172,6 +177,120 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     } finally {
       await db.query('DELETE FROM organization_user WHERE "userId" = $1', ['creator'])
     }
+  })
+
+  describe('HubSpot signup link', () => {
+    const hutk = '0123456789abcdef0123456789abcdef'
+    const email = 'new.member@example.test'
+    let send: jest.SpyInstance
+    let controller: ConsoleAnalyticsController
+    const link = (organizationId = org) =>
+      controller.linkHubSpotSignup({ userId: 'member' } as never, organizationId, { hutk })
+    const claimed = async () => {
+      const [row] = await db.query("SELECT hubspot_claimed FROM product_analytics_consent WHERE user_id = 'member'")
+      return row?.hubspot_claimed ?? false
+    }
+
+    beforeEach(async () => {
+      send = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(null, { status: 200 }))
+      await db.query(`UPDATE "user" SET email = $1, "emailVerified" = true, "createdAt" = now() WHERE id = 'member'`, [
+        email,
+      ])
+      const hubspot = { portalId: '1', signupFormId: randomUUID(), region: 'na2', accessToken: 'token' }
+      const config = { get: (key: string) => (key === 'hubspot' ? hubspot : undefined) } as TypedConfigService
+      controller = new ConsoleAnalyticsController(consent, {} as never, new HubSpotSignupService(consent, config))
+    })
+    afterEach(() => send.mockRestore())
+
+    it('sends the account email once across concurrent posts and organizations', async () => {
+      const other = randomUUID()
+      await db.query("INSERT INTO organization VALUES ($1,'member')", [other])
+      await db.query("INSERT INTO organization_user VALUES ($1,'member')", [other])
+      try {
+        await Promise.all([link(), link()])
+        await link(other)
+        expect(send).toHaveBeenCalledTimes(1)
+        expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject({
+          fields: [{ name: 'email', value: email }],
+          context: { hutk },
+        })
+      } finally {
+        await db.query('DELETE FROM organization_user WHERE "organizationId" = $1', [other])
+        await db.query('DELETE FROM organization WHERE id = $1', [other])
+      }
+    })
+
+    it('sends nothing when the member refuses while the claim waits for that write', async () => {
+      await consent.setPreference('member', 'signup', true)
+      const refusal = db.createQueryRunner()
+      try {
+        await refusal.startTransaction()
+        await refusal.query("UPDATE product_analytics_consent SET signup = false WHERE user_id = 'member'")
+        const linked = link()
+        const blocked = async () => {
+          const waiting = `SELECT 1 FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'`
+          while (!(await observer.query(waiting, [schema])).length) await delay(10)
+        }
+        await Promise.race([linked, blocked()])
+        await refusal.commitTransaction()
+        await linked
+      } finally {
+        if (refusal.isTransactionActive) await refusal.rollbackTransaction()
+        await refusal.release()
+      }
+      expect(send).not.toHaveBeenCalled()
+      expect(await claimed()).toBe(false)
+    })
+
+    it.each([
+      ['member', 'usage'],
+      ['member', 'signup'],
+      ['creator', 'usage'],
+      ['creator', 'signup'],
+    ] as const)('sends nothing while the %s has %s off, then allows one send', async (who, setting) => {
+      await consent.setPreference(who, setting, false)
+      await link()
+      expect(send).not.toHaveBeenCalled()
+      expect(await claimed()).toBe(false)
+      await consent.setPreference(who, setting, true)
+      await link()
+      expect(send).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      ['an unverified email', `"emailVerified" = false`],
+      ['no email', 'email = NULL'],
+      ['an empty email', `email = ''`],
+      ['an account over a day old', `"createdAt" = now() - interval '25 hours'`],
+    ])('does not claim an account with %s', async (_case, change) => {
+      await db.query(`UPDATE "user" SET ${change} WHERE id = 'member'`)
+      await link()
+      expect(send).not.toHaveBeenCalled()
+      expect(await claimed()).toBe(false)
+    })
+
+    it('does not claim for an organization the account is not in', async () => {
+      expect(await consent.claimHubSpotSignup('creator', org)).toBeUndefined()
+      expect(await consent.claimHubSpotSignup('member', randomUUID())).toBeUndefined()
+      expect(await claimed()).toBe(false)
+    })
+
+    it('leaves the PostHog signup claim and saved choices alone', async () => {
+      const own = randomUUID()
+      await db.query("INSERT INTO organization VALUES ($1,'member')", [own])
+      await db.query("INSERT INTO organization_user VALUES ($1,'member',true)", [own])
+      try {
+        const before = await consent.preference('member')
+        expect(await consent.claimHubSpotSignup('member', own)).toBe(email)
+        expect(await consent.preference('member')).toEqual(before)
+        expect(await consent.claimSignupOrganization('member', new Date(Date.now() - 60_000))).toBe(own)
+        expect(await consent.claimHubSpotSignup('member', own)).toBeUndefined()
+        expect((await consent.decide('member', true)).allowed).toBe(true)
+      } finally {
+        await db.query('DELETE FROM organization_user WHERE "organizationId" = $1', [own])
+        await db.query('DELETE FROM organization WHERE id = $1', [own])
+      }
+    })
   })
 
   it('sends events for undecided subjects and nothing once the member or creator is off', async () => {
@@ -688,7 +807,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
         consent,
         noAccountFacts,
       )
-      const console = new ConsoleAnalyticsController(consent, analytics, { enabled: false } as never)
+      const console = new ConsoleAnalyticsController(consent, analytics, {} as never)
       try {
         const occurredAt = new Date().toISOString()
         await console.record({ userId: 'member' } as Parameters<typeof console.record>[0], org, {

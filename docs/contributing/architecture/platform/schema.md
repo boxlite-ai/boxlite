@@ -46,6 +46,7 @@ Without a row, usage, recording, error reports and signup attribution default to
 | `notice_version` | The `analytics_null_notice` check requires zero for null decisions so older version-based readers cannot infer a grant. |
 | `decided_at` | Decision timestamp. Repeating an active grant preserves its start time. |
 | `signup_claimed` | A successful signup claim sets this flag. Preference changes preserve it. |
+| `hubspot_claimed` | The one [HubSpot signup link](../../../../apps/api/README.md#hubspot-visit-linking) per account sets this flag before sending. Preference changes preserve it. |
 | `restrict_legacy_grants` | Defaults to true for all existing rows. New combined choices and signup claims insert false. The first independent save permanently sets it to true. |
 
 The [recording migration](../../../../apps/api/src/migrations/pre-deploy/1797800000000-add-recording-preference-migration.ts) refuses rollback when the combined schema cannot represent a saved choice.

@@ -10,7 +10,7 @@ import { useConsoleRecording } from '@/hooks/useConsoleRecording'
 import { useConsoleIdentity } from '@/hooks/useConsoleIdentity'
 import { useTagManager } from '@/hooks/useTagManager'
 import { clearSignupSource, takeSignupSource } from '@/lib/signup-attribution'
-import { takeWebsiteHubspotVisitor } from '@/lib/website-visitor'
+import { clearWebsiteHubspotVisitor, takeWebsiteHubspotVisitor } from '@/lib/website-visitor'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import {
@@ -129,7 +129,10 @@ function AccountPreference({
       })
       const accountQueries = { queryKey: accountQueryKey }
       await queryClient.cancelQueries(accountQueries)
-      if (decision.allowed === false || decision.signup === false) clearSignupSource()
+      if (decision.allowed === false || decision.signup === false) {
+        clearSignupSource()
+        clearWebsiteHubspotVisitor()
+      }
       // A cache write counts as a fetch after mount, even in a newly selected organization.
       // Hold pending signup sources until a scoped read confirms the creator's choice.
       queryClient.setQueriesData<ConsolePreference>(accountQueries, (cached) => {
