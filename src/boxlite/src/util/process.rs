@@ -165,7 +165,14 @@ impl ProcessMonitor {
             };
             if result == 0 {
                 // SAFETY: waitid succeeded with P_PID and WEXITED.
-                return Ok(unsafe { info.si_pid() } != 0);
+                let has_report = unsafe { info.si_pid() } != 0;
+                // macOS reports a stopped child here too, though only WEXITED
+                // was asked for. A paused VM process has not exited.
+                let is_exit = matches!(
+                    info.si_code,
+                    libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+                );
+                return Ok(has_report && is_exit);
             }
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::Interrupted {
@@ -517,5 +524,32 @@ mod tests {
 
         assert_ne!(ProcessExit::Code(0), ProcessExit::Code(1));
         assert_ne!(ProcessExit::Code(0), ProcessExit::Unknown);
+    }
+
+    /// macOS `waitid` reports a stopped child even when asked for exits only.
+    #[test]
+    fn a_paused_child_has_not_exited() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let monitor = ProcessMonitor::new(child.id());
+        let signal = |signal| {
+            // SAFETY: the unreaped child still owns this PID.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+            std::thread::sleep(Duration::from_millis(200));
+        };
+
+        signal(libc::SIGSTOP);
+        let observed = monitor.poll_child_exit(libc::WNOWAIT).unwrap();
+        let reaped = monitor.try_reap_or_gone().unwrap();
+        signal(libc::SIGCONT);
+        let resumed = monitor.poll_child_exit(libc::WNOWAIT).unwrap();
+        signal(libc::SIGKILL);
+        let killed = monitor.poll_child_exit(libc::WNOWAIT).unwrap();
+        child.wait().unwrap();
+
+        assert_eq!((observed, reaped, resumed), (false, false, false));
+        assert!(killed, "a killed child has exited");
     }
 }
