@@ -5,6 +5,7 @@
  */
 
 import { AsciiButton } from '@/components/ascii'
+import CodeBlock from '@/components/CodeBlock'
 import { QuickstartAgentHandoff } from '@/components/QuickstartAgentHandoff'
 import { QuickstartRecipeHeader, type QuickstartPreview } from '@/components/first-run/QuickstartRecipeHeader'
 import { CODING_AGENT_MARKS } from '@/assets/AgentLogos'
@@ -43,12 +44,9 @@ import {
   OrganizationRolePermissionsEnum,
   type ApiKeyResponse,
 } from '@boxlite-ai/api-client'
-import { Suspense, lazy, useEffect, useMemo, useState, type ReactElement } from 'react'
+import { useEffect, useMemo, useState, type ReactElement } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { toast } from 'sonner'
-
-// Load the shared syntax highlighter only when a code example is displayed.
-const CodeBlock = lazy(() => import('@/components/CodeBlock'))
 
 interface OnboardingGuideDialogProps {
   open: boolean
@@ -371,25 +369,14 @@ type CopyTarget = 'api-key' | 'install' | 'code' | 'creation' | 'execution' | 'p
 /** Keeps short examples at their natural height and bounds scrolling for examples over 35 lines. */
 function QuickstartCode({ code, language }: { code: string; language: string }) {
   return (
-    <Suspense
-      fallback={
-        <pre
-          tabIndex={0}
-          className="quickstart-code overflow-auto whitespace-pre p-4 focus-visible:outline-offset-[-2px]"
-        >
-          {code}
-        </pre>
-      }
-    >
-      <CodeBlock
-        code={code}
-        preserveWhitespace
-        language={language}
-        showCopy={false}
-        className="w-full rounded-none border-0 bg-transparent shadow-none"
-        codeAreaClassName={`quickstart-code overflow-x-auto rounded-none px-4 pb-5 pt-4 pr-4 ${code.split('\n').length > 35 ? 'max-h-[560px] overflow-y-auto' : ''}`}
-      />
-    </Suspense>
+    <CodeBlock
+      code={code}
+      preserveWhitespace
+      language={language}
+      showCopy={false}
+      className="w-full rounded-none border-0 bg-transparent shadow-none"
+      codeAreaClassName={`quickstart-code overflow-x-auto rounded-none px-4 pb-5 pt-4 pr-4 ${code.split('\n').length > 35 ? 'max-h-[560px] overflow-y-auto' : ''}`}
+    />
   )
 }
 
@@ -964,21 +951,13 @@ function OnboardingGuideContent({
                     : 'Run this from your local machine'}
                 </div>
                 <div className={cn('relative min-h-0', preview ? 'h-[220px] flex-none sm:h-auto sm:flex-1' : 'flex-1')}>
-                  <Suspense
-                    fallback={
-                      <pre className="quickstart-code scrollbar-elevated h-full overflow-auto whitespace-pre rounded-none p-4 pr-24">
-                        {renderedExample}
-                      </pre>
-                    }
-                  >
-                    <CodeBlock
-                      code={renderedExample}
-                      language={activeExample.codeLanguage}
-                      showCopy={false}
-                      className="h-full rounded-control quickstart-code-surface"
-                      codeAreaClassName="quickstart-code h-full overflow-auto whitespace-pre pr-24"
-                    />
-                  </Suspense>
+                  <CodeBlock
+                    code={renderedExample}
+                    language={activeExample.codeLanguage}
+                    showCopy={false}
+                    className="h-full rounded-control quickstart-code-surface"
+                    codeAreaClassName="quickstart-code h-full overflow-auto whitespace-pre pr-24"
+                  />
                   <QuickstartCopyButton
                     copied={copiedTarget === 'code'}
                     onClick={() => void copyText(renderedExample, 'code')}

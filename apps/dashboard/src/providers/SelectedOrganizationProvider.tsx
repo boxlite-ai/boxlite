@@ -7,6 +7,7 @@
 import { ISelectedOrganizationContext, SelectedOrganizationContext } from '@/contexts/SelectedOrganizationContext'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { useApi } from '@/hooks/useApi'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useOrganizationBoxLimitsQuery } from '@/hooks/queries/useOrganizationBoxLimitsQuery'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { handleApiError } from '@/lib/error-handling'
@@ -73,14 +74,14 @@ export function SelectedOrganizationProvider(props: Props) {
   }, [posthog, selectedOrganizationId])
 
   const getOrganizationMembers = useCallback(
-    async (selectedOrganizationId: string | null) => {
+    async (selectedOrganizationId: string | null, isCurrent: () => boolean) => {
       if (!selectedOrganizationId) {
         return []
       }
       try {
         return (await organizationsApi.listOrganizationMembers(selectedOrganizationId)).data
       } catch (error) {
-        handleApiError(error, 'Failed to fetch organization members')
+        if (isCurrent()) handleApiError(error, 'Failed to fetch organization members')
         throw error
       }
     },
@@ -119,7 +120,7 @@ export function SelectedOrganizationProvider(props: Props) {
         )
       }
       try {
-        const members = await getOrganizationMembers(target)
+        const members = await getOrganizationMembers(target, isCurrent)
         if (isCurrent()) {
           setOrganizationMembers(members)
           setMembersLoad({ organizationId: target, status: 'ready' })
@@ -197,9 +198,20 @@ export function SelectedOrganizationProvider(props: Props) {
     [refreshOrganizations, refreshOrganizationMembers],
   )
 
+  // Background permission refreshes do not supersede a user's choice.
+  const startSwitch = useLatestRequest()
   const handleSelectOrganization = useCallback(
     async (organizationId: string): Promise<boolean> => {
-      const [organizationMembers] = await Promise.all([getOrganizationMembers(organizationId), refreshOrganizations()])
+      const isCurrent = startSwitch()
+      let organizationMembers: OrganizationUser[]
+      try {
+        const [members] = await Promise.all([getOrganizationMembers(organizationId, isCurrent), refreshOrganizations()])
+        organizationMembers = members
+      } catch (error) {
+        if (!isCurrent()) return false
+        throw error
+      }
+      if (!isCurrent()) return false
 
       // confirm switch if user is a member of the new organization
       if (organizationMembers.some((member) => member.userId === user?.profile.sub)) {
@@ -220,7 +232,7 @@ export function SelectedOrganizationProvider(props: Props) {
         return false
       }
     },
-    [getOrganizationMembers, refreshOrganizations, user],
+    [getOrganizationMembers, refreshOrganizations, startSwitch, user],
   )
 
   const contextValue: ISelectedOrganizationContext = useMemo(() => {
