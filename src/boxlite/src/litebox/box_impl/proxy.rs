@@ -1,0 +1,273 @@
+//! Runner-only control under the same operation lock as ordinary networking.
+//! A bridge reply proves installation. Only a separate matching grant may
+//! release a direct route or enable its newly installed UDP relay.
+use super::*;
+use crate::db::proxy::{Operation, Pin};
+use crate::net::{
+    NetworkBackendConfig,
+    gvproxy::{
+        GvproxyBackend,
+        managed::{
+            GateAction, ManagedProxyRoute, ManagedRecoveryGateId, ProxyUdp, RoutePolicy,
+            RouteReceipt, UdpPhase, UdpRelay,
+        },
+    },
+};
+use crate::vmm::shim_launch::Launch;
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoredDisk {
+    native_id: String,
+    restore_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Direct,
+    Boot {
+        organization: String,
+        runner: String,
+        previous: Option<String>,
+        disk: Option<RestoredDisk>,
+        gate: ManagedRecoveryGateId,
+        route: Box<ManagedProxyRoute>,
+        udp: ProxyUdp,
+    },
+    Inspect,
+    Apply {
+        owner: Operation,
+        previous: String,
+        expected: RoutePolicy,
+        policy: RoutePolicy,
+        // Omitting a route must never be interpreted as requesting direct access.
+        #[serde(deserialize_with = "Option::deserialize")]
+        route: Option<Box<ManagedProxyRoute>>,
+    },
+    Gate {
+        owner: Operation,
+        action: GateAction,
+        relay: Option<ManagedRecoveryGateId>,
+    },
+}
+
+fn conflict() -> BoxliteError {
+    BoxliteError::InvalidState("Proxy owner, policy or installation changed".into())
+}
+
+fn reply(live: &RouteReceipt) -> BoxliteResult<String> {
+    #[derive(Serialize)]
+    struct Reply<'a> {
+        attempt: &'a str,
+        policy: &'a RoutePolicy,
+        binding: &'a Option<crate::net::gvproxy::managed::ManagedProxyIdentity>,
+        recovery_gate: &'a crate::net::gvproxy::managed::Gate,
+        proxy_udp: &'a Option<UdpRelay>,
+        diagnostic: Option<&'a str>,
+    }
+    serde_json::to_string(&Reply {
+        attempt: &live.attempt,
+        policy: &live.policy,
+        binding: &live.binding,
+        recovery_gate: &live.recovery_gate,
+        proxy_udp: &live.proxy_udp,
+        diagnostic: live.diagnostic(),
+    })
+    .map_err(|_| conflict())
+}
+
+fn installed(pin: &Pin, live: &RouteReceipt) -> bool {
+    let Pin::Installed { operation, relay } = pin else {
+        return false;
+    };
+    operation.matches(live)
+        && (live.recovery_gate.sealed
+            || relay.as_ref().map(|r| &r.id) == live.proxy_udp.as_ref().map(|r| &r.id))
+}
+
+impl BoxImpl {
+    pub(crate) async fn runner_proxy(&self, request: &str) -> BoxliteResult<String> {
+        let command: Request = serde_json::from_str(request)
+            .map_err(|_| BoxliteError::InvalidArgument("Invalid Runner proxy operation".into()))?;
+        let command = match command {
+            Request::Direct => {
+                self.start_with_network(Some(Box::new(crate::litebox::init::ProxyBoot {
+                    organization: String::new(),
+                    runner: String::new(),
+                    previous: None,
+                    launch: Launch::Direct {},
+                })))
+                .await?;
+                Request::Inspect
+            }
+            Request::Boot {
+                organization,
+                runner,
+                previous,
+                disk,
+                gate,
+                route,
+                udp,
+            } => {
+                if let Some(disk) = disk
+                    && (disk.native_id != self.id().as_str()
+                        || previous.is_some()
+                        || !self
+                            .runtime
+                            .box_manager
+                            .store()
+                            .matches_restore(self.id(), &disk.restore_key)?)
+                {
+                    return Err(conflict());
+                }
+                self.start_with_network(Some(Box::new(crate::litebox::init::ProxyBoot {
+                    organization,
+                    runner,
+                    previous,
+                    launch: Launch::Bound {
+                        route,
+                        recovery_gate: gate,
+                        udp,
+                    },
+                })))
+                .await?;
+                Request::Inspect
+            }
+            c => c,
+        };
+        let (_guard, current, _) = self.running_outbound().await?;
+        let store = self.runtime.box_manager.store();
+        let id = self.id().as_str();
+        let saved = current
+            .outbound_policy
+            .unwrap_or_else(|| self.config.options.outbound_config());
+        let backend = GvproxyBackend::from_config(&NetworkBackendConfig {
+            socket_path: self.layout.net_backend_socket_path(),
+            allow_net: crate::net::StartupRules::saved(
+                saved.allow_net.clone(),
+                saved.deny_net.clone(),
+            ),
+            outbound_disabled: false,
+            secrets: Vec::new(),
+            ca_dir: self.layout.ca_dir(),
+            rate_limit: Default::default(),
+        });
+        let live = backend.proxy_receipt().await?;
+        let mut pin = store.proxy_pin(id)?;
+        // A crash after the bridge installed a closed route may have lost
+        // its reply. Observe the exact operation without redelivering credentials.
+        if let Some(
+            pending @ Pin::Preparing {
+                operation, child, ..
+            },
+        ) = &pin
+        {
+            if !operation.matches(&live)
+                || child.is_some_and(|pid| Some(pid.pid) != current.pid)
+                || (child.is_some()
+                    && (!live.recovery_gate.closed || saved != live.policy.ordinary()))
+            {
+                return Err(conflict());
+            }
+            pin = Some(store.persist_proxy(id, pending, &live)?);
+            self.state.write().outbound_policy = Some(live.policy.ordinary());
+        } else if live.policy.ordinary() != saved {
+            return Err(conflict());
+        }
+        match pin.as_ref() {
+            Some(p) if installed(p, &live) => {}
+            None if live.binding.is_none()
+                && !live.recovery_gate.unbind_pending
+                && !live.recovery_gate.closed
+                && !live.recovery_gate.sealed => {}
+            _ => return Err(conflict()),
+        }
+        // A release may have taken effect just before the process lost the
+        // acknowledgement. Only an exact, open direct receipt settles that pin.
+        if let Some(installed) = &pin
+            && live.binding.is_none()
+            && !live.recovery_gate.unbind_pending
+        {
+            store.settle_direct(id, installed, &live)?;
+            pin = None;
+        }
+        match command {
+            Request::Inspect => reply(&live),
+            Request::Apply {
+                owner,
+                previous,
+                expected,
+                policy,
+                route,
+            } => {
+                if previous != live.attempt
+                    || expected != live.policy
+                    || owner.gate != live.recovery_gate.id
+                    || owner.binding.as_ref() != route.as_ref().map(|r| &r.binding)
+                    || owner.udp != policy.udp
+                    || owner.binding.is_some() != owner.udp.is_some()
+                    || live.recovery_gate.unbind_pending
+                    || live.recovery_gate.closed
+                    || live.recovery_gate.sealed
+                    || owner.attempt == previous
+                    || pin.as_ref().is_some_and(|p| {
+                        p.operation().runner != owner.runner
+                            || p.operation().organization != owner.organization
+                    })
+                    || live
+                        .proxy_udp
+                        .as_ref()
+                        .is_some_and(|u| u.phase == UdpPhase::InstalledClosed)
+                {
+                    return Err(conflict());
+                }
+                policy.ordinary().validate_write()?;
+                let pending = store.begin_proxy(
+                    id,
+                    pin.as_ref(),
+                    owner,
+                    Some(previous),
+                    policy.ordinary(),
+                )?;
+                let updated = backend
+                    .install_route(
+                        &live,
+                        &pending.operation().attempt,
+                        &policy,
+                        route.as_deref(),
+                    )
+                    .await?;
+                store.persist_proxy(id, &pending, &updated)?;
+                self.state.write().outbound_policy = Some(updated.policy.ordinary());
+                reply(&updated)
+            }
+            Request::Gate {
+                owner,
+                action,
+                relay,
+            } => {
+                let installed = pin.as_ref().ok_or_else(conflict)?;
+                if installed.operation() != &owner || !owner.matches(&live) {
+                    return Err(conflict());
+                }
+                match action {
+                    GateAction::ReleaseUdp
+                        if relay.is_some()
+                            && relay.as_ref() == live.proxy_udp.as_ref().map(|r| &r.id) => {}
+                    GateAction::SettleUnbind if relay.is_none() && live.binding.is_none() => {}
+                    GateAction::Release if relay.is_none() && live.binding.is_some() => {}
+                    GateAction::Seal if relay.is_none() => {}
+                    _ => return Err(conflict()),
+                }
+                let changed = backend.change_gate(&live, action).await?;
+                if action == GateAction::SettleUnbind {
+                    store.settle_direct(id, installed, &changed)?;
+                }
+                reply(&changed)
+            }
+            _ => Err(conflict()),
+        }
+    }
+}

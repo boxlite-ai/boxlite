@@ -1093,6 +1093,8 @@ impl Drop for CleanupGuard {
 /// Contains all inputs and outputs for pipeline tasks.
 /// Tasks read from config/runtime and write to Option fields.
 pub struct InitPipelineContext {
+    pub(crate) proxy_boot: Option<Box<super::ProxyBoot>>,
+    pub(crate) proxy_pin: Option<crate::db::proxy::Pin>,
     pub outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     pub config: BoxConfig,
     pub runtime: SharedRuntimeImpl,
@@ -1161,6 +1163,8 @@ impl InitPipelineContext {
         let guard = CleanupGuard::new(runtime.clone(), config.id.clone());
         Self {
             outbound_policy: None,
+            proxy_boot: None,
+            proxy_pin: None,
             config,
             runtime,
             reuse_rootfs,

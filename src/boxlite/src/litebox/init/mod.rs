@@ -211,6 +211,68 @@ use tasks::{
 pub(super) use tasks::{ContainerRootfsTask, GuestInitTask, VmmSpawnTask};
 pub(crate) use types::InitPipelineContext;
 
+/// The Cloud owner supplies the previous operation for a stopped restart.
+/// No address or credential is written into the Box options or state.
+pub(crate) struct ProxyBoot {
+    pub(crate) launch: crate::vmm::shim_launch::Launch,
+    pub(crate) organization: String,
+    pub(crate) runner: String,
+    pub(crate) previous: Option<String>,
+}
+
+fn reserve_boot(ctx: &InitPipelineContext) -> BoxliteResult<Option<crate::db::proxy::Pin>> {
+    use crate::vmm::shim_launch::Launch;
+    let store = ctx.runtime.box_manager.store();
+    let id = ctx.config.id.as_str();
+    let existing = store.proxy_pin(id)?;
+    let reject =
+        || BoxliteError::InvalidState("A fresh proxy grant is required before boot".into());
+    let Some(boot) = ctx.proxy_boot.as_deref() else {
+        return if existing.is_none() {
+            Ok(None)
+        } else {
+            Err(reject())
+        };
+    };
+    if ctx.checkpoint_restore {
+        return Err(reject());
+    }
+    let Launch::Bound {
+        route,
+        recovery_gate,
+        udp,
+    } = &boot.launch
+    else {
+        return if existing.is_none() && boot.previous.is_none() {
+            Ok(None)
+        } else {
+            Err(reject())
+        };
+    };
+    if boot.previous.as_ref() != existing.as_ref().map(|p| &p.operation().attempt) {
+        return Err(reject());
+    }
+    let op = crate::db::proxy::Operation {
+        organization: boot.organization.clone(),
+        runner: boot.runner.clone(),
+        gate: recovery_gate.clone(),
+        attempt: recovery_gate.generation.clone(),
+        binding: Some(route.binding.clone()),
+        udp: Some(*udp),
+    };
+    store
+        .begin_proxy(
+            id,
+            existing.as_ref(),
+            op,
+            boot.previous.clone(),
+            ctx.outbound_policy
+                .clone()
+                .unwrap_or_else(|| ctx.config.options.outbound_config()),
+        )
+        .map(Some)
+}
+
 /// A canceled waiter can discard a successful result on an async thread.
 /// `ctx.guard` owns the box's lifecycle lock, so dropping `ctx` runs the
 /// non-blocking rollback task while retaining lifecycle admission until
@@ -225,11 +287,17 @@ impl ColdStart {
         let executor = tokio::runtime::Handle::current();
         let result = tokio::task::spawn_blocking(move || {
             let store = ctx.runtime.box_manager.store();
-            match store.prepare_outbound(ctx.config.id.as_str(), true) {
-                Ok(_) => Ok(Self {
-                    ready: Some(ctx),
-                    executor,
-                }),
+            match store
+                .prepare_outbound(ctx.config.id.as_str(), true)
+                .and_then(|_| reserve_boot(&ctx))
+            {
+                Ok(pin) => {
+                    ctx.proxy_pin = pin;
+                    Ok(Self {
+                        ready: Some(ctx),
+                        executor,
+                    })
+                }
                 Err(error) => {
                     ctx.guard.set_last_error(&error);
                     Err(Box::new((ctx, error)))
@@ -382,6 +450,7 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 ///     .await?;
 /// ```
 pub(crate) struct BoxBuilder {
+    pub(crate) proxy_boot: Option<Box<ProxyBoot>>,
     runtime: SharedRuntimeImpl,
     config: BoxConfig,
     state: BoxState,
@@ -462,6 +531,7 @@ impl BoxBuilder {
             state,
             box_state,
             operation_lock: None,
+            proxy_boot: None,
         })
     }
 
@@ -499,6 +569,7 @@ impl BoxBuilder {
             state,
             box_state,
             operation_lock,
+            proxy_boot,
         } = self;
 
         // Pure DB + PID-file precheck: never arm a fresh cleanup guard over an
@@ -592,6 +663,7 @@ impl BoxBuilder {
         ctx.never_started = state.started_at.is_none();
         ctx.declared = declared;
         ctx.outbound_policy = state.outbound_policy.clone();
+        ctx.proxy_boot = proxy_boot;
         ctx.checkpoint_restore = checkpoint_restore;
         if let Some(box_state) = box_state {
             ctx.guard.set_box_state(box_state);

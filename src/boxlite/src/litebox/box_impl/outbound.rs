@@ -62,20 +62,18 @@ impl BoxImpl {
         network.ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
     }
 
-    pub(super) async fn apply_outbound(&self, policy: OutboundNetworkConfig) -> BoxliteResult<()> {
-        policy.validate_write()?;
-        let lock_id = self.state.read().lock_id.ok_or_else(|| {
-            BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
-        })?;
-        let guard = OwnedLockGuard::new_async(self.runtime.lock_manager.retrieve(lock_id)?).await;
+    pub(super) async fn running_outbound(
+        &self,
+    ) -> BoxliteResult<(OwnedLockGuard, BoxState, Option<String>)> {
+        let guard = self.acquire_operation_lock().await?;
         let store = self.runtime.box_manager.store().clone();
         let id = self.id().to_string();
         let origin = self.origin;
         let pid_file = self.layout.pid_file_path();
-        let (store, id, current, control) = tokio::task::spawn_blocking(move || {
+        let (current, control) = tokio::task::spawn_blocking(move || {
             let (current, control) = store.prepare_outbound(&id, false)?;
             origin.check(&current, &pid_file)?;
-            Ok::<_, BoxliteError>((store, id, current, control))
+            Ok::<_, BoxliteError>((current, control))
         })
         .await
         .map_err(|error| BoxliteError::Database(format!("outbound preflight failed: {error}")))??;
@@ -93,7 +91,15 @@ impl BoxImpl {
                 "outbound policy updates require a running box".into(),
             ));
         }
-        let backend = self.outbound_backend(&effective)?;
+        Ok((guard, effective, control))
+    }
+
+    pub(super) async fn apply_outbound(&self, policy: OutboundNetworkConfig) -> BoxliteResult<()> {
+        policy.validate_write()?;
+        let (guard, current, control) = self.running_outbound().await?;
+        let store = self.runtime.box_manager.store().clone();
+        let id = self.id().to_string();
+        let backend = self.outbound_backend(&current)?;
         let previous = match backend.outbound().await {
             Ok(value) => Some(value),
             Err(BoxliteError::Network(message)) if message == crate::net::NIC_UNCERTAIN => None,

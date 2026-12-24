@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { restoreBinding } from '../outbound-proxy/proxy-disk'
 import { Injectable, Logger, Optional } from '@nestjs/common'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -277,6 +278,8 @@ export class CheckpointJobReceiver {
         }
         operation.state = 'completed'
         operation.nativeId = result.nativeId as string
+        if (checkpoint.environment?.outboundProxy)
+          await restoreBinding(manager, box, checkpoint, operation.id, operation.sequence, operation.nativeId)
         operation.errorReason = null
       } else {
         // Keep the use reservation and ownership until the Box is deleted.

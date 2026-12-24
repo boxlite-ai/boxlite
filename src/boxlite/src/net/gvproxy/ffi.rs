@@ -9,7 +9,8 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::config::GvproxyConfig;
 use libgvproxy_sys::{
-    gvproxy_create, gvproxy_destroy, gvproxy_free_string, gvproxy_get_stats, gvproxy_get_version,
+    gvproxy_create, gvproxy_create_managed, gvproxy_destroy, gvproxy_free_string,
+    gvproxy_get_stats, gvproxy_get_version,
 };
 
 /// Create a new gvproxy instance with full configuration
@@ -20,6 +21,13 @@ use libgvproxy_sys::{
 /// # Returns
 /// Instance ID (handle) or error
 pub fn create_instance(config: &GvproxyConfig) -> BoxliteResult<i64> {
+    create(config, None)
+}
+
+pub(super) fn create(
+    config: &GvproxyConfig,
+    managed: Option<&super::managed::ManagedLaunch>,
+) -> BoxliteResult<i64> {
     // Serialize full config to JSON
     let mut wire = serde_json::to_value(config)?;
     if let Ok(raw) = std::env::var(super::link::SHIM_LINK) {
@@ -28,6 +36,14 @@ pub fn create_instance(config: &GvproxyConfig) -> BoxliteResult<i64> {
             if let Some(value) = launch.get(key) {
                 wire[key] = value.clone();
             }
+        }
+    }
+    if let Some(launch) = managed {
+        if let Some(gate) = &launch.recovery_gate {
+            wire["recovery_gate"] = serde_json::to_value(gate)?;
+        }
+        if let Some(udp) = &launch.udp {
+            wire["outbound_udp"] = serde_json::to_value(udp)?;
         }
     }
     let json = serde_json::to_string(&wire)
@@ -41,7 +57,17 @@ pub fn create_instance(config: &GvproxyConfig) -> BoxliteResult<i64> {
     // message (e.g. "listen tcp 0.0.0.0:27380: bind: address already in use"
     // instead of an opaque "gvproxy_create failed").
     let mut err_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
-    let id = unsafe { gvproxy_create(c_json.as_ptr(), &mut err_ptr) };
+    let id = if let Some(launch) = managed {
+        let route = serde_json::to_vec(&launch.route)
+            .ok()
+            .and_then(|json| CString::new(json).ok())
+            .ok_or_else(|| BoxliteError::Network("Invalid proxy launch".into()))?;
+        // SAFETY: Go copies both NUL-terminated strings during this call.
+        unsafe { gvproxy_create_managed(c_json.as_ptr(), route.as_ptr(), &mut err_ptr) }
+    } else {
+        // SAFETY: The config is valid for the duration of the call.
+        unsafe { gvproxy_create(c_json.as_ptr(), &mut err_ptr) }
+    };
 
     if id < 0 {
         let detail = if err_ptr.is_null() {
@@ -55,6 +81,11 @@ pub fn create_instance(config: &GvproxyConfig) -> BoxliteResult<i64> {
             unsafe { gvproxy_free_string(err_ptr) };
             s
         };
+        if managed.is_some() {
+            return Err(BoxliteError::Network(
+                "Managed network startup failed".into(),
+            ));
+        }
         return Err(BoxliteError::Network(format!(
             "gvproxy_create failed: {}",
             detail

@@ -28,6 +28,7 @@ pub(crate) use boxes::BoxOrigin;
 pub use boxes::BoxStore;
 pub(crate) use boxes::mounts::Mounts;
 pub(crate) use boxes::outbound::SaveError;
+pub(crate) use boxes::proxy;
 pub use images::{CachedImage, ImageIndexStore};
 pub(crate) use snapshot::SnapshotStore;
 

@@ -51,6 +51,8 @@ pub mod native;
 )]
 pub(crate) mod native_cmdline;
 pub mod registry;
+#[doc(hidden)]
+pub mod shim_launch;
 #[cfg(unix)]
 pub(crate) mod vmm_socket;
 
