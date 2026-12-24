@@ -1538,6 +1538,35 @@ async fn an_oversized_page_cannot_multiply_the_reads() {
 }
 
 #[tokio::test]
+async fn pending_requests_cannot_name_unbounded_subagent_sessions() {
+    // The server in the Box names these sessions; each distinct one costs a lookup.
+    let page = history(vec![
+        assistant("msg_2", "tick", None),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let named = MAX_FOLLOWED_SUBAGENTS + 1;
+    let permissions: Vec<Value> = (0..named)
+        .map(|index| {
+            json!({ "id": format!("per_{index}"), "sessionID": format!("ses_c{index}"),
+                    "action": "read", "resources": [], "source": { "messageID": "msg_x" } })
+        })
+        .collect();
+    let orphan = |index| ok(json!({ "data": { "id": format!("ses_c{index}") } }));
+    let mut responses = vec![empty(), page, ok(json!({ "data": permissions })), empty()];
+    responses.extend((0..MAX_FOLLOWED_SUBAGENTS).map(orphan));
+    let (session, requests) = scripted_session(responses);
+
+    let error = session.get_state().await.err().unwrap();
+
+    assert!(
+        matches!(&error, BoxliteError::ResourceExhausted(message) if message.contains("subagent sessions")),
+        "{error}"
+    );
+    assert_eq!(request_lines(&requests).len(), 4 + MAX_FOLLOWED_SUBAGENTS);
+}
+
+#[tokio::test]
 async fn an_input_delivered_between_the_two_reads_is_not_also_queued() {
     let inbox = ok(json!({ "data": [{ "id": "msg_1", "type": "user", "delivery": "queue" }] }));
     let page = history(vec![
