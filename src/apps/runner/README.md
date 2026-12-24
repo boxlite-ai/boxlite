@@ -1,4 +1,94 @@
-# Runner prototype
+# Runner
+
+## Native Runner
+
+`cp_runner::next::Runner` owns the SQLite journal, lifecycle scheduling,
+delivery, capacity reports, heartbeats and recovery. The `cp-runner` binary
+uses this implementation. The protocol lives in `cp_contracts::dispatch`.
+Use a separate listener and data directory for it. A prototype registration
+uses field 13 for a different value.
+
+Run the self-contained tests from the repository root:
+
+```sh
+make cp-test CRATE=cp-runner CP_TEST_ARGS='--lib next::'
+```
+
+For just the four-operation TCP test, select
+`--lib next::tests::api::api_mock_tcp_create_stop_start_destroy`.
+The [mock API](src/next/tests/api.rs) registers the Runner and drives
+Create, Stop, Start and Destroy through the dispatch client. It checks
+inventory, capacity events and result confirmation after each operation.
+Stop retains the disk; Start reuses the instance with a new run epoch.
+Destroy leaves four acknowledged events and no allocated resources.
+
+These tests use temporary SQLite files, two TCP dispatch clients, a reporting
+server and a Redis pipeline recorder. Child processes exercise journal
+replay and SIGTERM while a create is blocked and a stop is waiting.
+On macOS, the local Runtime test exercises inventory,
+deferred cleanup, exclusive locking and removal without booting a VM. The
+process evidence in this test comes from temporary files.
+
+`ListUnconfirmedResults` returns an `EncodedResultPage`. Its repeated
+field 1 holds the original encoded `ExecutionResult` messages, including
+fields unknown to this process. Call `into_typed()` to read the recognized
+fields. Use the original bytes when forwarding a page.
+
+### Host integration
+
+The binary targets Linux x86_64 with KVM. Supply a native-capable
+`boxlite-shim` and matching guest in `BOXLITE_RUNTIME_DIR`, an absolute path
+to the ELF guest kernel in `VMM_KERNEL`, and the Redis endpoint in
+`RUNNER_REDIS_URL`. The host controls kernel selection. Runtime creates the
+QCOW2 overlay and the native shim opens it through the VMM block backend.
+Runner accounts for the reserved disk size, including while stopped.
+
+To run the same mock API against a real shim, use a Linux x86_64 test
+host with `/dev/kvm`, the runtime paths above, access to `alpine:latest`
+and a writable cgroup v2 hierarchy. Set `RUNNER_CGROUP_PARENT` to the
+absolute BoxLite cgroup parent used by Runtime. The test uses a temporary
+home and checks the QCOW2 v3 header after Stop and directory removal after
+Destroy. The API and Redis remain local test doubles.
+
+```sh
+make cp-test CRATE=cp-runner CP_TEST_ARGS='--lib next::tests::api::api_mock_tcp_native_shim_qcow2 -- --ignored --exact'
+```
+
+The launcher must verify the data volume is mounted and writable before
+starting Runner. Pass a private JSON file matching `Config` in `src/main.rs`:
+
+```sh
+make cp-run CRATE=cp-runner CP_RUN_ARGS='--bin cp-runner -- /path/to/runner.json'
+```
+
+- Use a dedicated absolute `data_dir`. It contains `runner.disk` (the
+  expected `disk_identity`), `runner.sqlite`, and the `runtime/` home.
+  Never repoint an existing journal at a different home.
+- Set `cgroup_parent` to Runtime's BoxLite cgroup v2 directory. Runner
+  reads `<cgroup_parent>/<instance_id>/cgroup.procs` and checks the instance
+  directory independently. Missing process evidence keeps capacity charged.
+- Supply the provisioned physical capacities, `host` metadata, `identity_proof`
+  as a byte array, `capabilities`, `runner_id`, `environment`, and `listen`
+  and `api` socket addresses. Only expose the listener to trusted control
+  plane peers. Deploy transport authentication outside this process.
+- Choose `queue` and independent `results` and `events` budgets, each with
+  `items`, `bytes` and `age_seconds`. Hitting a budget pauses creates and
+  starts. Confirming a result reclaims the operation input and result
+  payloads while retaining its fingerprint and outcome. Capacity events
+  remain until the API acknowledges a continuous prefix of the same stream.
+
+For upgrades, wait for the old process to exit before launching its replacement.
+Registration acquires the Runtime home lock before announcing the new
+process. `RuntimeBuilder::build_with_deferred_sweep` returns a one-use
+cleanup handle. Recovery reconciles accepted operations and outstanding
+cleanup, then protects all bound instances outside `CLEANING`. With a
+nonempty protection list the shared shim cache and global socket sweep
+are skipped. A journal gap or allocation mismatch leaves starts disabled:
+inspect `service_health`, `ListInstances` and `ListUnconfirmedResults`
+before attempting repair. On SIGTERM the process drains accepted work;
+an unfinished operation remains in the journal for the next process.
+
+## Prototype
 
 Run `make cp-runner` at the repository root. The example creates an isolated
 temporary SQLite database and binds ephemeral loopback ports. Its API stand-in

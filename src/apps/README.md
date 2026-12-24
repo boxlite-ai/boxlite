@@ -11,7 +11,8 @@
 This virtual workspace owns its Cargo.lock and release profile. The repository
 root builds the Runtime separately. Keep public wire types in `crates/contracts`
 and process configuration in `crates/common`. Only the Runner may link the
-Runtime in production. The current Runner simulates startup. Cross-service
+Runtime in production. The [native Runner](runner/README.md#native-runner)
+uses the local Runtime. The prototype example simulates startup. Cross-service
 tests and the trace example live in the [test package](tests/README.md).
 
 Run from the repository root with the workspace Rust toolchain, Make and

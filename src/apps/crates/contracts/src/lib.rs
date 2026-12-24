@@ -1,4 +1,5 @@
 pub mod config;
+pub mod dispatch;
 pub mod lifecycle;
 pub mod redis;
 pub mod rpc;

@@ -1,0 +1,281 @@
+use super::*;
+use delivery::Inbox;
+use protocol::{
+    operation_submission::Payload, runner_request::Msg as Request, runner_response::Msg as Reply,
+};
+
+pub trait ControlPlane: Send + Sync {
+    fn register(
+        &self,
+        r: RegisterRunnerRequest,
+    ) -> BoxFuture<'_, io::Result<RegisterRunnerResponse>>;
+    fn capacity(
+        &self,
+        r: ReportCapacityEventsRequest,
+    ) -> BoxFuture<'_, io::Result<ReportCapacityEventsResponse>>;
+    fn digest(
+        &self,
+        r: ReportImageDigestRequest,
+    ) -> BoxFuture<'_, io::Result<ReportImageDigestResponse>>;
+}
+
+macro_rules! method {
+    ($name:ident,$variant:ident,$req:ty,$resp:ty) => {
+        fn $name(&self, r: $req) -> BoxFuture<'_, io::Result<$resp>> {
+            Box::pin(async move {
+                let request = ControlPlaneRequest {
+                    msg: Some(control_plane_request::Msg::$variant(r)),
+                };
+                match self.call(request).await?.msg {
+                    Some(control_plane_response::Msg::$variant(response)) => Ok(response),
+                    _ => Err(invalid("unexpected control plane response")),
+                }
+            })
+        }
+    };
+}
+impl ControlPlane for cp_rpc::DispatchClient<ControlPlaneRequest> {
+    method!(
+        register,
+        RegisterRunner,
+        RegisterRunnerRequest,
+        RegisterRunnerResponse
+    );
+    method!(
+        capacity,
+        ReportCapacityEvents,
+        ReportCapacityEventsRequest,
+        ReportCapacityEventsResponse
+    );
+    method!(
+        digest,
+        ReportImageDigest,
+        ReportImageDigestRequest,
+        ReportImageDigestResponse
+    );
+}
+impl Runner {
+    pub async fn listen(&self, addr: std::net::SocketAddr) -> io::Result<cp_rpc::Server> {
+        let runner = self.clone();
+        cp_rpc::Server::dispatch(addr, self.0.cfg.rpc.clone(), move || {
+            let session = runner.session();
+            move |request| {
+                let session = session.clone();
+                async move { Ok(session.call(request).await) }
+            }
+        })
+        .await
+    }
+}
+
+pub(super) fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 255
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+fn valid(i: &OperationSubmission) -> bool {
+    let number = |n: u64| n > 0 && n <= cp_contracts::types::MAX_LUA;
+    if !identifier(&i.org_id)
+        || !identifier(&i.operation_id)
+        || !identifier(&i.box_id)
+        || i.attempt_no == 0
+        || !number(i.box_version)
+        || !number(i.owner_version)
+        || i.auto_stop && i.kind() != Kind::Stop
+        || i.required_caps.iter().any(String::is_empty)
+    {
+        return false;
+    }
+    match (i.kind(), &i.payload) {
+        (Kind::Create, Some(Payload::Create(spec))) => {
+            !spec.runtime_spec.is_empty()
+                && i.reserved.is_some_and(|r| {
+                    number(r.cpu_milli)
+                        && number(r.mem_mib)
+                        && r.disk_bytes <= cp_contracts::types::MAX_LUA
+                })
+        }
+        (Kind::Start | Kind::Stop | Kind::Destroy, Some(Payload::Target(t))) => {
+            identifier(&t.instance_id)
+                && (i.kind() != Kind::Stop || number(t.run_epoch))
+                && i.hold_id.is_empty()
+                && i.dispatch_token.is_empty()
+                && i.reserved.is_none()
+        }
+        _ => false,
+    }
+}
+
+pub(super) trait Receipt {
+    fn receipt(&self, outcome: AdmissionOutcome) -> AdmissionReceipt;
+    fn reject(&self, reason: Reject) -> AdmissionReceipt;
+}
+impl Receipt for OperationSubmission {
+    fn receipt(&self, outcome: AdmissionOutcome) -> AdmissionReceipt {
+        AdmissionReceipt {
+            org_id: self.org_id.clone(),
+            operation_id: self.operation_id.clone(),
+            attempt_no: self.attempt_no,
+            outcome: outcome as i32,
+            ..Default::default()
+        }
+    }
+    fn reject(&self, reason: Reject) -> AdmissionReceipt {
+        AdmissionReceipt {
+            reason: reason as i32,
+            ..self.receipt(AdmissionOutcome::Rejected)
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Session {
+    runner: Runner,
+    inbox: Arc<Inbox>,
+}
+
+impl Session {
+    pub(super) fn new(runner: Runner) -> Self {
+        Self {
+            runner,
+            inbox: Arc::default(),
+        }
+    }
+    pub async fn call(&self, request: RunnerRequest) -> RunnerResponse {
+        let result = self
+            .handle(request.msg)
+            .await
+            .unwrap_or_else(|e| Reply::Error(e.to_string()));
+        RunnerResponse { msg: Some(result) }
+    }
+    fn check(&self, id: &str) -> io::Result<()> {
+        if id != self.runner.process_id() {
+            return Err(invalid("wrong runner process"));
+        }
+        Ok(())
+    }
+    async fn handle(&self, msg: Option<Request>) -> io::Result<Reply> {
+        let s = &self.runner.0;
+        let size = s.cfg.rpc.frame_bytes;
+        let process = self.runner.process_id();
+        match msg.ok_or(invalid("unknown runner method"))? {
+            Request::Submit(r) => {
+                let mut response = SubmitResponse {
+                    runner_process_id: process.into(),
+                    ..Default::default()
+                };
+                if r.target_runner_process_id != process {
+                    response.outcomes = vec![SubmitOutcome::WrongProcess as i32; r.items.len()];
+                    return Ok(Reply::Submit(response));
+                }
+                s.update(r.control, r.position).await?;
+                let mut items = Vec::new();
+                for item in r.items {
+                    response.outcomes.push(if valid(&item) {
+                        items.push(item);
+                        SubmitOutcome::Queued
+                    } else {
+                        SubmitOutcome::Malformed
+                    } as i32);
+                }
+                if !items.is_empty() {
+                    s.dispatch(items, Arc::downgrade(&self.inbox))?;
+                }
+                Ok(Reply::Submit(response))
+            }
+            Request::PollRunner(r) => {
+                self.check(&r.runner_process_id)?;
+                s.update(r.control, r.position).await?;
+                if r.ledger_epoch > 0 {
+                    s.ledger.fetch_max(r.ledger_epoch, Ordering::AcqRel);
+                }
+                Ok(Reply::PollRunner(
+                    self.inbox
+                        .poll(s, Duration::from_millis(r.wait_ms.into()))
+                        .await?,
+                ))
+            }
+            Request::QueryOperationProgress(r) => {
+                self.check(&r.runner_process_id)?;
+                Ok(Reply::QueryOperationProgress(
+                    s.db.run(false, move |tx| {
+                        tx.progress(&r.org_id, &r.operation_id, r.attempt_no)
+                    })
+                    .await?,
+                ))
+            }
+            Request::ConfirmResult(r) => {
+                self.check(&r.runner_process_id)?;
+                let k = (r.org_id.clone(), r.operation_id.clone());
+                let outcome = s.db.run(false, move |tx| tx.confirm(&r)).await?;
+                if outcome == ConfirmOutcome::Confirmed {
+                    if let Some(q) = s
+                        .routes
+                        .lock()
+                        .unwrap()
+                        .remove(&k)
+                        .and_then(|w| w.upgrade())
+                    {
+                        q.remove(&k);
+                    }
+                    s.check_retired();
+                }
+                Ok(Reply::ConfirmResult(ConfirmResultResponse {
+                    outcome: outcome as i32,
+                }))
+            }
+            Request::CloseAttempt(r) => {
+                if !identifier(&r.org_id) || !identifier(&r.operation_id) || r.attempt_no == 0 {
+                    return Err(invalid("invalid close"));
+                }
+                let prior = s.db.stats().control;
+                let outcome = s.db.run(false, move |tx| tx.close(r)).await?;
+                if prior != s.db.stats().control {
+                    s.beat.notify_one();
+                }
+                s.changed.notify_waiters();
+                Ok(Reply::CloseAttempt(CloseAttemptResponse {
+                    outcome: outcome as i32,
+                }))
+            }
+            Request::ListInstances(r) => {
+                self.check(&r.runner_process_id)?;
+                let (entries, next_cursor) =
+                    s.db.run(false, move |tx| {
+                        tx.instances(&r.cursor, r.limit.clamp(1, 10000), size)
+                    })
+                    .await?;
+                Ok(Reply::ListInstances(ListInstancesResponse {
+                    entries,
+                    next_cursor,
+                    runner_process_id: process.into(),
+                    stream_epoch: s.db.stats().stream_epoch,
+                }))
+            }
+            Request::ListUnconfirmedResults(r) => {
+                self.check(&r.runner_process_id)?;
+                if !r.cursor.is_empty()
+                    && !r
+                        .cursor
+                        .split_once('/')
+                        .is_some_and(|(a, b)| identifier(a) && identifier(b))
+                {
+                    return Err(invalid("invalid cursor"));
+                }
+                let (results, next_cursor) =
+                    s.db.run(false, move |tx| {
+                        tx.results(&r.cursor, r.limit.clamp(1, 10000), size)
+                    })
+                    .await?;
+                Ok(Reply::ListUnconfirmedResults(EncodedResultPage {
+                    results,
+                    next_cursor,
+                    runner_process_id: process.into(),
+                }))
+            }
+        }
+    }
+}
