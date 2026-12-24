@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
@@ -55,8 +56,9 @@ func (f *nativeUDPForwarder) serve(guest net.Conn, target egressTarget, dial con
 		guest.Close()
 		return
 	}
-	defer proxy.Close()
-	stop := context.AfterFunc(f.ctx, func() { guest.Close() })
+	closeProxy := sync.OnceFunc(func() { _ = proxy.Close() })
+	defer closeProxy()
+	stop := context.AfterFunc(f.ctx, closeProxy)
 	defer stop()
 	proxy.Run()
 }

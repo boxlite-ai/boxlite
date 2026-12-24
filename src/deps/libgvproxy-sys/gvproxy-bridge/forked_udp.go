@@ -25,9 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-// UDPWithFilter delegates permitted IPv4 traffic to the upstream
-// forwarder. Native traffic verifies its peer before forwarding.
-// Disabled snapshots consume packets without opening a socket.
+// UDPWithFilter applies pre-NAT policy, then chooses the snapshot's relay.
 func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	natLock *sync.Mutex, snapshot snapshotSource) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
 
@@ -35,10 +33,21 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	blocked := newBlockedDestinationLog()
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		current := snapshot()
-		if current.policy.Mode == "disabled" {
+		if current.ingressClosed() {
 			return true
 		}
 		filter := current.filter
+		if current.managed {
+			if current.udpRelay == nil || current.state != "confirmed" ||
+				linkLocalSubnet.Contains(id.LocalAddress) || id.LocalAddress == header.IPv4Broadcast {
+				return true
+			}
+			if filter != nil && !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
+				blocked.note(id.LocalAddress, id.LocalPort)
+				return true
+			}
+			return current.udpRelay.handle(id, pkt)
+		}
 		dialer := current.dialer
 		if id.LocalAddress.Len() == 16 {
 			if dialer == nil || dialer.nativeUDP == nil || !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {

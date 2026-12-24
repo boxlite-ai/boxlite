@@ -1,0 +1,84 @@
+package main
+
+import (
+	"context"
+	"net"
+	"sync"
+)
+
+// A route owns short-lived setup work, never the established TCP stream.
+// A retained MITM callback must obtain fresh admission on every upstream dial.
+type routeWork struct {
+	mu      sync.Mutex
+	active  map[context.Context]context.CancelFunc
+	drained chan struct{}
+}
+
+func (w *routeWork) begin(parent context.Context) (context.Context, func(), error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.drained != nil {
+		return nil, nil, context.Canceled
+	}
+	if err := parent.Err(); err != nil {
+		return nil, nil, err
+	}
+	if w.active == nil {
+		w.active = make(map[context.Context]context.CancelFunc)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	w.active[ctx] = cancel
+	return ctx, func() {
+		cancel()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		delete(w.active, ctx)
+		if w.drained != nil && len(w.active) == 0 {
+			close(w.drained)
+		}
+	}, nil
+}
+
+func (w *routeWork) seal() <-chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.drained == nil {
+		w.drained = make(chan struct{})
+		for _, cancel := range w.active {
+			cancel()
+		}
+		if len(w.active) == 0 {
+			close(w.drained)
+		}
+	}
+	return w.drained
+}
+
+// The connector consumes credentials only during tunnel setup. Both business
+// TCP and DoH must enter here, including retries on a captured dialer.
+func (r *proxyDNSResolver) open(ctx context.Context, target egressTarget) (net.Conn, error) {
+	setup, done, err := r.handshakes.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return r.connect(setup, target)
+}
+
+func (s *outboundSnapshot) retire(ctx context.Context, next *proxyDNSResolver) error {
+	lookups := s.lookups.seal()
+	s.dnsReplies.seal()
+	if s.proxyDNS != nil && s.proxyDNS != next {
+		select {
+		case <-s.proxyDNS.handshakes.seal():
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case <-lookups:
+		return s.dnsReplies.wait(ctx)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
