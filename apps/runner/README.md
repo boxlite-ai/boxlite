@@ -143,6 +143,10 @@ the destination Box, then look up the saved thread there by its original
 agent ID. Disk copies include conversation history and other home directory
 data, including any stored provider credentials.
 
+A Runner process holds at most 2,048 live Codex sessions. Session admission and
+the in-flight semaphore enforce the same cap; an idle sweep reclaims a session
+600 seconds after its client goes away.
+
 The SDK reads `$CODEX_HOME/boxlite.token` through a symlink to
 `/dev/shm/boxlite-codex/boxlite.token`. The disk copy preserves the link.
 On first use after boot, setup generates a fresh service token in memory.
@@ -1362,7 +1366,8 @@ for native Create or Start. Execution uses the same Executor, per-box lock, payl
 trace extraction and terminal callback as polled work. The accepted context is detached from
 request cancellation with `context.WithoutCancel`, so returning 202 does not cancel preparation.
 
-The direct job cache defaults to a 300-second TTL and 1,024 entries. Registration is atomic
+The direct job cache defaults to a 300-second TTL and 2,048 entries; set
+`DIRECT_CREATE_JOB_CACHE_CAPACITY` (1–2048) to override the capacity. Registration is atomic
 under concurrency, running work never expires, and completed entries are evicted under TTL or
 capacity pressure. A running duplicate does not execute again. A completed duplicate whose
 callback was confirmed does nothing; if confirmation failed, it retries only the saved
