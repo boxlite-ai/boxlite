@@ -43,6 +43,10 @@ pub use litebox::{
     SocketAddress, TunnelForwarder, TunnelOptions,
 };
 pub use portal::GuestSession;
+pub use runtime::outbound_proxy::{
+    ManagedCreateAdmission, ManagedCreateError, ManagedProxyStatus, OutboundProxy,
+    OutboundProxyHandle, ProxyCredential, ProxyCredentialChange, ProxyMutation, ProxyMutationState,
+};
 pub use runtime::{
     AuthHandle, BoxliteRuntime, CheckpointHandle, CheckpointInfo, CheckpointKind,
     CheckpointOptions, CheckpointState, Domain, DomainHandle, DomainList, DomainTarget,
@@ -76,8 +80,8 @@ pub use runtime::advanced_options::{
 pub use runtime::options::{
     BoxArchive, BoxOptions, BoxliteOptions, CloneOptions, CreateBoxOptions, ExportOptions,
     ImageRegistry, ImageRegistryAuth, ImageRegistryProxy, InboundNetworkConfig, NetworkMode,
-    NetworkSpec, OutboundNetworkConfig, PortProtocol, RegistryTransport, RootfsSpec, Secret,
-    SnapshotOptions,
+    NetworkSpec, OutboundNetworkConfig, OutboundUdpMode, PortProtocol, RegistryTransport,
+    RootfsSpec, Secret, SnapshotOptions,
 };
 /// Boxlite library version (from CARGO_PKG_VERSION at compile time).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

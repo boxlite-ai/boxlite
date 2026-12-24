@@ -393,6 +393,39 @@ pub struct NetworkHandle {
 }
 
 impl NetworkHandle {
+    /// Bind a registered proxy, or pass `None` to unbind without replacing outbound rules.
+    pub async fn set_managed_proxy(
+        &self,
+        proxy: Option<&str>,
+    ) -> BoxliteResult<crate::ProxyMutation> {
+        let proxy = proxy
+            .map(crate::runtime::outbound_proxy::proxy_name)
+            .transpose()?;
+        self.network_backend.set_managed_proxy(proxy).await
+    }
+
+    /// Read the saved proxy name from the Cloud Box details.
+    pub async fn managed_proxy_status(&self) -> BoxliteResult<crate::ManagedProxyStatus> {
+        self.network_backend.managed_proxy_status().await
+    }
+
+    /// Replace rules and UDP preference on a proxy-bound Cloud Box.
+    pub async fn update_outbound_with_udp(
+        &self,
+        config: OutboundNetworkConfig,
+        udp: crate::OutboundUdpMode,
+    ) -> BoxliteResult<()> {
+        config.validate_write()?;
+        if udp == crate::OutboundUdpMode::Proxy && config.mode == crate::NetworkMode::Disabled {
+            return Err(crate::BoxliteError::InvalidArgument(
+                "UDP forwarding requires enabled outbound networking".into(),
+            ));
+        }
+        self.network_backend
+            .update_outbound_with_udp(config, udp)
+            .await
+    }
+
     pub(crate) fn new(network_backend: Arc<dyn BoxNetworkBackend>) -> Self {
         Self { network_backend }
     }

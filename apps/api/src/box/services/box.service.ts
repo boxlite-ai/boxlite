@@ -1991,11 +1991,12 @@ export class BoxService {
    * Only the two endpoints that answer a tenant's read use this.
    */
   async toBoxDtoWithExitCode(box: Box): Promise<BoxDto> {
-    const [reads, exitCode] = await Promise.all([
+    const [reads, exitCode, names] = await Promise.all([
       this.resolveDtoMetadata(box),
       this.boxExitCodeService.getExitCode(box),
+      this.proxyBoots?.boundProxies([box]),
     ])
-    return BoxDto.fromBox(box, { ...reads, exitCode })
+    return BoxDto.fromBox(box, { ...reads, exitCode, ...names?.get(box.id) })
   }
 
   /**
@@ -2007,7 +2008,7 @@ export class BoxService {
    * client that needs it reads the box itself.
    */
   async toBoxDtos(boxes: Box[]): Promise<BoxDto[]> {
-    const [activityMap, preparing] = await Promise.all([
+    const [activityMap, preparing, names] = await Promise.all([
       this.boxActivityService.getLastActivityAtMany(boxes.map((s) => s.id)).catch((err) => {
         this.logger.warn(`Failed to read last activity for ${boxes.length} boxes: ${err}`)
         return new Map<string, Date>()
@@ -2016,9 +2017,14 @@ export class BoxService {
         this.logger.warn(`Failed to read image preparation for ${boxes.length} boxes: ${err}`)
         return new Set<string>()
       }),
+      this.proxyBoots?.boundProxies(boxes),
     ])
     return boxes.map((s) => {
-      return BoxDto.fromBox(s, { lastActivityAt: activityMap.get(s.id), preparingImage: preparing.has(s.id) })
+      return BoxDto.fromBox(s, {
+        lastActivityAt: activityMap.get(s.id),
+        preparingImage: preparing.has(s.id),
+        ...names?.get(s.id),
+      })
     })
   }
 

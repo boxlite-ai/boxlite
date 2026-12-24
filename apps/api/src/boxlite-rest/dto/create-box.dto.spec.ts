@@ -126,6 +126,18 @@ describe('CreateBoxDto network validation', () => {
     },
   )
 
+  it('keeps a proxy name alongside outbound rules', async () => {
+    const outbound = { mode: 'enabled', allow_net: ['example.org'], proxy: 'corp-1' }
+    const dto = plainToInstance(CreateBoxDto, { network: { outbound } })
+    expect(await validate(dto)).toHaveLength(0)
+    expect(dto.network?.outbound).toMatchObject(outbound)
+  })
+
+  it.each([null, '', {}, 'Corp', 'corp\n', 'a'.repeat(64)])('rejects invalid create proxy %j', async (proxy) => {
+    const dto = plainToInstance(CreateBoxDto, { network: { outbound: { mode: 'enabled', proxy } } })
+    expect(JSON.stringify(await validate(dto))).toContain('"property":"proxy"')
+  })
+
   it('accepts supported allow_net entry types', async () => {
     const errors = await validate(
       plainToInstance(CreateBoxDto, {
