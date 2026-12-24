@@ -129,6 +129,44 @@ lifetimes, and reports cleanup failures. It is outside the production smoke
 selection because it uses checkpoint storage and multiple guest lifecycles. Loopback, mock-storage and
 native stub checks do not satisfy this real VM/storage acceptance case.
 
+#### Full memory checkpoints
+
+`test_full_memory_checkpoint_preserves_live_state_on_restore` captures a live
+`started` Box with `CheckpointOptions(kind="full")`, deletes the source Box,
+and restores a new Box from the independent archive. It checks `kind == "full"`,
+positive `memory_size_bytes`, inventory visibility, inherited `auto_stop` /
+`auto_delete` policy, a tmpfs marker under `/dev/shm`, a running background
+process matching the captured PID and `/proc/<pid>/cmdline`, a disk marker
+under `/workspace`, and post-restore command execution.
+
+Server and Runner prerequisites:
+
+- API: `CHECKPOINTS_ENABLED=true`, `MEMORY_CHECKPOINTS_ENABLED=true`, and
+  checkpoint archive storage (`CHECKPOINT_ARCHIVE_PREFIX`, etc.).
+- Runner: a Linux `x86_64` KVM host configured with `BOXLITE_KERNEL_PATH` so
+  restore has `custom-kernel` support and healthcheck advertises
+  `memory_checkpoint` (`linux/amd64`, valid host CPU identity, and non-empty
+  `BOXLITE_KERNEL_PATH`). Creating a new native source box for capture uses
+  `BOXLITE_VMM=native` and `BOXLITE_KERNEL_PATH`.
+
+By default, the test skips when `capabilities.memory_checkpoints_enabled` is
+not `true` (a non-200 `/v1/config` response still fails). Set
+`BOXLITE_E2E_REQUIRE_FULL_CHECKPOINT=1` to assert that both
+`capabilities.checkpoints_enabled` and `capabilities.memory_checkpoints_enabled`
+are `true` instead of skipping:
+
+```bash
+BOXLITE_E2E_REQUIRE_FULL_CHECKPOINT=1 \
+  make test:e2e E2E_ARGS='cases/test_checkpoints.py -k full_memory_checkpoint'
+```
+
+Against a remote REST API:
+
+```bash
+BOXLITE_E2E_REQUIRE_FULL_CHECKPOINT=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 \
+  make test:rest:e2e AUTH=api-key FILTER=full_memory_checkpoint
+```
+
 ### Agents console rollout
 
 Use a hosted profile with Box write access. Set the expected value independently

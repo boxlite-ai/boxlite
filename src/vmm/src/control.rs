@@ -241,6 +241,19 @@ impl VmControl {
         self.memory()?.request(timeout, MemoryRequest::Status)
     }
 
+    /// Reads memory status and retained empty slot MiB when the device is active.
+    /// Returns `Ok(None)` only when the device is neither closed nor paused, is
+    /// inactive, and has zero requested, plugged, and retained-empty mapped memory.
+    /// Otherwise returns `WouldBlock` while paused, while cold-restored before
+    /// resume, while inactive with non-zero hotplug state, or when the control
+    /// queue is full.
+    pub fn memory_status_if_active(
+        &self,
+        timeout: Duration,
+    ) -> io::Result<Option<(MemoryStatus, u32)>> {
+        self.memory()?.request_status_if_active(timeout)
+    }
+
     fn memory(&self) -> io::Result<&memory::MemorySender> {
         self.memory.as_ref().ok_or_else(|| {
             io::Error::new(

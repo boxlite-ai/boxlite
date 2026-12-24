@@ -369,6 +369,50 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     expect(importJob.getPayload()).toMatchObject({ kind: 'full', archive: metadata })
   })
 
+  it('records source CPU metadata for full checkpoints and fails closed on mismatched or null runner fingerprints', async () => {
+    settings.memoryEnabled = true
+    runner.capabilities = ['memory_checkpoint']
+    runner.cpuModel = 'Intel(R) Xeon(R) Platinum 8481C'
+    runner.cpuFingerprint = 'x86_64:intel:6-143-8:avx512f'
+    await dataSource.getRepository(Runner).save(runner)
+
+    const diskBox = await source('disk-cpu-source')
+    const diskCp = await service.create(organizationId, diskBox.id, 'disk-cpu', 'disk')
+    expect(diskCp.sourceCpuModel).toBeNull()
+    expect(diskCp.sourceCpuFingerprint).toBeNull()
+
+    const fullBox = await fullSource('full-cpu-source')
+    const fullCp = await service.create(organizationId, fullBox.id, 'full-cpu', 'full')
+    expect(fullCp.sourceCpuModel).toBe(runner.cpuModel)
+    expect(fullCp.sourceCpuFingerprint).toBe(runner.cpuFingerprint)
+
+    const metadata = { ...archive(fullCp), memorySizeBytes: 0 }
+    if (!fullCp.exportJobId) throw new Error('expected exportJobId on full checkpoint')
+    await finish(fullCp.exportJobId, metadata)
+    const uploading = await service.get(organizationId, fullCp.id)
+    expect(uploading.sourceCpuModel).toBe(runner.cpuModel)
+    expect(uploading.sourceCpuFingerprint).toBe(runner.cpuFingerprint)
+    if (!uploading.activeJobId) throw new Error('expected activeJobId on uploading checkpoint')
+    await finish(uploading.activeJobId, metadata)
+
+    const restore = () => recovery.createBox(organization, fullCp.id, 'full-cpu-target', undefined)
+    await dataSource.getRepository(Runner).update(runner.id, { cpuFingerprint: 'x86_64:amd:25-1-1' })
+    await expect(restore()).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
+    expect(runnerSelection.getRandomAvailableRunner).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requiredCapability: 'memory_checkpoint',
+        requiredCpuFingerprint: 'x86_64:intel:6-143-8:avx512f',
+      }),
+    )
+
+    await dataSource.getRepository(Runner).update(runner.id, { cpuFingerprint: null })
+    await expect(restore()).rejects.toMatchObject({ status: 503, response: { code: 'upstream_unavailable' } })
+
+    await dataSource.getRepository(Runner).update(runner.id, { cpuFingerprint: 'x86_64:intel:6-143-8:avx512f' })
+    const restored = await restore()
+    expect(restored.runnerId).toBe(runner.id)
+  })
+
   it.each([
     ['full', 'export', undefined],
     ['full', 'export', -1],

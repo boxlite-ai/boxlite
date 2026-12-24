@@ -15,7 +15,12 @@ import uuid
 import pytest
 import pytest_asyncio
 from box_cleanup import remove_box
-from conftest import E2E_AUTO_DELETE_SECONDS, E2E_AUTO_STOP_SECONDS, drain
+from conftest import (
+    E2E_AUTO_DELETE_SECONDS,
+    E2E_AUTO_STOP_SECONDS,
+    drain,
+    wait_for_box_state,
+)
 from e2e_auth import request_json
 
 import boxlite
@@ -379,3 +384,120 @@ async def test_provider_sibling_restores(rt, image, checkpoint_resources):
         assert await shell(right, read) == "onetwo"
     finally:
         await remove_box(rt, right.id)
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.timeout(360)
+async def test_full_memory_checkpoint_preserves_live_state_on_restore(
+    rt, image, checkpoint_resources
+):
+    status, config = await asyncio.to_thread(request_json, "GET", "/v1/config")
+    assert status == 200 and isinstance(config, dict), (
+        f"Cannot inspect /v1/config capabilities (HTTP {status})"
+    )
+    capabilities = config.get("capabilities") or {}
+    checkpoints_enabled = capabilities.get("checkpoints_enabled") is True
+    memory_enabled = capabilities.get("memory_checkpoints_enabled") is True
+    if os.getenv("BOXLITE_E2E_REQUIRE_FULL_CHECKPOINT") == "1":
+        assert checkpoints_enabled and memory_enabled, (
+            "Enable CHECKPOINTS_ENABLED=true and MEMORY_CHECKPOINTS_ENABLED=true "
+            "with a native memory-checkpoint Runner before running this case"
+        )
+    elif not memory_enabled:
+        pytest.skip("requires capabilities.memory_checkpoints_enabled=true")
+    else:
+        assert checkpoints_enabled, (
+            "capabilities.memory_checkpoints_enabled requires capabilities.checkpoints_enabled=true"
+        )
+
+    names, owned = checkpoint_resources
+    owned.update(names.values())
+    token = uuid.uuid4().hex
+    disk_marker = f"disk-{token}"
+    mem_marker = f"mem-{token}"
+    source = await rt.create(
+        boxlite.BoxOptions(
+            image=image,
+            cpus=1,
+            memory_mib=512,
+            env=[("CHECKPOINT_FULL_E2E", token)],
+        ),
+        name=names["source"],
+    )
+    pid = (
+        await shell(
+            source,
+            f"""
+            set -eu
+            test "$(awk '$5 == "/dev/shm" {{ for (i = 1; i <= NF; i++) if ($i == "-") {{ print $(i + 1); exit }} }}' /proc/self/mountinfo)" = tmpfs
+            mkdir -p /workspace
+            printf '%s' '{disk_marker}' > /workspace/ckpt-disk.txt
+            sync
+            sh -c 'printf "%s" "$1" > /dev/shm/ckpt-live && sleep 300; :' _ '{mem_marker}' </dev/null >/dev/null 2>&1 &
+            pid=$!
+            printf '%s' "$pid" > /dev/shm/ckpt-live.pid
+            i=0
+            while [ ! -s /dev/shm/ckpt-live ] && [ "$i" -lt 50 ]; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+            test "$(cat /dev/shm/ckpt-live)" = '{mem_marker}'
+            kill -0 "$pid"
+            tr '\\000' ' ' < "/proc/$pid/cmdline" | grep -F '{mem_marker}' >/dev/null
+            printf '%s' "$pid"
+            """,
+        )
+    ).strip()
+    assert pid.isdigit() and int(pid) > 0, f"Unexpected background PID: {pid!r}"
+
+    # Full checkpoints capture live RAM and device state from a running Box.
+    await wait_for_box_state(
+        rt, source.id, "running", timeout=LIFECYCLE_TIMEOUT_SECONDS
+    )
+    created = await rt.checkpoints.create(
+        source.id, names["archive"], options=boxlite.CheckpointOptions(kind="full")
+    )
+    assert created.kind == "full"
+    checkpoint = await ready_checkpoint(rt.checkpoints, created.id)
+    assert checkpoint.kind == "full"
+    assert checkpoint.memory_size_bytes is not None and checkpoint.memory_size_bytes > 0
+    listed = [item for item in await rt.checkpoints.list() if item.id == checkpoint.id]
+    assert len(listed) == 1
+    assert listed[0].name == names["archive"]
+    assert listed[0].kind == "full"
+    assert listed[0].state == "ready"
+    assert listed[0].source_box_id == source.id
+
+    await remove_box(rt, source.id, timeout=LIFECYCLE_TIMEOUT_SECONDS)
+    retained = await rt.checkpoints.get(checkpoint.id)
+    assert retained.state == "ready"
+    assert retained.kind == "full"
+
+    copy = await rt.create(
+        boxlite.BoxOptions(checkpoint=checkpoint.id), name=names["copy"]
+    )
+    assert copy.id != source.id
+    copy_info = await rt.get_info(copy.id)
+    assert copy_info is not None
+    assert copy_info.auto_stop == E2E_AUTO_STOP_SECONDS
+    assert copy_info.auto_delete == E2E_AUTO_DELETE_SECONDS
+
+    live_state = await shell(
+        copy,
+        f"""
+        set -eu
+        pid=$(cat /dev/shm/ckpt-live.pid)
+        test "$pid" = '{pid}'
+        kill -0 "$pid"
+        test -d "/proc/$pid"
+        tr '\\000' ' ' < "/proc/$pid/cmdline" | grep -F '{mem_marker}' >/dev/null
+        mem=$(cat /dev/shm/ckpt-live)
+        disk=$(cat /workspace/ckpt-disk.txt)
+        kill "$pid" 2>/dev/null || true
+        rm -f /dev/shm/ckpt-live /dev/shm/ckpt-live.pid
+        printf '%s\n%s\n%s' "$CHECKPOINT_FULL_E2E" "$mem" "$disk"
+        """,
+    )
+    assert live_state == f"{token}\n{mem_marker}\n{disk_marker}"
+    assert (await shell(copy, "printf ok")).strip() == "ok"

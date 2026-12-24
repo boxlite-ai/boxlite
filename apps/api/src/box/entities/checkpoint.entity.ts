@@ -61,6 +61,8 @@ export class Checkpoint {
   // Historical source identity, deliberately without a source box foreign key.
   @Column() sourceBoxId: string
   @Column('uuid') sourceRunnerId: string
+  @Column({ type: 'varchar', nullable: true }) sourceCpuModel: string | null
+  @Column({ type: 'varchar', nullable: true }) sourceCpuFingerprint: string | null
   @Column('varchar') sourceState: BoxState
   @Column({ type: 'varchar', default: 'creating' }) state: CheckpointState
   @Column({ type: 'varchar', default: 'disk' }) kind: CheckpointKind

@@ -90,6 +90,12 @@ export class GetRunnerParams {
   requiresPrivileged?: boolean
   accepts?: (runner: Runner) => boolean
   requiredCapability?: string
+  requiredCpuFingerprint?: string
+}
+
+function normalizeCpuMetadata(value: string | null | undefined): string | null {
+  const trimmed = value?.trim()
+  return trimmed ? trimmed : null
 }
 
 @Injectable()
@@ -410,6 +416,10 @@ export class RunnerService {
       runnerFilter.supportsPrivileged = true
     }
 
+    if (params.requiredCpuFingerprint !== undefined) {
+      runnerFilter.cpuFingerprint = params.requiredCpuFingerprint
+    }
+
     const loadTopRunners = async () => {
       // A selection that races an invalidation must not repopulate the per-id caches.
       const lookupGeneration = this.runnerLookupGeneration
@@ -516,6 +526,8 @@ export class RunnerService {
       infoFailed?: boolean
       nestedVirtualizationEnabled?: boolean
       capabilities?: string[]
+      cpuModel?: string
+      cpuFingerprint?: string
     },
     dataDiskRef?: RunnerDataDiskRef,
   ): Promise<void> {
@@ -545,6 +557,8 @@ export class RunnerService {
       // field) loses it on the next heartbeat, so dispatch can never trust a
       // capability the running binary no longer has.
       updateData.capabilities = context?.capabilities ?? null
+      updateData.cpuModel = normalizeCpuMetadata(context?.cpuModel)
+      updateData.cpuFingerprint = normalizeCpuMetadata(context?.cpuFingerprint)
     }
 
     if (domain) {
@@ -1201,7 +1215,9 @@ export class RunnerService {
       changed('class') ||
       changed('region') ||
       changed('supportsPrivileged') ||
-      changed('capabilities')
+      changed('capabilities') ||
+      changed('cpuModel') ||
+      changed('cpuFingerprint')
     )
   }
 

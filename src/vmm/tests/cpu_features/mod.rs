@@ -9,7 +9,7 @@ use std::{error::Error as _, io};
 
 use boxlite_hypervisor::X86CpuidEntry;
 
-use super::{X86MemoryCaps, preflight_x86, vcpu_cpuid};
+use super::{X86MemoryCaps, check_snapshot_vcpu_compat, preflight_x86, vcpu_cpuid};
 use crate::{error::Error, x86_boot_layout::PageSize};
 
 fn entry(leaf: u32, [eax, ebx, ecx, edx]: [u32; 4]) -> X86CpuidEntry {
@@ -361,4 +361,493 @@ fn nested_virtualization_requires_vendor_features() {
     assert_eq!(subleaves(&cpu, 1)[0].ecx & 32, 0);
     assert_eq!(subleaves(&cpu, 0x8000_0001)[0].ecx & 4, 4);
     assert_eq!(subleaves(&cpu, 0x8000_000a)[0].ebx, 2);
+}
+
+fn subleaf_entry(leaf: u32, subleaf: u32, [eax, ebx, ecx, edx]: [u32; 4]) -> X86CpuidEntry {
+    X86CpuidEntry {
+        leaf,
+        subleaf,
+        subleaf_required: true,
+        eax,
+        ebx,
+        ecx,
+        edx,
+    }
+}
+
+fn host_compat_intel() -> Vec<X86CpuidEntry> {
+    vec![
+        vendor(b"GenuineIntel"),
+        entry(1, [0x000a_06a4, 0, 0x76da_3203, 0x078b_fbff]),
+        subleaf_entry(7, 0, [0, 0x0000_1234, 0x0000_0020, 0x0000_0008]),
+        subleaf_entry(7, 1, [0, 0x0000_0000, 0x0000_0000, 0x0000_0000]),
+        entry(0x8000_0001, [0, 0, 0x0000_0121, 0x2c10_0800]),
+        subleaf_entry(0xd, 0, [0x0000_00e7, 0x0000_0a88, 0x0000_1200, 0x0000_0000]),
+        subleaf_entry(0xd, 1, [0x0000_000f, 0x0000_0a80, 0x0000_0000, 0x0000_0000]),
+    ]
+}
+
+fn host_compat_amd() -> Vec<X86CpuidEntry> {
+    vec![
+        vendor(b"AuthenticAMD"),
+        entry(1, [0x00a1_0f11, 0, 0x7efa_3203, 0x178b_fbff]),
+        subleaf_entry(7, 0, [0, 0x219c_97a9, 0x0040_0004, 0x0000_0000]),
+        entry(0x8000_0001, [0, 0, 0x0040_0001, 0x2fd3_fbff]),
+        subleaf_entry(0xd, 0, [0x0000_0007, 0x0000_0340, 0x0000_0340, 0x0000_0000]),
+    ]
+}
+
+#[test]
+fn snapshot_cpu_compat_accepts_matching_intel_and_amd_with_synthesized_bits_and_subleaves() {
+    for (host, xsave_words) in [(host_compat_intel(), 1152), (host_compat_amd(), 1024)] {
+        let mut snap = vcpu_cpuid(&host, 1, 2, Default::default());
+        // Host leaf 1 does not advertise HYPERVISOR, TSC_DEADLINE, or HTT,
+        // but vcpu_cpuid synthesizes them for multi-vCPU guests.
+        let leaf_1 = snap.iter_mut().find(|e| e.leaf == 1).unwrap();
+        leaf_1.ecx |= (1 << 31) | (1 << 24);
+        leaf_1.edx |= 1 << 28;
+        // All-zero non-zero subleaves and dynamic 0xD:1 EBX are accepted;
+        // unvalidated subleaves must not be mistaken for subleaf 0.
+        snap.push(subleaf_entry(7, 1, [0, 0, 0, 0]));
+        snap.push(subleaf_entry(7, 3, [1 << 31, 1 << 31, 1 << 31, 1 << 31]));
+        snap.push(subleaf_entry(0xd, 1, [0, 1 << 31, 0, 0]));
+
+        check_snapshot_vcpu_compat(0, &snap, xsave_words, &host).unwrap();
+    }
+}
+
+#[test]
+fn snapshot_cpu_compat_rejects_vendor_mismatch_and_missing_vendor() {
+    let intel_host = host_compat_intel();
+    let amd_host = host_compat_amd();
+
+    let err = check_snapshot_vcpu_compat(1, &amd_host, 1024, &intel_host).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("vCPU 1"), "{err}");
+    assert!(err.to_string().contains("AuthenticAMD"), "{err}");
+    assert!(err.to_string().contains("GenuineIntel"), "{err}");
+
+    let missing_snap = &intel_host[1..];
+    let err = check_snapshot_vcpu_compat(0, missing_snap, 1024, &intel_host).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("missing CPUID vendor"), "{err}");
+
+    let missing_host = &intel_host[1..];
+    let err = check_snapshot_vcpu_compat(0, &intel_host, 1024, missing_host).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(
+        err.to_string().contains("host CPUID missing vendor"),
+        "{err}"
+    );
+}
+
+#[test]
+fn snapshot_cpu_compat_rejects_missing_feature_bits_by_leaf_and_register() {
+    let host = host_compat_intel();
+    let cases = [
+        (1, 0, [0, 0, 1 << 2, 0], "leaf 0x1", "ECX", "0x4"),
+        (1, 0, [0, 0, 0, 1 << 30], "leaf 0x1", "EDX", "0x40000000"),
+        (7, 0, [0, 1 << 16, 0, 0], "leaf 0x7", "EBX", "0x10000"),
+        (7, 0, [0, 0, 1 << 7, 0], "leaf 0x7", "ECX", "0x80"),
+        (7, 0, [0, 0, 0, 1 << 20], "leaf 0x7", "EDX", "0x100000"),
+        (
+            0x8000_0001,
+            0,
+            [0, 0, 1 << 6, 0],
+            "leaf 0x80000001",
+            "ECX",
+            "0x40",
+        ),
+        (
+            0x8000_0001,
+            0,
+            [0, 0, 0, 1 << 30],
+            "leaf 0x80000001",
+            "EDX",
+            "0x40000000",
+        ),
+        (0xd, 0, [1 << 9, 0, 0, 0], "leaf 0xd", "EAX", "0x200"),
+        (0xd, 0, [0, 0, 0, 1 << 3], "leaf 0xd", "EDX", "0x8"),
+    ];
+
+    for (leaf, subleaf, [eax, ebx, ecx, edx], leaf_str, reg_str, mask_str) in cases {
+        let mut snap = host.clone();
+        let target = snap
+            .iter_mut()
+            .find(|e| e.leaf == leaf && e.subleaf == subleaf)
+            .unwrap();
+        target.eax |= eax;
+        target.ebx |= ebx;
+        target.ecx |= ecx;
+        target.edx |= edx;
+
+        let err = check_snapshot_vcpu_compat(2, &snap, 1024, &host).unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+        assert!(msg.contains("vCPU 2"), "{msg}");
+        assert!(msg.contains(leaf_str), "{msg}");
+        assert!(msg.contains(reg_str), "{msg}");
+        assert!(msg.contains(mask_str), "{msg}");
+    }
+
+    // Duplicate subleaf 0 entry cannot bypass the check.
+    let mut dup = host.clone();
+    dup.push(subleaf_entry(7, 0, [0, 1 << 16, 0, 0]));
+    let err = check_snapshot_vcpu_compat(0, &dup, 1024, &host).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("0x10000"), "{err}");
+
+    // Snapshot omitting leaf 0xD:0 is accepted; host omitting 0xD:0 rejects nonzero XCR0 bits.
+    let snap_without_0xd: Vec<_> = host.iter().copied().filter(|e| e.leaf != 0xd).collect();
+    let host_without_0xd = snap_without_0xd.clone();
+    check_snapshot_vcpu_compat(0, &snap_without_0xd, 1024, &host_without_0xd).unwrap();
+    let err = check_snapshot_vcpu_compat(0, &host, 1024, &host_without_0xd).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("leaf 0xd"), "{err}");
+    assert!(err.to_string().contains("EAX"), "{err}");
+}
+
+#[test]
+fn snapshot_cpu_compat_checks_xsave_bounds() {
+    let host_intel = host_compat_intel(); // 0xD:0 ECX = 0x1200 (4608 bytes = 1152 words)
+    let host_amd = host_compat_amd(); // 0xD:0 ECX = 0x340 (832 bytes < 4096 -> floor 4096)
+    let host_no_0xd: Vec<_> = host_intel
+        .iter()
+        .copied()
+        .filter(|e| e.leaf != 0xd)
+        .collect();
+    let snap_no_0xd = host_no_0xd.clone();
+
+    // Undersized (including empty) XSAVE is rejected.
+    for words in [0, 1, 1023] {
+        let err = check_snapshot_vcpu_compat(0, &host_intel, words, &host_intel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains(&(words * 4).to_string()), "{err}");
+        assert!(err.to_string().contains("4096"), "{err}");
+    }
+
+    // Intel max = 4608 bytes.
+    check_snapshot_vcpu_compat(0, &host_intel, 1024, &host_intel).unwrap();
+    check_snapshot_vcpu_compat(0, &host_intel, 1152, &host_intel).unwrap();
+    let err = check_snapshot_vcpu_compat(0, &host_intel, 1153, &host_intel).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("4612"), "{err}");
+    assert!(err.to_string().contains("4608"), "{err}");
+
+    // AMD ECX < 4096 still permits legacy 4096 bytes and rejects > 4096.
+    check_snapshot_vcpu_compat(0, &host_amd, 1024, &host_amd).unwrap();
+    let err = check_snapshot_vcpu_compat(0, &host_amd, 1025, &host_amd).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("4100"), "{err}");
+    assert!(err.to_string().contains("4096"), "{err}");
+
+    // Missing host leaf 0xD:0 falls back to 4096 bytes.
+    check_snapshot_vcpu_compat(0, &snap_no_0xd, 1024, &host_no_0xd).unwrap();
+    let err = check_snapshot_vcpu_compat(0, &snap_no_0xd, 1025, &host_no_0xd).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("4100"), "{err}");
+    assert!(err.to_string().contains("4096"), "{err}");
+}
+
+#[test]
+fn snapshot_cpu_compat_ignores_cr4_mirrored_bits_but_checks_backing_features() {
+    const XSAVE: u32 = 1 << 26;
+    const OSXSAVE: u32 = 1 << 27;
+    const PKU: u32 = 1 << 3;
+    const OSPKE: u32 = 1 << 4;
+
+    let mut host = host_compat_intel();
+    host.iter_mut().find(|e| e.leaf == 1).unwrap().ecx |= XSAVE;
+    host.iter_mut()
+        .find(|e| e.leaf == 7 && e.subleaf == 0)
+        .unwrap()
+        .ecx |= PKU;
+
+    // KVM omits CR4-mirrored OSXSAVE and OSPKE from KVM_GET_SUPPORTED_CPUID.
+    let mut snap = host.clone();
+    snap.iter_mut().find(|e| e.leaf == 1).unwrap().ecx |= OSXSAVE;
+    snap.iter_mut()
+        .find(|e| e.leaf == 7 && e.subleaf == 0)
+        .unwrap()
+        .ecx |= OSPKE;
+    check_snapshot_vcpu_compat(0, &snap, 1024, &host).unwrap();
+
+    // Missing backing XSAVE bit (leaf 1 ECX bit 26) is still rejected.
+    let mut host_no_xsave = host.clone();
+    host_no_xsave.iter_mut().find(|e| e.leaf == 1).unwrap().ecx &= !XSAVE;
+    let err = check_snapshot_vcpu_compat(0, &snap, 1024, &host_no_xsave).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("leaf 0x1"), "{msg}");
+    assert!(msg.contains("ECX"), "{msg}");
+    assert!(msg.contains("0x4000000"), "{msg}");
+
+    // Missing backing PKU bit (leaf 7:0 ECX bit 3) is still rejected.
+    let mut host_no_pku = host;
+    host_no_pku
+        .iter_mut()
+        .find(|e| e.leaf == 7 && e.subleaf == 0)
+        .unwrap()
+        .ecx &= !PKU;
+    let err = check_snapshot_vcpu_compat(0, &snap, 1024, &host_no_pku).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("leaf 0x7"), "{msg}");
+    assert!(msg.contains("ECX"), "{msg}");
+    assert!(msg.contains("0x8"), "{msg}");
+}
+
+#[test]
+fn snapshot_cpu_compat_checks_nonzero_subleaves() {
+    let mut host_with_all = host_compat_intel();
+    host_with_all
+        .iter_mut()
+        .find(|e| e.leaf == 7 && e.subleaf == 1)
+        .unwrap()
+        .eax = 1 << 4; // AVX_VNNI
+    host_with_all.push(subleaf_entry(7, 2, [0, 0, 0, 0x0000_0005]));
+    host_with_all
+        .iter_mut()
+        .find(|e| e.leaf == 0xd && e.subleaf == 1)
+        .unwrap()
+        .ecx = 0x0000_0001;
+
+    // Matching 0x7:1, 0x7:2, and 0xD:1 pass even when dynamic 0xD:1 EBX differs.
+    let mut matching_snap = host_with_all.clone();
+    matching_snap
+        .iter_mut()
+        .find(|e| e.leaf == 0xd && e.subleaf == 1)
+        .unwrap()
+        .ebx = 0x0000_0d00;
+    check_snapshot_vcpu_compat(0, &matching_snap, 1024, &host_with_all).unwrap();
+
+    // Host without 0x7:1 / 0x7:2 / 0xD:1 accepts all-zero feature registers
+    // (and ignores dynamic 0xD:1 EBX).
+    let host_without_subleaves: Vec<_> = host_with_all
+        .iter()
+        .copied()
+        .filter(|e| {
+            !matches!(
+                (e.leaf, e.subleaf, e.subleaf_required),
+                (7, 1, true) | (7, 2, true) | (0xd, 1, true)
+            )
+        })
+        .collect();
+    let mut zero_subleaf_snap = host_without_subleaves.clone();
+    zero_subleaf_snap.push(subleaf_entry(7, 1, [0, 0, 0, 0]));
+    zero_subleaf_snap.push(subleaf_entry(7, 2, [0, 0, 0, 0]));
+    zero_subleaf_snap.push(subleaf_entry(0xd, 1, [0, 0x0000_0d00, 0, 0]));
+    check_snapshot_vcpu_compat(0, &zero_subleaf_snap, 1024, &host_without_subleaves).unwrap();
+
+    // Host has the subleaf, but snapshot requests unsupported feature bits.
+    let present_cases = [
+        (7, 1, [1 << 5, 0, 0, 0], "leaf 0x7 subleaf 1", "EAX", "0x20"),
+        (7, 1, [0, 1 << 0, 0, 0], "leaf 0x7 subleaf 1", "EBX", "0x1"),
+        (7, 1, [0, 0, 1 << 1, 0], "leaf 0x7 subleaf 1", "ECX", "0x2"),
+        (7, 1, [0, 0, 0, 1 << 4], "leaf 0x7 subleaf 1", "EDX", "0x10"),
+        (7, 2, [0, 0, 0, 1 << 3], "leaf 0x7 subleaf 2", "EDX", "0x8"),
+        (
+            0xd,
+            1,
+            [1 << 4, 0, 0, 0],
+            "leaf 0xd subleaf 1",
+            "EAX",
+            "0x10",
+        ),
+        (
+            0xd,
+            1,
+            [0, 0, 1 << 8, 0],
+            "leaf 0xd subleaf 1",
+            "ECX",
+            "0x100",
+        ),
+        (
+            0xd,
+            1,
+            [0, 0, 0, 1 << 3],
+            "leaf 0xd subleaf 1",
+            "EDX",
+            "0x8",
+        ),
+    ];
+    for (leaf, subleaf, bits, leaf_str, reg_str, mask_str) in present_cases {
+        let host_entry = host_with_all
+            .iter()
+            .find(|e| e.leaf == leaf && e.subleaf_required && e.subleaf == subleaf)
+            .unwrap();
+        assert_eq!(bits[0] & host_entry.eax, 0);
+        assert_eq!(bits[1] & host_entry.ebx, 0);
+        assert_eq!(bits[2] & host_entry.ecx, 0);
+        assert_eq!(bits[3] & host_entry.edx, 0);
+
+        let mut snap = host_with_all.clone();
+        let target = snap
+            .iter_mut()
+            .find(|e| e.leaf == leaf && e.subleaf_required && e.subleaf == subleaf)
+            .unwrap();
+        target.eax |= bits[0];
+        target.ebx |= bits[1];
+        target.ecx |= bits[2];
+        target.edx |= bits[3];
+
+        let err = check_snapshot_vcpu_compat(2, &snap, 1024, &host_with_all).unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+        assert!(msg.contains("vCPU 2"), "{msg}");
+        assert!(msg.contains(leaf_str), "{msg}");
+        assert!(msg.contains(reg_str), "{msg}");
+        assert!(msg.contains(mask_str), "{msg}");
+    }
+
+    // Host omits the subleaf completely; any non-zero validated bit fails against 0.
+    let missing_cases = [
+        (7, 1, [1 << 4, 0, 0, 0], "leaf 0x7 subleaf 1", "EAX", "0x10"),
+        (7, 1, [0, 1 << 0, 0, 0], "leaf 0x7 subleaf 1", "EBX", "0x1"),
+        (7, 1, [0, 0, 1 << 1, 0], "leaf 0x7 subleaf 1", "ECX", "0x2"),
+        (7, 1, [0, 0, 0, 1 << 4], "leaf 0x7 subleaf 1", "EDX", "0x10"),
+        (7, 2, [0, 0, 0, 1 << 0], "leaf 0x7 subleaf 2", "EDX", "0x1"),
+        (
+            0xd,
+            1,
+            [1 << 0, 0, 0, 0],
+            "leaf 0xd subleaf 1",
+            "EAX",
+            "0x1",
+        ),
+        (
+            0xd,
+            1,
+            [0, 0, 1 << 8, 0],
+            "leaf 0xd subleaf 1",
+            "ECX",
+            "0x100",
+        ),
+        (
+            0xd,
+            1,
+            [0, 0, 0, 1 << 3],
+            "leaf 0xd subleaf 1",
+            "EDX",
+            "0x8",
+        ),
+    ];
+    for (leaf, subleaf, bits, leaf_str, reg_str, mask_str) in missing_cases {
+        let mut snap = host_without_subleaves.clone();
+        snap.push(subleaf_entry(leaf, subleaf, bits));
+
+        let err = check_snapshot_vcpu_compat(3, &snap, 1024, &host_without_subleaves).unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+        assert!(msg.contains("vCPU 3"), "{msg}");
+        assert!(msg.contains(leaf_str), "{msg}");
+        assert!(msg.contains(reg_str), "{msg}");
+        assert!(msg.contains(mask_str), "{msg}");
+    }
+
+    // Conflicting duplicate host entries for a non-zero subleaf are rejected.
+    let mut conflicting_host = host_with_all.clone();
+    conflicting_host.push(subleaf_entry(7, 1, [1 << 5, 0, 0, 0]));
+    let err = check_snapshot_vcpu_compat(0, &matching_snap, 1024, &conflicting_host).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("conflicting"), "{msg}");
+    assert!(msg.contains("leaf 0x7 subleaf 1"), "{msg}");
+}
+
+#[test]
+fn snapshot_cpu_compat_checks_amd_ext_features_2_eax() {
+    const LEAF_AMD_EXT2: u32 = 0x8000_0021;
+    const HOST_BITS: u32 = (1 << 0) | (1 << 2);
+    const NULL_SEL_CLR_BASE: u32 = 1 << 6; // EAX bit 6 (bit 8 is AUTOIBRS)
+    assert_eq!(NULL_SEL_CLR_BASE & HOST_BITS, 0);
+
+    let mut host_with_ext2 = host_compat_amd();
+    host_with_ext2.push(entry(LEAF_AMD_EXT2, [HOST_BITS, 0, 0, 0]));
+
+    // 1. Matching 0x8000_0021 EAX and a strict subset pass.
+    let snap_matching = host_with_ext2.clone();
+    check_snapshot_vcpu_compat(0, &snap_matching, 1024, &host_with_ext2).unwrap();
+
+    let mut snap_subset = host_with_ext2.clone();
+    snap_subset
+        .iter_mut()
+        .find(|e| e.leaf == LEAF_AMD_EXT2)
+        .unwrap()
+        .eax = 1 << 0;
+    check_snapshot_vcpu_compat(0, &snap_subset, 1024, &host_with_ext2).unwrap();
+
+    // 2. Host has 0x8000_0021 but lacks a requested bit.
+    let mut snap_missing_bit = host_with_ext2.clone();
+    snap_missing_bit
+        .iter_mut()
+        .find(|e| e.leaf == LEAF_AMD_EXT2)
+        .unwrap()
+        .eax |= NULL_SEL_CLR_BASE;
+    let err = check_snapshot_vcpu_compat(1, &snap_missing_bit, 1024, &host_with_ext2).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("vCPU 1"), "{msg}");
+    assert!(msg.contains("leaf 0x80000021 subleaf 0 EAX"), "{msg}");
+    assert!(msg.contains("missing 0x40"), "{msg}");
+
+    // 3. Host omits 0x8000_0021: snapshot eax == 0 passes, eax != 0 fails closed.
+    let host_without_ext2 = host_compat_amd();
+    let mut snap_zero = host_without_ext2.clone();
+    snap_zero.push(entry(LEAF_AMD_EXT2, [0, 0, 0, 0]));
+    check_snapshot_vcpu_compat(0, &snap_zero, 1024, &host_without_ext2).unwrap();
+
+    let mut snap_nonzero = host_without_ext2.clone();
+    snap_nonzero.push(entry(LEAF_AMD_EXT2, [NULL_SEL_CLR_BASE, 0, 0, 0]));
+    let err = check_snapshot_vcpu_compat(2, &snap_nonzero, 1024, &host_without_ext2).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("vCPU 2"), "{msg}");
+    assert!(msg.contains("leaf 0x80000021 subleaf 0 EAX"), "{msg}");
+    assert!(msg.contains("missing 0x40"), "{msg}");
+
+    // 4. Conflicting duplicate host 0x8000_0021 entries are rejected.
+    let mut conflicting_host = host_with_ext2.clone();
+    conflicting_host.push(entry(
+        LEAF_AMD_EXT2,
+        [HOST_BITS | NULL_SEL_CLR_BASE, 0, 0, 0],
+    ));
+    let err = check_snapshot_vcpu_compat(0, &snap_matching, 1024, &conflicting_host).unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("conflicting"), "{msg}");
+    assert!(msg.contains("leaf 0x80000021 subleaf 0"), "{msg}");
+
+    // 5. Non-zero significant subleaves are rejected on non-indexed leaves
+    // regardless of whether the host advertises the leaf or EAX is zero.
+    for (host, leaf, leaf_str, bits) in [
+        (
+            &host_with_ext2,
+            LEAF_AMD_EXT2,
+            "0x80000021",
+            NULL_SEL_CLR_BASE,
+        ),
+        (
+            &host_without_ext2,
+            LEAF_AMD_EXT2,
+            "0x80000021",
+            NULL_SEL_CLR_BASE,
+        ),
+        (&host_without_ext2, LEAF_AMD_EXT2, "0x80000021", 0),
+        (&host_with_ext2, 1, "0x1", 0),
+        (&host_with_ext2, 0x8000_0001, "0x80000001", 0),
+    ] {
+        let mut snap = host.clone();
+        snap.push(subleaf_entry(leaf, 1, [bits, 0, 0, 0]));
+        let err = check_snapshot_vcpu_compat(3, &snap, 1024, host).unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{msg}");
+        assert!(msg.contains("vCPU 3"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "unexpected non-zero subleaf 1 for CPUID leaf {leaf_str}"
+            )),
+            "{msg}"
+        );
+    }
 }

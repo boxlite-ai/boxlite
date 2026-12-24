@@ -62,7 +62,41 @@ describe('RunnerController healthcheck curated image handback', () => {
       undefined,
       'v0.0.0-dev',
       undefined,
-      { nestedVirtualizationEnabled: undefined, capabilities: undefined },
+      {
+        nestedVirtualizationEnabled: undefined,
+        capabilities: undefined,
+        cpuModel: undefined,
+        cpuFingerprint: undefined,
+      },
+      undefined,
+    )
+  })
+
+  it('forwards reported cpuModel and cpuFingerprint to health persistence', async () => {
+    const { controller, runnerService } = makeController()
+    const report = Object.assign(new RunnerHealthcheckDto(), {
+      appVersion: 'v0.0.0-dev',
+      cpuModel: 'Intel(R) Xeon(R) Platinum 8481C',
+      cpuFingerprint: 'x86_64:intel:6-143-8:avx512f',
+    })
+
+    await controller.runnerHealthcheck({ runnerId } as any, report)
+
+    expect(runnerService.updateRunnerHealth).toHaveBeenCalledWith(
+      runnerId,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'v0.0.0-dev',
+      undefined,
+      {
+        nestedVirtualizationEnabled: undefined,
+        capabilities: undefined,
+        cpuModel: 'Intel(R) Xeon(R) Platinum 8481C',
+        cpuFingerprint: 'x86_64:intel:6-143-8:avx512f',
+      },
       undefined,
     )
   })
