@@ -384,3 +384,35 @@ sequenceDiagram
         W-->>R: Release last share after cleanup
     end
 ```
+
+## Organization proxy storage
+
+A registration belongs to one organization. Its name resolves to a registration ID and a current revision.
+A credential replacement must match both values so reusing a name cannot redirect a stale write.
+Public records report whether a credential exists and omit the credential and its encrypted envelope.
+
+A Box reference pins a specific revision. The database checks that the Box and revision belong to the same organization.
+Keep pending and retained pins until the operation has a verified outcome and the old route has retired.
+A pinned revision prevents deletion of that revision and its registration.
+
+### Database upgrades
+
+The registration migration needs a unique index on the Box organization and ID.
+The repair migration checks the index even when the first migration is recorded because a concurrent build can leave an invalid index.
+The permission migrations add separate read, write and delete labels without assigning them to any role or API key.
+
+On preview databases inspect the migration history, owners and pins before upgrading.
+Keep existing attempt IDs and runtime epochs. Treat old references as legacy with UDP blocked.
+Stop on ambiguous ownership and keep the pins for investigation.
+
+The runtime and intent migrations allow a bootstrap pin before the epoch is known and record pending proxy work.
+A schema rollback refuses to discard live runtime references, outstanding work or a populated registry.
+Use a compatible application version while any of those records remain.
+
+### Credential rotation
+
+Provision one new key for an empty registry. Distribute a new reader key under a fresh ID to all replicas before switching writers.
+The switch checks the expected current writer under lock, and each write checks its reservation again before sealing.
+
+Retain older keys while records or rollback candidates require them. Never reuse retired key material under a new ID.
+The registry tracks usage by key ID and cannot recognize reused material after retirement.
