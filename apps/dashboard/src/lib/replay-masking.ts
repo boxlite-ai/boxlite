@@ -1,8 +1,9 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 
 // rrweb omits several input types from maskAllInputs and emits raw checkbox and radio values.
+// Block charts as a unit because their SVG coordinates encode measured values.
 const blockSelector =
-  '.xterm, iframe, canvas, video, input[type=file], input[type=hidden], input[type=checkbox], input[type=radio], ' +
+  '.xterm, [data-chart], iframe, canvas, video, input[type=file], input[type=hidden], input[type=checkbox], input[type=radio], ' +
   'input[type=submit], input[type=image], input[type=reset], input[type=button]'
 const protectedSelector = `${blockSelector}, .ph-no-capture, .ph-mask, .ph-ignore-input, [contenteditable], [data-rr-is-password], input[type=password]`
 

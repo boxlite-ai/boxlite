@@ -20,6 +20,7 @@ export enum RoutePath {
 
   // Dashboard sub-routes
   KEYS = '/dashboard/keys',
+  AGENTS = '/dashboard/agents',
   BOXES = '/dashboard/boxes',
   APPS = '/dashboard/apps',
   APP_DETAILS = '/dashboard/apps/:appId',

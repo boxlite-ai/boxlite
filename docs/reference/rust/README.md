@@ -459,7 +459,7 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 | `ssh` | `fn ssh(&self) -> SshHandle` | Control SSH (local or REST-backed); only configure may implicitly start or resume the box |
 | `network` | `fn network(&self) -> NetworkHandle` | Get box-scoped policy and tunnel operations |
 | `start` | `async fn start(&self) -> BoxliteResult<()>` | Start the box |
-| `resize` | `async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources>` | Query resources, grow the root disk, or adjust VM memory |
+| `resize` | `async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources>` | Query resources, grow the root disk, or adjust CPU or memory |
 | `run` | `async fn run(&self, command: BoxCommand) -> BoxliteResult<Execution>` | Run command |
 | `metrics` | `async fn metrics(&self) -> BoxliteResult<BoxMetrics>` | Get box metrics |
 | `stop` | `async fn stop(&self) -> BoxliteResult<()>` | Stop the box |
@@ -487,6 +487,73 @@ specifies a `user` still checks `exec_user_enabled` against the live server.
 If the server unexpectedly returns `201 Created`, it started an asynchronous
 execution. The SDK reports its execution ID when available; do not blindly
 retry the command.
+
+#### Online CPU resize
+
+On local Linux x86_64 with the Native VMM and a hotplug-capable
+kernel, set `BoxOptions.max_cpus` at creation to reserve capacity up to 64.
+The default is the initial CPU allocation rounded up. Larger reservations
+increase startup and snapshot costs.
+
+Omit `max_cpus` for remote boxes. The Rust REST runtime rejects an explicit
+value with `Unsupported` before `create` or `get_or_create` sends a request.
+
+Parked vCPUs prevent [full checkpoint export](#exportoptions). Disk-only
+exports and clones still work.
+
+For example, a box with `cpus: Some(1.5)` and `max_cpus: Some(4)` starts with
+two online vCPUs. Use one absolute target per call on a running container.
+
+`start()` can return while the container is still starting. Wait for a
+successful guest operation such as `exec()` before the first CPU resize.
+
+```rust,no_run
+use boxlite::ResizeOptions;
+
+# async fn example(bx: &boxlite::LiteBox) -> boxlite::BoxliteResult<()> {
+let result = bx.resize(ResizeOptions {
+    cpus: Some(3.5),
+    ..Default::default()
+}).await?;
+assert_eq!(result.cpus.unwrap().cores(), 3.5);
+assert_eq!(result.max_cpus, 4);
+# Ok(())
+# }
+```
+
+BoxLite rounds up the online count and sets the guest and jailer CPU time
+budgets in increments of 0.001 cores, with a minimum of 0.125.
+A 3.5-core request gives four online vCPUs and 350000 µs per 100000 µs
+period, subject to the existing `max_cpu_time` cap.
+
+With the jailer enabled, the host must delegate the cgroup v2 CPU controller
+and allow the shim to join the box cgroup. Without the jailer only whole
+cores are supported. Privileged containers and workloads with `SYS_ADMIN`
+cannot resize CPUs.
+
+```text
+Grow   → grant vCPUs → set guest quota and online CPUs → set host quota → save
+Shrink → set guest quota and online CPUs → retire vCPUs → set host quota → save
+```
+
+The SDK sends one guest request and skips the VMM resize when the rounded
+target matches the live vCPU count. The host quota applies only with the jailer enabled.
+Send CPU, disk and memory changes separately.
+
+Use `bx.resize(ResizeOptions::default())` to read the last saved CPU allocation.
+Restart and disk copies use that allocation and preserve the original ceiling.
+Cancelling the caller's wait leaves the operation running.
+
+A failed or timed-out resize can leave the live CPU count or quotas different
+from the saved allocation. For example, the guest may have four CPUs online
+while the saved count is still two if persistence failed.
+
+Each CPU resize asks the VMM how many vCPUs currently have workers.
+In this example, a request for three cores takes the fourth CPU offline
+in the guest before the VMM retires its worker.
+
+The query does not cancel timed-out operations. If an earlier operation
+may still be running, restart the box to restore its saved allocation.
 
 #### Online disk growth
 
@@ -540,18 +607,25 @@ Other engines and remote backends return `Unsupported`; this API is not exposed 
 
 `ExportOptions::default()` exports disks only. Set `include_memory: true` or
 use `ExportOptions::full()` to request a full checkpoint. Local full export
-requires a running box and reconnects to a detached VM if needed. It does not
-start an inactive box. The current VMM checkpoint hook is a placeholder and
-returns `Unsupported`. REST export also returns `Unsupported` for full
-checkpoints without sending a request.
+requires a running Native Linux x86_64 box and the original VM launch handle.
+
+Every configured vCPU must have a worker when the VMM pauses. For example,
+`cpus: Some(1.0)` and `max_cpus: Some(2)` leave the second vCPU parked.
+Full export returns `InvalidState` in this state, including after shrinking
+back to one vCPU.
+
+Support for exporting with parked vCPUs is deferred.
+
+REST full export returns `Unsupported` without sending a request.
 
 `ArchiveManifest` is the disk-only manifest type (it does not carry a
 `memory_checkpoint` field). `FullCheckpointManifest`
 (`FullCheckpointManifest::FORMAT_VERSION = 1`) and `MemoryCheckpointMetadata`
-(carrying `memory_size_bytes`, `engine`, `platform`, `container_id`,
-`vmstate_checksum` using `sparse-sha256:`, `vmstate_size_bytes`,
-`guest_rootfs_checksum`, and optional `outbound_disabled`) are separate types
-for full memory checkpoint manifests; all three are exported at the crate root.
+(carrying `memory_size_bytes`, `engine` (`"native"`), `platform`,
+`container_id`, `state_checksum` using `sha256:`, `state_size_bytes`,
+`memory_checksum` using `sparse-sha256:`, `guest_rootfs_checksum`, and optional
+`outbound_disabled`) are separate types for full memory checkpoint manifests;
+all three are exported at the crate root.
 Disk-only import rejects `format: "full"`
 manifests, as well as legacy draft `version: 8` or legacy manifests with
 non-null `memory_checkpoint`, with `Unsupported` during preflight (`format:
@@ -1198,6 +1272,9 @@ Options for constructing a box.
 pub struct BoxOptions {
     /// CPU allocation (default: 1); fractions require a Linux execution host
     pub cpus: Option<f64>,
+
+    /// Native vCPU ceiling, defaulting to the initial rounded count
+    pub max_cpus: Option<u8>,
 
     /// Memory in MiB (default: 1024)
     pub memory_mib: Option<u32>,

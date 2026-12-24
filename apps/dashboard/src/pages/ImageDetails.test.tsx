@@ -360,7 +360,8 @@ describe('reading the image', () => {
     state.isLoading = true
     await renderPage()
 
-    expect(text()).toContain('Loading…')
+    expect(document.querySelector('[role="status"]')?.textContent).toBe('Loading image…')
+    expect(button('Images')).toBeDefined()
   })
 
   it('reports a failed read with the API’s reason and renders no record', async () => {

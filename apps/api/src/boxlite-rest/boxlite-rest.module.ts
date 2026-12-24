@@ -46,6 +46,8 @@ import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.inter
 import { RunnerProxyAgents } from './runner-proxy-agents'
 import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
+import { AgentConsoleController, AgentIndex } from './agent-console'
+
 @Module({
   imports: [
     BoxModule,
@@ -60,6 +62,7 @@ import { SpeculativeCreateAdmissionService } from './speculative-create-admissio
     RequestReplayModule,
   ],
   controllers: [
+    AgentConsoleController,
     BoxliteCheckpointController,
     // Canonical domain paths must precede legacy /v1/:prefix resource routes.
     BoxliteDomainController,
@@ -79,6 +82,7 @@ import { SpeculativeCreateAdmissionService } from './speculative-create-admissio
     BoxliteInvitationController,
   ],
   providers: [
+    AgentIndex,
     RunnerProxyAgents,
     BoxReadinessInterceptor,
     BoxliteWsProxyService,

@@ -4,12 +4,365 @@ All URIs are relative to *http://localhost:3000*
 
 |Method | HTTP request | Description|
 |------------- | ------------- | -------------|
-|[**webhookControllerGetAppPortalAccess**](#webhookcontrollergetappportalaccess) | **POST** /webhooks/organizations/{organizationId}/app-portal-access | Get Svix Consumer App Portal access for an organization|
+|[**deleteWebhookCallback**](#deletewebhookcallback) | **DELETE** /webhooks/organizations/{organizationId}/callback | Remove the organization callback|
+|[**getWebhookCallback**](#getwebhookcallback) | **GET** /webhooks/organizations/{organizationId}/callback | Get the organization webhook callback|
+|[**getWebhookCallbackTest**](#getwebhookcallbacktest) | **GET** /webhooks/organizations/{organizationId}/callback/tests/{testId} | Get a callback test delivery result|
+|[**getWebhookSigningSecret**](#getwebhooksigningsecret) | **GET** /webhooks/organizations/{organizationId}/callback/signing-secret | Reveal the callback signing secret|
+|[**saveWebhookCallback**](#savewebhookcallback) | **PUT** /webhooks/organizations/{organizationId}/callback | Create or update the single organization callback|
+|[**testWebhookCallback**](#testwebhookcallback) | **POST** /webhooks/organizations/{organizationId}/callback/test | Send a signed test to the saved callback|
+|[**webhookControllerGetAppPortalAccess**](#webhookcontrollergetappportalaccess) | **POST** /webhooks/organizations/{organizationId}/app-portal-access | Get portal access with a system administrator API key|
 |[**webhookControllerGetInitializationStatus**](#webhookcontrollergetinitializationstatus) | **GET** /webhooks/organizations/{organizationId}/initialization-status | Resolve the Svix application for older clients|
 |[**webhookControllerGetMessageAttempts**](#webhookcontrollergetmessageattempts) | **GET** /webhooks/organizations/{organizationId}/messages/{messageId}/attempts | Get delivery attempts for a webhook message|
 |[**webhookControllerGetStatus**](#webhookcontrollergetstatus) | **GET** /webhooks/status | Get webhook service status|
 |[**webhookControllerInitializeWebhooks**](#webhookcontrollerinitializewebhooks) | **POST** /webhooks/organizations/{organizationId}/initialize | Ensure a Svix application exists for older clients|
 |[**webhookControllerSendWebhook**](#webhookcontrollersendwebhook) | **POST** /webhooks/organizations/{organizationId}/send | Send a webhook message to an organization|
+
+# **deleteWebhookCallback**
+> deleteWebhookCallback()
+
+
+### Example
+
+```typescript
+import {
+    WebhooksApi,
+    Configuration
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new WebhooksApi(configuration);
+
+let organizationId: string; //
+let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
+
+const { status, data } = await apiInstance.deleteWebhookCallback(
+    organizationId,
+    xBoxLiteOrganizationID
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **organizationId** | [**string**] |  | |
+| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
+
+
+### Return type
+
+void (empty response body)
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: Not defined
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**204** | Callback removed |  -  |
+|**403** | Requires an organization owner, a key with write:webhooks, or a system administrator key |  -  |
+|**409** | Callback configuration conflict |  -  |
+|**503** | Webhooks are disabled or temporarily unavailable |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **getWebhookCallback**
+> WebhookCallback getWebhookCallback()
+
+
+### Example
+
+```typescript
+import {
+    WebhooksApi,
+    Configuration
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new WebhooksApi(configuration);
+
+let organizationId: string; //
+let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
+
+const { status, data } = await apiInstance.getWebhookCallback(
+    organizationId,
+    xBoxLiteOrganizationID
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **organizationId** | [**string**] |  | |
+| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
+
+
+### Return type
+
+**WebhookCallback**
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**200** |  |  -  |
+|**403** | Requires an organization owner, a key with write:webhooks, or a system administrator key |  -  |
+|**409** | Callback configuration conflict |  -  |
+|**503** | Webhooks are disabled or temporarily unavailable |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **getWebhookCallbackTest**
+> WebhookCallbackTest getWebhookCallbackTest()
+
+
+### Example
+
+```typescript
+import {
+    WebhooksApi,
+    Configuration
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new WebhooksApi(configuration);
+
+let organizationId: string; //
+let testId: string; //
+let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
+
+const { status, data } = await apiInstance.getWebhookCallbackTest(
+    organizationId,
+    testId,
+    xBoxLiteOrganizationID
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **organizationId** | [**string**] |  | |
+| **testId** | [**string**] |  | |
+| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
+
+
+### Return type
+
+**WebhookCallbackTest**
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**200** |  |  -  |
+|**403** | Requires an organization owner, a key with write:webhooks, or a system administrator key |  -  |
+|**404** | Unknown, expired or superseded test |  -  |
+|**409** | Callback configuration conflict |  -  |
+|**503** | Webhooks are disabled or temporarily unavailable |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **getWebhookSigningSecret**
+> WebhookSigningSecret getWebhookSigningSecret()
+
+
+### Example
+
+```typescript
+import {
+    WebhooksApi,
+    Configuration
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new WebhooksApi(configuration);
+
+let organizationId: string; //
+let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
+
+const { status, data } = await apiInstance.getWebhookSigningSecret(
+    organizationId,
+    xBoxLiteOrganizationID
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **organizationId** | [**string**] |  | |
+| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
+
+
+### Return type
+
+**WebhookSigningSecret**
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**200** |  |  -  |
+|**403** | Requires an organization owner, a key with write:webhooks, or a system administrator key |  -  |
+|**409** | Callback configuration conflict |  -  |
+|**503** | Webhooks are disabled or temporarily unavailable |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **saveWebhookCallback**
+> WebhookCallback saveWebhookCallback(saveWebhookCallback)
+
+
+### Example
+
+```typescript
+import {
+    WebhooksApi,
+    Configuration,
+    SaveWebhookCallback
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new WebhooksApi(configuration);
+
+let organizationId: string; //
+let saveWebhookCallback: SaveWebhookCallback; //
+let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
+
+const { status, data } = await apiInstance.saveWebhookCallback(
+    organizationId,
+    saveWebhookCallback,
+    xBoxLiteOrganizationID
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **saveWebhookCallback** | **SaveWebhookCallback**|  | |
+| **organizationId** | [**string**] |  | |
+| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
+
+
+### Return type
+
+**WebhookCallback**
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+ - **Content-Type**: application/json
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**200** |  |  -  |
+|**202** | Synchronization pending |  -  |
+|**400** | Expected a public HTTPS callback URL |  -  |
+|**403** | Requires an organization owner, a key with write:webhooks, or a system administrator key |  -  |
+|**409** | Callback configuration conflict |  -  |
+|**503** | Webhooks are disabled or temporarily unavailable |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **testWebhookCallback**
+> WebhookCallbackTest testWebhookCallback()
+
+
+### Example
+
+```typescript
+import {
+    WebhooksApi,
+    Configuration
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new WebhooksApi(configuration);
+
+let organizationId: string; //
+let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
+
+const { status, data } = await apiInstance.testWebhookCallback(
+    organizationId,
+    xBoxLiteOrganizationID
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **organizationId** | [**string**] |  | |
+| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
+
+
+### Return type
+
+**WebhookCallbackTest**
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**202** |  |  -  |
+|**403** | Requires an organization owner, a key with write:webhooks, or a system administrator key |  -  |
+|**409** | Callback configuration conflict |  -  |
+|**429** | Wait before sending another test |  -  |
+|**503** | Webhooks are disabled or temporarily unavailable |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
 # **webhookControllerGetAppPortalAccess**
 > WebhookAppPortalAccess webhookControllerGetAppPortalAccess()
@@ -61,7 +414,7 @@ const { status, data } = await apiInstance.webhookControllerGetAppPortalAccess(
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** | App Portal access generated successfully |  -  |
-|**403** | Requires an organization owner session, a key with write:webhooks, or a system administrator key |  -  |
+|**403** | Requires a system administrator API key |  -  |
 |**503** | Webhooks are disabled on this deployment (webhooks_disabled) |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)

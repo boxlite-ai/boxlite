@@ -135,6 +135,12 @@ impl VmHandle {
         self.run.identity.process.pid
     }
 
+    #[cfg(test)]
+    pub(crate) fn retention_probe(&self) -> impl Fn() -> bool + use<> {
+        let weak = Arc::downgrade(&self.run);
+        move || weak.upgrade().is_some()
+    }
+
     fn handler(&self) -> boxlite_shared::BoxliteResult<std::sync::MutexGuard<'_, ShimHandler>> {
         self.run
             .handler
@@ -182,9 +188,18 @@ impl VmHandle {
         Ok(self.run.identity.process)
     }
 
+    #[cfg(test)]
     pub(crate) async fn stop_after_guest(
         &self,
         remaining: Option<Duration>,
+    ) -> boxlite_shared::BoxliteResult<()> {
+        self.stop_after_guest_with_guard(remaining, ()).await
+    }
+
+    pub(crate) async fn stop_after_guest_with_guard<G: Send + 'static>(
+        &self,
+        remaining: Option<Duration>,
+        guard: G,
     ) -> boxlite_shared::BoxliteResult<()> {
         let started = tokio::time::Instant::now();
         if Self::engine_capabilities(self.run.identity.engine).control_stop {
@@ -203,13 +218,24 @@ impl VmHandle {
                 .await;
             }
         }
-        self.stop_by_signal(remaining.map(|left| left.saturating_sub(started.elapsed())))
-            .await
+        self.stop_by_signal_with_guard(
+            remaining.map(|left| left.saturating_sub(started.elapsed())),
+            guard,
+        )
+        .await
     }
 
     pub(crate) async fn stop_by_signal(
         &self,
         remaining: Option<Duration>,
+    ) -> boxlite_shared::BoxliteResult<()> {
+        self.stop_by_signal_with_guard(remaining, ()).await
+    }
+
+    pub(crate) async fn stop_by_signal_with_guard<G: Send + 'static>(
+        &self,
+        remaining: Option<Duration>,
+        guard: G,
     ) -> boxlite_shared::BoxliteResult<()> {
         let grace = Duration::from_secs(2);
         let timeout = remaining.map_or(grace, |left| (left / 2).min(grace));
@@ -219,9 +245,13 @@ impl VmHandle {
             ));
         }
         let vm = self.clone();
-        spawn_blocking(move || vm.stop_with_timeout(timeout))
-            .await
-            .map_err(VmmError::Worker)?
+        spawn_blocking(move || {
+            let result = vm.stop_with_timeout(timeout);
+            drop(guard);
+            result
+        })
+        .await
+        .map_err(VmmError::Worker)?
     }
 
     // Synchronous callers have no guest acknowledgment. Let the shim flush
@@ -243,14 +273,6 @@ impl VmHandle {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     pub async fn memory_status(&self, _timeout: Duration) -> VmmResult<MemoryStatus> {
         Err(VmmError::Unsupported("memory_status"))
-    }
-
-    pub async fn set_vcpu_count(&self, _count: u32, _timeout: Duration) -> VmmResult<()> {
-        Err(VmmError::Unsupported("set_vcpu_count"))
-    }
-
-    pub async fn vcpu_status(&self) -> VmmResult<VcpuStatus> {
-        Err(VmmError::Unsupported("vcpu_status"))
     }
 
     pub async fn save_checkpoint(
@@ -340,6 +362,11 @@ mod devices {
                 response.map_err(|error| match error {
                     ControlError::Unsupported(_) => VmmError::Unsupported("device control"),
                     ControlError::InvalidInput(msg) => BoxliteError::InvalidArgument(msg).into(),
+                    ControlError::InvalidState(msg) => BoxliteError::InvalidState(msg).into(),
+                    ControlError::TimedOut(msg) => {
+                        io::Error::new(io::ErrorKind::TimedOut, msg).into()
+                    }
+                    ControlError::PauseCancelled(msg) => VmmError::PauseCancelled(msg),
                     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
                     ControlError::Mount(errno) => io::Error::from_raw_os_error(errno).into(),
                     ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
@@ -350,6 +377,24 @@ mod devices {
             tokio::time::timeout_at(deadline, exchange)
                 .await
                 .map_err(|_| expired())??
+        }
+
+        pub async fn vcpu_status(&self) -> VmmResult<VcpuStatus> {
+            let op = ControlOp::Vcpus { target: None };
+            match self.exchange(op, None, vmm_socket::CLIENT_TIMEOUT).await? {
+                ControlReply::Vcpus(status) => Ok(status),
+                _ => Err(unexpected()),
+            }
+        }
+
+        pub async fn set_vcpu_count(&self, target: u32, timeout: Duration) -> VmmResult<()> {
+            let op = ControlOp::Vcpus {
+                target: Some(target),
+            };
+            match self.exchange(op, None, timeout).await? {
+                ControlReply::VcpusUpdated => Ok(()),
+                _ => Err(unexpected()),
+            }
         }
 
         pub(crate) async fn request_shutdown(&self, budget: Duration) -> bool {

@@ -18,7 +18,7 @@ import {
   DialogOverlay,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Tabs, TabsList, TabsTrigger, SEGMENTED_TRIGGER } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger, SEGMENTED_TRIGGER } from '@/components/ui/tabs'
 import { KeyRound } from '@/components/ui/icon'
 import { QuickstartInterfaceIcon } from '@/components/first-run/QuickstartInterfaceIcon'
 import { useApi } from '@/hooks/useApi'
@@ -321,40 +321,10 @@ const GROUPS: ReadonlyArray<{ id: QuickstartGroup; label: string }> = [
 function InterfacePicker({
   selected,
   onSelect,
-  quiet = false,
 }: {
   selected: OnboardingInterface
   onSelect: (id: OnboardingInterface) => void
-  quiet?: boolean
 }) {
-  if (quiet) {
-    return (
-      <Tabs
-        value={selected}
-        onValueChange={(id) => {
-          onSelect(id)
-          recordConsoleTabSelection('quickstart_sdk_tab_selected', id)
-        }}
-        className="min-w-0 max-w-full"
-      >
-        <div className="-mx-1 -my-1 overflow-x-auto p-1">
-          <TabsList
-            variant="underline"
-            aria-label="SDK or CLI"
-            className="w-max min-w-full"
-            data-console-tab-selections
-          >
-            {QUICKSTART_INTERFACES.map((item) => (
-              <TabsTrigger key={item.id} value={item.id}>
-                <QuickstartInterfaceIcon icon={item.icon} />
-                {item.label}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </div>
-      </Tabs>
-    )
-  }
   return (
     <div className="flex flex-col gap-3 sm:flex-row sm:gap-5">
       {GROUPS.map((group) => {
@@ -401,7 +371,16 @@ type CopyTarget = 'api-key' | 'install' | 'code' | 'creation' | 'execution' | 'p
 /** Keeps short examples at their natural height and bounds scrolling for examples over 35 lines. */
 function QuickstartCode({ code, language }: { code: string; language: string }) {
   return (
-    <Suspense fallback={<pre className="quickstart-code overflow-auto whitespace-pre p-4">{code}</pre>}>
+    <Suspense
+      fallback={
+        <pre
+          tabIndex={0}
+          className="quickstart-code overflow-auto whitespace-pre p-4 focus-visible:outline-offset-[-2px]"
+        >
+          {code}
+        </pre>
+      }
+    >
       <CodeBlock
         code={code}
         preserveWhitespace
@@ -467,7 +446,7 @@ function InlineCodeSteps({
         <section key={part.id} className="quickstart-step min-w-0">
           <QuickstartStepHeading title={part.title} />
           <p className="mt-2 max-w-[900px] font-display text-body leading-relaxed text-muted-foreground">{part.note}</p>
-          <div className="mt-4 overflow-hidden rounded-none quickstart-code-surface">
+          <div className="mt-4 overflow-hidden rounded-control quickstart-code-surface">
             <div className="flex items-center justify-between border-b border-[hsl(var(--quickstart-code-border))] bg-card px-4 py-2">
               <span className="font-mono text-meta tracking-normal text-muted-foreground">
                 {EXAMPLE_FILES[language]} · part {index + 1}
@@ -626,7 +605,7 @@ function OnboardingGuideContent({
               in your terminal to use an existing key.
             </p>
             {createdKey ? (
-              <div className="mt-4 flex items-start gap-3 rounded-none quickstart-code-surface p-3">
+              <div className="mt-4 flex items-start gap-3 rounded-control quickstart-code-surface p-3">
                 <code className="quickstart-code min-w-0 flex-1 break-all">{createdKey.value}</code>
                 <QuickstartCopyButton
                   quiet
@@ -642,13 +621,13 @@ function OnboardingGuideContent({
                   value={keyName}
                   onChange={(event) => setKeyName(event.target.value)}
                   placeholder="Key name (optional)"
-                  className="min-w-0 flex-1 rounded-none border border-border/60 bg-transparent px-3 py-2 font-mono text-meta outline-none focus:border-brand"
+                  className="min-w-0 flex-1 rounded-control border border-border bg-transparent px-3 py-2 font-mono text-meta outline-none focus:border-brand"
                 />
                 <button
                   type="button"
                   disabled={creating || !canCreateApiKey}
                   onClick={() => void handleCreateKey()}
-                  className="bg-primary px-3 py-2 text-meta text-primary-foreground disabled:opacity-50"
+                  className="rounded-control bg-primary px-3 py-2 text-meta text-primary-foreground disabled:opacity-50"
                 >
                   {creating ? 'Creating…' : 'Create key'}
                 </button>
@@ -661,29 +640,54 @@ function OnboardingGuideContent({
             )}
           </section>
           <section className="quickstart-step min-w-0">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <QuickstartStepHeading title="2. Choose your SDK or CLI" />
-              <InterfacePicker quiet selected={language} onSelect={setLanguage} />
-            </div>
-            <p className="mt-2 max-w-[900px] font-display text-body leading-relaxed text-muted-foreground">
-              {language === 'cli'
-                ? 'Install the BoxLite CLI to create and manage Boxes from your terminal. The commands below connect using your API key.'
-                : language === 'rest'
-                  ? 'Use curl and jq to call the BoxLite REST API directly, without an SDK. The requests below create a Box and execute a command using your API key.'
-                  : `Install the ${activeInterface.label} SDK in your local project to create Boxes, run commands and read results from your code. Run the installation command below in your terminal.`}
-            </p>
-            <div className="mt-4 overflow-hidden rounded-none quickstart-code-surface">
-              <div className="flex items-center justify-between border-b border-[hsl(var(--quickstart-code-border))] bg-card px-4 py-2">
-                <span className="font-sans text-meta tracking-normal text-muted-foreground">Local terminal</span>
-                <QuickstartCopyButton
-                  quiet
-                  consoleAction="quickstart_code_copied"
-                  copied={copiedTarget === 'install'}
-                  onClick={() => void copyText(activeExample.install, 'install')}
-                />
+            <Tabs
+              value={language}
+              onValueChange={(id) => {
+                setLanguage(id)
+                recordConsoleTabSelection('quickstart_sdk_tab_selected', id)
+              }}
+              className="min-w-0 gap-0"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <QuickstartStepHeading title="2. Choose your SDK or CLI" />
+                <div className="-mx-1 -my-1 overflow-x-auto p-1">
+                  <TabsList
+                    variant="underline"
+                    aria-label="SDK or CLI"
+                    className="w-max min-w-full"
+                    data-console-tab-selections
+                  >
+                    {QUICKSTART_INTERFACES.map((item) => (
+                      <TabsTrigger key={item.id} value={item.id}>
+                        <QuickstartInterfaceIcon icon={item.icon} />
+                        {item.label}
+                      </TabsTrigger>
+                    ))}
+                  </TabsList>
+                </div>
               </div>
-              <QuickstartCode code={activeExample.install} language="bash" />
-            </div>
+              <TabsContent value={language} tabIndex={-1}>
+                <p className="mt-2 max-w-[900px] font-display text-body leading-relaxed text-muted-foreground">
+                  {language === 'cli'
+                    ? 'Install the BoxLite CLI to create and manage Boxes from your terminal. The commands below connect using your API key.'
+                    : language === 'rest'
+                      ? 'Use curl and jq to call the BoxLite REST API directly, without an SDK. The requests below create a Box and execute a command using your API key.'
+                      : `Install the ${activeInterface.label} SDK in your local project to create Boxes, run commands and read results from your code. Run the installation command below in your terminal.`}
+                </p>
+                <div className="mt-4 overflow-hidden rounded-control quickstart-code-surface">
+                  <div className="flex items-center justify-between border-b border-[hsl(var(--quickstart-code-border))] bg-card px-4 py-2">
+                    <span className="font-sans text-meta tracking-normal text-muted-foreground">Local terminal</span>
+                    <QuickstartCopyButton
+                      quiet
+                      consoleAction="quickstart_code_copied"
+                      copied={copiedTarget === 'install'}
+                      onClick={() => void copyText(activeExample.install, 'install')}
+                    />
+                  </div>
+                  <QuickstartCode code={activeExample.install} language="bash" />
+                </div>
+              </TabsContent>
+            </Tabs>
           </section>
           <p className="font-display text-body leading-relaxed text-muted-foreground">
             Save parts 1–3 in order in <span className="font-mono text-foreground">{EXAMPLE_FILES[language]}</span>, or
@@ -697,8 +701,8 @@ function OnboardingGuideContent({
             copiedTarget={copiedTarget}
             onCopy={copyText}
           />
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-none quickstart-code-surface px-4 py-3">
-            <pre className="quickstart-code min-w-0 overflow-x-auto whitespace-pre">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-control quickstart-code-surface px-4 py-3">
+            <pre tabIndex={0} className="quickstart-code min-w-0 overflow-x-auto whitespace-pre">
               ${' '}
               {language === 'cli'
                 ? 'bash quickstart.sh'
@@ -971,7 +975,7 @@ function OnboardingGuideContent({
                       code={renderedExample}
                       language={activeExample.codeLanguage}
                       showCopy={false}
-                      className="h-full rounded-none quickstart-code-surface"
+                      className="h-full rounded-control quickstart-code-surface"
                       codeAreaClassName="quickstart-code h-full overflow-auto whitespace-pre pr-24"
                     />
                   </Suspense>

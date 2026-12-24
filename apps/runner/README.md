@@ -314,7 +314,7 @@ the in-process TTL caches under `pkg/cache/`.
    boxlite-core would — `BOXLITE_HOME_DIR`, else `$BOXLITE_HOME`, else
    `.boxlite` under `$HOME` (or the passwd home when `$HOME` is unset) —
    passes it to core explicitly, and exposes it as `HomeDir()`, so the
-   rest of the runner (migration staging under `<home>/migrate`) reads the
+   rest of the runner (checkpoint staging under `<home>/work/checkpoints`) reads the
    same directory as the runtime.
 2. **Service singletons** are constructed and stashed on the
    `runner.GetInstance(...)` global: `BoxService`, `BackupInfoCache`,
@@ -1454,6 +1454,11 @@ for exporting memory. The runner checks the state under the source operation
 lease; it does not start or stop the source to make it eligible. The runner does
 not yet advertise the `memory_checkpoint` capability.
 
+Select the VMM backend with `BOXLITE_VMM`: empty (default) or `libkrun` uses
+`libkrun`, and `native` selects the native BoxLite VMM. `BOXLITE_VMM=native`
+requires a readable absolute `BOXLITE_KERNEL_PATH` at startup; invalid
+`BOXLITE_VMM` values and missing kernel paths fail fast before runtime startup.
+
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never
 uploads. The API then releases the source and submits `UPLOAD_CHECKPOINT` in
@@ -1474,8 +1479,89 @@ The accepted checkpoint job continues waiting for native export after caller
 cancellation. An upload retains its archive until the API acknowledges its
 terminal job status; a rejected callback leaves it for replay. Cleanup removes
 the large archive while retaining a small record that prevents a late export
-job from capturing the changed source again. These rules apply to checkpoint
-jobs; the migration job sequence keeps its existing export/upload contract.
+job from capturing the changed source again.
+
+Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
+Box's recorded image digest and effective export mounts. The Runner checks the
+same mount fields as the importer. Host paths stay local.
+
+| Source | Result |
+| --- | --- |
+| Missing original digest | Empty pin blocks stop |
+| No mounts | `agentMounts: none` skips tool preparation |
+| Supported platform layout | `agentMounts: required` requests preparation |
+| Other mounts | `agentMounts: unsupported` blocks stop |
+
+`checkpoint-migration` advertises protocol support. For Agent mounts an
+`IMPORT_BOX` probe with `checkAgentsFor` names the source check or export job.
+The destination checks its managed Agent directory, including the Codex
+and OpenCode subdirectories, before returning `agentsReady`. This probe
+downloads no disk and authorizes no Box.
+
+After stop, `EXPORT_BOX` validates the actual source again before capture.
+Its receipt includes the source native ID and sets `requiresAgents` when
+the destination must supply the Agent directory.
+
+`IMPORT_BOX` uses
+the checkpoint restore journal in create mode and returns the operation ID,
+sequence and target native ID. Both jobs require the `checkpoint-migration`
+poll capability.
+
+Provision both OpenCode and Codex on the destination. Drain accepts the
+direct read-only bind of `/opt/boxlite/agents` and older read-only snapshots
+under `.bundles/<64 lowercase hex digits>`. The other supported layout
+uses both of the following read-only local mounts, in either order.
+
+| Host path relative to `/opt/boxlite/agents/` | Guest directory under the same root |
+| --- | --- |
+| `codex/0.177.4/linux-amd64-<64 lowercase hex digits>` | `codex` |
+| `opencode/2.2.2/linux-amd64` | `opencode` |
+
+All three layouts use a single read-only bind from the destination's
+`/opt/boxlite/agents` to the same guest path. Only the import copy changes.
+An ordinary disk checkpoint can rebind a snapshot, but keeps separate
+mounts unchanged. Keep old source paths available to Boxes that still
+reference them locally.
+
+```text
+Check the installation → bind the local directory → import → verify → publish
+```
+
+A retry checks the operation key, native ID and saved mount configuration
+before publishing an interrupted import. An Agent candidate must already
+use the destination directory and pass the installation checks again.
+Boxes without Agent mounts skip those checks.
+
+Cleanup removes only the verified native disk. The shared Agent directory
+stays available for other Boxes.
+
+If runtime removal leaves a disk directory, cleanup retries against the
+captured native ID. A different Box reusing the name keeps its own disk.
+
+Once the API confirms the completed export job, the source releases the
+local archive and keeps the capture record. A failed callback leaves the
+sealed bytes available for replay.
+
+The remote archive stays available until rollback or source cleanup.
+Rollback blocks late exports and imports before removing their artifacts.
+
+Source cleanup checks the captured native ID before removing the disk.
+A name match alone cannot authorize deletion. If the native row disappears
+but its directory remains, discard stays pending until the directory is gone.
+
+Target rollback records the native ID and cancellation together before
+removal. During an interrupted import the temporary name only locates a
+candidate. The target checks the native SQLite row against the public
+Box ID, operation and sequence before accepting or reclaiming it.
+
+Canceling before import leaves any same-named Box untouched. If the runtime
+drops its row first, a retry reclaims only the recorded ID's directory.
+A newer disk for the same public Box remains intact.
+
+Run `make test:integration:runner FILTER='^TestMigrationNativeDiskAcrossIndependentRunners$'`
+from the repository root on a host that supports the native runtime. The test
+compares disk digests across two Runner homes, replays the import, then checks
+source cleanup and target rollback without starting a guest.
 
 Checkpoint downloads stay under the fixed
 `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private
@@ -1510,12 +1596,52 @@ with an atomic file replacement and directory synchronization. All runner
 lookups and BoxSync use that mapping, including after process restart; candidates
 and obsolete predecessors are hidden from public inventory.
 
-Import retries first look up the deterministic candidate name, so a lost native
-receipt does not duplicate the import. Publication failure never removes the old
-Box. Cleanup failure leaves both disks and a retryable journal; retry removes the
-predecessor without downloading or importing again. Accepted work keeps the target
-lease after caller cancellation. These guarantees cover import failures and process
-restarts, while native disk persistence retains the existing import contract.
+#### Checkpoint restore ownership
+
+Runner supplies the target Box ID, operation UUID and target sequence to
+the local runtime separately from the archive. The runtime records this
+key with the new native ID in the same SQLite transaction. The key stays
+in the host configuration and never enters an exported archive.
+
+The Go bridge requires the `boxlite_runner` build tag. The C library enables
+the Rust `runner-internal` feature and keeps these symbols out of the public
+C header. Ordinary Rust and Go builds omit the Runner methods.
+
+```text
+importing → SQLite stores B1 and its restore key → publish P → B1
+                    │
+                    └─ lost reply → find temporary name
+                                    ├─ key matches → reuse B1
+                                    └─ missing or different → keep both disks
+```
+
+P is the public Box ID. Only the native Box B1 with the expected key can
+resume this import. An interrupted restore from an older Runner may lack
+the key. If ownership cannot be verified, preserve both disks and inspect
+the Runner journal before retrying. Already published mappings remain valid.
+
+An empty key cannot establish ownership. Until publication, an interrupted
+create hides the public name from lookup, start and inventory. A failed
+ordinary import or create gives deletion no right to a same-name disk.
+
+A replacement first reclaims any verified unpublished candidate. A failed
+download can leave the same ID in both journal fields. This is one live
+Box. If the published disk is gone but a distinct predecessor remains,
+retry deletion before creating or importing a replacement. Explicit deletion removes verified
+disks and reports any conflicting candidate for inspection.
+
+For a target with restore history, both create and import commit a
+replacement key derived from the superseded restore in the same SQLite
+write as the native ID. If Runner misses the reply, retry or deletion
+verifies that key before publishing or removing the exact ID. A competing
+same-name Box cannot satisfy a replacement create. For a Box without restore
+history, Runner creates and deletes by public name. Deletion calls
+`ForceRemove` directly. For recorded native IDs, Runner first verifies the
+exact ID so a different Box using a stale ID as its name survives.
+
+Publication failure retains the old Box. Cleanup retries remove the
+predecessor without another download or import. Accepted work keeps
+the target lease after caller cancellation.
 
 Ordinary create invalidates the previous checkpoint operation before changing
 the target. Explicit destroy durably retires the public target before native

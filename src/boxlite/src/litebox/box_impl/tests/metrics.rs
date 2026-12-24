@@ -92,6 +92,12 @@ impl Guest for MockMetricsGuest {
     ) -> Result<Response<boxlite_shared::SetOnlineCpusResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn cpu_resources(
+        &self,
+        _: Request<boxlite_shared::CpuResourcesRequest>,
+    ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn memory_observation(
         &self,
         _: Request<boxlite_shared::MemoryObservationRequest>,

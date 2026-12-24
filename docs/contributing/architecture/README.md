@@ -80,6 +80,7 @@ image pulling, Box startup) is deferred until first use.
 1. `runtime.create()` returns immediately with handle
 2. First API call triggers initialization pipeline
 3. Pipeline: filesystem layout → boot assets + rootfs prep → Box spawn → guest ready
+4. Checkpoint restore pipeline (`pending_memory_restore`): `Filesystem` → `VmmSpawn` (validates `checkpoint/{state,memory,guest-rootfs.ext4}` as regular non-symlink files, sets `InstanceSpec::checkpoint_restore` to the dual `CheckpointFiles` pair, and skips rootfs resizing without recomputing content hashes at startup) → `GuestConnect` (polls `Guest.Ping` over `box.sock`, skipping `ready.sock`) → `PortPublish`. `LaunchDisks::pin` pins the disks and checkpoint files before launch; on a direct child with a writable config pipe, the `BeforeWrite` callback rechecks `shim.pid` and file inodes, atomically commits `BoxStore::consume_memory_restore` (`pending_memory_restore = false`, `pid = Some(shim_pid)`), arms `CleanupGuard`, and immediately proceeds to `stdin.write_all` with no await point in between. On failure before `BeforeWrite` commits, `CleanupGuard` persists `Failed(pid = None, pending = true)` and preserves `checkpoint/` for retry. On failure after `BeforeWrite` commits, `CleanupGuard` rolls back the VM: if `shim.pid` confirms exit it persists `Failed(pid = None, pending = false)` and deletes `checkpoint/` and `shim.pid`; if the shim remains live or exit cannot be proven it persists `Paused(pending = false)` and preserves `checkpoint/` and `shim.pid`.
 
 On start or restart, `VmmSpawn` binds the host Ready socket before launching the
 VM, so an early one-shot connection queues on the same listener that
@@ -123,6 +124,26 @@ gate release; fairness does not extend across managers or processes. Cancelling 
 pending waiter releases only its own admission, not the current owner's lock.
 Dropping an acquired guard releases its lock; process exit also releases file
 locks when the last owning descriptor closes.
+
+Each lock file is only a flock carrier: it is empty, the kernel keeps the lock
+state, and startup recovery deletes every lock file and rebuilds both sets from
+the database, so the files need no disk. Where the host offers a tmpfs, both of
+the runtime's managers are `TmpFileLockManager`s that keep the files in memory
+and create each one outside the allocation lock; elsewhere they are plain
+`FileLockManager`s under `<home>/locks` with the original allocation order.
+`FilesystemLayout::lock_manager` makes that choice for each namespace. The
+placement uses `/dev/shm` only when `statfs` confirms it is a tmpfs this user
+can write into (so a read-only mount is refused), a 0700
+directory chain owned by the current user can be created under it, and the
+`locks` directory takes this user's entries (`access(W_OK | X_OK)`); the files then live at
+`/dev/shm/boxlite-<uid>/<sha256 of the home path>/locks`. A squatted, unwritable
+or read-only root falls back to the home, and so does a `TmpFileLockManager`
+that fails to build there. `/dev/shm` is the only in-memory root: `/tmp` is aged
+by systemd-tmpfiles, which could delete the lock files of an idle box while the
+runtime is up, and hosts without systemd often use it as `XDG_RUNTIME_DIR`.
+Allocation reserves the ID under the allocation lock and creates the file
+outside it, undoing the reservation if creation fails, so a slow lock-file
+creation queues no concurrent create.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the
@@ -307,6 +328,29 @@ Once final teardown completes, the watcher can reap an observed child even if a 
 Exit writes use a short-lived SQLite connection with a zero busy timeout so metadata
 queries remain available while another writer holds a transaction.
 
+After `BoxImpl::commit_built_box` confirms the pinned restore generation and
+checks that the durable DB row matches the current shim PID with
+`pending_memory_restore` cleared, it persists `Running`, arms the watcher,
+disarms the cleanup guard, and calls `finish_checkpoint_restore`.
+`finish_checkpoint_restore` sets the `container_start` latch to skip
+`Container.Start`, emits `on_box_started`, and deletes `checkpoint/state` and
+`checkpoint/memory` while keeping `checkpoint/guest-rootfs.ext4` until `stop()`.
+If runtime shutdown cancels a non-detached checkpoint restore before disarm,
+`commit_built_box` aborts while the cleanup guard is still armed so the restored
+VM is stopped instead of committed `Running`. If initialization fails, `BoxImpl`
+reloads the persisted `BoxState` after guard cleanup so the handle reflects any
+latch or fencing transition.
+
+Stopping or force-removing a `Paused` restore box classifies `shim.pid` via
+`PidFileReader`: a verified live shim is stopped through `VmHandle`, a record
+with a `start_time` that no longer matches a live process (dead, zombie, or
+reused PID) proceeds directly to cleanup without signalling the unrelated
+process, and a missing or corrupt `shim.pid` alongside a live recorded PID is
+refused before mutating tokens, caches, or `checkpoint/`. `finish_stop` clears
+`pending_memory_restore` and deletes the entire `checkpoint/` directory on a
+non-`Configured` stop after persisting the DB state; a box that stays
+`Configured` keeps its staged checkpoint.
+
 After committing `Stopped`, the watcher releases the lifecycle lock. For automatic
 removal, cleanup takes the disk lock, then reacquires the lifecycle lock using the
 same handle. Other operations holding that lock delay deletion until they release it.
@@ -354,7 +398,9 @@ awaiting stops and clears it only after every stop succeeds. Timeout, failure, o
 cancellation leaves a later synchronous shutdown or runtime Drop able to retry.
 
 Disk APIs use the runtime's shared lock manager with persisted box lock IDs in
-an independent `<home>/locks/disk/` namespace, serializing operations across handles.
+an independent `disk/` namespace beneath the lifecycle lock directory (see
+[Reader/writer locks](#readerwriter-locks) for where that directory lives),
+serializing operations across handles.
 Blocking acquisition follows disk → lifecycle → short state guard order, with
 box existence rechecked after disk admission and before disk side effects.
 

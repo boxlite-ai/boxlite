@@ -98,12 +98,12 @@ function field(code: string, name: string, browser: ReturnType<typeof page>, par
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5))
 
-test('the link Form carries the login font, compact logo and styles for a configured tenant', () => {
+test('the link Form keeps its embedded fallback font and compact logo across theme releases', () => {
   const form = loadAccountLinkForm(DEV_TENANT)
   for (const id of ['account', 'cancel']) assert.doesNotMatch(customCode(form, id), /__[A-Z_]+_JSON__/)
 
   const account = customCode(form, 'account')
-  assert.match(account, /const fontUrl = "https:\/\/dev\.boxlite\.ai\/auth0\/[^"]+\.woff2"/)
+  assert.ok(account.includes('const fontUrl = "https://dev.boxlite.ai/auth0/ibm-plex-mono-400-ba204497.woff2"'))
   assert.match(account, /const logoUrl = "https:\/\/dev\.boxlite\.ai\/auth0\/[^"]+\.png"/)
   assert.match(account, /\.bl-link-cancel \{/)
 })
@@ -115,7 +115,7 @@ test('a tenant no stage names keeps Auth0 defaults instead of another stage asse
   assert.match(account, /const logoUrl = null/)
 })
 
-test('the address field defines the theme font as ulp-font, and none without one', () => {
+test('the address field defines the fallback font as ulp-font, and none without one', () => {
   const dressed = page()
   field(customCode(loadAccountLinkForm(DEV_TENANT), 'account'), 'linkAccountField', dressed, {}).handler.init()
   assert.match(

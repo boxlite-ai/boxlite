@@ -22,8 +22,15 @@ impl InstanceSpec {
         if self.hotplug_mib != 0 && !caps.dynamic_memory {
             return Err(VmmError::Unsupported("memory hotplug reserve"));
         }
-        if self.checkpoint_restore.is_some() && !caps.checkpoint_restore {
-            return Err(VmmError::Unsupported("checkpoint restore"));
+        if self.checkpoint_restore.is_some() {
+            if !caps.checkpoint_restore {
+                return Err(VmmError::Unsupported("checkpoint restore"));
+            }
+            if self.nested_virtualization {
+                return Err(VmmError::Unsupported(
+                    "checkpoint restore with nested virtualization",
+                ));
+            }
         }
         if self.nested_virtualization && !caps.nested_virtualization {
             return Err(VmmError::Unsupported("nested virtualization"));
@@ -93,7 +100,10 @@ impl EngineCapabilities {
                 nested_virtualization: linux_x86,
                 disk_resize: linux_x86,
                 dynamic_memory: linux_x86,
+                dynamic_vcpus: linux_x86,
                 hot_mounts: linux_x86 && cfg!(feature = "native"),
+                checkpoint_export: linux_x86 && cfg!(feature = "native"),
+                checkpoint_restore: linux_x86 && cfg!(feature = "native"),
                 ..Self::default()
             },
             VmmKind::Firecracker => Self::default(),
@@ -106,6 +116,7 @@ impl From<VmmError> for boxlite_shared::BoxliteError {
         match error {
             VmmError::Runtime(err) => err,
             VmmError::Unsupported(reason) => Self::Unsupported(reason.into()),
+            VmmError::PauseCancelled(message) => Self::Engine(message),
             VmmError::Io(err) | VmmError::Unavailable(err) => err.into(),
             VmmError::Worker(err) => Self::Internal(err.to_string()),
         }
@@ -118,6 +129,8 @@ pub type VmmResult<T> = Result<T, VmmError>;
 pub enum VmmError {
     #[error("unsupported operation: {0}")]
     Unsupported(&'static str),
+    #[error("{0}")]
+    PauseCancelled(String),
     #[error("control unavailable: {0}")]
     Unavailable(#[source] io::Error),
     #[error(transparent)]
@@ -164,13 +177,55 @@ pub struct MemoryStatus {
     pub retained_empty_mib: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VcpuStatus {
+    /// Number of vCPUs currently granted by the VMM.
     pub target: u32,
     pub online: Option<u32>,
 }
 
-/// An exclusive staging directory allocated by the host for one export.
-pub struct CheckpointTarget(pub PathBuf);
+/// Dual-file checkpoint paths (`state` metadata + raw guest `memory`) shared
+/// by the host launcher, shim sandbox, and VMM restore path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckpointFiles {
+    pub state_path: PathBuf,
+    pub memory_path: PathBuf,
+}
+
+impl CheckpointFiles {
+    pub fn in_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self {
+            state_path: dir.join(crate::litebox::archive::STATE_FILENAME),
+            memory_path: dir.join(crate::litebox::archive::MEMORY_FILENAME),
+        }
+    }
+}
+
+/// Dual-file output paths allocated for a single checkpoint capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointTarget {
+    pub state_path: PathBuf,
+    pub memory_path: PathBuf,
+}
+
+impl CheckpointTarget {
+    #[allow(dead_code, reason = "used by native checkpoint capture wiring")]
+    pub fn new(state_path: PathBuf, memory_path: PathBuf) -> Self {
+        Self {
+            state_path,
+            memory_path,
+        }
+    }
+
+    pub fn in_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self {
+            state_path: dir.join(crate::litebox::archive::STATE_FILENAME),
+            memory_path: dir.join(crate::litebox::archive::MEMORY_FILENAME),
+        }
+    }
+}
 
 /// Shared across the shim's control and signal threads.
 /// Each operation returns `Unsupported` unless the engine implements it.

@@ -1,7 +1,10 @@
 use super::*;
-use crate::vmm::VmmError;
+use crate::vmm::{CheckpointFiles, VmmError};
 
-fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> InstanceSpec {
+fn make_test_spec(
+    checkpoint_restore: Option<CheckpointFiles>,
+    rootfs_path: PathBuf,
+) -> InstanceSpec {
     use crate::jailer::SecurityOptions;
     use crate::rootfs::guest::{GuestRootfs, Strategy};
     use crate::vmm::{BlockDevice, BlockDevices, DiskFormat, Entrypoint};
@@ -27,6 +30,7 @@ fn make_test_spec(checkpoint_restore: Option<PathBuf>, rootfs_path: PathBuf) -> 
         nested_virtualization: false,
         cpus: Some(2),
         memory_mib: Some(512),
+        max_cpus: None,
         hotplug_mib: 0,
         kernel: None,
         fs_shares: Default::default(),
@@ -65,12 +69,12 @@ fn shim_config_serialization_forwards_checkpoint_restore() {
     use crate::jailer::SecurityOptions;
 
     let box_id = BoxID::parse("01TESTBOXID000000000000000").unwrap();
-    let checkpoint_path = PathBuf::from("/tmp/box/checkpoint/vmstate.krun");
+    let checkpoint_files = CheckpointFiles::in_dir("/tmp/box/checkpoint");
     let rootfs_path = PathBuf::from("/tmp/box/checkpoint/guest-rootfs.ext4");
-    let spec = make_test_spec(Some(checkpoint_path.clone()), rootfs_path.clone());
+    let spec = make_test_spec(Some(checkpoint_files.clone()), rootfs_path.clone());
 
     let serialized_spec = build_serializable_config(
-        VmmKind::Libkrun,
+        VmmKind::Native,
         &box_id,
         &SecurityOptions::default(),
         &spec,
@@ -78,10 +82,17 @@ fn shim_config_serialization_forwards_checkpoint_restore() {
     );
     let json = serde_json::to_string(&serialized_spec).unwrap();
     let decoded: InstanceSpec = serde_json::from_str(&json).unwrap();
-    assert_eq!(decoded.checkpoint_restore, Some(checkpoint_path.clone()));
+    assert_eq!(decoded.checkpoint_restore, Some(checkpoint_files.clone()));
 
     let extra_ro = collect_extra_ro_paths(&spec);
-    assert_eq!(extra_ro, vec![checkpoint_path, rootfs_path]);
+    assert_eq!(
+        extra_ro,
+        vec![
+            checkpoint_files.state_path,
+            checkpoint_files.memory_path,
+            rootfs_path,
+        ]
+    );
 }
 
 #[test]
@@ -90,8 +101,14 @@ fn collect_extra_ro_paths_skips_cold_boot_and_deduplicates() {
     let cold_spec = make_test_spec(None, rootfs_path.clone());
     assert!(collect_extra_ro_paths(&cold_spec).is_empty());
 
-    // When checkpoint_restore matches an RO device path, it is not duplicated.
-    let dup_spec = make_test_spec(Some(rootfs_path.clone()), rootfs_path.clone());
+    // Duplicate checkpoint and RO device paths are only granted once.
+    let dup_spec = make_test_spec(
+        Some(CheckpointFiles {
+            state_path: rootfs_path.clone(),
+            memory_path: rootfs_path.clone(),
+        }),
+        rootfs_path.clone(),
+    );
     assert_eq!(collect_extra_ro_paths(&dup_spec), vec![rootfs_path]);
 }
 
@@ -109,7 +126,7 @@ async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
     );
     let binary_path = std::env::current_exe().unwrap();
     let spec = make_test_spec(
-        Some(dir.path().join("checkpoint/vmstate.krun")),
+        Some(CheckpointFiles::in_dir(dir.path().join("checkpoint"))),
         dir.path().join("checkpoint/guest-rootfs.ext4"),
     );
 
@@ -131,6 +148,66 @@ async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
             matches!(err, BoxliteError::Unsupported(_)),
             "expected Unsupported for {engine:?}, got {err:?}"
         );
+    }
+}
+
+#[test]
+fn jailed_restore_ready_check_requires_linux_cgroup_v2() {
+    let box_id = BoxID::parse("01TESTJA1LEDRESTORE0000000").unwrap();
+    let result = crate::jailer::verify_jailed_restore_ready(&box_id);
+    #[cfg(not(target_os = "linux"))]
+    assert!(matches!(
+        result,
+        Err(BoxliteError::Unsupported(msg)) if msg.contains("cgroup v2")
+    ));
+    #[cfg(target_os = "linux")]
+    if crate::jailer::cgroup::is_cgroup_v2_available() {
+        result.expect("absent per-box cgroup should allow jailed restore on cgroup v2");
+    } else {
+        assert!(matches!(
+            result,
+            Err(BoxliteError::Unsupported(msg)) if msg.contains("cgroup v2")
+        ));
+    }
+}
+
+#[tokio::test]
+async fn shim_controller_jailed_restore_keeps_permit_requirement_and_platform_gate() {
+    use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+    use crate::runtime::options::BoxOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let box_id = BoxID::parse("01TESTJA1LEDRESTORE0000001").unwrap();
+    let layout = BoxFilesystemLayout::new(
+        dir.path().to_path_buf(),
+        FsLayoutConfig::without_bind_mount(),
+        false,
+    );
+    let binary_path = std::env::current_exe().unwrap();
+    let spec = make_test_spec(
+        Some(CheckpointFiles::in_dir(dir.path().join("checkpoint"))),
+        dir.path().join("checkpoint/guest-rootfs.ext4"),
+    );
+    let mut options = BoxOptions::default();
+    options.advanced.security.jailer_enabled = true;
+
+    let controller =
+        ShimController::new(binary_path, VmmKind::Native, box_id, options, layout).unwrap();
+    let err = controller
+        .spawn_inner(&spec, None)
+        .await
+        .err()
+        .expect("jailed restore without permit must fail closed");
+    assert!(matches!(err, BoxliteError::Unsupported(_)));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let err = controller
+            .spawn_inner(&spec, Some(Box::new(|_| Ok(()))))
+            .await
+            .err()
+            .expect("jailed restore must fail closed on non-Linux");
+        assert!(matches!(err, BoxliteError::Unsupported(_)));
     }
 }
 
@@ -223,9 +300,17 @@ fn vm_contract_capabilities_describe_wired_operations() {
     assert_eq!(native.hot_mounts, supported && cfg!(feature = "native"));
     assert_eq!(native.dynamic_memory, supported);
     assert!(!krun.dynamic_memory);
-    for caps in [native, krun] {
-        assert!(!caps.dynamic_vcpus && !caps.checkpoint_export && !caps.checkpoint_restore);
-    }
+    assert_eq!(native.dynamic_vcpus, supported);
+    assert!(!krun.dynamic_vcpus);
+    assert_eq!(
+        native.checkpoint_export,
+        supported && cfg!(feature = "native")
+    );
+    assert_eq!(
+        native.checkpoint_restore,
+        supported && cfg!(feature = "native")
+    );
+    assert!(!krun.checkpoint_export && !krun.checkpoint_restore);
     assert_eq!(
         VmHandle::engine_capabilities(VmmKind::Firecracker),
         EngineCapabilities::default()
@@ -252,7 +337,7 @@ fn vm_contract_validate_boot_resources_and_reservations() {
         Err(VmmError::Unsupported(_))
     ));
     spec.hotplug_mib = 0;
-    spec.checkpoint_restore = Some("saved".into());
+    spec.checkpoint_restore = Some(CheckpointFiles::in_dir("saved"));
     assert!(matches!(
         spec.validate_capabilities(),
         Err(VmmError::Unsupported(_))
@@ -278,7 +363,7 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
             Err(VmmError::Unsupported(_))
         ));
     }
-    spec.checkpoint_restore = Some("saved".into());
+    spec.checkpoint_restore = Some(CheckpointFiles::in_dir("saved"));
     assert!(matches!(
         spec.validate_capabilities(),
         Err(VmmError::Unsupported(_))

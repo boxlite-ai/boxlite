@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BoxliteError } from '@/api/errors'
 import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { TabIcon } from '@/components/ui/TabIcon'
 import { AsciiButton } from '@/components/ascii'
@@ -16,7 +15,7 @@ import { useConfig } from '@/hooks/useConfig'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { queryKeys } from '@/hooks/queries/queryKeys'
-import { prepareSignIn } from '@/lib/auth-session'
+import { openHostedSignIn, prepareSignIn } from '@/lib/auth-session'
 import { handleApiError } from '@/lib/error-handling'
 import { REFERRAL_CODE_PARAM } from '@/lib/referral'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
@@ -31,7 +30,7 @@ import {
 } from '@phosphor-icons/react'
 import { useQuery } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
-import { ArrowUpRight, Check, Copy } from '@/components/ui/icon'
+import { Check, Copy } from '@/components/ui/icon'
 import { Button } from '@/components/ui/button'
 import React, { useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
@@ -70,7 +69,7 @@ function CopyableOrganizationValue({ label, value }: { label: string; value: str
   const [copied, copyToClipboard] = useCopyToClipboard()
 
   return (
-    <div className="flex min-w-0 items-center border border-border bg-card pr-1">
+    <div className="flex min-w-0 items-center rounded-control border border-border bg-card pr-1">
       <input
         aria-label={label}
         title={value}
@@ -166,7 +165,7 @@ function ReferralLoadError({ error, retry }: { error: Error; retry: () => void }
   function signInAgain() {
     const returnTo = location.pathname + location.search + location.hash
     prepareSignIn(returnTo)
-    void signinRedirect({ state: { returnTo } })
+    void openHostedSignIn(signinRedirect, returnTo)
   }
 
   return (
@@ -235,7 +234,10 @@ function OrganizationReferralLink({ organizationId }: { organizationId: string }
           <ReferralChannelSelector channel={channel} onChannelChange={setChannel} />
         </div>
       ) : (
-        <div role="status" className="border border-border bg-card px-[14px] py-[11px] text-body text-muted-foreground">
+        <div
+          role="status"
+          className="rounded-control border border-border bg-card px-[14px] py-[11px] text-body text-muted-foreground"
+        >
           Loading referral link…
         </div>
       )}
@@ -304,10 +306,10 @@ const OrganizationGeneral: React.FC = () => {
   }
 
   const inputClass =
-    'w-full border border-border bg-card px-[14px] py-[11px] font-sans text-body text-foreground outline-none focus:border-brand disabled:opacity-60'
+    'w-full rounded-control border border-border bg-card px-[14px] py-[11px] font-sans text-body text-foreground outline-none focus:border-brand disabled:opacity-60'
 
   return (
-    <div className="border border-border">
+    <div className="rounded-surface border border-border">
       <ResourceSectionHeading title="Organization details" className="mb-0 border-b border-border px-5 py-4" />
 
       {/* name */}
@@ -357,96 +359,9 @@ const OrganizationGeneral: React.FC = () => {
   )
 }
 
-function WebhookSettings({ organizationId }: { organizationId: string }) {
-  const { webhooksApi } = useApi()
-  const pendingTab = React.useRef<Window | null>(null)
-  const [opening, setOpening] = useState(false)
-  const [error, setError] = useState<'blocked' | 'disabled' | 'forbidden' | 'failed' | null>(null)
-
-  useEffect(() => {
-    return () => {
-      pendingTab.current?.close()
-      pendingTab.current = null
-    }
-  }, [])
-
-  async function openPortal() {
-    if (pendingTab.current) return
-    // Open during the click so the browser allows the tab while we fetch a single-use link.
-    const tab = window.open('about:blank', '_blank')
-    if (!tab) {
-      setError('blocked')
-      return
-    }
-    pendingTab.current = tab
-    setOpening(true)
-    setError(null)
-    try {
-      tab.opener = null
-      const { data } = await webhooksApi.webhookControllerGetAppPortalAccess(organizationId)
-      if (pendingTab.current !== tab || tab.closed) return
-      const url = new URL(data.url)
-      if (url.protocol !== 'https:') throw new Error('Invalid portal URL')
-      tab.location.replace(url.href)
-    } catch (cause) {
-      tab.close()
-      if (cause instanceof BoxliteError && cause.statusCode === 403) setError('forbidden')
-      else if (cause instanceof BoxliteError && cause.code === 'webhooks_disabled') setError('disabled')
-      else setError('failed')
-    } finally {
-      pendingTab.current = null
-      setOpening(false)
-    }
-  }
-
-  if (error === 'disabled' || error === 'forbidden') {
-    return (
-      <p role="alert" className="text-meta text-muted-foreground">
-        {error === 'forbidden'
-          ? 'You no longer have access to manage webhooks.'
-          : 'Webhooks are disabled on this deployment.'}
-      </p>
-    )
-  }
-
-  return (
-    <section aria-labelledby="webhook" className="border border-border p-5">
-      <h2 id="webhook" className="text-em font-semibold">
-        Webhook
-      </h2>
-      <div className="mt-4 flex flex-col items-start justify-between gap-4 sm:flex-row">
-        <div>
-          <h3 className="text-body font-semibold">Event subscriptions</h3>
-          <p className="mt-1 max-w-lg text-meta text-muted-foreground">
-            Manage endpoints, choose which Box and volume events to receive, and review delivery attempts.
-          </p>
-        </div>
-        <Button type="button" variant="outline" onClick={openPortal} disabled={opening} aria-busy={opening}>
-          {opening ? 'Opening…' : 'Open Svix Portal'}
-          <ArrowUpRight aria-hidden />
-          <span className="sr-only"> in a new tab</span>
-        </Button>
-      </div>
-      {error && (
-        <p role="alert" className="mt-2 text-meta text-destructive">
-          {error === 'blocked'
-            ? 'Allow pop-ups for this site and try again.'
-            : 'Could not open the Svix portal. Please try again.'}
-        </p>
-      )}
-    </section>
-  )
-}
-
 const OrganizationSettings: React.FC = () => {
   usePageTitle('Organization')
-  const { webhooksEnabled } = useConfig()
-  const { selectedOrganization, authenticatedUserOrganizationMember, organizationMembersStatus } =
-    useSelectedOrganization()
-  const canManageWebhooks =
-    webhooksEnabled === true &&
-    organizationMembersStatus === 'ready' &&
-    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const { selectedOrganization } = useSelectedOrganization()
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedTab = searchParams.get('tab')
   const tab = selectedTab === 'member' || selectedTab === 'settings' ? selectedTab : 'general'
@@ -456,11 +371,13 @@ const OrganizationSettings: React.FC = () => {
   if (!selectedOrganization) return null
 
   return (
-    <div className="page-container py-6">
-      <h1 className="resource-title">Organization</h1>
-      <p className="mt-2 text-body leading-relaxed text-muted-foreground">
-        Manage settings and members for <span>{getOrganizationDisplayName(selectedOrganization.name)}</span>.
-      </p>
+    <div className="page-container pb-6 pt-4 md:pt-[23px]">
+      <header className="resource-page-header">
+        <h1 className="resource-title">Organization</h1>
+        <p className="min-w-0 break-words text-body text-muted-foreground">
+          Manage settings and members for <span>{getOrganizationDisplayName(selectedOrganization.name)}</span>.
+        </p>
+      </header>
       <Tabs
         value={tab}
         onValueChange={(value) => {
@@ -469,7 +386,7 @@ const OrganizationSettings: React.FC = () => {
           else next.delete('tab')
           setSearchParams(next)
         }}
-        className="mt-5 gap-0"
+        className="gap-0"
       >
         <TabsList variant="underline" aria-label="Organization settings">
           <TabsTrigger value="general">
@@ -487,9 +404,6 @@ const OrganizationSettings: React.FC = () => {
         </TabsContent>
         <TabsContent value="settings" className="space-y-5 pt-6">
           <ProductAnalyticsSettings />
-          {canManageWebhooks && (
-            <WebhookSettings key={selectedOrganization.id} organizationId={selectedOrganization.id} />
-          )}
         </TabsContent>
         <TabsContent value="member" className="pt-6">
           <OrganizationMembers key={selectedOrganization.id} />

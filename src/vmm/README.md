@@ -975,6 +975,14 @@ returned by the constructor.
 read-only policy as boot. The builder opens share roots with the boot flags
 into `Fs::restoring`; restoration installs the FUSE session and both queues
 before activation. An inactive saved fs transport is refused.
+`RestoreConfig.rebind_fs_roots` defaults to `false`; setting it to `true`
+rebinds export roots and live children to the supplied directories' current
+host `(dev, ino)` identities while keeping guest inode numbers, skipping
+source-box identity pre-population, syncing stale nodes that share a rebound
+live node's guest identity, and degrading missing, `Invalid`, or
+symlink-escape children to `ESTALE`. Serialized `.`/`..` path components are
+rejected by `state::decode`; direct `open_beneath` callers also reject them and
+degrade the node to `ESTALE`.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
@@ -1017,10 +1025,14 @@ checkpoint. [Design](https://github.com/boxlite-ai/boxlite/issues/3078)
 Use `VmControl::set_online_vcpus(n)` on a running VM to grant exactly CPU IDs
 below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
 
-For growth, grant first, then promptly call `Guest.SetOnlineCpus`.
+Use `VmControl::granted_vcpus()` to read the driver's current grant count.
+The VM run thread answers through the same command slot as a resize.
+The guest controls which of these CPUs are online.
+
+For growth, grant first, then promptly bring the CPUs online in the guest.
 For shrink, wait for guest confirmation before revoking host workers.
 
-During startup, resize returns `VcpuResizeBusy` until surplus workers have
+During startup, queries and resizes return `VcpuResizeBusy` until surplus workers have
 joined. Once running, the driver handles a resize and any rollback in one
 call to `drive()` on the VM run thread.
 
@@ -1033,8 +1045,8 @@ Both waits recheck for terminal events with delays of up to 10 ms. Stop,
 guest shutdown or reset, and fatal worker or device errors interrupt the
 wait so the VM loop can handle the queued event.
 
-A resize occupies the lifecycle command slot until the driver replies.
-During that time another resize returns `VcpuResizeBusy`, and a pause request
+A CPU command occupies the lifecycle command slot until the driver replies.
+During that time another CPU command returns `VcpuResizeBusy`, and a pause request
 on a snapshot-capable VM returns `InvalidState`. Request pause after resize
 completes so only the attached CPUs acknowledge it.
 

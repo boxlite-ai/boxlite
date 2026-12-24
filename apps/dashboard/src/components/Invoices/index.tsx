@@ -12,7 +12,7 @@ import { invoiceLabel, invoiceStatus, type InvoiceStatus } from './columns'
 
 // The credit ledger's grid, so the two lists line up column for column when
 // they sit on the same page.
-const ROW = 'grid grid-cols-[100px_110px_1fr_90px_80px] items-center gap-x-4'
+const ROW = 'grid min-w-[620px] grid-cols-[100px_110px_1fr_90px_80px] items-center gap-x-4'
 
 const MUTED = 'hsl(var(--muted-foreground))'
 
@@ -92,7 +92,12 @@ export function InvoicesTable({ data, loading }: InvoicesTableProps) {
     // top: a header outside would drift out of alignment by the scrollbar's
     // width the moment one appeared. `max-h` rather than a fixed height so an
     // account with three invoices does not get a box of empty rows.
-    <div className="scrollbar-elevated max-h-[420px] overflow-y-auto">
+    <div
+      role="region"
+      aria-label="Billing history"
+      tabIndex={0}
+      className="scrollbar-elevated max-h-[420px] overflow-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    >
       <div className={`${ROW} sticky top-0 z-10 resource-list-head bg-background`}>
         <span data-invoice-header>Date</span>
         <span data-invoice-header>Type</span>

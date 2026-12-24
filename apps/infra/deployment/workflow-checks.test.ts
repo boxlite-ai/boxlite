@@ -110,6 +110,29 @@ for (const [name, job, downloads] of [
   })
 }
 
+test('dashboard production checks run after a passing or failing preview, but skip cancellation and failed setup', () => {
+  const jobs = workflow('test.yml').jobs
+  const steps = jobs.dashboard.steps
+  const preview = steps.find((step: any) => step.run === 'make test:apps:dashboard:quality')
+  const production = steps.find((step: any) => step.run === 'make test:apps:dashboard:production')
+  assert.ok(preview?.id && production && steps.indexOf(preview) < steps.indexOf(production))
+  assert.equal(production['working-directory'], '.')
+  assert.ok(!production['continue-on-error'])
+  assert.ok(jobs['test-conclusion'].needs.includes('dashboard'))
+
+  const expression = production.if.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const cancelled = { name: 'cancelled', minArgs: 0, maxArgs: 0 }
+  const guard = new Parser(new Lexer(expression).lex().tokens, ['steps'], [cancelled]).parse()
+  for (const outcome of ['success', 'failure', 'skipped']) {
+    const context = JSON.parse(JSON.stringify({ steps: { [preview.id]: { outcome } } }), data.reviver)
+    for (const stopped of [false, true]) {
+      const functions = new Map([['cancelled', { ...cancelled, call: () => new data.BooleanData(stopped) }]])
+      const result = new Evaluator(guard, context, functions).evaluate()
+      assert.equal(result.coerceString(), String(!stopped && outcome !== 'skipped'), outcome)
+    }
+  }
+})
+
 for (const [name, job, matrix] of [
   ['release-box-images.yml', 'release', false],
   ['test.yml', 'api', false],
@@ -218,11 +241,19 @@ for (const [path, suites] of [
   ['src/cli/web/favicon.svg', ['rust', 'dashboard']],
   ['src/cli/web/logo.svg', ['rust', 'dashboard']],
   ['apps/infra/auth0/branding/tenant.json', ['api', 'infra']],
+  ['apps/infra/auth0/branding/forms.css', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/page.html', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/prompts/en/login.json', ['dashboard', 'infra']],
+  ['apps/infra/auth0/tests/interrupt-login.mjs', ['dashboard', 'infra']],
+  ['apps/infra/bootstrap/auth0/account-link-form/link-form.css', ['dashboard', 'infra']],
+  ['apps/dashboard/src/index.css', ['dashboard', 'infra']],
+  ['apps/dashboard/console-theme.json', ['dashboard', 'infra']],
   ['apps/dashboard/public/auth0/boxlite-black-c4762aa9.png', ['api', 'dashboard', 'infra']],
   ['apps/dashboard/public/auth0/boxlite-light-160fe74b.png', ['dashboard', 'infra']],
   ['.github/assets/boxlite-banner-dark.png', ['infra']],
+  ['.github/workflows/auth0-branding.yml', ['infra']],
 ] as const) {
-  test(`Scout changes run the suites that read ${path}`, () => {
+  test(`Branding changes run the suites that read ${path}`, () => {
     assert.deepEqual(testSuites([path]), suites)
     assert.ok(acceptsFiles('test.yml', 'push', [path]))
   })
@@ -328,16 +359,70 @@ test('the nix job reports without blocking the required conclusion', () => {
   }
 })
 
-function e2eExpression(value: string, context: Record<string, unknown>) {
+function workflowExpression(value: string, context: Record<string, unknown>) {
   const expression = value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
   const ast = new Parser(new Lexer(expression).lex().tokens, Object.keys(context), []).parse()
   return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
 }
 
+test('dashboard CI selects build inputs and keeps live checks separate from PRs', () => {
+  const steps = workflow('test.yml').jobs.dashboard.steps
+  assert.ok(!steps.some((step: any) => step.run?.includes('make test:apps:dashboard:live')))
+  for (const path of ['.github/workflows/dashboard-production.yml', 'make/test.mk', 'apps/libs/analytics-api-client/src/index.ts']) {
+    assert.ok(testSuites([path]).includes('dashboard'))
+    assert.ok(acceptsFiles('test.yml', 'push', [path]))
+  }
+  const live = workflow('dashboard-production.yml')
+  assert.deepEqual(Object.keys(live.on).sort(), ['schedule', 'workflow_call', 'workflow_dispatch'])
+  assert.deepEqual(live.permissions, { contents: 'read' })
+  const job = live.jobs.lighthouse
+  assert.equal(job['continue-on-error'], true)
+  assert.equal(job.strategy['fail-fast'], false)
+  assert.deepEqual(job.strategy.matrix.device, ['mobile', 'desktop'])
+  assert.ok(job.steps.some((step: any) => step.run === 'make test:apps:dashboard:live' && step.env.DEVICE === '${{ matrix.device }}'))
+})
+
+test('live dashboard runs only follow a successful tagged production API apply', () => {
+  const jobs = workflow('mdeploy-all.yml').jobs
+  const caller = jobs['dashboard-production']
+  assert.deepEqual(caller.needs, ['resolve', 'plan'])
+  assert.deepEqual(caller.permissions, { contents: 'read' })
+  assert.equal(caller.secrets, undefined)
+  assert.equal(caller.uses, './.github/workflows/dashboard-production.yml')
+  const main = { repository: 'boxlite-ai/boxlite', ref: 'refs/heads/main' }
+  const eligible = (inputs = {}, result = 'success', version = '1.0.0') =>
+    workflowExpression(caller.if, {
+      inputs: { stage: 'prod', apply: true, components: 'api+runner', ...inputs },
+      needs: { resolve: { outputs: { version } }, plan: { result } },
+    })
+  assert.equal(eligible(), 'true')
+  assert.equal(eligible({ components: 'api' }), 'true')
+  for (const inputs of [{ stage: 'dev' }, { stage: 'stage' }, { apply: false }, { components: 'runner' }]) {
+    assert.equal(eligible(inputs), 'false')
+  }
+  for (const result of ['failure', 'skipped', 'cancelled']) assert.equal(eligible({}, result), 'false')
+  assert.equal(eligible({}, 'success', ''), 'false')
+  const live = workflow('dashboard-production.yml').jobs.lighthouse
+  const branch = { ...main, ref: 'refs/heads/other' }
+  const inputs = { stage: 'prod' }
+  assert.equal(workflowExpression(jobs.resolve.if, { inputs, github: main }), 'true')
+  assert.equal(workflowExpression(jobs.resolve.if, { inputs, github: branch }), 'false')
+  assert.equal(workflowExpression(live.if, { github: main }), 'true')
+  for (const github of [{ ...main, repository: 'fork/boxlite' }, branch]) {
+    assert.equal(workflowExpression(live.if, { github }), 'false')
+  }
+})
+
+test('E2E local queues multiple runs without cancelling the active run', () => {
+  const { concurrency } = workflow('e2e-local.yml')
+  assert.equal(concurrency.queue, 'max')
+  assert.equal(concurrency['cancel-in-progress'], false)
+})
+
 test('E2E local reserves the VM queue for eligible events', () => {
   const group = workflow('e2e-local.yml').concurrency.group
   const repository = 'owner/boxlite'
-  const queue = (event_name: string, event = {}) => e2eExpression(group, { github: { event_name, repository, event } })
+  const queue = (event_name: string, event = {}) => workflowExpression(group, { github: { event_name, repository, event } })
   const pr = (repo: string, labeled: boolean, added?: string) => queue('pull_request_target', {
     action: added ? 'labeled' : 'synchronize', label: { name: added },
     pull_request: { head: { repo: { full_name: repo } }, labels: labeled ? [{ name: 'e2e-local' }] : [] },
@@ -353,7 +438,7 @@ test('E2E local reserves the VM queue for eligible events', () => {
 
 test('E2E local requires a selected suite and a current PR revision before VM startup', () => {
   const jobs = workflow('e2e-local.yml').jobs
-  const start = (event_name: string, outputs: object) => e2eExpression(jobs['start-runner'].if, {
+  const start = (event_name: string, outputs: object) => workflowExpression(jobs['start-runner'].if, {
     github: { event_name }, needs: { 'should-run': { outputs: { run: 'true', ...outputs } } },
   })
   const revision = 'a'.repeat(40)
@@ -419,7 +504,7 @@ test('E2E local only starts for the still-approved PR revision', t => {
   assert.equal(tests['cache-mode'], 'read')
   const recheck = gate.steps.find((step: any) => step.id === 'recheck')
   assert.ok(gate.steps.indexOf(recheck) > gate.steps.findIndex((step: any) => step.id === 'paths'))
-  const shouldRecheck = (event_name: string, outcome: string) => e2eExpression(recheck.if, {
+  const shouldRecheck = (event_name: string, outcome: string) => workflowExpression(recheck.if, {
     github: { event_name }, steps: { paths: { outcome } },
   })
   assert.equal(shouldRecheck('pull_request_target', 'success'), 'true')
@@ -782,8 +867,10 @@ test('every test source is ignored, so a test-only change still qualifies for th
     'apps/dashboard/src/components/apps/spec.tsx',    // renders the App spec editor
     'apps/libs/api-client-go/model_inbound_network_spec.go',   // generated client model
     'apps/libs/api-client-go/model_outbound_network_spec.go',  // generated client model
+    'apps/libs/api-client-go/model_webhook_callback_test_.go', // generated webhook delivery result
     'apps/libs/api-client/src/models/inbound-network-spec.ts', // generated client model
     'apps/libs/api-client/src/models/outbound-network-spec.ts', // generated client model
+    'apps/libs/api-client/src/models/webhook-callback-test.ts', // generated webhook delivery result
     'make/test.mk',                                  // the recipes it calls
     'scripts/setup/setup-test.sh',                   // installs test tooling
     'sdks/go/images_cgo_test_support_dev.go',        // dev-tag cgo bridge, shipped

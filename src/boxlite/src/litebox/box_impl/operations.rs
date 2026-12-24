@@ -72,11 +72,10 @@ impl BoxImpl {
     /// between this read and the operation that follows it.
     pub(super) fn refresh_state(&self) -> BoxliteResult<crate::runtime::types::BoxState> {
         let current = self.runtime.box_manager.update_box(self.id())?;
-        self.refresh_cached_state(&current)?;
-        Ok(current)
+        self.refresh_cached_state(&current)
     }
 
-    pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<()> {
+    pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<BoxState> {
         let mut state = self.state.write();
         if self.live.initialized()
             && current.status == BoxStatus::Running
@@ -89,7 +88,7 @@ impl BoxImpl {
             ));
         }
         *state = current.clone();
-        Ok(())
+        Ok(current.clone())
     }
 
     pub(crate) fn try_with_operation<F, R>(

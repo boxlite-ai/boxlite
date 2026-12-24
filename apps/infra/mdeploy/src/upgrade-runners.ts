@@ -22,7 +22,11 @@
 
 import { spawnSync } from 'node:child_process'
 import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
-import { ON_HOST } from '../stack/runner-upgrade.ts'
+import type { ReleaseRunner } from '../stack/runner-registry.ts'
+import { releaseArtifactFor } from '../stack/runner-binary.ts'
+import { publishedPolicyKernel } from '../stack/runner-kernel.ts'
+import { ON_HOST, renderPolicyScripts } from '../stack/runner-upgrade.ts'
+import { matchesRunnerFilter, type RunnerFilter } from './gcp-runner-inventory.ts'
 
 /** ~5 min at 10s apart, which covers an agent registering on a fresh instance. */
 const CONNECT_ATTEMPTS = 30
@@ -238,11 +242,7 @@ const upgradeOverSsm = ({
   return 0
 }
 
-/** Wait for every member of one Pulumi-published assignment before advancing the fleet. */
-export const waitForPolicyCompliance = ({
-  targets, identity, project, zone, assignment, osPolicies, revision,
-  deadlineSeconds = 900, run, sleep, log,
-}: {
+type ComplianceRequest = {
   targets: string[]
   identity: string
   project: string
@@ -250,56 +250,106 @@ export const waitForPolicyCompliance = ({
   assignment: string
   osPolicies: { id: string }[] | 'binary'
   revision: string
+  release?: ReleaseRunner
+  labels?: string[]
   deadlineSeconds?: number
   run: RunCommand
   sleep: (seconds: number) => void
   log: (line: string) => void
-}): number => {
-  /*
-   * Compliance per host, polled to a deadline.
-   *
-   * `UNKNOWN` is the normal first answer — the agent has not evaluated the new
-   * revision yet. Missing, stale or non-compliant reports must not allow the
-   * next batch to start; give reports time to catch up before failing.
-   */
-  const remaining = new Set(targets)
+}
+
+type LiveAssignment = {
+  revisionId: string
+  instanceFilter?: RunnerFilter
+  osPolicies: import('@pulumi/gcp/types/output.js').osconfig.OsPolicyAssignmentOsPolicy[]
+}
+
+function only<T>(items?: T[]) {
+  return items?.length === 1 ? items[0] : undefined
+}
+
+// Older validators can contain identical pins but skip the serving executable check.
+// Compare complete generated validators. These templates are never submitted to OS Config.
+function pinnedBinaryPolicy({ run, project, zone, assignment, revision, release, identity, labels }: ComplianceRequest) {
+  if (!release) return
+  const result = run('gcloud', ['compute', 'os-config', 'os-policy-assignments', 'describe', assignment,
+    `--project=${project}`, `--location=${zone}`, '--format=json'])
+  if (!result.ok) throw new Error(`Cannot read the live Runner policy for ${assignment}`)
+  const policy: LiveAssignment = JSON.parse(result.stdout)
+  const binary = only(policy.osPolicies?.filter(({ id }) => id === ENROLLED_RUNNER_POLICY || id === 'runner-binary'))
+  const group = only(binary?.resourceGroups)
+  const exec = only(group?.resources?.filter(({ id }) => id === 'swap-binary'))?.exec
+  const validate = exec?.validate
+  const invalid = () => new Error(`Live Runner policy ${assignment} does not verify the selected ${release.tag} digests`)
+  if (!release.pins || release.tag !== 'v' + identity || policy.revisionId !== revision ||
+      (labels && !matchesRunnerFilter(policy.instanceFilter, labels)) ||
+      binary?.mode !== 'ENFORCEMENT' || group?.inventoryFilters?.length || validate?.interpreter !== 'NONE' ||
+      validate.file || validate.args?.length) throw invalid()
+
+  // A manual update preserves each batch's kernel and health port in both scripts.
+  const target = {
+    ...publishedPolicyKernel(assignment, exec),
+    identity, requireServingVersion: binary.id === ENROLLED_RUNNER_POLICY,
+    binary: { ...releaseArtifactFor(release), source: 'release' as const, identity },
+  }
+  const variants = [{}, { waitForStartup: true }, { waitForStartup: true, allowDowngrade: true }]
+  if (!variants.some(options => validate.script === renderPolicyScripts({ ...target, ...options }).validate)) throw invalid()
+  return binary.id
+}
+
+type HostReport = { host: string; ready: boolean; time?: number }
+
+function reportReader(request: ComplianceRequest) {
+  const { run, project, zone, assignment, revision, osPolicies, log } = request
+  const pinned = pinnedBinaryPolicy(request)
+  return (host: string): HostReport => {
+    const result = run('gcloud', [
+      'compute', 'os-config', 'os-policy-assignment-reports', 'describe', assignment,
+      `--project=${project}`, `--location=${zone}`, `--instance=${host}`, '--format=json',
+    ])
+    if (!result.ok) return { host, ready: false }
+    const report = JSON.parse(result.stdout)
+    if (!report?.osPolicyAssignment?.endsWith(`/${assignment}@${revision}`)) return { host, ready: false }
+    const compliant = (id: string) => report.osPolicyCompliances?.some(
+      (item: { osPolicyId: string; complianceState: string }) => item.osPolicyId === id && item.complianceState === 'COMPLIANT',
+    ) === true
+    if (pinned) return { host, ready: compliant(pinned), time: Date.parse(report.updateTime) }
+    const ready = osPolicies === 'binary'
+      ? compliant(ENROLLED_RUNNER_POLICY) || compliant('runner-binary')
+      : osPolicies.every(policy => compliant(policy.id))
+    if (ready) log(`    ${host}: compliant`)
+    return { host, ready }
+  }
+}
+
+function pendingHosts(reports: HostReport[]) {
+  const now = Date.now()
+  return reports.filter(({ ready, time }) =>
+    !ready || (time !== undefined && !(time <= now && time >= now - 90 * 60_000)),
+  ).map(report => report.host)
+}
+
+// Check every batch against one decision time, including hosts that converged first.
+export function verifyReleaseReports(requests: ComplianceRequest[]) {
+  const pending = pendingHosts(requests.flatMap(request => request.targets.map(reportReader(request))))
+  if (pending.length) throw new Error(`${pending.join(', ')} did not report compliant with the accepted Runner release`)
+}
+
+/** Wait for every member of one Pulumi-published assignment before advancing the fleet. */
+export const waitForPolicyCompliance = (request: ComplianceRequest): number => {
+  const { targets, identity, assignment, revision, deadlineSeconds = 900, sleep, log } = request
+  const read = reportReader(request)
+  let remaining = targets
   for (let waited = 0; waited < deadlineSeconds; waited += 30) {
-    for (const host of remaining) {
-      const reported = run('gcloud', [
-        'compute',
-        'os-config',
-        'os-policy-assignment-reports',
-        'describe',
-        assignment,
-        `--project=${project}`,
-        `--location=${zone}`,
-        `--instance=${host}`,
-        '--format=json',
-      ])
-      if (reported.ok) {
-        const report = JSON.parse(reported.stdout)
-        if (
-          report.osPolicyAssignment?.endsWith(`/${assignment}@${revision}`) &&
-          (osPolicies === 'binary'
-            ? report.osPolicyCompliances?.some((item: any) =>
-                [ENROLLED_RUNNER_POLICY, 'runner-binary'].includes(item.osPolicyId) && item.complianceState === 'COMPLIANT')
-            : osPolicies.every(expected => report.osPolicyCompliances?.some(
-                (item: any) => item.osPolicyId === expected.id && item.complianceState === 'COMPLIANT',
-              )))
-        ) {
-          log(`    ${host}: compliant`)
-          remaining.delete(host)
-        }
-      }
-    }
-    if (remaining.size === 0) {
+    remaining = pendingHosts((request.release ? targets : remaining).map(read))
+    if (remaining.length === 0) {
       log(`==> every host reports compliance with ${assignment} at revision ${revision} (target ${identity})`)
       return 0
     }
     sleep(30)
   }
   throw new Error(
-    `${[...remaining].join(', ')} did not report compliant with ${assignment} within ${deadlineSeconds}s; ` +
+    `${remaining.join(', ')} did not report compliant with ${assignment} within ${deadlineSeconds}s; ` +
       'the agents may still be converging — `gcloud compute os-config os-policy-assignment-reports list` says where they are',
   )
 }

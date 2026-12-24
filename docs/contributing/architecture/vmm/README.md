@@ -83,8 +83,10 @@ an engine constructor with `inventory` and declare its platform capabilities
 in `EngineCapabilities::for_engine`. The host checks the same boot requirements
 before spawning the shim that `VmRun` checks before calling the factory. Omitted
 CPU and memory values keep their defaults. Explicit zeros are invalid.
-Unsupported root filesystems, nested virtualization requests, checkpoint
-restores and nonzero hotplug reserves fail before creation.
+Unsupported root filesystems, nested virtualization requests (including
+checkpoint restore with nested virtualization), checkpoint restore on engines
+or platforms without `EngineCapabilities::checkpoint_restore`, and nonzero
+hotplug reserves fail before creation.
 
 On Linux x86-64, Native accepts a nested cold boot request and checks the
 actual CPU features in the engine. Native reads persisted mount declarations
@@ -168,8 +170,9 @@ registration with the `native` feature. Confirm growth against the returned
 byte count. Reconcile a lost registration reply by its original 16-byte ID.
 Only `Ok(None)` confirms absence. A missing or refused control socket returns
 `Unavailable`. The shim's mount errors preserve their original errno. Dynamic
-resource changes and full memory checkpoints return `Unsupported` until
-adapters implement them.
+resource changes return `Unsupported` until adapters implement them; full
+memory checkpoints are enabled only for `VmmKind::Native` on Linux x86_64
+builds with the `native` feature (excluding nested virtualization).
 
 ## Scope
 
@@ -678,7 +681,13 @@ the driver to check the mailbox, and terminal events keep their queue priority.
 
 `request_pause()` posts the request and wakes the driver without waiting.
 `wait_paused(timeout)` observes the reserved, queued, or active epoch and its
-timeout leaves the pause in place.
+timeout leaves the pause in place. `pause(timeout)` combines queueing and
+waiting for one caller: only if `Park` is still unconsumed when timeout handling
+reacquires the lifecycle lock does it cancel that request and advance the
+lifecycle epoch so later requests never reuse the cancelled epoch. Concurrent
+`wait_paused` waiters observing that cancelled epoch return `InvalidState` even
+if a later epoch completes before they reacquire the lock. If the driver has
+already consumed `Park` into `Pausing`, it is left intact.
 
 A stop or terminal event moves the VM to `Stopping`, releases paused workers,
 and wakes pending control calls with `TerminalOutcome`. A stop in `Created`
@@ -859,11 +868,13 @@ exercise the same restore paths under coverage.
   both `RestRuntime` and untrusted REST archive imports reject `advanced.vmm`.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
-  a request it cannot serve fails `create` with `Unsupported` (no kernel, a
-  non-ELF kernel, a virtio-fs root). It converts filesystem
+  a request it cannot serve fails `create` with `Unsupported` (on cold boot,
+  no kernel or a non-ELF kernel; a virtio-fs root; datagram network backends;
+  or nested virtualization on restore). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
-  configuration. It takes its kernel from `InstanceSpec.kernel`, preserves disk
-  attach order (`vda` container, `vdb` guest root), and defaults to `console=hvc0`.
+  configuration. On cold boot it takes its kernel from `InstanceSpec.kernel`,
+  preserves disk attach order (`vda` container, `vdb` guest root), and defaults
+  to `console=hvc0`.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
@@ -900,9 +911,12 @@ exercise the same restore paths under coverage.
   requests with a whole-exchange deadline across Unix platforms. The
   `vmm_socket::request` wrapper is compiled only for tests.
   The dispatcher routes Stop, Pause and Resume to the registered Native control
-  (`NativeControl::status` also reports the live `VmStatus`). Save still returns
-  `Unsupported`. Mount and resize requests are admitted independently at both
-  ends of the socket.
+  (`NativeControl::status` also reports the live `VmStatus`). `VmCommand::Save`
+  is wired through `capture_checkpoint()` to `VmControl::save_checkpoint()`,
+  while `EngineCapabilities::{checkpoint_export, checkpoint_restore}` and
+  `memory_checkpoint_platform()` are enabled only for `VmmKind::Native` on
+  Linux x86_64 builds with the `native` feature (`"linux-x86_64-kvm"`). Mount
+  and resize requests are admitted independently at both ends of the socket.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,
@@ -1150,31 +1164,128 @@ and the shim controller:
 
 - **Stable engine IDs and fail-closed capability gate:** `VmmKind::as_checkpoint_engine_id()`
   maps each engine to a stable lowercase metadata identifier (`"libkrun"`,
-  `"firecracker"`, `"native"`). `VmmKind::memory_checkpoint_platform()` and
-  `VmmKind::validate_memory_checkpoint()` separate *metadata compatibility* from
-  *runtime enablement*: until an engine's checkpoint capture/restore wiring is
-  landed and enabled, `memory_checkpoint_platform()` returns `None` (fail-closed)
-  for all engines so export/restore requests fail with `BoxliteError::Unsupported`
-  rather than silently proceeding.
+  `"firecracker"`, `"native"`). `EngineCapabilities::{checkpoint_export, checkpoint_restore}`
+  are `true` and `VmmKind::memory_checkpoint_platform()` returns
+  `Some("linux-x86_64-kvm")` only for `VmmKind::Native` on Linux x86_64 builds
+  with the `native` feature; all other engines and platforms stay `false`/`None`
+  so requests fail closed with `BoxliteError::Unsupported`.
+  `VmmKind::validate_memory_checkpoint()` and
+  `InstanceSpec::validate_capabilities()` also reject
+  `nested_virtualization = true` for both export and restore.
 - **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
   and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
-  per-box `checkpoint/` staging directory. `vmm::checkpoint::resolve_vmm_paths()`
-  derives `VmmRuntimePaths` (`vmm_socket_path`, `box_tmp_dir`,
-  `container_disk_path` from `vda`, and `guest_rootfs_path` from `vdb` with
-  fallback to `Strategy::Disk`) from an `InstanceSpec`.
+  per-box `checkpoint/` staging directory, while `BoxFilesystemLayout::prepare()`
+  enforces `0o700` permissions on `box/tmp` via an `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`
+  descriptor. `vmm::checkpoint::resolve_vmm_paths()` derives the control socket
+  and per-box tmp directory, `vmm::checkpoint::checkpoint_capture_dir()`
+  resolves the fixed single-slot capture directory `{box_tmp_dir}/checkpoint`,
+  and `vmm::checkpoint::checkpoint_capture_files()` resolves the dual-file pair
+  (`{box_tmp_dir}/checkpoint/state` and `{box_tmp_dir}/checkpoint/memory`).
+  The Runtime owns box-level lifecycle orchestration, the launch disk set, and
+  the [archive transaction](../../../concepts/storage.md).
+- **Dual-file contract and seccomp-safe atomic capture:** `CheckpointTarget`
+  and `CheckpointFiles` both carry `{ state_path, memory_path }` pairs. Each
+  Native backend owns its pause/save/resume state machine, concurrency
+  exclusion, and terminal shutdown signaling.
+  `vmm::checkpoint::capture_checkpoint()` provides a stateless atomic
+  directory-slot capture helper that validates `box/tmp` via
+  `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` (owned by the current effective UID, no
+  `0o022` write bits), rejects symlinked slot, temporary, or backup paths, sets
+  `SIGXFSZ` to `SIG_IGN` so file-size limits surface as write errors, creates a
+  private `0o700` `{box_tmp_dir}/.checkpoint.tmp/` directory, verifies both
+  `state` and `memory` outputs are regular non-symlink files, and publishes
+  `{box_tmp_dir}/checkpoint/` atomically (swapping through `.checkpoint.old` on
+  directory replacement and preserving the existing slot on failure). On Linux
+  it uses `SYS_renameat2`, `mkdirat`, and `unlinkat(..., AT_REMOVEDIR)` so it
+  stays within the shim's seccomp allowlist.
+- **Native save wiring and disconnect guards:**
+  `NativeControl::save_checkpoint()` delegates to `boxlite_vmm::VmControl::export()`.
+  `VmRun` threads `resolve_vmm_paths()?.box_tmp_dir` through `Controls::register()`
+  and `serve_control()`, and `dispatch.rs` routes `VmCommand::Save` through
+  `capture_checkpoint(&box_tmp_dir, ..., peer_closed)`.
+  Before dispatching `ControlOp::Vm`, `vmm_socket.rs` checks `peer_closed()` and
+  drops stale commands if the client has disconnected (including an expired
+  compensating `Resume` queued past the client deadline, avoiding late state
+  mutation behind the Runtime `Paused` fence); `capture_checkpoint()` checks
+  `peer_closed()` again right before `publish_capture_dir()` so a disconnected
+  client aborts publication and cleans up `.checkpoint.tmp/`. On Linux x86_64
+  and macOS, `peer_closed()` uses non-blocking `poll(2)` checking
+  `POLLHUP | POLLERR | POLLNVAL` (`events = POLLOUT` on macOS so XNU reports
+  `POLLHUP` on full disconnects; `events = 0` on Linux; `ppoll(2)` is outside
+  the VMM seccomp allowlist) so half-closed writers (`SHUT_WR`) still waiting
+  for a reply are preserved; Linux aarch64 falls back to a zero-length
+  `sendmsg(2)`.
+- **Control error mapping and pause-timeout cancellation:**
+  `boxlite_vmm::VmControl::pause(timeout)` cancels only an unconsumed
+  `Command::Park(epoch)` on timeout, advancing `state.epoch` and marking
+  concurrent `wait_paused` waiters for that epoch as cancelled (`InvalidState`)
+  without disturbing an active `Pausing`/`Paused` transition; passive
+  `wait_paused(timeout)` leaves the request queued. `ControlError` preserves
+  `InvalidState` (HTTP `409 Conflict` -> `BoxliteError::InvalidState`) and
+  `TimedOut` (HTTP `504 Gateway Timeout`). `VmHandle` maps `TimedOut` back to
+  `io::ErrorKind::TimedOut`, while `litebox::checkpoint` maps `InvalidState` to
+  `BoxliteError::InvalidState` and `TimedOut` to `BoxliteError::Engine`.
+  `map_control_error()` maps `ControlReason::NestedVirtualization` to
+  `VmmError::Unsupported`.
+- **Runtime export guards and `Paused` fence:** Before sending `Pause`,
+  `capture_full_checkpoint_with_platform()` checks `vm.list_mounts()`: non-empty
+  active hot mounts are rejected with `BoxliteError::Unsupported`,
+  `VmmError::Unsupported` and empty results proceed, and any other error fails
+  closed. In `litebox::checkpoint::pause()`, only `Unsupported` and
+  `InvalidInput` disarm `ResumeGuard`; `Failed`, `TimedOut`, and `InvalidState`
+  keep it armed so ambiguous pauses attempt `Resume`. `ResumeGuard` tracks a
+  three-state machine (`Pending` / `Failed` / `Done`) and verifies
+  `VmReply::Resumed`: an explicit `Resume` transitions to `Failed` before
+  sending so a failure or panic never triggers a duplicate `Resume` in `Drop`,
+  while still cleaning `tmp/checkpoint` best-effort. When `Resume` fails
+  (including after a `Save` timeout), `capture_full_checkpoint_with_platform()`
+  leaves the VM alive without sending `Stop` and, while holding disk and
+  lifecycle admission, fences both in-memory and DB state to `BoxStatus::Paused`
+  (retaining the in-memory fence if DB persistence fails) until explicit
+  `stop()` cleans up the box.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
-  `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
-  carries an optional saved vmstate file path from the host launcher into
-  `boxlite-shim` via `build_serializable_config()`. `ShimController::start()`
+  `InstanceSpec.checkpoint_restore: Option<CheckpointFiles>` (`#[serde(default)]`)
+  carries optional saved `state` and `memory` file paths from the host launcher
+  into `boxlite-shim` via `build_serializable_config()`.
+- **Restore delivery:** `VmHandle::start_restore()` accepts a synchronous
+  `BeforeWrite` callback executed after child spawn and `shim.pid` creation but
+  before the first config byte is written to stdin. `ShimController` always
+  requires a supplied permit (`permit.is_none()` fails closed with
+  `BoxliteError::Unsupported`). When `jailer_enabled` is true, restore calls
+  `jailer::verify_jailed_restore_ready()` to require Linux cgroup v2 and an
+  absent or empty per-box `cgroup.procs` (non-Linux / cgroup v1 return
+  `Unsupported`, live PIDs return `InvalidState`, unreadable or non-directory
+  cgroup paths return `Engine`), and `ShimSpawner::spawn_with_permit()` passes
+  `require_cgroup = true` to `jail.prepare_async()` so an unavailable Linux
+  sandbox, non-`bwrap_only` composite sandbox, or cgroup v2 setup failure fails
+  closed instead of degrading without a cgroup. On `stop()` of a
+  `Paused` jailed Linux box, `BoxImpl::stop_inner()` calls
+  `jailer::reap_box_and_verify_empty()` and refuses to commit `Stopped` until
+  `cgroup.procs` drains empty within the stop deadline. If the permit returns an
+  error, `ChildGuard` kills and reaps the child before any config is delivered.
+  `ShimController::start()`
   enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
   before spawning the shim so unsupported/unenabled engines fail closed with
-  `BoxliteError::Unsupported`, and engines that do not support checkpoint
-  restore (such as `Native`) also reject `checkpoint_restore.is_some()` in
-  `unsupported_requests()`. When `checkpoint_restore` is enabled and set,
-  `ShimController` collects the vmstate path and any read-only `BlockDevice`
-  paths via `collect_extra_ro_paths()` and passes them to
+  `BoxliteError::Unsupported`. Other engines without checkpoint restore continue
+  to reject `checkpoint_restore.is_some()` in `unsupported_requests()`. When
+  `checkpoint_restore` is enabled and set, `ShimController` collects both
+  `state_path` and `memory_path` plus any read-only `BlockDevice` paths via
+  `collect_extra_ro_paths()` and passes them to
   `ShimSpawner::with_extra_ro_paths()`, which grants deduplicated read-only
   `PathAccess` entries in the shim sandbox without widening cold-boot boxes.
+- **Native restore wiring:** `NativeVmmInstance` (`src/boxlite/src/vmm/native/engine.rs`)
+  distinguishes cold boot (`Boot(VmConfig)` -> `Vm::new`) from snapshot restore
+  (`Restore { files, config }` -> `Vm::from_state`), sharing device mapping
+  helpers (`build_disks`, `build_filesystem`, `build_vsock`, `build_network`),
+  console sink setup, `mounts` registry creation, `NativeControl`
+  registration, and `VmExit` translation. In restore mode,
+  `unsupported_requests()` drops the `advanced.kernel` requirement while keeping
+  the disk rootfs and non-datagram network checks and rejecting
+  `nested_virtualization`. `build_restore_config()` sets
+  `RestoreConfig::rebind_fs_roots = true` only when `fs_shares` is non-empty and
+  every share tag equals `boxlite_shared::constants::mount_tags::SHARED`
+  (`"BoxLiteShared"`); empty share lists or any user volume share keep
+  `rebind_fs_roots = false` so strict `(dev, ino)` verification remains active.
 
 ## References
 

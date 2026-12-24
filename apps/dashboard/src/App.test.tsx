@@ -91,6 +91,7 @@ describe('App routes', () => {
     registration.required = false
     organizationMount.mockClear()
     notificationMount.mockClear()
+    vi.unstubAllGlobals()
   })
 
   async function renderAt(path: string) {
@@ -99,9 +100,11 @@ describe('App routes', () => {
     root = createRoot(host)
     act(() => {
       root?.render(
-        <MemoryRouter initialEntries={[path]}>
-          <App />
-        </MemoryRouter>,
+        <React.StrictMode>
+          <MemoryRouter initialEntries={[path]}>
+            <App />
+          </MemoryRouter>
+        </React.StrictMode>,
       )
     })
     // The pages are lazy chunks: let the dynamic imports settle.
@@ -112,6 +115,20 @@ describe('App routes', () => {
     }
     return document.body.textContent
   }
+
+  it.each([
+    ['/docs', 'https://docs.boxlite.ai'],
+    ['/slack', 'https://go.boxlite.ai/discord'],
+  ])('opens %s in the current tab without loading the dashboard', async (path, url) => {
+    const replace = vi.fn()
+    const open = vi.fn()
+    vi.stubGlobal('location', { replace, href: path })
+    vi.stubGlobal('open', open)
+    await renderAt(path + '?next=https://example.org')
+    expect(replace).toHaveBeenCalledExactlyOnceWith(url)
+    expect(open).not.toHaveBeenCalled()
+    expect(organizationMount).not.toHaveBeenCalled()
+  })
 
   // A dashboard path without its own route ends on the box list (hidden) or on
   // not-found (unknown); the catalog is reachable only if both of its paths

@@ -5,29 +5,18 @@
  */
 
 import { takeSignupSource } from '@/lib/signup-attribution'
-import { completeSignIn, safeReturnTo } from '@/lib/auth-session'
-import { queryKeys } from '@/hooks/queries/queryKeys'
-import { BoxliteConfiguration } from '@boxlite-ai/api-client'
-import { useSuspenseQuery } from '@tanstack/react-query'
+import { completeSignIn, finishLogout, isLogoutReturn, leaveSignIn, safeReturnTo } from '@/lib/auth-session'
+import { isSignInEntry, isSignInHistoryReturn } from '@/lib/sign-in-history'
+import { apiUrl, configQuery } from '@/hooks/queries/configQuery'
+import LoadingFallback from '@/components/LoadingFallback'
+import type { BoxliteConfiguration } from '@boxlite-ai/api-client'
+import { useQuery } from '@tanstack/react-query'
 import { WebStorageStateStore } from 'oidc-client-ts'
-import { ReactNode, useMemo } from 'react'
+import { ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { AuthProvider, AuthProviderProps } from 'react-oidc-context'
 import { ConfigContext } from '../contexts/ConfigContext'
 import { MockAuthProvider } from '../mocks/MockAuthProvider'
 
-/*
- * Where the control plane is called, and why the two branches differ.
- *
- * A stage supplies `VITE_BASE_API_URL` — the container replaces the token at
- * boot from `DASHBOARD_BASE_API_URL` — and that is the control plane's own
- * origin, `api.<domain>`. The balancer puts the container's `/api` prefix back
- * on that hostname, so routes are appended to it directly.
- *
- * Without it the dashboard is talking to an API on its own origin, which is
- * `vite dev` and `boxlite serve`. Nothing rewrites there, and the container
- * still mounts every route under `/api`, so this is the one case that adds it.
- */
-const apiUrl = import.meta.env.VITE_BASE_API_URL || `${window.location.origin}/api`
 const isMocking = import.meta.env.VITE_ENABLE_MOCKING === 'true'
 
 type Props = {
@@ -35,21 +24,39 @@ type Props = {
 }
 
 export function ConfigProvider(props: Props) {
-  const { data: config } = useSuspenseQuery({
-    queryKey: queryKeys.config.all,
-    queryFn: async ({ signal }) => {
-      const res = await fetch(`${apiUrl}/config`, { signal })
-      if (!res.ok) {
-        throw res
-      }
-      return res.json() as Promise<BoxliteConfiguration>
-    },
-    // App config (OIDC issuer, feature flags, domains) is fixed for a deploy.
-    // Keep it fresh for ordinary navigation; registration explicitly refreshes it.
-    staleTime: Infinity,
-    gcTime: Infinity,
-  })
+  const [returnedFromSignIn] = useState(isSignInHistoryReturn)
+  const leaving = useRef(false)
+  useEffect(() => {
+    function goHome() {
+      if (leaving.current) return
+      leaving.current = true
+      leaveSignIn()
+    }
+    if (returnedFromSignIn) {
+      goHome()
+      return
+    }
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && isSignInEntry()) goHome()
+    }
+    window.addEventListener('pageshow', onPageShow)
+    return () => window.removeEventListener('pageshow', onPageShow)
+  }, [returnedFromSignIn])
 
+  // A history return must not wait for configuration or initialize the provider.
+  return returnedFromSignIn ? null : <LoadConfig {...props} />
+}
+
+function LoadConfig(props: Props) {
+  const { data: config } = useQuery({
+    ...configQuery,
+    placeholderData: undefined,
+    throwOnError: (_, query) => query.state.data === undefined,
+  })
+  return config ? <ConfiguredAuth config={config} {...props} /> : <LoadingFallback />
+}
+
+function ConfiguredAuth({ config, children }: Props & { config: BoxliteConfiguration }) {
   const oidcConfig: AuthProviderProps = useMemo(() => {
     return {
       authority: config.oidc.issuer,
@@ -79,6 +86,8 @@ export function ConfigProvider(props: Props) {
         window.dispatchEvent(new PopStateEvent('popstate'))
       },
       post_logout_redirect_uri: window.location.origin,
+      matchSignoutCallback: isLogoutReturn,
+      onSignoutCallback: finishLogout,
       // For IdPs (e.g. Dex) that don't advertise end_session_endpoint via discovery,
       // the API exposes a compatible endpoint and reports it here.
       ...(config.oidc.endSessionEndpoint && {
@@ -90,9 +99,9 @@ export function ConfigProvider(props: Props) {
   return (
     <ConfigContext.Provider value={{ ...config, apiUrl }}>
       {isMocking ? (
-        <MockAuthProvider>{props.children}</MockAuthProvider>
+        <MockAuthProvider>{children}</MockAuthProvider>
       ) : (
-        <AuthProvider {...oidcConfig}>{props.children}</AuthProvider>
+        <AuthProvider {...oidcConfig}>{children}</AuthProvider>
       )}
     </ConfigContext.Provider>
   )

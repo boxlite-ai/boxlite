@@ -7,12 +7,15 @@ box with auto-resume disabled should be cleanly rejected (HTTP 409).
 from __future__ import annotations
 
 import asyncio
+import json
 
 import boxlite
 import pytest
 
-from conftest import wait_for_box_state
+from box_cleanup import remove_box
+from conftest import drain, wait_for_box_state
 from e2e_auth import auth_context, request_json
+from preview import api
 
 
 @pytest.mark.asyncio
@@ -63,3 +66,61 @@ async def test_exec_on_stopped_box_is_typed_error(rt, image):
             await rt.remove(box.id, force=True)
         except Exception:
             pass
+
+
+@pytest.fixture
+async def stopped_resume_box(rt, image):
+    options = boxlite.BoxOptions(image=image, auto_remove=False, auto_resume=True)
+    box = await rt.create(options)
+    try:
+        seed = await box.exec("sh", ["-c", "printf persisted > /workspace/resume-marker"])
+        await drain(seed)
+        assert (await seed.wait()).exit_code == 0
+        await box.stop()
+        await wait_for_box_state(rt, box.id, "stopped")
+        yield box.id
+    finally:
+        await remove_box(rt, box.id)
+
+
+async def _read_after_resume(ctx, box_id, tag):
+    # Hit the proxy directly so an SDK start cannot satisfy the wake check.
+    reply = await api(ctx, "POST", f"boxes/{box_id}/exec", {
+        "command": "sh",
+        "args": ["-c", 'cat /workspace/resume-marker && printf ":%s" "$1"', "sh", tag],
+        "sync": True,
+    })
+    assert reply.status == 200, (tag, reply.status)
+    result = json.loads(reply.body)
+    assert result["exit_code"] == 0
+    assert result["stdout"] == f"persisted:{tag}"
+
+
+async def test_exec_auto_resumes_stopped_box(rt, stopped_resume_box, e2e_auth):
+    await _read_after_resume(e2e_auth, stopped_resume_box, "single")
+    await wait_for_box_state(rt, stopped_resume_box, "running")
+
+
+async def test_concurrent_exec_auto_resume(rt, stopped_resume_box, e2e_auth):
+    # Let every request finish before teardown, even if one fails.
+    results = await asyncio.gather(
+        *(_read_after_resume(e2e_auth, stopped_resume_box, str(i)) for i in range(3)),
+        return_exceptions=True,
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    await wait_for_box_state(rt, stopped_resume_box, "running")
+
+
+async def test_provider_idle_resume(rt, image, e2e_auth):
+    options = boxlite.BoxOptions(image=image, auto_stop=60, auto_delete=600, auto_resume=True)
+    box = await rt.create(options)
+    try:
+        result = await box.exec_sync("sh", ["-c", "printf persisted > /workspace/resume-marker"])
+        assert result.exit_code == 0
+        await wait_for_box_state(rt, box.id, "stopped", timeout=120)
+        await _read_after_resume(e2e_auth, box.id, "idle")
+        await wait_for_box_state(rt, box.id, "running", timeout=30)
+    finally:
+        await remove_box(rt, box.id)

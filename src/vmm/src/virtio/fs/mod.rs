@@ -140,6 +140,7 @@ pub(crate) fn restore_filesystem(
     chipset: &mut ChipsetBuilder,
     ctx: &DeviceContext<'_>,
     config: &FsConfig,
+    rebind_root: bool,
     slot: Slot,
 ) -> Result<()> {
     let directories = config
@@ -155,7 +156,8 @@ pub(crate) fn restore_filesystem(
                 .map_err(Error::Filesystem)
         })
         .collect::<Result<Vec<_>>>()?;
-    let filesystem = Fs::restoring(&config.tag, directories).map_err(Error::Filesystem)?;
+    let filesystem =
+        Fs::restoring(&config.tag, directories, rebind_root).map_err(Error::Filesystem)?;
     insert_aggregate(&config.tag, filesystem.filesystem());
     let device: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(filesystem));
     mmio::add_device(chipset, ctx, "virtio-fs", slot, device)

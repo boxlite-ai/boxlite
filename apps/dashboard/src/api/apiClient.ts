@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import type { WebhookMessage } from '../../../shared/webhook-message'
 import type { FirstRunUseCase } from '@/lib/first-run'
 import { REFERRAL_CODE_HEADER } from '@/lib/referral'
 import type {
@@ -536,14 +537,11 @@ export class ApiClient {
     }
   }
 
-  // Recovery is bounded to ONE re-login attempt per session: the first 401
-  // drops the session and bounces to a fresh login (suppressing the error so
-  // the user sees a loading state, not a dead-end screen); a 401 that persists
-  // *after* that re-auth is surfaced as an error instead of bouncing forever.
+  // The first 401 starts session recovery. Surface a second rejection after
+  // sign-in so a persistently invalid token cannot cause a redirect loop.
   private async handleUnauthorized(error: unknown): Promise<never> {
-    // De-dupe a concurrent 401 burst: only the first drives recovery, the rest
-    // suspend on the in-flight redirect. Checked BEFORE the cross-reload marker
-    // so a second concurrent 401 isn't misread as a failed post-reauth attempt.
+    // Check concurrent failures before the cross-reload marker so a second
+    // request in the same burst cannot count as a failed sign-in.
     if (isHandlingUnauthorized) {
       return new Promise<never>(() => {})
     }
@@ -560,10 +558,8 @@ export class ApiClient {
     isHandlingUnauthorized = true
     markReauthAttempted()
     try {
-      // onUnauthorized clears the OIDC user; ApiProvider's effect then runs
-      // signinRedirect, which navigates the page away. Awaited so a failed
-      // start (e.g. a rejecting removeUser) surfaces an error instead of
-      // hanging forever on the suspend below.
+      // Await the OIDC session clear so failures reach the caller. Once cleared,
+      // ApiProvider renders LandingPage, which starts sign-in or offers a retry.
       await this.onUnauthorized?.()
     } catch (handlerError) {
       isHandlingUnauthorized = false
@@ -573,9 +569,7 @@ export class ApiClient {
       })
     }
 
-    // Suspend the caller (never-settling promise) so it shows the loading
-    // state, not an error, while the redirect navigates the page away. Reached
-    // only on a successfully-started re-auth.
+    // Suspend the caller while the Console handles sign-in.
     return new Promise<never>(() => {})
   }
 
@@ -867,6 +861,14 @@ export class ApiClient {
     return this._runnersApi
   }
 
+  public async getWebhookMessages(organizationId: string, signal?: AbortSignal) {
+    const { data } = await this.http.get<WebhookMessage[]>(
+      `/webhooks/organizations/${encodeURIComponent(organizationId)}/callback/messages`,
+      { ...this.v1Config(), signal },
+    )
+    return data
+  }
+
   public get webhooksApi() {
     return this._webhooksApi
   }
@@ -881,23 +883,6 @@ export class ApiClient {
 
   public get analyticsTelemetryApi() {
     return this._analyticsTelemetryApi
-  }
-
-  public async webhookRequest(method: string, url: string, data?: any) {
-    // Use the existing axios instance that's already configured with interceptors
-    const axiosInstance = axios.create({
-      baseURL: this.config.basePath,
-      headers: {
-        ...activityHeaders,
-        Authorization: `Bearer ${this.config.accessToken}`,
-      },
-    })
-
-    return axiosInstance.request({
-      method,
-      url,
-      data,
-    })
   }
 
   public get axiosInstance() {

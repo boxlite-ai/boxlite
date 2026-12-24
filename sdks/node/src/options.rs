@@ -709,6 +709,7 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
 
         Ok(CreateBoxOptions {
             cpus: js_opts.cpus,
+            max_cpus: None,
             memory_mib: js_opts.memory_mib,
             disk_size_gb: js_opts.disk_size_gb.map(|v| v as u64),
             working_dir: js_opts.working_dir,

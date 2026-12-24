@@ -1,6 +1,6 @@
 ## TL;DR
 
-Merge the version PR to build a draft release, test its files on dev and publish the verified version.
+Use the version PR for a full product release or choose [publish-api](#publish-api) to test and promote API changes with the production Runner.
 
 ## Release runbook
 
@@ -35,7 +35,7 @@ After checking the tag, its commit on main and the Cargo workspace version, `mbu
 
 Configure the package trusted publisher for PyPI and each npm package with `mbuild-release.yml` as the workflow filename. The prod GitHub Environment needs required reviewers.
 
-### What runs
+### What runs in a full release
 
 | Stage | Outputs and checks |
 | --- | --- |
@@ -46,11 +46,114 @@ Configure the package trusted publisher for PyPI and each npm package with `mbui
 | Publish | **Verify dev E2E acceptance** checks for passing tests or a recorded [waiver](#review-a-failed-dev-e2e) before prod approval. In parallel, publication waits for this check, the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
+The [Auth0 check](identity-and-mail.md#independent-branding-updates) compares live production settings with main after each successful GitHub release publication.
+Only differences need approval. Publication stays independent even when branding assets are still pending.
+
 Releases whose artifact declaration includes `secret-server` publish its image to GHCR. GCP dev, stage and prod deploy it alongside the API.
 
 The C SDK and Runner workflows each load CI configuration and validate the build commit in one preparation job. Full publication verifies the acceptance receipt produced within its own workflow run. Once its own attachments succeed, npm and PyPI can start. Finalization requires both to succeed.
 
 The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous pulls from hosts. First boot and in-place upgrade verify the OCI manifest against the release tag, source commit and archive digest before extracting the binary. Dev and prod receive those pins from the candidate. A version-only manual rollout reads the same pins from the published `release-candidate.json`.
+
+### Check release versions before merge
+
+Compare the PR title suffix with the [release fields](../../../docs/contributing/development/building.md#release-version-alignment).
+For example, `chore(release): bump version to 0.17.4` requires the following values.
+
+| File | Check | Example |
+| --- | --- | --- |
+| `Cargo.toml` | `workspace.package.version` and each local `workspace.dependencies` version | `0.17.4` |
+| `Cargo.lock` | Local packages inheriting the workspace version, selected by name | `0.17.4` |
+| `sdks/python/pyproject.toml` | `project.version` | `0.17.4` |
+| `sdks/node/package.json` | `version` of `@boxlite-ai/boxlite` | `0.17.4` |
+| `sdks/node/package-lock.json` | Top-level `version` and `packages[""].version` | `0.17.4` |
+| `package.json` | `dependencies["@boxlite-ai/boxlite"]`, keeping the caret | `^0.17.4` |
+
+Leave registry packages and the independently versioned `boxlite-test-utils` and `boxlite-e2e-rust` unchanged.
+
+### Preview an API-only production rollout on GCP
+
+The [full release](../../../.github/workflows/mbuild-release.yml) requests `api+runner`.
+For an API-only rollout, decline that production request and wait for the stage lock to clear.
+Use the [manual workflow](../../../.github/workflows/mdeploy-all.yml) once the stable release and its `release-candidate.json` are public.
+
+For example, after publication of `v0.17.4`, request this preview from the repository root.
+
+```sh
+gh workflow run mdeploy-all.yml --ref main -f stage=prod -f ref=v0.17.4 \
+  -f components=api -f apply=false -f confirm=true
+```
+
+1. Open `preview prod · v0.17.4 · api` on `main`. In **Review deployments**, check that the environment is `prod`.
+   Approval can write the [stage configuration](#prepare-the-environment-for-preview-or-apply) and import images.
+2. Verify the [plan](deployment.md#deploy-through-github-actions) targets only the API, App Worker and required secret access.
+   Stop if it includes Runner changes.
+3. Check the [Console analytics rollout prerequisites](../../api/README.md#rollout-and-rollback).
+   The API runs pending migrations at startup and [serves the Console from the same image](../../api/Dockerfile).
+   Hold the rollout until you can pause preference writes and error forwarding and verify the upgraded API before activating the Console.
+
+An apply requires a separate run with `apply=true` and a separate approval for `deploy prod · v0.17.4 · api`.
+Recheck the release digest, workflow commit and prepared configuration against the preview.
+
+### Publish API
+
+In **mbuild-release**, select `main`, choose `command=publish-api`, and enter an existing stable tag whose commit is on main and matches its Cargo workspace version.
+Leave `source-ref` blank and `build-only` unchecked.
+The automatic version PR workflow still selects `publish` and requests both production components.
+
+For example, if the API tag is `v0.17.4` and production reports Runner `0.17.3`, the run follows this path.
+
+```text
+Build missing v0.17.4 service images in GHCR
+  → dev approval → look up Runner v0.17.3 and verify its Linux clients
+  → deploy API v0.17.4 + Runner v0.17.3 to dev → cloud E2E using v0.17.3 clients
+  → prod approval → recheck the pair → update API v0.17.4 and retain the installed Runner
+```
+
+The command skips tag creation, GitHub drafts and releases, package publication, and Runner, CLI and SDK builds.
+Cloud E2E compiles its test drivers against the selected SDK sources.
+On GCP, the production API deployment includes the bundled Console, App Worker and pending API migrations.
+
+#### Prerequisites and failure handling
+
+Configure required reviewers on both the dev and prod GitHub Environments.
+Set `PROD_BACKOFFICE_ADMIN_API_URL` only on dev to the same HTTPS base as prod's `BACKOFFICE_ADMIN_API_URL`, including `/api/admin`.
+Keep dev's own `BACKOFFICE_ADMIN_API_URL` pointed at its deployment callback.
+
+1. After dev approval, `mdeploy-all` calls `GET /v1/release/runner-version` on the production admin base.
+   It sends a GitHub OIDC bearer with audience `urn:boxlite:backoffice:prod:runner-version`.
+2. The service must verify the main `mbuild-release.yml` caller, including its local `mdeploy-all.yml` job, and return a single recent production version.
+   A valid response looks like `{"stage":"prod","runnerVersion":"0.17.3"}`. Missing, mixed or stale production evidence must fail the lookup.
+3. Before preparing dev, the job verifies the public Runner release manifest, tag commit, GHCR archive and uploaded Linux x64 clients.
+   These comprise the CLI, C SDK, CPython 3.12 wheel and both Node tarballs. E2E verifies downloaded bytes against their recorded SHA-256 digests.
+4. Dev records both stable tags and their digests for E2E and production.
+   Missing releases or clients stop deployment before the environment callback. The service images may already exist in GHCR.
+5. The dev deployment, cloud E2E and acceptance receipt must share one run attempt.
+   A completed test failure requires a [reviewed waiver](#review-a-failed-dev-e2e) for the tested API and Runner pair.
+   To repeat E2E, rerun the dev deployment and its dependent jobs together.
+6. A production-only retry can reuse a matching receipt.
+   After each production approval, `mdeploy-all` uses prod's `BACKOFFICE_ADMIN_API_URL` to check the accepted `runner_version` again.
+   A version or digest mismatch stops the API deployment.
+
+#### Verify the GCP Runner fleet
+
+The deployer checks the fleet after dev apply, before writing production stack configuration and again when the production API program starts.
+It needs read access to GCE instances, regional zones, OS Config assignments and per-instance reports.
+
+The inventory check stops if the checkpoint lacks a canary assignment or GCE lists a zone without a name.
+Running instance names, IDs, zones, Runner labels, assignment filters and live revisions must match the Pulumi checkpoint.
+
+Each batch can use a different kernel and health port. The deployer checks that the validation and enforcement scripts agree on both settings.
+It uses the verified settings to reconstruct and compare the complete validator for that batch.
+
+Each assignment must use a recognized validator that checks the running executable at `/proc/<pid>/exe` against the installed binary digest and the pinned release.
+The check accepts the final validator from a [manual GCP rollback](runners.md#upgrade-or-roll-back-a-release) when its commit and both digests match the selected Runner.
+It rejects interim policies and validators that resolve a version at runtime.
+
+After all batches converge, the deployer reads every report again. Each must show compliance with the selected revision and be at most 90 minutes old at the final check.
+
+If a host is ahead or its policy cannot verify the running binary, reconcile the fleet separately.
+If the Runner version changes, start a fresh run for the new pair. This path never requests a forced downgrade.
 
 ### Prepare the environment for preview or apply
 
@@ -74,10 +177,10 @@ An unreadable pinned version or latest-only tool also sends one advisory and rea
 
 ### Review a failed dev E2E
 
-During a full release on `main`, all three dev test lanes must produce JUnit results. If a test fails, the release webhook sends **View failed E2E logs** and **Review E2E waiver** to Release Slack. A deployment failure, missing client, missing report, pytest setup error or cancellation stops the release.
+For `publish` and `publish-api` on `main`, all three dev test lanes must produce JUnit results. If an assertion fails, the release webhook sends **View failed E2E logs** and **Review E2E waiver** to Release Slack. A deployment failure, missing client, missing report, pytest setup error or cancellation stops the release.
 
 1. Inspect the failed attempt, then open **Review deployments → release-e2e-override** in the same run.
-2. Check the tag, commit, attempt, failure evidence and E2E logs in the run summary. Enter the reason in the review comment and approve. Publication resumes and production still requires its own Environment approval.
+2. Check the tag, commit, attempt, evidence and logs before approving with a reason. Production still requires separate approval. Only a full release resumes package publication.
 3. The release summary records **dev E2E 失败，已人工豁免 (dev E2E failed, manually waived)**. The acceptance receipt retains the candidate ID and digest, tag, SHA, attempt, failed artifact ID, GitHub review ID, reviewer and reason.
 
 Before the protected job becomes eligible, its prerequisite binds the run and attempt to the candidate and immutable evidence artifact. It records every existing waiver review ID. After approval the job verifies the same binding and requires exactly one new approved review by a user configured as a required reviewer, with a nonblank reason. Rejection, ambiguity or incomplete GitHub history blocks the release.
@@ -86,9 +189,14 @@ Before the protected job becomes eligible, its prerequisite binds the run and at
 
 Verification blocks both **Attach verified release files** and production approval when acceptance is missing. See the verification error and job summary for recovery steps. **Re-run failed jobs** alone can reuse the failed test result without opening a fresh review.
 
-To retry dev cloud E2E, confirm that shared dev still serves the candidate from the successful apply and stays on it throughout the test. If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
+Before retrying E2E for a full release, confirm that shared dev still serves the candidate and will do so throughout the test.
+If dev has changed or its identity is uncertain, reapply the candidate first. The pipeline cannot detect a replacement on shared dev.
 
-Re-run **E2E suite (dev)** in the same release run. The new test receipt carries its own attempt, and an eligible failure requires a fresh protected review for that evidence.
+For a full release, re-run **E2E suite (dev)** in the same release run. A new failure needs a fresh review.
+
+For `publish-api`, re-run the dev deployment and its dependent cloud tests together.
+A waiver for API `v0.17.4` with Runner `v0.17.3` requires the exact Linux client hashes from `v0.17.3`.
+A change to the production Runner or the tested artifacts still blocks rollout.
 
 The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
 

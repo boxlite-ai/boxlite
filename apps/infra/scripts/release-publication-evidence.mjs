@@ -7,7 +7,7 @@ import { appendFileSync, readFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
-async function readJobs(repo, run, attempt) {
+export async function readJobs(repo, run, attempt) {
   const path = `repos/${repo}/actions/runs/${run}/attempts/${attempt}/jobs?per_page=20`
   const operation = `GitHub Actions job lookup for run ${run}, attempt ${attempt}`
   for (let read = 1; ; read++) {
@@ -22,7 +22,7 @@ async function readJobs(repo, run, attempt) {
     const message = `${operation} failed on read ${read}: ${reason}.`
     const transient = ['502', '503', '504'].includes(status)
     if (!transient || read === 3) {
-      const recovery = transient ? 'Re-run Attach verified release files when GitHub recovers.' :
+      const recovery = transient ? 'Re-run this job when GitHub recovers.' :
         'Check the GitHub CLI and Actions read access.'
       console.error(`::error::${message} ${recovery}`)
       process.exit(1)

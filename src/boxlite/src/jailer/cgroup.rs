@@ -34,6 +34,7 @@ use super::common;
 use super::error::JailerError;
 use crate::runtime::advanced_options::ResourceLimits;
 use crate::runtime::id::BoxID;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::fs;
@@ -143,7 +144,33 @@ pub fn cgroup_path(box_id: &str) -> PathBuf {
     get_cgroup_base().join(BOXLITE_CGROUP).join(box_id)
 }
 
-/// Kill every process in a box's cgroup via cgroup v2 `cgroup.kill`.
+/// Returns `true` for errors that mean the box has no cgroup, its cgroup is
+/// already gone, or `cgroup.kill` is unsupported on this kernel/mount. Any
+/// other error is a real write failure that callers can fail closed on.
+fn is_cgroup_kill_absent_or_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    ) || matches!(
+        err.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOSYS | libc::ENODEV | libc::EOPNOTSUPP)
+    )
+}
+
+fn try_kill_cgroup_file(kill_file: &Path) -> io::Result<bool> {
+    let res = fs::OpenOptions::new()
+        .write(true)
+        .open(kill_file)
+        .and_then(|mut file| file.write_all(b"1"));
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) if is_cgroup_kill_absent_or_unsupported(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Kill every process in a box's cgroup via cgroup v2 `cgroup.kill`,
+/// propagating unexpected write failures.
 ///
 /// Reaps the box's *entire* process tree atomically — the outer bwrap launcher,
 /// the inner pid-namespace bwrap, the shim, and the VM — regardless of
@@ -153,9 +180,11 @@ pub fn cgroup_path(box_id: &str) -> PathBuf {
 /// whole tree lives in the box's cgroup, so killing the cgroup by id reaps it
 /// even after `state.pid` has been cleared.
 ///
-/// Best-effort and idempotent: a no-op if the cgroup is gone, already empty, or
-/// `cgroup.kill` is unavailable (kernel < 5.14 / cgroup v1 / no jailer). Returns
-/// `true` if the kill file was written.
+/// Returns `Ok(true)` if the kill file was written, `Ok(false)` if the cgroup
+/// is gone, already empty, or `cgroup.kill` is unavailable (kernel < 5.14 /
+/// cgroup v1 / no jailer), and `Err(err)` when writing `cgroup.kill` fails for
+/// any other reason (for example `EACCES`, `EPERM`, `EIO`, `EROFS`, or
+/// `EISDIR`).
 ///
 /// Takes a [`BoxID`] rather than a raw `&str` on purpose: this writes to a path
 /// derived from the id, so it must be a safe single path component. `BoxID`'s
@@ -165,11 +194,67 @@ pub fn cgroup_path(box_id: &str) -> PathBuf {
 /// no per-call traversal check is needed (or could drift) here.
 ///
 /// `pub(super)` on purpose: this is the cgroup *mechanism*, reached only through
-/// the jailer's [`super::reap_box`] facade. Layers above the jailer (box,
+/// the jailer's [`super::try_reap_box`] facade. Layers above the jailer (box,
 /// runtime) reap by box semantics and never name cgroups.
-pub(super) fn kill_cgroup(box_id: &BoxID) -> bool {
+pub(super) fn try_kill_cgroup(box_id: &BoxID) -> io::Result<bool> {
     let kill_file = cgroup_path(box_id.as_str()).join("cgroup.kill");
-    std::fs::write(&kill_file, "1").is_ok()
+    try_kill_cgroup_file(&kill_file)
+}
+
+/// Best-effort wrapper around [`try_kill_cgroup`].
+///
+/// Returns `true` if the kill file was written, and `false` if the cgroup is
+/// absent, `cgroup.kill` is unsupported, or writing failed.
+pub(super) fn kill_cgroup(box_id: &BoxID) -> bool {
+    try_kill_cgroup(box_id).unwrap_or(false)
+}
+
+/// Verify a per-box cgroup directory has no live processes in `cgroup.procs`.
+///
+/// Missing directory means no leftover cgroup/process tree (`Ok(())`). A
+/// non-directory, symlink, unreadable directory, or directory missing
+/// `cgroup.procs` fails closed with `BoxliteError::Engine`; a non-empty
+/// `cgroup.procs` fails closed with `BoxliteError::InvalidState`.
+pub(super) fn verify_cgroup_dir_empty(cgroup_dir: &Path) -> BoxliteResult<()> {
+    match fs::symlink_metadata(cgroup_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(BoxliteError::Engine(format!(
+                "cgroup path {} is not a directory",
+                cgroup_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(BoxliteError::Engine(format!(
+                "failed to inspect cgroup {}: {err}",
+                cgroup_dir.display()
+            )));
+        }
+    }
+
+    let procs_path = cgroup_dir.join("cgroup.procs");
+    let contents = fs::read_to_string(&procs_path).map_err(|err| {
+        BoxliteError::Engine(format!("failed to read {}: {err}", procs_path.display()))
+    })?;
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    Err(BoxliteError::InvalidState(format!(
+        "cgroup {} still has live processes: {trimmed}",
+        cgroup_dir.display()
+    )))
+}
+
+/// Verify cgroup v2 is available and the box's cgroup has no live processes.
+pub(super) fn verify_box_cgroup_empty(box_id: &BoxID) -> BoxliteResult<()> {
+    if !is_cgroup_v2_available() {
+        return Err(BoxliteError::Unsupported(
+            super::JAILED_RESTORE_UNSUPPORTED.into(),
+        ));
+    }
+    verify_cgroup_dir_empty(&cgroup_path(box_id.as_str()))
 }
 
 /// Failure classification for sandbox cgroup setup.
@@ -1021,6 +1106,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn try_kill_cgroup_file_handles_absent_writable_and_directory_paths() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let absent_in_existing_dir = dir.path().join("absent-cgroup.kill");
+        assert!(
+            !try_kill_cgroup_file(&absent_in_existing_dir)
+                .expect("absent kill file must be Ok(false)"),
+            "absent kill file must return Ok(false)"
+        );
+        assert!(
+            !absent_in_existing_dir.exists(),
+            "try_kill_cgroup_file must not create missing cgroup.kill files"
+        );
+
+        let missing = dir.path().join("missing").join("cgroup.kill");
+        assert!(
+            !try_kill_cgroup_file(&missing).expect("absent kill file must be Ok(false)"),
+            "absent kill file in missing dir must return Ok(false)"
+        );
+        assert!(
+            !missing.exists(),
+            "try_kill_cgroup_file must not create missing cgroup.kill files"
+        );
+
+        let kill_file = dir.path().join("cgroup.kill");
+        fs::File::create(&kill_file).unwrap();
+        assert!(
+            try_kill_cgroup_file(&kill_file).expect("writable kill file must succeed"),
+            "writable kill file must return Ok(true)"
+        );
+        assert_eq!(fs::read_to_string(&kill_file).unwrap(), "1");
+
+        let dir_path = dir.path().join("is-a-dir");
+        fs::create_dir(&dir_path).unwrap();
+        let err =
+            try_kill_cgroup_file(&dir_path).expect_err("writing to a directory (EISDIR) must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+    }
+
+    #[test]
+    fn is_cgroup_kill_absent_or_unsupported_classifies_io_errors() {
+        for err in [
+            io::Error::from(io::ErrorKind::NotFound),
+            io::Error::from(io::ErrorKind::Unsupported),
+            io::Error::from_raw_os_error(libc::ENOENT),
+            io::Error::from_raw_os_error(libc::ENOSYS),
+            io::Error::from_raw_os_error(libc::ENODEV),
+            io::Error::from_raw_os_error(libc::EOPNOTSUPP),
+        ] {
+            assert!(
+                is_cgroup_kill_absent_or_unsupported(&err),
+                "expected absent/unsupported for {err:?}"
+            );
+        }
+
+        for err in [
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            io::Error::from_raw_os_error(libc::EACCES),
+            io::Error::from_raw_os_error(libc::EPERM),
+            io::Error::from_raw_os_error(libc::EIO),
+            io::Error::from_raw_os_error(libc::EROFS),
+            io::Error::from_raw_os_error(libc::EISDIR),
+        ] {
+            assert!(
+                !is_cgroup_kill_absent_or_unsupported(&err),
+                "expected real write failure for {err:?}"
+            );
+        }
+    }
+
     // Note: there is no `kill_cgroup_rejects_non_component_box_ids` test anymore.
     // The path-traversal guard moved into the type: `kill_cgroup` takes a
     // `BoxID`, and `BoxID::parse` already rejects `/`, `\`, `.`, `..`, and empty
@@ -1786,6 +1942,54 @@ mod tests {
         assert!(matches!(
             err,
             CgroupSetupError::Unavailable(JailerError::Cgroup(_))
+        ));
+    }
+
+    #[test]
+    fn verify_cgroup_dir_empty_handles_all_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Missing directory means no leftover process tree.
+        let missing = root.path().join("missing");
+        verify_cgroup_dir_empty(&missing).unwrap();
+
+        // Empty cgroup.procs and whitespace-only cgroup.procs are empty.
+        let empty = root.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        fs::write(empty.join("cgroup.procs"), "").unwrap();
+        verify_cgroup_dir_empty(&empty).unwrap();
+        fs::write(empty.join("cgroup.procs"), " \n\t\n").unwrap();
+        verify_cgroup_dir_empty(&empty).unwrap();
+
+        // Non-empty cgroup.procs fails with InvalidState.
+        fs::write(empty.join("cgroup.procs"), "1234\n").unwrap();
+        let err = verify_cgroup_dir_empty(&empty).unwrap_err();
+        assert!(matches!(err, BoxliteError::InvalidState(_)));
+        assert!(err.to_string().contains("1234"));
+
+        // Existing directory missing cgroup.procs fails closed with Engine.
+        let no_procs = root.path().join("no-procs");
+        fs::create_dir(&no_procs).unwrap();
+        assert!(matches!(
+            verify_cgroup_dir_empty(&no_procs).unwrap_err(),
+            BoxliteError::Engine(_)
+        ));
+
+        // Regular file at cgroup path fails closed with Engine.
+        let file = root.path().join("not-a-dir");
+        fs::write(&file, "").unwrap();
+        assert!(matches!(
+            verify_cgroup_dir_empty(&file).unwrap_err(),
+            BoxliteError::Engine(_)
+        ));
+
+        // Symlink to an empty directory fails closed with Engine.
+        let link = root.path().join("symlink");
+        fs::write(empty.join("cgroup.procs"), "").unwrap();
+        std::os::unix::fs::symlink(&empty, &link).unwrap();
+        assert!(matches!(
+            verify_cgroup_dir_empty(&link).unwrap_err(),
+            BoxliteError::Engine(_)
         ));
     }
 }

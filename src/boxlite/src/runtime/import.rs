@@ -7,25 +7,56 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use crate::disk::constants::filenames as disk_filenames;
 use crate::litebox::LiteBox;
-use crate::litebox::archive::disk::{
-    ArchiveManifest, PUBLISHED_PORTS_ARCHIVE_VERSION, extract_and_verify,
+use crate::litebox::archive::disk::{ArchiveManifest, PUBLISHED_PORTS_ARCHIVE_VERSION};
+use crate::litebox::archive::format::{ManifestKind, inspect_manifest_kind};
+use crate::litebox::archive::{
+    FullCheckpointManifest, GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, MemoryCheckpointMetadata,
+    STATE_FILENAME, extract_with_manifest_precheck, move_file, sha256_file, sparse_sha256_file,
 };
-use crate::litebox::archive::move_file;
 use crate::runtime::advanced_options::SecurityOptions;
+use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{
-    ArchiveImportPolicy, BoxArchive, BoxOptions, RootfsSpec, normalize_legacy_ports,
+    ArchiveImportPolicy, BoxArchive, BoxOptions, NetworkMode, OutboundNetworkConfig, RootfsSpec,
+    normalize_legacy_ports,
 };
 use crate::runtime::rt_impl::RuntimeImpl;
-use crate::runtime::types::BoxStatus;
+use crate::runtime::types::ContainerID;
+
+#[derive(Debug)]
+enum ImportedManifest {
+    Disk(ArchiveManifest),
+    Full(FullCheckpointManifest),
+}
 
 /// Import a box from a `.boxlite` archive.
 ///
 /// Creates a new box with a new ID from archived disk images and
-/// configuration. The imported box starts in `Stopped` state.
+/// configuration. Disk-only archives start in `Stopped` state; full memory
+/// checkpoint archives (`format: "full"`) start in `Configured` state with
+/// `pending_memory_restore = true`.
 pub(crate) async fn import_box(
     runtime: &Arc<RuntimeImpl>,
     archive: BoxArchive,
     name: Option<String>,
+) -> BoxliteResult<LiteBox> {
+    import_box_inner(runtime, archive, name, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn import_box_with_platform(
+    runtime: &Arc<RuntimeImpl>,
+    archive: BoxArchive,
+    name: Option<String>,
+    platform: &str,
+) -> BoxliteResult<LiteBox> {
+    import_box_inner(runtime, archive, name, Some(platform)).await
+}
+
+async fn import_box_inner(
+    runtime: &Arc<RuntimeImpl>,
+    archive: BoxArchive,
+    name: Option<String>,
+    platform_override: Option<&str>,
 ) -> BoxliteResult<LiteBox> {
     let t0 = std::time::Instant::now();
     let archive_path = archive.path().to_path_buf();
@@ -36,34 +67,95 @@ pub(crate) async fn import_box(
         )));
     }
 
+    let import_policy = archive.import_policy();
+    let restore_key = archive.restore_key;
+    let owned_platform = platform_override.map(str::to_owned);
+
     // Phase 1: Extract and validate archive (blocking I/O).
     let layout = runtime.layout.clone();
-    let (manifest, temp_dir) =
-        tokio::task::spawn_blocking(move || extract_and_validate(&archive_path, &layout))
-            .await
-            .map_err(|e| {
-                BoxliteError::Internal(format!("Import extraction task panicked: {}", e))
-            })??;
+    let (manifest, temp_dir) = tokio::task::spawn_blocking(move || {
+        extract_and_validate_with_policy(
+            &archive_path,
+            &layout,
+            import_policy,
+            owned_platform.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| BoxliteError::Internal(format!("Import extraction task panicked: {}", e)))??;
 
-    let options = options_from_manifest(&manifest, archive.import_policy())?;
+    let options = options_from_manifest(&manifest, import_policy)?;
 
-    // Phase 2: Validate disks and install into a staging directory (blocking I/O).
-    // The staging dir lives inside temp_dir; provision_box will rename it.
-    let staging_dir = temp_dir.path().join("staging");
+    let memory_checkpoint = match &manifest {
+        ImportedManifest::Disk(_) => None,
+        ImportedManifest::Full(full) => {
+            let mem = &full.memory_checkpoint;
+            let cid = ContainerID::parse(&mem.container_id).ok_or_else(|| {
+                BoxliteError::Storage(format!(
+                    "Invalid container_id in memory checkpoint manifest: {:?}",
+                    mem.container_id
+                ))
+            })?;
+            let outbound = mem.outbound_disabled.then_some(OutboundNetworkConfig {
+                mode: NetworkMode::Disabled,
+                allow_net: Vec::new(),
+            });
+            Some((cid, outbound))
+        }
+    };
+
+    // Phase 2: Validate disks and install into an isolated staging directory
+    // under runtime temp_dir so extra archive members cannot leak into box home.
+    std::fs::create_dir_all(runtime.layout.temp_dir()).map_err(|e| {
+        BoxliteError::Storage(format!(
+            "Failed to create import temp dir {}: {}",
+            runtime.layout.temp_dir().display(),
+            e
+        ))
+    })?;
+    let staging_temp = tempfile::Builder::new()
+        .prefix("import-staging-")
+        .tempdir_in(runtime.layout.temp_dir())
+        .map_err(|e| BoxliteError::Storage(format!("Failed to create import staging dir: {e}")))?;
+    let staging_dir = staging_temp.path().to_path_buf();
     let temp_path = temp_dir.path().to_path_buf();
     let staging_clone = staging_dir.clone();
-    tokio::task::spawn_blocking(move || install_disks(&temp_path, &staging_clone))
-        .await
-        .map_err(|e| BoxliteError::Internal(format!("Import install task panicked: {}", e)))??;
+    let has_memory_checkpoint = memory_checkpoint.is_some();
+    tokio::task::spawn_blocking(move || {
+        install_disks(&temp_path, &staging_clone)?;
+        if has_memory_checkpoint {
+            install_checkpoint_artifacts(&temp_path, &staging_clone)?;
+        }
+        Ok::<(), BoxliteError>(())
+    })
+    .await
+    .map_err(|e| BoxliteError::Internal(format!("Import install task panicked: {}", e)))??;
 
-    let litebox = runtime
-        // An archive carries the box's options but not what its image resolved
-        // to, so an imported box has no record until one is rebuilt.
-        .provision_box(staging_dir, name, options, BoxStatus::Stopped, None, None)
-        .await?;
+    let litebox = if let Some((container_id, outbound_policy)) = memory_checkpoint {
+        runtime
+            .provision_box_with_restore(
+                staging_dir,
+                name,
+                options,
+                restore_key,
+                None,
+                None,
+                Some(container_id),
+                outbound_policy,
+            )
+            .await?
+    } else {
+        runtime
+            // An archive carries the box's options but not what its image resolved
+            // to, so an imported box has no record until one is rebuilt.
+            .provision_box(staging_dir, name, options, restore_key, None, None)
+            .await?
+    };
+    drop(staging_temp);
 
     tracing::info!(
         box_id = %litebox.id(),
+        has_memory_checkpoint,
         elapsed_ms = t0.elapsed().as_millis() as u64,
         "Imported box from archive"
     );
@@ -71,11 +163,120 @@ pub(crate) async fn import_box(
     Ok(litebox)
 }
 
+fn parse_import_manifest(
+    bytes: &[u8],
+    policy: ArchiveImportPolicy,
+    platform_override: Option<&str>,
+) -> BoxliteResult<ImportedManifest> {
+    match inspect_manifest_kind(bytes)? {
+        ManifestKind::LegacyDisk(_) | ManifestKind::TaggedDisk(_) => {
+            crate::litebox::archive::disk::parse_manifest(bytes).map(ImportedManifest::Disk)
+        }
+        ManifestKind::LegacyFullDraft => Err(BoxliteError::Unsupported(
+            "legacy v8 full memory checkpoint drafts are not supported; re-export with format \"full\""
+                .into(),
+        )),
+        ManifestKind::FullCheckpoint(_) => {
+            let manifest = FullCheckpointManifest::from_json_slice(bytes)?;
+            validate_full_checkpoint_manifest(&manifest, policy, platform_override)?;
+            Ok(ImportedManifest::Full(manifest))
+        }
+    }
+}
+
+fn validate_full_checkpoint_manifest(
+    manifest: &FullCheckpointManifest,
+    policy: ArchiveImportPolicy,
+    platform_override: Option<&str>,
+) -> BoxliteResult<()> {
+    if manifest.container_disk_checksum.is_empty() {
+        return Err(BoxliteError::Storage(
+            "Invalid manifest: memory checkpoints require a container disk checksum".into(),
+        ));
+    }
+    let mem = &manifest.memory_checkpoint;
+    if mem.state_size_bytes == 0 {
+        return Err(BoxliteError::Storage(
+            "Invalid manifest: state_size_bytes must be greater than 0".into(),
+        ));
+    }
+    if mem.memory_size_bytes == 0 {
+        return Err(BoxliteError::Storage(
+            "Invalid manifest: memory_size_bytes must be greater than 0".into(),
+        ));
+    }
+    if policy != ArchiveImportPolicy::Trusted {
+        return Err(BoxliteError::Unsupported(
+            "full memory checkpoint archives cannot be imported from untrusted uploads".into(),
+        ));
+    }
+    if !manifest.box_options.secrets.is_empty() {
+        return Err(BoxliteError::Unsupported(
+            "full memory checkpoint import is not supported for boxes with secrets".into(),
+        ));
+    }
+
+    let engine_kind = manifest.box_options.advanced.vmm.unwrap_or_default();
+    let nested_virtualization = manifest.box_options.advanced.nested_virtualization;
+    let current_platform = match platform_override {
+        Some(test_platform) => {
+            if engine_kind != crate::vmm::VmmKind::Native {
+                return Err(BoxliteError::Unsupported(
+                    "full memory checkpoint restore requires the native engine".into(),
+                ));
+            }
+            if nested_virtualization {
+                return Err(BoxliteError::Unsupported(
+                    "full memory checkpoint restore does not support nested virtualization".into(),
+                ));
+            }
+            test_platform
+        }
+        None => engine_kind.validate_memory_checkpoint("restore", nested_virtualization)?,
+    };
+    let expected_engine = engine_kind.as_checkpoint_engine_id();
+    if mem.engine != expected_engine {
+        return Err(BoxliteError::Unsupported(format!(
+            "memory checkpoint engine '{}' is incompatible with target engine '{}'",
+            mem.engine, expected_engine
+        )));
+    }
+    if mem.platform != current_platform {
+        return Err(BoxliteError::Unsupported(format!(
+            "memory checkpoint platform '{}' is incompatible with host platform '{}'",
+            mem.platform, current_platform
+        )));
+    }
+    if !mem.state_checksum.starts_with("sha256:") {
+        return Err(BoxliteError::Storage(format!(
+            "Invalid manifest: unsupported state_checksum format (expected 'sha256:' prefix, got '{}')",
+            mem.state_checksum
+        )));
+    }
+    if !mem.memory_checksum.starts_with("sparse-sha256:") {
+        return Err(BoxliteError::Storage(format!(
+            "Invalid manifest: unsupported memory_checksum format (expected 'sparse-sha256:' prefix, got '{}')",
+            mem.memory_checksum
+        )));
+    }
+    Ok(())
+}
+
 /// Read the persisted configuration, falling back to the v1/v2 image field.
 ///
 /// An archive is untrusted input, so its options are validated here rather
 /// than after disks have been installed and box metadata persisted.
 fn options_from_manifest(
+    manifest: &ImportedManifest,
+    policy: ArchiveImportPolicy,
+) -> BoxliteResult<BoxOptions> {
+    match manifest {
+        ImportedManifest::Disk(m) => options_from_disk_manifest(m, policy),
+        ImportedManifest::Full(m) => options_from_box_options(m.box_options.clone(), policy),
+    }
+}
+
+fn options_from_disk_manifest(
     manifest: &ArchiveManifest,
     policy: ArchiveImportPolicy,
 ) -> BoxliteResult<BoxOptions> {
@@ -96,6 +297,13 @@ fn options_from_manifest(
             );
         }
     }
+    options_from_box_options(options, policy)
+}
+
+fn options_from_box_options(
+    mut options: BoxOptions,
+    policy: ArchiveImportPolicy,
+) -> BoxliteResult<BoxOptions> {
     options.validate_secret_headers()?;
     options.sanitize().map_err(|error| {
         BoxliteError::InvalidArgument(format!("invalid archive box_options: {error}"))
@@ -137,11 +345,193 @@ fn rejected_upload(subject: &str) -> BoxliteError {
 }
 
 /// Extract archive, parse manifest, verify checksums.
+#[cfg(test)]
 fn extract_and_validate(
     archive_path: &Path,
     layout: &crate::runtime::layout::FilesystemLayout,
-) -> BoxliteResult<(ArchiveManifest, tempfile::TempDir)> {
-    extract_and_verify(archive_path, &layout.temp_dir())
+) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
+    extract_and_validate_with_policy(archive_path, layout, ArchiveImportPolicy::Trusted, None)
+}
+
+#[cfg(test)]
+fn extract_and_validate_with_platform(
+    archive_path: &Path,
+    layout: &crate::runtime::layout::FilesystemLayout,
+    policy: ArchiveImportPolicy,
+    platform: &str,
+) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
+    extract_and_validate_with_policy(archive_path, layout, policy, Some(platform))
+}
+
+/// Validate the manifest before extracting and hashing archive members.
+fn extract_and_validate_with_policy(
+    archive_path: &Path,
+    layout: &crate::runtime::layout::FilesystemLayout,
+    policy: ArchiveImportPolicy,
+    platform_override: Option<&str>,
+) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
+    let (manifest, temp_dir) =
+        extract_with_manifest_precheck(archive_path, &layout.temp_dir(), |bytes| {
+            parse_import_manifest(bytes, policy, platform_override)
+        })?;
+
+    let container_disk_checksum = match &manifest {
+        ImportedManifest::Disk(m) => m.container_disk_checksum.as_str(),
+        ImportedManifest::Full(m) => m.container_disk_checksum.as_str(),
+    };
+    let mem_checkpoint: Option<&MemoryCheckpointMetadata> = match &manifest {
+        ImportedManifest::Disk(_) => None,
+        ImportedManifest::Full(m) => Some(&m.memory_checkpoint),
+    };
+
+    // Phase 1: verify required extracted files exist, stay inside extraction dir,
+    // and match declared sizes before spawning parallel checksum workers.
+    let extracted_container = temp_dir.path().join(disk_filenames::CONTAINER_DISK);
+    if !extracted_container.exists() {
+        return Err(BoxliteError::Storage(format!(
+            "Invalid archive: {} not found",
+            disk_filenames::CONTAINER_DISK
+        )));
+    }
+    ensure_within_extraction_dir(&extracted_container, temp_dir.path())?;
+
+    let extracted_state = temp_dir.path().join(STATE_FILENAME);
+    let extracted_memory = temp_dir.path().join(MEMORY_FILENAME);
+    let extracted_guest_rootfs = temp_dir.path().join(GUEST_ROOTFS_FILENAME);
+
+    if let Some(mem) = mem_checkpoint {
+        if !extracted_state.exists() {
+            return Err(BoxliteError::Storage(format!(
+                "Invalid archive: {} not found",
+                STATE_FILENAME
+            )));
+        }
+        ensure_within_extraction_dir(&extracted_state, temp_dir.path())?;
+        let state_size = std::fs::metadata(&extracted_state)?.len();
+        if state_size != mem.state_size_bytes {
+            return Err(BoxliteError::Storage(format!(
+                "State size mismatch: expected {}, got {}",
+                mem.state_size_bytes, state_size
+            )));
+        }
+
+        if !extracted_memory.exists() {
+            return Err(BoxliteError::Storage(format!(
+                "Invalid archive: {} not found",
+                MEMORY_FILENAME
+            )));
+        }
+        ensure_within_extraction_dir(&extracted_memory, temp_dir.path())?;
+        let memory_size = std::fs::metadata(&extracted_memory)?.len();
+        if memory_size != mem.memory_size_bytes {
+            return Err(BoxliteError::Storage(format!(
+                "Memory size mismatch: expected {}, got {}",
+                mem.memory_size_bytes, memory_size
+            )));
+        }
+
+        if !extracted_guest_rootfs.exists() {
+            return Err(BoxliteError::Storage(format!(
+                "Invalid archive: {} not found",
+                GUEST_ROOTFS_FILENAME
+            )));
+        }
+        ensure_within_extraction_dir(&extracted_guest_rootfs, temp_dir.path())?;
+    }
+
+    // Phase 2: verify all checksums in parallel (`disk`, `state`, `memory`, `guest-rootfs`).
+    std::thread::scope(|s| -> BoxliteResult<()> {
+        let container_handle = (!container_disk_checksum.is_empty()).then(|| {
+            s.spawn(|| -> BoxliteResult<()> {
+                let actual = sha256_file(&extracted_container)?;
+                if actual != container_disk_checksum {
+                    return Err(BoxliteError::Storage(format!(
+                        "Container disk checksum mismatch: expected {}, got {}",
+                        container_disk_checksum, actual
+                    )));
+                }
+                Ok(())
+            })
+        });
+
+        let state_handle = mem_checkpoint.map(|mem| {
+            s.spawn(|| -> BoxliteResult<()> {
+                let actual = sha256_file(&extracted_state)?;
+                if actual != mem.state_checksum {
+                    return Err(BoxliteError::Storage(format!(
+                        "State checksum mismatch: expected {}, got {}",
+                        mem.state_checksum, actual
+                    )));
+                }
+                Ok(())
+            })
+        });
+
+        let memory_handle = mem_checkpoint.map(|mem| {
+            s.spawn(|| -> BoxliteResult<()> {
+                let actual = sparse_sha256_file(&extracted_memory)?;
+                if actual != mem.memory_checksum {
+                    return Err(BoxliteError::Storage(format!(
+                        "Memory checksum mismatch: expected {}, got {}",
+                        mem.memory_checksum, actual
+                    )));
+                }
+                Ok(())
+            })
+        });
+
+        let guest_rootfs_res = if let Some(mem) = mem_checkpoint {
+            let actual = sha256_file(&extracted_guest_rootfs)?;
+            if actual != mem.guest_rootfs_checksum {
+                Err(BoxliteError::Storage(format!(
+                    "Guest rootfs checksum mismatch: expected {}, got {}",
+                    mem.guest_rootfs_checksum, actual
+                )))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+
+        if let Some(h) = container_handle {
+            h.join().map_err(|_| {
+                BoxliteError::Storage("Checksum worker thread panicked for container disk".into())
+            })??;
+        }
+        if let Some(h) = state_handle {
+            h.join().map_err(|_| {
+                BoxliteError::Storage("Checksum worker thread panicked for state".into())
+            })??;
+        }
+        if let Some(h) = memory_handle {
+            h.join().map_err(|_| {
+                BoxliteError::Storage("Checksum worker thread panicked for memory".into())
+            })??;
+        }
+        guest_rootfs_res
+    })?;
+
+    Ok((manifest, temp_dir))
+}
+
+/// Validate and stage memory checkpoint artifacts into `box_home/checkpoint/`.
+fn install_checkpoint_artifacts(temp_dir: &Path, box_home: &Path) -> BoxliteResult<()> {
+    let checkpoint_dir = BoxFilesystemLayout::checkpoint_dir_for(box_home);
+    std::fs::create_dir_all(&checkpoint_dir).map_err(|e| {
+        BoxliteError::Storage(format!(
+            "Failed to create checkpoint directory {}: {}",
+            checkpoint_dir.display(),
+            e
+        ))
+    })?;
+
+    for filename in [STATE_FILENAME, MEMORY_FILENAME, GUEST_ROOTFS_FILENAME] {
+        let extracted = temp_dir.join(filename);
+        ensure_within_extraction_dir(&extracted, temp_dir)?;
+        move_file(&extracted, &checkpoint_dir.join(filename))?;
+    }
+    Ok(())
 }
 
 /// Validate disk security and move disks into box_home/disks/.
@@ -226,7 +616,11 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    pub(super) fn v3_manifest(options: BoxOptions) -> ArchiveManifest {
+    pub(super) fn v3_manifest(options: BoxOptions) -> ImportedManifest {
+        ImportedManifest::Disk(v3_disk_manifest(options))
+    }
+
+    pub(super) fn v3_disk_manifest(options: BoxOptions) -> ArchiveManifest {
         ArchiveManifest {
             version: 3,
             box_name: None,
@@ -282,17 +676,25 @@ mod tests {
             ..Default::default()
         };
 
-        let mut legacy = v3_manifest(options.clone());
+        let mut legacy = v3_disk_manifest(options.clone());
         legacy.version = PUBLISHED_PORTS_ARCHIVE_VERSION - 1;
-        let rewritten = options_from_manifest(&legacy, ArchiveImportPolicy::Trusted).unwrap();
+        let rewritten = options_from_manifest(
+            &ImportedManifest::Disk(legacy),
+            ArchiveImportPolicy::Trusted,
+        )
+        .unwrap();
         assert_eq!(
             rewritten.ports[0].host_ip, None,
             "a pre-publication archive never meant its bind IP"
         );
 
-        let mut current = v3_manifest(options.clone());
+        let mut current = v3_disk_manifest(options.clone());
         current.version = PUBLISHED_PORTS_ARCHIVE_VERSION;
-        let preserved = options_from_manifest(&current, ArchiveImportPolicy::Trusted).unwrap();
+        let preserved = options_from_manifest(
+            &ImportedManifest::Disk(current),
+            ArchiveImportPolicy::Trusted,
+        )
+        .unwrap();
         assert_eq!(
             preserved.ports, options.ports,
             "a v5 archive carries publication semantics and must survive import intact"
@@ -506,8 +908,11 @@ mod tests {
             exported_at: "2026-01-01T00:00:00Z".into(),
         };
 
-        let error = options_from_manifest(&manifest, ArchiveImportPolicy::Trusted)
-            .expect_err("malformed archived capability policy must be rejected");
+        let error = options_from_manifest(
+            &ImportedManifest::Disk(manifest),
+            ArchiveImportPolicy::Trusted,
+        )
+        .expect_err("malformed archived capability policy must be rejected");
         assert!(matches!(error, BoxliteError::InvalidArgument(_)));
         assert!(error.to_string().contains("NET-ADMIN"));
     }
@@ -574,12 +979,31 @@ mod tests {
             dir.path().join("checkpoint.boxlite"),
         );
         std::fs::write(&disk_path, b"test disk").unwrap();
-        for json in [
-            serde_json::json!({"version": 8, "image": "alpine:latest", "memory_checkpoint": {"memory_size_bytes": 4096}, "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
-            serde_json::json!({"version": 8, "image": "alpine:latest", "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
-            serde_json::json!({"version": 7, "image": "alpine:latest", "memory_checkpoint": {"memory_size_bytes": 4096}, "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
-            serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096}, "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
-            serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096, "engine": "libkrun", "platform": "linux-x86_64-kvm", "container_id": "container", "vmstate_checksum": "sparse-sha256:vmstate", "vmstate_size_bytes": 4096, "guest_rootfs_checksum": "sha256:guest", "outbound_disabled": false}, "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+        for (json, expect_unsupported) in [
+            (
+                serde_json::json!({"version": 8, "image": "alpine:latest", "memory_checkpoint": {"memory_size_bytes": 4096}, "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+                true,
+            ),
+            (
+                serde_json::json!({"version": 8, "image": "alpine:latest", "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+                true,
+            ),
+            (
+                serde_json::json!({"version": 7, "image": "alpine:latest", "memory_checkpoint": {"memory_size_bytes": 4096}, "guest_disk_checksum": "", "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+                true,
+            ),
+            (
+                serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096}, "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+                false,
+            ),
+            (
+                serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096, "engine": "native", "platform": "linux-x86_64-kvm", "container_id": "container", "state_checksum": "sha256:state", "state_size_bytes": 256, "memory_checksum": "sparse-sha256:memory", "guest_rootfs_checksum": "sha256:guest", "outbound_disabled": false}, "container_disk_checksum": "", "exported_at": "2026-07-26T00:00:00Z"}),
+                false,
+            ),
+            (
+                serde_json::json!({"format": "full", "format_version": 1, "image": "alpine:latest", "box_options": {}, "memory_checkpoint": {"memory_size_bytes": 4096, "engine": "native", "platform": "linux-x86_64-kvm", "container_id": "container", "state_checksum": "sha256:state", "state_size_bytes": 256, "memory_checksum": "sparse-sha256:memory", "guest_rootfs_checksum": "sha256:guest", "outbound_disabled": false}, "container_disk_checksum": "sha256:disk", "exported_at": "2026-07-26T00:00:00Z"}),
+                true,
+            ),
         ] {
             build_zstd_tar_archive(
                 &archive_path,
@@ -588,10 +1012,12 @@ mod tests {
                 1,
             )
             .unwrap();
-            assert!(matches!(
-                extract_and_validate(&archive_path, &layout).unwrap_err(),
-                BoxliteError::Unsupported(_)
-            ));
+            let err = extract_and_validate(&archive_path, &layout).unwrap_err();
+            if expect_unsupported {
+                assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+            } else {
+                assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+            }
         }
     }
 
@@ -660,7 +1086,7 @@ mod tests {
             (dir.path().join("container"), dir.path().join("box.boxlite"));
         std::fs::write(&container_path, b"test disk").unwrap();
         for version in [1, 2, 3, 4, 5, 6, 7, 9] {
-            let mut manifest = v3_manifest(BoxOptions {
+            let mut manifest = v3_disk_manifest(BoxOptions {
                 cpus: Some(if version == 6 { 1.5 } else { 2.0 }),
                 ..Default::default()
             });
@@ -685,13 +1111,16 @@ mod tests {
                 assert!(matches!(error, BoxliteError::Storage(_)));
                 assert!(error.to_string().contains(&format!("version {version}")));
             } else {
+                let ImportedManifest::Disk(parsed) = result.unwrap().0 else {
+                    panic!("expected disk manifest");
+                };
                 assert_eq!(
-                    result.unwrap().0.box_options.unwrap().cpus,
+                    parsed.box_options.unwrap().cpus,
                     manifest.box_options.unwrap().cpus
                 );
             }
         }
-        let mut value = serde_json::to_value(v3_manifest(BoxOptions::default())).unwrap();
+        let mut value = serde_json::to_value(v3_disk_manifest(BoxOptions::default())).unwrap();
         for field in ["cpu_limit", "cpu_limit_millicpu"] {
             value["box_options"][field] = serde_json::json!(125);
             let error = serde_json::from_value::<ArchiveManifest>(value.clone()).unwrap_err();
@@ -726,7 +1155,7 @@ mod required_import_safety_tests {
                 let disk = home.path().join("disk.qcow2");
                 crate::disk::qcow2::write_test_qcow2(&disk, None);
                 let secret = serde_json::from_str(&format!(r#"{{"name":"x","hosts":["api.test.com"],"placeholder":"dummy","value":"token"{extra}}}"#)).unwrap();
-                let mut manifest = super::tests::v3_manifest(BoxOptions {
+                let mut manifest = super::tests::v3_disk_manifest(BoxOptions {
                     secrets: vec![secret],
                     ..Default::default()
                 });
@@ -818,7 +1247,7 @@ mod required_import_safety_tests {
         let disk = home.path().join("disk.qcow2");
         crate::disk::qcow2::write_test_qcow2(&disk, None);
         let missing_id = uuid::Uuid::new_v4().to_string();
-        let mut manifest = super::tests::v3_manifest(BoxOptions {
+        let mut manifest = super::tests::v3_disk_manifest(BoxOptions {
             mounts: vec![crate::runtime::options::MountSpec::volume_mount(
                 &missing_id,
                 "/workspace",
@@ -857,3 +1286,7 @@ mod required_import_safety_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/import_checkpoint.rs"]
+mod import_checkpoint_tests;

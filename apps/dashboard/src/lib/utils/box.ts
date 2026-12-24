@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Box, BoxState } from '@boxlite-ai/api-client'
+import { Box, BoxDesiredState, BoxState } from '@boxlite-ai/api-client'
 import { getBoxDisplayName, getBoxPublicId } from '../box-identity'
 
 export function isStartable(box: Box): boolean {
@@ -17,10 +17,6 @@ export function isStoppable(box: Box): boolean {
 
 export function isRecoverable(box: Box): boolean {
   return box.state === BoxState.ERROR && box.recoverable === true
-}
-
-export function isDeletable(_box: Box): boolean {
-  return true
 }
 
 export function isTransitioning(box: Box): boolean {
@@ -39,28 +35,23 @@ export function getBoxDisplayLabel(box: Box): string {
   return publicId ? `${displayName} (${publicId})` : displayName
 }
 
-export function filterStartable<T extends Box>(boxes: T[]): T[] {
-  return boxes.filter(isStartable)
-}
+export type BoxBulkAction = 'Start' | 'Stop' | 'Delete'
 
-export function filterStoppable<T extends Box>(boxes: T[]): T[] {
-  return boxes.filter(isStoppable)
-}
+/** A state change can be requested before the next lifecycle event reaches the list. */
+export function supportsBulkAction(box: Box, action: BoxBulkAction): boolean {
+  if (
+    !box.id ||
+    box.desiredState === BoxDesiredState.DESTROYED ||
+    (box.desiredState && (isStartable(box) || isStoppable(box)) && box.desiredState !== box.state)
+  )
+    return false
 
-export function filterDeletable<T extends Box>(boxes: T[]): T[] {
-  return boxes.filter(isDeletable)
-}
-
-export interface BulkActionCounts {
-  startable: number
-  stoppable: number
-  deletable: number
-}
-
-export function getBulkActionCounts(boxes: Box[]): BulkActionCounts {
-  return {
-    startable: filterStartable(boxes).length,
-    stoppable: filterStoppable(boxes).length,
-    deletable: filterDeletable(boxes).length,
-  }
+  if (action === 'Start') return isStartable(box)
+  if (action === 'Stop') return isStoppable(box)
+  return (
+    !isTransitioning(box) &&
+    box.state !== BoxState.DESTROYED &&
+    box.state !== BoxState.ARCHIVING &&
+    box.state !== BoxState.RESIZING
+  )
 }

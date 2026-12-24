@@ -95,6 +95,8 @@ docs/CreateRegistryCredential.md
 docs/CreateRunnerResponse.md
 docs/CreateUser.md
 docs/CreateVolume.md
+docs/DrainBoxDto.md
+docs/DrainStatusDto.md
 docs/HealthApi.md
 docs/HealthControllerCheck200Response.md
 docs/HealthControllerCheck200ResponseInfoValue.md
@@ -157,9 +159,11 @@ docs/RunnerState.md
 docs/RunnersApi.md
 docs/SaveOnboardingDto.md
 docs/SavePromptDraftDto.md
+docs/SaveWebhookCallback.md
 docs/SendWebhookDto.md
 docs/TurnstileConfig.md
 docs/UpdateBoxStateDto.md
+docs/UpdateDrainDto.md
 docs/UpdateJobStatus.md
 docs/UpdateOrganizationDefaultRegion.md
 docs/UpdateOrganizationInvitation.md
@@ -177,9 +181,12 @@ docs/VolumeDto.md
 docs/VolumeState.md
 docs/VolumesApi.md
 docs/WebhookAppPortalAccess.md
+docs/WebhookCallback.md
+docs/WebhookCallbackTest.md
 docs/WebhookControllerGetStatus200Response.md
 docs/WebhookEvent.md
 docs/WebhookInitializationStatus.md
+docs/WebhookSigningSecret.md
 docs/WebhooksApi.md
 git_push.sh
 index.ts
@@ -249,6 +256,8 @@ models/create-registry-credential.ts
 models/create-runner-response.ts
 models/create-user.ts
 models/create-volume.ts
+models/drain-box-dto.ts
+models/drain-status-dto.ts
 models/health-controller-check200-response-info-value.ts
 models/health-controller-check200-response.ts
 models/image-alias-event.ts
@@ -304,9 +313,11 @@ models/runner-service-health.ts
 models/runner-state.ts
 models/save-onboarding-dto.ts
 models/save-prompt-draft-dto.ts
+models/save-webhook-callback.ts
 models/send-webhook-dto.ts
 models/turnstile-config.ts
 models/update-box-state-dto.ts
+models/update-drain-dto.ts
 models/update-job-status.ts
 models/update-organization-default-region.ts
 models/update-organization-invitation.ts
@@ -321,6 +332,9 @@ models/user.ts
 models/volume-dto.ts
 models/volume-state.ts
 models/webhook-app-portal-access.ts
+models/webhook-callback-test.ts
+models/webhook-callback.ts
 models/webhook-controller-get-status200-response.ts
 models/webhook-event.ts
 models/webhook-initialization-status.ts
+models/webhook-signing-secret.ts

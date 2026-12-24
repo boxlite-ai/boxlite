@@ -27,7 +27,16 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (transport, ready_listener, shim_pid, exit_file, console_log, stderr_file) = {
+        let (
+            transport,
+            ready_listener,
+            skip_guest_wait,
+            is_checkpoint_restore,
+            shim_pid,
+            exit_file,
+            console_log,
+            stderr_file,
+        ) = {
             let mut ctx = ctx.lock().await;
             // Use pipeline layout if available, otherwise construct from box_home
             // (reattach scenario: layout not set because FilesystemTask didn't run)
@@ -50,8 +59,8 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             // of a box idle for days; re-ensuring here (cheap, idempotent)
             // covers reattach, where FilesystemTask::prepare never runs.
             layout.sockets().ensure()?;
-            // Reattach has no listener: the guest already signaled at boot.
-            let ready_listener = if ctx.skip_guest_wait {
+            // Reattach and checkpoint restore have no ready listener.
+            let ready_listener = if ctx.skip_guest_wait || ctx.checkpoint_restore {
                 None
             } else {
                 Some(ctx.ready_listener.take().ok_or_else(|| {
@@ -61,6 +70,8 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             (
                 ctx.config.transport(),
                 ready_listener,
+                ctx.skip_guest_wait,
+                ctx.checkpoint_restore,
                 ctx.guard.vm_pid(),
                 exit_file,
                 console_log,
@@ -68,8 +79,31 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             )
         };
 
-        let waited_for_ready = ready_listener.is_some();
-        if let Some(listener) = ready_listener {
+        let guest_session = if skip_guest_wait {
+            // Skip for reattach (Running status) - guest already signaled ready at boot
+            tracing::debug!(box_id = %box_id, "Skipping guest ready wait (reattach)");
+            GuestSession::new(transport)
+        } else if is_checkpoint_restore {
+            // Restored guests do not emit a cold-boot ready signal on ready.sock.
+            // Poll Guest.Ping over box.sock instead, racing against shim exit.
+            tracing::debug!(box_id = %box_id, "Waiting for restored guest via ping");
+            let session = GuestSession::new(transport);
+            wait_for_restored_guest_ready(
+                &session,
+                shim_pid,
+                &exit_file,
+                &console_log,
+                &stderr_file,
+                box_id.as_str(),
+                GUEST_READY_TIMEOUT,
+            )
+            .await
+            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            session
+        } else {
+            let listener = ready_listener.ok_or_else(|| {
+                BoxliteError::Internal("vmm_spawn must bind the guest ready listener".into())
+            })?;
             tracing::debug!(box_id = %box_id, "Waiting for guest to be ready");
             wait_for_guest_ready(
                 listener,
@@ -82,16 +116,13 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             )
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
-        } else {
-            tracing::debug!(box_id = %box_id, "Skipping guest ready wait (reattach)");
-        }
+            let session = GuestSession::new(transport);
+            // Warm the channel immediately after ready so handshake overlaps with GuestInitTask.
+            session.preconnect();
+            session
+        };
 
         tracing::debug!(box_id = %box_id, "Guest is ready, creating session");
-        let guest_session = GuestSession::new(transport);
-        if waited_for_ready {
-            // Warm the channel immediately after ready so handshake overlaps with GuestInitTask.
-            guest_session.preconnect();
-        }
 
         let mut ctx = ctx.lock().await;
         ctx.guest_session = Some(guest_session);
@@ -164,85 +195,92 @@ async fn wait_for_guest_ready(
     box_id: &str,
     timeout: Duration,
 ) -> BoxliteResult<()> {
+    let local_addr = listener.local_addr().ok();
+    let ready_socket_path = local_addr.as_ref().and_then(|addr| addr.as_pathname());
     // Race: guest ready signal vs shim death vs timeout
-    tokio::select! {
-        result = tokio::time::timeout(timeout, listener.accept()) => {
-            match result {
-                Ok(Ok((_stream, _addr))) => {
+    await_ready_or_exit(
+        async {
+            listener
+                .accept()
+                .await
+                .map(|(_stream, _addr)| {
                     tracing::debug!("Guest signaled ready via socket connection");
-                    Ok(())
+                })
+                .map_err(|e| BoxliteError::Engine(format!("Ready socket accept failed: {e}")))
+        },
+        shim_pid,
+        ready_socket_path,
+        (exit_file, console_log, stderr_file),
+        box_id,
+        timeout,
+    )
+    .await
+}
+
+/// Wait for a checkpoint-restored guest to answer `Guest.Ping` over `box.sock`,
+/// racing against shim process exit.
+async fn wait_for_restored_guest_ready(
+    guest_session: &GuestSession,
+    shim_pid: Option<u32>,
+    exit_file: &Path,
+    console_log: &Path,
+    stderr_file: &Path,
+    box_id: &str,
+    timeout: Duration,
+) -> BoxliteResult<()> {
+    let poll_ping = async {
+        let mut backoff = Duration::from_millis(10);
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), async {
+                let mut guest = guest_session.guest().await?;
+                guest.ping().await
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    tracing::debug!(box_id = %box_id, "Restored guest responded to ping");
+                    return Ok(());
                 }
-                Ok(Err(e)) => Err(BoxliteError::Engine(format!(
-                    "Ready socket accept failed: {}", e
-                ))),
+                Ok(Err(err)) => {
+                    tracing::debug!(box_id = %box_id, error = %err, "Restored guest ping failed, retrying");
+                }
                 Err(_) => {
-                    // Collect cheap diagnostics so the user/operator can tell
-                    // *which* failure class hit (vs. the previous generic
-                    // "Common causes:" list). Order: do not change semantics,
-                    // just enrich the error body.
-                    let shim_alive = shim_pid
-                        .map(crate::util::is_process_alive)
-                        .unwrap_or(false);
-                    let console_bytes = std::fs::metadata(console_log)
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    let ready_socket_present = listener
-                        .local_addr()
-                        .is_ok_and(|a| a.as_pathname().is_some_and(Path::exists));
-                    let console_tail = if console_bytes > 0 {
-                        // Read the last ~1024 bytes of console.log. If the
-                        // file is shorter, read the whole thing.
-                        read_tail(console_log, 1024).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    // Likely-cause heuristic. The pattern we hit in production
-                    // (shim alive, console empty, ready socket present) maps
-                    // to "guest agent failed to connect over vsock".
-                    let likely_cause = match (shim_alive, console_bytes > 0) {
-                        (true, false) => "guest agent never wrote to console (init or vsock plumbing broken)",
-                        (true, true) => "guest booted but agent did not connect to vsock READY port",
-                        (false, _) => "shim died silently (see stderr / exit file)",
-                    };
-                    let diagnostic = HostDiagnostic::new(
-                        format!(
-                            "The VM failed to start: timed out after {}s waiting for it to become ready.",
-                            timeout.as_secs()
-                        ),
-                        format!(
-                        "Box {box_id} failed to start: timeout after {}s\n\n\
-                         Evidence at T+{}s:\n\
-                         • shim_alive          = {}\n\
-                         • console_bytes       = {}\n\
-                         • ready_socket_exists = {}\n\
-                         • likely_cause        = {}\n\n\
-                         Common causes:\n\
-                         • Slow disk I/O during rootfs setup\n\
-                         • Network configuration issues\n\
-                         • Guest agent failed to start\n\n\
-                         Debug files:\n\
-                         • Console: {}\n\
-                         {}\n\
-                         Tip: Run with RUST_LOG=debug for more details",
-                        timeout.as_secs(),
-                        timeout.as_secs(),
-                        shim_alive,
-                        console_bytes,
-                        ready_socket_present,
-                        likely_cause,
-                        console_log.display(),
-                        if console_tail.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\nConsole tail (last {} bytes):\n{}\n", console_tail.len(), console_tail)
-                        }
-                        ),
-                    );
-                    tracing::error!("{}", diagnostic.operator());
-                    Err(BoxliteError::Engine(diagnostic.into_client()))
+                    tracing::debug!(box_id = %box_id, "Restored guest ping timed out, retrying");
                 }
             }
+            guest_session.reset().await;
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(200));
         }
+    };
+
+    await_ready_or_exit(
+        poll_ping,
+        shim_pid,
+        None,
+        (exit_file, console_log, stderr_file),
+        box_id,
+        timeout,
+    )
+    .await
+}
+
+async fn await_ready_or_exit<F>(
+    ready_fut: F,
+    shim_pid: Option<u32>,
+    ready_socket_path: Option<&Path>,
+    (exit_file, console_log, stderr_file): (&Path, &Path, &Path),
+    box_id: &str,
+    timeout: Duration,
+) -> BoxliteResult<()>
+where
+    F: std::future::Future<Output = BoxliteResult<()>>,
+{
+    tokio::select! {
+        result = tokio::time::timeout(timeout, ready_fut) => match result {
+            Ok(inner) => inner,
+            Err(_) => Err(timeout_error(shim_pid, ready_socket_path, console_log, box_id, timeout)),
+        },
         exit_code = wait_for_process_exit(shim_pid) => {
             // Parse exit file and present user-friendly message
             let report = CrashReport::from_exit_file(
@@ -258,24 +296,49 @@ async fn wait_for_guest_ready(
     }
 }
 
-/// Read at most `max_bytes` from the end of `path`, lossily as UTF-8.
-/// Returns the trailing bytes, with a leading `…` marker if the file was
-/// longer than `max_bytes`. Used only for human diagnostic strings — not for
-/// machine parsing — so silently returns `None` on any IO error.
-fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity(max_bytes as usize);
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    let tail = String::from_utf8_lossy(&buf).into_owned();
-    if start > 0 {
-        Some(format!("…{}", tail))
-    } else {
-        Some(tail)
-    }
+fn timeout_error(
+    shim_pid: Option<u32>,
+    ready_socket_path: Option<&Path>,
+    console_log: &Path,
+    box_id: &str,
+    timeout: Duration,
+) -> BoxliteError {
+    let shim_alive = shim_pid.map(crate::util::is_process_alive).unwrap_or(false);
+    // Guest output can mimic a new tracing record and escape downstream masking.
+    let console_bytes = std::fs::metadata(console_log).map(|m| m.len()).unwrap_or(0);
+    let ready_socket_present = ready_socket_path.is_some_and(|p| p.exists());
+    let likely_cause = match (shim_alive, console_bytes > 0, ready_socket_path.is_some()) {
+        (false, _, _) => "shim died silently (see stderr / exit file)",
+        (true, false, true) => "guest agent never wrote to console (init or vsock plumbing broken)",
+        (true, true, true) => "guest booted but agent did not connect to vsock READY port",
+        (true, _, false) => "restored guest agent did not answer ping over vsock",
+    };
+    let diagnostic = HostDiagnostic::new(
+        format!(
+            "The VM failed to start: timed out after {}s waiting for it to become ready.",
+            timeout.as_secs()
+        ),
+        format!(
+            "Box {box_id} failed to start: timeout after {}s\n\n\
+             Evidence at T+{}s:\n\
+             • shim_alive          = {shim_alive}\n\
+             • console_bytes       = {console_bytes}\n\
+             • ready_socket_exists = {ready_socket_present}\n\
+             • likely_cause        = {likely_cause}\n\n\
+             Common causes:\n\
+             • Slow disk I/O during rootfs setup\n\
+             • Network configuration issues\n\
+             • Guest agent failed to start\n\n\
+             Debug files:\n\
+             • Console: {}\n\n\
+             Tip: Run with RUST_LOG=debug for more details",
+            timeout.as_secs(),
+            timeout.as_secs(),
+            console_log.display(),
+        ),
+    );
+    tracing::error!("{}", diagnostic.operator());
+    BoxliteError::Engine(diagnostic.into_client())
 }
 
 /// Async poll until a process exits. Returns exit code when process terminates.
@@ -310,6 +373,30 @@ async fn wait_for_process_exit(pid: Option<u32>) -> Option<i32> {
 pub(super) mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn timeout_keeps_guest_output_out_of_runtime_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("console.log");
+        let content = "boot marker\n2026-12-01T00:00:00Z INFO synthetic-console-marker\n";
+        std::fs::write(&console, content).unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let error = tracing::subscriber::with_default(subscriber, || {
+            timeout_error(None, None, &console, "test-box", Duration::from_secs(30))
+        });
+        let recorded = std::fs::read_to_string(log.path()).unwrap();
+        assert!(recorded.contains("test-box failed to start"));
+        assert!(recorded.contains(&format!("console_bytes       = {}", content.len())));
+        assert!(recorded.contains("Tip: Run with RUST_LOG=debug"));
+        assert!(!recorded.contains("synthetic-console-marker"));
+        assert!(!recorded.contains("boot marker"));
+        assert_eq!(std::fs::read_to_string(&console).unwrap(), content);
+        crate::util::assert_client_safe(&error.to_string(), "test-box");
+    }
 
     // ─────────────────────────────────────────────────────────────────────
     // wait_for_guest_ready tests
@@ -741,48 +828,11 @@ pub(super) mod tests {
 
         let err = result.expect_err("timeout branch must fire").to_string();
         // The client message is terse and must not carry host internals. The
-        // evidence block (shim_alive, console bytes, tail) is operator-only.
+        // evidence block (shim_alive, console bytes, likely cause) is operator-only.
         assert!(err.contains("timed out"), "got: {err}");
         crate::util::assert_client_safe(&err, "test-box");
         assert!(!err.contains("Evidence at T+"), "got: {err}");
         assert!(!err.contains("shim_alive"), "got: {err}");
         assert!(!err.contains("Console tail"), "got: {err}");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // read_tail tests (used by the enriched timeout diagnostic)
-    // ─────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_read_tail_missing_file_returns_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let nonexistent = dir.path().join("nope.log");
-        assert!(read_tail(&nonexistent, 1024).is_none());
-    }
-
-    #[test]
-    fn test_read_tail_short_file_returns_whole_content_no_ellipsis() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("short.log");
-        std::fs::write(&path, b"abc").unwrap();
-        let tail = read_tail(&path, 1024).expect("read");
-        assert_eq!(tail, "abc");
-    }
-
-    #[test]
-    fn test_read_tail_long_file_returns_suffix_with_ellipsis() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("long.log");
-        // Content exceeds max_bytes; tail should start with '…' marker.
-        let content = "x".repeat(1500);
-        std::fs::write(&path, &content).unwrap();
-        let tail = read_tail(&path, 100).expect("read");
-        assert!(
-            tail.starts_with('…'),
-            "expected ellipsis marker, got: {:?}",
-            &tail[..10]
-        );
-        // 100 bytes plus the leading '…' char (3 bytes UTF-8).
-        assert!(tail.len() <= 1024);
     }
 }

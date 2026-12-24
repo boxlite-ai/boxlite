@@ -2,6 +2,7 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { recordBusinessEvent } from '../../common/utils/business-event.util'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 import { ConsoleAnalyticsController } from '../console-analytics.controller'
 import { RoutePath } from '../../../../shared/console-routes'
@@ -18,6 +19,7 @@ import { AddSignupClaim1795996800000 } from '../../migrations/pre-deploy/1795996
 import { AddRecordingPreference1797800000000 } from '../../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
 import { RestrictLegacyGrants1797868800000 } from '../../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
 import { analyticsConsentCacheKey, AnalyticsConsentService } from './analytics-consent.service'
+import { readPostHogRequest } from '../../../test/posthog-request'
 
 const databaseSuite = process.env.DB_HOST ? describe : describe.skip
 
@@ -673,17 +675,19 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       await delay(3)
       const received: unknown[] = []
       const server = createServer(async (req, res) => {
-        let body = ''
-        for await (const chunk of req) body += chunk
-        received.push(JSON.parse(body))
-        res.writeHead(200).end('{"status":1}')
+        received.push(await readPostHogRequest(req))
+        res.writeHead(200).end('{"results":{}}')
       })
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
       const config: Record<string, string> = {
         'posthog.apiKey': 'phc_test',
         'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
       }
-      const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+      const analytics = new AnalyticsService(
+        { get: (key: string) => config[key] } as TypedConfigService,
+        consent,
+        noAccountFacts,
+      )
       const console = new ConsoleAnalyticsController(consent, analytics)
       try {
         const occurredAt = new Date().toISOString()
@@ -720,23 +724,22 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     },
   )
   it('sends CI webhook usage until the creator turns analytics off', async () => {
-    const received: string[] = []
-    const server = createServer((req, res) => {
-      let body = ''
-      req.on('data', (chunk) => {
-        body += chunk
-      })
-      req.on('end', () => {
-        received.push(body)
-        res.writeHead(200).end('{"status":1}')
-      })
+    const jobs: string[] = []
+    const server = createServer(async (req, res) => {
+      const { batch } = await readPostHogRequest(req)
+      jobs.push(batch[0].properties['correlation.id'])
+      res.writeHead(200).end('{"results":{}}')
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const config: Record<string, string> = {
       'posthog.apiKey': 'phc_test',
       'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
     }
-    const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+    const analytics = new AnalyticsService(
+      { get: (key: string) => config[key] } as TypedConfigService,
+      consent,
+      noAccountFacts,
+    )
     try {
       const before = new Date()
       await delay(5)
@@ -757,7 +760,6 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       await delay(5)
       record('after-off', new Date())
       await analytics.onApplicationShutdown()
-      const jobs = received.map((body) => JSON.parse(body).batch[0].properties['correlation.id'])
       expect(jobs.sort()).toEqual(['after-grant', 'before-grant'])
     } finally {
       await analytics.onApplicationShutdown()
@@ -868,7 +870,11 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       'posthog.apiKey': 'phc_test',
       'posthog.host': 'http://127.0.0.1:' + (receiver.address() as AddressInfo).port,
     }
-    const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, consent)
+    const analytics = new AnalyticsService(
+      { get: (key: string) => config[key] } as TypedConfigService,
+      consent,
+      noAccountFacts,
+    )
     try {
       const record = () =>
         analytics.capture({ event: 'test', distinctId: 'member' }, { users: ['member'], organizations: [] })

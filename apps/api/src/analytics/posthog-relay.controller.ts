@@ -9,22 +9,11 @@ import { AuthContext } from '../common/decorators/auth-context.decorator'
 import type { AuthContext as Principal } from '../common/interfaces/auth-context.interface'
 import { TypedConfigService } from '../config/typed-config.service'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
+import { posthogUpstream } from './posthog-upstream'
 
 /** posthog-js splits recording batches near 7 MB, so one request stays under this. */
 export const relayBodyLimitBytes = 8 * 1024 * 1024
 export const relayTimeoutMs = 10_000
-
-/**
- * Where posthog-js would send a request for `host`: PostHog Cloud app hosts map to their
- * regional ingestion (`api`) or asset (`assets`) hosts; any other host is used as-is.
- */
-export function posthogUpstream(host: string, target: 'api' | 'assets'): string {
-  const base = host.trim().replace(/\/$/, '')
-  const region = base.match(/^https:\/\/(us|eu)(?:-assets)?(?:\.i)?\.posthog\.com$/i)?.[1]?.toLowerCase()
-  const cloud = region ?? (/^https:\/\/app\.posthog\.com$/i.test(base) ? 'us' : undefined)
-  if (!cloud) return base
-  return `https://${cloud}${target === 'assets' ? '-assets' : ''}.i.posthog.com`
-}
 
 /**
  * Checks membership and both parties' preferences for every batch.
@@ -127,7 +116,7 @@ export class PostHogRelayController {
 /** posthog-js query parameters PostHog acts on, with the only values it sends. */
 const forwardedParams: Record<string, string[]> = {
   compression: ['gzip-js', 'base64'],
-  v: ['2'],
+  v: ['2', '4'],
   only_evaluate_survey_feature_flags: ['true'],
 }
 

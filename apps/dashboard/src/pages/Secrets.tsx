@@ -8,7 +8,7 @@ import { AsciiButton } from '@/components/ascii'
 import { CreateSecretDialog } from '@/components/CreateSecretDialog'
 import { ResourceEmptyState, ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
-import { KeyRound, Plus } from '@/components/ui/icon'
+import { LockKeyhole, Plus } from '@/components/ui/icon'
 import { useApi } from '@/hooks/useApi'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -99,12 +99,13 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
 
   const next = list.data?.next_page_token
   return (
-    <main className="page-container space-y-5 pt-5 lg:pt-[26px]">
-      <header className="resource-page-header flex flex-wrap items-center justify-between gap-3">
-        <h1 className="font-display text-page font-semibold">Secrets</h1>
+    <main className="page-container space-y-4 pt-4 md:pt-[23px]">
+      <header className="resource-page-header">
+        <h1 className="resource-title">Secrets</h1>
         {canWrite && (
           <AsciiButton
             variant="primary"
+            className="h-11 md:h-[38px]"
             disabled={busy}
             onClick={() => {
               setNotice('')
@@ -118,7 +119,7 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
       </header>
       {!target && !creating && notice && <p role="status">{notice}</p>}
       {!canRead ? (
-        <ResourceEmptyState title="Permission required to view secrets" icon={<KeyRound />} />
+        <ResourceEmptyState title="Permission required to view secrets" icon={<LockKeyhole />} />
       ) : list.isError ? (
         <ResourceErrorState
           title={
@@ -130,7 +131,12 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
         <ResourceLoadingState title="Loading secrets…" />
       ) : (
         <>
-          {list.data.secrets.length === 0 && <ResourceEmptyState title="No secrets on this page" icon={<KeyRound />} />}
+          {list.data.secrets.length === 0 && (
+            <ResourceEmptyState
+              title={token || next ? 'No secrets on this page' : 'No secrets yet.'}
+              icon={<LockKeyhole />}
+            />
+          )}
           <ul className="divide-y divide-border">
             {list.data.secrets.map((secret) => (
               <li className="flex items-start justify-between gap-4 py-3" key={secret.id}>

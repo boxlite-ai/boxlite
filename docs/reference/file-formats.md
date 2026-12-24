@@ -45,7 +45,7 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 │       └── _data/             # Payload exposed to boxes over virtio-fs
 ├── db/
 │   └── boxlite.db             # SQLite: boxes, images, base disks, snapshots
-├── locks/                     # Per-box lifecycle lock files
+├── locks/                     # Per-box lifecycle lock files (in memory where a tmpfs exists; see FilesystemLayout::locks_dir)
 │   ├── <id>                   # Persisted box lock ID
 │   └── disk/
 │       └── <id>               # Disk operations, same ID in a separate namespace
@@ -114,9 +114,11 @@ pull.
 BoxLite exports boxes as `.boxlite` files (zstd-compressed tar, or plain tar for
 v1) with `manifest.json` as the first archive member. Disk-only archives carry
 `disk.qcow2` with `sha256:` checksums; full memory checkpoint archives
-(`format: "full"`, `format_version: 1`) additionally carry `vmstate.krun`
-(`sparse-sha256:` checksum) and `guest-rootfs.ext4` (`sha256:` checksum). The
-two archive types use separate manifest formats and version namespaces; see
+(`format: "full"`, `format_version: 1`) additionally carry `state`
+(`sha256:` checksum), raw guest `memory` (`sparse-sha256:` checksum), and
+`guest-rootfs.ext4` (`sha256:` checksum), in the member order `manifest.json`,
+`disk.qcow2`, `state`, `memory`, `guest-rootfs.ext4`. The two archive types use
+separate manifest formats and version namespaces; see
 [Box archive formats](../concepts/storage.md#box-archive-formats).
 
 ## SQLite database

@@ -418,6 +418,14 @@ test\:integration\:vmm\:native: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE
 	@timeout 300s cargo test -p boxlite --features native --lib vmm::native::tests:: -- --ignored --test-threads=1
 	@timeout 600s cargo test -p boxlite --features native --test native_vmm -- --ignored --test-threads=1 $(CARGOTEST_FILTER)
 
+# Run full memory checkpoint E2E suites (Rust native engine + CLI) on KVM.
+PHONY_TARGETS += test\:integration\:checkpoint
+test\:integration\:checkpoint: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
+	@status=0; \
+	timeout 600s cargo test -p boxlite --features native --test checkpoint_e2e -- --ignored --test-threads=1 $(CARGOTEST_FILTER) || status=1; \
+	timeout 600s cargo test -p boxlite-cli --test checkpoint_full_e2e -- --test-threads=1 $(CARGOTEST_FILTER) || status=1; \
+	exit $$status
+
 # PR2 primitives: descriptor registration, guest RPC attach/detach, and reference lifetime.
 PHONY_TARGETS += test\:integration\:vmm\:mount-delivery
 test\:integration\:vmm\:mount-delivery: export BOXLITE_TEST_ENGINE := native
@@ -826,7 +834,7 @@ test\:apps\:infra: _ensure-infra-deps
 PHONY_TARGETS += test\:apps\:infra\:auth0
 test\:apps\:infra\:auth0: _ensure-infra-deps
 	@cd apps/infra && npm run --silent typecheck:tooling
-	@cd apps/infra && node --import tsx --test bootstrap/auth0*.test.ts bootstrap/configure-auth0-login.test.ts
+	@cd apps/infra && node --conditions=development --import tsx --test auth0/*.test.ts auth0/tests/*.test.ts bootstrap/auth0*.test.ts bootstrap/configure-auth0-login.test.ts
 
 test\:apps\:mdeploy: _ensure-infra-deps
 	@cd apps/infra && npm run --silent typecheck:mdeploy
@@ -855,6 +863,27 @@ test\:apps\:api: _ensure-apps-deps
 
 test\:apps\:dashboard: _ensure-apps-deps
 	@cd apps && yarn nx run dashboard:test --run $(if $(FILTER),--testNamePattern '$(FILTER)',)
+
+PHONY_TARGETS += test\:apps\:dashboard\:auth0 test\:apps\:dashboard\:quality test\:apps\:dashboard\:production
+test\:apps\:dashboard\:auth0: _ensure-apps-deps
+	@cd apps && node --import tsx --test dashboard/scripts/tests/auth0.test.mjs infra/auth0/tests/hosted-login.spec.ts
+
+PHONY_TARGETS += test\:apps\:dashboard\:live
+test\:apps\:dashboard\:live: _ensure-apps-deps
+	@cd apps && node dashboard/scripts/production.mjs
+
+test\:apps\:dashboard\:quality:
+	@$(MAKE) test:apps:dashboard:auth0
+	@cd apps && node --test dashboard/scripts/tests/lighthouse.test.mjs
+	@cd apps && yarn nx run-many --target=build --projects=api-client,analytics-api-client,shared-contracts
+	@cd apps/dashboard && VITE_ENABLE_MOCKING=true VITE_BASE_API_URL=/api VITE_API_URL=/api \
+		yarn vite build --mode quality --outDir ../dist/dashboard-quality --emptyOutDir
+	@cd apps && node dashboard/scripts/quality.mjs
+
+test\:apps\:dashboard\:production: _ensure-apps-deps
+	@cd apps && VITE_BASE_API_URL=%BOXLITE_BASE_API_URL% \
+		yarn nx run dashboard:build:production --skip-nx-cache --outDir=../dist/dashboard-production
+	@cd apps && node --test dashboard/scripts/tests/production.test.mjs
 
 test\:apps\:ci-listener: _ensure-apps-deps
 	@cd apps && yarn nx run ci-listener:test --runInBand $(if $(FILTER),--testNamePattern '$(FILTER)',)
@@ -1115,3 +1144,10 @@ test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE
 	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image target/x86_64-unknown-linux-gnu/debug/examples/nested_linux "$(VMM_KERNEL)"
 	@cargo test -p boxlite --features native --test native_nested --no-run
 	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" timeout 180s cargo test -p boxlite --features native --test native_nested -- --ignored --test-threads=1 --nocapture
+
+# Keep the Runner and any orphaned VM descendants in a disposable user unit.
+PHONY_TARGETS += test\:e2e\:runner-logs
+test\:e2e\:runner-logs: _ensure-infra-deps
+	@systemd-run --user --wait --collect --pipe --same-dir --property=RuntimeMaxSec=180 \
+		--setenv=PATH --setenv=RUNNER_LOG_IMAGE --setenv=INSECURE_REGISTRIES \
+		./apps/infra/node_modules/.bin/tsx --test apps/infra/mdeploy/tests/runner-logs.test.ts

@@ -736,7 +736,11 @@ Stop one or more running boxes. Same shape as `start`.
 
 **Synopsis:** `boxlite restart BOX [BOX...]`
 
-Stop then start one or more boxes. If `stop` fails for a box, that box is skipped (resources may still be locked) and the error is reported. After `stop`, the CLI re-fetches the box handle with `runtime.get()` because the post-stop handle is invalidated.
+Stop then start one or more boxes. If a stop fails, the CLI reports the error and continues with the remaining boxes.
+
+A REST server can accept a stop request before shutdown finishes. The CLI checks the original box ID immediately and polls every 200 ms for up to 60 seconds per box. It starts the box with a fresh handle only after observing `stopped`.
+
+If the box disappears, reports `failed` or `unknown`, or the wait times out, the CLI reports an error and skips the start. The embedded runtime stops synchronously and needs no polling.
 
 ---
 

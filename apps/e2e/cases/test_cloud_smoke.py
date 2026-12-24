@@ -15,10 +15,10 @@ failure rather than a silent gap.
 """
 from __future__ import annotations
 
+import os
+
 import pytest
-
 from e2e_auth import auth_context, request_json
-
 
 # Capabilities the cloud API declares as absent
 # (apps/api/src/boxlite-rest/boxlite-config.controller.ts:18-23). Each one
@@ -30,6 +30,27 @@ UNIMPLEMENTED_CAPABILITIES = (
     "export_enabled",
     "import_enabled",
 )
+
+
+@pytest.mark.smoke
+def test_agents_console_rollout():
+    expected = os.getenv("BOXLITE_E2E_EXPECT_AGENTS_CONSOLE")
+    if expected is None:
+        pytest.skip("set BOXLITE_E2E_EXPECT_AGENTS_CONSOLE to the intended rollout state")
+    assert expected in ("true", "false")
+    ctx = auth_context()
+    config_path = "/config" if ctx.url.rstrip("/").endswith("/api") else "/api/config"
+    status, config = request_json("GET", config_path, authorized=False)
+    assert status == 200, f"Dashboard config returned {status}"
+    enabled = (config or {}).get("agentsConsoleEnabled")
+    assert enabled is (expected == "true"), (
+        f"Expected AGENTS_CONSOLE_ENABLED={expected}, dashboard reported {enabled!r}"
+    )
+    assert ctx.path_prefix, "Agents requires an organization-scoped profile"
+    status, listing = request_json("GET", ctx.v1("agents"), follow_redirects=False)
+    assert status == (200 if enabled else 404), f"Organization Agents list returned {status}"
+    if enabled:
+        assert isinstance((listing or {}).get("items"), list)
 
 
 @pytest.mark.asyncio

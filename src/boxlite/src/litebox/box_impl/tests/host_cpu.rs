@@ -46,7 +46,16 @@ fn metrics_reads_only_the_box_cgroup() {
     assert_eq!(sample.cores, 0.5);
     std::fs::write(path.join("cpu.max"), "max 100000").unwrap();
     assert_eq!(read_cgroup(path, 42, 2.0).unwrap().cores, 2.0);
+    std::fs::remove_file(path.join("cpu.max")).unwrap();
+    assert_eq!(read_cgroup(path, 42, 2.0).unwrap().cores, 2.0);
+    std::fs::write(path.join("cpu.max"), "50000 0\n").unwrap();
+    assert!(read_cgroup(path, 42, 2.0).is_none());
+    std::fs::write(path.join("cpu.max"), "0 100000\n").unwrap();
+    assert!(read_cgroup(path, 42, 2.0).is_none());
+    std::fs::write(path.join("cpu.max"), "max 100000\n").unwrap();
     std::fs::write(path.join("cpu.stat"), "user_usec 5").unwrap();
+    assert!(read_cgroup(path, 42, 2.0).is_none());
+    std::fs::remove_file(path.join("cpu.stat")).unwrap();
     assert!(read_cgroup(path, 42, 2.0).is_none());
 }
 

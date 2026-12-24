@@ -5,12 +5,11 @@
 
 import { TabIcon } from '@/components/ui/TabIcon'
 import { SEGMENTED_LIST, SEGMENTED_TRIGGER } from '@/components/ui/tabs'
-import { ResourceEmptyState } from '@/components/ResourceLayout'
+import { ResourceEmptyState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Panel, PanelNote, SectionTitle } from '@/components/ascii'
 import { ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Button } from '@/components/ui/button'
-import { Spinner } from '@/components/ui/spinner'
 import { AlertCircle, BarChart3, RefreshCw } from '@/components/ui/icon'
 import { useOwnerUsageSeriesQuery } from '@/hooks/queries/billingQueries'
 import { UsageFundingBucket } from '@/billing-api'
@@ -122,7 +121,7 @@ export function CostOverTime() {
           </Empty>
         ) : active.isLoading ? (
           <div className="flex h-[180px] items-center justify-center">
-            <Spinner className="size-6" />
+            <ResourceLoadingState title="Loading cost history…" />
           </div>
         ) : view === 'chart' && total === 0 ? (
           <ResourceEmptyState

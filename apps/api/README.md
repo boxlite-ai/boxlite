@@ -7,7 +7,7 @@ for its interfaces.
 
 ## Development runtime
 
-API development and tests require Node.js 22.14+ within the 22.x line, or 24.10+,
+API development and tests require Node.js 22.22+ within the 22.x line, or 24.10+,
 as declared in [`../package.json`](../package.json). The database must be PostgreSQL
 16 or later; startup reads `server_version_num` and refuses to serve on an older server.
 Use Node.js 24 locally to match the production image:
@@ -18,7 +18,7 @@ nvm use 24
 corepack enable
 ```
 
-The disposable-email dependency requires this runtime range. The Jest adapter uses
+The PostHog SDK sets the Node.js 22 minimum. The Jest adapter for disposable email uses
 Node's native loader to exercise the published ESM package and its bundled domain list.
 The API test configuration repeats the shared CI Listener aliases alongside that
 dependency's type mapping because TypeScript replaces inherited `paths` as a whole.
@@ -1811,6 +1811,8 @@ Filter on `properties.environment` to select the deployment for Cloud API operat
 
 Use `cloud.api.operation` for finished Cloud API requests. Select `properties['api.operation']` for the action, `properties['http.status_class']` for `2xx`, `4xx` or `5xx`, and `properties['client.source']` for attribution. For example, filter on `image.alias.create` and `2xx` to count successful alias requests across the supported clients. Each completed HTTP attempt counts separately, including client retries.
 
+`http.status_code` holds the exact code and `duration_ms` the time from admission to the finished response.
+
 | Product                        | Actions measured                                                                                                                                                            |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Boxes, executions, files       | Create, delete, start, stop, recover, request an attach ticket, start/signal/kill an execution, upload/download files                                                       |
@@ -1826,6 +1828,8 @@ For `volume.create`, group by `volume.storage_backend` to distinguish standard o
 
 Both v1 route spellings and the equivalent Console routes use the same action where available. The shared native SDK and CLI report `sdk`, the Dashboard reports `dashboard`, and verified in-process tool delegation reports `mcp`. Client source is descriptive; unmarked or unrecognized clients are `unattributed`.
 
+`client.family` tells unmarked REST clients apart. The API maps the user agent to `boxlite`, `python`, `node`, `go`, `curl`, `browser`, `other` or `none` and never adds the raw value to these events.
+
 The HTTP response must finish after the guards verify the actor's organization membership. The request admission time anchors the consent check for the member and the org creator. A full queue, disabled analytics or early disconnect drops the measurement. The listener does no network or database work that the handler must await.
 
 Status polling, terminal resize frames, credential introspection and local-only SDK calls produce no operation rows. File and execution requests contribute at most one row per finished HTTP response, regardless of stream size. Use `cloud.feature.use` for committed checkpoint outcomes, an actual SSH session or tunnel traffic; the HTTP rows measure different stages and should not be summed with click or feature events.
@@ -1835,6 +1839,10 @@ Status polling, terminal resize frames, credential introspection and local-only 
 The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_ENVIRONMENT` settings.
 Cloud deployments set `POSTHOG_ENVIRONMENT` to the deployed stage name on both AWS and GCP.
 Without the key or host, analytics is disabled while business operations and operational logs continue.
+
+The API sends eligible events to `POST /i/v1/analytics/events` on the regional ingestion host.
+For a custom `POSTHOG_HOST`, the proxy must preserve the compressed body, project token in `Authorization`, `PostHog-*` headers and per-event results.
+Business events without a user ID set `options.process_person_profile` to `false` to avoid creating a person for a system actor.
 
 Product analytics is on by default; a saved "off" withdraws it.
 An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
@@ -1900,6 +1908,27 @@ to report truncation. Include requested/exception outcomes plus successes for `o
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
 
+### Account facts
+
+A blocked or lost browser request can leave a PostHog person without a name, and API-only users have no browser.
+So one delivered event per user every 24 hours also sets these person properties through `$set`:
+
+| Property | Value |
+| --- | --- |
+| `email`, `name`, `email_verified` | The BoxLite account's current values; an empty email or name is omitted |
+| `signed_up_at` | When the account was created |
+| `sign_in_method` | The connection part of the OIDC subject, such as `github` |
+| `organization_count`, `owns_organization` | Current memberships, and whether any has the owner role |
+
+The consent check runs first. A member who turned usage analytics off shares no facts, and a creator's refusal covers events tied to the organization.
+`user.login` belongs to no organization, so only the member's choice applies.
+
+Redis key `analytics:account-facts:<user id>` marks the window. If the database read or the delivery fails, the API deletes the key and a later event tries again. If Redis cannot claim the key, the event goes out without facts.
+
+A timeout can hide a delivery that PostHog accepted, so a second event can repeat the facts within the window.
+
+Nothing deletes the PostHog person when an account is deleted. Whoever handles the deletion must also find the user ID under **People** in PostHog and delete the person with their events and recordings.
+
 ### Console onboarding analytics
 
 Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `selection` to break
@@ -1927,6 +1956,13 @@ The Console must call it on its own origin. The public API host prefixes every p
 | Anything else, including recordings (`/s`) | 404, nothing forwarded |
 
 The proxy needs no credentials. Browsers whose account saved "off" opt out before sending.
+
+Both this proxy and the recordings relay forward `v=4` for typed flag values and `v=2` for older clients.
+They discard unknown flag versions.
+
+Before deploying the Console, verify that every serving API forwards both versions on `/ingest/flags/` and `/api/analytics/organizations/<id>/posthog/flags/`.
+Rolling back the Console leaves the loaded SDK running in open tabs.
+Keep both flag routes on APIs that forward v4 until those tabs reload the reverted Console or close.
 
 It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation. It returns PostHog's status and `Retry-After`, so posthog-js backs off when rate-limited.
 
@@ -2001,6 +2037,8 @@ Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy 
 4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
 5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
 
+During rollback, keep [both flag routes](#first-party-posthog-proxy) compatible with open Console tabs.
+
 #### Relay traffic
 
 The authenticated `e/` route requires `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing that route in older tabs.
@@ -2043,8 +2081,11 @@ Authorization first Dispatch reads permission → send starts → API saves refu
 Filter the API's info logs by `event.name = signup.attribution`. The `received` outcome lists the
 validated source and source type, plus medium and campaign when present. The API emits it after a successful claim and before delivery.
 
-The `skipped` outcome includes a `reason`, `sending` marks the HTTP request start, and `delivered`
-includes the observed PostHog 2xx `http_status`. Visibility in PostHog queries depends on subsequent ingestion.
+The `skipped` outcome includes a `reason` and `sending` marks the HTTP request start.
+The API logs `delivered` with the 2xx `http_status` only after the SDK processes the response successfully.
+A dropped event or unreadable result produces a warning even on HTTP 200.
+
+Query visibility depends on subsequent ingestion.
 
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
 
@@ -2729,7 +2770,8 @@ Audit metadata excludes command arguments, including the entire `cmd` and `entry
 fields on Box creation, as well as file contents, SSH secrets, tunnel tokens,
 attach tickets, and raw configuration bodies. Terminal resize, file download, metrics,
 runner/box/job callbacks, preview readiness and access exchanges, and onboarding helpers
-receive no new audit. Webhook portal access remains unchanged.
+receive no new audit. Webhook callback saves, removals, tests and signing secret
+requests record the organization ID. Audit metadata omits callback URLs and secrets.
 MCP calls inherit the target REST operation's audit without a second MCP record.
 Attach-ticket metadata accepts only string execution IDs; invalid objects and arrays
 are excluded before request validation runs.

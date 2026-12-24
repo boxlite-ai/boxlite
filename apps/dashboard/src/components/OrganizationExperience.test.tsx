@@ -80,6 +80,17 @@ describe('Organization experience', () => {
     expect(readOrganizationSession('user-a')).toBe('a')
     expect(host.textContent).toContain('Business page')
   })
+  it('keeps the workspace private without an entry card while checking remembered access', async () => {
+    saveOrganizationSession('user-a', 'b')
+    markJustLoggedOut()
+    mocks.members.mockReturnValue(new Promise(() => {}))
+    await render()
+    expect(mocks.members).toHaveBeenCalledWith('b')
+    expect(host.querySelector('h1,h2,button')).toBeNull()
+    expect(host.querySelector('[role=status]')).not.toBeNull()
+    expect(host.textContent).not.toContain('Same name')
+    expect(host.textContent).not.toContain('Business page')
+  })
   it('restores the same account’s previous organization after logout only after membership validation', async () => {
     saveOrganizationSession('user-a', 'b')
     markJustLoggedOut()

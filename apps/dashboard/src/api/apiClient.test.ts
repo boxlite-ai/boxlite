@@ -229,13 +229,32 @@ it('sends the dashboard activity source without inventing an SDK version', async
   await cloud.startBoxViaBoxApi(api, 'org-1', 'box-1')
   await cloud.stopBoxViaBoxApi(api, 'org-1', 'box-1')
   await cloud.deleteBoxViaBoxApi(api, 'org-1', 'box-1')
-  await api.webhookRequest('POST', '/webhooks', {})
+  await api.webhooksApi.getWebhookCallback('org-1')
   expect(requests).toHaveLength(6)
   for (const request of requests) {
     expect(request.headers['X-BoxLite-Source'], request.url).toBe('dashboard')
     expect(request.headers['X-BoxLite-SDK-Version']).toBeUndefined()
     expect(request.headers.Authorization).toBe('Bearer test-token')
   }
+})
+
+it('uses the organization webhook callback routes and sends only the URL on save', async () => {
+  const requests: import('axios').InternalAxiosRequestConfig[] = []
+  const api = await makeClient(vi.fn(), 202, { status: 'pending' }, requests)
+  const url = 'https://hooks.example.org/test?team=1'
+  const base = '/webhooks/organizations/org-1/callback'
+  await api.webhooksApi.saveWebhookCallback('org-1', { url })
+  await api.webhooksApi.testWebhookCallback('org-1')
+  await api.webhooksApi.getWebhookCallbackTest('org-1', 'test-1', 'org-1')
+  expect(requests.map(({ method, url }) => [method, url])).toEqual([
+    ['put', base],
+    ['post', base + '/test'],
+    ['get', base + '/tests/test-1'],
+  ])
+  expect(requests[0].data).toEqual(JSON.stringify({ url }))
+  expect(requests[0].headers['X-BoxLite-Organization-ID']).toBeUndefined()
+  expect(requests[1].data).toBeUndefined()
+  expect(requests[2].headers['X-BoxLite-Organization-ID']).toBe('org-1')
 })
 
 it('keeps usage and telemetry requests on the configured Analytics API', async () => {

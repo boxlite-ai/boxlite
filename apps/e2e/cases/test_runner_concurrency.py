@@ -119,10 +119,8 @@ async def test_exec_after_box_removed_is_typed_error(rt, image):
 async def test_box_delete_during_running_exec(rt, image):
     """Start a long-running exec, then DELETE the box. The DELETE response
     must NOT be 5xx. Acceptable outcomes:
-      * 204 — runner reaped the exec and removed the box
-      * 400 'state change in progress' — API rejected the racy delete
-        (caller should retry after wait); this is conservative behavior,
-        not a bug.
+      * 204 — the API accepted the deletion
+      * 409 'state change in progress' — retry after the transition settles
     Failure modes this test catches:
       * 5xx leak
       * exec hangs forever after the box is gone — exec_manager didn't
@@ -165,8 +163,7 @@ async def test_box_delete_during_running_exec(rt, image):
     except Exception:
         pass
 
-    # Best-effort cleanup so a 400 race doesn't leave the box hanging
-    # around between test runs.
+    # Best-effort cleanup also covers a blocked first DELETE.
     try:
         await rt.remove(box.id, force=True)
     except Exception:
@@ -230,13 +227,8 @@ async def test_double_stop_is_idempotent_or_typed_409(rt, image):
         s2 = _stop()
         assert s1 < 500, f"first stop leaked HTTP {s1}"
         assert s2 < 500, f"second stop leaked HTTP {s2}"
-        # 200/204 (idempotent), 409 (invalid_state per canonical map), or
-        # 400 with "state change in progress" body (racy second stop while
-        # the first is still mid-transition) are all acceptable; 5xx is not.
     finally:
-        # Cleanup may also race the in-flight state transition the test
-        # just triggered. Tolerate the same 400 condition we just asserted
-        # isn't a 5xx.
+        # Cleanup can race the pending stop and receive 409 invalid_state.
         try:
             await rt.remove(box.id, force=True)
         except Exception:

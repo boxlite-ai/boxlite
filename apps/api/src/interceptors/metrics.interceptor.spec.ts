@@ -31,6 +31,8 @@ import { OrganizationResourceActionGuard } from '../organization/guards/organiza
 import { MetricsInterceptor } from './metrics.interceptor'
 import { AnalyticsConsentService } from '../analytics/services/analytics-consent.service'
 import { grantedAnalyticsConsent } from '../../test/granted-analytics-consent'
+import { noAccountFacts } from '../../test/no-account-facts'
+import { AccountFactsService } from '../analytics/services/account-facts.service'
 import { AnalyticsService } from '../analytics/services/analytics.service'
 import { AuthGuard } from '@nestjs/passport'
 import { of, lastValueFrom } from 'rxjs'
@@ -78,6 +80,7 @@ describe('MetricsInterceptor', () => {
       providers: [
         AnalyticsService,
         { provide: AnalyticsConsentService, useValue: grantedAnalyticsConsent },
+        { provide: AccountFactsService, useValue: noAccountFacts },
         { provide: TypedConfigService, useValue: { get: (key: string) => CONFIG[key] } },
         { provide: ImageCatalogService, useValue: catalog },
         { provide: VolumeService, useValue: { create: async () => volume, waitForReady: async () => volume } },
@@ -166,6 +169,9 @@ describe('MetricsInterceptor', () => {
         'api.operation': 'image.alias.delete',
         environment: 'test',
         'client.source': 'sdk',
+        'client.family': 'node',
+        'http.status_code': 204,
+        duration_ms: expect.any(Number),
         'http.status_class': '2xx',
       })
     },
@@ -194,7 +200,10 @@ describe('MetricsInterceptor', () => {
         'api.operation': 'volume.create',
         environment: 'test',
         'client.source': 'unattributed',
+        'client.family': 'node',
         'http.status_class': status < 400 ? '2xx' : '4xx',
+        'http.status_code': status,
+        duration_ms: expect.any(Number),
         ...(backend && { 'volume.storage_backend': backend }),
       },
     ])
@@ -288,7 +297,7 @@ describe('MetricsInterceptor', () => {
       get: (key: string) => (key === missing ? undefined : CONFIG[key]),
       getOrThrow: (key: string) => CONFIG[key],
     }
-    const disabled = new AnalyticsService(config as never, grantedAnalyticsConsent)
+    const disabled = new AnalyticsService(config as never, grantedAnalyticsConsent, noAccountFacts)
     const interceptor = new MetricsInterceptor(config as never, disabled)
     const next = { handle: jest.fn(() => of('response')) }
     const context = {

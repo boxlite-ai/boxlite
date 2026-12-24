@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-from pathlib import Path
 import shlex
+from pathlib import Path
 
-import boxlite
 import pytest
-
+from box_cleanup import remove_box
 from conftest import TUNNEL_READ_TO_EOF_XFAIL, drain
 from http_frames import HalfCloseResponseLost, UnexpectedTunnelEOF, response_size
+
+import boxlite
 
 SERVICES = ((18080, b"python-sdk-tunnel-e2e-a"), (18082, b"python-sdk-tunnel-e2e-b"))
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "service_in_box_server.py"
@@ -381,3 +382,39 @@ async def test_python_sdk_tunnel_tls_shutdown(rt, image):
         await _request(tunnel, b"GET / HTTP/1.0\r\nHost: tunnel.test\r\n\r\n", read_eof=True)
     finally:
         await rt.remove(box.id, force=True)
+
+
+async def test_tunnel_forwarder_close_releases_listener(rt, image):
+    box = await rt.create(tunnelable_box(image))
+    try:
+        port, marker = SERVICES[0]
+        await _start_service(box, port, marker)
+        await _wait_for_http(box, port, marker)
+        tunnel = await box.network.tunnel(("127.0.0.1", port))
+        listener = await tunnel.forward(boxlite.SocketAddress.tcp())
+        try:
+            address = listener.local_addr()
+            waiter = asyncio.ensure_future(listener.wait())
+            async with asyncio.timeout(15):
+                reader, writer = await asyncio.open_connection(address.host, address.port)
+                try:
+                    writer.write(b"GET /marker.txt HTTP/1.0\r\nHost: tunnel.test\r\n\r\n")
+                    await writer.drain()
+                    headers = await reader.readuntil(b"\r\n\r\n")
+                    size = response_size(headers)
+                    assert size is not None
+                    assert marker in await reader.readexactly(size - len(headers))
+                    assert not waiter.done()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+        finally:
+            await asyncio.wait_for(listener.close(), timeout=10)
+        await asyncio.wait_for(waiter, timeout=10)
+        replacement = await asyncio.start_server(
+            lambda _, writer: writer.close(), address.host, address.port,
+        )
+        replacement.close()
+        await replacement.wait_closed()
+    finally:
+        await remove_box(rt, box.id)

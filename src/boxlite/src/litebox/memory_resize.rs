@@ -324,6 +324,139 @@ pub(super) async fn restore(
     .map_err(|_| incomplete(completed_mib))?
 }
 
+/// Adopt the live hotplug baseline after restoring a full memory checkpoint.
+///
+/// Returns `Ok(Some(active_mib))` when online memory resize is active on the
+/// restored VM (where `active_mib` matches the VMM's requested total), or
+/// `Ok(None)` when online memory resize is disabled or unsupported by the
+/// restored guest kernel or VMM.
+pub(super) async fn adopt_restored(
+    manager: &BoxManager,
+    config: &BoxConfig,
+    layout: &BoxFilesystemLayout,
+    vm: &VmHandle,
+    guest: &GuestSession,
+) -> BoxliteResult<Option<u32>> {
+    let Some(resize) = MemoryResize::new(manager, config, vm, guest, true) else {
+        return Ok(None);
+    };
+    let shim = verified_shim(&layout.pid_file_path())?;
+    tokio::time::timeout(RESIZE_TIMEOUT, async {
+        if let Err(err) = guest.guest().await?.managed_memory_bytes(true).await {
+            return match err {
+                BoxliteError::Unsupported(reason) => {
+                    tracing::debug!(
+                        box_id = %config.id,
+                        reason,
+                        "online memory resize unavailable for restored guest kernel; skipping baseline adoption"
+                    );
+                    Ok(None)
+                }
+                err => Err(err),
+            };
+        }
+        let observed = match resize.observe().await {
+            Ok(observed) => observed,
+            Err(BoxliteError::Unsupported(reason)) => {
+                tracing::debug!(
+                    box_id = %config.id,
+                    reason,
+                    "online memory resize unavailable for restored VMM; skipping baseline adoption"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let added_mib = resize.added_mib(observed.requested_mib)?;
+        if observed.plugged_hotplug_mib != added_mib || observed.retained_empty_mib != 0 {
+            return Err(BoxliteError::Engine(format!(
+                "restored hotplug memory state is not converged (requested {} MiB, plugged {} MiB, retained empty {} MiB)",
+                observed.requested_mib,
+                observed.plugged_hotplug_mib,
+                observed.retained_empty_mib
+            )));
+        }
+        let added_bytes = u64::from(added_mib)
+            .checked_mul(MIB)
+            .ok_or_else(|| BoxliteError::Engine("invalid VMM hotplug memory size".into()))?;
+        let baseline_bytes = observed
+            .guest_managed_bytes
+            .checked_sub(added_bytes)
+            .ok_or_else(|| {
+                BoxliteError::Engine(format!(
+                    "restored guest managed memory ({} bytes) is smaller than plugged hotplug memory ({added_bytes} bytes)",
+                    observed.guest_managed_bytes
+                ))
+            })?;
+        let state = MemoryResizeState {
+            shim,
+            completed_mib: observed.requested_mib,
+            baseline_bytes,
+            pending_mib: None,
+        };
+        resize.save(state)?;
+        Ok(Some(observed.requested_mib))
+    })
+    .await
+    .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
+}
+
+/// Reject full checkpoint export when online memory resize is pending or unconverged.
+pub(super) async fn ensure_checkpoint_ready(
+    manager: &BoxManager,
+    config: &BoxConfig,
+    vm: &VmHandle,
+) -> BoxliteResult<()> {
+    if let Some(state) = manager.memory_resize(&config.id)?
+        && let Some(pending_mib) = state.pending_mib
+    {
+        return Err(BoxliteError::InvalidState(format!(
+            "cannot export full checkpoint while memory resize to {pending_mib} MiB is pending; retry that target or stop the Box"
+        )));
+    }
+    if config.engine_kind != VmmKind::Native {
+        return Ok(());
+    }
+    let boot_mib = config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
+    let hotplug_mib = default_hotplug_mib(boot_mib);
+    if hotplug_mib == 0 {
+        return Ok(());
+    }
+    let ceiling_mib = boot_mib + hotplug_mib;
+    let vmm = match vm.memory_status(RESIZE_TIMEOUT).await {
+        Ok(status) => status,
+        Err(VmmError::Unsupported(reason)) => {
+            tracing::debug!(
+                box_id = %config.id,
+                reason,
+                "online memory resize unavailable for VMM; allowing full checkpoint export"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(memory_control_error(error, "unexpected VMM memory status"));
+        }
+    };
+    let total_mib = boot_mib
+        .checked_add(vmm.requested_mib)
+        .filter(|&total| {
+            total <= ceiling_mib && vmm.requested_mib.is_multiple_of(MEMORY_RESIZE_INCREMENT_MIB)
+        })
+        .ok_or_else(|| {
+            BoxliteError::InvalidState(format!(
+                "cannot export full checkpoint with invalid VMM hotplug memory target ({} MiB above {boot_mib} MiB boot RAM, ceiling {ceiling_mib} MiB)",
+                vmm.requested_mib
+            ))
+        })?;
+    if vmm.plugged_mib != vmm.requested_mib || vmm.retained_empty_mib != 0 {
+        return Err(BoxliteError::InvalidState(format!(
+            "cannot export full checkpoint while hotplug memory is not converged (requested {total_mib} MiB, plugged {} MiB, retained empty {} MiB)",
+            vmm.plugged_mib, vmm.retained_empty_mib
+        )));
+    }
+    Ok(())
+}
+
 impl BoxImpl {
     pub(super) async fn resize_memory(
         &self,

@@ -5,6 +5,7 @@
 pub(crate) mod archive;
 mod attach;
 pub(crate) mod box_impl;
+pub(crate) mod checkpoint;
 mod clone_export;
 pub(crate) mod config;
 pub mod copy;
@@ -84,6 +85,24 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
+    /// Check host-only restore provenance against this exact native identity.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub fn matches_runner_restore(&self, key: &str) -> bool {
+        let Ok(local) = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+        else {
+            return false;
+        };
+        local
+            .runtime
+            .box_manager
+            .store()
+            .matches_restore(self.id(), key)
+            .unwrap_or(false)
+    }
+
     /// Create a LiteBox from backend implementations.
     pub(crate) fn new(
         box_backend: Arc<dyn BoxBackend>,
@@ -133,7 +152,13 @@ impl LiteBox {
     /// internal ceiling and complete when the VMM, guest, and container cgroup limit
     /// converge.
     ///
-    /// Retry the same target after a partial or uncertain result. The operation
+    /// CPU targets include fractions up to the original ceiling. A partial
+    /// resize can leave live CPUs out of sync with the saved allocation.
+    /// Each CPU resize uses the VMM's current grant count to order changes.
+    /// Restart to restore the saved allocation if a timed-out operation may still run.
+    /// Supply only one resource target per call.
+    ///
+    /// Retry the same disk target after a partial or uncertain result. The operation
     /// continues if the caller cancels its wait.
     pub async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
         options.validate()?;

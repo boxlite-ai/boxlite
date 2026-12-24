@@ -90,6 +90,8 @@ service Guest {
 
   // Host-only update of a running container's cgroup memory.max after online memory resize.
   rpc SetContainerMemoryLimit(SetContainerMemoryLimitRequest) returns (SetContainerMemoryLimitResponse);
+  // Apply the container quota and online CPU count in one guest request.
+  rpc CpuResources(CpuResourcesRequest) returns (CpuResourcesResponse);
 }
 
 // Persistent SSH desired state and live listener control.
@@ -355,6 +357,16 @@ message GetMetricsResponse {
   uint64 collected_at_monotonic_ns = 9;
   // Legacy guest CPU percentage. Host accounting is authoritative.
   optional float cpu_percent = 10;
+}
+
+message CpuResourcesRequest {
+  string container_id = 1;
+  uint64 quota_us = 2;
+  uint32 online_count = 3;
+}
+
+message CpuResourcesResponse {
+  repeated uint32 online = 2;
 }
 
 message SetOnlineCpusRequest {

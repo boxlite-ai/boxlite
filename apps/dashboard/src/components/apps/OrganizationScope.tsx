@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { LoadingStatus } from '@/components/LoadingStatus'
 import { AppHostingAccess } from './AppHostingAccess'
 import { RoutePath } from '@/enums/RoutePath'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -23,7 +24,7 @@ export function OrganizationScope({ children }: { children: ReactNode }) {
   const readApps = OrganizationRolePermissionsEnum.READ_APPS
   if (!organizationAllowsScope(readApps, selectedOrganization.appHostingPermissions))
     return <AppHostingAccess key={selectedOrganization.id} organizationId={selectedOrganization.id} />
-  if (organizationMembersStatus === 'loading') return <p className="p-6">Loading App permissions…</p>
+  if (organizationMembersStatus === 'loading') return <LoadingStatus title="Loading App permissions…" offerHelp />
   if (organizationMembersStatus === 'error')
     return (
       <p role="alert" className="p-6">

@@ -8,7 +8,7 @@
 # - Python: pytest with -m "not integration"
 # - Node.js: vitest unit project
 # - Go: SDK, networking bridge, runner, image service and Secret Server; API: Jest with Postgres and Redis
-# - Dashboard: vitest with jsdom, v8 coverage
+# - Dashboard: Vitest coverage, browser journeys, Lighthouse and production sign-in
 # - Plugins: Python package tests and real CLI check/dist commands
 # - Nix: the flake dev shell builds the CLI and boots a box (non-blocking)
 name: Test
@@ -57,6 +57,7 @@ on:
       - 'assets/logo/**'
       - '.github/assets/boxlite-banner-*.png'
       - 'apps/libs/api-client/**'
+      - 'apps/libs/analytics-api-client/**'
       - 'apps/runner/**'
       - 'apps/go.work'
       - 'apps/go.work.sum'
@@ -67,6 +68,9 @@ on:
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/test.yml'
+      - '.github/workflows/auth0-branding.yml'
+      - '.github/workflows/dashboard-production.yml'
+      - '.github/workflows/mdeploy-all.yml'
       - '.github/workflows/lint.yml'
       - '.pre-commit-config.yaml'
       - '.github/workflows/config.yml'
@@ -324,13 +328,22 @@ jobs:
               - '.github/workflows/test.yml'
             dashboard:
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
+              - '.github/workflows/dashboard-production.yml'
+              - 'make/test.mk'
               - 'apps/dashboard/**/!(*.md)'
+              - 'apps/infra/auth0/*.ts'
+              - 'apps/infra/auth0/tests/hosted-login*.ts'
+              - 'apps/infra/auth0/tests/interrupt-login.mjs'
+              - 'apps/infra/auth0/branding/{theme.json,forms.css,page.html,prompts/**/*.json}'
+              - 'apps/infra/bootstrap/account-link-form.ts'
+              - 'apps/infra/bootstrap/auth0/{account-link-form.json,account-link-form/*,email-verification-form.json}'
               - 'assets/logo/**/!(*.md)'
               - 'src/cli/web/favicon.svg'
               - 'src/cli/web/favicon.ico'
               - 'src/cli/web/logo.svg'
               - 'apps/shared/**/!(*.md)'
               - 'apps/libs/api-client/**/!(*.md)'
+              - 'apps/libs/analytics-api-client/**/!(*.md)'
               - 'apps/package.json'
               - 'apps/yarn.lock'
               - 'apps/nx.json'
@@ -358,6 +371,7 @@ jobs:
             infra:
               - 'apps/infra/**/!(*.md)'
               - 'apps/dashboard/public/auth0/**'
+              - 'apps/dashboard/{console-theme.json,src/index.css}'
               - '.github/**/!(*.md)'
               - 'sdks/python/pyproject.toml'
               - 'Makefile'
@@ -1345,6 +1359,27 @@ jobs:
           use_oidc: true
           disable_search: true
           fail_ci_if_error: true
+
+      - name: Install Chromium for the dashboard
+        run: yarn playwright-core install --with-deps --no-shell chromium
+      - name: Check the rendered dashboard and Lighthouse budgets
+        id: quality
+        working-directory: .
+        timeout-minutes: 15
+        run: make test:apps:dashboard:quality
+      - name: Save dashboard quality reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-quality
+          path: target/dashboard-quality/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Check sign-in from the production dashboard build
+        if: ${{ !cancelled() && (steps.quality.outcome == 'success' || steps.quality.outcome == 'failure') }}
+        working-directory: .
+        timeout-minutes: 10
+        run: make test:apps:dashboard:production
 
   plugins:
     name: Plugin package coverage

@@ -1,7 +1,7 @@
 /* Copyright BoxLite AI, 2026 · SPDX-License-Identifier: AGPL-3.0 */
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
-import { LogoText } from '@/assets/Logo'
+import { Logo, LogoText } from '@/assets/Logo'
 import { accountSwitchPath } from '@/lib/auth-session'
 
 export function SetupHeader({ showCaption = true, identity }: { showCaption?: boolean; identity?: ReactNode }) {
@@ -17,7 +17,6 @@ export function AccountEntryLayout({
   label,
   identity,
   size = 'default',
-  centered = false,
   showSetupCaption = false,
   title,
   description,
@@ -28,8 +27,7 @@ export function AccountEntryLayout({
 }: {
   label?: string
   identity?: ReactNode
-  size?: 'default' | 'compact'
-  centered?: boolean
+  size?: 'default' | 'compact' | 'recovery'
   showSetupCaption?: boolean
   title: string
   description?: string
@@ -38,20 +36,32 @@ export function AccountEntryLayout({
   footer?: ReactNode
   compactFooter?: boolean
 }) {
+  const recovery = size === 'recovery'
+  const width = size === 'compact' ? 'max-w-[408px]' : 'max-w-[560px]'
   return (
-    <div className={`min-h-svh bg-background font-sans text-foreground ${centered ? 'flex flex-col' : ''}`}>
-      <SetupHeader showCaption={showSetupCaption} identity={identity} />
+    <div
+      className={`min-h-svh bg-background font-sans text-foreground ${recovery ? 'grid place-items-center p-4' : ''}`}
+    >
+      {!recovery && <SetupHeader showCaption={showSetupCaption} identity={identity} />}
       <main
-        className={`mx-auto w-full px-6 ${centered ? 'my-auto py-12 sm:-translate-y-6' : 'pb-12 pt-12 sm:pt-20'} ${size === 'compact' ? 'max-w-[408px]' : 'max-w-[560px]'}`}
+        className={
+          recovery
+            ? 'w-full max-w-[400px] rounded-surface border border-border bg-card p-6 text-center sm:p-8'
+            : `mx-auto w-full px-6 py-12 sm:pt-20 ${width}`
+        }
       >
+        {recovery && <Logo decorative className="size-12" />}
         {label && <p className="mb-4 text-label text-muted-foreground">{label}</p>}
-        <h1 className="text-page font-semibold tracking-tight">{title}</h1>
+        <h1 className={recovery ? 'mt-4 text-section font-bold' : 'text-page font-semibold tracking-tight'}>{title}</h1>
         {description && (
-          <p role={descriptionRole} className="mt-3 text-body leading-6 text-muted-foreground">
+          <p
+            role={descriptionRole}
+            className={`text-body text-muted-foreground ${recovery ? 'mt-2' : 'mt-3 leading-6'}`}
+          >
             {description}
           </p>
         )}
-        <div className={size === 'compact' ? 'mt-6' : 'mt-8'}>{children}</div>
+        <div className={recovery ? undefined : size === 'compact' ? 'mt-6' : 'mt-8'}>{children}</div>
         {footer && <div className={`${compactFooter ? 'mt-6' : 'mt-10'} border-t border-border pt-5`}>{footer}</div>}
       </main>
     </div>

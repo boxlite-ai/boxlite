@@ -5,29 +5,23 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { type JsonObject, parseTarget, prepareTheme } from '../auth0/universal-login.js'
+import { ACCOUNT_LINK_LOGO, type JsonObject, parseTarget } from '../auth0/universal-login.js'
 
 const bootstrapRoot = dirname(fileURLToPath(import.meta.url))
 const auth0Root = join(bootstrapRoot, '..', 'auth0')
 
 /**
- * The Form shares the login font but displays a compact logo at 36 px.
- * Both assets come from the dashboard for the tenant's stage.
- * Unknown tenants keep Auth0's defaults.
+ * The login policy compares embedded field code byte for byte. Keep its
+ * fallback font stable so changing Form style.css never requires graph replacement.
  */
 function loginPageAssets(tenant: string) {
   const targets = JSON.parse(readFileSync(join(auth0Root, 'targets.json'), 'utf8')) as JsonObject
   const stage = Object.keys(targets).find((name) => (targets[name] as JsonObject)?.auth0TenantDomain === tenant)
   if (!stage) return { fontUrl: null, logoUrl: null }
   const target = parseTarget(targets, stage)
-  const theme = prepareTheme(
-    JSON.parse(readFileSync(join(auth0Root, 'branding', 'theme.json'), 'utf8')) as JsonObject,
-    target,
-  )
-  const fontUrl = (theme.fonts as JsonObject).font_url
   return {
-    fontUrl: typeof fontUrl === 'string' ? fontUrl : null,
-    logoUrl: new URL('/auth0/boxlite-link-9100f302.png', target.stackOrigin).href,
+    fontUrl: new URL('/auth0/ibm-plex-mono-400-ba204497.woff2', target.stackOrigin).href,
+    logoUrl: new URL(ACCOUNT_LINK_LOGO, target.stackOrigin).href,
   }
 }
 

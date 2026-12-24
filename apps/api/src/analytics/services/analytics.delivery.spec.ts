@@ -18,6 +18,8 @@ import { ResourceType } from '../../box/enums/resource-type.enum'
 import { recordBoxJobOutcome } from '../../box/utils/box-business-event.util'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { grantedAnalyticsConsent } from '../../../test/granted-analytics-consent'
+import { readPostHogRequest } from '../../../test/posthog-request'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 
 // Apply the production instrumentation hook inside Jest's module registry.
@@ -33,16 +35,19 @@ it('delivers historical job identity and occurrence time through real PostHog HT
     uuid: string
     distinct_id: string
     timestamp: string
+    options: { process_person_profile: boolean }
     properties: Record<string, unknown>
   }
   const received: Captured[] = []
-  const server = createServer((request, response) => {
-    const chunks: Buffer[] = []
-    request.on('data', (chunk) => chunks.push(chunk))
-    request.on('end', () => {
-      received.push(...JSON.parse(Buffer.concat(chunks).toString()).batch)
-      response.writeHead(200, { 'content-type': 'application/json' }).end('{"status":1}')
+  const requests: { path?: string; authorization?: string; sdk?: string | string[] }[] = []
+  const server = createServer(async (request, response) => {
+    requests.push({
+      path: request.url,
+      authorization: request.headers.authorization,
+      sdk: request.headers['posthog-sdk-info'],
     })
+    received.push(...(await readPostHogRequest(request)).batch)
+    response.writeHead(200, { 'content-type': 'application/json' }).end('{"results":{}}')
   })
   const exporter = new InMemoryLogRecordExporter()
   const provider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor(exporter)] })
@@ -73,6 +78,7 @@ it('delivers historical job identity and occurrence time through real PostHog HT
     analytics = new AnalyticsService(
       { get: (key: string) => config[key] } as TypedConfigService,
       grantedAnalyticsConsent,
+      noAccountFacts,
     )
     const job = new Job({
       id: 'job-1',
@@ -89,6 +95,14 @@ it('delivers historical job identity and occurrence time through real PostHog HT
     await analytics.onApplicationShutdown()
     analytics = undefined
 
+    expect(requests).toHaveLength(4)
+    for (const request of requests) {
+      expect(request).toEqual({
+        path: '/i/v1/analytics/events',
+        authorization: 'Bearer phc_test',
+        sdk: expect.stringMatching(/^posthog-node\/6\./),
+      })
+    }
     const exported = exporter.getFinishedLogRecords().filter((record) => record.body === 'box.start success')
     const features = received.filter((event) => event.event === 'cloud.feature.use')
     const featureLogs = exporter.getFinishedLogRecords().filter((record) => record.body === 'cloud.feature.use success')
@@ -114,6 +128,7 @@ it('delivers historical job identity and occurrence time through real PostHog HT
     for (const [index, event] of captured.entries()) {
       expect(event.uuid).toBe(exported[index].attributes['event.id'])
       expect(event.distinct_id).toBe('anonymous:box-1')
+      expect(event.options.process_person_profile).toBe(false)
       expect(event.timestamp).toBe(job.completedAt!.toISOString())
       expect(event.properties).toMatchObject({
         'event.id': exported[index].attributes['event.id'],
@@ -121,7 +136,6 @@ it('delivers historical job identity and occurrence time through real PostHog HT
         'job.id': job.id,
         'job.duration_ms': '3000',
         $groups: { organization: box.organizationId },
-        $process_person_profile: false,
       })
       expect(exported[index].attributes['event.timestamp']).toBe(event.timestamp)
       expect(exported[index].hrTime[0]).toBeGreaterThan(job.completedAt!.getTime() / 1000)

@@ -50,14 +50,11 @@ import {
 import { encodeUpgradePayload, renderPolicyScripts } from '../stack/runner-upgrade.ts'
 import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import { RUNNER_PORT, runnerNamePrefix, runnerPolicyBatches } from '../stack/runners.ts'
-import { resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { releaseArtifactFor, resolveRunnerBinary, type ResolvedRunnerBinary } from '../stack/runner-binary.ts'
+import { releaseRunner } from '../stack/runner-registry.ts'
+import { gcpHosts, matchesRunnerFilter, runnerLabelsKey, RunnerUpdateError, verifyAssignmentInventory } from './gcp-runner-inventory.ts'
 
-export class RunnerUpdateError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'RunnerUpdateError'
-  }
-}
+export { RunnerUpdateError }
 
 const USAGE = [
   'usage: npm run runner:update -- --stage <stage> [--version <X.Y.Z>] [--host <name>[,<name>…]]',
@@ -149,73 +146,6 @@ const awsHosts = (region: string, run: RunCommand, prefix: string): Host[] => {
     .sort(compareHostsIn(prefix))
 }
 
-const gcpHosts = ({
-  project,
-  region,
-  run,
-  prefix,
-  stage,
-}: {
-  project: string
-  region: string
-  run: RunCommand
-  prefix: string
-  stage: string
-}): Host[] => {
-  const listed = run('gcloud', [
-    'compute',
-    'instances',
-    'list',
-    `--project=${project}`,
-    `--filter=name~^${prefix} AND zone~/${region}-[a-z]$`,
-    '--format=json(name,labels,zone,status)',
-  ])
-  if (!listed.ok) throw new RunnerUpdateError(`could not list the fleet: ${listed.stderr || '(no stderr)'}`)
-  return (JSON.parse(listed.stdout) as { name: string; zone: string; status: string; labels?: Record<string, string> }[])
-    .map(({ name, labels, status, zone: location }) => {
-      if (labels?.['boxlite-stage'] !== stage) {
-        throw new RunnerUpdateError(`${name} has no matching stage label; reconcile the fleet through mdeploy`)
-      }
-      if (status !== 'RUNNING') throw new RunnerUpdateError(`${name} must be running before rolling the fleet`)
-      const zone = location?.split('/').at(-1)
-      if (!zone || zone.slice(0, -2) !== region || !/^[a-z]+-[a-z]+[0-9]+-[a-z]$/.test(zone)) {
-        throw new RunnerUpdateError(`Invalid runner location for ${name}`)
-      }
-      return { zone, target: name, label: name, policyLabel: labels['boxlite-runner'] }
-    })
-    .sort(compareHostsIn(prefix))
-}
-
-/** Zone inventory is independent of the VMs: a policy can survive its last host. */
-function verifyAssignmentInventory(
-  batches: readonly { name: string; zone: string }[],
-  project: string,
-  region: string,
-  run: RunCommand,
-): void {
-  const inventory = run('gcloud', ['compute', 'regions', 'describe', region, `--project=${project}`, '--format=json(zones)'])
-  if (!inventory.ok) throw new RunnerUpdateError(`Could not discover zones in ${region}`)
-  const { zones } = JSON.parse(inventory.stdout) as { zones: string[] }
-  const canary = batches[0]!.name
-  const expected = new Set(batches.map(batch => `${batch.zone}/${batch.name}`))
-  for (const location of zones) {
-    const zone = location.split('/').at(-1)!
-    const listed = run('gcloud', [
-      'compute', 'os-config', 'os-policy-assignments', 'list',
-      `--project=${project}`, `--location=${zone}`, '--format=json(name)',
-    ])
-    if (!listed.ok) throw new RunnerUpdateError(`Could not read runner assignments in ${zone}`)
-    for (const policy of JSON.parse(listed.stdout) as { name: string }[]) {
-      const name = policy.name.split('/').at(-1)
-      if (name !== canary && name !== canary + '-fleet') continue
-      if (!expected.delete(`${zone}/${name}`)) {
-        throw new RunnerUpdateError(`Assignment ${zone}/${name} has no matching runner; reconcile through mdeploy`)
-      }
-    }
-  }
-  if (expected.size) throw new RunnerUpdateError(`Missing runner assignments: ${[...expected].join(', ')}; run mdeploy`)
-}
-
 /** The subset an operator named, or all of them. Naming one that is not there is a mistake, not a filter. */
 const selected = (hosts: Host[], named: string[]): Host[] => {
   if (named.length === 0) return hosts
@@ -226,6 +156,29 @@ const selected = (hosts: Host[], named: string[]): Host[] => {
     )
   }
   return hosts.filter((host) => named.includes(host.label) || named.includes(host.target))
+}
+
+// Every batch and the boot script must retain the same pins after a manual rollback.
+async function pinRollback(binary: ResolvedRunnerBinary): Promise<ResolvedRunnerBinary> {
+  if (binary.release?.pins) return binary
+  const tag = 'v' + binary.version
+  const read = async (url: string) => {
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) })
+    if (response.status !== 200) throw new Error(`HTTP ${response.status} reading ${url}`)
+    return response.json()
+  }
+  try {
+    const candidate = await read(`https://github.com/boxlite-ai/boxlite/releases/download/${tag}/release-candidate.json`)
+    const release = releaseRunner(binary.version, JSON.stringify(candidate))
+    if (candidate.tag !== tag || candidate.sha !== release.pins?.sha) {
+      throw new Error('Runner and release identities differ')
+    }
+    const commit = await read(`https://api.github.com/repos/boxlite-ai/boxlite/commits/refs%2Ftags%2F${tag}`)
+    if (commit.sha !== candidate.sha) throw new Error('Release tag does not match the published commit')
+    return { ...binary, ...releaseArtifactFor(release) }
+  } catch (error) {
+    throw new RunnerUpdateError(`Cannot verify Runner rollback ${tag}: ${error instanceof Error ? error.message : error}`)
+  }
 }
 
 export type UpdateInput = {
@@ -266,6 +219,8 @@ export const updateRunners = async ({
   // `resolveScope` refuses a missing --stage itself, and names the stages this
   // repository declares while doing it.
   const scope = resolveScope({ options: options as Options, config, environment })
+  const { stage } = scope
+  if (!stage) throw new RunnerUpdateError('A stage is required to update runners')
 
   // Same gate a deploy applies, for the same reason: this restarts every runner
   // in the fleet, and boxes on a host take the restart.
@@ -277,7 +232,7 @@ export const updateRunners = async ({
   // question: a repository with stages in both clouds declares both, and
   // without the stage an expired session in the cloud this fleet does not live
   // in would refuse the roll.
-  const signedIn = await checkLogin({ argv: ['login', '--stage', scope.stage as string], environment, cwd, log })
+  const signedIn = await checkLogin({ argv: ['login', '--stage', stage], environment, cwd, log })
   if (signedIn !== 0) throw new RunnerUpdateError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
 
   const version = (options.version as string | undefined)?.trim()
@@ -296,7 +251,7 @@ export const updateRunners = async ({
    * inherited: a build is addressed by a commit and staged per stage, and
    * installing one is what deploying that commit does.
    */
-  const binary = resolveRunnerBinary({
+  const requested = resolveRunnerBinary({
     environment: {
       ...environment,
       ...(version ? { VERSION: version } : {}),
@@ -310,7 +265,7 @@ export const updateRunners = async ({
   const { env: credentials } = await home.identity.childEnvironment()
   const run = injectedRun ?? spawnWith({ ...environment, ...credentials })
 
-  const prefix = runnerNamePrefix({ app: config.app, stage: scope.stage as string })
+  const prefix = runnerNamePrefix({ app: config.app, stage })
   const hosts = selected(
     home.identity.home === 'aws'
       ? awsHosts(scope.region as string, run, prefix)
@@ -319,12 +274,13 @@ export const updateRunners = async ({
           region: scope.region as string,
           run,
           prefix,
-          stage: scope.stage as string,
-        }),
+          stage,
+        }).sort(compareHostsIn(prefix)),
     named,
   )
   if (hosts.length === 0) throw new RunnerUpdateError(`no running runner in ${config.app}/${scope.stage}`)
 
+  const binary = home.identity.home === 'gcp' && allowDowngrade ? await pinRollback(requested) : requested
   const payload = encodeUpgradePayload({
     identity: binary.identity,
     binary,
@@ -345,13 +301,17 @@ export const updateRunners = async ({
           'the assignment pointing at a single machine after the roll',
       )
     }
-    if (hosts[0]!.target !== prefix)
+    if (hosts[0]?.target !== prefix)
       throw new RunnerUpdateError(`the canary ${prefix} must be running before rolling the fleet`)
-    const labels = hosts.map((host) => host.policyLabel)
-    if (labels.some((label) => !label) || new Set(labels).size !== labels.length) {
-      throw new RunnerUpdateError('GCP runner labels must be present and unique; reconcile the fleet through mdeploy')
-    }
-    const batches = runnerPolicyBatches({ app: config.app, stage: scope.stage as string }, hosts, host => host.zone!)
+    const labels = new Set<string>()
+    const members = hosts.map(({ target, zone, policyLabel }) => {
+      if (!zone || !policyLabel || labels.has(policyLabel)) {
+        throw new RunnerUpdateError('GCP runners need a zone and unique labels; reconcile the fleet through mdeploy')
+      }
+      labels.add(policyLabel)
+      return { target, zone, labels: runnerLabelsKey(stage, policyLabel) }
+    })
+    const batches = runnerPolicyBatches({ app: config.app, stage }, members, host => host.zone)
     verifyAssignmentInventory(batches, scope.project as string, scope.region as string, run)
     // Preflight every batch before the first write, including migration from
     // the original assignment that selected the entire fleet.
@@ -368,19 +328,9 @@ export const updateRunners = async ({
       ])
       if (!result.ok) throw new RunnerUpdateError(`could not read ${batch.name}; run mdeploy before runner:update`)
       const policy = JSON.parse(result.stdout)
-      const expected = batch.hosts.map((host) => host.policyLabel).sort()
-      const actual = policy.instanceFilter?.inclusionLabels
-        ?.map((entry: any) => entry.labels?.['boxlite-runner'])
-        .sort()
+      const expected = batch.hosts.map(host => host.labels)
       if (
-        JSON.stringify(actual) !== JSON.stringify(expected) ||
-        policy.instanceFilter?.all ||
-        policy.instanceFilter?.inclusionLabels?.some(
-          (entry: any) =>
-            Object.keys(entry.labels ?? {}).length !== 2 || entry.labels?.['boxlite-stage'] !== scope.stage,
-        ) ||
-        policy.instanceFilter?.exclusionLabels?.length ||
-        policy.instanceFilter?.inventories?.length ||
+        !matchesRunnerFilter(policy.instanceFilter, expected) ||
         policy.rollout?.minWaitDuration !== batch.rollout.minWaitDuration ||
         policy.rollout?.disruptionBudget?.fixed !== batch.rollout.disruptionBudget.fixed ||
         policy.rollout?.disruptionBudget?.percent !== batch.rollout.disruptionBudget.percent

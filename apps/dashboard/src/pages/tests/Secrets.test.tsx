@@ -142,7 +142,7 @@ describe('organization secrets', () => {
       return reply(200, { secrets: saved ? [original] : [] })
     }
     render()
-    await screen.findByText('No secrets on this page')
+    await screen.findByText('No secrets yet.')
     fillSecret()
     expect(screen.getByLabelText('Secret value').getAttribute('type')).toBe('password')
     input('Template', 'missing')
@@ -347,7 +347,7 @@ describe('organization secrets', () => {
     session.org = 'b'
     render()
     expect(screen.queryByRole('dialog')).toBeNull()
-    await screen.findByText('No secrets on this page')
+    await screen.findByText('No secrets yet.')
     await act(async () => late.finish(reply(200, { secrets: [original] })))
     expect(screen.queryByText('registry')).toBeNull()
     expect(requests.at(-1)?.params.pageToken).toBeUndefined()
@@ -374,7 +374,7 @@ describe('organization secrets', () => {
       expect(screen.getByText('registry')).toBeTruthy()
       expect(requests).toHaveLength(2)
     } else {
-      await screen.findByText('No secrets on this page')
+      await screen.findByText('No secrets yet.')
       expect(requests).toHaveLength(3)
       expect(screen.queryByText('registry')).toBeNull()
       expect(screen.getByText(status === 204 ? 'Secret deleted.' : /no longer available/)).toBeTruthy()
@@ -418,7 +418,7 @@ describe('organization secrets', () => {
       return reply(200, { secrets: saved ? [original] : [] })
     }
     render()
-    if (state === 'loaded') await screen.findByText('No secrets on this page')
+    if (state === 'loaded') await screen.findByText('No secrets yet.')
     await waitFor(() => expect(requests.map((r) => r.method)).toEqual(['get']))
     fillSecret()
     submit()
@@ -453,7 +453,7 @@ describe('organization secrets', () => {
       removal.finish(reply(204))
     })
     if (state === 'in flight') await act(async () => staleList.finish(reply(200, { secrets: [original] })))
-    await screen.findByText('No secrets on this page')
+    await screen.findByText('No secrets yet.')
     expect(screen.queryByRole('button', { name: 'Delete registry' })).toBeNull()
     expect(requests.map((r) => r.method)).toEqual(['get', 'delete', 'get', 'get'])
   })

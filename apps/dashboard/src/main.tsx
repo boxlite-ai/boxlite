@@ -6,7 +6,7 @@
 
 import { NuqsAdapter } from 'nuqs/adapters/react-router/v6'
 import React, { Suspense } from 'react'
-import ReactDOM from 'react-dom/client'
+import type { Root } from 'react-dom/client'
 import { ErrorBoundary } from 'react-error-boundary'
 import { BrowserRouter } from 'react-router-dom'
 import App from './App'
@@ -14,7 +14,6 @@ import { ErrorBoundaryFallback } from './components/ErrorBoundaryFallback'
 import LoadingFallback from './components/LoadingFallback'
 import { PostHogProviderWrapper } from './components/PostHogProviderWrapper'
 import { ThemeProvider } from './contexts/ThemeContext'
-import './index.css'
 import { ConfigProvider } from './providers/ConfigProvider'
 import { QueryProvider } from './providers/QueryProvider'
 import { captureSignupEntry } from './lib/signup-attribution'
@@ -23,7 +22,6 @@ import { captureWebsiteVisitor } from './lib/website-visitor'
 // The visitor hand-off goes first: it removes `bl_ph` and leaves `#bl_referrer` for attribution.
 captureWebsiteVisitor()
 captureSignupEntry()
-const root = ReactDOM.createRoot(document.getElementById('root') as HTMLElement)
 
 async function enableMocking() {
   if (import.meta.env.VITE_ENABLE_MOCKING !== 'true') {
@@ -34,7 +32,8 @@ async function enableMocking() {
   return worker.start({ quiet: true })
 }
 
-enableMocking().then(() =>
+export async function mountConsole(root: Root) {
+  await enableMocking()
   root.render(
     <React.StrictMode>
       <ErrorBoundary FallbackComponent={ErrorBoundaryFallback}>
@@ -55,5 +54,5 @@ enableMocking().then(() =>
         </QueryProvider>
       </ErrorBoundary>
     </React.StrictMode>,
-  ),
-)
+  )
+}

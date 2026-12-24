@@ -75,7 +75,7 @@ fn requires_one_matching_registration_and_valid_input() {
         matches!(create(absent), Err(VmmError::Unsupported(id)) if id == missing.as_checkpoint_engine_id())
     );
     let mut input = spec();
-    input.checkpoint_restore = Some("checkpoint".into());
+    input.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("checkpoint"));
     assert!(matches!(create(input), Err(VmmError::Unsupported(_))));
 }
 
@@ -274,6 +274,7 @@ fn signal_stop_only_dispatches_to_a_registered_control() {
         &state,
         control,
         &dir.path().join("vm.sock"),
+        dir.path(),
         VmmKind::Libkrun,
     )
     .unwrap();

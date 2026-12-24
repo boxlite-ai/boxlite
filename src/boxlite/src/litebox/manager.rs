@@ -51,23 +51,14 @@ impl BoxManager {
 
     /// Add a new box to the database.
     pub fn add_box(&self, config: &BoxConfig, state: &BoxState) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, None)
+        self.add_box_with_origin(config, state, None)
     }
 
-    pub(crate) fn add_clone_box(
+    pub(crate) fn add_box_with_origin(
         &self,
         config: &BoxConfig,
         state: &BoxState,
-        base_disk_id: &crate::BaseDiskID,
-    ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, Some(base_disk_id))
-    }
-
-    fn add_box_impl(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
-        base_disk_id: Option<&crate::BaseDiskID>,
+        origin: Option<crate::db::BoxOrigin<'_>>,
     ) -> BoxliteResult<()> {
         // Check name uniqueness if name is set
         if let Some(name) = &config.name
@@ -87,8 +78,8 @@ impl BoxManager {
             )));
         }
 
-        if let Some(base_disk_id) = base_disk_id {
-            self.store.save_clone(config, state, base_disk_id)?;
+        if origin.is_some() {
+            self.store.save_with_origin(config, state, origin)?;
         } else {
             self.store.save(config, state)?;
         }
@@ -184,6 +175,16 @@ impl BoxManager {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn save_cpu_resize(
+        &self,
+        id: &BoxID,
+        pid: u32,
+        allocation: crate::runtime::cpu_count::CpuCount,
+    ) -> BoxliteResult<()> {
+        self.store.update_cpu_resize(id.as_str(), pid, allocation)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn save_memory_resize(
         &self,
         id: &BoxID,
@@ -225,6 +226,23 @@ impl BoxManager {
         self.store
             .load_state(id.as_str())?
             .ok_or_else(|| BoxliteError::NotFound(id.to_string()))
+    }
+
+    /// Atomically consume a pending memory checkpoint restore latch and bind
+    /// it to `shim_pid`.
+    pub fn consume_memory_restore(&self, id: &BoxID, shim_pid: u32) -> BoxliteResult<BoxState> {
+        self.store.consume_memory_restore(id.as_str(), shim_pid)
+    }
+
+    /// Mark a box's container rootfs disk as initialized without modifying
+    /// lifecycle columns (`status`, `pid`).
+    pub fn mark_rootfs_initialized(
+        &self,
+        id: &BoxID,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        self.store
+            .mark_rootfs_initialized(id.as_str(), resolved_image)
     }
 
     // ========================================================================

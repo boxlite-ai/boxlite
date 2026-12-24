@@ -233,7 +233,86 @@ mod tests {
             "1.0 MiB / 1.0 GiB"
         );
         assert_eq!(format_usage_pair(Some(0), Some(1024)), "0 B / 1.0 KiB");
+        assert_eq!(format_usage_pair(Some(512), None), "512 B");
         assert_eq!(format_usage_pair(None, Some(1024)), "N/A");
         assert_eq!(format_usage_pair(None, None), "N/A");
+    }
+
+    #[test]
+    fn test_format_metrics_populated_and_missing() {
+        let populated = format_metrics(BoxMetrics {
+            commands_executed_total: 12,
+            exec_errors_total: 2,
+            bytes_sent_total: 0,
+            bytes_received_total: 0,
+            total_create_duration_ms: Some(120),
+            guest_boot_duration_ms: Some(45),
+            cpu_percent: Some(33.3),
+            memory_bytes: Some(2 * 1024 * 1024),
+            memory_total_bytes: Some(1024 * 1024 * 1024),
+            disk_used_bytes: Some(1024),
+            disk_total_bytes: Some(2 * 1024 * 1024),
+            network_bytes_sent: Some(2048),
+            network_bytes_received: Some(4096),
+            network_tcp_connections: Some(7),
+            network_tcp_errors: Some(1),
+            stage_filesystem_setup_ms: None,
+            stage_image_prepare_ms: None,
+            stage_guest_rootfs_ms: None,
+            stage_box_config_ms: None,
+            stage_box_spawn_ms: None,
+            stage_container_init_ms: None,
+        });
+        let rows: Vec<(&str, &str)> = populated
+            .iter()
+            .map(|p| (p.metric.as_str(), p.value.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("CPU", "33.3%"),
+                ("Memory", "2.0 MiB / 1.0 GiB"),
+                ("Disk", "1.0 KiB / 2.0 MiB"),
+                ("Commands", "12"),
+                ("Errors", "2"),
+                ("Boot Time", "45 ms"),
+                ("Net RX", "2.0 KiB"),
+                ("Net TX", "4.0 KiB"),
+                ("TCP Connections", "7"),
+                ("TCP Errors", "1"),
+            ]
+        );
+
+        let missing = format_metrics(BoxMetrics {
+            commands_executed_total: 0,
+            exec_errors_total: 0,
+            bytes_sent_total: 0,
+            bytes_received_total: 0,
+            total_create_duration_ms: None,
+            guest_boot_duration_ms: None,
+            cpu_percent: None,
+            memory_bytes: None,
+            memory_total_bytes: None,
+            disk_used_bytes: None,
+            disk_total_bytes: None,
+            network_bytes_sent: None,
+            network_bytes_received: None,
+            network_tcp_connections: None,
+            network_tcp_errors: None,
+            stage_filesystem_setup_ms: None,
+            stage_image_prepare_ms: None,
+            stage_guest_rootfs_ms: None,
+            stage_box_config_ms: None,
+            stage_box_spawn_ms: None,
+            stage_container_init_ms: None,
+        });
+        assert_eq!(missing[0].value, "N/A");
+        assert_eq!(missing[1].value, "N/A");
+        assert_eq!(missing[2].value, "N/A");
+        assert_eq!(missing[5].value, "N/A");
+        assert_eq!(missing[6].value, "N/A");
+        assert_eq!(missing[7].value, "N/A");
+        assert_eq!(missing[8].value, "N/A");
+        assert_eq!(missing[9].value, "N/A");
     }
 }

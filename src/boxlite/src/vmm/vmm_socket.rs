@@ -46,6 +46,7 @@ use {
     std::{
         cell::{Cell, RefCell},
         convert::Infallible,
+        os::fd::AsRawFd,
         os::unix::net::{UnixListener, UnixStream},
     },
     tokio::{
@@ -63,6 +64,7 @@ mod transport;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MEMORY_PATH: &str = "/v1/memory";
+const CPU_PATH: &str = "/v1/vcpus";
 const RESIZE_PATH: &str = "/v1/resize-disk";
 const CHECKPOINT_PATH: &str = "/v1/vm-control";
 const MAX_CHECKPOINT_BODY: usize = 64 * 1024;
@@ -104,6 +106,12 @@ const ACCEPT_RETRY_INITIAL: Duration = Duration::from_millis(5);
     all(feature = "native", target_os = "linux", target_arch = "x86_64")
 ))]
 const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(50);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CpuRequest {
+    target: Option<u32>,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -225,6 +233,9 @@ impl From<VmReply> for VmReplyWire {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum ControlOp {
+    Vcpus {
+        target: Option<u32>,
+    },
     /// Grows the disk with the configured `block_id` to `bytes`.
     ResizeDisk {
         block_id: String,
@@ -259,7 +270,11 @@ pub(crate) enum ControlOp {
 impl ControlOp {
     pub(super) fn supported_by(&self, caps: &super::EngineCapabilities) -> bool {
         match self {
+            Self::Vm {
+                command: VmCommand::Save,
+            } => caps.checkpoint_export,
             Self::Vm { .. } => true,
+            Self::Vcpus { .. } => caps.dynamic_vcpus,
             Self::ResizeDisk { .. } => caps.disk_resize,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Self::Memory { .. } => caps.dynamic_memory,
@@ -283,6 +298,8 @@ pub(crate) enum ControlReply {
     DiskSize(u64),
     MemoryTargetPublished,
     Memory(MemoryObservation),
+    Vcpus(super::VcpuStatus),
+    VcpusUpdated,
     Vm(VmReply),
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     MountRegistered(ControlMount),
@@ -302,6 +319,12 @@ pub(crate) enum ControlError {
     Unsupported(String),
     #[error("invalid request: {0}")]
     InvalidInput(String),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+    #[error("timed out: {0}")]
+    TimedOut(String),
+    #[error("{0}")]
+    PauseCancelled(String),
     #[error("{0}")]
     Failed(String),
     #[error("{0}")]
@@ -321,9 +344,16 @@ pub(super) mod dispatch;
 #[cfg(test)]
 pub(crate) fn serve(
     path: &Path,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+    mut handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
-    serve_until(path, std::future::pending::<()>(), handle)
+    serve_until(path, std::future::pending::<()>(), move |op, file, _| {
+        handle(op, file)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn peer_closed(stream: &UnixStream) -> bool {
+    transport::peer_closed_fd(stream.as_raw_fd())
 }
 
 #[cfg(any(
@@ -334,7 +364,7 @@ pub(crate) fn serve(
 fn serve_until(
     path: &Path,
     mut closed: impl Future + Unpin + Send + 'static,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+    handle: impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
         std::fs::remove_file(path)?;
@@ -383,7 +413,7 @@ fn serve_connections(
     runtime: &Runtime,
     incoming: impl Iterator<Item = io::Result<UnixStream>>,
     owner: libc::uid_t,
-    mut handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    mut handle: impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse,
     mut sleep: impl FnMut(Duration),
 ) {
     use io::ErrorKind::{ConnectionAborted, Interrupted};
@@ -431,15 +461,18 @@ fn answer_with_shutdown(
     runtime: &Runtime,
     stream: UnixStream,
     owner: libc::uid_t,
-    handle: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    handle: &mut impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse,
     shutdown: impl FnOnce(),
 ) -> io::Result<()> {
     let same_user = transport::same_user(&stream, owner);
     transport::prepare_stream(&stream)?;
     let terminate = Cell::new(false);
     let result = runtime.block_on(async {
+        let fd = stream.as_raw_fd();
         let stream = tokio::net::UnixStream::from_std(stream)?;
         let (stream, received) = transport::AncillaryIo::new(stream, None);
+        // `connection` owns `stream` for the entire synchronous dispatch call.
+        let is_peer_closed = || transport::peer_closed_fd(fd);
 
         // One request per connection. The listener owns the mutable handler
         // and lends it to Hyper only for synchronous dispatch.
@@ -459,7 +492,17 @@ fn answer_with_shutdown(
                         let file = received.take();
                         check_request(&op, file.is_some(), same_user.as_ref().copied())?;
                         let checkpoint = matches!(op, ControlOp::Vm { .. });
-                        let response = handle.borrow_mut()(op, file);
+                        if checkpoint && is_peer_closed() {
+                            tracing::debug!(
+                                ?op,
+                                "dropping stale VM control request for disconnected peer"
+                            );
+                            checkpoint_finished.notify_one();
+                            return Err(ControlError::TimedOut(
+                                "control client disconnected".into(),
+                            ));
+                        }
+                        let response = handle.borrow_mut()(op, file, &is_peer_closed);
                         if checkpoint {
                             checkpoint_finished.notify_one();
                         }
@@ -535,10 +578,10 @@ fn check_request(
             let _ = same_user;
             Ok(())
         }
-        ControlOp::Vm { .. } => {
+        ControlOp::Vm { .. } | ControlOp::Vcpus { .. } => {
             if has_fd {
                 return Err(ControlError::InvalidInput(
-                    "unexpected file descriptor in checkpoint request".into(),
+                    "unexpected file descriptor in VM control request".into(),
                 ));
             }
             let same_user = same_user.map_err(|error| {
@@ -580,6 +623,16 @@ async fn handle_http(
 ) -> Response<Full<Bytes>> {
     type ParseControlOp = fn(&[u8]) -> Result<ControlOp, ControlError>;
     let (parse, max_body): (ParseControlOp, _) = match request.uri().path() {
+        CPU_PATH => (
+            |body| {
+                serde_json::from_slice::<CpuRequest>(body)
+                    .map(|request| ControlOp::Vcpus {
+                        target: request.target,
+                    })
+                    .map_err(|err| ControlError::InvalidInput(err.to_string()))
+            },
+            MAX_BODY,
+        ),
         RESIZE_PATH => (parse_resize, MAX_BODY),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         MEMORY_PATH => (parse_memory, MAX_BODY),
@@ -655,7 +708,10 @@ fn parse_mount(body: &[u8]) -> Result<ControlOp, ControlError> {
         .map_err(|error| ControlError::InvalidInput(error.to_string()))?;
     if matches!(
         op,
-        ControlOp::ResizeDisk { .. } | ControlOp::Memory { .. } | ControlOp::Vm { .. }
+        ControlOp::ResizeDisk { .. }
+            | ControlOp::Memory { .. }
+            | ControlOp::Vm { .. }
+            | ControlOp::Vcpus { .. }
     ) {
         return Err(ControlError::InvalidInput(
             "expected a mount operation".into(),
@@ -723,6 +779,10 @@ fn reply_status(reply: &ControlResponse) -> StatusCode {
         Ok(_) => StatusCode::OK,
         Err(ControlError::InvalidInput(_)) => StatusCode::BAD_REQUEST,
         Err(ControlError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
+        Err(ControlError::InvalidState(_)) => StatusCode::CONFLICT,
+        Err(ControlError::TimedOut(_)) | Err(ControlError::PauseCancelled(_)) => {
+            StatusCode::GATEWAY_TIMEOUT
+        }
         Err(ControlError::Failed(_)) | Err(ControlError::ShimShutdown(_)) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
@@ -836,6 +896,11 @@ fn exchange_checked(
 ) -> io::Result<ControlResponse> {
     let deadline = std::time::Instant::now() + timeout;
     let (route, body, max_body) = match op {
+        ControlOp::Vcpus { target } => (
+            CPU_PATH,
+            serde_json::to_vec(&CpuRequest { target })?,
+            MAX_BODY,
+        ),
         ControlOp::ResizeDisk { block_id, bytes } => (
             RESIZE_PATH,
             serde_json::to_vec(&ResizeDiskRequest { block_id, bytes })?,
@@ -919,6 +984,9 @@ pub(crate) fn request(
     response.map_err(|error| match error {
         ControlError::Unsupported(message) => BoxliteError::Unsupported(message),
         ControlError::InvalidInput(message) => BoxliteError::InvalidArgument(message),
+        ControlError::InvalidState(message) => BoxliteError::InvalidState(message),
+        ControlError::TimedOut(message) => BoxliteError::Engine(format!("timed out: {message}")),
+        ControlError::PauseCancelled(message) => BoxliteError::Engine(message),
         ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
             BoxliteError::Engine(message)
         }

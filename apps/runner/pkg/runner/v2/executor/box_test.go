@@ -27,6 +27,109 @@ type startErrorBackend struct {
 	metadata map[string]string
 }
 
+type migrationCheckBackend struct {
+	*fakeBackend
+	sourceErr   error
+	pinnable    bool
+	agentsReady bool
+}
+
+func (b *migrationCheckBackend) MigrationSource(_ context.Context, id string) (string, string, error) {
+	b.calls.record("check:%s", id)
+	if b.sourceErr != nil {
+		return "", "", b.sourceErr
+	}
+	if b.pinnable {
+		return "app@sha256:" + strings.Repeat("a", 64), "required", nil
+	}
+	return "", "", nil
+}
+
+func (b *migrationCheckBackend) CheckMigrationAgents() error {
+	b.calls.record("prepare-agents")
+	if !b.agentsReady {
+		return errors.New("unavailable")
+	}
+	return nil
+}
+
+func TestMigrationProbesRejectInvalidJobsBeforeCallingBackend(t *testing.T) {
+	h := newHarness(t, nil)
+	h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, agentsReady: true, pinnable: true}
+	source := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+	source.ResourceType = "BOX"
+	if _, err := h.executor.exportBox(t.Context(), source); err == nil {
+		t.Error("source check accepted the lifecycle slot")
+	}
+	target := migrateJob(apiclient.JOBTYPE_IMPORT_BOX, `{"checkAgentsFor":"source-check"}`)
+	target.ResourceType, target.ResourceId = "BACKUP", ""
+	if _, err := h.executor.importBox(t.Context(), target); err == nil {
+		t.Error("target check accepted a missing Box ID")
+	}
+	if calls := h.backend.calls.snapshot(); len(calls) != 0 {
+		t.Fatalf("invalid probes reached the backend: %v", calls)
+	}
+}
+
+func TestMigrationFailedImageCheckDoesNotAuthorizeStop(t *testing.T) {
+	h := newHarness(t, nil)
+	failure := errors.New("native lookup unavailable")
+	h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, sourceErr: failure}
+	job := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+	job.ResourceType = "BACKUP"
+	if result, err := h.executor.exportBox(t.Context(), job); result != nil || !errors.Is(err, failure) {
+		t.Fatalf("source check returned %v, %v", result, err)
+	}
+	if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"check:box-1"}) {
+		t.Fatalf("unexpected work after lookup failure: %v", calls)
+	}
+}
+
+func TestMigrationTargetProbeDoesNotRestore(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, agentsReady: ready}
+		job := migrateJob(apiclient.JOBTYPE_IMPORT_BOX, `{"checkAgentsFor":"source-check"}`)
+		job.ResourceType = "BACKUP"
+		h.executor.Execute(t.Context(), job)
+		report := h.lastReport(t).body
+		if report.Status != apiclient.JOBSTATUS_COMPLETED || report.ResultMetadata == nil {
+			t.Fatalf("target probe failed: %+v", report)
+		}
+		var result struct{ AgentsReady *bool }
+		if err := json.Unmarshal([]byte(*report.ResultMetadata), &result); err != nil || result.AgentsReady == nil || *result.AgentsReady != ready {
+			t.Fatalf("target readiness %s", *report.ResultMetadata)
+		}
+		if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"prepare-agents"}) {
+			t.Fatalf("unexpected probe work: %v", calls)
+		}
+	}
+}
+
+func TestMigrationImageCheckDoesNotStopOrExport(t *testing.T) {
+	for _, pinnable := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, pinnable: pinnable}
+		job := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+		job.ResourceType = "BACKUP"
+		h.executor.Execute(t.Context(), job)
+		report := h.lastReport(t).body
+		if report.Status != apiclient.JOBSTATUS_COMPLETED || report.ResultMetadata == nil {
+			t.Fatalf("read-only check failed: %+v", report)
+		}
+		var result struct {
+			PinnedImage *string
+			AgentMounts string
+		}
+		if err := json.Unmarshal([]byte(*report.ResultMetadata), &result); err != nil || result.PinnedImage == nil || (*result.PinnedImage != "") != pinnable || (result.AgentMounts == "required") != pinnable {
+			t.Fatalf("invalid preflight result %s", *report.ResultMetadata)
+		}
+		if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"check:box-1"}) {
+			t.Fatalf("unexpected preflight work: %v", calls)
+		}
+	}
+}
+
 type stopBackend struct {
 	*fakeBackend
 	err error

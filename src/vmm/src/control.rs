@@ -21,9 +21,16 @@ mod memory;
 pub(crate) use memory::{MemoryRequest, MemoryRequests};
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CpuOperation {
+    Query,
+    Resize(u8),
+}
+
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug)]
 pub(crate) struct CpuRequest {
-    pub(crate) target: u8,
+    pub(crate) operation: CpuOperation,
     pub(crate) reply: mpsc::SyncSender<Result<u8>>,
 }
 
@@ -121,6 +128,18 @@ impl VmControl {
         }
     }
 
+    /// Requests a pause and waits up to `timeout` for every vCPU to park.
+    ///
+    /// Only if `Park` is still unconsumed when timeout handling reacquires the
+    /// lifecycle lock does it cancel that request and advance the lifecycle
+    /// epoch so later requests cannot reuse the cancelled epoch. Concurrent
+    /// [`Self::wait_paused`] waiters observing that cancelled epoch return
+    /// `InvalidState` even if a later epoch completes before they reacquire
+    /// the lock. An already accepted `Pausing` transition is left intact.
+    pub fn pause(&self, timeout: Duration) -> Result<()> {
+        self.lifecycle.pause(timeout)
+    }
+
     /// Waits for the current pause epoch, including a reserved or queued pause.
     /// A zero timeout checks the current condition while holding the lock.
     ///
@@ -129,6 +148,15 @@ impl VmControl {
     /// [`Self::resume`] calls on cloned handles.
     pub fn wait_paused(&self, timeout: Duration) -> Result<()> {
         self.lifecycle.wait_paused(timeout)
+    }
+
+    /// Read the running VM's worker count. The guest controls its own online CPUs.
+    /// Queries share the command slot and busy errors with `set_online_vcpus`.
+    #[cfg(target_arch = "x86_64")]
+    pub fn granted_vcpus(&self) -> Result<u8> {
+        self.enqueue_cpu(CpuOperation::Query)?
+            .recv()
+            .map_err(|_| Error::VmNotRunning)?
     }
 
     /// Grants exactly the lowest `count` vCPUs of a running VM.
@@ -151,11 +179,13 @@ impl VmControl {
         if !(1..=self.max_vcpus).contains(&count) {
             return Err(Error::InvalidVcpuCount(count));
         }
+        self.enqueue_cpu(CpuOperation::Resize(count))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn enqueue_cpu(&self, operation: CpuOperation) -> Result<mpsc::Receiver<Result<u8>>> {
         let (reply, answer) = mpsc::sync_channel(1);
-        self.lifecycle.submit_cpu(CpuRequest {
-            target: count,
-            reply,
-        })?;
+        self.lifecycle.submit_cpu(CpuRequest { operation, reply })?;
         Ok(answer)
     }
 

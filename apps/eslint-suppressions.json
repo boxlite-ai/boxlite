@@ -1047,7 +1047,7 @@
   },
   "dashboard/src/components/BoxTable/index.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 10
+      "count": 6
     },
     "react/jsx-no-useless-fragment": {
       "count": 2
@@ -1113,16 +1113,6 @@
       "count": 2
     }
   },
-  "dashboard/src/components/Sidebar.test.tsx": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 56
-    }
-  },
-  "dashboard/src/components/Sidebar.tsx": {
-    "jsx-a11y/role-supports-aria-props": {
-      "count": 1
-    }
-  },
   "dashboard/src/components/apps/RecentlyDeleted.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 26
@@ -1159,11 +1149,6 @@
   "dashboard/src/components/billing/PlansSection.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 4
-    }
-  },
-  "dashboard/src/components/billing/SidebarBalance.tsx": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 6
     }
   },
   "dashboard/src/components/billing/SubscriptionCancellation.spec.tsx": {
@@ -1296,7 +1281,7 @@
   },
   "dashboard/src/components/first-run/FirstBoxOnboarding.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 8
+      "count": 7
     }
   },
   "dashboard/src/components/images/ImageCatalog.test.tsx": {
@@ -1351,11 +1336,6 @@
   },
   "dashboard/src/hooks/useBoxMetrics.ts": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
-  "dashboard/src/hooks/useBoxes.ts": {
-    "@typescript-eslint/no-unused-vars": {
       "count": 1
     }
   },
@@ -1446,15 +1426,7 @@
     }
   },
   "dashboard/src/pages/Boxes.test.tsx": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 8
-    },
     "react/jsx-no-useless-fragment": {
-      "count": 1
-    }
-  },
-  "dashboard/src/pages/Boxes.tsx": {
-    "react-hooks/exhaustive-deps": {
       "count": 1
     }
   },
@@ -1706,11 +1678,6 @@
       "count": 1
     }
   },
-  "infra/mdeploy/src/runner-update.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 4
-    }
-  },
   "infra/mdeploy/stack/image.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
@@ -1850,11 +1817,6 @@
     },
     "@typescript-eslint/no-unused-vars": {
       "count": 1
-    }
-  },
-  "infra/mdeploy/test/runner-sizing.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 7
     }
   },
   "infra/mdeploy/test/secret-env.test.ts": {

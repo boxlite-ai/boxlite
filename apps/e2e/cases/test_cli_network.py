@@ -5,10 +5,9 @@ import os
 import signal
 
 import pytest
-
-from test_cli_entry import cli
-from network_fixtures import PORT, eventually_status, ready, service_box
+from network_fixtures import PORT, eventually_status, prepare, ready, service_box
 from preview import Wire, access, require
+
 from test_network_egress import REACHABLE_HOST, REACHABLE_URL, UNLISTED_URL, _reaches
 
 
@@ -93,3 +92,15 @@ async def test_cli_network_forward_cannot_reprepare_after_revoke(cli, rt, image,
                 except TimeoutError:
                     process.kill()
                     await process.wait()
+
+
+async def test_cli_inbound_controls_private_preview(cli, rt, image, e2e_auth):
+    async with service_box(rt, image) as (box, marker):
+        tunnel = await prepare(box, public=False)
+        headers = {"X-BoxLite-Access-Token": tunnel.token()}
+        await ready(tunnel.uri(), marker, headers)
+        for mode, expected in (("disabled", (403, 404)), ("enabled", 200)):
+            await _cli(cli, e2e_auth, "network", "inbound", box.id, mode)
+            assert (await box.info()).network.inbound.mode == mode
+            await eventually_status(tunnel.uri(), "http", expected, headers)
+        await ready(tunnel.uri(), marker, headers)

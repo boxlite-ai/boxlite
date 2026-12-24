@@ -34,14 +34,13 @@ function ResourceStateIcon({
     >
       {kind === 'box' && (
         <>
-          <path d={BOX_OUTLINE} />
-          <path d="m3 7 9 5 9-5M12 12v10" />
-          {accented && !status.active && (
-            <>
-              <path className="resource-state-face" d="m12 12 9-5v10l-9 5Z" />
-              <path className="resource-state-accent" d="M12 12v10" />
-            </>
-          )}
+          <g fill="var(--resource-state-color)" stroke="none">
+            <path d="m12 2 9 5-9 5-9-5Z" opacity=".18" />
+            <path d="m3 7 9 5v10l-9-5Z" opacity=".32" />
+            <path d="m12 12 9-5v10l-9 5Z" opacity=".64" />
+          </g>
+          <path d={BOX_OUTLINE} stroke="var(--resource-state-color)" />
+          <path d="m3 7 9 5 9-5M12 12v10" stroke="hsl(var(--background))" />
           {status.active && <path className="resource-state-trace" pathLength={52} d={BOX_OUTLINE} />}
         </>
       )}

@@ -53,6 +53,12 @@ error state is requested, so revert the API before the migration.
 
 Every organization uses its ID as the Svix application UID. No backfill is required.
 
+Apply `AddOrganizationWebhook1797900000000` before the callback API. It adds
+`organization_webhook` with one row per organization, encrypted URLs, the Svix
+endpoint ID and retry state. The first read imports a compatible existing endpoint.
+Before rollback, stop the new API writers and back up any pending changes.
+The down migration drops the local configuration and leaves Svix endpoints intact.
+
 Rolling back pre-deploy migration `1797200000000` removes `write:webhooks` from
 API keys and their permission enum. It preserves all other labels in their
 current order, even if the Region and Runner scopes have already been retired.

@@ -158,11 +158,18 @@ impl VmmKind {
 
     /// Host checkpoint platform identifier when this engine supports full
     /// memory checkpoints on the current host, or `None` otherwise.
-    ///
-    /// Fail-closed until engine checkpoint wiring is enabled in a later PR.
     pub(crate) fn memory_checkpoint_platform(self) -> Option<&'static str> {
-        let _ = self;
-        None
+        if self == Self::Native
+            && cfg!(all(
+                feature = "native",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))
+        {
+            Some("linux-x86_64-kvm")
+        } else {
+            None
+        }
     }
 
     /// Validate that full memory checkpoint (`action` = `"export"` or `"restore"`)
@@ -336,6 +343,8 @@ pub struct InstanceSpec {
     #[serde(default)]
     pub nested_virtualization: bool,
     pub cpus: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u8>,
     pub memory_mib: Option<u32>,
     /// Additional memory capacity reserved at boot, in MiB.
     #[serde(default)]
@@ -380,9 +389,9 @@ pub struct InstanceSpec {
     /// Whether the box should continue running when the parent process exits.
     /// When false, the shim detects parent death via watchdog pipe POLLHUP.
     pub detach: bool,
-    /// Optional path to a saved checkpoint file to restore from instead of cold booting.
+    /// Optional dual-file checkpoint paths to restore from instead of cold booting.
     #[serde(default)]
-    pub checkpoint_restore: Option<PathBuf>,
+    pub checkpoint_restore: Option<CheckpointFiles>,
 }
 
 /// Entrypoint configuration that the guest should run.
@@ -407,6 +416,7 @@ pub(crate) mod tests {
             nested_virtualization: false,
             cpus: None,
             memory_mib: None,
+            max_cpus: None,
             hotplug_mib: 0,
             kernel: None,
             fs_shares: Default::default(),

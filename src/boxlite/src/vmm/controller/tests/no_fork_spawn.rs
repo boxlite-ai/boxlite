@@ -435,6 +435,7 @@ fn cpu_quota_fallback_never_reports_a_successful_join() {
             preserved_fds: Vec::new(),
             detach: true,
             cgroup_dir: Some(root.path().join(id)),
+            require_cgroup: false,
         };
         let (result, log) = capture_spawn_log(|| spawn_no_fork(&plan, &stderr));
         let NoForkOutcome::Spawned { pid, stdin_write } = result.unwrap() else {
@@ -447,6 +448,41 @@ fn cpu_quota_fallback_never_reports_a_successful_join() {
                 .any(|line| line.contains(warning) && line.contains(&format!(r#"box_id="{id}""#))),
             "{log}"
         );
+        assert!(!log.contains("Process joined cgroup"), "{log}");
+    }
+}
+
+#[test]
+fn require_cgroup_fails_closed_on_missing_or_invalid_cgroup() {
+    if !ensure_clone3_fast_path_or_skip("require_cgroup_fails_closed_on_missing_or_invalid_cgroup")
+    {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let not_a_cgroup = root.path().join("not-a-cgroup");
+    fs::create_dir(&not_a_cgroup).unwrap();
+    for (id, cgroup_dir) in [
+        ("none-group", None),
+        ("missing-group", Some(root.path().join("missing-group"))),
+        ("not-a-cgroup", Some(not_a_cgroup)),
+    ] {
+        let env = TestEnv::new(id);
+        let stderr = File::create(env.layout.stderr_file_path()).unwrap();
+        let plan = LinuxSpawnPlan {
+            cmd: Command::new("/bin/true"),
+            resource_limits: ResourceLimits::default(),
+            pid_file_path: env.layout.pid_file_path(),
+            preserved_fds: Vec::new(),
+            detach: true,
+            cgroup_dir,
+            require_cgroup: true,
+        };
+        let (result, log) = capture_spawn_log(|| spawn_no_fork(&plan, &stderr));
+        assert!(
+            result.is_err(),
+            "{id}: expected error when require_cgroup=true"
+        );
+        assert!(!log.contains("retried without cgroup"), "{log}");
         assert!(!log.contains("Process joined cgroup"), "{log}");
     }
 }
@@ -507,6 +543,7 @@ fn low_fd_collision_safe_remapping() {
                 preserved_fds: vec![(src_fd, 5)],
                 detach: true,
                 cgroup_dir: None,
+                require_cgroup: false,
             };
 
             let outcome = match spawn_no_fork(&plan, &stderr_file) {
@@ -633,6 +670,7 @@ fn relative_program_path_and_current_dir() {
         preserved_fds: Vec::new(),
         detach: true,
         cgroup_dir: None,
+        require_cgroup: false,
     };
 
     let NoForkOutcome::Spawned {
@@ -1107,6 +1145,7 @@ fn cgroup_pids_max_not_bypassed_on_eagain() {
         preserved_fds: Vec::new(),
         detach: true,
         cgroup_dir: Some(cgroup_dir.clone()),
+        require_cgroup: false,
     };
 
     let res = spawn_no_fork(&plan, &stderr_file);

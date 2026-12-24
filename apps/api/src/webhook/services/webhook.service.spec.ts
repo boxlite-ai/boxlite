@@ -17,6 +17,8 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { OrganizationUserService } from '../../organization/services/organization-user.service'
 import { SystemRole } from '../../user/enums/system-role.enum'
+import { WebhookCallbackController } from '../controllers/webhook-callback.controller'
+import { WebhookCallbackService } from './webhook-callback.service'
 import { WebhookController } from '../controllers/webhook.controller'
 import { BoxStateUpdatedWebhookDto } from '../dto/webhook-event-payloads.dto'
 import { WebhookService } from './webhook.service'
@@ -38,6 +40,17 @@ describe('organization webhooks', () => {
     admin: [],
   }
   const svixFetch = jest.fn()
+  const callback = { status: 'active', url: 'https://example.com/test' }
+  const callbacks = {
+    get: jest.fn(async () => callback),
+    save: jest.fn(async () => callback),
+    remove: jest.fn(),
+    test: jest.fn(),
+    result: jest.fn(),
+    secret: jest.fn(),
+    messages: jest.fn(async () => []),
+  }
+  const adminHeaders = { authorization: 'Bearer admin' }
   const findOne = jest.fn((id: string) => (id?.toLowerCase() === organization.id ? organization : null))
   let app: INestApplication
   let service: WebhookService
@@ -68,9 +81,10 @@ describe('organization webhooks', () => {
     }
     const users = { findOne: async (id: string) => ({ id, role: id === 'admin' ? SystemRole.ADMIN : SystemRole.USER }) }
     const module = await Test.createTestingModule({
-      controllers: [WebhookController, ConfigController],
+      controllers: [WebhookController, WebhookCallbackController, ConfigController],
       providers: [
         WebhookService,
+        { provide: WebhookCallbackService, useValue: callbacks },
         LegalVersionService,
         { provide: OrganizationService, useValue: { findOne } },
         { provide: OrganizationUserService, useValue: { findOneCached: membership, findOne: membership } },
@@ -110,6 +124,7 @@ describe('organization webhooks', () => {
     member = 'owner'
     role = SystemRole.USER
     findOne.mockClear()
+    for (const operation of Object.values(callbacks)) operation.mockClear()
     svixFetch.mockReset().mockImplementation(async () => Response.json(portal))
     jest.spyOn(globalThis, 'fetch').mockImplementation(svixFetch)
   })
@@ -152,10 +167,11 @@ describe('organization webhooks', () => {
       ['get', 'messages/{messageId}/attempts'],
       ['get', 'initialization-status'],
       ['post', 'initialize'],
+      ['get', 'callback/tests/{testId}'],
     ] as const) {
       const operation = paths['/webhooks/organizations/{organizationId}/' + path][method]
       const params = operation.parameters.filter((param) => 'in' in param && param.in === 'path')
-      const names = path.includes('{messageId}') ? ['organizationId', 'messageId'] : ['organizationId']
+      const names = ['organizationId', ...Array.from(path.matchAll(/{(\w+)}/g), (match) => match[1])]
       expect(params).toMatchObject(names.map((name) => ({ name, required: true, schema: { type: 'string' } })))
     }
   })
@@ -189,12 +205,32 @@ describe('organization webhooks', () => {
     ['key after member removal', null, 'webhooks', 403],
     ['system administrator key', null, 'admin', 201],
   ] as const)(
-    'checks portal and compatibility access for %s',
+    'checks the callback API and compatibility access for %s',
     async (_name, membership, token, status, systemRole = SystemRole.USER) => {
       member = membership
       role = systemRole
       const headers = { authorization: 'Bearer ' + token }
       const url = baseUrl + organization.id
+      const allowed = status === 201
+      for (const [method, suffix, success] of [
+        ['GET', '', 200],
+        ['PUT', '', 200],
+        ['DELETE', '', 204],
+        ['POST', '/test', 202],
+        ['GET', '/tests/' + organization.id, 200],
+        ['GET', '/signing-secret', 200],
+        ['GET', '/messages', 200],
+      ] as const) {
+        const response = await apiFetch(url + '/callback' + suffix, {
+          method,
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: method === 'PUT' ? JSON.stringify({ url: callback.url }) : undefined,
+        })
+        expect(response.status).toBe(allowed ? success : 403)
+        if (allowed && (method === 'GET' || method === 'PUT'))
+          expect(response.headers.get('cache-control')).toBe('no-store')
+      }
+      for (const operation of Object.values(callbacks)) expect(operation).toHaveBeenCalledTimes(allowed ? 1 : 0)
       const response = await apiFetch(url + '/app-portal-access', { method: 'POST', headers })
       svixFetch.mockResolvedValueOnce(
         Response.json({
@@ -205,9 +241,9 @@ describe('organization webhooks', () => {
         }),
       )
       const legacy = await apiFetch(url + '/initialization-status', { headers })
-      expect([response.status, legacy.status]).toEqual([status, status === 201 ? 200 : 403])
-      if (status === 201) expect(await response.json()).toEqual(portal)
-      expect(svixFetch).toHaveBeenCalledTimes(status === 201 ? 2 : 0)
+      expect(response.status).toBe(token === 'admin' ? 201 : 403)
+      expect(legacy.status).toBe(allowed ? 200 : 403)
+      expect(svixFetch).toHaveBeenCalledTimes(token === 'admin' ? 2 : allowed ? 1 : 0)
     },
   )
 
@@ -216,8 +252,23 @@ describe('organization webhooks', () => {
     expect(svixFetch).not.toHaveBeenCalled()
   })
 
-  it('gives the owner only the selected portal capabilities with the default expiry', async () => {
-    const response = await apiFetch(baseUrl + organization.id.toUpperCase() + '/app-portal-access', { method: 'POST' })
+  it.each([session, 'webhooks'])(
+    'does not issue portal credentials for an organization credential %s',
+    async (token) => {
+      const response = await apiFetch(baseUrl + organization.id + '/app-portal-access', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + token },
+      })
+      expect(response.status).toBe(403)
+      expect(svixFetch).not.toHaveBeenCalled()
+    },
+  )
+
+  it('gives a system administrator key only the selected portal capabilities with the default expiry', async () => {
+    const response = await apiFetch(baseUrl + organization.id.toUpperCase() + '/app-portal-access', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
     expect(await response.json()).toEqual(portal)
     expect(svixFetch).toHaveBeenCalledTimes(1)
     expect(svixRequest()).toEqual({
@@ -298,7 +349,10 @@ describe('organization webhooks', () => {
 
   it('opens the portal if a concurrent request created the same application first', async () => {
     svixFetch.mockResolvedValueOnce(Response.json({}, { status: 409 }))
-    const response = await apiFetch(baseUrl + organization.id + '/app-portal-access', { method: 'POST' })
+    const response = await apiFetch(baseUrl + organization.id + '/app-portal-access', {
+      method: 'POST',
+      headers: adminHeaders,
+    })
     expect(await response.json()).toEqual(portal)
     expect(svixFetch).toHaveBeenCalledTimes(2)
     expect(svixRequest(1)).toEqual(svixRequest())
@@ -332,6 +386,7 @@ describe('organization webhooks', () => {
     it('reports that webhooks are off and skips event delivery', async () => {
       const webhooks = disabled.get(WebhookService)
       expect(webhooks.isEnabled()).toBe(false)
+      expect(() => webhooks.getCallbackClient()).toThrow('Webhooks are disabled on this deployment.')
       await webhooks.sendWebhook(organization.id, 'box.created', {})
       expect(findOne).not.toHaveBeenCalled()
       expect(await (await apiFetch(url + '/config')).json()).toMatchObject({ webhooksEnabled: false })
@@ -341,14 +396,15 @@ describe('organization webhooks', () => {
     it('rejects unauthorized callers before resolving disabled deployment status', async () => {
       member = 'member'
       const path = url + '/webhooks/organizations/' + organization.id
+      expect((await apiFetch(path + '/callback')).status).toBe(403)
       expect((await apiFetch(path + '/app-portal-access', { method: 'POST' })).status).toBe(403)
       expect((await apiFetch(path + '/initialization-status')).status).toBe(403)
       expect(svixFetch).not.toHaveBeenCalled()
     })
 
-    it('returns a specific unavailable response to an owner with a stale portal link', async () => {
+    it('reports the unavailable portal to a system administrator key', async () => {
       const path = url + '/webhooks/organizations/' + organization.id
-      const response = await apiFetch(path + '/app-portal-access', { method: 'POST' })
+      const response = await apiFetch(path + '/app-portal-access', { method: 'POST', headers: adminHeaders })
       expect(response.status).toBe(503)
       expect(await response.json()).toMatchObject({ code: 'webhooks_disabled' })
       expect((await apiFetch(path + '/initialization-status')).status).toBe(404)

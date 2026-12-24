@@ -1,8 +1,9 @@
 //! Native - VMM implementation on `boxlite-vmm`.
 //!
-//! `create` translates the `InstanceSpec` into a `VmConfig`; `run` builds the
-//! VM, registers its control object and runs it until the guest resets, powers
-//! off, or a stop request ends it.
+//! `create` translates the `InstanceSpec` into a `VmConfig` for cold boot or a
+//! `RestoreConfig` for snapshot restore; `run` builds or restores the VM,
+//! registers its control object and runs it until the guest resets, powers off,
+//! or a stop request ends it.
 
 use std::{fs::File, io, path::PathBuf, sync::Arc, time::Duration};
 
@@ -12,16 +13,17 @@ use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::vmm::controller::mount_control::Registry;
 pub(crate) use crate::vmm::native_cmdline::{build_cmdline, needs_vsock_bridge};
 use crate::vmm::{
-    ControlMount, DiskFormat, InstanceSpec, MemoryStatus, MountRegistration, MountRequestId,
-    RunContext, VmControl, VmExitReason, VmInstance, VmStatus, Vmm, VmmConfig, VmmError,
-    VmmInstance, VmmKind, VmmResult,
+    CheckpointFiles, CheckpointTarget, ControlMount, DiskFormat, InstanceSpec, MemoryStatus,
+    MountRegistration, MountRequestId, RunContext, VmControl, VmExitReason, VmInstance, VmStatus,
+    Vmm, VmmConfig, VmmError, VmmInstance, VmmKind, VmmResult,
     lifecycle::{VmRegistration, VmRun},
     registry::EngineFactoryRegistration,
 };
-use boxlite_shared::constants::mount_tags::AGGREGATE;
+use boxlite_shared::constants::mount_tags::{AGGREGATE, SHARED};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_vmm::{
-    DiskConfig, FsConfig, FsShareConfig, NetConfig, Vm, VmConfig, VmExit, VsockConfig,
+    DiskConfig, FsConfig, FsShareConfig, NetConfig, RestoreConfig, Vm, VmConfig, VmExit,
+    VsockConfig,
 };
 use parking_lot::{Mutex, MutexGuard};
 
@@ -36,30 +38,54 @@ impl Native {
     }
 }
 
+enum LaunchMode {
+    Boot(VmConfig),
+    Restore {
+        files: CheckpointFiles,
+        config: RestoreConfig,
+    },
+}
+
 /// A configured native VM, ready to run.
 pub(super) struct NativeVmmInstance {
-    config: VmConfig,
+    mode: LaunchMode,
     console: Option<PathBuf>,
 }
 
 impl VmInstance for NativeVmmInstance {
     fn create(spec: InstanceSpec) -> VmmResult<Self> {
-        let config = build_config(&spec)?;
-        tracing::info!(
-            vcpus = config.vcpu_count,
-            memory_mib = config.memory_mib,
-            disks = config.disks.len(),
-            kernel = %config.kernel.display(),
-            "native VM configured"
-        );
+        let mode = match spec.checkpoint_restore.clone() {
+            Some(files) => {
+                let config = build_restore_config(&spec)?;
+                tracing::info!(
+                    disks = config.disks.len(),
+                    rebind_fs_roots = config.rebind_fs_roots,
+                    state = %files.state_path.display(),
+                    memory = %files.memory_path.display(),
+                    "native VM restore configured"
+                );
+                LaunchMode::Restore { files, config }
+            }
+            None => {
+                let config = build_config(&spec)?;
+                tracing::info!(
+                    vcpus = config.vcpu_count,
+                    memory_mib = config.memory_mib,
+                    disks = config.disks.len(),
+                    kernel = %config.kernel.display(),
+                    "native VM configured"
+                );
+                LaunchMode::Boot(config)
+            }
+        };
         Ok(Self {
-            config,
+            mode,
             console: spec.console_output,
         })
     }
 
     fn run(self: Box<Self>, ctx: RunContext) -> VmmResult<VmExitReason> {
-        let Self { config, console } = *self;
+        let Self { mode, console } = *self;
         let sink: Box<dyn io::Write + Send> = match &console {
             Some(path) => Box::new(File::create(path).map_err(|error| {
                 BoxliteError::Engine(format!(
@@ -69,12 +95,21 @@ impl VmInstance for NativeVmmInstance {
             })?),
             None => Box::new(io::sink()),
         };
-        let mounts = config
-            .vsock
-            .is_some()
-            .then(|| Mutex::new(Registry::default()));
         // The creating thread alone owns the VM; the control is its only share.
-        let mut vm = Vm::new(config, sink).map_err(map_vmm_error)?;
+        let (mut vm, has_vsock) = match mode {
+            LaunchMode::Boot(config) => {
+                let has_vsock = config.vsock.is_some();
+                let vm = Vm::new(config, sink).map_err(map_vmm_error)?;
+                (vm, has_vsock)
+            }
+            LaunchMode::Restore { files, config } => {
+                let has_vsock = config.vsock.is_some();
+                let vm = Vm::from_state(&files.state_path, &files.memory_path, config, sink)
+                    .map_err(map_vmm_error)?;
+                (vm, has_vsock)
+            }
+        };
+        let mounts = has_vsock.then(|| Mutex::new(Registry::default()));
         ctx.register_control(Arc::new(NativeControl {
             vm: vm.control(),
             mounts,
@@ -106,16 +141,35 @@ impl VmControl for NativeControl {
     }
 
     fn pause(&self, timeout: Duration) -> VmmResult<()> {
-        self.vm.request_pause().map_err(map_control_error)?;
-        self.vm.wait_paused(timeout).map_err(map_control_error)
+        self.vm.pause(timeout).map_err(map_control_error)
     }
 
     fn resume(&self) -> VmmResult<()> {
         self.vm.resume().map_err(map_control_error)
     }
 
+    fn save_checkpoint(&self, target: &CheckpointTarget) -> VmmResult<()> {
+        self.vm
+            .export(&target.state_path, &target.memory_path)
+            .map_err(map_control_error)
+    }
+
     fn stop(&self) -> VmmResult<()> {
         self.vm.stop();
+        Ok(())
+    }
+
+    fn vcpu_status(&self) -> VmmResult<crate::vmm::VcpuStatus> {
+        Ok(crate::vmm::VcpuStatus {
+            target: self.vm.granted_vcpus().map_err(map_vmm_error)?.into(),
+            online: None,
+        })
+    }
+
+    fn set_vcpu_count(&self, count: u32, _timeout: Duration) -> VmmResult<()> {
+        let count = u8::try_from(count)
+            .map_err(|_| BoxliteError::InvalidArgument("invalid vCPU target".into()))?;
+        self.vm.set_online_vcpus(count).map_err(map_vmm_error)?;
         Ok(())
     }
 
@@ -177,10 +231,16 @@ impl NativeControl {
 /// Requests the engine cannot serve; any one fails `create` before boot.
 pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
     let mut requests = Vec::new();
-    match &spec.kernel {
-        None => requests.push("booting without advanced.kernel"),
-        Some(kernel) if kernel.format != KernelFormat::Elf => requests.push("non-ELF kernels"),
-        Some(_) => {}
+    if spec.checkpoint_restore.is_some() {
+        if spec.nested_virtualization {
+            requests.push("checkpoint restore with nested virtualization");
+        }
+    } else {
+        match &spec.kernel {
+            None => requests.push("booting without advanced.kernel"),
+            Some(kernel) if kernel.format != KernelFormat::Elf => requests.push("non-ELF kernels"),
+            Some(_) => {}
+        }
     }
     if !matches!(spec.guest_rootfs.strategy, Strategy::Disk { .. }) {
         requests.push("a virtio-fs root");
@@ -194,21 +254,11 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
     ) {
         requests.push("datagram network backends");
     }
-    if spec.checkpoint_restore.is_some() {
-        requests.push("checkpoint restore");
-    }
     requests
 }
 
-/// The VM the spec asks for: resources, disks in attach order, the staged
-/// kernel and the command line.
-pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
-    let kernel = spec
-        .kernel
-        .as_ref()
-        .ok_or_else(|| unsupported(&["booting without advanced.kernel"]))?;
-    let disks = spec
-        .block_devices
+fn build_disks(spec: &InstanceSpec) -> Vec<DiskConfig> {
+    spec.block_devices
         .devices()
         .iter()
         .map(|device| DiskConfig {
@@ -220,57 +270,95 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
             },
             read_only: device.read_only,
         })
-        .collect();
+        .collect()
+}
+
+fn build_filesystem(spec: &InstanceSpec) -> FsConfig {
+    FsConfig {
+        tag: AGGREGATE.into(),
+        shares: spec
+            .fs_shares
+            .shares()
+            .iter()
+            .map(|share| FsShareConfig {
+                name: share.tag.clone(),
+                path: share.host_path.clone(),
+                read_only: share.read_only,
+            })
+            .collect(),
+    }
+}
+
+fn build_vsock(spec: &InstanceSpec) -> BoxliteResult<Option<VsockConfig>> {
+    if !needs_vsock_bridge(&spec.guest_entrypoint.args) {
+        return Ok(None);
+    }
+    use boxlite_shared::{BoxTransport, constants::network};
+    let (BoxTransport::Unix { socket_path }, BoxTransport::Unix { socket_path: ready }) =
+        (&spec.transport, &spec.ready_transport)
+    else {
+        return Err(unsupported(&["non-Unix host bridges"]));
+    };
+    Ok(Some(VsockConfig {
+        cid: 3,
+        listen: vec![(network::GUEST_AGENT_PORT, socket_path.clone())],
+        connect: vec![(network::GUEST_READY_PORT, ready.clone())],
+    }))
+}
+
+fn build_network(spec: &InstanceSpec) -> Option<NetConfig> {
+    spec.network_backend_endpoint.as_ref().map(|endpoint| {
+        let crate::net::NetworkBackendEndpoint::UnixSocket {
+            path, mac_address, ..
+        } = endpoint;
+        NetConfig {
+            path: path.clone(),
+            mac: *mac_address,
+        }
+    })
+}
+
+fn should_rebind_fs_roots(spec: &InstanceSpec) -> bool {
+    let shares = spec.fs_shares.shares();
+    !shares.is_empty() && shares.iter().all(|share| share.tag == SHARED)
+}
+
+/// The VM the spec asks for: resources, disks in attach order, the staged
+/// kernel and the command line.
+pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
+    let kernel = spec
+        .kernel
+        .as_ref()
+        .ok_or_else(|| unsupported(&["booting without advanced.kernel"]))?;
     let vcpu_count = spec.cpus.unwrap_or(DEFAULT_CPUS);
     Ok(VmConfig {
         vcpu_count,
-        // The runtime does not resize native boxes yet, so every vCPU runs.
-        max_vcpus: vcpu_count,
+        max_vcpus: spec.max_cpus.unwrap_or(vcpu_count),
         nested_virtualization: spec.nested_virtualization,
         memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
         kernel: kernel.path.clone(),
         cmdline: build_cmdline(spec, kernel.command_line.as_deref()),
         initramfs: kernel.initramfs.clone(),
-        disks,
-        filesystem: Some(FsConfig {
-            tag: boxlite_shared::constants::mount_tags::AGGREGATE.into(),
-            shares: spec
-                .fs_shares
-                .shares()
-                .iter()
-                .map(|share| FsShareConfig {
-                    name: share.tag.clone(),
-                    path: share.host_path.clone(),
-                    read_only: share.read_only,
-                })
-                .collect(),
-        }),
-        vsock: if needs_vsock_bridge(&spec.guest_entrypoint.args) {
-            use boxlite_shared::{BoxTransport, constants::network};
-            let (BoxTransport::Unix { socket_path }, BoxTransport::Unix { socket_path: ready }) =
-                (&spec.transport, &spec.ready_transport)
-            else {
-                return Err(unsupported(&["non-Unix host bridges"]));
-            };
-            Some(VsockConfig {
-                cid: 3,
-                listen: vec![(network::GUEST_AGENT_PORT, socket_path.clone())],
-                connect: vec![(network::GUEST_READY_PORT, ready.clone())],
-            })
-        } else {
-            None
-        },
-        network: spec.network_backend_endpoint.as_ref().map(|endpoint| {
-            let crate::net::NetworkBackendEndpoint::UnixSocket {
-                path, mac_address, ..
-            } = endpoint;
-            NetConfig {
-                path: path.clone(),
-                mac: *mac_address,
-            }
-        }),
+        disks: build_disks(spec),
+        filesystem: Some(build_filesystem(spec)),
+        vsock: build_vsock(spec)?,
+        network: build_network(spec),
         virtio_console: true,
         hotplug_mib: spec.hotplug_mib,
+    })
+}
+
+/// Translates a restore `InstanceSpec` into `RestoreConfig`.
+///
+/// Only pure private `SHARED` mounts enable `rebind_fs_roots`; any user volume
+/// share or empty share list keeps strict `(dev, ino)` verification.
+pub(crate) fn build_restore_config(spec: &InstanceSpec) -> BoxliteResult<RestoreConfig> {
+    Ok(RestoreConfig {
+        disks: build_disks(spec),
+        filesystem: Some(build_filesystem(spec)),
+        rebind_fs_roots: should_rebind_fs_roots(spec),
+        vsock: build_vsock(spec)?,
+        network: build_network(spec),
     })
 }
 
@@ -294,8 +382,15 @@ pub(crate) fn map_control_error(error: boxlite_vmm::Error) -> VmmError {
     match &error {
         Error::Control {
             operation,
-            reason: ControlReason::Unsupported | ControlReason::UnsupportedDevice,
+            reason:
+                ControlReason::Unsupported
+                | ControlReason::UnsupportedDevice
+                | ControlReason::NestedVirtualization,
         } => VmmError::Unsupported(operation),
+        Error::Control {
+            reason: ControlReason::PauseCancelled,
+            ..
+        } => VmmError::PauseCancelled(error.to_string()),
         Error::Control {
             reason: ControlReason::DeadlineTimeout,
             ..

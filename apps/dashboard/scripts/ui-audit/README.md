@@ -59,7 +59,7 @@ Each state also gets a screenshot next to its JSON report.
 | `tabs` | Each unselected tab on the page |
 | `focus` | A keyboard Tab walk; records whether each stop shows a focus indicator |
 | `overlays` | Each dialog, menu and toast opened by a distinct button |
-| `variants` | Light theme, expanded sidebar, and widths 1024, 768, 390 and 320 |
+| `variants` | Light at 1440×900, then dark at widths 1024, 768, 390 and 320 |
 | `empty` | The mock's empty fixtures, on list routes |
 
 Add a route to `ROUTES` in `crawl.mjs` when a page is added.

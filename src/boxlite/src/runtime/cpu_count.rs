@@ -65,6 +65,12 @@ pub fn serialize_optional<S: Serializer>(
     }
 }
 
+impl<'de> Deserialize<'de> for CpuCount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(f64::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Serialize for CpuCount {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serialize(&self.cores(), serializer)

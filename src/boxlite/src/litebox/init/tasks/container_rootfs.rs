@@ -80,11 +80,28 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
         .await
         .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        let mut ctx = ctx.lock().await;
-        ctx.container_image_config = Some(container_image_config);
-        ctx.container_disk = Some(disk);
-        ctx.guard.set_resolved_image(resolved_image.clone());
-        ctx.resolved_image = resolved_image;
+        let disk_published = !reuse_rootfs;
+        let persisted_resolved_image = resolved_image.clone();
+        {
+            let mut ctx = ctx.lock().await;
+            ctx.container_image_config = Some(container_image_config);
+            ctx.container_disk = Some(disk);
+            if disk_published {
+                ctx.guard.mark_rootfs_initialized();
+            }
+            ctx.guard.set_resolved_image(resolved_image.clone());
+            ctx.resolved_image = resolved_image;
+        }
+
+        // Persist rootfs_initialized (and resolved_image for registry images)
+        // immediately after atomic disk publish so retries reuse the
+        // initialized disk even after a SIGKILL or a local RootfsPath failure
+        // before mark_started().
+        if disk_published {
+            persist_rootfs_initialized(&runtime, &box_id, persisted_resolved_image)
+                .await
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        }
 
         Ok(())
     }
@@ -219,21 +236,24 @@ async fn run_container_rootfs(
     let resolved_image = resolved_image_of(rootfs_spec, reuse_rootfs, &image);
     let layout_clone = layout.clone();
     let span = tracing::Span::current();
-    // Hold `InitCtx` across COW disk creation so direct cancellation cannot
-    // release `op_lock` before the blocking write finishes, and record
-    // `resolved_image` on `guard` as soon as the persistent disk is created.
+    // Hold `InitCtx` across staged COW disk creation and atomic publish so
+    // direct cancellation cannot release `op_lock` before the blocking write
+    // finishes; dropping the temp disk on stage failure leaves the target path
+    // untouched. Record `rootfs_initialized` and `resolved_image` on `guard`
+    // immediately after publish.
     let ctx_guard = std::sync::Arc::clone(ctx);
     let resolved_for_guard = resolved_image.clone();
     let disk = tokio::task::spawn_blocking(move || {
-        let result = span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb));
-        if result.is_ok() {
-            ctx_guard
-                .blocking_lock()
-                .guard
-                .set_resolved_image(resolved_for_guard);
+        let staged =
+            span.in_scope(|| stage_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))?;
+        let disk = staged.publish()?;
+        {
+            let mut guard_ctx = ctx_guard.blocking_lock();
+            guard_ctx.guard.mark_rootfs_initialized();
+            guard_ctx.guard.set_resolved_image(resolved_for_guard);
         }
         drop(ctx_guard);
-        result
+        Ok::<_, BoxliteError>(disk)
     })
     .await
     .map_err(|e| BoxliteError::Internal(format!("COW disk creation task failed: {e}")))??;
@@ -241,18 +261,88 @@ async fn run_container_rootfs(
     Ok((container_image_config, disk, resolved_image))
 }
 
-/// Create COW disk from base rootfs.
+async fn persist_rootfs_initialized(
+    runtime: &SharedRuntimeImpl,
+    box_id: &crate::runtime::id::BoxID,
+    resolved_image: Option<ResolvedImage>,
+) -> BoxliteResult<()> {
+    let runtime = runtime.clone();
+    let box_id = box_id.clone();
+    tokio::task::spawn_blocking(move || {
+        runtime
+            .box_manager
+            .mark_rootfs_initialized(&box_id, resolved_image.as_ref())
+    })
+    .await
+    .map_err(|e| BoxliteError::Database(format!("rootfs initialization persist failed: {e}")))?
+}
+
+struct StagedCowDisk {
+    temp_disk: Disk,
+    cow_disk_path: std::path::PathBuf,
+    base_disk_path: std::path::PathBuf,
+    target_disk_size: u64,
+}
+
+impl StagedCowDisk {
+    fn publish(self) -> BoxliteResult<Disk> {
+        let temp_path = self.temp_disk.path().to_path_buf();
+        std::fs::File::open(&temp_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| {
+                BoxliteError::Storage(format!(
+                    "Failed to sync staged COW disk {}: {}",
+                    temp_path.display(),
+                    e
+                ))
+            })?;
+        std::fs::rename(&temp_path, &self.cow_disk_path).map_err(|e| {
+            BoxliteError::Storage(format!(
+                "Failed to replace COW disk {} from {}: {}",
+                self.cow_disk_path.display(),
+                temp_path.display(),
+                e
+            ))
+        })?;
+
+        // Keep the COW disk across box restarts; delete it only when the box is removed.
+        let _ = self.temp_disk.leak(); // Already moved to cow_disk_path
+        if let Some(parent) = self.cow_disk_path.parent() {
+            std::fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| {
+                    BoxliteError::Storage(format!(
+                        "Failed to sync COW disk directory {}: {}",
+                        parent.display(),
+                        e
+                    ))
+                })?;
+        }
+        let disk = Disk::new(self.cow_disk_path.clone(), DiskFormat::Qcow2, true); // persistent=true
+
+        tracing::info!(
+            cow_disk = %self.cow_disk_path.display(),
+            base_disk = %self.base_disk_path.display(),
+            virtual_size_mb = self.target_disk_size / (1024 * 1024),
+            "Created container rootfs COW overlay (persistent)"
+        );
+
+        Ok(disk)
+    }
+}
+
+/// Stage a temporary COW disk from the base rootfs without replacing the target path.
 ///
 /// # Arguments
 /// * `rootfs_result` - Result of rootfs preparation (disk image or layers)
 /// * `layout` - Box filesystem layout for disk paths
 /// * `disk_size_gb` - Optional user-specified disk size in GB. If set, the COW disk
 ///   will have this virtual size (or the base disk size, whichever is larger).
-fn create_cow_disk(
+fn stage_cow_disk(
     rootfs_result: &ContainerRootfsPrepResult,
     layout: &crate::runtime::layout::BoxFilesystemLayout,
     disk_size_gb: Option<u64>,
-) -> BoxliteResult<Disk> {
+) -> BoxliteResult<StagedCowDisk> {
     match rootfs_result {
         ContainerRootfsPrepResult::DiskImage {
             base_disk_path,
@@ -267,25 +357,23 @@ fn create_cow_disk(
             };
 
             let cow_disk_path = layout.disk_path();
+            let temp_path = temp_cow_disk_path(&cow_disk_path)?;
             let temp_disk = Qcow2Helper::create_cow_child_disk_unsynced(
                 base_disk_path,
                 BackingFormat::Raw,
-                &cow_disk_path,
+                &temp_path,
                 target_disk_size,
-            )?;
+            )
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp_path);
+            })?;
 
-            // Keep the COW disk across box restarts; delete it only when the box is removed.
-            let disk_path = temp_disk.leak(); // Prevent cleanup
-            let disk = Disk::new(disk_path, DiskFormat::Qcow2, true); // persistent=true
-
-            tracing::info!(
-                cow_disk = %cow_disk_path.display(),
-                base_disk = %base_disk_path.display(),
-                virtual_size_mb = target_disk_size / (1024 * 1024),
-                "Created container rootfs COW overlay (persistent)"
-            );
-
-            Ok(disk)
+            Ok(StagedCowDisk {
+                temp_disk,
+                cow_disk_path,
+                base_disk_path: base_disk_path.clone(),
+                target_disk_size,
+            })
         }
         ContainerRootfsPrepResult::Layers { .. } => Err(BoxliteError::Internal(
             "Layers mode requires overlayfs - disk creation not applicable".into(),
@@ -294,6 +382,37 @@ fn create_cow_disk(
             Err(BoxliteError::Internal("Merged mode not supported".into()))
         }
     }
+}
+
+#[cfg(test)]
+fn create_cow_disk(
+    rootfs_result: &ContainerRootfsPrepResult,
+    layout: &crate::runtime::layout::BoxFilesystemLayout,
+    disk_size_gb: Option<u64>,
+) -> BoxliteResult<Disk> {
+    stage_cow_disk(rootfs_result, layout, disk_size_gb)?.publish()
+}
+
+fn temp_cow_disk_path(cow_disk_path: &std::path::Path) -> BoxliteResult<std::path::PathBuf> {
+    let parent = cow_disk_path.parent().ok_or_else(|| {
+        BoxliteError::Storage(format!(
+            "COW disk path has no parent directory: {}",
+            cow_disk_path.display()
+        ))
+    })?;
+    let file_name = cow_disk_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            BoxliteError::Storage(format!(
+                "Invalid COW disk file name: {}",
+                cow_disk_path.display()
+            ))
+        })?;
+    Ok(parent.join(format!(
+        ".{file_name}.rebuild-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    )))
 }
 
 /// Apply entrypoint, CMD, user, and working directory overrides to the

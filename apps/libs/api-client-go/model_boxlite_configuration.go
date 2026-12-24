@@ -33,6 +33,8 @@ type BoxliteConfiguration struct {
 	LinkedAccountsEnabled bool `json:"linkedAccountsEnabled"`
 	// Whether webhooks are enabled on this deployment
 	WebhooksEnabled *bool `json:"webhooksEnabled,omitempty"`
+	// Whether the Agents console is enabled on this deployment
+	AgentsConsoleEnabled *bool `json:"agentsConsoleEnabled,omitempty"`
 	// System announcements
 	Announcements map[string]Announcement `json:"announcements"`
 	// Pylon application ID
@@ -281,6 +283,38 @@ func (o *BoxliteConfiguration) HasWebhooksEnabled() bool {
 // SetWebhooksEnabled gets a reference to the given bool and assigns it to the WebhooksEnabled field.
 func (o *BoxliteConfiguration) SetWebhooksEnabled(v bool) {
 	o.WebhooksEnabled = &v
+}
+
+// GetAgentsConsoleEnabled returns the AgentsConsoleEnabled field value if set, zero value otherwise.
+func (o *BoxliteConfiguration) GetAgentsConsoleEnabled() bool {
+	if o == nil || IsNil(o.AgentsConsoleEnabled) {
+		var ret bool
+		return ret
+	}
+	return *o.AgentsConsoleEnabled
+}
+
+// GetAgentsConsoleEnabledOk returns a tuple with the AgentsConsoleEnabled field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *BoxliteConfiguration) GetAgentsConsoleEnabledOk() (*bool, bool) {
+	if o == nil || IsNil(o.AgentsConsoleEnabled) {
+		return nil, false
+	}
+	return o.AgentsConsoleEnabled, true
+}
+
+// HasAgentsConsoleEnabled returns a boolean if a field has been set.
+func (o *BoxliteConfiguration) HasAgentsConsoleEnabled() bool {
+	if o != nil && !IsNil(o.AgentsConsoleEnabled) {
+		return true
+	}
+
+	return false
+}
+
+// SetAgentsConsoleEnabled gets a reference to the given bool and assigns it to the AgentsConsoleEnabled field.
+func (o *BoxliteConfiguration) SetAgentsConsoleEnabled(v bool) {
+	o.AgentsConsoleEnabled = &v
 }
 
 // GetAnnouncements returns the Announcements field value
@@ -588,6 +622,9 @@ func (o BoxliteConfiguration) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.WebhooksEnabled) {
 		toSerialize["webhooksEnabled"] = o.WebhooksEnabled
 	}
+	if !IsNil(o.AgentsConsoleEnabled) {
+		toSerialize["agentsConsoleEnabled"] = o.AgentsConsoleEnabled
+	}
 	toSerialize["announcements"] = o.Announcements
 	if !IsNil(o.PylonAppId) {
 		toSerialize["pylonAppId"] = o.PylonAppId
@@ -665,6 +702,7 @@ func (o *BoxliteConfiguration) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "oidc")
 		delete(additionalProperties, "linkedAccountsEnabled")
 		delete(additionalProperties, "webhooksEnabled")
+		delete(additionalProperties, "agentsConsoleEnabled")
 		delete(additionalProperties, "announcements")
 		delete(additionalProperties, "pylonAppId")
 		delete(additionalProperties, "googleTagManagerId")

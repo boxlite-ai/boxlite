@@ -3337,6 +3337,61 @@ paths:
       summary: Get runner by ID
       tags:
       - admin
+  /admin/runners/{id}/draining:
+    get:
+      operationId: adminGetRunnerDrain
+      parameters:
+      - explode: false
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DrainStatusDto"
+          description: ""
+      security:
+      - bearer: []
+      - oauth2:
+        - openid
+        - profile
+        - email
+      summary: Get drain progress and blocked boxes
+      tags:
+      - admin
+    patch:
+      operationId: adminUpdateRunnerDrain
+      parameters:
+      - explode: false
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateDrainDto"
+        required: true
+      responses:
+        "204":
+          description: ""
+      security:
+      - bearer: []
+      - oauth2:
+        - openid
+        - profile
+        - email
+      summary: Start or cancel a runner drain
+      tags:
+      - admin
   /admin/runners/{id}/scheduling:
     patch:
       operationId: adminUpdateRunnerScheduling
@@ -4070,13 +4125,12 @@ paths:
                 $ref: "#/components/schemas/WebhookAppPortalAccess"
           description: App Portal access generated successfully
         "403":
-          description: "Requires an organization owner session, a key with write:webhooks,\
-            \ or a system administrator key"
+          description: Requires a system administrator API key
         "503":
           description: Webhooks are disabled on this deployment (webhooks_disabled)
       security:
       - bearer: []
-      summary: Get Svix Consumer App Portal access for an organization
+      summary: Get portal access with a system administrator API key
       tags:
       - webhooks
   /webhooks/organizations/{organizationId}/send:
@@ -4247,6 +4301,254 @@ paths:
       security:
       - bearer: []
       summary: Ensure a Svix application exists for older clients
+      tags:
+      - webhooks
+  /webhooks/organizations/{organizationId}/callback:
+    delete:
+      operationId: deleteWebhookCallback
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "204":
+          description: Callback removed
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Remove the organization callback
+      tags:
+      - webhooks
+    get:
+      operationId: getWebhookCallback
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallback"
+          description: ""
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Get the organization webhook callback
+      tags:
+      - webhooks
+    put:
+      operationId: saveWebhookCallback
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveWebhookCallback"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallback"
+          description: ""
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallback"
+          description: Synchronization pending
+        "400":
+          description: Expected a public HTTPS callback URL
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Create or update the single organization callback
+      tags:
+      - webhooks
+  /webhooks/organizations/{organizationId}/callback/test:
+    post:
+      operationId: testWebhookCallback
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallbackTest"
+          description: ""
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "429":
+          description: Wait before sending another test
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Send a signed test to the saved callback
+      tags:
+      - webhooks
+  /webhooks/organizations/{organizationId}/callback/tests/{testId}:
+    get:
+      operationId: getWebhookCallbackTest
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: testId
+        required: true
+        schema:
+          format: uuid
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallbackTest"
+          description: ""
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "404":
+          description: "Unknown, expired or superseded test"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Get a callback test delivery result
+      tags:
+      - webhooks
+  /webhooks/organizations/{organizationId}/callback/signing-secret:
+    get:
+      operationId: getWebhookSigningSecret
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookSigningSecret"
+          description: ""
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Reveal the callback signing secret
       tags:
       - webhooks
   /health:
@@ -7485,6 +7787,7 @@ components:
         oidc: ""
         linkedAccountsEnabled: true
         webhooksEnabled: true
+        agentsConsoleEnabled: true
         announcements:
           feature-update:
             text: New feature available!
@@ -7521,6 +7824,10 @@ components:
           type: boolean
         webhooksEnabled:
           description: Whether webhooks are enabled on this deployment
+          example: true
+          type: boolean
+        agentsConsoleEnabled:
+          description: Whether the Agents console is enabled on this deployment
           example: true
           type: boolean
         announcements:
@@ -8130,6 +8437,54 @@ components:
       - unschedulable
       - updatedAt
       - version
+      type: object
+    DrainBoxDto:
+      example:
+        boxId: boxId
+        state: state
+        reason: reason
+      properties:
+        boxId:
+          type: string
+        state:
+          type: string
+        reason:
+          nullable: true
+          type: string
+      required:
+      - boxId
+      - reason
+      - state
+      type: object
+    DrainStatusDto:
+      example:
+        draining: true
+        boxes:
+        - boxId: boxId
+          state: state
+          reason: reason
+        - boxId: boxId
+          state: state
+          reason: reason
+      properties:
+        draining:
+          type: boolean
+        boxes:
+          items:
+            $ref: "#/components/schemas/DrainBoxDto"
+          type: array
+      required:
+      - boxes
+      - draining
+      type: object
+    UpdateDrainDto:
+      example:
+        draining: true
+      properties:
+        draining:
+          type: boolean
+      required:
+      - draining
       type: object
     AdminRegionOverview:
       example:
@@ -9470,6 +9825,84 @@ components:
       - retryCount
       - svixApplicationId
       - updatedAt
+      type: object
+    WebhookCallback:
+      example:
+        status: unconfigured
+        url: url
+        appliedUrl: appliedUrl
+        lastErrorCode: lastErrorCode
+        revision: 0.8008281904610115
+        updatedAt: 2000-01-23T04:56:07.000+00:00
+      properties:
+        status:
+          enum:
+          - unconfigured
+          - pending
+          - active
+          - failed
+          - conflict
+          type: string
+        url:
+          description: "Requested callback URL, or null when unavailable."
+          nullable: true
+          type: string
+        appliedUrl:
+          description: Last confirmed URL while an update is pending or failed.
+          type: string
+        lastErrorCode:
+          type: string
+        revision:
+          type: number
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+      - status
+      - url
+      type: object
+    SaveWebhookCallback:
+      example:
+        url: https://events.example.com/boxlite
+      properties:
+        url:
+          example: https://events.example.com/boxlite
+          maxLength: 2048
+          type: string
+      required:
+      - url
+      type: object
+    WebhookCallbackTest:
+      example:
+        testId: testId
+        status: pending
+        httpStatus: 0.8008281904610115
+        durationMs: 6.027456183070403
+      properties:
+        testId:
+          type: string
+        status:
+          enum:
+          - pending
+          - success
+          - failed
+          type: string
+        httpStatus:
+          type: number
+        durationMs:
+          type: number
+      required:
+      - status
+      - testId
+      type: object
+    WebhookSigningSecret:
+      example:
+        key: key
+      properties:
+        key:
+          type: string
+      required:
+      - key
       type: object
     adminSetOrganizationNestedVirtualization_request:
       additionalProperties: false
