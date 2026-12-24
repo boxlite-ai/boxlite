@@ -181,6 +181,32 @@ describe('hosted Agent proxy', () => {
       )
       expect(await result.json()).toEqual({ org: 'org', box: 'real-box', agent: 'ses_1', title: 'demo' })
     })
+    it('promotes only the requested turn on the resolved Box', async () => {
+      const result = await fetch(base + '/ses_1/turns/msg_a/promote', { method: 'POST' })
+      expect(result.status).toBe(200)
+      expect(await result.json()).toMatchObject({
+        method: 'POST',
+        url: '/v1/boxes/real-box/agents/ses_1/turns/msg_a/promote',
+      })
+      expect(calls).toBe(1)
+      expect(activity).toHaveBeenCalledWith('real-box', expect.any(Date))
+    })
+    it('blocks promotion before contacting the Runner when billing is restricted', async () => {
+      billingAdmission.replace(['org'])
+      const result = await fetch(base + '/ses_1/turns/msg_a/promote', { method: 'POST' })
+      expect(result.status).toBe(403)
+      expect(calls).toBe(0)
+    })
+    it.each([
+      ['GET', '/ses_1/status'],
+      ['GET', '/ses_1/turns/msg_a/items'],
+      ['PATCH', '/ses_1'],
+      ['POST', '/ses_1/turns/msg_a/promote'],
+    ])('refuses read-only access to %s %s', async (method, suffix) => {
+      const result = await fetch(base + suffix, { method, headers: { 'x-read-only': 'true' } })
+      expect(result.status).toBe(403)
+      expect(calls).toBe(0)
+    })
     it('keeps the preview routes private when disabled', async () => {
       delete process.env.AGENTS_CONSOLE_ENABLED
       expect((await fetch(base + '/ses_1/turns')).status).toBe(404)
