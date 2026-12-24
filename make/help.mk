@@ -42,6 +42,7 @@ help:
 	@echo "    make build:apps:dashboard - Build and type-check the dashboard"
 
 	@echo "    make build:apps:api - Compile the production API"
+	@echo "    make typecheck:apps:api - Type-check the API and its specs"
 	@echo "    make build:apps:ci-listener - Build the shared TypeScript CI Listener core"
 	@echo "    make build:apps:github-ci-runner - Build the standalone Node CI Listener"
 	@echo "    make github-ci-runner-image - Build the local Node Listener image"

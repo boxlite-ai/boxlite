@@ -133,9 +133,27 @@ test('dashboard production checks run after a passing or failing preview, but sk
   }
 })
 
+test('CI Listener tests run beside the API tests with the same selection and database', () => {
+  const { api, 'ci-listener': listener, 'test-conclusion': conclusion } = workflow('test.yml').jobs
+  assert.ok(listener, 'the CI Listener suites need their own job')
+  assert.equal(listener.needs, 'changes', 'waiting for API Tests would make the suites serial again')
+  assert.equal(listener.if, api.if)
+  assert.deepEqual(listener.services.postgres, api.services.postgres)
+  for (const name of ['DB_HOST', 'DB_PORT', 'DB_USERNAME', 'DB_PASSWORD', 'DB_DATABASE']) {
+    assert.equal(listener.env[name], api.env[name], name)
+  }
+  const commands = (job: any) => job.steps.map((step: any) => step.run ?? '').join('\n')
+  for (const target of ['coverage:ci-listener', 'coverage:github-ci-runner']) {
+    assert.ok(commands(listener).includes(target), target)
+    assert.ok(!commands(api).includes(target), `${target} must not run twice`)
+  }
+  assert.ok(conclusion.needs.includes('ci-listener'))
+})
+
 for (const [name, job, matrix] of [
   ['release-box-images.yml', 'release', false],
   ['test.yml', 'api', false],
+  ['test.yml', 'ci-listener', false],
   ['test.yml', 'rust', true],
   ['test.yml', 'go', true],
 ] as const) {
