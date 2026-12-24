@@ -11,7 +11,7 @@
 //! Session::turn  ──tunnel► GET  inbox, history newest-first,
 //!                          then pending requests while the turn runs
 //! Session::get_state ────► GET  inbox, history back to the last idle marker,
-//!                          then pending requests of the running input
+//!                          then pending requests of the running inputs
 //! Session::events ─tunnel► GET  /api/event (SSE: all sessions, live only)
 //! ```
 //!
@@ -395,8 +395,9 @@ impl AgentBackend for Session {
                     next_input: observed.next_input,
                     continued: &observed.continued,
                 };
-                let requests = self
-                    .pending_requests(turn_id, &observed.steps, window)
+                let requests = PendingRequests::read(self)
+                    .await?
+                    .claim(self, turn_id, &observed.steps, window)
                     .await?;
                 let status = if requests.is_empty() {
                     AgentTurnStatus::Running
@@ -419,7 +420,8 @@ impl AgentBackend for Session {
     /// the oldest of those inputs still running, so a steered input leaves
     /// the turn it joined active, and a queued one becomes active in turn.
     /// Requests come from every running input, because a step after a
-    /// steered input belongs to that input.
+    /// steered input belongs to that input. The request lists are read once
+    /// however many inputs run, so the server in the Box cannot multiply reads.
     async fn get_state(&self) -> BoxliteResult<AgentState> {
         let inbox = self
             .server
@@ -442,16 +444,20 @@ impl AgentBackend for Session {
         let running = running_inputs(&busy_period);
         let active_turn_id = running.first().map(|(_, turn_id, _)| (*turn_id).to_owned());
         let mut requests = Vec::new();
-        for (input, turn_id, observed) in &running {
-            let window = TurnWindow {
-                started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
-                next_input: observed.next_input,
-                continued: &observed.continued,
-            };
-            requests.extend(
-                self.pending_requests(turn_id, &observed.steps, window)
-                    .await?,
-            );
+        if !running.is_empty() {
+            let mut pending = PendingRequests::read(self).await?;
+            for (input, turn_id, observed) in &running {
+                let window = TurnWindow {
+                    started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
+                    next_input: observed.next_input,
+                    continued: &observed.continued,
+                };
+                requests.extend(
+                    pending
+                        .claim(self, turn_id, &observed.steps, window)
+                        .await?,
+                );
+            }
         }
         let status = if active_turn_id.is_some() || !queued_turn_ids.is_empty() {
             AgentStatus::Busy
@@ -525,7 +531,8 @@ impl Session {
         'pages: for _ in 0..HISTORY_MAX_PAGES {
             let page = self.history_page(cursor.as_deref()).await?;
             let messages = page["data"].as_array().cloned().unwrap_or_default();
-            for message in &messages {
+            // The server in the Box chooses the page; keep only the size asked for.
+            for message in messages.iter().take(HISTORY_PAGE) {
                 if message["type"] == "idle" {
                     break 'pages;
                 }
@@ -633,52 +640,6 @@ impl Session {
         }
     }
 
-    /// Pending permissions and questions that block this turn: those naming
-    /// one of its steps, and those in subagent sessions the turn claims.
-    async fn pending_requests(
-        &self,
-        turn_id: &str,
-        steps: &[String],
-        window: TurnWindow<'_>,
-    ) -> BoxliteResult<Vec<AgentRequest>> {
-        let permissions = self.list_pending(RequestKind::Permission).await?;
-        let forms = self.list_pending(RequestKind::Question).await?;
-        let candidates = permissions["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|request| {
-                (
-                    request,
-                    &request["sessionID"],
-                    &request["source"]["messageID"],
-                    RequestKind::Permission,
-                )
-            })
-            .chain(forms["data"].as_array().into_iter().flatten().map(|form| {
-                (
-                    form,
-                    &form["sessionID"],
-                    &form["metadata"]["tool"]["messageID"],
-                    RequestKind::Question,
-                )
-            }));
-        let mut owners = SubagentOwners::default();
-        let mut requests = Vec::new();
-        for (native, session_id, message_id, kind) in candidates {
-            let Some(session_id) = session_id.as_str() else {
-                continue;
-            };
-            if owners
-                .request_blocks_turn(self, (session_id, message_id), steps, window)
-                .await?
-            {
-                requests.push(kind.request(turn_id, native));
-            }
-        }
-        Ok(requests)
-    }
-
     fn turn_state(
         &self,
         turn_id: &str,
@@ -702,6 +663,61 @@ impl Session {
             HISTORY_PAGE * HISTORY_MAX_PAGES,
             self.id
         ))
+    }
+}
+
+/// The pending permissions and questions of the session's project, read once
+/// and handed to the turns they block. A request goes to at most one turn.
+struct PendingRequests {
+    unclaimed: Vec<(Value, RequestKind)>,
+    owners: SubagentOwners,
+}
+
+impl PendingRequests {
+    async fn read(session: &Session) -> BoxliteResult<Self> {
+        let permissions = session.list_pending(RequestKind::Permission).await?;
+        let forms = session.list_pending(RequestKind::Question).await?;
+        let of_kind = |list: &Value, kind: RequestKind| {
+            let requests = list["data"].as_array().cloned().unwrap_or_default();
+            requests.into_iter().map(move |request| (request, kind))
+        };
+        Ok(Self {
+            unclaimed: of_kind(&permissions, RequestKind::Permission)
+                .chain(of_kind(&forms, RequestKind::Question))
+                .collect(),
+            owners: SubagentOwners::default(),
+        })
+    }
+
+    /// Take the requests that block this turn: those naming one of its steps,
+    /// and those in subagent sessions the turn claims.
+    async fn claim(
+        &mut self,
+        session: &Session,
+        turn_id: &str,
+        steps: &[String],
+        window: TurnWindow<'_>,
+    ) -> BoxliteResult<Vec<AgentRequest>> {
+        let mut claimed = Vec::new();
+        let mut unclaimed = Vec::with_capacity(self.unclaimed.len());
+        for (native, kind) in std::mem::take(&mut self.unclaimed) {
+            let blocks_turn = match native["sessionID"].as_str() {
+                Some(owner) => {
+                    let source = (owner, kind.source_message(&native));
+                    self.owners
+                        .request_blocks_turn(session, source, steps, window)
+                        .await?
+                }
+                None => false,
+            };
+            if blocks_turn {
+                claimed.push(kind.request(turn_id, &native));
+            } else {
+                unclaimed.push((native, kind));
+            }
+        }
+        self.unclaimed = unclaimed;
+        Ok(claimed)
     }
 }
 

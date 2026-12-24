@@ -1486,8 +1486,7 @@ async fn a_steered_input_leaves_the_turn_it_joined_active() {
         user("msg_1", 10.0),
         earlier_idle(),
     ]);
-    // Both inputs are still running, so each one's requests are read.
-    let (session, _) = scripted_session(vec![empty(), page, empty(), empty(), empty(), empty()]);
+    let (session, _) = scripted_session(vec![empty(), page, empty(), empty()]);
 
     let state = session.get_state().await.unwrap();
 
@@ -1503,20 +1502,11 @@ async fn a_request_raised_after_a_steered_input_is_listed() {
         user("msg_1", 10.0),
         earlier_idle(),
     ]);
-    let permissions = || {
-        ok(json!({ "data": [{
-            "id": "per_2", "sessionID": "ses_test", "action": "edit",
-            "resources": ["a.txt"], "source": { "messageID": "msg_4" },
-        }] }))
-    };
-    let (session, _) = scripted_session(vec![
-        empty(),
-        page,
-        permissions(),
-        empty(),
-        permissions(),
-        empty(),
-    ]);
+    let permissions = ok(json!({ "data": [{
+        "id": "per_2", "sessionID": "ses_test", "action": "edit",
+        "resources": ["a.txt"], "source": { "messageID": "msg_4" },
+    }] }));
+    let (session, requests) = scripted_session(vec![empty(), page, permissions, empty()]);
 
     let state = session.get_state().await.unwrap();
 
@@ -1528,6 +1518,23 @@ async fn a_request_raised_after_a_steered_input_is_listed() {
         .map(|request| (request.id.as_str(), request.turn_id.as_str()))
         .collect();
     assert_eq!(listed, [("per_2", "msg_3")]);
+    // Both inputs are still running; the request lists are read once for both.
+    assert_eq!(request_lines(&requests).len(), 4);
+}
+
+#[tokio::test]
+async fn an_oversized_page_cannot_multiply_the_reads() {
+    // A server in the Box controls this response; only the page size asked for counts.
+    let inputs = (0..120)
+        .map(|index| user(&format!("msg_u{index}"), 1000.0 - f64::from(index)))
+        .collect();
+    let page = ok(json!({ "data": Value::Array(inputs) }));
+    let (session, requests) = scripted_session(vec![empty(), page, empty(), empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_u49"));
+    assert_eq!(request_lines(&requests).len(), 4);
 }
 
 #[tokio::test]
