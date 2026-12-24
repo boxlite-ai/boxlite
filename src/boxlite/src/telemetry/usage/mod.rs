@@ -64,6 +64,8 @@ use std::{
 #[derive(Clone, Default)]
 pub struct Usage(Option<Arc<Origin>>);
 
+/// The client that produced a record, shared by its runtime and resource handles.
+/// The backend URL's origin is only used to classify the client at construction.
 struct Origin {
     root: PathBuf,
     context: Context,

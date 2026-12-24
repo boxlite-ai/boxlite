@@ -282,9 +282,12 @@ mod tests {
                 counts: [("execution.start".into(), 10)].into(),
             },
             batch_id: Uuid::new_v4(),
-            counts: [("execution.wait".into(), 1), ("opt.exec.async".into(), 1)].into(),
+            counts: [("opt.exec.async".into(), 1)].into(),
         };
         assert!(!CountReport::try_from(&batch).unwrap().has_activity);
+        batch.counts.insert("execution.wait".into(), 1);
+        assert!(CountReport::try_from(&batch).unwrap().has_activity);
+        batch.counts.remove("execution.wait");
         batch.counts.insert("execution.start".into(), 1);
         assert!(CountReport::try_from(&batch).unwrap().has_activity);
         for (key, n) in [

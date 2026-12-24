@@ -79,7 +79,10 @@ impl Origin {
                 if let Some(id) = event.box_ref {
                     event.box_ref = Some(state.reference("client", &id.to_string())?);
                 }
-                state.append(endpoint, &self.context, event)?;
+                // A full journal must still let this call start a due uploader.
+                if state.append(endpoint, &self.context, event).is_err() {
+                    tracing::debug!("trace not appended");
+                }
                 None
             }
             Record::Count(..) => {

@@ -171,7 +171,14 @@ impl CheckpointHandle {
         self.backend()?
             .create(source, name, options)
             .await
-            .inspect(|_| self.usage.count(&keys))
+            .inspect(|info| {
+                self.usage.count(&keys);
+                // The caller can supply an alias. Only the response identifies the source Box.
+                if let Some(id) = crate::BoxID::parse(&info.source_box_id) {
+                    self.usage
+                        .trace(crate::telemetry::Kind::Checkpoint, &id, true, None);
+                }
+            })
     }
 
     pub async fn list(&self) -> BoxliteResult<Vec<CheckpointInfo>> {

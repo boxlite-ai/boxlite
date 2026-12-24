@@ -194,6 +194,53 @@ fn relative_client_finds_its_packaged_uploader() {
 }
 
 #[test]
+fn query_only_clients_report_activity_once_and_in_the_delta() {
+    const NAME: &str = "query_only_clients_report_activity_once_and_in_the_delta";
+    if env::var_os("BOXLITE_QUERY_CHILD").is_some() {
+        Usage::new(Sdk::Python, None).count(&["box.list"]);
+        Usage::new(Sdk::Cli, None).count(&["cli.list"]);
+        return;
+    }
+    let (_tmp, root, listener, state) = package_client();
+    let launch = || {
+        let status = child(&root, &listener, NAME)
+            .env("BOXLITE_QUERY_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    launch();
+    let sdk = receive(&listener, "204 No Content");
+    let cli = receive(&listener, "204 No Content");
+    assert_eq!(sdk["active_today"]["sdk"], "python");
+    assert_eq!(cli["active_today"]["source"], "cli");
+    assert_eq!(sdk["installation_id"], cli["installation_id"]);
+    launch();
+    advance_deadline(&state);
+    let mut uploader = Command::new(root.join("boxlite-telemetry-upload"))
+        .env_clear()
+        .env("HOME", &root)
+        .env("XDG_STATE_HOME", &root)
+        .env(
+            "BOXLITE_TELEMETRY_URL",
+            format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
+        )
+        .spawn()
+        .unwrap();
+    let delta = receive(&listener, "204 No Content");
+    assert!(uploader.wait().unwrap().success());
+    let rows = delta["pending_days"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for key in ["box.list", "cli.list"] {
+        assert!(
+            rows.iter()
+                .any(|row| row["counts"][key] == 2 && row["has_activity"] == true)
+        );
+    }
+    assert!(listener.accept().is_err());
+}
+
+#[test]
 fn detached_upload() {
     if let Some(kind) = env::var_os("BOXLITE_TEST_USAGE_CHILD") {
         let (sdk, backend) = match kind.to_str().unwrap() {

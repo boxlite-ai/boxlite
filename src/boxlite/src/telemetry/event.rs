@@ -15,6 +15,8 @@ pub(crate) enum Kind {
     Remove,
     #[serde(rename = "box.snapshot.create")]
     Snapshot,
+    #[serde(rename = "box.checkpoint.create")]
+    Checkpoint,
     #[serde(rename = "box.clone")]
     Clone,
 }

@@ -96,7 +96,7 @@ impl Context {
             {
                 return Err(io::Error::other("invalid telemetry counter"));
             }
-            has_activity |= *class == "A";
+            has_activity |= activates_day(class);
         }
         Ok(has_activity)
     }
@@ -138,8 +138,15 @@ pub(super) struct Snapshot {
     pub counts: BTreeMap<String, u64>,
 }
 
+// First-use markers and backfilled deltas must agree on what counts as usage.
+fn activates_day(class: &str) -> bool {
+    matches!(class, "A" | "Q")
+}
+
 pub(super) fn active(key: &str) -> bool {
-    FEATURES.contains(&(key, "A"))
+    FEATURES
+        .iter()
+        .any(|(name, class)| *name == key && activates_day(class))
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {
@@ -313,7 +320,9 @@ mod tests {
             127
         );
         assert!(active("execution.start"));
-        assert!(!active("box.list"));
+        assert!(active("box.list"));
+        assert!(active("cli.list"));
+        assert!(!active("opt.exec.async"));
         let root = tempfile::tempdir().unwrap();
         let day = chrono::Utc::now().date_naive();
         let ctx = Context::new(Sdk::Go, Backend::Cloud).unwrap();

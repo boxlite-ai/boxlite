@@ -1168,6 +1168,53 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn telemetry_checkpoint_uses_the_resolved_source_box() {
+        use crate::telemetry::{Kind, Sdk, receiver::Receiver};
+
+        const INVALID_SOURCE: &str = r#"{"id":"disk","name":"backup","source_box_id":"bad/id","created_at":"2026-01-01T00:00:00Z","size_bytes":512}"#;
+        let (port, server) = exchange_server(vec![
+            (201, CHECKPOINT_RESPONSE),
+            (200, MEMORY_CHECKPOINTS_ENABLED),
+            (201, FULL_CHECKPOINT_CREATING),
+            (201, INVALID_SOURCE),
+            (400, r#"{"message":"rejected","code":"invalid_argument"}"#),
+        ])
+        .await;
+        let mut runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(format!(
+            "http://127.0.0.1:{port}"
+        )))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let receiver = Receiver::bind().await;
+        runtime.usage = receiver.start(home.path(), Sdk::Rust).0;
+        runtime.usage.trace(
+            Kind::Start,
+            &crate::BoxID::parse("source").unwrap(),
+            true,
+            None,
+        );
+        let checkpoints = runtime.checkpoints();
+        checkpoints.create("alias", None).await.unwrap();
+        checkpoints
+            .create_with_options("alias", None, FULL_CHECKPOINT_OPTIONS)
+            .await
+            .unwrap();
+        checkpoints.create("alias", None).await.unwrap();
+        assert!(checkpoints.create("alias", None).await.is_err());
+        assert_eq!(server.await.unwrap().len(), 5);
+        let body = receiver.next().await.body;
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        for event in &events[1..] {
+            assert_eq!(event["event"], "box.checkpoint.create");
+            assert_eq!(event["box_ref"], events[0]["box_ref"]);
+            assert_eq!(event["success"], true);
+            assert!(!event.to_string().contains("backup"));
+            assert!(!event.to_string().contains("alias"));
+        }
+    }
+
+    #[tokio::test]
     async fn checkpoint_disk_create_uses_legacy_json() {
         use crate::BoxliteRuntime;
 

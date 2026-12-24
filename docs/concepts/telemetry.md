@@ -158,8 +158,9 @@ The [feature registry](../../src/boxlite/src/telemetry/usage/features.tsv)
 assigns each client feature a permanent one-based line number. Append new
 rows only.
 
-A activates daily usage, Q counts a query, and O counts an observed
-option of a successful call. Registering a key does not enable collection.
+Actions (A) and queries (Q) both activate daily usage. Options (O) describe
+successful calls and cannot activate a day by themselves.
+Registering a key does not enable collection.
 
 A system user shares one random UUID across backends. On each UTC day the
 first active call for each client and backend pair triggers its own
@@ -167,7 +168,8 @@ first active call for each client and backend pair triggers its own
 `local`, `self_hosted` and `cloud` independently. A Go call through C
 belongs to Go. Processes sharing the user state share the same daily slots.
 Changing versions or switching between two self-hosted URLs does not
-create another slot. Query-only calls do not activate a pair.
+create another slot. For example, the first successful `box.list` counts
+as activity even if that client never creates a Box.
 
 CLI uses `source=cli` and `cli_version`, omitting
 SDK fields. The service counts distinct UUIDs in each requested dimension.
@@ -248,13 +250,19 @@ day, activity flag or counts rejects the whole request with HTTP 400. The receiv
 accept this format before clients start uploading.
 
 The sender validates names and client-specific keys before upload. It sets
-`has_activity` on each count batch if any increment in that batch is class A.
-This lets the receiver recover a missed active day from counts alone. A
-query-only batch stays inactive even after an earlier active batch that day.
+`has_activity` on each count batch if any increment in that batch is class A or Q.
+This lets the receiver recover a missed active day from counts alone.
+
 Events never activate a user. Deduplicate them by UUID and event ID.
 
-Only `box.create`, `box.start`, `box.stop`, `box.remove`, `box.snapshot.create`
-and `box.clone` can produce traces. Command execution contributes counters
+Only `box.create`, `box.start`, `box.stop`, `box.remove`, `box.snapshot.create`,
+`box.checkpoint.create` and `box.clone` can produce traces.
+
+Checkpoint creation records REST acceptance, including a response in the
+`creating` state. The client derives the Box reference from the returned
+source Box ID. It skips the trace if that ID is invalid.
+
+Command execution contributes counters
 such as `execution.start` and `execution.wait`. The client omits individual
 execution records, durations and exit codes, including when reading pending
 journals.
@@ -277,8 +285,11 @@ on a local filesystem with working locks.
 Keep this directory across SDK upgrades. Exclude it from machine images
 to avoid copying one user's UUID to other machines.
 
-Each series uses a fixed-size mmap file for one UTC day. Producers
-increment registered counters atomically. The sender reads each counter
+Each destination stores one 4 KiB mmap file per UTC day and counter series.
+Source, SDK, client version, runtime version, backend and CI label define a series.
+Processes with matching dimensions share the same file and acknowledgement.
+
+Producers increment registered counters atomically. The sender reads each counter
 atomically, so a call that changes several counters can straddle two
 snapshots. The next upload covers any increments after each counter was read.
 
@@ -290,8 +301,23 @@ The periodic deadline expires the cache.
 Disabling collection from the CLI unlinks pending files.
 
 The trace journal uses a private random seed to derive a stable Box
-reference within a resource namespace. Clients append to one `active.jsonl` per
-destination and UTC day, capped at 16 MiB.
+reference within a resource namespace. All clients and backends append to one
+`active.jsonl` per destination and UTC day. Each line carries its own dimensions.
+
+For each destination, producers share a 4 MiB trace budget per reporting
+period. The client reserves one byte for the opening JSON array bracket.
+Both the active file and total new lines in a period are limited to
+4,194,303 bytes.
+
+The locked `trace.bytes` counter tracks reservations across
+processes, midnight and file rotation. A failed write can consume its reservation.
+
+Only a claim that advances the periodic deadline resets the budget, even if
+the upload later fails. A daily marker alone or an acknowledgement does not.
+
+Once full, the client drops new trace lines and continues counting and checking
+deadlines. Unsent files from earlier periods still count toward the
+[user storage budget](#local-limits-and-release-checks).
 
 Each writer locks the file and
 checks that it still names the active journal before appending. The sender
@@ -329,6 +355,29 @@ pair's activity from these counts.
 
 Each client checks whether an upload is due when recording usage. Clients
 share a persisted deadline and use short leases to avoid redundant launches.
+
+Two Python Cloud processes share the same first-use lease. On the same UTC day
+it suppresses repeat launches for ten seconds, even if startup fails.
+
+```text
+Time    Python A                Python B                  Uploader
+0 s     lock, stamp, launch ────────────────────────────► exits before claim
+        unlock
+1 s                             lock, see stamp, skip
+10 s                            new call, lock, stamp
+                                launch, unlock ─────────► claim in schedule.json
+                                                          POST active_today
+11 s    see attempted slot, skip
+```
+
+| Coordination file | What it protects |
+| --- | --- |
+| `writers.lock`, `state.lock` | Preference changes exclude ordinary writers and uploader bookkeeping during cleanup |
+| `init.lock`, `notice.lock` | First publication of counter files or salt, and the interactive CLI notice respectively |
+| `register-*.lock`, `schedule.lock` | Select a registering client and serialize changes to the shared schedule |
+| `first-*.lock`, `periodic-*.lock` | Check and update a launch lease per client/backend pair or receiver respectively |
+| `marker.lock`, `sender.lock` | Serialize marker requests separately from count and trace uploads |
+| `active.jsonl`, `trace.bytes` | Coordinate appends with sealing and enforce the shared period budget |
 
 Creating a runtime adds no timer thread. If a deadline passes during idle
 time, delivery waits for the next record, even if the process stays open.
@@ -401,9 +450,10 @@ Concurrent clients can publish together. Cleanup takes an exclusive lock
 and uses the runtime cache expiry rules. If the cleaner still holds the
 lock after a 1 ms retry budget, the client leaves the upload pending.
 
-The official HTTPS API origin is classified as Cloud. Other HTTP(S)
-origins are classified as self-hosted. Custom Cloud domains require a
-trusted mapping before they can be classified as Cloud.
+The client extracts the origin from the configured backend URL. Only
+`https://api.boxlite.ai` matches Cloud, including the default port 443
+and any path. All other HTTP(S) origins, including custom domains,
+are classified as self-hosted.
 
 A streamed download counts once at clean EOF. Dropping the stream early
 or observing an error prevents counting. An accepted execution counts

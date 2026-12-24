@@ -17,7 +17,6 @@ use super::{
 use crate::telemetry::event::Event;
 
 pub(super) const LIMIT: usize = 4 * 1024 * 1024;
-const LOCAL_LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Trace {
@@ -90,10 +89,7 @@ impl State {
             if last[0] != b'\n' {
                 line.insert(0, b'\n');
             }
-            if current + line.len() as u64 > LOCAL_LIMIT {
-                return self.exhausted();
-            }
-            self.reserve_append(current, line.len() as u64)?;
+            let _budget = self.reserve_trace(endpoint, current, line.len() as u64)?;
             return file.write_all(&line);
         }
         Err(io::Error::other("journal rotated during append"))
@@ -147,6 +143,53 @@ fn read_lines(path: &Path) -> io::Result<Vec<Trace>> {
 mod tests {
     use super::*;
     use crate::telemetry::{Kind, Sdk, usage::counts::Backend};
+
+    #[test]
+    fn trace_budget_is_shared_until_the_periodic_claim() {
+        use crate::telemetry::usage::schedule::Target;
+        use chrono::{Duration, Utc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let state = State::acquire(&root).unwrap();
+        let sdk = Context::new(Sdk::Python, Backend::Cloud).unwrap();
+        let cli = Context::new(Sdk::Cli, Backend::Local).unwrap();
+        let today = Utc::now().date_naive();
+        let midnight = today.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let start = midnight - Duration::minutes(30);
+        let mut schedule = state.schedule(start, 1).unwrap();
+        schedule
+            .register(&state, "one", &sdk, &Target::current(), start, true)
+            .unwrap();
+        let mut event = Event::new(Kind::Start, true, None, Some(Uuid::new_v4()));
+        event.timestamp = start;
+        let path = state
+            .day_dir("one", start.date_naive())
+            .join("active.jsonl");
+        state.append("one", &sdk, event.clone()).unwrap();
+        let length = fs::metadata(&path).unwrap().len() as usize;
+        for _ in 1..(LIMIT - 1) / length {
+            state.append("one", &sdk, event.clone()).unwrap();
+        }
+        assert!(state.append("one", &sdk, event.clone()).is_err());
+        assert!(fs::metadata(&path).unwrap().len() <= LIMIT as u64);
+        let old = state.pending("one", start.date_naive()).unwrap();
+        state.confirm("one", &old, today).unwrap();
+        let writer = State::producer(&root).unwrap();
+        let mut schedule = state.schedule(midnight, 1).unwrap();
+        schedule
+            .register(&state, "one", &cli, &Target::current(), midnight, true)
+            .unwrap();
+        schedule.claim(&state, midnight, "one").unwrap().unwrap();
+        event.timestamp = midnight;
+        assert!(writer.append("one", &sdk, event.clone()).is_err());
+        writer.append("two", &sdk, event.clone()).unwrap();
+        let due = start + Duration::hours(1);
+        schedule.claim(&state, due, "one").unwrap().unwrap();
+        event.timestamp = due;
+        writer.append("one", &cli, event).unwrap();
+    }
+
     #[test]
     fn sampling_omits_execution_lines_without_losing_the_box() {
         let tmp = tempfile::tempdir().unwrap();

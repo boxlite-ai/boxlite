@@ -212,10 +212,19 @@ impl Schedule {
                 .ok_or_else(|| io::Error::other("unknown first use"))?;
             slot.attempted = true;
         }
-        if self.deadline(endpoint).is_some_and(|next| next <= now) {
+        let budget = if self.deadline(endpoint).is_some_and(|next| next <= now) {
             self.advance(now, endpoint);
-        }
+            state.existing_trace_budget(endpoint)
+        } else {
+            None
+        };
         self.store(state)?;
+        // A failed reset can only reduce trace capacity. Keep counts and DAU independent.
+        if let Some(budget) = budget
+            && budget.set_len(0).is_err()
+        {
+            tracing::debug!("trace budget reset failed");
+        }
         Ok(Some(task))
     }
 
