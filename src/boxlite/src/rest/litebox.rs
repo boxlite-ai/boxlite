@@ -775,12 +775,35 @@ fn mount_path<'a>(path: &'a Path, field: &str) -> BoxliteResult<&'a str> {
 
 #[async_trait]
 impl BoxNetworkBackend for RestBox {
+    async fn set_managed_proxy(&self, proxy: Option<&str>) -> BoxliteResult<crate::ProxyMutation> {
+        self.client
+            .replace_managed_binding(&self.box_id_str(), proxy)
+            .await
+    }
+
+    async fn managed_proxy_status(&self) -> BoxliteResult<crate::ManagedProxyStatus> {
+        self.client.require_managed_proxy().await?;
+        self.client
+            .read_managed_proxy_status(&self.box_id_str())
+            .await
+    }
+
     async fn update_inbound(&self, config: InboundNetworkConfig) -> BoxliteResult<()> {
         self.client
             .put_no_content(
                 &format!("/boxes/{}/network/inbound", self.box_id_str()),
                 &config,
             )
+            .await
+    }
+
+    async fn update_outbound_with_udp(
+        &self,
+        config: OutboundNetworkConfig,
+        udp: crate::OutboundUdpMode,
+    ) -> BoxliteResult<()> {
+        self.client
+            .replace_managed_policy(&self.box_id_str(), config, udp)
             .await
     }
 

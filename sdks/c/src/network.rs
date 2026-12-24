@@ -45,8 +45,9 @@ async fn connection_fd(
 
 /// Opaque handle for network operations on a box.
 pub struct BoxNetworkHandle {
-    handle: CoreNetworkHandle,
-    tokio_rt: Arc<TokioRuntime>,
+    pub(crate) liveness: Arc<crate::runtime::RuntimeLiveness>,
+    pub(crate) handle: CoreNetworkHandle,
+    pub(crate) tokio_rt: Arc<TokioRuntime>,
     queue: Arc<EventQueue>,
 }
 
@@ -224,6 +225,7 @@ pub unsafe extern "C" fn boxlite_box_network(
         *out_network = ptr::null_mut();
         let handle_ref = &*handle;
         *out_network = Box::into_raw(Box::new(BoxNetworkHandle {
+            liveness: Arc::clone(&handle_ref.liveness),
             handle: handle_ref.handle.network(),
             tokio_rt: handle_ref.tokio_rt.clone(),
             queue: handle_ref.queue.clone(),
@@ -933,6 +935,7 @@ mod tests {
                 .unwrap();
         let litebox = tokio_rt.block_on(runtime.get("box1")).unwrap().unwrap();
         let network = BoxNetworkHandle {
+            liveness: Arc::new(crate::runtime::RuntimeLiveness::new()),
             handle: litebox.network(),
             tokio_rt,
             queue: Arc::new(EventQueue::new()),

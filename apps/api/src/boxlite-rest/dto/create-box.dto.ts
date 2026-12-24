@@ -20,6 +20,7 @@ import {
   IsArray,
   Min,
   IsIn,
+  Matches,
   MaxLength,
   MinLength,
   Validate,
@@ -84,6 +85,14 @@ class IsOutboundPolicyCombinationConstraint implements ValidatorConstraintInterf
 }
 
 export class OutboundNetworkSpecDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @Matches(/^[a-z0-9][a-z0-9-]{0,62}(?![\s\S])/)
+  proxy?: string
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn(['blocked', 'proxy'])
+  udp?: 'blocked' | 'proxy'
+
   @IsIn(['enabled', 'disabled'])
   mode: 'enabled' | 'disabled'
 

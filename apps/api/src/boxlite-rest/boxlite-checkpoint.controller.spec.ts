@@ -4,6 +4,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
   RequestTimeoutException,
   ServiceUnavailableException,
@@ -151,6 +152,17 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
         {
           provide: OrganizationUserService,
           useValue: {
+            assertProxyAccess: async (
+              actor: { organizationId: string; userId: string; apiKey?: { permissions: Permission[] } },
+              permissions: Permission[],
+            ) => {
+              if (
+                actor.userId !== 'owner' ||
+                ![organizationId, secondOrg].includes(actor.organizationId) ||
+                !permissions.every((permission) => actor.apiKey?.permissions.includes(permission))
+              )
+                throw new ForbiddenException()
+            },
             findOneCached: async (org: string, userId: string) =>
               [organizationId, secondOrg].includes(org)
                 ? { organizationId: org, userId, role: OrganizationMemberRole.OWNER }

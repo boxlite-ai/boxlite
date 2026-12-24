@@ -493,6 +493,37 @@ describe('/mcp', () => {
     }
   })
 
+  it.each([
+    ['"checkpoint_id":"bound","checkpoint_id":"direct"', ''],
+    ['"checkpoint_id":"direct","checkpoint_\\u0069d":"bound"', 'cached-create'],
+  ])('rejects ambiguous checkpoint selection before MCP dispatch (%s)', async (fields, key) => {
+    const dispatch = jest.spyOn(app.get(McpDispatcher), 'call')
+    try {
+      const body =
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"createBox","arguments":{"body":{' +
+        fields +
+        '}}}}'
+      const response = await post(app, '/mcp', body, {
+        authorization: 'Bearer good',
+        'content-type': 'application/json',
+        ...(key ? { 'idempotency-key': key } : {}),
+      })
+      expect(response.status).toBe(400)
+      expect(response.text).not.toContain('bound')
+      expect(dispatch).not.toHaveBeenCalled()
+    } finally {
+      dispatch.mockRestore()
+    }
+  })
+
+  it('checks shadowed MCP selectors while preserving unrelated calls', async () => {
+    const headers = { authorization: 'Bearer good', 'content-type': 'application/json' }
+    const body =
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"createBox","name":"listBoxes","arguments":{}}}'
+    expect((await post(app, '/mcp', body, headers)).status).toBe(400)
+    expect((await post(app, '/mcp', body.replace('createBox', 'getBox'), headers)).status).toBe(200)
+  })
+
   it('reads no body before authentication: an oversized unauthenticated call gets the counted 401', async () => {
     failedAuth.incrementFailedAuth.mockClear()
 

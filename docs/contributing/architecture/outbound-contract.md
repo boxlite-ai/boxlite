@@ -251,7 +251,9 @@ Send an explicit empty list to clear denials. Persist that marker for port or IP
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.
 
-The future public proxy reference belongs at `network.outbound.proxy`; a Box selects at most one registration.
+Set `network.outbound.proxy` to one organization proxy name when creating a Cloud Box.
+To change only the binding, send `{"proxy":"corp"}` or `{"proxy":null}` to the Box outbound PUT.
+Omit the rules so a concurrent policy update survives the switch.
 Proxy credentials use a separate host-only channel and do not enter Guest configuration, ordinary Box options, or exports.
 
 ## Ordinary replacement

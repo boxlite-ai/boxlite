@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { Reflector } from '@nestjs/core'
 import { ConfigService } from '@nestjs/config'
 import { TypedConfigService } from '../config/typed-config.service'
+import { ProxyCredentialCipher } from '../box/outbound-proxy/proxy-credential-cipher'
 import { Test } from '@nestjs/testing'
 import { ValidationPipe, type INestApplication } from '@nestjs/common'
 import type { AddressInfo } from 'net'
@@ -63,6 +64,7 @@ describe('BoxLite REST routing', () => {
       // present, so one that shadowed PUT network/inbound would fail below.
       [BoxliteConfigController, BoxliteBoxController, BoxliteProxyController],
       [
+        { provide: ProxyCredentialCipher, useValue: new ProxyCredentialCipher(undefined) },
         {
           provide: TypedConfigService,
           useValue: new TypedConfigService(
@@ -272,6 +274,16 @@ describe('BoxLite REST routing', () => {
     }
   })
 
+  it.each(['corp', null])('changes only the proxy to %p without defaulting rules', async (proxy) => {
+    await startRoutingTestApp()
+    const rules = ['service.example']
+    setOutboundNetwork.mockResolvedValueOnce({ outboundEnabled: true, outboundAllowNet: rules })
+    const response = await put('/api/v1/boxes/box-1/network/outbound', { proxy })
+    expect(response.status).toBe(200)
+    expect(setOutboundNetwork).toHaveBeenCalledWith('box-1', { proxy }, 'org-123')
+    expect(await response.json()).toEqual({ mode: 'enabled', allow_net: rules, proxy })
+  })
+
   it('reports a stored empty outbound allowlist as an empty list', async () => {
     await startRoutingTestApp()
     setOutboundNetwork.mockResolvedValueOnce({ outboundEnabled: false, outboundAllowNet: null })
@@ -297,6 +309,8 @@ describe('BoxLite REST routing', () => {
     { mode: 'enabled', allow_net: ['a.com,b.com'] },
     { mode: 'disabled', allow_net: ['example.com'] },
     { mode: 'enabled', unknown: true },
+    { mode: 'enabled', proxy: null },
+    { proxy: true },
   ])('rejects invalid outbound request %j', async (body) => {
     await startRoutingTestApp()
     const response = await put('/api/v1/boxes/box-1/network/outbound', body)
@@ -325,8 +339,10 @@ describe('BoxLite REST routing', () => {
     await startRoutingTestApp()
 
     const response = await get('/api/v1/config')
+    expect(response.status).toBe(200)
     const body = await response.json()
 
+    expect(body.capabilities.outbound_proxy_registry_enabled).toBe(false)
     expect(body.capabilities.inbound_update_enabled).toBe(true)
     expect(body.capabilities.checkpoints_enabled).toBe(true)
     expect(body.capabilities.exec_user_enabled).toBe(true)
