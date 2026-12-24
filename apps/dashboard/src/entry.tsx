@@ -2,7 +2,7 @@
 import { createRoot } from 'react-dom/client'
 import LoadingFallback from './components/LoadingFallback'
 import { configQuery } from './hooks/queries/configQuery'
-import { isSignInHistoryReturn } from './lib/auth-session'
+import { isSignInHistoryReturn } from './lib/sign-in-history'
 import { queryClient } from './providers/QueryProvider'
 
 // The public frame can paint while the authenticated application downloads.
@@ -12,4 +12,10 @@ root.render(<LoadingFallback />)
 if (import.meta.env.VITE_ENABLE_MOCKING !== 'true' && !isSignInHistoryReturn()) {
   void queryClient.prefetchQuery(configQuery)
 }
-void import('./main').then(({ mountConsole }) => mountConsole(root))
+void import('./main').then(({ mountConsole }) => {
+  // A query that throws to the error boundary won't retry a cached failure on mount.
+  if (queryClient.getQueryState(configQuery.queryKey)?.status === 'error') {
+    queryClient.removeQueries({ queryKey: configQuery.queryKey, exact: true })
+  }
+  return mountConsole(root)
+})

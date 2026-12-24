@@ -7787,6 +7787,7 @@ components:
         oidc: ""
         linkedAccountsEnabled: true
         webhooksEnabled: true
+        agentsConsoleEnabled: true
         announcements:
           feature-update:
             text: New feature available!
@@ -7823,6 +7824,10 @@ components:
           type: boolean
         webhooksEnabled:
           description: Whether webhooks are enabled on this deployment
+          example: true
+          type: boolean
+        agentsConsoleEnabled:
+          description: Whether the Agents console is enabled on this deployment
           example: true
           type: boolean
         announcements:

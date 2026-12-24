@@ -22,6 +22,8 @@ import { recordBusinessEvent, recordOutcomes, subscribeBusinessEvents } from '..
 import { TypedConfigService } from '../../config/typed-config.service'
 import { AnalyticsConsentService } from './analytics-consent.service'
 import { grantedAnalyticsConsent } from '../../../test/granted-analytics-consent'
+import { noAccountFacts } from '../../../test/no-account-facts'
+import { AccountFactsService } from './account-facts.service'
 import { AnalyticsService } from './analytics.service'
 
 describe('PostHog business events', () => {
@@ -42,6 +44,7 @@ describe('PostHog business events', () => {
       providers: [
         AnalyticsService,
         { provide: AnalyticsConsentService, useValue: grantedAnalyticsConsent },
+        { provide: AccountFactsService, useValue: noAccountFacts },
         { provide: TypedConfigService, useValue: { get: (key: string) => config[key] } },
       ],
     }).compile()

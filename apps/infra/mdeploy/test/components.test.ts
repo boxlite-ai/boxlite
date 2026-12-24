@@ -1799,3 +1799,50 @@ test('manual HTTPS retirement follows retained policies even on managed stages',
     }
   }
 })
+
+test('API rollout checks the public Agents switch even when release E2E is skipped', async (t) => {
+  let deployed = false
+  let served = false
+  const urls: string[] = []
+  t.mock.method(globalThis, 'setTimeout', (resolve: () => void) => resolve())
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.ok(deployed)
+    urls.push(url)
+    return Response.json({ agentsConsoleEnabled: served })
+  })
+  const deploy = (flag: string | undefined, args: string[] = [], code = 0) =>
+    run({
+      argv: ['--stage', stage, ...args],
+      environment,
+      cwd,
+      checkLogin: async () => 0,
+      log: () => {},
+      fetchEnv: async () => ({
+        source: 'fixture',
+        values: { STACK_DOMAIN: 'example.org', ...(flag && { AGENTS_CONSOLE_ENABLED: flag }) },
+      }),
+      targetWith: async () => ({
+        cloud: 'gcp',
+        engine: 'pulumi',
+        backend: {} as any,
+        environmentGroups: () => ['api'],
+        run: async () => {
+          deployed = true
+          return code
+        },
+      }),
+    })
+  await assert.rejects(deploy('true'), /agentsConsoleEnabled.*true.*false/)
+  assert.ok(urls.length > 0)
+  assert.ok(urls.every((url) => url === 'https://api.example.org/api/config'))
+  urls.length = 0
+  assert.equal(await deploy(undefined), 0)
+  assert.equal(await deploy('true', ['--diff']), 0)
+  assert.equal(await deploy('true', ['--components', 'runner']), 0)
+  assert.equal(await deploy('true', [], 1), 1)
+  assert.equal(urls.length, 0)
+  assert.equal(await deploy('false'), 0)
+  served = true
+  assert.equal(await deploy('true', ['--components', 'api']), 0)
+  assert.equal(urls.length, 2)
+})

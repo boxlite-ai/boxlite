@@ -56,6 +56,10 @@ export interface BoxliteConfiguration {
      */
     'webhooksEnabled'?: boolean;
     /**
+     * Whether the Agents console is enabled on this deployment
+     */
+    'agentsConsoleEnabled'?: boolean;
+    /**
      * System announcements
      */
     'announcements': { [key: string]: Announcement; };

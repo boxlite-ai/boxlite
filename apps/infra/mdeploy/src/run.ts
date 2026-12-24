@@ -14,6 +14,7 @@ import { run as mstage } from 'mstage/run'
 import { resolveDeployTarget } from './deploy.ts'
 import type { Intent } from './deploy.ts'
 import { deploymentComponents } from './components.ts'
+import { publicHostsFor } from '../stack/hosts.ts'
 import { ambientEnvironment, assertAddressesAreNotSpent, fetchStageEnvironment, type StageEnvironment } from './env.ts'
 
 export class UsageError extends Error {
@@ -145,5 +146,40 @@ export const run = async ({
   // into a CI log.
   log(`environment from ${stageEnvironment.source}${names.length > 0 ? `: ${names.join(', ')}` : ''}`)
 
-  return target.run({ intent, components, stageEnvironment: stageEnvironment.values, log })
+  const values = stageEnvironment.values
+  const result = await target.run({ intent, components, stageEnvironment: values, log })
+  if (result === 0 && intent === 'deploy' && components !== 'runner' && values.AGENTS_CONSOLE_ENABLED !== undefined) {
+    await verifyAgentsConsole(values)
+    log('Verified agentsConsoleEnabled on the deployed API')
+  }
+  return result
+}
+
+// Manual commit deployments can skip release E2E. Check the public response
+// independently of the environment assembled for the new revision.
+async function verifyAgentsConsole(values: Record<string, string>) {
+  const domain = values.STACK_DOMAIN?.trim()
+  if (!domain) throw new Error('STACK_DOMAIN is required to verify the Agents console')
+  const { api } = publicHostsFor({ domain })
+  const url = new URL('https://' + api + '/api/config')
+  if (url.host !== api.toLowerCase() || url.username || url.password) throw new Error('Invalid API host')
+  const expected = values.AGENTS_CONSOLE_ENABLED?.trim() === 'true'
+  let observed = 'unreachable'
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, 5000))
+    try {
+      const response = await fetch(url.href, { redirect: 'error', signal: AbortSignal.timeout(10000) })
+      if (!response.ok) {
+        observed = 'HTTP ' + response.status
+        continue
+      }
+      const config = await response.json()
+      const enabled = config?.agentsConsoleEnabled
+      if (enabled === expected) return
+      observed = typeof enabled === 'boolean' ? String(enabled) : 'missing or invalid'
+    } catch {
+      observed = 'unreachable or invalid JSON'
+    }
+  }
+  throw new Error(`/api/config agentsConsoleEnabled expected ${expected}, received ${observed}. Check AGENTS_CONSOLE_ENABLED.`)
 }

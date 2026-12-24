@@ -5,17 +5,13 @@
  */
 
 import { takeSignupSource } from '@/lib/signup-attribution'
-import {
-  completeSignIn,
-  finishLogout,
-  isLogoutReturn,
-  isSignInEntry,
-  isSignInHistoryReturn,
-  leaveSignIn,
-  safeReturnTo,
-} from '@/lib/auth-session'
+import { takeWebsiteHubspotVisitor } from '@/lib/website-visitor'
+import { completeSignIn, finishLogout, isLogoutReturn, leaveSignIn, safeReturnTo } from '@/lib/auth-session'
+import { isSignInEntry, isSignInHistoryReturn } from '@/lib/sign-in-history'
 import { apiUrl, configQuery } from '@/hooks/queries/configQuery'
-import { useSuspenseQuery } from '@tanstack/react-query'
+import LoadingFallback from '@/components/LoadingFallback'
+import type { BoxliteConfiguration } from '@boxlite-ai/api-client'
+import { useQuery } from '@tanstack/react-query'
 import { WebStorageStateStore } from 'oidc-client-ts'
 import { ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { AuthProvider, AuthProviderProps } from 'react-oidc-context'
@@ -49,12 +45,19 @@ export function ConfigProvider(props: Props) {
   }, [returnedFromSignIn])
 
   // A history return must not wait for configuration or initialize the provider.
-  return returnedFromSignIn ? null : <ConfiguredAuth {...props} />
+  return returnedFromSignIn ? null : <LoadConfig {...props} />
 }
 
-function ConfiguredAuth(props: Props) {
-  const { data: config } = useSuspenseQuery(configQuery)
+function LoadConfig(props: Props) {
+  const { data: config } = useQuery({
+    ...configQuery,
+    placeholderData: undefined,
+    throwOnError: (_, query) => query.state.data === undefined,
+  })
+  return config ? <ConfiguredAuth config={config} {...props} /> : <LoadingFallback />
+}
 
+function ConfiguredAuth({ config, children }: Props & { config: BoxliteConfiguration }) {
   const oidcConfig: AuthProviderProps = useMemo(() => {
     return {
       authority: config.oidc.issuer,
@@ -76,7 +79,10 @@ function ConfiguredAuth(props: Props) {
       userStore: new WebStorageStateStore({ store: window.sessionStorage }),
       onSigninCallback: (user) => {
         if (!user) return
-        if (user.profile?.sub) takeSignupSource(user.profile.sub, undefined)
+        if (user.profile?.sub) {
+          takeSignupSource(user.profile.sub, undefined)
+          takeWebsiteHubspotVisitor(user.profile.sub, undefined)
+        }
         const state = user.state as { returnTo?: string } | undefined
         const targetUrl = safeReturnTo(state?.returnTo)
         completeSignIn()
@@ -97,9 +103,9 @@ function ConfiguredAuth(props: Props) {
   return (
     <ConfigContext.Provider value={{ ...config, apiUrl }}>
       {isMocking ? (
-        <MockAuthProvider>{props.children}</MockAuthProvider>
+        <MockAuthProvider>{children}</MockAuthProvider>
       ) : (
-        <AuthProvider {...oidcConfig}>{props.children}</AuthProvider>
+        <AuthProvider {...oidcConfig}>{children}</AuthProvider>
       )}
     </ConfigContext.Provider>
   )

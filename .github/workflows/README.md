@@ -129,6 +129,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `deploy-release.yml` | dispatch | — | Deploys already-published artifacts for one `X.Y.Z`. Compiles nothing. Retained legacy AWS path |
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
 | [`auth0-branding.yml`](auth0-branding.yml) | main branding changes, dispatch, published main release | — | [Compares production Auth0 with main](../../apps/infra/docs/identity-and-mail.md#independent-branding-updates). Only changes need a dev browser preview and production approval. |
+| [`dashboard-production.yml`](dashboard-production.yml) | Production API deployment, daily, dispatch | yes | [Checks Console sign-in and reports live mobile and desktop measurements](#production-dashboard-checks). |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
 | `start-product-release.yml` | merged PR to main | — | Tags the verified merge commit, creates the GitHub draft, notifies #release and dispatches publication. |
@@ -417,6 +418,29 @@ Service worker responses can record zero transferred bytes. This limit covers th
 
 Use the [local reproduction steps](../../apps/dashboard/README.md#dashboard-quality-checks) to inspect failures.
 Review the reports and screenshots before adjusting a budget.
+
+### Production dashboard checks
+
+The [live workflow](dashboard-production.yml) runs at 03:37 UTC daily and accepts manual dispatches on `main` in this repository.
+The [deployment workflow](mdeploy-all.yml) also calls it after a successful tagged production apply that includes the API, which packages the Console.
+
+```text
+Tagged production API apply in plan ─┐
+Daily schedule or manual dispatch ───┴─> mobile and desktop jobs
+                                       ├─> Boxes deep link → authorization request
+                                       └─> Console shell → three Lighthouse runs
+```
+
+Previews, runner-only deployments and other stages skip the call. Both jobs run without production credentials.
+
+Lighthouse opens an unmatched path to measure the deployed Console shell without following the sign-in redirect.
+The mock browser checks measure the populated Boxes page.
+
+The jobs run alongside result notification and can extend the deployment workflow by up to 15 minutes of execution.
+Live failures and budget misses produce warnings. The mock checks remain mandatory.
+
+Each device gets a separate `dashboard-production-<device>` artifact for seven days.
+Inspect completed reports and `summary.json` using the [local reproduction guide](../../apps/dashboard/README.md#production-dashboard-checks).
 
 ### Shared test builds
 

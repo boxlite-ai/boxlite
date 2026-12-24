@@ -129,6 +129,26 @@ lifetimes, and reports cleanup failures. It is outside the production smoke
 selection because it uses checkpoint storage and multiple guest lifecycles. Loopback, mock-storage and
 native stub checks do not satisfy this real VM/storage acceptance case.
 
+### Agents console rollout
+
+Use a hosted profile with Box write access. Set the expected value independently
+of the running API so a missing deployment setting cannot silently pass.
+
+```bash
+BOXLITE_E2E_PROFILE=p2 BOXLITE_E2E_SKIP_PATH_VERIFY=1 \
+  BOXLITE_E2E_EXPECT_AGENTS_CONSOLE=true \
+  make test:rest:e2e AUTH=api-key FILTER=agents_console_rollout
+```
+
+The test reads the public dashboard config and the authenticated organization
+Agents list without creating a Box or using model credentials.
+
+| Expected value | Dashboard flag | Organization Agents list |
+| --- | --- | --- |
+| `true` | Enabled | HTTP 200 with an `items` array, which may be empty |
+| `false` | Disabled | HTTP 404 |
+| Unset | Test skipped | Test skipped |
+
 ### Named secret lifecycle
 
 The Cloud identity step on dev and stage runs `test_named_secret_cloud` with

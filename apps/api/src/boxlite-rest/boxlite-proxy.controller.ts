@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import axios from 'axios'
+import { AgentIndex, requireConsole } from './agent-console'
 import type { Agent } from 'node:http'
 import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { billingAdmission } from '../box/services/billing-admission'
@@ -12,6 +14,8 @@ import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import {
+  Patch,
+  Optional,
   Controller,
   All,
   Get,
@@ -418,6 +422,7 @@ export class BoxliteProxyController {
     private readonly tunnelService: TunnelService,
     private readonly proxyAgents: RunnerProxyAgents,
     private readonly organizationService: OrganizationService,
+    @Optional() private readonly agentIndex?: AgentIndex,
   ) {}
 
   @AgentRoute(Post, '', AuditAction.CREATE_AGENT)
@@ -482,6 +487,37 @@ export class BoxliteProxyController {
   @AgentRoute(Post, '/:agentId/turns/:turnId/interrupt', AuditAction.INTERRUPT_AGENT_TURN)
   interruptAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute(Get, '/:agentId/status')
+  sessionStatus(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
+  }
+
+  @AgentRoute(Get, '/:agentId/turns')
+  listAgentTurns(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
+  }
+
+  @AgentRoute(Get, '/:agentId/turns/:turnId/items')
+  listAgentTurnItems(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
+  }
+
+  @AgentRoute(Patch, '/:agentId')
+  renameAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
+  }
+
+  @AgentRoute(Post, '/:agentId/turns/:turnId/promote', AuditAction.STEER_AGENT_TURN)
+  @UseGuards(BillingAdmissionGuard)
+  promoteAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
   }
 
   private proxyAgent(
@@ -965,6 +1001,37 @@ export class BoxliteProxyController {
     }
     if (!request || res.destroyed || res.writableEnded) return
     if (opts?.agent) {
+      if (process.env.AGENTS_CONSOLE_ENABLED === 'true') {
+        const route = request[RUNNER_ROUTE]
+        if (request.method === 'PATCH') {
+          if (!this.agentIndex) throw new NotFoundException()
+          const agent = String(request.params.agentId)
+          const renamed = await this.agentIndex.rename(
+            authContext.organizationId,
+            route.boxId,
+            agent,
+            request.body?.title,
+            async (title) => {
+              if (!/^ses_[a-zA-Z0-9_-]{1,100}$/.test(agent)) throw new NotFoundException()
+              await axios.patch(
+                route.target.replace(/\/$/, '') + route.path.split('?')[0],
+                { title },
+                {
+                  headers: { Authorization: 'Bearer ' + route.apiKey },
+                  httpAgent: route.agent,
+                  httpsAgent: route.agent,
+                  proxy: false,
+                  maxRedirects: 0,
+                  timeout: 16000,
+                },
+              )
+            },
+          )
+          res.json(renamed)
+          return
+        }
+        this.agentIndex?.observe(request, res, route.boxId)
+      }
       this.agentProxy ??= createAgentProxy()
       return this.agentProxy(request, res, next, request[RUNNER_ROUTE])
     }

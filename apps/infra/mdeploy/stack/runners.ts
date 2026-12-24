@@ -100,6 +100,7 @@ export type RunnerRequest = {
   /** Where a host registers itself, and where it ships telemetry. */
   apiUrl: $util.Input<string>
   otlpUrl: $util.Input<string>
+  internalLogs?: boolean
   /**
    * The registry proxy's host, where a runner presents its own key to pull a
    * private image. Null on a cloud that runs no proxy. A field of its own

@@ -21,25 +21,45 @@ export const budgets = {
   },
 }
 
-// LHCI discards missing numeric values when aggregating. Require all five complete navigations.
+// LHCI discards missing numeric values when aggregating. Validate each navigation first.
+export function readMetrics(report, device, url) {
+  assert.ok(!report.runtimeError, 'Lighthouse navigation failed')
+  assert.ok(report.finalUrl === url && report.finalDisplayedUrl === url, 'Unexpected Lighthouse destination')
+  assert.equal(report.configSettings.formFactor, device)
+  const metrics = {}
+  for (const key of Object.keys(budgets.assertions)) {
+    const value = key.startsWith('categories:')
+      ? report.categories[key.split(':')[1]]?.score
+      : report.audits[key]?.numericValue
+    assert.ok(Number.isFinite(value), 'Invalid Lighthouse metric ' + key)
+    metrics[key] = value
+  }
+  return metrics
+}
+
+export function liveSummary(samples) {
+  assert.equal(samples.length, 3, 'Incomplete production collection')
+  const medians = {}
+  const warnings = []
+  for (const [key, [, limit]] of Object.entries(budgets.assertions)) {
+    const values = samples.map((sample) => sample[key])
+    assert.ok(values.every(Number.isFinite), 'Incomplete production metric ' + key)
+    const median = values.sort((a, b) => a - b)[1]
+    medians[key] = median
+    if (limit.minScore !== undefined ? median < limit.minScore : median > limit.maxNumericValue) warnings.push(key)
+  }
+  return { medians, warnings }
+}
+
 export function verifyReports(reports, device) {
   assert.equal(reports.length, runs, 'Incomplete Lighthouse collection')
   for (const report of reports) {
-    assert.ok(!report.runtimeError, report.runtimeError?.message)
-    assert.equal(report.finalUrl, fleetUrl)
-    assert.equal(report.finalDisplayedUrl, fleetUrl)
-    assert.equal(report.configSettings.formFactor, device)
+    readMetrics(report, device, fleetUrl)
     const timings = report.audits['user-timings'].details.items
     assert.ok(
       timings.some((item) => item.name === 'boxlite-fleet-ready' && item.timingType === 'Mark'),
       'Missing fleet',
     )
-    for (const key of Object.keys(budgets.assertions)) {
-      const value = key.startsWith('categories:')
-        ? report.categories[key.split(':')[1]]?.score
-        : report.audits[key]?.numericValue
-      assert.ok(Number.isFinite(value), 'Invalid Lighthouse metric ' + key)
-    }
   }
 }
 

@@ -19,6 +19,7 @@ import { recordBoxJobOutcome } from '../../box/utils/box-business-event.util'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { grantedAnalyticsConsent } from '../../../test/granted-analytics-consent'
 import { readPostHogRequest } from '../../../test/posthog-request'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 
 // Apply the production instrumentation hook inside Jest's module registry.
@@ -77,6 +78,7 @@ it('delivers historical job identity and occurrence time through real PostHog HT
     analytics = new AnalyticsService(
       { get: (key: string) => config[key] } as TypedConfigService,
       grantedAnalyticsConsent,
+      noAccountFacts,
     )
     const job = new Job({
       id: 'job-1',
