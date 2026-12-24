@@ -21,7 +21,7 @@ use transport::Client;
 
 pub(super) const IMPLEMENTATION: &str = "codex";
 const ADAPTER: &str = "Codex 0.177.4";
-const MAX_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS: usize = 2048;
 const MAX_ADMISSIONS: usize = 32;
 const RETENTION: Duration = Duration::from_secs(600);
 

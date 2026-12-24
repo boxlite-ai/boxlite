@@ -147,6 +147,35 @@ func TestGetConfigReportsDomainDiscoveryFailure(t *testing.T) {
 	}
 }
 
+func TestDirectCreateJobCacheCapacityDefaultsTo2048(t *testing.T) {
+	cleanConfig(t)
+	t.Setenv("BOXLITE_API_URL", "https://api.example.test")
+	t.Setenv("BOXLITE_RUNNER_TOKEN", "test-runner")
+	t.Setenv("RUNNER_DOMAIN", "127.0.0.1")
+	got, err := GetConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DirectCreateJobCacheCapacity != 2048 {
+		t.Fatalf("default capacity=%d, want 2048", got.DirectCreateJobCacheCapacity)
+	}
+}
+
+func TestDirectCreateJobCacheCapacityEnvOverride(t *testing.T) {
+	cleanConfig(t)
+	t.Setenv("BOXLITE_API_URL", "https://api.example.test")
+	t.Setenv("BOXLITE_RUNNER_TOKEN", "test-runner")
+	t.Setenv("RUNNER_DOMAIN", "127.0.0.1")
+	t.Setenv("DIRECT_CREATE_JOB_CACHE_CAPACITY", "1024")
+	got, err := GetConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DirectCreateJobCacheCapacity != 1024 {
+		t.Fatalf("override capacity=%d, want 1024", got.DirectCreateJobCacheCapacity)
+	}
+}
+
 func TestTheRegistryProxyLoginDefaultsToTheRunnersOwnKey(t *testing.T) {
 	config := &Config{ApiToken: "runner-key", RegistryProxyHost: "registry-proxy.example"}
 
