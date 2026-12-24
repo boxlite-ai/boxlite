@@ -48,6 +48,7 @@ unknown outcome. Check the agent or turn state before submitting more work.
 | Events | `agent.events`, `turn.events` | Same | Same | `Events` |
 | Interaction | `turn.steer/interrupt`, `agent.requests/respond` | Same | Same | `Steer/Interrupt`, `Requests/Respond` |
 | Read-only state | `agent.state/config/capabilities()`, `turn.state()` | Properties | Properties | `State/Config/Capabilities()` |
+| Fresh state | `agent.get_state` | Not yet | Not yet | Not yet |
 
 Rust exposes the session ID through `agent.id()`. The hosted create response
 contains the session ID and a `Location` header.
@@ -240,6 +241,7 @@ read receives it. Plain `next()` has no per-read cancellation.
 | `agent.send` | Admits the text with `queue` delivery under a BoxLite-chosen `msg_…` ID. A lost response is retried once with that ID; a second failure is a `Network` error naming the ID to read with `get_turn` |
 | `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input |
 | `turn.wait` | Polls every 500 ms. A timeout, an `unknown` turn, or a completed, cancelled or failed turn without a recorded result returns `InvalidState`; it never interrupts |
+| `agent.get_state` | Reads the session's state now. `queued_turn_ids` are the inputs still in the inbox. `active_turn_id` is the oldest input still running since the last idle marker, so a steered input leaves the turn it joined active. `requests` are the questions and permissions that block any input still running, each under its own `turn_id`. Status is `busy` with an active or queued turn, else `ready`; `cursor` is `None`. It reads at most the newest 1,000 messages and changes nothing. A run with no idle marker and no input in that window reads `ready`. `agent.state` stays unsupported |
 | `agent.events` | Live events of the session and of subagent sessions created while the stream is open; `cursor` is `None` and `after` is rejected. Events of the session itself that name an input in OpenCode's `inboxID` carry it as `turn_id`; subagent events have none. Opening the stream fails with `Network` after 30 s without a response. The stream ends with one error, after any events that arrived before it: `Network` when the native stream ends or fails, `Internal` for an event that is not UTF-8 JSON or a subagent session ID that OpenCode would not mint, `ResourceExhausted` for an event over 1 MiB or a 1,001st subagent session |
 | `agent.close` | Deletes the OpenCode session, its child sessions, and their history |
 | `turn.steer` | Submits an input to the session. The receipt confirms admission only |

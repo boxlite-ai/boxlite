@@ -10,6 +10,8 @@
 //! Session::send  ──tunnel► POST /api/session/{id}/prompt   {id, delivery: "queue"}
 //! Session::turn  ──tunnel► GET  inbox, history newest-first,
 //!                          then pending requests while the turn runs
+//! Session::get_state ────► GET  inbox, history back to the last idle marker,
+//!                          then pending requests of the running input
 //! Session::events ─tunnel► GET  /api/event (SSE: all sessions, live only)
 //! ```
 //!
@@ -35,8 +37,8 @@ use super::AgentBackend;
 use super::{
     AgentCapabilities, AgentConfig, AgentControlOptions, AgentCreateOptions, AgentEvent,
     AgentEventStream, AgentEventsOptions, AgentOutcome, AgentRequest, AgentRequestKind,
-    AgentResponse, AgentResult, AgentSendMode, AgentSendOptions, AgentSteeringReceipt,
-    AgentSteeringStatus, AgentTurnState, AgentTurnStatus,
+    AgentResponse, AgentResult, AgentSendMode, AgentSendOptions, AgentState, AgentStatus,
+    AgentSteeringReceipt, AgentSteeringStatus, AgentTurnState, AgentTurnStatus,
 };
 use crate::litebox::BoxCommand;
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
@@ -410,6 +412,63 @@ impl AgentBackend for Session {
         }
     }
 
+    /// Read the session's state now.
+    ///
+    /// Reads go inbox, then history back to the last idle marker: an input
+    /// that can still be running was delivered after it. The active turn is
+    /// the oldest of those inputs still running, so a steered input leaves
+    /// the turn it joined active, and a queued one becomes active in turn.
+    /// Requests come from every running input, because a step after a
+    /// steered input belongs to that input.
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        let inbox = self
+            .server
+            .client
+            .get(&format!("/api/session/{}/inbox", self.id))
+            .await?;
+        let busy_period = self.history_since_idle().await?;
+        // Delivery moves an input from the inbox into history between the two
+        // reads, so an input already in history is not queued.
+        let is_delivered = |id: &str| busy_period.iter().any(|message| message["id"] == id);
+        let queued_turn_ids: Vec<String> = inbox["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "user")
+            .filter_map(|item| item["id"].as_str())
+            .filter(|id| !is_delivered(id))
+            .map(str::to_owned)
+            .collect();
+        let running = running_inputs(&busy_period);
+        let active_turn_id = running.first().map(|(_, turn_id, _)| (*turn_id).to_owned());
+        let mut requests = Vec::new();
+        for (input, turn_id, observed) in &running {
+            let window = TurnWindow {
+                started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
+                next_input: observed.next_input,
+                continued: &observed.continued,
+            };
+            requests.extend(
+                self.pending_requests(turn_id, &observed.steps, window)
+                    .await?,
+            );
+        }
+        let status = if active_turn_id.is_some() || !queued_turn_ids.is_empty() {
+            AgentStatus::Busy
+        } else {
+            AgentStatus::Ready
+        };
+        Ok(AgentState {
+            id: self.id.clone(),
+            status,
+            cursor: None,
+            active_turn_id,
+            queued_turn_ids,
+            requests,
+            steering: Vec::new(),
+        })
+    }
+
     /// Open this session's live events, including subagent sessions created
     /// while the stream is open. OpenCode cannot replay, so `after` is
     /// rejected and every event's cursor is `None`.
@@ -455,6 +514,32 @@ impl Session {
             }
         }
         Err(self.missing_turn(turn_id))
+    }
+
+    /// The messages after the newest idle marker, oldest first: the inputs and
+    /// steps of the busy period that is still open. Reads newest-first and
+    /// stops at the marker, or at the bound `turn` uses when none is found.
+    async fn history_since_idle(&self) -> BoxliteResult<Vec<Value>> {
+        let mut newer = Vec::new();
+        let mut cursor: Option<String> = None;
+        'pages: for _ in 0..HISTORY_MAX_PAGES {
+            let page = self.history_page(cursor.as_deref()).await?;
+            let messages = page["data"].as_array().cloned().unwrap_or_default();
+            for message in &messages {
+                if message["type"] == "idle" {
+                    break 'pages;
+                }
+                newer.push(message.clone());
+            }
+            match page["cursor"]["next"].as_str() {
+                Some(next) if !messages.is_empty() && is_url_safe(next) => {
+                    cursor = Some(next.to_owned())
+                }
+                _ => break,
+            }
+        }
+        newer.reverse();
+        Ok(newer)
     }
 
     async fn history_page(&self, cursor: Option<&str>) -> BoxliteResult<Value> {
@@ -976,6 +1061,22 @@ fn observe(turn_id: &str, later: &[Value]) -> Observed {
     }
 }
 
+/// The inputs of a busy period that are still running, oldest first, each
+/// with its ID and what the history after it shows. An input missing here
+/// ended where a later input took over, or was cut off.
+fn running_inputs(busy_period: &[Value]) -> Vec<(&Value, &str, Observed)> {
+    busy_period
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message["type"] == "user")
+        .filter_map(|(index, input)| {
+            let turn_id = input["id"].as_str()?;
+            let observed = observe(turn_id, &busy_period[index + 1..]);
+            (observed.status == AgentTurnStatus::Running).then_some((input, turn_id, observed))
+        })
+        .collect()
+}
+
 /// The child a running `subagent` call continues: OpenCode keeps a call's
 /// `input` but not its progress, so only a follow-up names its child.
 fn continued_child(part: &Value) -> Option<&str> {
@@ -1083,6 +1184,7 @@ fn capabilities() -> AgentCapabilities {
             "agent.respond",
             "agent.send",
             "agent.get_turn",
+            "agent.get_state",
             "agent.events",
             "agent.config",
             "agent.capabilities",

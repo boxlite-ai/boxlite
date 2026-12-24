@@ -86,6 +86,11 @@ trait AgentBackend: Send + Sync + std::fmt::Debug {
         unsupported(self.adapter(), "agent.state")
     }
 
+    /// Read the agent's state from the native service now, with bounded reads.
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        unsupported(self.adapter(), "agent.get_state")
+    }
+
     async fn turn_events(
         &self,
         _turn_id: &str,
@@ -325,6 +330,13 @@ impl Agent {
     /// Read a consistent snapshot.
     pub fn state(&self) -> BoxliteResult<AgentState> {
         self.backend.state()
+    }
+
+    /// Read the agent's state now: its status, the running turn, queued turns
+    /// and the requests that block it. Unlike [`Agent::state`] this asks the
+    /// native service, and it neither changes nor depends on any other call.
+    pub async fn get_state(&self) -> BoxliteResult<AgentState> {
+        self.backend.get_state().await
     }
 
     /// Read the configuration the agent reported when this handle was obtained.
