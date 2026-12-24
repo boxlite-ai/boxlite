@@ -186,7 +186,12 @@ impl VmControl for NativeControl {
     }
 
     fn memory_status(&self, timeout: Duration) -> VmmResult<MemoryStatus> {
-        let (status, retained_empty_mib) = self.vm.memory_status_with_retained_mappings(timeout)?;
+        let Some((status, retained_empty_mib)) = self.vm.memory_status_if_active(timeout)? else {
+            return Err(VmmError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "virtio-mem is inactive",
+            )));
+        };
         Ok(MemoryStatus {
             requested_mib: status.requested_mib,
             plugged_mib: status.plugged_mib,

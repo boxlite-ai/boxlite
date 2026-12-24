@@ -407,7 +407,8 @@ pub(super) async fn ensure_checkpoint_ready(
     config: &BoxConfig,
     vm: &VmHandle,
 ) -> BoxliteResult<()> {
-    if let Some(state) = manager.memory_resize(&config.id)?
+    let state = manager.memory_resize(&config.id)?;
+    if let Some(state) = &state
         && let Some(pending_mib) = state.pending_mib
     {
         return Err(BoxliteError::InvalidState(format!(
@@ -422,16 +423,28 @@ pub(super) async fn ensure_checkpoint_ready(
     if hotplug_mib == 0 {
         return Ok(());
     }
+    let has_persisted_resize = state
+        .as_ref()
+        .is_some_and(|state| state.completed_mib != boot_mib);
     let ceiling_mib = boot_mib + hotplug_mib;
     let vmm = match vm.memory_status(RESIZE_TIMEOUT).await {
         Ok(status) => status,
-        Err(VmmError::Unsupported(reason)) => {
+        Err(VmmError::Unsupported(reason)) if !has_persisted_resize => {
             tracing::debug!(
                 box_id = %config.id,
                 reason,
                 "online memory resize unavailable for VMM; allowing full checkpoint export"
             );
             return Ok(());
+        }
+        Err(VmmError::Unsupported(reason)) => {
+            let completed_mib = state
+                .as_ref()
+                .expect("has_persisted_resize implies state exists")
+                .completed_mib;
+            return Err(BoxliteError::InvalidState(format!(
+                "cannot export full checkpoint: persisted memory target {completed_mib} MiB differs from boot RAM {boot_mib} MiB while VMM reports memory control unsupported ({reason})"
+            )));
         }
         Err(error) => {
             return Err(memory_control_error(error, "unexpected VMM memory status"));

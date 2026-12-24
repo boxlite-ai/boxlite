@@ -3178,6 +3178,22 @@ fn build_virtio_mem_v3_snapshot(
     active: bool,
     include_legacy: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    build_virtio_mem_v3_snapshot_with_hotplug(
+        hotplug_base,
+        queue_in_hotplug,
+        active,
+        include_legacy,
+        false,
+    )
+}
+
+fn build_virtio_mem_v3_snapshot_with_hotplug(
+    hotplug_base: u64,
+    queue_in_hotplug: bool,
+    active: bool,
+    include_legacy: bool,
+    empty_hotplug: bool,
+) -> (Vec<u8>, Vec<u8>) {
     use crate::{
         bus::{DeviceSnapshot, NamedDeviceSnapshot},
         chipset::ChipsetBuilder,
@@ -3250,8 +3266,12 @@ fn build_virtio_mem_v3_snapshot(
     };
 
     let mut hp = HotplugMemory::new(Arc::new(MockVm::new()), ram.memory().clone(), window);
-    hp.plug(hp.blocks(hotplug_base, 1).unwrap()).unwrap();
-    let hp_snap = hp.snapshot(128 << 20);
+    let hp_snap = if empty_hotplug {
+        hp.snapshot(0)
+    } else {
+        hp.plug(hp.blocks(hotplug_base, 1).unwrap()).unwrap();
+        hp.snapshot(128 << 20)
+    };
 
     // Place a split virtqueue either in hotplug RAM (hotplug_base) or boot RAM (0x10000).
     let q_base = if queue_in_hotplug {
@@ -3267,11 +3287,13 @@ fn build_virtio_mem_v3_snapshot(
     view.write_obj(0u16, GuestAddress(avail + 2)).unwrap();
     view.write_obj(0u16, GuestAddress(used)).unwrap();
     view.write_obj(0u16, GuestAddress(used + 2)).unwrap();
-    view.write_obj(
-        HOTPLUG_SENTINEL,
-        GuestAddress(hotplug_base + HOTPLUG_SENTINEL_OFFSET),
-    )
-    .unwrap();
+    if !empty_hotplug {
+        view.write_obj(
+            HOTPLUG_SENTINEL,
+            GuestAddress(hotplug_base + HOTPLUG_SENTINEL_OFFSET),
+        )
+        .unwrap();
+    }
 
     let mem_payload = if active {
         #[derive(serde::Serialize)]
@@ -3489,8 +3511,46 @@ fn virtio_mem_restore_supports_queues_in_hotplug_memory_and_gates_controls() {
             r_ctl.memory_status(WAIT).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        // Snapshot has non-zero hotplug state, so memory_status_if_active also stays WouldBlock.
+        let inactive_non_empty = r_ctl.memory_status_if_active(WAIT).unwrap_err();
+        assert_eq!(inactive_non_empty.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(inactive_non_empty.to_string(), "virtio-mem is inactive");
     }
     assert_eq!(runner.join().unwrap().unwrap(), VmExit::StopRequested);
+
+    // 1b. Inactive AND empty virtio-mem snapshot blocks while Created/paused, returns Ok(None) after resume.
+    let (empty_state, empty_mem) =
+        build_virtio_mem_v3_snapshot_with_hotplug(1 << 32, false, false, true, true);
+    let (empty_backend, _empty_obs) = backend(Failure::None);
+    let mut restored_empty = from_readers_with_devices(
+        &mut empty_state.as_slice(),
+        &mut empty_mem.as_slice(),
+        Some(empty_mem.len() as u64),
+        &crate::RestoreConfig::default(),
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(empty_backend)),
+    )
+    .unwrap();
+    let e_ctl = restored_empty.control();
+    let created_err = e_ctl.memory_status_if_active(WAIT).unwrap_err();
+    assert_eq!(created_err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(created_err.to_string(), "virtio-mem is paused");
+    e_ctl.request_pause().unwrap();
+    let empty_runner = thread::spawn(move || restored_empty.run());
+    {
+        let _guard = StopOnDrop(e_ctl.clone());
+        e_ctl.wait_paused(WAIT).unwrap();
+        let paused_err = e_ctl.memory_status_if_active(WAIT).unwrap_err();
+        assert_eq!(paused_err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(paused_err.to_string(), "virtio-mem is paused");
+        e_ctl.resume().unwrap();
+        assert_eq!(e_ctl.memory_status_if_active(WAIT).unwrap(), None);
+        assert_eq!(
+            e_ctl.memory_status(WAIT).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    assert_eq!(empty_runner.join().unwrap().unwrap(), VmExit::StopRequested);
 
     // 2. Active virtio-mem whose virtqueue resides inside hotplug RAM (1 << 32).
     let (active_state, active_mem) = build_virtio_mem_v3_snapshot(1 << 32, true, true, true);
