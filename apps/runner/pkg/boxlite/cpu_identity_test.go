@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 )
 
 func intelXeon8375CVector() x86RawCPUID {
@@ -226,24 +228,20 @@ func TestMemoryCheckpointAvailableMatrix(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name  string
-		vmm   string
 		goos  string
 		arch  string
 		cpu   HostCPUIdentity
 		wants bool
 	}{
-		{"native linux amd64 valid", "native", "linux", "amd64", validCPU, true},
-		{"native uppercase trimmed", "  NATIVE ", "linux", "amd64", validCPU, true},
-		{"libkrun denied", "libkrun", "linux", "amd64", validCPU, false},
-		{"empty vmm denied", "", "linux", "amd64", validCPU, false},
-		{"darwin denied", "native", "darwin", "amd64", validCPU, false},
-		{"arm64 denied", "native", "linux", "arm64", validCPU, false},
-		{"missing model denied", "native", "linux", "amd64", HostCPUIdentity{Fingerprint: validCPU.Fingerprint}, false},
-		{"missing fingerprint denied", "native", "linux", "amd64", HostCPUIdentity{Model: validCPU.Model}, false},
-		{"empty cpu denied", "native", "linux", "amd64", HostCPUIdentity{}, false},
+		{"linux amd64 valid", "linux", "amd64", validCPU, true},
+		{"darwin denied", "darwin", "amd64", validCPU, false},
+		{"arm64 denied", "linux", "arm64", validCPU, false},
+		{"missing model denied", "linux", "amd64", HostCPUIdentity{Fingerprint: validCPU.Fingerprint}, false},
+		{"missing fingerprint denied", "linux", "amd64", HostCPUIdentity{Model: validCPU.Model}, false},
+		{"empty cpu denied", "linux", "amd64", HostCPUIdentity{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := memoryCheckpointAvailable(tc.vmm, tc.goos, tc.arch, tc.cpu); got != tc.wants {
+			if got := memoryCheckpointAvailable(tc.goos, tc.arch, tc.cpu); got != tc.wants {
 				t.Fatalf("got %t, want %t", got, tc.wants)
 			}
 		})
@@ -254,5 +252,38 @@ func TestMemoryCheckpointAvailableMatrix(t *testing.T) {
 	}
 	if got := (&Client{}).HostCPUIdentity(); got != (HostCPUIdentity{}) {
 		t.Fatalf("zero-value Client HostCPUIdentity = %+v, want zero", got)
+	}
+}
+
+func TestClientMemoryCheckpointEnabled(t *testing.T) {
+	validCPU := HostCPUIdentity{
+		Model:       "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+		Fingerprint: "v1:x86_64:GenuineIntel:f6m106s6:3ab310024e7909bf",
+	}
+	wantHostSupported := runtime.GOOS == "linux" && runtime.GOARCH == "amd64"
+
+	for _, tc := range []struct {
+		name       string
+		vmm        boxlite.Vmm
+		kernelPath string
+		cpu        HostCPUIdentity
+		wants      bool
+	}{
+		{"unset vmm with kernel and valid cpu", "", "/boot/vmlinux", validCPU, wantHostSupported},
+		{"libkrun with kernel and valid cpu", boxlite.VmmLibkrun, "/boot/vmlinux", validCPU, wantHostSupported},
+		{"native with kernel and valid cpu", boxlite.VmmNative, "/boot/vmlinux", validCPU, wantHostSupported},
+		{"native with empty kernel", boxlite.VmmNative, "", validCPU, false},
+		{"native with whitespace kernel", boxlite.VmmNative, "   \t ", validCPU, false},
+		{"libkrun with empty kernel", boxlite.VmmLibkrun, "", validCPU, false},
+		{"kernel with empty cpu", boxlite.VmmNative, "/boot/vmlinux", HostCPUIdentity{}, false},
+		{"kernel with missing cpu model", boxlite.VmmNative, "/boot/vmlinux", HostCPUIdentity{Fingerprint: validCPU.Fingerprint}, false},
+		{"kernel with missing cpu fingerprint", boxlite.VmmNative, "/boot/vmlinux", HostCPUIdentity{Model: validCPU.Model}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Client{vmm: tc.vmm, kernelPath: tc.kernelPath, hostCPU: tc.cpu}
+			if got := c.MemoryCheckpointEnabled(); got != tc.wants {
+				t.Fatalf("MemoryCheckpointEnabled() = %t, want %t", got, tc.wants)
+			}
+		})
 	}
 }

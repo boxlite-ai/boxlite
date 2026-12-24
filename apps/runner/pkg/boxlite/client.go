@@ -502,12 +502,13 @@ func (c *Client) HostCPUIdentity() HostCPUIdentity {
 	return c.hostCPU
 }
 
-// MemoryCheckpointEnabled reports whether this runner supports cloud full
-// memory checkpoints: native VMM with a configured kernel path on linux/amd64
-// and a valid host CPU identity.
+// MemoryCheckpointEnabled reports whether this runner supports cloud full memory
+// checkpoints: host OS/arch is linux/amd64, host CPU identity is valid, and
+// BOXLITE_KERNEL_PATH is configured (enabling custom-kernel runtime support and
+// providing the kernel file prerequisite), independent of BOXLITE_VMM.
 func (c *Client) MemoryCheckpointEnabled() bool {
 	return strings.TrimSpace(c.kernelPath) != "" &&
-		memoryCheckpointAvailable(string(c.vmm), runtime.GOOS, runtime.GOARCH, c.hostCPU)
+		memoryCheckpointAvailable(runtime.GOOS, runtime.GOARCH, c.hostCPU)
 }
 
 // Create creates a new box (VM) from the given image and configuration.

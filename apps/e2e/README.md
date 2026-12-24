@@ -143,8 +143,11 @@ Server and Runner prerequisites:
 
 - API: `CHECKPOINTS_ENABLED=true`, `MEMORY_CHECKPOINTS_ENABLED=true`, and
   checkpoint archive storage (`CHECKPOINT_ARCHIVE_PREFIX`, etc.).
-- Runner: `BOXLITE_VMM=native` on a Linux `x86_64` KVM host whose healthcheck
-  advertises `memory_checkpoint`.
+- Runner: a Linux `x86_64` KVM host configured with `BOXLITE_KERNEL_PATH` so
+  restore has `custom-kernel` support and healthcheck advertises
+  `memory_checkpoint` (`linux/amd64`, valid host CPU identity, and non-empty
+  `BOXLITE_KERNEL_PATH`). Creating a new native source box for capture uses
+  `BOXLITE_VMM=native` and `BOXLITE_KERNEL_PATH`.
 
 By default, the test skips when `capabilities.memory_checkpoints_enabled` is
 not `true` (a non-200 `/v1/config` response still fails). Set

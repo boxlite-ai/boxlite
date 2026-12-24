@@ -35,12 +35,9 @@ func DetectHostCPUIdentity() HostCPUIdentity {
 }
 
 // memoryCheckpointAvailable reports whether cloud full memory checkpoints are
-// supported for the given VMM selection, target OS/arch, and host CPU identity.
-func memoryCheckpointAvailable(vmm, goos, goarch string, cpu HostCPUIdentity) bool {
-	return strings.EqualFold(strings.TrimSpace(vmm), "native") &&
-		goos == "linux" &&
-		goarch == "amd64" &&
-		cpu.Valid()
+// supported for the given target OS/arch and host CPU identity.
+func memoryCheckpointAvailable(goos, goarch string, cpu HostCPUIdentity) bool {
+	return goos == "linux" && goarch == "amd64" && cpu.Valid()
 }
 
 // x86RawCPUID stores the raw x86_64 CPUID register values used to compute a
