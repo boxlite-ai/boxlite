@@ -1,6 +1,7 @@
 //! Codex 0.177.4. The Runner owns provisioning and startup. Only the
 //! app-server protocol crosses the Box tunnel.
 
+mod history;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,8 @@ struct Key {
 type Slot = Arc<OnceCell<Arc<Session>>>;
 static SESSIONS: LazyLock<Mutex<HashMap<Key, Slot>>> = LazyLock::new(Default::default);
 static PERMITS: Semaphore = Semaphore::const_new(MAX_CONNECTIONS);
+
+pub(super) use history::list;
 
 struct Session {
     agent: String,
@@ -286,8 +289,11 @@ impl AgentBackend for Session {
             operations: [
                 "agents.create",
                 "agents.get",
+                "agents.list",
                 "agent.send",
                 "agent.get_turn",
+                "agent.get_state",
+                "agent.items",
                 "agent.events",
                 "agent.config",
                 "agent.capabilities",
@@ -353,6 +359,14 @@ impl AgentBackend for Session {
             self.client.reconcile_finished_turn(id);
         }
         Ok(state)
+    }
+
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        self.read_state().await
+    }
+
+    async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        self.read_items(options).await
     }
 
     async fn events(&self, options: &AgentEventsOptions) -> BoxliteResult<AgentEventStream> {

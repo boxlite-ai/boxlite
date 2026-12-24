@@ -4,9 +4,9 @@
 //! `docs/reference/agents.md`.
 
 use super::{
-    AgentCapabilities, AgentConfig, AgentEvent, AgentRequest, AgentRequestKind, AgentResponse,
-    AgentResult, AgentState, AgentStatus, AgentSteeringReceipt, AgentSteeringStatus,
-    AgentTurnState, AgentTurnStatus,
+    AgentCapabilities, AgentConfig, AgentEvent, AgentItemPage, AgentPage, AgentRequest,
+    AgentRequestKind, AgentResponse, AgentResult, AgentState, AgentStatus, AgentSteeringReceipt,
+    AgentSteeringStatus, AgentTurnState, AgentTurnStatus,
 };
 use crate::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,14 @@ pub fn agent_state(state: &AgentState) -> Value {
         "requests": requests(&state.requests),
         "steering": state.steering.iter().map(receipt).collect::<Vec<_>>(),
     })
+}
+
+pub fn items(page: &AgentItemPage) -> Value {
+    serde_json::to_value(page).expect("agent item fields are JSON-serializable")
+}
+
+pub fn agents(page: &AgentPage) -> Value {
+    serde_json::to_value(page).expect("agent list fields are JSON-serializable")
 }
 
 pub fn turn_state(state: &AgentTurnState) -> Box<RawValue> {

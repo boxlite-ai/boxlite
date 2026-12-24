@@ -12,6 +12,8 @@
 //!                          then pending requests while the turn runs
 //! Session::get_state ────► GET  inbox, history back to the last idle marker,
 //!                          then pending requests of the running inputs
+//! Session::items  ──tunnel► GET  history newest-first (see `history.rs`)
+//! Server::list   ──tunnel► GET  /api/session, root sessions only
 //! Session::events ─tunnel► GET  /api/event (SSE: all sessions, live only)
 //! ```
 //!
@@ -21,6 +23,7 @@
 //! so a lost response can be retried and reconciled, and every read goes to
 //! the server.
 
+mod history;
 mod http;
 #[cfg(test)]
 pub(super) mod tests;
@@ -36,13 +39,15 @@ use serde_json::{Map, Value, json};
 use super::AgentBackend;
 use super::{
     AgentCapabilities, AgentConfig, AgentControlOptions, AgentCreateOptions, AgentEvent,
-    AgentEventStream, AgentEventsOptions, AgentOutcome, AgentRequest, AgentRequestKind,
-    AgentResponse, AgentResult, AgentSendMode, AgentSendOptions, AgentState, AgentStatus,
-    AgentSteeringReceipt, AgentSteeringStatus, AgentTurnState, AgentTurnStatus,
+    AgentEventStream, AgentEventsOptions, AgentItemPage, AgentOutcome, AgentPageOptions,
+    AgentRequest, AgentRequestKind, AgentResponse, AgentResult, AgentSendMode, AgentSendOptions,
+    AgentState, AgentStatus, AgentSteeringReceipt, AgentSteeringStatus, AgentTurnState,
+    AgentTurnStatus,
 };
 use crate::litebox::BoxCommand;
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
 use crate::{BoxID, BoxliteError, BoxliteResult};
+use history::HistoryWalk;
 use http::Client;
 
 /// Implementation name accepted by `agents.create`.
@@ -63,6 +68,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(150);
 /// How long a started service may take to answer through the tunnel.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Bound for one state or item read, however many requests it takes. Each
+/// request has its own timeout, and a stalling server could spend them all.
+const READ_DEADLINE: Duration = Duration::from_secs(60);
 /// History page size, and how many pages `turn` reads before giving up.
 const HISTORY_PAGE: usize = 50;
 const HISTORY_MAX_PAGES: usize = 20;
@@ -410,6 +418,34 @@ impl AgentBackend for Session {
         }
     }
 
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        within_deadline("agent.get_state", self.read_state()).await
+    }
+
+    async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        within_deadline("agent.items", self.read_items(options)).await
+    }
+
+    /// Open this session's live events, including subagent sessions created
+    /// while the stream is open. OpenCode cannot replay, so `after` is
+    /// rejected and every event's cursor is `None`.
+    async fn events(&self, options: &AgentEventsOptions) -> BoxliteResult<AgentEventStream> {
+        if options.after.is_some() {
+            return Err(BoxliteError::Unsupported(format!(
+                "agent.events after a cursor is not supported by {ADAPTER}"
+            )));
+        }
+        let mut filter = EventFilter::new(&self.id);
+        let events = self
+            .server
+            .client
+            .events("/api/event", move |event| filter.keep(event))
+            .await?;
+        Ok(Box::pin(events))
+    }
+}
+
+impl Session {
     /// Read the session's state now.
     ///
     /// Reads go inbox, then history back to the last idle marker: an input
@@ -419,13 +455,13 @@ impl AgentBackend for Session {
     /// Requests come from every running input, because a step after a
     /// steered input belongs to that input. The request lists are read once
     /// however many inputs run, so the server in the Box cannot multiply reads.
-    async fn get_state(&self) -> BoxliteResult<AgentState> {
+    async fn read_state(&self) -> BoxliteResult<AgentState> {
         let inbox = self
             .server
             .client
             .get(&format!("/api/session/{}/inbox", self.id))
             .await?;
-        let busy_period = self.history_since_idle().await?;
+        let busy_period = self.history_since_idle().await?.messages;
         // Delivery moves an input from the inbox into history between the two
         // reads, so an input already in history is not queued.
         let is_delivered = |id: &str| busy_period.iter().any(|message| message["id"] == id);
@@ -472,78 +508,20 @@ impl AgentBackend for Session {
         })
     }
 
-    /// Open this session's live events, including subagent sessions created
-    /// while the stream is open. OpenCode cannot replay, so `after` is
-    /// rejected and every event's cursor is `None`.
-    async fn events(&self, options: &AgentEventsOptions) -> BoxliteResult<AgentEventStream> {
-        if options.after.is_some() {
-            return Err(BoxliteError::Unsupported(format!(
-                "agent.events after a cursor is not supported by {ADAPTER}"
-            )));
-        }
-        let mut filter = EventFilter::new(&self.id);
-        let events = self
-            .server
-            .client
-            .events("/api/event", move |event| filter.keep(event))
-            .await?;
-        Ok(Box::pin(events))
-    }
-}
-
-impl Session {
     /// The turn's input message and the history after it, oldest first. Pages
     /// are read newest-first and stop at the input, so recent turns cost one request.
     async fn history_from(&self, turn_id: &str) -> BoxliteResult<(Value, Vec<Value>)> {
         let mut newer = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..HISTORY_MAX_PAGES {
-            let page = self.history_page(cursor.as_deref()).await?;
-            let messages = page["data"].as_array().cloned().unwrap_or_default();
-            for message in &messages {
-                // Only an input is a turn; other message IDs are not.
-                if message["id"] == turn_id && message["type"] == "user" {
-                    newer.reverse();
-                    return Ok((message.clone(), newer));
-                }
-                newer.push(message.clone());
+        let mut walk = HistoryWalk::new(self, None);
+        while let Some(message) = walk.next().await? {
+            // Only an input is a turn; other message IDs are not.
+            if message["id"] == turn_id && message["type"] == "user" {
+                newer.reverse();
+                return Ok((message, newer));
             }
-            // Cursors are base64url; anything else must not reach the query string.
-            match page["cursor"]["next"].as_str() {
-                Some(next) if !messages.is_empty() && is_url_safe(next) => {
-                    cursor = Some(next.to_owned())
-                }
-                _ => break,
-            }
+            newer.push(message);
         }
         Err(self.missing_turn(turn_id))
-    }
-
-    /// The messages after the newest idle marker, oldest first: the inputs and
-    /// steps of the busy period that is still open. Reads newest-first and
-    /// stops at the marker, or at the bound `turn` uses when none is found.
-    async fn history_since_idle(&self) -> BoxliteResult<Vec<Value>> {
-        let mut newer = Vec::new();
-        let mut cursor: Option<String> = None;
-        'pages: for _ in 0..HISTORY_MAX_PAGES {
-            let page = self.history_page(cursor.as_deref()).await?;
-            let messages = page["data"].as_array().cloned().unwrap_or_default();
-            // The server in the Box chooses the page; keep only the size asked for.
-            for message in messages.iter().take(HISTORY_PAGE) {
-                if message["type"] == "idle" {
-                    break 'pages;
-                }
-                newer.push(message.clone());
-            }
-            match page["cursor"]["next"].as_str() {
-                Some(next) if !messages.is_empty() && is_url_safe(next) => {
-                    cursor = Some(next.to_owned())
-                }
-                _ => break,
-            }
-        }
-        newer.reverse();
-        Ok(newer)
     }
 
     async fn history_page(&self, cursor: Option<&str>) -> BoxliteResult<Value> {
@@ -1217,17 +1195,32 @@ impl EventFilter {
     }
 }
 
+async fn within_deadline<T>(
+    operation: &str,
+    read: impl Future<Output = BoxliteResult<T>>,
+) -> BoxliteResult<T> {
+    tokio::time::timeout(READ_DEADLINE, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(BoxliteError::Network(format!(
+                "{operation} did not finish within {READ_DEADLINE:?}"
+            )))
+        })
+}
+
 /// Operations this adapter performs; everything else returns `Unsupported`.
 fn capabilities() -> AgentCapabilities {
     AgentCapabilities {
         operations: [
             "agents.create",
             "agents.get",
+            "agents.list",
             "agent.close",
             "agent.respond",
             "agent.send",
             "agent.get_turn",
             "agent.get_state",
+            "agent.items",
             "agent.events",
             "agent.config",
             "agent.capabilities",

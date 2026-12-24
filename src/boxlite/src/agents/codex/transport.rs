@@ -24,6 +24,8 @@ use crate::{BoxliteError, BoxliteResult};
 
 const PORT: u16 = 47098;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// A history read may be slow without retiring the connection others share.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const LIMIT: usize = 64;
 const RECENT_COMPLETIONS: usize = 64;
 const MAX_MESSAGE_BYTES: usize = 64 << 20;
@@ -190,7 +192,20 @@ impl Client {
             .ok_or_else(disconnected)
     }
 
-    pub(super) async fn call(&self, method: &'static str, params: Value) -> BoxliteResult<Value> {
+    /// Call a read-only method. A timeout fails this call alone: nothing it
+    /// did needs settling, so the connection and its event streams stay open.
+    pub(super) async fn read(&self, method: &'static str, params: Value) -> BoxliteResult<Value> {
+        match timeout(READ_TIMEOUT, self.submit(method, params)?).await {
+            Ok(reply) => reply.map_err(|_| disconnected())?,
+            Err(_) => Err(invalid(&format!("{method}: timed out"))),
+        }
+    }
+
+    fn submit(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> BoxliteResult<oneshot::Receiver<BoxliteResult<Value>>> {
         let (reply, rx) = oneshot::channel();
         self.requests
             .try_send(Request {
@@ -202,7 +217,11 @@ impl Client {
                 mpsc::error::TrySendError::Full(_) => exhausted(),
                 mpsc::error::TrySendError::Closed(_) => disconnected(),
             })?;
-        match timeout(TIMEOUT, rx).await {
+        Ok(rx)
+    }
+
+    pub(super) async fn call(&self, method: &'static str, params: Value) -> BoxliteResult<Value> {
+        match timeout(TIMEOUT, self.submit(method, params)?).await {
             Ok(reply) => reply.map_err(|_| disconnected())?,
             Err(_) => {
                 // Retire the socket before another Get can reuse it. A dispatched
@@ -324,6 +343,11 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
 fn response(method: &str, mut message: Value) -> BoxliteResult<Value> {
     if let Some(result) = message.get_mut("result") {
         return Ok(result.take());
+    }
+    // Codex refuses paged history for a legacy thread or one not indexed yet.
+    // Callers fall back on `Unsupported`; a lost connection is a different error.
+    if matches!(method, "thread/turns/list" | "thread/items/list") {
+        return super::unsupported(super::ADAPTER, "paged history for this thread");
     }
     let error = &message["error"];
     let reason = error["message"]

@@ -26,7 +26,7 @@ def main():
              f"BOXLITE_CODEX_TEST_CAPTURE={capture}"],
             check=True,
         )
-        for method in ("ThreadStart", "ThreadRead", "ThreadResume", "TurnStart", "TurnSteer", "TurnInterrupt"):
+        for method in ("ThreadStart", "ThreadRead", "ThreadResume", "TurnStart", "TurnSteer", "TurnInterrupt", "ThreadList", "ThreadTurnsList", "ThreadItemsList"):
             name = method + "Params"
             schema = json.loads((output / "v2" / (name + ".json")).read_text())
             validator = Draft7Validator(schema)

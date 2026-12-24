@@ -1,6 +1,8 @@
 //! Adapter tests against a scripted OpenCode server on in-memory connections.
 //! Response shapes follow what OpenCode 2.2.2 returned to the same requests.
 
+mod history;
+
 use super::http::EventParser;
 use super::*;
 use crate::agents::{Agent, AgentWaitOptions};
@@ -1679,4 +1681,12 @@ fn get_state_is_advertised_and_the_cached_getter_is_not() {
     let operations = capabilities().operations;
     assert!(operations.iter().any(|name| name == "agent.get_state"));
     assert!(!operations.iter().any(|name| name == "agent.state"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_never_ends_fails_at_its_deadline() {
+    let error = within_deadline::<()>("agent.items", std::future::pending())
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, BoxliteError::Network(message) if message.contains("agent.items")));
 }
