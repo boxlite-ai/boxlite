@@ -39,6 +39,7 @@ import { AuthContext } from '../common/decorators/auth-context.decorator'
 import type { AuthContext as Principal } from '../common/interfaces/auth-context.interface'
 import { AnalyticsService } from './services/analytics.service'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
+import { HubSpotSignupService, hubspotVisitorToken } from './services/hubspot-signup.service'
 import { logSignupAttribution, logSignupAttributionSkip, signupAttributionEvent } from './signup-attribution-log'
 
 class ConsentChoice {
@@ -62,6 +63,10 @@ class SignupSourceInput implements SignupSource {
   @IsOptional() @Matches(campaignLabel) content?: string
 }
 
+class HubSpotSignupInput {
+  @Matches(hubspotVisitorToken) hutk: string
+}
+
 class ConsoleEvent {
   @IsIn(consoleEventNames) event: ConsoleInteraction['event']
   @IsIn(consolePages) page: RoutePath
@@ -80,6 +85,7 @@ export class ConsoleAnalyticsController {
   constructor(
     private readonly consent: AnalyticsConsentService,
     private readonly analytics: AnalyticsService,
+    private readonly hubspot: HubSpotSignupService,
   ) {}
 
   @Get('consent')
@@ -139,6 +145,19 @@ export class ConsoleAnalyticsController {
       },
       { users: [actor.userId], organizations: [organizationId] },
     )
+  }
+
+  /** Links the new account's earlier boxlite.ai visits in HubSpot, under the signup attribution choice. */
+  @Post('organizations/:organizationId/hubspot-signup')
+  @HttpCode(204)
+  async linkHubSpotSignup(
+    @AuthContext() actor: Principal,
+    @Param('organizationId', ParseUUIDPipe) organizationId: string,
+    @Body() input: HubSpotSignupInput,
+  ) {
+    if (!this.hubspot.enabled) return
+    const { signupEnabled } = await this.consent.consolePreference(actor.userId, organizationId)
+    if (signupEnabled) await this.hubspot.link(actor.userId, input.hutk)
   }
 
   @Post('organizations/:organizationId/console-events')

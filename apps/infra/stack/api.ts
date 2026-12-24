@@ -33,6 +33,7 @@ export interface ApiInputs {
   oidcMgmtClientSecret: sst.Secret
   accountLinkSecret: sst.Secret
   posthogApiKey: sst.Secret
+  hubspotAccessToken: sst.Secret
   svixAuthToken: sst.Secret
   usageExportToken: sst.Secret
   incidentIoToken: sst.Secret
@@ -71,6 +72,7 @@ export async function buildApi(input: ApiInputs) {
     oidcMgmtClientSecret,
     accountLinkSecret,
     posthogApiKey,
+    hubspotAccessToken,
     svixAuthToken,
     usageExportToken,
     incidentIoToken,
@@ -344,6 +346,12 @@ export async function buildApi(input: ApiInputs) {
         // secret (empty = off); host stays plain config.
         POSTHOG_API_KEY: posthogApiKey.value,
         POSTHOG_HOST: envOr('POSTHOG_HOST', 'https://us.posthog.com'),
+
+        // HubSpot signup linking needs the token and both IDs; any one empty leaves it off.
+        HUBSPOT_ACCESS_TOKEN: hubspotAccessToken.value,
+        HUBSPOT_PORTAL_ID: envOr('HUBSPOT_PORTAL_ID', ''),
+        HUBSPOT_SIGNUP_FORM_ID: envOr('HUBSPOT_SIGNUP_FORM_ID', ''),
+        HUBSPOT_REGION: envOr('HUBSPOT_REGION', ''),
 
         // An empty Svix token disables delivery and hides Webhook settings.
         SVIX_AUTH_TOKEN: svixAuthToken.value,

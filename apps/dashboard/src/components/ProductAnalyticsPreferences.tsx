@@ -10,6 +10,7 @@ import { useConsoleRecording } from '@/hooks/useConsoleRecording'
 import { useConsoleIdentity } from '@/hooks/useConsoleIdentity'
 import { useTagManager } from '@/hooks/useTagManager'
 import { clearSignupSource, takeSignupSource } from '@/lib/signup-attribution'
+import { takeWebsiteHubspotVisitor } from '@/lib/website-visitor'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import {
@@ -105,9 +106,15 @@ function AccountPreference({
   const signup = query.data?.signupEnabled
   useEffect(() => {
     const pending = query.isError || !query.isFetchedAfterMount || signup === undefined
-    const source = takeSignupSource(sub, pending ? undefined : ready && signup === true)
+    const allowed = pending ? undefined : ready && signup === true
+    const source = takeSignupSource(sub, allowed)
     if (source) void api.axiosInstance.post('/analytics/signup-source', source, { timeout: 2000 }).catch(() => {})
-  }, [api, sub, ready, signup, query.isError, query.isFetchedAfterMount])
+    const hutk = takeWebsiteHubspotVisitor(sub, allowed)
+    if (hutk) {
+      const path = '/analytics/organizations/' + encodeURIComponent(organizationId) + '/hubspot-signup'
+      void api.axiosInstance.post(path, { hutk }, { timeout: 5000 }).catch(() => {})
+    }
+  }, [api, sub, organizationId, ready, signup, query.isError, query.isFetchedAfterMount])
 
   const save = async (setting: AnalyticsSetting, enabled: boolean) => {
     if (savingRef.current) return
@@ -254,7 +261,7 @@ export function ProductAnalyticsSettings() {
       <PreferenceSwitch
         id="signup-attribution"
         label="Signup attribution"
-        description="On by default with usage analytics. Shares the referring site or campaign that led you to BoxLite with PostHog."
+        description="On by default with usage analytics. Shares the referring site or campaign that led you to BoxLite with PostHog. If you came from boxlite.ai, also sends your account email to HubSpot to link your earlier visits."
         checked={usage && !!choice?.signup}
         disabled={!usage}
         choice={choice}
