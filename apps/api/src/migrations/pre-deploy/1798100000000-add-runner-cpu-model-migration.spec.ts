@@ -13,22 +13,34 @@ describe('AddRunnerCpuModel1798100000000', () => {
 
     await migration.up(runner)
     expect(runner.query).toHaveBeenNthCalledWith(1, "SET LOCAL lock_timeout = '5s'")
-    expect(runner.query).toHaveBeenNthCalledWith(2, `ALTER TABLE "runner" ADD "cpuModel" character varying`)
-    expect(runner.query).toHaveBeenNthCalledWith(3, `ALTER TABLE "runner" ADD "cpuFingerprint" character varying`)
-    expect(runner.query).toHaveBeenNthCalledWith(4, `ALTER TABLE "checkpoint" ADD "sourceCpuModel" character varying`)
+    expect(runner.query).toHaveBeenNthCalledWith(
+      2,
+      `ALTER TABLE "runner" ADD COLUMN IF NOT EXISTS "cpuModel" character varying`,
+    )
+    expect(runner.query).toHaveBeenNthCalledWith(
+      3,
+      `ALTER TABLE "runner" ADD COLUMN IF NOT EXISTS "cpuFingerprint" character varying`,
+    )
+    expect(runner.query).toHaveBeenNthCalledWith(
+      4,
+      `ALTER TABLE "checkpoint" ADD COLUMN IF NOT EXISTS "sourceCpuModel" character varying`,
+    )
     expect(runner.query).toHaveBeenNthCalledWith(
       5,
-      `ALTER TABLE "checkpoint" ADD "sourceCpuFingerprint" character varying`,
+      `ALTER TABLE "checkpoint" ADD COLUMN IF NOT EXISTS "sourceCpuFingerprint" character varying`,
     )
     expect(runner.query).toHaveBeenNthCalledWith(6, 'SET LOCAL lock_timeout = DEFAULT')
     expect(runner.query).not.toHaveBeenCalledWith(expect.stringContaining('UPDATE'))
 
     await migration.down(runner)
     expect(runner.query).toHaveBeenNthCalledWith(7, "SET LOCAL lock_timeout = '5s'")
-    expect(runner.query).toHaveBeenNthCalledWith(8, `ALTER TABLE "checkpoint" DROP COLUMN "sourceCpuFingerprint"`)
-    expect(runner.query).toHaveBeenNthCalledWith(9, `ALTER TABLE "checkpoint" DROP COLUMN "sourceCpuModel"`)
-    expect(runner.query).toHaveBeenNthCalledWith(10, `ALTER TABLE "runner" DROP COLUMN "cpuFingerprint"`)
-    expect(runner.query).toHaveBeenNthCalledWith(11, `ALTER TABLE "runner" DROP COLUMN "cpuModel"`)
+    expect(runner.query).toHaveBeenNthCalledWith(
+      8,
+      `ALTER TABLE "checkpoint" DROP COLUMN IF EXISTS "sourceCpuFingerprint"`,
+    )
+    expect(runner.query).toHaveBeenNthCalledWith(9, `ALTER TABLE "checkpoint" DROP COLUMN IF EXISTS "sourceCpuModel"`)
+    expect(runner.query).toHaveBeenNthCalledWith(10, `ALTER TABLE "runner" DROP COLUMN IF EXISTS "cpuFingerprint"`)
+    expect(runner.query).toHaveBeenNthCalledWith(11, `ALTER TABLE "runner" DROP COLUMN IF EXISTS "cpuModel"`)
     expect(runner.query).toHaveBeenNthCalledWith(12, 'SET LOCAL lock_timeout = DEFAULT')
   })
 })

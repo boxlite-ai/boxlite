@@ -16,19 +16,21 @@ export class AddRunnerCpuModel1798100000000 implements MigrationInterface {
   public async up(queryRunner: QueryRunner): Promise<void> {
     await this.guard(queryRunner)
     // Nullable columns with no defaults avoid rewriting either table during rolling upgrades.
-    await queryRunner.query(`ALTER TABLE "runner" ADD "cpuModel" character varying`)
-    await queryRunner.query(`ALTER TABLE "runner" ADD "cpuFingerprint" character varying`)
-    await queryRunner.query(`ALTER TABLE "checkpoint" ADD "sourceCpuModel" character varying`)
-    await queryRunner.query(`ALTER TABLE "checkpoint" ADD "sourceCpuFingerprint" character varying`)
+    await queryRunner.query(`ALTER TABLE "runner" ADD COLUMN IF NOT EXISTS "cpuModel" character varying`)
+    await queryRunner.query(`ALTER TABLE "runner" ADD COLUMN IF NOT EXISTS "cpuFingerprint" character varying`)
+    await queryRunner.query(`ALTER TABLE "checkpoint" ADD COLUMN IF NOT EXISTS "sourceCpuModel" character varying`)
+    await queryRunner.query(
+      `ALTER TABLE "checkpoint" ADD COLUMN IF NOT EXISTS "sourceCpuFingerprint" character varying`,
+    )
     await queryRunner.query('SET LOCAL lock_timeout = DEFAULT')
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
     await this.guard(queryRunner)
-    await queryRunner.query(`ALTER TABLE "checkpoint" DROP COLUMN "sourceCpuFingerprint"`)
-    await queryRunner.query(`ALTER TABLE "checkpoint" DROP COLUMN "sourceCpuModel"`)
-    await queryRunner.query(`ALTER TABLE "runner" DROP COLUMN "cpuFingerprint"`)
-    await queryRunner.query(`ALTER TABLE "runner" DROP COLUMN "cpuModel"`)
+    await queryRunner.query(`ALTER TABLE "checkpoint" DROP COLUMN IF EXISTS "sourceCpuFingerprint"`)
+    await queryRunner.query(`ALTER TABLE "checkpoint" DROP COLUMN IF EXISTS "sourceCpuModel"`)
+    await queryRunner.query(`ALTER TABLE "runner" DROP COLUMN IF EXISTS "cpuFingerprint"`)
+    await queryRunner.query(`ALTER TABLE "runner" DROP COLUMN IF EXISTS "cpuModel"`)
     await queryRunner.query('SET LOCAL lock_timeout = DEFAULT')
   }
 }
