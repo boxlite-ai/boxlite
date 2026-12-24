@@ -11,10 +11,7 @@ import type { MetricsResponse } from '@/types/telemetry'
 
 import { boxMetricSeries, type HistoryRow } from './boxMetricSeries'
 
-export interface MetricsQueryParams {
-  from: Date
-  to: Date
-}
+export type MetricsQueryParams = { metricNames?: string[] } & ({ from: Date; to: Date } | { lastHour: true })
 
 export function useBoxMetrics(
   boxId: string | undefined,
@@ -29,10 +26,12 @@ export function useBoxMetrics(
     placeholderData: undefined,
     queryFn: async ({ signal }) => {
       if (!selectedOrganization || !boxId) throw new Error('Missing Box or organization')
+      const to = 'lastHour' in params ? new Date() : params.to
+      const from = 'lastHour' in params ? new Date(to.getTime() - 3600000) : params.from
       const { data } = await api.axiosInstance.get<HistoryRow[]>(`/box/${encodeURIComponent(boxId)}/metrics/history`, {
         signal,
         headers: { 'X-BoxLite-Organization-ID': selectedOrganization.id },
-        params: { from: params.from.getTime(), to: params.to.getTime() },
+        params: { from: from.getTime(), to: to.getTime() },
       })
       return boxMetricSeries(data)
     },

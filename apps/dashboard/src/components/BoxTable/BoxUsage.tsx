@@ -13,7 +13,10 @@ const memory = 'boxlite.box.memory.utilization'
 
 function Metric({ label, capacity, series }: { label: string; capacity: string; series: MetricSeries }) {
   const gradient = useId()
-  const points = [...series.dataPoints].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+  const points = series.dataPoints
+    .filter((p): p is { timestamp: string; value: number } => p.value != null)
+    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+  if (!points.length) return null
   const last = points[points.length - 1]
   const start = Date.parse(last.timestamp) - 3600000
   const path = points
