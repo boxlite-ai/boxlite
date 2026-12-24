@@ -10,3 +10,7 @@
 Exercise the examples through the production parser or forwarding path.
 The [replacement contract](../../../docs/contributing/architecture/outbound-contract.md#ordinary-replacement)
 describes application and persistence tests.
+
+[`proxy-contract-v1.json`](proxy-contract-v1.json) supplies address cases for [managed proxy routes](../../../docs/contributing/architecture/outbound-contract.md#managed-proxy-routes).
+Each row changes an endpoint, target, translated address or protected subnet.
+The expected `dials` count measures connections attempted before proxy authentication.

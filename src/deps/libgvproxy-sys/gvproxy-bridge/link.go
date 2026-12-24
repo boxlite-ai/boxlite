@@ -21,6 +21,7 @@ type linkLaunch struct {
 }
 
 type guestLink struct {
+	dns           *cloudDNSResolver
 	launch        *linkLaunch
 	guard         platformGuard
 	flows         *udpFlowPool
@@ -106,6 +107,7 @@ func openNetwork(ctx context.Context, cfg GvproxyConfig, tap *types.Configuratio
 	}
 	if cfg.CloudScope != nil {
 		resolver := &cloudDNSResolver{endpoints: cfg.cloudResolvers, guard: link.guard}
+		link.dns = resolver
 		transport.resolve, transport.resolveFamily = resolver.lookupHost, resolver.lookupFamily
 		vn, err := virtualnetwork.NewWithDNSResolver(ctx, tap, resolver)
 		return vn, transport, err

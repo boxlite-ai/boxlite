@@ -81,8 +81,9 @@ Retries check candidates individually and share one bounded setup deadline; canc
 
 Transport failure does not select a different route implicitly.
 
-The local host alias keeps its existing direct NAT behavior.
-A future remote transport must reject that alias unless it defines an explicit safe mapping; translated loopback is not the proxy server's equivalent destination.
+An unbound Box keeps the local host alias and its direct NAT mapping.
+A bound Box rejects TCP and UDP to that alias before forwarding.
+Loopback on a remote proxy would reach a different host.
 
 ### TCP transport implementation
 
@@ -142,6 +143,52 @@ saved launch value.
 An unavailable IPv6 route can leave an IPv4-only Guest usable. The host
 probe alone cannot authorize policy placement. Check the Runner's advertised
 capabilities and the Guest link separately.
+
+## Managed proxy routes
+
+The host can start a proxy-capable bridge with a separate private route.
+Install DNS handlers and packet ownership checks before attaching the guest.
+An unbound bridge uses the ordinary policy and direct transport.
+
+A proxy change uses the host control socket's outbound PUT.
+It includes the boot identity, previous proxy attempt, fresh attempt and explicit route.
+An omitted route is invalid. A null route stages an unbind.
+
+The bridge cancels unfinished lookups and dials when the route changes.
+Established TCP streams keep their original transport. A new flow uses the replacement.
+An application can retry an interrupted connection, but the bridge never retries directly after a proxy failure.
+
+### Destinations and authentication
+
+Check the business address and port against the active rules before opening a tunnel.
+Only a confirmed dual-stack link can forward native IPv6 destinations.
+Validate the Runner's actual socket against the selected proxy or relay address.
+
+Resolve proxy hostnames separately on each new connection.
+Filter every result and dial a permitted public literal while retaining the registered TLS name.
+The [address examples](../../../tests/fixtures/outbound/proxy-contract-v1.json) cover special ranges and protected networks.
+
+Use HTTPS when sending credentials.
+HTTP CONNECT and SOCKS5 username/password authentication expose recoverable credentials on the connection from the host to the proxy.
+The host returns only route identity, policy, gate state and bounded diagnostics in its receipt.
+
+### DNS and UDP
+
+Local names stay local. An unbound Cloud Box uses the Runner’s configured resolver.
+Bound external DNS uses DNS over HTTPS through the selected proxy.
+Failure never falls back to a direct query.
+
+A bound bridge blocks external UDP by default.
+Explicit proxy UDP uses SOCKS5 UDP ASSOCIATE or CONNECT-UDP.
+A matching host release opens the relay after persistence.
+
+Direct access after unbind also requires explicit confirmation.
+A stale release cannot open a successor's gate.
+During replacement the bridge discards old replies through the final guest socket write, including fragments.
+
+The Go build, tests and vet share the same pinned packet ownership patches.
+Run `make test:unit:gvproxy` after changing either dependency.
+Check that both IP families preserve ownership through fragmentation and that queued frames cannot cross a switch.
 
 ## Configuration boundary
 

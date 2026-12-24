@@ -186,7 +186,7 @@ index 3b02fd7..dc08b43 100644
 +	ipv6 := e.allowIPv6 != nil && eth.Type() == header.IPv6ProtocolNumber
 
  	size := pkt.Size()
-@@ -133,60 +170,138 @@
+@@ -133,60 +170,141 @@
  		return fmt.Errorf("packet size out of range")
  	}
 -	if dst == header.EthernetBroadcastAddress {
@@ -215,7 +215,7 @@ index 3b02fd7..dc08b43 100644
 +		}
 +		e.connLock.Unlock()
 +		for _, id := range ids {
-+			if err := e.txBuf(id, buf, ipv6, admit); err != nil {
++			if err := e.txBuf(id, buf, ipv6, admit, pkt.Owner); err != nil {
  				return err
  			}
 +		}
@@ -227,11 +227,11 @@ index 3b02fd7..dc08b43 100644
 +	if !ok {
 +		return nil
 +	}
-+	return e.txBuf(id, buf, ipv6, admit)
++	return e.txBuf(id, buf, ipv6, admit, pkt.Owner)
 +}
 
 -			atomic.AddUint64(&e.Sent, uint64(size))
-+func (e *Switch) txBuf(id int, buf []byte, ipv6 bool, interval func() bool) error {
++func (e *Switch) txBuf(id int, buf []byte, ipv6 bool, interval func() bool, owner tcpip.PacketOwner) error {
 +	var bootstrap bool
 +	if ipv6 && e.allowIPv6Data != nil {
 +		ip := header.IPv6(buf[header.EthernetMinimumSize:])
@@ -273,7 +273,7 @@ index 3b02fd7..dc08b43 100644
 +			(interval == nil || interval()) && (valid == nil || valid())
 +	}
 +	for admit() {
-+		retry, err := e.writeAttempt(id, buf, admit, probe)
++		retry, err := e.writeAttempt(id, buf, admit, probe, owner)
 +		if !retry {
  			return err
  		}
@@ -291,9 +291,10 @@ index 3b02fd7..dc08b43 100644
 +type pacedPeer interface {
 +	Paced() bool
 +	WriteChecked([]byte, func() bool, func(context.Context) bool) (int, error)
++	WriteOwned([]byte, tcpip.PacketOwner, func() bool, func(context.Context) bool) (int, error)
 +}
 +
-+func (e *Switch) writeAttempt(id int, buf []byte, admit func() bool, probe func(context.Context) bool) (bool, error) {
++func (e *Switch) writeAttempt(id int, buf []byte, admit func() bool, probe func(context.Context) bool, owner tcpip.PacketOwner) (bool, error) {
 +	e.connLock.Lock()
 +	conn, ok := e.conns[id]
 +	e.connLock.Unlock()
@@ -346,7 +347,9 @@ index 3b02fd7..dc08b43 100644
 +	}
 +	var n int
 +	var err error
-+	if paced {
++	if shaped && owner != nil {
++		n, err = pacer.WriteOwned(buf, owner, admit, probe)
++	} else if shaped {
 +		n, err = pacer.WriteChecked(buf, admit, probe)
 +	} else {
 +		n, err = conn.Write(buf)

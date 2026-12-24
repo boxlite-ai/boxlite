@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
@@ -19,6 +20,7 @@ import (
 type outboundPolicy struct {
 	Mode     string   `json:"mode"`
 	AllowNet ruleList `json:"allow_net"`
+	UDP      string   `json:"udp,omitempty"`
 	DenyNet  ruleList `json:"deny_net,omitzero"`
 }
 
@@ -76,16 +78,33 @@ type nicOperations interface {
 }
 
 // One controller owns policy replacement for both transports and the NIC.
-// Forwarders capture immutable snapshots, so established flows keep their policy and transport.
+// Forwarders capture immutable snapshots. Managed updates also retire the previous UDP relay.
 type outboundPolicyController struct {
-	mu        sync.Mutex
-	active    atomic.Pointer[outboundSnapshot]
-	config    *types.Configuration
-	guestIP   string
-	stack     *stack.Stack
-	nic       tcpip.NICID
-	nicOps    nicOperations
-	transport egressTransport
+	mu             sync.Mutex
+	transport      egressTransport
+	publication    sync.Mutex
+	puts           sync.WaitGroup
+	stopped        bool
+	active         atomic.Pointer[outboundSnapshot]
+	config         *types.Configuration
+	guestIP        string
+	stack          *stack.Stack
+	nic            tcpip.NICID
+	nicOps         nicOperations
+	dnsEndpoint    tcpip.Endpoint
+	dnsWork        *dnsLookupWork
+	newUDPRelay    func(*outboundSnapshot) *managedUDP
+	managedContext context.Context
+}
+
+func (p *outboundPolicyController) beginPut() bool {
+	p.publication.Lock()
+	defer p.publication.Unlock()
+	if p.stopped {
+		return false
+	}
+	p.puts.Add(1)
+	return true
 }
 
 func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
@@ -122,9 +141,12 @@ func (p *outboundPolicyController) newDialer(filter *AllowNetFilter) (*egressDia
 	return p.transport.newDialer(filter, p.config.Subnet)
 }
 
-func (p *outboundPolicyController) apply(candidate *outboundSnapshot) error {
+func (p *outboundPolicyController) apply(ctx context.Context, candidate *outboundSnapshot) error {
 	policy := candidate.policy
 	previous := p.active.Load()
+	if previous.managed {
+		return p.applyManaged(ctx, previous, candidate)
+	}
 	transition := previous
 	var nicErr tcpip.Error
 	if policy.Mode == "disabled" {
@@ -145,6 +167,10 @@ func (p *outboundPolicyController) apply(candidate *outboundSnapshot) error {
 }
 
 func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == outboundRecoveryGatePath && p.active.Load().managed {
+		p.serveRecoveryGate(w, r)
+		return
+	}
 	if r.URL.Path != "/network/outbound" {
 		http.NotFound(w, r)
 		return
@@ -156,10 +182,22 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "conditional outbound updates are unsupported", http.StatusBadRequest)
 			return
 		}
-		var policy outboundPolicy
+		if !p.beginPut() {
+			http.Error(w, "outbound update canceled", http.StatusServiceUnavailable)
+			return
+		}
+		defer p.puts.Done()
+		var body struct {
+			outboundPolicy
+			ProxyChange *proxyChange `json:"proxy_change"`
+		}
+		control := http.NewResponseController(w)
+		if control.SetReadDeadline(time.Now().Add(5*time.Second)) == nil {
+			defer control.SetReadDeadline(time.Time{})
+		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&policy); err != nil {
+		if err := decoder.Decode(&body); err != nil {
 			http.Error(w, "invalid outbound policy", http.StatusBadRequest)
 			return
 		}
@@ -167,19 +205,40 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "expected one outbound policy", http.StatusBadRequest)
 			return
 		}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if r.Context().Err() != nil {
-			http.Error(w, "outbound request canceled", http.StatusServiceUnavailable)
+		policy := body.outboundPolicy
+		if err := body.outboundPolicy.validate(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		// An earlier request can reach this lock after a newer rule was installed.
-		current := p.active.Load()
-		if policy.DenyNet == nil && (len(current.policy.DenyNet) != 0 || current.state != "confirmed") {
+		// Read the entire request before holding the update lock.
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if err := r.Context().Err(); err != nil {
+			http.Error(w, "outbound update canceled", http.StatusServiceUnavailable)
+			return
+		}
+		previous := p.active.Load()
+		if gate := previous.recoveryGate; gate != nil && (gate.Sealed || gate.stateBeforeSeal != "") {
+			http.Error(w, "recovery epoch is sealed", http.StatusConflict)
+			return
+		}
+		if policy.DenyNet == nil && (len(previous.policy.DenyNet) != 0 || (previous.state != "confirmed" && body.ProxyChange == nil)) {
 			http.Error(w, "specify deny_net to replace this policy", http.StatusBadRequest)
 			return
 		}
-		candidate, err := p.compile(r.Context(), policy, current)
+		if body.ProxyChange != nil {
+			p.applyProxyChange(w, r, body.outboundPolicy, *body.ProxyChange, previous)
+			return
+		}
+		if body.UDP != "" {
+			http.Error(w, "udp requires an explicit proxy route", http.StatusBadRequest)
+			return
+		}
+		if previous.proxyDNS != nil || (previous.managed && (previous.state != "confirmed" || previous.recoveryGate.UnbindPending || previous.recoveryGate.Closed)) {
+			http.Error(w, "managed binding requires an explicit proxy route", http.StatusConflict)
+			return
+		}
+		candidate, err := p.compile(r.Context(), policy, previous)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -188,7 +247,7 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "outbound request canceled", http.StatusServiceUnavailable)
 			return
 		}
-		if err := p.apply(candidate); err != nil {
+		if err := p.apply(r.Context(), candidate); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -204,4 +263,17 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(snapshot.policy)
+}
+
+func (p outboundPolicy) validate() error {
+	if p.Mode != "enabled" && p.Mode != "disabled" {
+		return fmt.Errorf("mode must be enabled or disabled")
+	}
+	if p.Mode == "disabled" && len(p.AllowNet) != 0 {
+		return fmt.Errorf("disabled policy cannot include allow_net")
+	}
+	if p.UDP != "" && p.UDP != "blocked" && p.UDP != "proxy" {
+		return fmt.Errorf("udp must be blocked or proxy")
+	}
+	return nil
 }

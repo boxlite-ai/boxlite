@@ -1,56 +1,78 @@
 #!/usr/bin/env bash
-# Build or test against a private copy of the pinned gvisor-tap-vsock module.
+# Run a bridge build, test, or vet against the same patched versions.
 set -euo pipefail
-readonly MODULE=github.com/containers/gvisor-tap-vsock
-readonly VERSION=v0.8.7
 
 case "${1:-}" in
   build|test|vet) operation=$1; shift ;;
-  *) printf 'usage: %s {build|test|vet} [go arguments]\n' "$0" >&2; exit 2 ;;
+  *) printf 'usage: %s {build|test|vet} [go arguments...]\n' "$0" >&2; exit 2 ;;
 esac
 
-cd "$(dirname "${BASH_SOURCE[0]}")"
-export GOWORK=off
-mode=readonly
-if [[ -d vendor ]]; then
-  mode=vendor
-fi
-selected=$(go list -m -mod="$mode" -f '{{.Version}}' "$MODULE")
-if [[ "$selected" != "$VERSION" ]]; then
-  printf 'gvisor-tap-vsock patch expects %s, found %s\n' "$VERSION" "$selected" >&2
-  exit 1
-fi
-if [[ "$mode" == vendor ]]; then
-  upstream="$PWD/vendor/$MODULE"
-else
-  go mod download "$MODULE@$VERSION"
-  module_cache=$(go env GOMODCACHE)
-  upstream="$module_cache/$MODULE@$VERSION"
-fi
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/boxlite-gvproxy.XXXXXXXX")
-trap 'chmod -R u+w "$scratch" && rm -rf "$scratch"' EXIT
+bridge_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+cd -- "$bridge_dir"
+workspace=$(mktemp -d "${TMPDIR:-/tmp}/boxlite-gvproxy.XXXXXXXX")
+trap 'rm -rf -- "$workspace"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+workspace=$(cd -- "$workspace" && pwd -P)
+export GOWORK=off
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 
-cp -R "$upstream" "$scratch/upstream"
-chmod -R u+w "$scratch/upstream/pkg"
-patch_file="$PWD/gvisor-tap-vsock.patch"
-(
-  # The command may run from a Git hook. Apply only to the temporary module.
-  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
-  export GIT_CEILING_DIRECTORIES="$scratch"
-  cd "$scratch/upstream"
-  git apply "$patch_file"
-)
-if [[ "$mode" == vendor ]]; then
+modfile=
+if [[ ! -d vendor ]]; then
+  modfile="$workspace/bridge.mod"
+  cp go.mod "$modfile"
+  cp go.sum "$workspace/bridge.sum"
+fi
+
+# The vendor tree already has the rest of the required files. The Go overlay
+# swaps only the patched sources and leaves both the vendor tree and cwd intact.
+prepare_dependency() {
+  local module=$1 version=$2 patch=$3
+  shift 3
+  local staged="$workspace/upstream/$module" actual source file
+  local version_format='{{.Version}}{{if .Replace}} (replaced){{end}}'
+  if [[ -z $modfile ]]; then
+    actual=$(go list -mod=vendor -m -f "$version_format" "$module")
+  else
+    actual=$(go list -mod=readonly "-modfile=$modfile" -m -f "$version_format" "$module")
+  fi
+  if [[ $actual != "$version" ]]; then
+    printf 'gvproxy patch %s requires %s at %s, found %s\n' "$patch" "$module" "$version" "$actual" >&2
+    return 1
+  fi
+
+  if [[ -z $modfile ]]; then
+    for file in "$@"; do
+      source="vendor/$module/$file"
+      mkdir -p "$staged/${file%/*}"
+      cp "$source" "$staged/$file"
+      chmod u+w "$staged/$file"
+    done
+  else
+    go mod download "-modfile=$modfile" "$module@$version"
+    source=$(go list -mod=readonly "-modfile=$modfile" -m -f '{{.Dir}}' "$module")
+    mkdir -p "${staged%/*}"
+    cp -R "$source" "$staged"
+    chmod -R u+w "$staged"
+  fi
+  GIT_CEILING_DIRECTORIES="$workspace" git -C "$staged" apply -- "$bridge_dir/patches/$patch"
+
+  if [[ -n $modfile ]]; then
+    go mod edit "-modfile=$modfile" "-replace=$module@$version=$staged"
+  fi
+}
+
+prepare_dependency gvisor.dev/gvisor v0.0.0-20240916094835-a174eb65023f \
+  gvisor-packet-owner.patch pkg/tcpip/network/ipv4/ipv4.go pkg/tcpip/network/ipv6/ipv6.go pkg/tcpip/transport/tcp/endpoint.go pkg/tcpip/adapters/gonet/gonet.go
+prepare_dependency github.com/containers/gvisor-tap-vsock v0.8.7 \
+  ../gvisor-tap-vsock.patch pkg/services/dns/dns.go pkg/tap/link.go pkg/tap/switch.go pkg/types/configuration.go pkg/virtualnetwork/services.go pkg/virtualnetwork/virtualnetwork.go
+
+if [[ -z $modfile ]]; then
   host_os=$(go env GOHOSTOS)
   host_arch=$(go env GOHOSTARCH)
   GOOS="$host_os" GOARCH="$host_arch" CGO_ENABLED=0 GOFLAGS= go run -mod=vendor write-vendor-overlay.go \
-    "$upstream" "$scratch/upstream" > "$scratch/overlay.json"
-  go "$operation" -mod=vendor -overlay="$scratch/overlay.json" "$@"
+    "$bridge_dir/vendor" "$workspace/upstream" > "$workspace/vendor-overlay.json"
+  go "$operation" -mod=vendor "-overlay=$workspace/vendor-overlay.json" "$@"
 else
-  cp go.mod "$scratch/bridge.mod"
-  cp go.sum "$scratch/bridge.sum"
-  go mod edit -modfile="$scratch/bridge.mod" -replace="$MODULE=$scratch/upstream"
-  go "$operation" -mod=readonly -modfile="$scratch/bridge.mod" "$@"
+  go "$operation" -mod=readonly "-modfile=$modfile" "$@"
 fi

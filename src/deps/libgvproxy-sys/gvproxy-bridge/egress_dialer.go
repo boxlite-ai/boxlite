@@ -4,7 +4,7 @@ package main
 //
 // A hostname rule authorizes a NAME, never an address the guest chose. Once
 // SNI/Host inspection (forked_tcp.go) has matched the name, the gateway
-// resolves it through the configured resolver and dials what it gets. The
+// resolves it through the captured route and dials what it gets; the
 // guest's destination IP cannot select the upstream socket. The hostname is
 // the authorization input: a guest that edits /etc/hosts or hard-codes an
 // attacker's address while presenting an allowed SNI still lands on the real
@@ -17,12 +17,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	logrus "github.com/sirupsen/logrus"
@@ -61,6 +63,7 @@ type upstreamDial func(ctx context.Context) (net.Conn, error)
 // egressDialer owns controlled resolution and one selected transport. Configure
 // its seams before publishing it to forwarders; flows retain that instance.
 type egressDialer struct {
+	tunneled      bool
 	guard         platformGuard
 	nativeReady   func() bool
 	nativeSubnet  netip.Prefix
@@ -72,6 +75,8 @@ type egressDialer struct {
 	resolve       resolveFunc
 	dial          dialFunc
 	connect       connectFunc // nil selects the direct socket dialer
+	setup         *routeWork
+	diagnostic    *atomic.Pointer[proxyFailure]
 }
 
 const (
@@ -250,16 +255,30 @@ func (d *egressDialer) byAddress(target egressTarget) upstreamDial {
 			}
 			for _, ip := range ips {
 				if ip.Equal(net.IP(target.ConnectionIP.AsSlice())) {
-					return d.dialTarget(ctx, "tcp", target)
+					return d.dialCheckedTCP(ctx, target)
 				}
 			}
 			return nil, fmt.Errorf("hostname does not resolve to the approved destination")
 		}
-		return d.dialTarget(ctx, "tcp", target)
+		return d.dialCheckedTCP(ctx, target)
 	}
 }
 
+func (d *egressDialer) dialCheckedTCP(ctx context.Context, target egressTarget) (net.Conn, error) {
+	conn, err := d.dialTarget(ctx, "tcp", target)
+	d.recordDiagnostic(ctx, businessProxyDiagnostic(err))
+	return conn, err
+}
+
 func (d *egressDialer) dialTarget(ctx context.Context, network string, target egressTarget) (net.Conn, error) {
+	if d.setup != nil {
+		pending, done, err := d.setup.begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		ctx = pending
+	}
 	target.ConnectionIP = target.ConnectionIP.Unmap()
 	target.PolicyIP = target.PolicyIP.Unmap()
 	if err := ctx.Err(); err != nil {
@@ -280,7 +299,7 @@ func (d *egressDialer) dialTarget(ctx context.Context, network string, target eg
 		network = socketFamily(target.Protocol, target.ConnectionIP)
 	}
 	return d.scopedDial(ctx, target, func() (net.Conn, error) {
-		if d.guard.cloud && target.ConnectionIP.Is6() {
+		if d.guard.cloud && target.ConnectionIP.Is6() && !d.tunneled {
 			if d.connect != nil {
 				return nil, fmt.Errorf("connector does not support managed source binding")
 			}
@@ -312,12 +331,11 @@ func (d *egressDialer) DialHost(ctx context.Context, target egressTarget) (net.C
 		return nil, err
 	}
 	var lastErr error
+	var diagnostic proxyFailure
 	for i, ip := range ips {
-		// The one stop condition, as net.dialSerial checks before each
-		// address: the caller is gone, or the budget is spent — the derived
-		// context reports both. Without it a canceled MITM request walks the
-		// whole candidate list, every attempt failing on a context already
-		// done.
+		if errors.Is(lastErr, errProxyCandidate) && proxySetupError(ctx, nil) != nil {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			if lastErr == nil {
 				lastErr = err
@@ -334,8 +352,25 @@ func (d *egressDialer) DialHost(ctx context.Context, target egressTarget) (net.C
 			return conn, nil
 		}
 		lastErr = err
+		if code := businessProxyDiagnostic(err); code != "" {
+			diagnostic = code
+		}
+		var failure proxyFailure
+		if !errors.Is(err, errProxyCandidate) && errors.As(err, &failure) {
+			break
+		}
 	}
+	if errors.Is(lastErr, errProxyCandidate) {
+		lastErr = proxySetupError(ctx, lastErr)
+	}
+	d.recordDiagnostic(ctx, diagnostic)
 	return nil, fmt.Errorf("dial %s:%d: %w", target.Hostname, target.Port, lastErr)
+}
+
+func (d *egressDialer) recordDiagnostic(ctx context.Context, code proxyFailure) {
+	if d.diagnostic != nil && code != "" && ctx.Err() != context.Canceled {
+		d.diagnostic.Store(&code)
+	}
 }
 
 // minCandidateDialWindow is net/dial.go's saneMinimum and means the same

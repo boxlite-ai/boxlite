@@ -193,7 +193,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 
 	return tcp.NewForwarder(s, 0, tcpForwarderMaxInFlight, func(r *tcp.ForwarderRequest) {
 		current := snapshot()
-		if current.policy.Mode == "disabled" {
+		if current.ingressClosed() || (current.managed && current.state != "confirmed") {
 			r.Complete(true)
 			return
 		}
@@ -223,6 +223,11 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			Protocol:     "tcp",
 		}
 
+		// Check NAT before SNI inspection can replace the original address.
+		if current.proxyDNS != nil && target.ConnectionIP.IsLoopback() {
+			r.Complete(true)
+			return
+		}
 		switch decideTCPRoute(destIP, destPort, filter, secretMatcher) {
 		case tcpRouteStandardForward:
 			standardForward(r, dialer.byAddress(target), dialSem)
