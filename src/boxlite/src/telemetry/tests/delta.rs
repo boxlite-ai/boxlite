@@ -5,6 +5,35 @@ use crate::telemetry::{
 };
 
 #[test]
+fn a_frozen_backend_delta_survives_another_client_and_version() {
+    let root = tempfile::tempdir().unwrap();
+    let state = State::acquire(&root.path().join("state")).unwrap();
+    let day = chrono::Utc::now().date_naive();
+    let python = Context::new(Sdk::Python, Backend::Cloud).unwrap();
+    let mut cli = Context::new(Sdk::Cli, Backend::Cloud).unwrap();
+    cli.cli_version = Some("9.9".into());
+    cli.runtime_version = "9.9".into();
+    cli.ci = "unknown".into();
+    state
+        .increment("url", day, &python, &["box.create"])
+        .unwrap();
+    let frozen = state.pending("url", day).unwrap();
+    state
+        .increment("url", day, &cli, &["box.create", "cli.run"])
+        .unwrap();
+    let retry = state.pending("url", day).unwrap();
+    assert_eq!(retry.series.len(), 1);
+    assert_eq!(retry.series[0].batch_id, frozen.series[0].batch_id);
+    assert_eq!(retry.series[0].counts, frozen.series[0].counts);
+    state.confirm("url", &retry, day).unwrap();
+    let next = state.pending("url", day).unwrap();
+    assert_eq!(next.series.len(), 1);
+    assert_ne!(retry.series[0].batch_id, next.series[0].batch_id);
+    assert_eq!(next.series[0].counts["box.create"], 1);
+    assert_eq!(next.series[0].counts["cli.run"], 1);
+}
+
+#[test]
 fn ack_saved_before_cleanup_and_late_writes_are_recovered() {
     let root = tempfile::tempdir().unwrap();
     let state = State::acquire(&root.path().join("state")).unwrap();
@@ -16,7 +45,7 @@ fn ack_saved_before_cleanup_and_late_writes_are_recovered() {
         .unwrap();
     let sent = state.pending("url", day).unwrap();
     let sent = &sent.series[0];
-    let path = sent.path(&dir).unwrap();
+    let path = dir.join(ctx.backend.filename());
     // Simulate interruption between durable ack and unlink of the frozen batch.
     state::save(&path.with_extension("ack"), &sent.end).unwrap();
     assert!(page.cached_increment(&["box.create"]).unwrap());
@@ -31,7 +60,7 @@ fn ack_saved_before_cleanup_and_late_writes_are_recovered() {
     assert!(state.pending("url", day).unwrap().series.is_empty());
 
     // A reset within one series must never wrap around to a huge delta.
-    let mut reset = state.snapshot(day, &path).unwrap();
+    let mut reset = state.snapshot(day, &dir, ctx.backend).unwrap();
     reset.counts.remove("execution.start");
     assert!(Batch::prepare(&path, reset).is_err());
     drop(page);

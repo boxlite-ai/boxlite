@@ -1,4 +1,4 @@
-//! One fixed 4 KiB file per series. The first 24 bytes hold a format tag
+//! One fixed 4 KiB file per receiver, UTC day and backend. The first 24 bytes hold a format tag
 //! and random series UUID, followed by little-endian u64 counters in registry
 //! order. Never resize a live file. All slots use atomic access.
 use chrono::NaiveDate;
@@ -36,6 +36,19 @@ pub enum Backend {
     SelfHosted,
     Cloud,
     Unknown,
+}
+
+impl Backend {
+    pub(super) const ALL: [Self; 4] = [Self::Local, Self::SelfHosted, Self::Cloud, Self::Unknown];
+
+    pub(super) fn filename(self) -> &'static str {
+        match self {
+            Self::Local => "local.mmap",
+            Self::SelfHosted => "self_hosted.mmap",
+            Self::Cloud => "cloud.mmap",
+            Self::Unknown => "unknown.mmap",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -81,28 +94,10 @@ impl Context {
             }
     }
 
-    pub(super) fn classify(&self, counts: &BTreeMap<String, u64>) -> io::Result<bool> {
-        if counts.is_empty() || !self.valid() {
-            return Err(io::Error::other("invalid telemetry batch"));
-        }
-        let mut has_activity = false;
-        for (key, n) in counts {
-            let Some((_, class)) = FEATURES.iter().find(|(name, _)| *name == key) else {
-                return Err(io::Error::other("unregistered telemetry feature"));
-            };
-            if !(1..=i64::MAX as u64).contains(n)
-                || (key.starts_with("cli.") && self.source != "cli")
-                || (key.starts_with("sdk.") && self.source != "sdk")
-            {
-                return Err(io::Error::other("invalid telemetry counter"));
-            }
-            has_activity |= activates_day(class);
-        }
-        Ok(has_activity)
-    }
-
-    pub(super) fn filename(&self) -> io::Result<String> {
-        Ok(format!("delta-{}.mmap", digest(&serde_json::to_vec(self)?)))
+    // The uploader sees a merged backend row. Only the producer knows the caller.
+    pub(super) fn accepts(&self, key: &str) -> bool {
+        (!key.starts_with("cli.") || self.source == "cli")
+            && (!key.starts_with("sdk.") || self.source == "sdk")
     }
 
     pub fn new(client: Sdk, backend: Backend) -> Option<Self> {
@@ -133,9 +128,25 @@ impl Context {
 pub(super) struct Snapshot {
     pub day: NaiveDate,
     pub series_id: Uuid,
-    #[serde(flatten)]
-    pub context: Context,
+    pub backend: Backend,
     pub counts: BTreeMap<String, u64>,
+}
+
+pub(super) fn classify(counts: &BTreeMap<String, u64>) -> io::Result<bool> {
+    if counts.is_empty() {
+        return Err(io::Error::other("empty telemetry batch"));
+    }
+    let mut has_activity = false;
+    for (key, n) in counts {
+        let Some((_, class)) = FEATURES.iter().find(|(name, _)| *name == key) else {
+            return Err(io::Error::other("unregistered telemetry feature"));
+        };
+        if !(1..=i64::MAX as u64).contains(n) {
+            return Err(io::Error::other("invalid telemetry counter"));
+        }
+        has_activity |= activates_day(class);
+    }
+    Ok(has_activity)
 }
 
 // First-use markers and backfilled deltas must agree on what counts as usage.
@@ -170,7 +181,7 @@ impl State {
     ) -> io::Result<Page> {
         let slots = Page::slots(keys)?;
         let dir = self.day_dir(endpoint, day);
-        let path = dir.join(context.filename()?);
+        let path = dir.join(context.backend.filename());
         if !path.try_exists()? {
             self.initialize(&path, || {
                 self.identity()?;
@@ -179,7 +190,6 @@ impl State {
                 let mut initial = [0u8; PAGE];
                 initial[..8].copy_from_slice(TAG);
                 initial[8..HEADER].copy_from_slice(Uuid::new_v4().as_bytes());
-                state::publish(&path.with_extension("json"), &serde_json::to_vec(context)?)?;
                 state::publish(&path, &initial)?;
                 Ok(())
             })?;
@@ -189,10 +199,8 @@ impl State {
         Ok(page)
     }
 
-    pub fn snapshot(&self, day: NaiveDate, path: &Path) -> io::Result<Snapshot> {
-        let page = Page::open(path)?;
-        let context = state::read(&path.with_extension("json"))?
-            .ok_or_else(|| io::Error::other("missing series metadata"))?;
+    pub fn snapshot(&self, day: NaiveDate, dir: &Path, backend: Backend) -> io::Result<Snapshot> {
+        let page = Page::open(&dir.join(backend.filename()))?;
         let series_id = Uuid::from_slice(&page.header()[8..]).map_err(io::Error::other)?;
         let counts = FEATURES
             .iter()
@@ -205,7 +213,7 @@ impl State {
         Ok(Snapshot {
             day,
             series_id,
-            context,
+            backend,
             counts,
         })
     }
@@ -341,21 +349,22 @@ mod tests {
             )
             .unwrap();
         let dir = state.day_dir("url", day);
-        let file = fs::read_dir(dir)
+        let file = fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .map(|e| e.path())
             .find(|p| p.extension().unwrap() == "mmap")
             .unwrap();
-        let first = state.snapshot(day, &file).unwrap();
+        assert_eq!(file, dir.join("cloud.mmap"));
+        let first = state.snapshot(day, &dir, ctx.backend).unwrap();
         state
             .increment("url", day, &ctx, &["execution.start"])
             .unwrap();
-        let next = state.snapshot(day, &file).unwrap();
+        let next = state.snapshot(day, &dir, ctx.backend).unwrap();
         assert_eq!(next.series_id, first.series_id);
         assert_eq!(next.counts["execution.start"], 2);
         assert_eq!(next.counts["opt.exec.async"], 1);
-        assert_eq!(next.context.sdk, Some(Sdk::Go));
+        assert_eq!(next.backend, Backend::Cloud);
         assert!(!state.day_dir("other", day).exists());
     }
 }

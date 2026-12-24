@@ -1,7 +1,7 @@
 //! The sender swaps active journals under the journal lock, so later
 //! appends survive a slow POST. Counters remain writable during snapshots.
 use super::{
-    counts::{Snapshot, digest},
+    counts::{Backend, Snapshot, digest},
     state::{self, State},
 };
 use chrono::NaiveDate;
@@ -35,7 +35,7 @@ impl Batch {
             if saved.end.series_id == end.series_id
                 && ack.as_ref().is_none_or(|a| a.counts != saved.end.counts)
             {
-                if saved.end.context != end.context || saved.end.day != end.day {
+                if saved.end.backend != end.backend || saved.end.day != end.day {
                     return Err(io::Error::other("invalid pending count batch"));
                 }
                 return Ok(Some(saved));
@@ -70,10 +70,6 @@ impl Batch {
         state::save(&pending, &batch)?;
         Ok(Some(batch))
     }
-
-    fn path(&self, dir: &Path) -> io::Result<PathBuf> {
-        Ok(dir.join(self.end.context.filename()?))
-    }
 }
 
 impl State {
@@ -103,12 +99,12 @@ impl State {
         dates.sort_unstable();
         for day in dates {
             let dir = self.day_dir(endpoint, day);
-            for entry in fs::read_dir(&dir)? {
-                let path = entry?.path();
-                if path.extension().is_none_or(|s| s != "mmap") {
+            for backend in Backend::ALL {
+                let path = dir.join(backend.filename());
+                if !path.try_exists()? {
                     continue;
                 }
-                let series = match self.snapshot(day, &path) {
+                let series = match self.snapshot(day, &dir, backend) {
                     Ok(series) => series,
                     Err(_) => {
                         tracing::debug!("skipping damaged telemetry series");
@@ -153,11 +149,12 @@ impl State {
         let mut remaining = Vec::new();
         for batch in &pending.series {
             let series = &batch.end;
-            let path = batch.path(&self.day_dir(endpoint, series.day))?;
+            let dir = self.day_dir(endpoint, series.day);
+            let path = dir.join(series.backend.filename());
             if !path.try_exists()? {
                 continue;
             }
-            let current = self.snapshot(series.day, &path)?;
+            let current = self.snapshot(series.day, &dir, series.backend)?;
             if current.series_id != series.series_id {
                 continue;
             }
@@ -196,11 +193,9 @@ impl State {
 
 fn remove_series(path: &Path) -> io::Result<()> {
     fs::remove_file(path)?;
-    for ext in ["ack", "json"] {
-        let sibling = path.with_extension(ext);
-        if sibling.try_exists()? {
-            fs::remove_file(sibling)?;
-        }
+    let ack = path.with_extension("ack");
+    if ack.try_exists()? {
+        fs::remove_file(ack)?;
     }
     Ok(())
 }

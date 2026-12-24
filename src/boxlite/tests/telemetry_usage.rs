@@ -230,7 +230,8 @@ fn query_only_clients_report_activity_once_and_in_the_delta() {
     let delta = receive(&listener, "204 No Content");
     assert!(uploader.wait().unwrap().success());
     let rows = delta["pending_days"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["backend"], "local");
     for key in ["box.list", "cli.list"] {
         assert!(
             rows.iter()
@@ -300,12 +301,9 @@ fn detached_upload() {
     assert!(counts.get("active_today").is_none());
     assert_eq!(first["installation_id"], counts["installation_id"]);
     let rows = counts["pending_days"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
-    let row = rows
-        .iter()
-        .find(|r| r["sdk"] == "python" && r["backend"] == "local")
-        .unwrap();
-    assert_eq!(row["counts"]["execution.start"], 101);
+    assert_eq!(rows.len(), 2);
+    let row = rows.iter().find(|r| r["backend"] == "local").unwrap();
+    assert_eq!(row["counts"]["execution.start"], 102);
     assert_eq!(row["has_activity"], true);
     let dest = fs::read_dir(state.join("pending"))
         .unwrap()
@@ -320,7 +318,7 @@ fn detached_upload() {
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|v| v == "ack"))
             .count()
-            == 3)
+            == 2)
             .then_some(())
     });
     assert!(listener.accept().is_err());
@@ -479,6 +477,32 @@ fn client_backend_matrix() {
             }
         }
 
+        let files: Vec<_> = fs::read_dir(&state)
+            .unwrap()
+            .map(|file| file.unwrap().file_name())
+            .collect();
+        assert!(files.iter().all(|file| {
+            let name = file.to_string_lossy();
+            !["register-", "first-", "periodic-"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        }));
+        let destination = fs::read_dir(state.join("pending"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let day = destination.join(Utc::now().date_naive().to_string());
+        assert_eq!(fs::read_dir(&day).unwrap().count(), 3);
+        for (_, backend) in BACKENDS {
+            assert_eq!(
+                fs::metadata(day.join(format!("{backend}.mmap")))
+                    .unwrap()
+                    .len(),
+                4096
+            );
+        }
         advance_deadline(&state);
         let mut sender = Command::new(root.join("boxlite-telemetry-upload"));
         let mut upload = sender
@@ -496,19 +520,23 @@ fn client_backend_matrix() {
         assert_eq!(body["installation_id"], user.unwrap());
         assert!(body.get("active_today").is_none());
         let rows = body["pending_days"].as_array().unwrap();
-        assert_eq!(rows.len(), CLIENTS.len() * BACKENDS.len());
-        for (_, name) in CLIENTS {
-            for (_, backend) in BACKENDS {
-                let row = rows
-                    .iter()
-                    .find(|row| {
-                        row["sdk"].as_str().unwrap_or("cli") == name && row["backend"] == backend
-                    })
-                    .expect("missing client/backend pair");
-                assert_eq!(row["counts"]["box.create"], 1);
-                for key in ["os", "arch", "timezone", "wsl2"] {
-                    assert!(row.get(key).is_none());
-                }
+        assert_eq!(rows.len(), BACKENDS.len());
+        for (_, backend) in BACKENDS {
+            let row = rows.iter().find(|row| row["backend"] == backend).unwrap();
+            assert_eq!(row["counts"]["box.create"], CLIENTS.len());
+            for key in [
+                "source",
+                "sdk",
+                "sdk_version",
+                "cli_version",
+                "runtime_version",
+                "ci",
+                "os",
+                "arch",
+                "timezone",
+                "wsl2",
+            ] {
+                assert!(row.get(key).is_none());
             }
         }
         assert!(listener.accept().is_err());
@@ -663,7 +691,6 @@ fn latency_budget() {
     .unwrap();
     data["day"] = old.to_string().into();
     fs::write(schedule, serde_json::to_vec(&data).unwrap()).unwrap();
-    fs::remove_file(state.join("first-Some(Rust)-Local")).unwrap();
     over += burst("next day");
     let next = receive(&listener, "204 No Content");
     assert_eq!(next["installation_id"], first["installation_id"]);
@@ -702,9 +729,9 @@ fn latency_budget() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["sdk"] == "rust")
+        .find(|r| r["backend"] == "local")
         .unwrap();
-    assert_eq!(row["counts"]["execution.start"], WORKERS * 2);
+    assert_eq!(row["counts"]["execution.start"], WORKERS * 2 + 1);
     assert_eq!(over, 0, "producer calls exceeded the wall-clock budget");
 }
 
@@ -772,7 +799,6 @@ fn overdue_period_survives_daily_reset_without_another_user_action() {
         .to_string()
         .into();
     fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
-    fs::remove_file(state.join("first-Some(Python)-Local")).unwrap();
     launch();
     let marker = receive(&listener, "204 No Content");
     assert_eq!(marker["installation_id"], id);

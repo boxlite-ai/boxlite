@@ -181,8 +181,12 @@ The detached uploader adds the system IANA time zone when available and
 `wsl2: true` only when it detects WSL2 on Linux. Time zone does not change
 the UTC day or determine location.
 
-These fields do not affect daily deduplication. If only counts arrive for
-a day, the receiver can recover activity but leaves its environment unknown.
+Daily markers and traces include a CI label to help filter automated runs.
+Any defined `CI` variable, including `CI=false`, sets it to `yes`.
+An absent variable sets it to `no`.
+
+The label neither disables collection nor changes daily deduplication.
+Count batches omit client, version and CI labels.
 
 Each array element below is a separate POST to the same URL. The first
 reports Python Cloud activity. Two more requests deliver earlier local data.
@@ -204,8 +208,7 @@ reports Python Cloud activity. Two more requests deliver earlier local data.
     {
       "day": "2026-01-01",
       "batch_id": "bc7896a249eb413993deb4535af0e5fc",
-      "source": "sdk", "sdk": "python", "sdk_version": "0.17",
-      "runtime_version": "0.17", "backend": "local", "ci": "no",
+      "backend": "local",
       "has_activity": true,
       "counts": {
         "box.create": 1, "opt.create.bind": 1,
@@ -239,7 +242,7 @@ acknowledgement, so a rejected count upload still allows trace delivery.
 The receiver records each request's trusted ingress location separately.
 
 Each of up to 128 rows in `pending_days` reports positive increments for
-one UTC day and one set of client dimensions. A new `batch_id` identifies
+one UTC day and backend. A new `batch_id` identifies
 each frozen delta. Store it once per installation and sum batches. A retry
 reuses the same ID and contents, including the operation day. The first
 accepted request fixes each marker or batch's receipt time and location.
@@ -249,9 +252,9 @@ Count rows require a UUID v4 `batch_id`. A replay with changed dimensions,
 day, activity flag or counts rejects the whole request with HTTP 400. The receiver must
 accept this format before clients start uploading.
 
-The sender validates names and client-specific keys before upload. It sets
-`has_activity` on each count batch if any increment in that batch is class A or Q.
-This lets the receiver recover a missed active day from counts alone.
+The producer checks client-specific keys before merging counts.
+The uploader validates registered names and positive values.
+It sets `has_activity` if any increment in that batch is class A or Q.
 
 Events never activate a user. Deduplicate them by UUID and event ID.
 
@@ -285,9 +288,13 @@ on a local filesystem with working locks.
 Keep this directory across SDK upgrades. Exclude it from machine images
 to avoid copying one user's UUID to other machines.
 
-Each destination stores one 4 KiB mmap file per UTC day and counter series.
-Source, SDK, client version, runtime version, backend and CI label define a series.
-Processes with matching dimensions share the same file and acknowledgement.
+Each destination stores one 4 KiB mmap file per UTC day and backend.
+The files are `local.mmap`, `self_hosted.mmap` and `cloud.mmap`.
+Unclassified backends use `unknown.mmap`.
+
+For example, Python and CLI each create one Cloud Box.
+Both increment `box.create` in the same file, yielding a total of two.
+They share one acknowledgement, so generic counts cannot distinguish the clients.
 
 Producers increment registered counters atomically. The sender reads each counter
 atomically, so a call that changes several counters can straddle two
@@ -327,7 +334,7 @@ Later writes go to a new active journal while
 the sender processes the sealed file. Recovery skips incomplete lines.
 
 At UTC midnight the next write selects a new series. Pending days remain
-eligible regardless of time offline. Each `delta-*.mmap` file has a random
+eligible regardless of time offline. Each `*.mmap` file has a random
 identifier that binds its local snapshots to that mapping. The identifier
 stays on the client. Only the batch UUID identifies uploaded increments.
 
@@ -347,25 +354,29 @@ hourly windows.
 First use requests bypass the interval. With a six-hour period, Python
 embedded at 09:00, Python Cloud at 09:30 and CLI Cloud at 10:00 each
 trigger a request. The next shared snapshot is due at 15:00 UTC.
+
 The uploader claims the daily slot before HTTP. A failed attempt leaves
-the counts available for later delivery. The receiver can recover the
-pair's activity from these counts.
+the counts available for later delivery.
+
+A batch with `has_activity` can recover activity for the UUID, UTC day
+and backend only. It cannot identify which client missed a marker.
 
 ### Shared scheduling
 
 Each client checks whether an upload is due when recording usage. Clients
 share a persisted deadline and use short leases to avoid redundant launches.
 
-Two Python Cloud processes share the same first-use lease. On the same UTC day
-it suppresses repeat launches for ten seconds, even if startup fails.
+Each daily slot and receiver deadline stores its launch timestamp in `schedule.json`.
+Two Python Cloud processes share the same first-use lease.
+On the same UTC day it suppresses repeat launches for ten seconds, even if startup fails.
 
 ```text
 Time    Python A                Python B                  Uploader
-0 s     lock, stamp, launch ────────────────────────────► exits before claim
-        unlock
-1 s                             lock, see stamp, skip
-10 s                            new call, lock, stamp
-                                launch, unlock ─────────► claim in schedule.json
+0 s     lock, stamp, unlock
+        launch ─────────────────────────────────────────► exits before claim
+1 s                             see stamp, skip
+10 s                            lock, stamp, unlock
+                                launch ─────────────────► claim in schedule.json
                                                           POST active_today
 11 s    see attempted slot, skip
 ```
@@ -373,12 +384,12 @@ Time    Python A                Python B                  Uploader
 | Coordination file | What it protects |
 | --- | --- |
 | `writers.lock`, `state.lock` | Preference changes exclude ordinary writers and uploader bookkeeping during cleanup |
-| `init.lock`, `notice.lock` | First publication of counter files or salt, and the interactive CLI notice respectively |
-| `register-*.lock`, `schedule.lock` | Select a registering client and serialize changes to the shared schedule |
-| `first-*.lock`, `periodic-*.lock` | Check and update a launch lease per client/backend pair or receiver respectively |
+| `init.lock` | Initialize counter files and salt |
+| `schedule.lock` | Serialize registration, launch leases, claims and deadline updates |
 | `marker.lock`, `sender.lock` | Serialize marker requests separately from count and trace uploads |
 | `active.jsonl`, `trace.bytes` | Coordinate appends with sealing and enforce the shared period budget |
 
+The interactive CLI publishes its notice marker atomically without a separate lock file.
 Creating a runtime adds no timer thread. If a deadline passes during idle
 time, delivery waits for the next record, even if the process stays open.
 
@@ -455,6 +466,9 @@ The client extracts the origin from the configured backend URL. Only
 and any path. All other HTTP(S) origins, including custom domains,
 are classified as self-hosted.
 
+The CLI default REST URL and the Cloud classifier share the constant
+`CLOUD_API_ORIGIN`. Changing the telemetry receiver URL does not change the backend.
+
 A streamed download counts once at clean EOF. Dropping the stream early
 or observing an error prevents counting. An accepted execution counts
 once even when the guest command later exits with a nonzero code.
@@ -528,7 +542,7 @@ The client matrix exercises Python, Node.js, Go, Rust, C and CLI tags
 against three backend settings. Embedded clients report `local`. REST
 clients report `self_hosted` or `cloud` according to the configured origin.
 For one user on one UTC day, the matrix expects 18 first-use markers,
-18 count series and one distinct user. The client test selects origins
+three count series and one distinct user. The client test selects origins
 without calling a Cloud account.
 
 Run `make test:telemetry:embedded` to check a single-file release without

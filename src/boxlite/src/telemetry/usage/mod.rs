@@ -40,17 +40,19 @@ pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
 /// Claim a notice only for an interactive, enabled CLI invocation.
 pub fn claim_notice() -> std::io::Result<bool> {
     let root = directory()?;
-    if config::allowed(&root)?.is_none() {
+    claim_notice_at(&root)
+}
+
+fn claim_notice_at(root: &std::path::Path) -> std::io::Result<bool> {
+    if config::allowed(root)?.is_none() {
         return Ok(false);
     }
-    let state = state::State::producer(&root)?;
+    let state = state::State::producer(root)?;
     let path = state.root.join("notice.json");
-    let notice = state::open_private(&state.root.join("notice.lock"))?;
-    if notice.try_lock().is_err() || state::read::<u8>(&path)? == Some(4) {
+    if path.try_exists()? {
         return Ok(false);
     }
-    state::replace(&path, &4)?;
-    Ok(true)
+    state::publish(&path, b"4")
 }
 
 use super::{Sdk, config};
@@ -62,11 +64,11 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-pub struct Usage(Option<Arc<Origin>>);
+pub struct Usage(Option<Arc<TelemetryProducer>>);
 
 /// The client that produced a record, shared by its runtime and resource handles.
 /// The backend URL's origin is only used to classify the client at construction.
-struct Origin {
+struct TelemetryProducer {
     root: PathBuf,
     context: Context,
     target: schedule::Target,
@@ -102,14 +104,17 @@ impl Usage {
         let Ok(root) = directory() else {
             return Self::default();
         };
-        Self::origin(root, sdk, url, resources)
+        Self::producer(root, sdk, url, resources)
     }
 
-    fn origin(root: PathBuf, sdk: Sdk, url: Option<&str>, resources: &[u8]) -> Self {
+    fn producer(root: PathBuf, sdk: Sdk, url: Option<&str>, resources: &[u8]) -> Self {
         let backend = match url {
             None => Backend::Local,
             Some(raw) => match reqwest::Url::parse(raw) {
-                Ok(url) if url.origin().ascii_serialization() == "https://api.boxlite.ai" => {
+                Ok(url)
+                    if url.origin().ascii_serialization()
+                        == crate::runtime::constants::CLOUD_API_ORIGIN =>
+                {
                     Backend::Cloud
                 }
                 Ok(url) if matches!(url.scheme(), "http" | "https") => Backend::SelfHosted,
@@ -117,7 +122,7 @@ impl Usage {
             },
         };
         Self(Context::new(sdk, backend).map(|context| {
-            Arc::new(Origin {
+            Arc::new(TelemetryProducer {
                 namespace: counts::digest(resources),
                 series: Default::default(),
                 root,
@@ -131,6 +136,27 @@ impl Usage {
 #[cfg(test)]
 mod origin_tests {
     use super::*;
+
+    #[test]
+    fn concurrent_notice_is_published_once_without_a_notice_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| claim_notice_at(&root).unwrap()))
+                .collect();
+            assert_eq!(
+                threads
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .filter(|claimed| *claimed)
+                    .count(),
+                1
+            );
+        });
+        assert!(!root.join("notice.lock").exists());
+    }
+
     #[test]
     fn only_the_trusted_origin_marks_cloud() {
         for (url, backend) in [
@@ -142,12 +168,12 @@ mod origin_tests {
             ),
             (Some("http://api.boxlite.ai"), Backend::SelfHosted),
         ] {
-            let origin = Usage::origin("/tmp".into(), Sdk::Go, url, &[]).0.unwrap();
-            assert_eq!(origin.context.backend, backend);
-            assert_eq!(origin.context.sdk, Some(Sdk::Go));
+            let producer = Usage::producer("/tmp".into(), Sdk::Go, url, &[]).0.unwrap();
+            assert_eq!(producer.context.backend, backend);
+            assert_eq!(producer.context.sdk, Some(Sdk::Go));
         }
         assert!(
-            Usage::origin("/tmp".into(), Sdk::Serve, None, &[])
+            Usage::producer("/tmp".into(), Sdk::Serve, None, &[])
                 .0
                 .is_none()
         );

@@ -1,7 +1,7 @@
 //! The standalone uploader owns the network request. Its separate sender
 //! lock excludes competing uploads but never blocks a client-side increment.
 use super::{
-    counts::Context,
+    counts,
     events::{self, Trace},
     rotation::{Batch, Pending},
     schedule::{Active, Due},
@@ -72,8 +72,7 @@ struct CountReport<'a> {
     day: chrono::NaiveDate,
     batch_id: Uuid,
     has_activity: bool,
-    #[serde(flatten)]
-    context: &'a Context,
+    backend: counts::Backend,
     counts: &'a std::collections::BTreeMap<String, u64>,
 }
 
@@ -81,10 +80,10 @@ impl<'a> TryFrom<&'a Batch> for CountReport<'a> {
     type Error = io::Error;
     fn try_from(batch: &'a Batch) -> io::Result<Self> {
         Ok(Self {
-            has_activity: batch.end.context.classify(&batch.counts)?,
+            has_activity: counts::classify(&batch.counts)?,
             day: batch.end.day,
             batch_id: batch.batch_id,
-            context: &batch.end.context,
+            backend: batch.end.backend,
             counts: &batch.counts,
         })
     }
@@ -278,7 +277,7 @@ mod tests {
             end: super::super::counts::Snapshot {
                 day: Utc::now().date_naive(),
                 series_id: Uuid::new_v4(),
-                context: Context::new(Sdk::Python, Backend::Cloud).unwrap(),
+                backend: Backend::Cloud,
                 counts: [("execution.start".into(), 10)].into(),
             },
             batch_id: Uuid::new_v4(),
@@ -292,7 +291,6 @@ mod tests {
         assert!(CountReport::try_from(&batch).unwrap().has_activity);
         for (key, n) in [
             ("unknown", 1),
-            ("cli.exec", 1),
             ("file.upload", 0),
             ("file.upload", u64::MAX),
         ] {
@@ -300,9 +298,9 @@ mod tests {
             assert!(CountReport::try_from(&batch).is_err());
             batch.counts.remove(key);
         }
-        batch.end.context = Context::new(Sdk::Cli, Backend::SelfHosted).unwrap();
+        batch.counts.insert("cli.exec".into(), 1);
         batch.counts.insert("sdk.simplebox.exec".into(), 1);
-        assert!(CountReport::try_from(&batch).is_err());
+        assert!(CountReport::try_from(&batch).unwrap().has_activity);
     }
 
     #[test]

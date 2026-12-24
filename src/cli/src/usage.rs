@@ -46,7 +46,8 @@ pub fn record(global: &GlobalFlags, key: &str) {
         .as_deref()
         .or_else(|| profile.map(|p| p.url.as_str()))
         .or_else(|| {
-            (key.starts_with("cli.app.") || key == "cli.api").then_some("https://api.boxlite.ai")
+            (key.starts_with("cli.app.") || key == "cli.api")
+                .then_some(crate::defaults::DEFAULT_REST_URL)
         });
     Usage::new(Sdk::Cli, url).count(&[key]);
 }

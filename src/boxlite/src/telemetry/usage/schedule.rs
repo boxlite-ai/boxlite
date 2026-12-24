@@ -47,17 +47,13 @@ struct Slot {
     target: Option<Target>,
     destination: String,
     attempted: bool,
+    launched_at: Option<DateTime<Utc>>,
 }
 
 impl Context {
     // CLI has no SDK. Versions and CI labels do not reset daily activity.
     fn first_key(&self) -> (Option<crate::telemetry::Sdk>, super::Backend) {
         (self.sdk, self.backend)
-    }
-
-    pub(super) fn first_lease(&self) -> String {
-        let (sdk, backend) = self.first_key();
-        format!("first-{sdk:?}-{backend:?}")
     }
 }
 
@@ -74,6 +70,7 @@ pub(super) struct Schedule {
 struct Period {
     next: DateTime<Utc>,
     interval: u8,
+    launched_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,8 +80,12 @@ pub(super) enum Due {
 }
 
 impl State {
+    fn schedule_file(&self) -> io::Result<std::fs::File> {
+        state::open_private(&self.root.join("schedule.lock"))
+    }
+
     pub fn lock_schedule(&self) -> io::Result<std::fs::File> {
-        let file = state::open_private(&self.root.join("schedule.lock"))?;
+        let file = self.schedule_file()?;
         file.lock()?;
         Ok(file)
     }
@@ -131,8 +132,39 @@ impl Schedule {
             Period {
                 next: now + Duration::hours(self.interval.into()),
                 interval: self.interval,
+                launched_at: None,
             },
         );
+    }
+
+    // A lease suppresses duplicate launches, but only the uploader claims a task.
+    // Each client/backend and each receiver deadline gets an independent lease.
+    fn available_lease(
+        &mut self,
+        now: DateTime<Utc>,
+        endpoint: &str,
+    ) -> Option<&mut Option<DateTime<Utc>>> {
+        let available = |last: Option<DateTime<Utc>>| {
+            last.is_none_or(|time| {
+                time.date_naive() != now.date_naive() || now - time >= Duration::seconds(10)
+            })
+        };
+        let dest = digest(endpoint.as_bytes());
+        let periodic = self.deadline(endpoint).is_some_and(|next| next <= now);
+        let mut waiting = false;
+        for slot in &mut self.slots {
+            if !slot.attempted && slot.destination == dest {
+                waiting = true;
+                if available(slot.launched_at) {
+                    return Some(&mut slot.launched_at);
+                }
+            }
+        }
+        if waiting || !periodic {
+            return None;
+        }
+        let period = self.periods.get_mut(&dest)?;
+        available(period.launched_at).then_some(&mut period.launched_at)
     }
 
     pub fn register(
@@ -143,35 +175,56 @@ impl Schedule {
         target: &Target,
         now: DateTime<Utc>,
         active: bool,
-    ) -> io::Result<()> {
-        if self.deadline(endpoint).is_none() {
+    ) -> io::Result<bool> {
+        // Only a new slot, deadline or launch needs to change shared state.
+        let needs_update = |schedule: &mut Self| {
+            schedule.deadline(endpoint).is_none()
+                || (active && !schedule.known(context))
+                || schedule.available_lease(now, endpoint).is_some()
+        };
+        if !needs_update(self) {
+            return Ok(false);
+        }
+        let guard = state.schedule_file()?;
+        if guard.try_lock().is_err() {
+            // Concurrent first calls can all observe the winner's lease together.
+            guard.lock_shared()?;
+            *self = state.schedule(now, self.interval)?;
+            if !needs_update(self) {
+                return Ok(false);
+            }
+            guard.unlock()?;
+            guard.lock()?;
+        }
+        *self = state.schedule(now, self.interval)?;
+        let new_period = self.deadline(endpoint).is_none();
+        if new_period {
             self.advance(now, endpoint);
         }
-        if !active || self.known(context) {
-            return self.store(state);
+        if active && !self.known(context) {
+            self.slots.push(Slot {
+                context: context.clone(),
+                target: Some(target.clone()),
+                destination: digest(endpoint.as_bytes()),
+                attempted: false,
+                launched_at: Some(now),
+            });
+        } else if let Some(lease) = self.available_lease(now, endpoint) {
+            *lease = Some(now);
+        } else {
+            if new_period {
+                self.store(state)?;
+            }
+            return Ok(false);
         }
-        self.slots.push(Slot {
-            context: context.clone(),
-            target: Some(target.clone()),
-            destination: digest(endpoint.as_bytes()),
-            attempted: false,
-        });
-        self.store(state)
+        self.store(state)?;
+        Ok(true)
     }
 
     pub fn known(&self, context: &Context) -> bool {
         self.slots
             .iter()
             .any(|s| s.context.first_key() == context.first_key())
-    }
-
-    pub fn unclaimed(&self, context: &Context, endpoint: &str) -> bool {
-        let dest = digest(endpoint.as_bytes());
-        self.slots.iter().any(|slot| {
-            !slot.attempted
-                && slot.context.first_key() == context.first_key()
-                && slot.destination == dest
-        })
     }
 
     pub fn due(&self, now: DateTime<Utc>, endpoint: &str) -> Option<Due> {
@@ -237,6 +290,49 @@ impl Schedule {
 mod tests {
     use super::*;
     use crate::telemetry::{Sdk, usage::counts::Backend};
+
+    #[test]
+    fn persisted_leases_expire_without_consuming_first_use_or_periodic_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::acquire(&tmp.path().join("root")).unwrap();
+        let pair = Context::new(Sdk::Python, Backend::Cloud).unwrap();
+        let start = DateTime::UNIX_EPOCH;
+        let register = |seconds| {
+            let now = start + Duration::seconds(seconds);
+            state
+                .schedule(now, 1)
+                .unwrap()
+                .register(&state, "one", &pair, &Target::current(), now, true)
+                .unwrap()
+        };
+        assert!(register(0));
+        assert!(!register(9));
+        assert!(register(10));
+        let now = start + Duration::seconds(11);
+        assert!(matches!(
+            state
+                .schedule(now, 1)
+                .unwrap()
+                .claim(&state, now, "one")
+                .unwrap(),
+            Some(Due::First(_))
+        ));
+        assert!(!register(20));
+        assert!(register(3600));
+        assert!(!register(3609));
+        assert!(register(3610));
+        let now = start + Duration::seconds(3611);
+        assert!(matches!(
+            state
+                .schedule(now, 1)
+                .unwrap()
+                .claim(&state, now, "one")
+                .unwrap(),
+            Some(Due::Periodic)
+        ));
+        assert!(!register(3621));
+    }
+
     #[test]
     fn one_first_per_client_and_backend_and_one_shared_deadline() {
         let tmp = tempfile::tempdir().unwrap();
@@ -249,7 +345,7 @@ mod tests {
                 schedule
                     .register(&state, "one", &context, &Target::current(), now, true)
                     .unwrap();
-                assert!(schedule.unclaimed(&context, "one"));
+                assert!(matches!(schedule.due(now, "one"), Some(Due::First(_))));
                 assert!(schedule.due(now, "two").is_none());
                 assert!(matches!(
                     schedule.claim(&state, now, "one").unwrap(),
@@ -258,7 +354,7 @@ mod tests {
                 schedule
                     .register(&state, "one", &context, &Target::current(), now, true)
                     .unwrap();
-                assert!(!schedule.unclaimed(&context, "one"));
+                assert!(schedule.due(now, "one").is_none());
             }
             assert!(state.schedule(now, 6).unwrap().due(now, "one").is_none());
         }
