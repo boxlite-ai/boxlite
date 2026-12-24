@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from release.discovery import Blocked, discover, exact_selection
+from release.discovery import Blocked, discover, exact_selection, pages
 from release.osconfig import OSConfig
 from release.rollout import Rollout, batches, options, ready, rollout_options, verify_batch
 
@@ -383,6 +383,24 @@ class DiscoveryTests(unittest.TestCase):
                            "b": dict(items=[vm(8), vm(1)])})
         self.assertEqual(list(hosts), ["1", "8", "90"])
         self.assertEqual(hosts["90"]["zone"], "us-east5-z")
+
+    def test_empty_zone_requires_the_requested_collection_identity(self):
+        prefix = "projects/p/zones/us-east5-a/"
+        empty = dict(kind="compute#instanceList", id=prefix + "instances")
+        self.assertEqual(list(self.scan({"": empty})), ["90"])
+        for page in [{}, {"kind": empty["kind"]}, dict(empty, kind="compute#diskList"),
+                     dict(empty, id="projects/p/zones/us-east5-b/instances"),
+                     dict(empty, warning={"code": "UNREACHABLE"})]:
+            with self.subTest(page=page), self.assertRaises(Blocked):
+                self.scan({"": page})
+        with self.assertRaises(Blocked):
+            self.scan({"": dict(items=[vm(1)], nextPageToken="b"), "b": empty})
+
+        def disks(path, **params):
+            self.assertIn("kind,id,", params["fields"])
+            return dict(kind="compute#diskList", id=prefix + "disks")
+
+        self.assertEqual(list(pages(disks, "compute/v1/" + prefix + "disks", "id,selfLink")), [])
 
     def test_incomplete_or_ambiguous_inventory(self):
         duplicate, replacement = vm(5), vm(1)

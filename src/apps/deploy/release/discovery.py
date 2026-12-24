@@ -24,12 +24,16 @@ def name(value):
 
 def pages(get, path, fields):
     seen = set()
-    params = {"fields": f"items({fields}),nextPageToken,warning"}
+    params = {"fields": f"kind,id,items({fields}),nextPageToken,warning"}
     while True:
         page = get(path, **params)
         if "warning" in page:
             require(page["warning"]["code"] == "NO_RESULTS_ON_PAGE", f"Incomplete page in {path}")
-        require("items" in page or "warning" in page, f"Missing GCE page in {path}")
+        # GCE omits items for an empty zone. Only trust a complete, identified list.
+        if "items" not in page and "warning" not in page:
+            kind = {"instances": "compute#instanceList", "disks": "compute#diskList"}[path.rsplit("/", 1)[1]]
+            require(not seen and "nextPageToken" not in page and page.get("kind") == kind
+                    and page.get("id") == path.removeprefix("compute/v1/"), f"Missing GCE page in {path}")
         yield from page.get("items", [])
         if "nextPageToken" not in page:
             return
