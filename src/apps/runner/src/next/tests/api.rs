@@ -1,0 +1,387 @@
+//! Exercise both sockets from the API side. The same client drives the
+//! in-memory VM and the host Runtime with its external native shim.
+use super::*;
+use cp_rpc::DispatchClient;
+
+struct ApiMock {
+    client: DispatchClient<RunnerRequest>,
+    peer: Arc<Peer>,
+    registration: RegisterRunnerRequest,
+}
+
+impl ApiMock {
+    fn process(&self) -> String {
+        self.registration.runner_process_id.clone()
+    }
+
+    async fn rpc(&self, msg: Q) -> A {
+        self.client
+            .call(RunnerRequest { msg: Some(msg) })
+            .await
+            .unwrap()
+            .msg
+            .unwrap()
+    }
+
+    async fn poll(&self, position: Option<CapacityPosition>) -> PollRunnerResponse {
+        let A::PollRunner(page) = self
+            .rpc(Q::PollRunner(PollRunnerRequest {
+                runner_process_id: self.process(),
+                wait_ms: if position.is_some() { 0 } else { 1000 },
+                position,
+                ..Default::default()
+            }))
+            .await
+        else {
+            panic!("expected poll response")
+        };
+        page
+    }
+
+    async fn execute(&self, op: OperationSubmission, expected: Resources) -> ExecutionResult {
+        let A::Submit(reply) = self
+            .rpc(Q::Submit(SubmitRequest {
+                target_runner_process_id: self.process(),
+                items: vec![op.clone()],
+                ..Default::default()
+            }))
+            .await
+        else {
+            panic!("expected submit response")
+        };
+        assert_eq!(reply.outcomes, [SubmitOutcome::Queued as i32]);
+        let seq = self.peer.ack.load(Ordering::SeqCst) + 1;
+        let occupy = matches!(op.kind(), Kind::Create | Kind::Start);
+        let mut accepted = false;
+        let mut event = None;
+        let result = loop {
+            let page = self.poll(None).await;
+            for receipt in page.receipts {
+                assert_eq!(receipt.operation_id, op.operation_id);
+                assert_eq!(receipt.outcome(), AdmissionOutcome::Accepted, "{receipt:?}");
+                assert_eq!(receipt.event_seq, if occupy { seq } else { 0 });
+                assert!(!accepted);
+                accepted = true;
+            }
+            if let Some(e) = page
+                .capacity_events
+                .into_iter()
+                .find(|e| e.event_seq == seq)
+            {
+                event = Some(e);
+            }
+            if let Some(result) = page.results.into_iter().next() {
+                assert!(accepted);
+                assert_eq!(result.operation_id, op.operation_id);
+                assert_eq!(result.runner_process_id, self.process());
+                assert_eq!(result.outcome(), ExecutionOutcome::Succeeded, "{result:?}");
+                assert_eq!(result.released, (!occupy).then_some(expected));
+                break result;
+            }
+        };
+        // A quick restart can land inside the attach cooldown. In that
+        // case the API receives the event on the reporting connection.
+        let event = match event {
+            Some(event) => event,
+            None => timeout(Duration::from_secs(4), async {
+                loop {
+                    if let Some(e) = self
+                        .peer
+                        .reports
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|r| &r.events)
+                        .find(|e| e.event_seq == seq)
+                        .cloned()
+                    {
+                        break e;
+                    }
+                    self.peer.reported.notified().await;
+                }
+            })
+            .await
+            .expect("missing capacity report"),
+        };
+        assert_eq!(event.operation_id, result.operation_id);
+        assert_eq!(event.stream_epoch, self.registration.stream_epoch);
+        assert_eq!(event.resources, Some(expected));
+        assert_eq!(
+            event.kind(),
+            if occupy {
+                CapacityEventKind::Occupy
+            } else {
+                CapacityEventKind::Release
+            }
+        );
+        if op.kind() == Kind::Create {
+            assert_eq!(self.peer.commit_create(&event, Some(&result)), Some(201));
+        } else {
+            self.peer.ack.store(seq, Ordering::SeqCst);
+        }
+        self.poll(Some(CapacityPosition {
+            stream_epoch: event.stream_epoch,
+            acked_seq: seq,
+        }))
+        .await;
+        let A::ConfirmResult(ack) = self
+            .rpc(Q::ConfirmResult(ConfirmResultRequest {
+                runner_process_id: self.process(),
+                org_id: result.org_id.clone(),
+                operation_id: result.operation_id.clone(),
+                result_version: result.result_version,
+                attempt_no: result.attempt_no,
+            }))
+            .await
+        else {
+            panic!("expected result confirmation")
+        };
+        assert_eq!(ack.outcome(), ConfirmOutcome::Confirmed);
+        result
+    }
+
+    async fn check_inventory(
+        &self,
+        result: &ExecutionResult,
+        state: Option<InstanceState>,
+        amount: Resources,
+    ) {
+        let A::ListInstances(page) = self
+            .rpc(Q::ListInstances(ListInstancesRequest {
+                runner_process_id: self.process(),
+                limit: 10,
+                ..Default::default()
+            }))
+            .await
+        else {
+            panic!("expected inventory")
+        };
+        assert_eq!(page.entries.len(), usize::from(state.is_some()));
+        if let Some(state) = state {
+            let entry = &page.entries[0];
+            assert_eq!(entry.instance_id, result.instance_id);
+            assert_eq!(entry.run_epoch, result.run_epoch);
+            assert_eq!(entry.state(), state);
+            assert_eq!(entry.allocated, Some(amount));
+        }
+    }
+
+    async fn lifecycle(&self, native_home: Option<&std::path::Path>) {
+        let mut op = create("lifecycle");
+        let mut all = op.reserved.unwrap();
+        all.disk_bytes = 10 << 30;
+        op.reserved = Some(all);
+        let Some(Payload::Create(input)) = &mut op.payload else {
+            unreachable!()
+        };
+        let mut spec: boxlite::BoxOptions = serde_json::from_slice(&input.runtime_spec).unwrap();
+        spec.disk_size_gb = Some(10);
+        input.runtime_spec = serde_json::to_vec(&spec).unwrap();
+        let first = self.execute(op, all).await;
+        assert_eq!(first.run_epoch, 1);
+        assert!(!first.instance_id.is_empty());
+        self.check_inventory(&first, Some(InstanceState::Started), all)
+            .await;
+        let compute = Resources {
+            disk_bytes: 0,
+            ..all
+        };
+        let disk = Resources {
+            disk_bytes: all.disk_bytes,
+            ..Default::default()
+        };
+        for (kind, version, epoch, resources, state, allocated) in [
+            (
+                Kind::Stop,
+                2,
+                1,
+                compute,
+                Some(InstanceState::Stopped),
+                disk,
+            ),
+            (
+                Kind::Start,
+                3,
+                1,
+                compute,
+                Some(InstanceState::Started),
+                all,
+            ),
+            (Kind::Destroy, 4, 2, all, None, Resources::default()),
+        ] {
+            let mut op = target(&first.box_id, kind, version, epoch);
+            op.payload = Some(Payload::Target(InstanceTarget {
+                instance_id: first.instance_id.clone(),
+                run_epoch: epoch,
+            }));
+            let result = self.execute(op, resources).await;
+            assert_eq!(result.instance_id, first.instance_id);
+            assert_eq!(result.run_epoch, if kind == Kind::Stop { 1 } else { 2 });
+            self.check_inventory(&result, state, allocated).await;
+            if let Some(home) = native_home {
+                let path = home.join("boxes").join(&first.instance_id);
+                if kind == Kind::Stop {
+                    use tokio::io::AsyncReadExt;
+                    let layout = boxlite::runtime::layout::BoxFilesystemLayout::new(
+                        path,
+                        Default::default(),
+                        false,
+                    );
+                    let mut file = tokio::fs::File::open(layout.disk_path()).await.unwrap();
+                    let mut header = [0; 8];
+                    file.read_exact(&mut header).await.unwrap();
+                    assert_eq!(&header, b"QFI\xfb\x00\x00\x00\x03");
+                } else if kind == Kind::Destroy {
+                    assert!(!tokio::fs::try_exists(path).await.unwrap());
+                }
+            }
+        }
+        let A::ListUnconfirmedResults(page) = self
+            .rpc(Q::ListUnconfirmedResults(ListUnconfirmedResultsRequest {
+                runner_process_id: self.process(),
+                limit: 10,
+                ..Default::default()
+            }))
+            .await
+        else {
+            panic!("expected result page")
+        };
+        assert!(page.results.is_empty());
+    }
+}
+
+async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathBuf)>) {
+    let api = serve_api(peer.clone()).await;
+    let client = DispatchClient::new(api.addr(), Default::default()).unwrap();
+    let mut config = cfg(dir);
+    config.report_interval = Duration::from_millis(100);
+    let home = dir.path().join("runtime");
+    let real = native.is_some();
+    let runtime = async {
+        let rt: Arc<dyn InstanceRuntime> = match native {
+            None => Arc::new(Runtime(peer.clone())),
+            Some((groups, kernel)) => Arc::new(
+                LocalRuntime::open(
+                    boxlite::BoxliteOptions {
+                        home_dir: home.clone(),
+                        ..Default::default()
+                    },
+                    groups,
+                    kernel,
+                )
+                .await?,
+            ),
+        };
+        Ok(rt)
+    };
+    let runner = Runner::register(
+        config,
+        runtime,
+        Arc::new(client),
+        peer.clone(),
+        peer.clone(),
+    )
+    .await
+    .unwrap();
+    let server = runner.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    runner.recover().await.unwrap();
+    let registration = peer.registrations.lock().unwrap()[0].clone();
+    let mock = ApiMock {
+        client: DispatchClient::new(server.addr(), Default::default()).unwrap(),
+        peer,
+        registration,
+    };
+    // A failed assertion must not leave a detached VM running on the host.
+    use futures::FutureExt;
+    let limit = Duration::from_secs(if real { 600 } else { 10 });
+    let result = std::panic::AssertUnwindSafe(async {
+        timeout(limit, mock.lifecycle(real.then_some(&home)))
+            .await
+            .expect("lifecycle timed out");
+    })
+    .catch_unwind()
+    .await;
+    runner.shutdown().await;
+    server.shutdown().await.unwrap();
+    api.shutdown().await.unwrap();
+    if real
+        && result.is_err()
+        && let Ok(vm) = runner.0.runtime.get("lifecycle".into(), true).await
+    {
+        let id = vm.id();
+        drop(vm);
+        if let Err(error) = runner.0.runtime.remove(id.clone()).await {
+            eprintln!("failed to remove test instance {id}: {error:?}");
+        }
+    }
+    if let Err(cause) = result {
+        std::panic::resume_unwind(cause);
+    }
+    let stats = runner.progress();
+    assert_eq!(
+        (stats.event_seq, stats.acked_seq, stats.pending_results),
+        (4, 4, 0)
+    );
+    assert_eq!(stats.allocated, Resources::default());
+    balanced(&runner);
+}
+
+#[tokio::test]
+async fn api_mock_tcp_create_stop_start_destroy() {
+    let peer = Arc::new(Peer::default());
+    exercise(&TempDir::new().unwrap(), peer.clone(), None).await;
+    assert_eq!(peer.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(peer.removes.load(Ordering::SeqCst), 1);
+    assert!(peer.instances.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux x86_64, KVM, native boxlite-shim, VMM_KERNEL and writable cgroup v2"]
+async fn api_mock_tcp_native_shim_qcow2() {
+    let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL");
+    let groups = std::env::var_os("RUNNER_CGROUP_PARENT").expect("set RUNNER_CGROUP_PARENT");
+    let dir = TempDir::new().unwrap();
+    exercise(
+        &dir,
+        Arc::new(Peer::default()),
+        Some((groups.into(), kernel.into())),
+    )
+    .await;
+}
+
+// Exercise the real adapter on development Macs. The ARM Runtime rejects
+// the host's x86 ELF configuration before handing anything to a shim.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+async fn runner_releases_reservation_on_native_runtime_rejection() {
+    let dir = TempDir::new().unwrap();
+    let kernel = dir.path().join("vmlinux");
+    std::fs::write(&kernel, b"\x7fELF").unwrap();
+    let peer = Arc::new(Peer::default());
+    let runtime = async {
+        let rt = LocalRuntime::open(
+            boxlite::BoxliteOptions {
+                home_dir: dir.path().join("runtime"),
+                ..Default::default()
+            },
+            dir.path().join("groups"),
+            kernel,
+        )
+        .await?;
+        Ok(Arc::new(rt) as Arc<dyn InstanceRuntime>)
+    };
+    let runner = Runner::register(cfg(&dir), runtime, peer.clone(), peer.clone(), peer)
+        .await
+        .unwrap();
+    runner.recover().await.unwrap();
+    let request = create("native-reject");
+    let reserved = request.reserved;
+    let result = run(&runner, request).await;
+    assert_eq!(result.outcome(), ExecutionOutcome::Failed);
+    assert_eq!(result.error_code, "CREATE_FAILED");
+    assert_eq!(result.released, reserved);
+    assert_eq!(runner.progress().allocated, Resources::default());
+    assert_eq!(runner.progress().event_seq, 2);
+    assert!(inventory(&runner).await.is_empty());
+    runner.shutdown().await;
+}

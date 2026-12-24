@@ -147,6 +147,14 @@ impl RuntimeBuilder {
         BoxliteRuntime::new_with_experimental_features(self.options, self.features)
     }
 
+    /// Keep directories absent from Runtime inventory until the owner has
+    /// reconciled its journal. Uses the same capability checks as `build`.
+    pub fn build_with_deferred_sweep(
+        self,
+    ) -> BoxliteResult<(BoxliteRuntime, crate::runtime::DeferredSweep)> {
+        BoxliteRuntime::new_with_deferred_sweep(self.options, self.features)
+    }
+
     /// Construct without host validation for tests that never start a VM.
     #[cfg(any(test, feature = "test-support"))]
     pub fn build_for_test(self) -> BoxliteResult<BoxliteRuntime> {

@@ -2,6 +2,7 @@
 use std::io;
 
 use bytes::BytesMut;
+use cp_contracts::dispatch::Dispatch;
 use cp_contracts::rpc::{Call, Reply, decode_call, decode_reply, encode_call, encode_reply};
 use tarpc::{ClientMessage, Response};
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
@@ -23,6 +24,25 @@ pub(crate) fn client(max: usize) -> Codec<Response<Reply>, ClientMessage<Call>> 
         frames: frames(max),
         decode: decode_reply,
         encode: encode_call,
+    }
+}
+
+pub(crate) fn dispatch_client<D: Dispatch>(
+    max: usize,
+) -> Codec<Response<D::Reply>, ClientMessage<D>> {
+    Codec {
+        frames: frames(max),
+        encode: D::encode,
+        decode: D::decode_response,
+    }
+}
+pub(crate) fn dispatch_server<D: Dispatch>(
+    max: usize,
+) -> Codec<ClientMessage<D>, Response<D::Reply>> {
+    Codec {
+        frames: frames(max),
+        decode: D::decode,
+        encode: D::encode_response,
     }
 }
 

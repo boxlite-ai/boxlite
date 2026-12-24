@@ -1,5 +1,7 @@
 //! Bounded, multiplexed tarpc connections. Callers own write reconciliation.
 mod connection;
+mod dispatch;
+pub use dispatch::DispatchClient;
 mod operations;
 mod server;
 mod transport;

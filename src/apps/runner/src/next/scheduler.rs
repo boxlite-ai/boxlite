@@ -1,0 +1,264 @@
+use super::*;
+use delivery::Inbox;
+use store::Decision;
+use tokio::time::Instant;
+
+pub(super) struct Scheduler {
+    pub starts: Semaphore,
+    pub processing: Semaphore,
+    waiting: Semaphore,
+    pending: Mutex<HashMap<Key, String>>,
+    owners: Mutex<HashMap<String, Weak<Owner>>>,
+}
+
+#[derive(Default)]
+pub(super) struct Owner {
+    held: AtomicBool,
+    released: Notify,
+    pub reconciled: Notify,
+}
+pub(super) struct Claim<'a>(&'a Owner);
+impl Owner {
+    pub fn claim(&self) -> Option<Claim<'_>> {
+        self.held
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Claim(self))
+    }
+}
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::Release);
+        self.0.released.notify_waiters();
+    }
+}
+
+impl Scheduler {
+    pub fn new(c: &Settings) -> Self {
+        Self {
+            starts: Semaphore::new(c.starts),
+            processing: Semaphore::new(c.processing),
+            waiting: Semaphore::new(c.waiters),
+            pending: Mutex::default(),
+            owners: Mutex::default(),
+        }
+    }
+    pub fn idle(&self) -> bool {
+        self.pending.lock().unwrap().is_empty()
+    }
+    pub fn owner(&self, id: &str) -> Arc<Owner> {
+        let mut map = self.owners.lock().unwrap();
+        if let Some(owner) = map.get(id).and_then(Weak::upgrade) {
+            return owner;
+        }
+        if map.len() > 4096 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let owner = Arc::default();
+        map.insert(id.into(), Arc::downgrade(&owner));
+        owner
+    }
+}
+
+impl State {
+    pub fn dispatch(
+        self: &Arc<Self>,
+        items: Vec<OperationSubmission>,
+        dest: Weak<Inbox>,
+    ) -> io::Result<()> {
+        if self.stop.is_cancelled() {
+            for i in items {
+                Inbox::receipt(&dest, i.reject(Reject::NotAdmitting), i.kind());
+            }
+            return Ok(());
+        }
+        let lookup = self.db.lookup_batch(items.clone())?;
+        let s = self.clone();
+        self.workers.spawn(async move {
+            let Ok(rows) = lookup.await else {
+                for i in items {
+                    Inbox::receipt(&dest, i.reject(Reject::NotAdmitting), i.kind());
+                }
+                return;
+            };
+            for (i, reply) in rows {
+                if let Some(r) = reply {
+                    Inbox::receipt(&dest, r, i.kind());
+                    continue;
+                }
+                let k = key(&i);
+                let hash = store::fingerprint(&i);
+                let mut pending = s.scheduler.pending.lock().unwrap();
+                if let Some(prev) = pending.get(&k) {
+                    let reply = if *prev == hash {
+                        i.receipt(AdmissionOutcome::Duplicate)
+                    } else {
+                        i.reject(Reject::InputConflict)
+                    };
+                    Inbox::receipt(&dest, reply, i.kind());
+                    continue;
+                }
+                pending.insert(k.clone(), hash);
+                let state = s.clone();
+                let inbox = dest.clone();
+                s.workers.spawn(async move {
+                    tokio::select! {
+                        _=state.abort.cancelled()=>{},
+                        _=state.schedule(i,inbox)=>{}
+                    }
+                    state.scheduler.pending.lock().unwrap().remove(&k);
+                    state.check_retired();
+                });
+            }
+        });
+        Ok(())
+    }
+
+    async fn schedule(self: &Arc<Self>, i: OperationSubmission, dest: Weak<Inbox>) {
+        let kind = i.kind();
+        let reject = |why| Inbox::receipt(&dest, i.reject(why), kind);
+        let launch = matches!(kind, Kind::Create | Kind::Start);
+        let budget = if launch {
+            Duration::from_millis(i.deadline_ms.saturating_sub(now())).min(self.cfg.wait_max)
+        } else {
+            self.cfg.wait_max
+        };
+        let deadline = Instant::now() + budget;
+        let owner = self.scheduler.owner(&i.box_id);
+        let mut slot = None;
+        loop {
+            let wake = self.changed.notified();
+            let released = owner.released.notified();
+            let reconciled = owner.reconciled.notified();
+            let mut needs_verification = false;
+            if self.draining.load(Ordering::Acquire) && (launch || slot.is_some())
+                || self.db.stats().control.retiring
+            {
+                return reject(Reject::NotAdmitting);
+            }
+            if launch && i.deadline_ms <= now() {
+                return reject(Reject::Expired);
+            }
+            if let Some(guard) = owner.claim() {
+                let item = i.clone();
+                let s = self.clone();
+                let decision = self
+                    .db
+                    .run(false, move |tx| {
+                        if s.stop.is_cancelled() {
+                            return Ok(Decision::Reply(item.reject(Reject::NotAdmitting)));
+                        }
+                        tx.accept(item, &s.cfg, s.accepting())
+                    })
+                    .await;
+                match decision {
+                    Err(_) => return reject(Reject::NotAdmitting),
+                    Ok(Decision::Reply(reply)) => return Inbox::receipt(&dest, reply, kind),
+                    Ok(Decision::Accepted(work, receipt)) => {
+                        drop(slot);
+                        self.scheduler.pending.lock().unwrap().remove(&key(&i));
+                        if kind == Kind::Destroy || kind == Kind::Stop && !i.auto_stop {
+                            self.activity.block(&i.box_id, work.epoch);
+                        }
+                        Inbox::receipt(&dest, receipt, kind);
+                        self.trigger();
+                        self.perform(work, false, dest).await;
+                        drop(guard);
+                        owner.reconciled.notify_waiters();
+                        return;
+                    }
+                    Ok(Decision::Wait) => {
+                        // A pending verification needs a new observation. Do
+                        // not wake ourselves by releasing our tentative claim.
+                        drop(guard);
+                        needs_verification = true;
+                    }
+                }
+            }
+            if slot.is_none() {
+                let Ok(p) = self.scheduler.waiting.try_acquire() else {
+                    return reject(Reject::AdmissionFull);
+                };
+                slot = Some(p);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    return reject(if launch && i.deadline_ms <= now() {
+                        Reject::Expired
+                    } else {
+                        Reject::NotAdmitting
+                    });
+                }
+                _ = released, if !needs_verification => continue,
+                _ = reconciled, if needs_verification => continue,
+                _ = wake => {}
+            }
+            let query = i.clone();
+            match self.db.run(false, move |tx| tx.lookup(&query)).await {
+                Ok(Some(reply)) => return Inbox::receipt(&dest, reply, kind),
+                Err(_) => return reject(Reject::NotAdmitting),
+                _ => {}
+            }
+        }
+    }
+    pub async fn perform(self: &Arc<Self>, mut w: Work, recover: bool, dest: Weak<Inbox>) -> bool {
+        let kind = w.item.kind();
+        // Test idleness and close the access gate in the same critical
+        // section, before queueing for a stop slot.
+        let finish = if !recover
+            && w.item.auto_stop
+            && w.before == "STARTED"
+            && !self.activity.try_stop(&w.item.box_id, w.epoch, now())
+        {
+            Some(Finish::Failed("NOT_IDLE"))
+        } else {
+            let _processing = if matches!(kind, Kind::Destroy | Kind::Stop) {
+                self.scheduler.processing.acquire().await.ok()
+            } else {
+                None
+            };
+            self.execute(&mut w, recover).await
+        };
+        let Some(finish) = finish else {
+            self.healthy.store(false, Ordering::Release);
+            self.beat.notify_one();
+            return false;
+        };
+        let k = key(&w.item);
+        if dest.strong_count() > 0 {
+            self.routes.lock().unwrap().insert(k.clone(), dest);
+        }
+        loop {
+            let host = self.cfg.registration.runner_id.clone();
+            let process = self.cfg.registration.runner_process_id.clone();
+            let (work, f) = (w.clone(), finish.clone());
+            match self
+                .db
+                .run(true, move |tx| tx.complete(&work, &f, &process, &host))
+                .await
+            {
+                Ok(Some(result)) => {
+                    if matches!(finish, Finish::Running(_))
+                        || kind == Kind::Stop && matches!(finish, Finish::Failed(_))
+                    {
+                        self.activity.running(&w);
+                    } else if kind == Kind::Stop && matches!(finish, Finish::Uncertain(_)) {
+                        self.activity.suspend(&w.item.box_id, w.epoch);
+                    } else {
+                        self.activity.end(&w.item.box_id, w.epoch);
+                    }
+                    let mut routes = self.routes.lock().unwrap();
+                    if let Some(inbox) = routes.get(&k).and_then(Weak::upgrade) {
+                        inbox.result(k, result, kind);
+                    } else {
+                        routes.remove(&k);
+                    }
+                    self.trigger();
+                    return true;
+                }
+                Ok(None) => return true,
+                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    }
+}

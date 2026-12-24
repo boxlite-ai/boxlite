@@ -14,7 +14,18 @@ CACHE = ROOT / "target/cp-peers"
 # Keep the whole dependency graph for Cargo.lock, including other members' targets.
 SOURCES = ["Cargo.lock", "Cargo.toml", ":(glob)**/Cargo.toml", ":(glob)**/*.rs"]
 BASE_SOURCES = [*SOURCES, "apps/control-plane/runner/src/schema.sql"]
-CURRENT_SOURCES = [*SOURCES, "src/apps/Cargo.lock", "src/apps/runner/src/schema.sql"]
+# Building the current peer also compiles both Runner modules and the local Runtime.
+CURRENT_SOURCES = [
+    *SOURCES,
+    "src/apps/Cargo.lock",
+    ":(glob)src/apps/runner/src/**/*.sql",
+    "src/boxlite/download-archive.sh",
+    "src/boxlite/src/agents/home.sh",
+    "src/boxlite/src/kvm_smoke.c",
+    "src/boxlite/resources/seccomp/",
+    "src/boxlite/resources/seatbelt/",
+    "src/shared/proto/",
+]
 
 
 def export_base(tree):

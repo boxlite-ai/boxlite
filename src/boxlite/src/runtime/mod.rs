@@ -25,7 +25,7 @@ pub use auth::{AuthHandle, Principal};
 pub use checkpoints::{
     CheckpointHandle, CheckpointInfo, CheckpointKind, CheckpointOptions, CheckpointState,
 };
-pub use core::BoxliteRuntime;
+pub use core::{BoxliteRuntime, DeferredSweep};
 pub use domains::{Domain, DomainHandle, DomainList, DomainTarget};
 pub use images::ImageHandle;
 pub use registries::{NewRegistryCredential, RegistryCredential, RegistryHandle};

@@ -170,6 +170,7 @@ pub type SharedRuntimeImpl = Arc<RuntimeImpl>;
 /// - Immutable fields: No lock needed - never change after creation
 /// - Atomic fields: Lock-free (RuntimeMetricsStorage uses AtomicU64)
 pub struct RuntimeImpl {
+    defer_orphan_sweep: bool,
     /// Coordination lock for multi-step atomic operations.
     /// Acquire this BEFORE accessing box_manager/image_manager
     /// when you need atomicity across multiple operations.
@@ -367,6 +368,14 @@ impl RuntimeImpl {
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
     ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_local(options, experimental_features, false)
+    }
+
+    pub(super) fn initialize_local(
+        options: BoxliteOptions,
+        experimental_features: ExperimentalFeatures,
+        defer_orphan_sweep: bool,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
         // Validate Early: Check preconditions before expensive work
         if !options.home_dir.is_absolute() {
             return Err(BoxliteError::Internal(format!(
@@ -403,7 +412,9 @@ impl RuntimeImpl {
             ))
         })?;
 
-        crate::jailer::shim_cache::cleanup_stale(&layout.shims_dir(), None);
+        if !defer_orphan_sweep {
+            crate::jailer::shim_cache::cleanup_stale(&layout.shims_dir(), None);
+        }
 
         // Clean temp dir contents to avoid stale files from previous runs
         if let Ok(entries) = std::fs::read_dir(layout.temp_dir()) {
@@ -419,7 +430,9 @@ impl RuntimeImpl {
 
         // Sweep socket binding symlinks whose boxes are gone (crash leftovers
         // that per-box removal never saw).
-        crate::net::socket_path::BoxSockets::sweep_stale();
+        if !defer_orphan_sweep {
+            crate::net::socket_path::BoxSockets::sweep_stale();
+        }
 
         let db_path = layout.db_path();
         let db = Database::open(&db_path).map_err(|e| {
@@ -492,6 +505,7 @@ impl RuntimeImpl {
         let guest_rootfs_mgr = GuestRootfsManager::new(base_disk_mgr.clone(), layout.temp_dir());
 
         let inner = Arc::new(Self {
+            defer_orphan_sweep,
             sync_state: RwLock::new(SynchronizedState {
                 active_boxes_by_id: HashMap::new(),
                 active_boxes_by_name: HashMap::new(),
@@ -2009,7 +2023,9 @@ impl RuntimeImpl {
         // - Box creation succeeded but DB persist failed
         // - Process crashed after directory creation but before DB insert
         // - Old boxes from before persistence was implemented
-        self.cleanup_orphaned_directories()?;
+        if !self.defer_orphan_sweep {
+            self.cleanup_orphaned_directories(&[])?;
+        }
 
         let persisted = self.box_manager.all_boxes(true)?;
 
@@ -2230,12 +2246,25 @@ impl RuntimeImpl {
     /// - Box creation succeeded but database persist failed
     /// - Process crashed after directory creation but before DB insert
     /// - Old boxes from before persistence was implemented
-    fn cleanup_orphaned_directories(&self) -> BoxliteResult<()> {
+    pub(super) fn sweep_orphan_directories(&self, protect: &[String]) -> BoxliteResult<usize> {
+        if !self.defer_orphan_sweep {
+            return Ok(0);
+        }
+        // The cache is indexed by digest, and the socket parent is shared
+        // across homes. Neither global sweep can exclude a particular Box.
+        if protect.is_empty() {
+            crate::jailer::shim_cache::cleanup_stale(&self.layout.shims_dir(), None);
+            crate::net::socket_path::BoxSockets::sweep_stale();
+        }
+        self.cleanup_orphaned_directories(protect)
+    }
+
+    fn cleanup_orphaned_directories(&self, protect: &[String]) -> BoxliteResult<usize> {
         use std::collections::HashSet;
 
         let boxes_dir = self.layout.boxes_dir();
         if !boxes_dir.exists() {
-            return Ok(());
+            return Ok(0);
         }
 
         // Scan filesystem for box directories
@@ -2251,27 +2280,28 @@ impl RuntimeImpl {
                     error = %e,
                     "Failed to scan boxes directory for orphans"
                 );
-                return Ok(()); // Non-fatal, continue with recovery
+                return Ok(0); // Non-fatal, continue with recovery
             }
         };
 
         if fs_box_ids.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
 
         // Load all box IDs from database
-        let db_box_ids: HashSet<String> = self
+        let mut db_box_ids: HashSet<String> = self
             .box_manager
             .all_boxes(false)?
             .into_iter()
             .map(|(cfg, _)| cfg.id.to_string())
             .collect();
 
+        db_box_ids.extend(protect.iter().cloned());
         // Find orphaned directories (exist on filesystem but not in DB)
         let orphaned: Vec<_> = fs_box_ids.difference(&db_box_ids).collect();
 
         if orphaned.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
 
         tracing::info!(
@@ -2279,6 +2309,7 @@ impl RuntimeImpl {
             "Found orphaned box directories (no DB record)"
         );
 
+        let mut removed = 0;
         for orphan_id in orphaned {
             let orphan_dir = boxes_dir.join(orphan_id);
             tracing::warn!(
@@ -2299,10 +2330,12 @@ impl RuntimeImpl {
                     error = %e,
                     "Failed to remove orphaned box directory"
                 );
+            } else {
+                removed += 1;
             }
         }
 
-        Ok(())
+        Ok(removed)
     }
 
     // ========================================================================
@@ -2765,6 +2798,29 @@ mod tests {
     use crate::runtime::volumes::VolumeBackend;
     use crate::vmm::guest_binary::GuestBinary;
     use tempfile::TempDir;
+
+    #[test]
+    fn deferred_orphan_sweep_preserves_external_bindings() {
+        let home = TempDir::new().unwrap();
+        let options = BoxliteOptions {
+            home_dir: home.path().to_owned(),
+            ..Default::default()
+        };
+        let keep = home.path().join("boxes/keep");
+        let stale = home.path().join("boxes/stale");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
+        let rt = RuntimeImpl::initialize_local(options.clone(), Default::default(), true).unwrap();
+        assert!(stale.exists() && keep.exists());
+        assert_eq!(rt.sweep_orphan_directories(&["keep".into()]).unwrap(), 1);
+        assert!(keep.exists() && !stale.exists());
+        drop(rt);
+        let eager = RuntimeImpl::new_for_test(options).unwrap();
+        assert!(!keep.exists());
+        std::fs::create_dir_all(&keep).unwrap();
+        assert_eq!(eager.sweep_orphan_directories(&[]).unwrap(), 0);
+        assert!(keep.exists());
+    }
 
     /// `IMAGE_DISK_GUEST_BINARY_HEADROOM_BYTES` must stay ahead of the real
     /// embedded `boxlite-guest` binary — silently falling behind would
