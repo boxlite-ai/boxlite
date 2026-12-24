@@ -1,3 +1,6 @@
+mod inventory;
+mod sparse;
+
 use super::*;
 use chrono::{DateTime, Utc};
 use cp_contracts::types::Resources;
@@ -82,13 +85,13 @@ impl Budget {
     }
 }
 
-fn quota(resource: &Value, key: &str) -> Result<u64> {
-    compute_quota(resource, key)?.ok_or_else(|| format!("missing {key} quota").into())
+fn quota(resource: &Value, key: &str, floor: Option<u64>) -> Result<u64> {
+    compute_quota(resource, key, floor)?.ok_or_else(|| format!("missing {key} quota").into())
 }
 
 // An absent Compute metric can be served by Cloud Quotas. A malformed
 // Compute reading must still fail closed.
-fn compute_quota(resource: &Value, key: &str) -> Result<Option<u64>> {
+fn compute_quota(resource: &Value, key: &str, floor: Option<u64>) -> Result<Option<u64>> {
     let Some(entry) = array(&resource["quotas"])?.iter().find(|q| {
         q["metric"]
             .as_str()
@@ -102,7 +105,11 @@ fn compute_quota(resource: &Value, key: &str) -> Result<Option<u64>> {
             .ok_or("invalid quota sample")
     };
     Ok(Some(
-        (read(&entry["limit"])?.floor() - read(&entry["usage"])?.ceil()).max(0.) as u64,
+        (read(&entry["limit"])?.floor()
+            - read(&entry["usage"])?
+                .ceil()
+                .max(floor.unwrap_or_default() as f64))
+        .max(0.) as u64,
     ))
 }
 
@@ -175,7 +182,7 @@ fn dimension<'a>(
 }
 
 impl Cloud {
-    async fn usage(&self, filter: String, now_ms: u64) -> Result<u64> {
+    async fn sample(&self, filter: String, now_ms: u64, max_age: u64) -> Result<Option<u64>> {
         let timestamp = |ms: u64| -> Result<String> {
             Ok(DateTime::<Utc>::from_timestamp_millis(ms.try_into()?)
                 .ok_or("invalid clock")?
@@ -191,7 +198,7 @@ impl Cloud {
                     ("filter", &filter),
                     (
                         "interval.startTime",
-                        &timestamp(now_ms.saturating_sub(300_000))?,
+                        &timestamp(now_ms.saturating_sub(max_age))?,
                     ),
                     ("interval.endTime", &timestamp(now_ms)?),
                 ],
@@ -199,6 +206,12 @@ impl Cloud {
             .await?;
         let mut observed = None;
         for page in pages {
+            // Monitoring can return only the unit before the first point.
+            if page.as_object().is_some_and(|p| p.is_empty())
+                || page == serde_json::json!({"unit": "1"})
+            {
+                continue;
+            }
             for series in array(&page["timeSeries"])? {
                 let point = array(&series["points"])?
                     .first()
@@ -212,13 +225,28 @@ impl Cloud {
                 let age = now_ms
                     .checked_sub(stamp.try_into()?)
                     .ok_or("future quota")?;
-                if age > 300_000 || observed.is_some() {
+                if age > max_age || observed.is_some() {
                     return Err("stale or ambiguous quota data".into());
                 }
                 observed = Some(number(&point["value"]["int64Value"])?);
             }
         }
-        observed.ok_or_else(|| "unknown quota usage".into())
+        Ok(observed)
+    }
+
+    async fn usage(&self, filter: String, now_ms: u64, floor: Option<u64>) -> Result<u64> {
+        // Allocation gauges can repeat unchanged values only once per day.
+        // A sparse point is only a lower bound when the live scan succeeded.
+        let max_age = if floor.is_some() {
+            86_400_000 + 300_000
+        } else {
+            300_000
+        };
+        let value = self
+            .sample(filter, now_ms, max_age)
+            .await?
+            .ok_or("unknown quota usage")?;
+        Ok(floor.map_or(value, |n| n.max(value)))
     }
 
     async fn allocation(
@@ -227,12 +255,13 @@ impl Cloud {
         key: &str,
         location: &str,
         now_ms: u64,
+        floor: Option<u64>,
     ) -> Result<u64> {
         let (metric, limit) = dimension(infos, key, location, None)?;
         let filter = format!(
             "metric.type = \"serviceruntime.googleapis.com/quota/allocation/usage\" AND resource.type = \"consumer_quota\" AND resource.labels.location = \"{location}\" AND metric.labels.quota_metric = \"{metric}\""
         );
-        Ok(limit.saturating_sub(self.usage(filter, now_ms).await?))
+        Ok(limit.saturating_sub(self.usage(filter, now_ms, floor).await?))
     }
 
     async fn shape(&self, m: &Machine) -> Result<Option<Candidate>> {
@@ -289,7 +318,7 @@ impl Cloud {
             c.project
         );
         let network_path = format!("/global/networks/{}", c.network);
-        let (project, region, subnet, network, infos) = tokio::try_join!(
+        let (project, region, subnet, network, infos, live) = tokio::try_join!(
             self.get(""),
             self.get(&region_path),
             self.compute(
@@ -299,7 +328,8 @@ impl Cloud {
                 None
             ),
             self.get(&network_path),
-            self.transport.pages(Service::Quotas, &info_path, &[])
+            self.quota_infos(&info_path),
+            self.live_inventory()
         )?;
         if last(&subnet["network"])? != c.network
             || region["name"] != c.region
@@ -318,30 +348,54 @@ impl Cloud {
                 "metric.type = \"compute.googleapis.com/quota/instances_per_vpc_network/{kind}\" AND resource.labels.network_id = \"{network_id}\""
             )
         };
-        let (limit, used, cpu, gib) = tokio::try_join!(
-            self.usage(vpc_filter("limit"), now_ms),
-            self.usage(vpc_filter("usage"), now_ms),
+        let floor = |key: &str| live.as_ref().map(|summary| summary.used(key));
+        let (vpc_limit, vpc_use, cpu, gib) = tokio::try_join!(
+            self.sample(vpc_filter("limit"), now_ms, 300_000),
+            self.sample(vpc_filter("usage"), now_ms, 300_000),
             async {
-                match compute_quota(&project, "CPUS_ALL_REGIONS")? {
+                match compute_quota(&project, "CPUS_ALL_REGIONS", floor("cpu"))? {
                     Some(left) => Ok(left),
                     None => {
-                        self.allocation(&infos, "cpus_all_regions", "global", now_ms)
+                        self.allocation(&infos, "cpus_all_regions", "global", now_ms, floor("cpu"))
                             .await
                     }
                 }
             },
             async {
-                match compute_quota(&region, "HDB_TOTAL_GB")? {
+                match compute_quota(&region, "HDB_TOTAL_GB", floor("gib"))? {
                     Some(left) => Ok(left),
                     None => {
-                        self.allocation(&infos, "hdb_total_gb", &c.region, now_ms)
+                        self.allocation(&infos, "hdb_total_gb", &c.region, now_ms, floor("gib"))
                             .await
                     }
                 }
             }
         )?;
+        let (limit, used) = if let Some(snapshot) = &live {
+            // A project scan cannot see all interfaces of a Shared VPC.
+            if project["xpnProjectStatus"] == "HOST"
+                || !network
+                    .get("peerings")
+                    .is_none_or(|p| p.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err("ultra requires an isolated network".into());
+            }
+            let fallback = sparse::vpc_limit(&infos, network_id)?;
+            let limit = vpc_limit
+                .into_iter()
+                .chain(fallback)
+                .min()
+                .ok_or("unknown network limit")?;
+            let nics = snapshot.used("vpc");
+            (limit, vpc_use.map_or(nics, |n| n.max(nics)))
+        } else {
+            (
+                vpc_limit.ok_or("unknown network limit")?,
+                vpc_use.ok_or("unknown network usage")?,
+            )
+        };
         let mut remaining = BTreeMap::from([
-            ("vm".to_string(), quota(&region, "INSTANCES")?),
+            ("vm".to_string(), quota(&region, "INSTANCES", floor("vm"))?),
             ("cpu".into(), cpu),
             ("gib".into(), gib),
             ("ip".into(), number(&ips["totalFreeIp"])?),
@@ -359,7 +413,8 @@ impl Cloud {
         for candidate in &candidates {
             let family = cpu_family(&candidate.machine)?;
             let key = format!("cpu/{family}");
-            if let std::collections::btree_map::Entry::Vacant(entry) = remaining.entry(key) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = remaining.entry(key.clone())
+            {
                 // Legacy regional quotas such as N2_CPUS have no vm_family
                 // dimension. Never manufacture a dimensional allowance for them.
                 let regional = match family {
@@ -369,7 +424,7 @@ impl Cloud {
                     _ => None,
                 };
                 if let Some(metric) = regional {
-                    entry.insert(quota(&region, &metric)?);
+                    entry.insert(quota(&region, &metric, floor(&key))?);
                 } else {
                     let (_, limit) =
                         dimension(&infos, "cpus_per_vm_family", &c.region, Some(family))?;
@@ -378,7 +433,9 @@ impl Cloud {
                         c.region,
                         family.to_ascii_uppercase()
                     );
-                    entry.insert(limit.saturating_sub(self.usage(filter, now_ms).await?));
+                    entry.insert(
+                        limit.saturating_sub(self.usage(filter, now_ms, floor(&key)).await?),
+                    );
                 }
             }
             for kind in ["iops", "throughput"] {
@@ -392,10 +449,14 @@ impl Cloud {
                         &format!("hdb_total_{kind}"),
                         &candidate.zone,
                         now_ms,
+                        floor(&key),
                     )
                     .await?;
                 remaining.insert(key, left);
             }
+        }
+        if live.is_some() {
+            self.require_idle_project().await?;
         }
         for (k, safety) in &c.safety {
             let amount = remaining

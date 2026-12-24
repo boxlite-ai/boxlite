@@ -468,3 +468,5 @@ async fn ultra_queue_fills_four_slots_once_and_reclaims_one_per_minute() {
     }
     assert_eq!(remaining, 1);
 }
+
+mod replay;

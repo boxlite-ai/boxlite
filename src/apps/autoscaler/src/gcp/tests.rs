@@ -5,6 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+mod sparse;
 mod ultra;
 
 const TAG: &str = "v1.0.0";
@@ -250,6 +251,16 @@ async fn pin_raw_manifest_preserve_template_reject_stale_scope() {
         assert!(p.get(field).is_none())
     }
     assert_eq!(b.body["locationPolicy"]["targetShape"], "ANY");
+    assert_eq!(
+        b.body["locationPolicy"]["zones"],
+        json!([{"zone":"zones/us-east5-a"}])
+    );
+    for zones in [Value::Null, json!([{"zone":"zones/us-east5-b"}])] {
+        let mut invalid = b.clone();
+        invalid.body["locationPolicy"]["zones"] = zones;
+        let error = c.submit(&invalid).await.unwrap_err();
+        assert!(error.to_string().contains("not pinned"));
+    }
     assert_eq!(
         b.body["locationPolicy"]["locations"]["zones/us-east5-a"]["preference"],
         "ALLOW"

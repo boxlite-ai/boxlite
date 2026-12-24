@@ -177,3 +177,70 @@ async fn shared_project_rejects_foreign_vms_and_synthetic_deletion() {
         assert!(Vm::parse(&c.config, &changed).is_err());
     }
 }
+
+#[tokio::test]
+async fn one_rehearsal_request_covers_each_approved_zone() {
+    let (mut c, sha) = isolated(manifest());
+    let mut budget = cloud().capacity(NOW).await.unwrap();
+    let mut shape = budget.candidates.remove(1);
+    let mut machine = c.config.machines[1].clone();
+    c.config.machines = vec![machine.clone()];
+    budget.candidates = vec![shape.clone()];
+    for key in ["iops", "throughput"] {
+        let old = format!("{key}/{}", shape.zone);
+        let new = format!("{key}/us-east5-c");
+        let amount = shape.charges.remove(&old).unwrap();
+        shape.charges.insert(new.clone(), amount);
+        budget.remaining.insert(new, amount);
+    }
+    machine.zone = "us-east5-c".into();
+    shape.zone = machine.zone.clone();
+    c.config.machines.push(machine);
+    budget.candidates.push(shape);
+    let release = c.prepare(MOCK, &sha).await.unwrap();
+    let batch = release.rehearsal_batch("p1", REQUEST, &budget).unwrap();
+    assert_eq!(batch.body["count"], "1");
+    assert_eq!(
+        batch.body["locationPolicy"]["zones"],
+        json!([{"zone":"zones/us-east5-a"},{"zone":"zones/us-east5-c"}])
+    );
+    assert_eq!(batch.candidate.charges["cpu"], 32);
+    assert_eq!(batch.candidate.charges["iops/us-east5-c"], 6600);
+    let receipt = Receipt {
+        operation_id: "op".into(),
+        operation_group_id: "group".into(),
+    };
+    for (zone, allowed) in [
+        ("us-east5-a", true),
+        ("us-east5-c", true),
+        ("us-east5-b", false),
+    ] {
+        let op = json!({"operationGroupId":"group","status":"DONE","operationType":"insert","targetId":"1",
+        "targetLink":format!("projects/boxlite-dev-project/zones/{zone}/instances/ultra-next-p1-0001")});
+        assert_eq!(
+            batch.report(&[], Some(receipt.clone()), &[op]).is_ok(),
+            allowed
+        );
+    }
+    let mut bad = batch.clone();
+    bad.candidate.charges.remove("throughput/us-east5-c");
+    assert!(
+        c.submit(&bad)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unreserved")
+    );
+    let mut bad = batch.clone();
+    bad.body["locationPolicy"]["zones"][1]["zone"] = json!("zones/us-east5-b");
+    assert!(
+        c.submit(&bad)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not pinned")
+    );
+    budget.reserve(&batch.candidate, 1).unwrap();
+    assert_eq!(budget.remaining["iops/us-east5-c"], 0);
+    assert!(release.rehearsal_batch("p2", REQUEST, &budget).is_err());
+}
