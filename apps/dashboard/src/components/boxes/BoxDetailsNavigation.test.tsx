@@ -392,7 +392,10 @@ describe('BoxTerminal page', () => {
       mocks.canReadAuditLogs = canReadAuditLogs
       mocks.writable = writable
       await renderPage()
-      const tabs = [...document.querySelectorAll('nav[aria-label="Box pages"] a')].map((link) => link.textContent)
+      const nav = document.querySelector('nav[aria-label="Box pages"]')
+      expect(nav?.className).toContain('max-w-full')
+      expect(nav?.className).toContain('overflow-x-auto')
+      const tabs = [...(nav?.querySelectorAll('a') ?? [])].map((link) => link.textContent)
       expect(tabs).toEqual(expected)
     },
   )

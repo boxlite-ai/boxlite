@@ -6,6 +6,7 @@
 import { RoutePath } from '@/enums/RoutePath'
 import { TabsNav, TabsNavLink } from '@/components/ui/tabs'
 import { TabIcon } from '@/components/ui/TabIcon'
+import { cn } from '@/lib/utils'
 import { generatePath, Link } from 'react-router-dom'
 
 export type BoxView = 'overview' | 'terminal' | 'metrics' | 'audit'
@@ -23,7 +24,7 @@ export function BoxPageNavigation({
   className?: string
 }) {
   return (
-    <TabsNav aria-label="Box pages" className={className}>
+    <TabsNav aria-label="Box pages" className={cn('max-w-full overflow-x-auto overflow-y-hidden', className)}>
       {(
         [
           { page: 'overview', label: 'Overview', path: RoutePath.BOX_DETAILS, icon: 'overview' },
