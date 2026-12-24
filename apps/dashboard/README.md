@@ -911,6 +911,14 @@ stack and `https://dev.boxlite.ai` do. A public API host such as
 `@nx/vite` infers the test command from the `test` block in `vite.config.mts`.
 Keep that block for [CI coverage](../../.github/workflows/README.md).
 
+Unit tests skip PostCSS and Tailwind. Vitest replaces stylesheets with empty text,
+so loading `tailwind.config.js` would only add seconds of blocking work and push
+other tests past their five-second limit.
+
+The `css` setting in `vite.config.mts` turns PostCSS off only while Vitest runs;
+development and production builds load it. Check Tailwind output in the
+[browser checks](#dashboard-quality-checks), not in a unit test.
+
 The [dashboard test inputs](project.json) run a [Node script](scripts/hash-artwork.mjs) to track artwork outside the Nx workspace.
 It hashes sorted paths and contents for the [logo kit](../../assets/logo/README.md), its export scripts, the CLI logo and both CLI favicons.
 Adding, renaming, changing or removing artwork invalidates the cached result without relying on shell globs or system checksum tools.
