@@ -11,8 +11,7 @@ import (
 
 const cloudDNSLookupTimeout = 4 * time.Second
 
-// Only managed Guest AAAA requests need the original DNS response code.
-// IPv4 and host-side forwarding use the normal host resolver.
+// Cloud guest queries preserve the configured resolver’s DNS response code.
 type cloudDNSResolver struct {
 	endpoint netip.AddrPort
 }
@@ -26,7 +25,7 @@ func (r *cloudDNSResolver) ResolveDNS(ctx context.Context, question dns.Question
 }
 
 func (r *cloudDNSResolver) query(ctx context.Context, question dns.Question) (*dns.Msg, error) {
-	if _, valid := dns.IsDomainName(question.Name); !valid || question.Qclass != dns.ClassINET || question.Qtype != dns.TypeAAAA {
+	if _, valid := dns.IsDomainName(question.Name); !valid || question.Qclass != dns.ClassINET {
 		return nil, fmt.Errorf("invalid Cloud DNS question")
 	}
 	ctx, cancel := context.WithTimeout(ctx, cloudDNSLookupTimeout)

@@ -27,6 +27,11 @@ func (d *egressDialer) scopedDial(ctx context.Context, target egressTarget, dial
 	if err != nil {
 		return nil, err
 	}
+	// A tunnel's physical peer is the registered proxy. Its own socket
+	// has already passed the same checks in dialProxyPeer.
+	if d.tunneled {
+		return &cloudScopedConn{Conn: conn, verify: verify}, nil
+	}
 	peer, err := netip.ParseAddrPort(conn.RemoteAddr().String())
 	if err != nil || peer.Addr().Unmap() != target.ConnectionIP || peer.Port() != target.Port {
 		_ = conn.Close()
