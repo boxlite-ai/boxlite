@@ -46,6 +46,8 @@ pub struct Batch {
     pub config_version: u64,
     pub template_id: String,
     pub candidate: Candidate,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_zones: Vec<String>,
     pub count: u32,
     pub tag: String,
     pub manifest_sha256: String,
@@ -315,13 +317,10 @@ impl Release {
         if c.environment == "ultra" {
             properties["labels"]["boxlite-channel"] = json!(c.channel());
         }
-        // A solver allocation debits zonal performance quotas. Pin each
-        // regional batch to that allocation and let GCE deliver partially.
-        let zone = format!("zones/{}", candidate.zone);
         let body = json!({
             "count":count.to_string(),"minCount":"1","namePattern":format!("{}####",vm_prefix(&c.environment,plan_id)),
             "sourceInstanceTemplate":format!("projects/{}/global/instanceTemplates/{}",c.project,c.template),
-            "locationPolicy":{"targetShape":"ANY","locations":{zone:{"preference":"ALLOW"}}},
+            "locationPolicy":location_policy(&candidate.zone, &[]),
             "instanceProperties":properties
         });
         Ok(Batch {
@@ -333,6 +332,7 @@ impl Release {
             config_version: c.config_version,
             template_id: self.template_id.clone(),
             candidate: candidate.clone(),
+            fallback_zones: Vec::new(),
             count,
             tag: self.tag.clone(),
             manifest_sha256: self.manifest_sha256.clone(),
@@ -341,5 +341,91 @@ impl Release {
             data_image: self.artifact.data_image.clone(),
             body,
         })
+    }
+}
+
+// ALLOW alone still permits placement outside the allocation. The explicit
+// list is part of the immutable request and must survive a lost reply.
+pub(super) fn location_policy(first: &str, rest: &[String]) -> Value {
+    let mut zones = Vec::new();
+    let mut locations = json!({});
+    for zone in std::iter::once(first).chain(rest.iter().map(String::as_str)) {
+        let path = format!("zones/{zone}");
+        zones.push(json!({"zone":path}));
+        locations[path] = json!({"preference":"ALLOW"});
+    }
+    json!({"targetShape":"ANY","zones":zones,"locations":locations})
+}
+
+impl Release {
+    /// One isolated VM, with GCE free to choose between qualified zones.
+    /// Reserve the common dimensions once and Hyperdisk performance in every
+    /// possible zone until the delivered VM establishes its actual location.
+    pub fn rehearsal_batch(&self, plan: &str, request: &str, budget: &Budget) -> Result<Batch> {
+        let c = &self.config;
+        let first = budget.candidates.first().ok_or("no qualified candidate")?;
+        if !c.is_mock_pool() || c.machines.len() != budget.candidates.len() {
+            return Err("incomplete rehearsal inventory".into());
+        }
+        let mut batch = self.batch(plan, request, first, 1)?;
+        for (m, candidate) in c.machines.iter().zip(&budget.candidates) {
+            if m.zone != candidate.zone
+                || m.machine != first.machine
+                || candidate.machine != first.machine
+                || candidate.physical != first.physical
+                || m.cost != first.cost
+                || candidate.cost != first.cost
+                || candidate.capabilities != first.capabilities
+                || budget.limit(candidate) == 0
+            {
+                return Err("inconsistent or exhausted rehearsal shape".into());
+            }
+            for kind in ["iops", "throughput"] {
+                let key = format!("{kind}/{}", m.zone);
+                let amount = *candidate.charges.get(&key).ok_or("missing zonal charge")?;
+                batch.candidate.charges.insert(key, amount);
+            }
+            if m.zone != first.zone {
+                batch.fallback_zones.push(m.zone.clone());
+            }
+        }
+        batch.validate_zones(c)?;
+        batch.body["locationPolicy"] = location_policy(&first.zone, &batch.fallback_zones);
+        Ok(batch)
+    }
+}
+
+impl Batch {
+    pub(super) fn zones(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.candidate.zone.as_str())
+            .chain(self.fallback_zones.iter().map(String::as_str))
+    }
+
+    pub(super) fn validate_zones(&self, c: &Config) -> Result<()> {
+        if self.fallback_zones.is_empty() {
+            return Ok(());
+        }
+        if !c.is_mock_pool()
+            || self.count != 1
+            || !self.zones().eq(c.machines.iter().map(|m| m.zone.as_str()))
+        {
+            return Err("unapproved alternative zones".into());
+        }
+        for m in &c.machines {
+            let charge = |key: &str| {
+                self.candidate
+                    .charges
+                    .get(&format!("{key}/{}", m.zone))
+                    .copied()
+            };
+            if m.machine != self.candidate.machine
+                || m.cost != self.candidate.cost
+                || charge("iops") != Some(3000 + c.storage.iops)
+                || charge("throughput") != Some(140 + c.storage.throughput_mibps)
+            {
+                return Err("unreserved alternative zone".into());
+            }
+        }
+        Ok(())
     }
 }

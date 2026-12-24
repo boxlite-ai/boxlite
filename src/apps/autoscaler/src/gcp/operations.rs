@@ -82,8 +82,8 @@ impl Batch {
         for vm in inventory.iter().filter(|v| v.plan_id == self.plan_id) {
             if vm.project != self.project
                 || vm.machine != self.candidate.machine
-                || vm.zone != self.candidate.zone
-                || names.insert(vm.name.clone(), vm.id.clone()).is_some()
+                || !self.zones().any(|zone| zone == vm.zone)
+                || names.insert(vm.name.as_str(), vm).is_some()
             {
                 return Err("unexpected instance for Runner plan".into());
             }
@@ -106,10 +106,10 @@ impl Batch {
                         .ok_or("missing batch stage")?,
                     &self.plan_id,
                 )) || !op["targetLink"].as_str().is_some_and(|uri| {
-                    uri.ends_with(&format!(
-                        "/zones/{}/instances/{target}",
-                        self.candidate.zone
-                    ))
+                    self.zones().any(|zone| {
+                        uri.ends_with(&format!("/zones/{zone}/instances/{target}"))
+                            && names.get(target).is_none_or(|vm| vm.zone == zone)
+                    })
                 }) {
                     return Err("operation target does not match plan".into());
                 }
@@ -126,7 +126,7 @@ impl Batch {
                         .as_str()
                         .filter(|s| identity(s))
                         .ok_or("missing operation target ID")?;
-                    if names.get(target).is_some_and(|observed| observed != id)
+                    if names.get(target).is_some_and(|observed| observed.id != id)
                         || successful.insert(target, id).is_some_and(|prev| prev != id)
                     {
                         return Err("GCE operation and actual instance disagree".into());
@@ -161,6 +161,7 @@ impl Batch {
 impl Cloud {
     fn check_batch(&self, batch: &Batch) -> Result<()> {
         let c = &self.config;
+        batch.validate_zones(c)?;
         let labels = &batch.body["instanceProperties"]["labels"];
         if batch.project != c.project
             || batch.region != c.region
@@ -183,6 +184,13 @@ impl Cloud {
     /// Call only after a durable transition of a newly prepared plan.
     pub async fn submit(&self, batch: &Batch) -> Result<Receipt> {
         self.check_batch(batch)?;
+        // Older persisted batches used preferences alone. Keep them
+        // readable for reconciliation, but never submit an unpinned batch.
+        if batch.body["locationPolicy"]
+            != release::location_policy(&batch.candidate.zone, &batch.fallback_zones)
+        {
+            return Err("batch is not pinned to its allocated zone".into());
+        }
         if self.config.environment == "ultra" {
             let template = format!(
                 "projects/{}/global/instanceTemplates/{}",
