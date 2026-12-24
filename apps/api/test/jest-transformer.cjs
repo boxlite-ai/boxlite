@@ -13,17 +13,22 @@ const { default: tsJest } = require('ts-jest')
 const GENERATED_TYPE_GUARD = /typeof \(_\w+ = typeof /g
 const ownVersion = createHash('sha256').update(readFileSync(__filename)).digest('hex')
 
+function hideTypeGuards(result) {
+  return { ...result, code: result.code.replace(GENERATED_TYPE_GUARD, '/* istanbul ignore next */ $&') }
+}
+
 module.exports = {
   createTransformer(options) {
     const transformer = tsJest.createTransformer(options)
     const process = transformer.process.bind(transformer)
+    const processAsync = transformer.processAsync.bind(transformer)
     const getCacheKey = transformer.getCacheKey.bind(transformer)
 
-    transformer.process = (...args) => {
-      const result = process(...args)
-      return { ...result, code: result.code.replace(GENERATED_TYPE_GUARD, '/* istanbul ignore next */ $&') }
-    }
+    transformer.process = (...args) => hideTypeGuards(process(...args))
+    // Jest builds empty coverage through this method for files that no test loads.
+    transformer.processAsync = async (...args) => hideTypeGuards(await processAsync(...args))
     // Jest keys cached output on this value, so an edit here must change it.
+    // The transformer's getCacheKeyAsync calls getCacheKey, so it follows.
     transformer.getCacheKey = (...args) => getCacheKey(...args) + ownVersion
     return transformer
   },

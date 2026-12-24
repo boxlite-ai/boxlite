@@ -19,10 +19,12 @@ export class Sample {
 }
 `
 
-function branches(transformer: { createTransformer: (options: object) => any }): string[] {
-  const { code } = transformer
+type Method = 'process' | 'processAsync'
+
+async function branches(transformer: { createTransformer: (options: object) => any }, method: Method) {
+  const { code } = await transformer
     .createTransformer({ tsconfig: join(apiRoot, 'tsconfig.spec.json') })
-    .process(source, filename, {
+    [method](source, filename, {
       config: { rootDir: apiRoot, cwd: apiRoot, testMatch: ['**/*.spec.ts'], testRegex: [], globals: {} },
       transformerConfig: {},
       supportsStaticESM: false,
@@ -33,13 +35,14 @@ function branches(transformer: { createTransformer: (options: object) => any }):
   return Object.values<{ type: string }>(instrumenter.lastFileCoverage().branchMap).map(({ type }) => type)
 }
 
-describe('API Jest transformer', () => {
-  it('reports only authored branches for a decorated class', () => {
-    expect(branches(require('../test/jest-transformer.cjs'))).toEqual(['cond-expr'])
+// Jest compiles loaded files with process, and files no test loads with processAsync.
+describe.each<Method>(['process', 'processAsync'])('API Jest transformer %s', (method) => {
+  it('reports only authored branches for a decorated class', async () => {
+    expect(await branches(require('../test/jest-transformer.cjs'), method)).toEqual(['cond-expr'])
   })
 
   // Shows the fixture still produces guards, so the test above cannot pass for lack of them.
-  it('starts from ts-jest output that contains generated type guards', () => {
-    expect(branches(require('ts-jest').default).length).toBeGreaterThan(1)
+  it('starts from ts-jest output that contains generated type guards', async () => {
+    expect((await branches(require('ts-jest').default, method)).length).toBeGreaterThan(1)
   })
 })
