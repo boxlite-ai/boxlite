@@ -366,7 +366,7 @@ impl AgentBackend for Session {
     }
 
     async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
-        self.read_items(options).await
+        super::within_deadline("agent.items", self.read_items(options)).await
     }
 
     async fn events(&self, options: &AgentEventsOptions) -> BoxliteResult<AgentEventStream> {

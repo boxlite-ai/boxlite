@@ -124,6 +124,79 @@ class AgentEvent(TypedDict):
     data: JsonValue
 
 
+class AgentFileChange(TypedDict):
+    kind: Literal["add", "delete", "modify", "move", "copy"]
+    path: str
+    old_path: str | None
+    patch: str | None
+
+
+class AgentToolCall(TypedDict):
+    name: str
+    kind: Literal[
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "search",
+        "execute",
+        "think",
+        "fetch",
+        "switch_mode",
+        "other",
+    ]
+    title: str | None
+    input: JsonValue
+    output: str | None
+    changes: list[AgentFileChange]
+
+
+class AgentPlanEntry(TypedDict):
+    content: str
+    status: Literal["pending", "in_progress", "completed"]
+
+
+class AgentItemError(TypedDict):
+    message: str
+
+
+class AgentItem(TypedDict):
+    id: str
+    turn_id: str | None
+    parent_id: str | None
+    type: Literal[
+        "user_message", "agent_message", "reasoning", "tool_call", "plan", "compaction"
+    ]
+    status: Literal["pending", "in_progress", "completed", "failed"]
+    text: str | None
+    tool: AgentToolCall | None
+    plan: list[AgentPlanEntry] | None
+    error: AgentItemError | None
+    truncated: bool
+
+
+class AgentItemPage(TypedDict):
+    items: list[AgentItem]
+    next_page_token: str | None
+
+
+class AgentSummary(TypedDict):
+    id: str
+    agent: str
+    title: str | None
+
+
+class AgentPage(TypedDict):
+    agents: list[AgentSummary]
+    next_page_token: str | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class AgentPageOptions:
+    page_size: int | None = None
+    page_token: str | None = None
+
+
 @dataclass(frozen=True, kw_only=True)
 class AgentControlOptions:
     idempotency_key: str | None = None
@@ -257,6 +330,15 @@ class Agents:
     async def get(self, agent_id: str) -> Agent:
         return Agent(await self._handle().get(agent_id))
 
+    async def list(
+        self, agent: str, options: AgentPageOptions | None = None
+    ) -> AgentPage:
+        """List the box's conversations of one implementation, newest first."""
+        options = options or AgentPageOptions()
+        return json.loads(
+            await self._handle().list(agent, options.page_size, options.page_token)
+        )
+
 
 class Agent:
     """An agent conversation."""
@@ -283,6 +365,17 @@ class Agent:
     def events(self, options: AgentEventsOptions | None = None) -> AgentEventStream:
         """Open the agent's events, after an opaque cursor where the adapter supports it."""
         return AgentEventStream(self._native.events(options.after if options else None))
+
+    async def get_state(self) -> AgentState:
+        """Read the state from the agent now; `state` is the handle's snapshot."""
+        return json.loads(await self._native.read_state())
+
+    async def items(self, options: AgentPageOptions | None = None) -> AgentItemPage:
+        """Read one page of the conversation, newest item first."""
+        options = options or AgentPageOptions()
+        return json.loads(
+            await self._native.items(options.page_size, options.page_token)
+        )
 
     async def requests(self) -> list[AgentRequest]:
         return json.loads(await self._native.requests())

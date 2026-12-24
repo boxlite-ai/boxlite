@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 use super::{AgentEvent, invalid, protocol};
+use crate::agents::items::invalid_page_token;
 use crate::litebox::{BoxCommand, NetworkHandle, TunnelOptions};
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
 use crate::{BoxliteError, BoxliteResult};
@@ -368,6 +369,9 @@ fn response(method: &str, mut message: Value) -> BoxliteResult<Value> {
         return Err(BoxliteError::NotFound(
             "Codex thread not found in this Box".into(),
         ));
+    }
+    if method == "thread/list" && reason.starts_with("invalid cursor") {
+        return Err(invalid_page_token());
     }
     let detail = if reason.contains("unauthorized")
         || reason.contains("api key")

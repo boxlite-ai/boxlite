@@ -8,7 +8,11 @@ from ..agents import (
     AgentControlOptions,
     AgentCreateOptions,
     AgentEventsOptions,
+    AgentItemPage,
+    AgentPage,
+    AgentPageOptions,
     AgentSendOptions,
+    AgentState,
     AgentWaitOptions,
 )
 from ._sync_base import SyncBase
@@ -56,6 +60,10 @@ class SyncAgents:
         box = self._box()
         return SyncAgent(box._runtime, box._sync(box._box.agents.get(agent_id)))
 
+    def list(self, agent: str, options: AgentPageOptions | None = None) -> AgentPage:
+        box = self._box()
+        return box._sync(box._box.agents.list(agent, options))
+
 
 class SyncAgent:
     """An agent conversation."""
@@ -83,6 +91,12 @@ class SyncAgent:
             return self._agent.events(options)
 
         return SyncAgentEventStream(self._context, self._sync(open_stream()))
+
+    def get_state(self) -> AgentState:
+        return self._sync(self._agent.get_state())
+
+    def items(self, options: AgentPageOptions | None = None) -> AgentItemPage:
+        return self._sync(self._agent.items(options))
 
     def requests(self):
         return self._sync(self._agent.requests())

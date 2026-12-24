@@ -368,3 +368,53 @@ async fn the_list_holds_root_threads_of_every_source() {
             .any(|source| source.as_str().unwrap().starts_with("subAgent"))
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_endless_item_read_ends_at_its_deadline() {
+    // Each page takes 9 s, inside the bound of one request, and holds no item.
+    let (client, mut socket) = pair().await;
+    let agent = session_for_lookup(client);
+    let server = async {
+        loop {
+            let request = receive(&mut socket, "thread/items/list").await;
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            let entries = vec![entry("t", json!({"type":"sleep","id":"z"}))];
+            let reply = json!({"id":request["id"],"result":page(entries, Some("next")).unwrap()});
+            write(&mut socket, reply).await;
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let error = tokio::select! {
+        result = agent.items(Default::default()) => result.unwrap_err(),
+        () = server => unreachable!(),
+    };
+    assert!(matches!(&error, BoxliteError::Network(_)), "{error}");
+    assert_eq!(started.elapsed().as_secs(), 60);
+}
+
+#[tokio::test]
+async fn a_list_token_codex_refuses_is_an_invalid_argument() {
+    let (client, socket) = pair().await;
+    let (page, _) = tokio::join!(
+        crate::agents::codex::history::list_threads(&client, 10, Some("stale")),
+        serve(
+            socket,
+            vec![("thread/list", Err("invalid cursor: Bearer secret"))]
+        )
+    );
+    let error = page.unwrap_err();
+    assert!(
+        matches!(&error, BoxliteError::InvalidArgument(_)),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("secret"));
+
+    // Any other refusal keeps its own meaning.
+    let (client, socket) = pair().await;
+    let (page, _) = tokio::join!(
+        crate::agents::codex::history::list_threads(&client, 10, Some("next")),
+        serve(socket, vec![("thread/list", Err("unauthorized"))])
+    );
+    let error = page.unwrap_err().to_string();
+    assert!(error.contains("authentication failed"), "{error}");
+}

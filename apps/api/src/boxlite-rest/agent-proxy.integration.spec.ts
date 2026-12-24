@@ -337,6 +337,29 @@ describe('hosted Agent proxy', () => {
     expect((await fetch(base + '/a')).status).toBe(404)
     expect(calls).toBe(0)
   })
+  it.each(['?agent=opencode&pageSize=2', '/a/state', '/a/items?pageToken=t'])(
+    'reads %s from a running Box without activity and never wakes one',
+    async (path) => {
+      const res = await fetch(base + path)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toMatchObject({ method: 'GET', url: `/v1/boxes/real-box/agents${path}` })
+      expect(calls).toBe(1)
+      for (const autoResume of [true, false]) {
+        for (const box of [
+          { state: 'stopped', desiredState: 'stopped' },
+          { state: 'started', desiredState: 'stopped' },
+          { state: 'stopped', desiredState: 'started' },
+        ]) {
+          lookup.mockResolvedValue({ ...running, ...box, autoResume, autoStop: 60 })
+          expect((await fetch(base + path)).status).toBe(409)
+        }
+      }
+      expect((await fetch(base + path, { headers: { 'x-read-only': 'yes' } })).status).toBe(403)
+      expect(calls).toBe(1)
+      expect(resume).not.toHaveBeenCalled()
+      expect(activity).not.toHaveBeenCalled()
+    },
+  )
   it.each([
     [400, '{', 'invalid_argument'],
     [413, JSON.stringify('x'.repeat(110_000)), 'resource_exhausted'],

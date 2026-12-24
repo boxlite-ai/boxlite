@@ -68,9 +68,6 @@ const START_TIMEOUT: Duration = Duration::from_secs(150);
 /// How long a started service may take to answer through the tunnel.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Bound for one state or item read, however many requests it takes. Each
-/// request has its own timeout, and a stalling server could spend them all.
-const READ_DEADLINE: Duration = Duration::from_secs(60);
 /// History page size, and how many pages `turn` reads before giving up.
 const HISTORY_PAGE: usize = 50;
 const HISTORY_MAX_PAGES: usize = 20;
@@ -419,11 +416,11 @@ impl AgentBackend for Session {
     }
 
     async fn get_state(&self) -> BoxliteResult<AgentState> {
-        within_deadline("agent.get_state", self.read_state()).await
+        super::within_deadline("agent.get_state", self.read_state()).await
     }
 
     async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
-        within_deadline("agent.items", self.read_items(options)).await
+        super::within_deadline("agent.items", self.read_items(options)).await
     }
 
     /// Open this session's live events, including subagent sessions created
@@ -1193,19 +1190,6 @@ impl EventFilter {
         self.sessions.insert(session_id.to_owned());
         Ok(())
     }
-}
-
-async fn within_deadline<T>(
-    operation: &str,
-    read: impl Future<Output = BoxliteResult<T>>,
-) -> BoxliteResult<T> {
-    tokio::time::timeout(READ_DEADLINE, read)
-        .await
-        .unwrap_or_else(|_| {
-            Err(BoxliteError::Network(format!(
-                "{operation} did not finish within {READ_DEADLINE:?}"
-            )))
-        })
 }
 
 /// Operations this adapter performs; everything else returns `Unsupported`.

@@ -39,6 +39,8 @@ use crate::{BoxliteError, BoxliteResult};
 
 /// How often `turn.wait` re-reads native turn state.
 const TURN_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Bound for one state or item read, however many requests it takes.
+const READ_DEADLINE: Duration = Duration::from_secs(60);
 
 /// One agent implementation's native protocol behind `Agent` and `AgentTurn`.
 ///
@@ -470,6 +472,21 @@ impl AgentTurn {
     pub fn state(&self) -> BoxliteResult<AgentTurnState> {
         Ok(self.state.clone())
     }
+}
+
+/// End a state or item read at `READ_DEADLINE`. Each request has its own
+/// timeout, and a stalling service in the Box could spend them all.
+async fn within_deadline<T>(
+    operation: &str,
+    read: impl Future<Output = BoxliteResult<T>>,
+) -> BoxliteResult<T> {
+    tokio::time::timeout(READ_DEADLINE, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(BoxliteError::Network(format!(
+                "{operation} did not finish within {READ_DEADLINE:?}"
+            )))
+        })
 }
 
 fn unknown_implementation(agent: &str) -> BoxliteError {

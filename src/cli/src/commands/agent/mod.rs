@@ -5,8 +5,9 @@ use anyhow::{Result, anyhow};
 use boxlite::agents::{
     AgentConfig, AgentControlOptions as AgentControlOptionsCore,
     AgentCreateOptions as AgentCreateOptionsCore, AgentEventStream,
-    AgentEventsOptions as AgentEventsOptionsCore, AgentSendMode,
-    AgentSendOptions as AgentSendOptionsCore, AgentWaitOptions as AgentWaitOptionsCore,
+    AgentEventsOptions as AgentEventsOptionsCore, AgentPageOptions as AgentPageOptionsCore,
+    AgentSendMode, AgentSendOptions as AgentSendOptionsCore,
+    AgentWaitOptions as AgentWaitOptionsCore,
 };
 use boxlite::{Agent, AgentTurn, BoxliteRuntime, LiteBox};
 use clap::{Args, Subcommand, ValueEnum};
@@ -37,6 +38,23 @@ pub enum AgentCommand {
         agent: String,
         #[command(flatten)]
         options: AgentCreateOptions,
+    },
+    /// List the Box's conversations of one agent implementation, newest first.
+    Ls {
+        #[command(flatten)]
+        target: BoxTarget,
+        /// Agent implementation to list
+        #[arg(long, value_name = "IMPLEMENTATION")]
+        agent: String,
+        #[command(flatten)]
+        options: AgentPageOptions,
+    },
+    /// Read one page of the conversation, newest item first.
+    Items {
+        #[command(flatten)]
+        target: AgentTarget,
+        #[command(flatten)]
+        options: AgentPageOptions,
     },
     /// Close an agent.
     Close {
@@ -192,6 +210,16 @@ pub struct AgentEventsOptions {
 }
 
 #[derive(Args, Debug)]
+pub struct AgentPageOptions {
+    /// Entries per page, 1 to 100 [default: 50]
+    #[arg(long, value_name = "COUNT")]
+    page_size: Option<u32>,
+    /// `next_page_token` of the previous page
+    #[arg(long, value_name = "TOKEN")]
+    page_token: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct AgentInspectOptions {
     /// Read an agent view instead of state; cannot be combined with --turn
     #[arg(long, value_enum, conflicts_with = "turn")]
@@ -200,6 +228,8 @@ pub struct AgentInspectOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum AgentView {
+    /// Status, active turn, queued turns and requests, read from the agent now
+    State,
     Config,
     Capabilities,
     Requests,
@@ -228,8 +258,22 @@ pub async fn execute(args: AgentArgs, global: &GlobalFlags) -> Result<()> {
             let agents = find_box(&runtime, &target).await?.agents();
             let created = agents.create(&agent, options.into_core()?).await?;
             // Only the ID: later commands target it, and not every adapter
-            // reports state (OpenCode does not).
+            // reports a snapshot (OpenCode does not).
             print(&serde_json::json!({ "id": created.id() }))
+        }
+        AgentCommand::Ls {
+            target,
+            agent,
+            options,
+        } => {
+            let agents = find_box(&runtime, &target).await?.agents();
+            print(&records::agents(
+                &agents.list(&agent, options.into_core()).await?,
+            ))
+        }
+        AgentCommand::Items { target, options } => {
+            let agent = open_agent(&runtime, &target).await?;
+            print(&records::items(&agent.items(options.into_core()).await?))
         }
         AgentCommand::Close { target, options } => {
             let agent = open_agent(&runtime, &target).await?;
@@ -264,6 +308,7 @@ pub async fn execute(args: AgentArgs, global: &GlobalFlags) -> Result<()> {
                     return print(&records::turn_state(&agent.get_turn(&turn).await?.state()?));
                 }
                 (None, None) => records::agent_state(&agent.state()?),
+                (None, Some(AgentView::State)) => records::agent_state(&agent.get_state().await?),
                 (None, Some(AgentView::Config)) => records::config(&agent.config()?),
                 (None, Some(AgentView::Capabilities)) => {
                     records::capabilities(&agent.capabilities()?)
@@ -371,6 +416,15 @@ impl AgentSendOptions {
             },
             data: self.data,
             idempotency_key: self.control.idempotency_key,
+        }
+    }
+}
+
+impl AgentPageOptions {
+    fn into_core(self) -> AgentPageOptionsCore {
+        AgentPageOptionsCore {
+            page_size: self.page_size,
+            page_token: self.page_token,
         }
     }
 }

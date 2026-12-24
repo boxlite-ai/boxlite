@@ -115,6 +115,14 @@ function requireExecReady(box: Box, boxId: string): void {
   }
 }
 
+// A read that must never boot or wake a Box: the runner can implicitly start a
+// stopped one, so only a Box that runs and is meant to keep running is read.
+function requireRunning(box: Box, boxId: string): void {
+  if (reportedBoxState(box) === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) return
+  if (box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
+  throw new ConflictException(`Box ${boxId} is not running; start it first`)
+}
+
 const RUNNER_ERROR_BODY_TIMEOUT_MS = 2_000
 
 async function respondToRunnerError(
@@ -418,6 +426,21 @@ export class BoxliteProxyController {
     return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
   }
 
+  @AgentRoute(Get, '')
+  listAgents(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY, admit: requireRunning })
+  }
+
+  @AgentRoute(Get, '/:agentId/state')
+  getAgentState(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY, admit: requireRunning })
+  }
+
+  @AgentRoute(Get, '/:agentId/items')
+  listAgentItems(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY, admit: requireRunning })
+  }
+
   @AgentRoute(Get, '/:agentId')
   getAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next)
@@ -465,7 +488,11 @@ export class BoxliteProxyController {
     req: Request,
     res: Response,
     next: NextFunction,
-    { policy = USER_OPERATION, transfer = false }: { policy?: ProxyActivityPolicy; transfer?: boolean } = {},
+    {
+      policy = USER_OPERATION,
+      transfer = false,
+      admit = requireExecReady,
+    }: { policy?: ProxyActivityPolicy; transfer?: boolean; admit?: ProxyAdmission } = {},
   ) {
     // Express supplies the registered template and decoded path parameters.
     const template: string = req.route.path
@@ -480,7 +507,7 @@ export class BoxliteProxyController {
       res,
       next,
       policy,
-      { agent: true, admit: requireExecReady, transfer },
+      { agent: true, admit, transfer },
     )
   }
 
