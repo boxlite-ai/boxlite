@@ -233,6 +233,28 @@ pub unsafe extern "C" fn boxlite_internal_runner_matches_restore(
     !origin.is_empty() && handle.handle.matches_runner_restore(&origin)
 }
 
+/// # Safety
+/// The handle and key must be valid. The caller supplies a writable bool.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_restore_state(
+    handle: *mut CBoxHandle,
+    key: *const c_char,
+    pending: *mut bool,
+) -> bool {
+    let (Some(handle), Some(output)) = (unsafe { handle.as_ref() }, unsafe { pending.as_mut() })
+    else {
+        return false;
+    };
+    let Ok(key) = (unsafe { parse_required_string(key, "restore key") }) else {
+        return false;
+    };
+    let Some(value) = handle.handle.runner_restore_pending(&key) else {
+        return false;
+    };
+    *output = value;
+    true
+}
+
 unsafe fn import_box(
     runtime: *mut RuntimeHandle,
     archive_path: *const c_char,

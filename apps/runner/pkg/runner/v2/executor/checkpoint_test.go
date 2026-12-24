@@ -18,6 +18,7 @@ import (
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/google/uuid"
@@ -400,6 +401,79 @@ func TestCheckpointImportJobReportsItsOwnedNativeResult(t *testing.T) {
 	}
 	if restoreCalls.Load() != 1 {
 		t.Fatal("mismatched target reached native recovery")
+	}
+}
+
+type nativeArchiveBackend struct {
+	*checkpointBackend
+	checks int
+}
+
+func (b *nativeArchiveBackend) ValidateDisk(path string, p *dto.OutboundNetworkPolicy) error {
+	if p == nil || !p.RequiresNativeIPv6() || p.Validate() != nil {
+		return errors.New("missing native archive policy")
+	}
+	b.checks++
+	_, err := os.Stat(path)
+	return err
+}
+
+func TestNativeArchiveWithoutRoute(t *testing.T) {
+	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "0")
+	const policy = `,"outbound":{"mode":"enabled","allow_net":[],"deny_net":["2001:db8::1"]}}`
+	for _, kind := range []apiclient.JobType{apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_EXPORT_CHECKPOINT, apiclient.JOBTYPE_UPLOAD_CHECKPOINT, apiclient.JOBTYPE_IMPORT_BOX} {
+		t.Run(string(kind), func(t *testing.T) {
+			h, backend, job := checkpointHarness(t)
+			if kind == apiclient.JOBTYPE_UPLOAD_CHECKPOINT {
+				h.executor.Execute(t.Context(), job)
+				job = uploadJob(t, capturedArtifact(t, h, job))
+			} else if kind != apiclient.JOBTYPE_EXPORT_CHECKPOINT {
+				ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ArcPath: "gs://bucket/migrations/one.boxlite", SourceBoxID: testBoxId, Kind: checkpoint.KindDisk}
+				job = migrationJob(t, kind, ref)
+				if kind == apiclient.JOBTYPE_IMPORT_BOX {
+					job = migrationJob(t, kind, checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Target: testBoxId, Mode: "create", Archive: checkpoint.Artifact{Reference: ref}})
+				} else {
+					backend.capture = func(ctx context.Context, id, dir, kind string) (checkpoint.CaptureResult, error) {
+						path, err := backend.fakeBackend.ExportBox(ctx, id, dir)
+						return checkpoint.CaptureResult{ArchivePath: path, PinnedImage: "example/app@sha256:" + strings.Repeat("b", 64), SourceNativeID: "source-native"}, err
+					}
+				}
+			}
+			checker := &nativeArchiveBackend{checkpointBackend: backend}
+			h.executor.backend = checker
+			job.SetPayload(strings.TrimSuffix(job.GetPayload(), "}") + policy)
+			_, err := h.executor.executeJob(t.Context(), job)
+			if kind == apiclient.JOBTYPE_IMPORT_BOX {
+				if err == nil || !strings.Contains(err.Error(), "IPv6") || checker.checks != 0 {
+					t.Fatalf("unqualified import: %v", err)
+				}
+				return
+			}
+			wantChecks := 1
+			if kind == apiclient.JOBTYPE_EXPORT_BOX {
+				// Migration captures and uploads in the same job.
+				wantChecks = 2
+			}
+			if err != nil || checker.checks != wantChecks {
+				t.Fatalf("archive checks=%d want=%d err=%v", checker.checks, wantChecks, err)
+			}
+		})
+	}
+}
+
+func TestCheckpointExtendedPolicyRequiresDisk(t *testing.T) {
+	h, _, job := checkpointHarness(t)
+	job.SetPayload(`{"checkpointId":"cp","kind":"full","outbound":{"mode":"enabled","allow_net":[],"deny_net":["blocked.org"]}}`)
+	if _, err := h.executor.exportCheckpoint(t.Context(), job); err == nil || !strings.Contains(err.Error(), "requires disk capture") {
+		t.Fatalf("full capture: %v", err)
+	}
+	job.ResourceId, job.ResourceType, job.Type = "cp", "CHECKPOINT", apiclient.JOBTYPE_UPLOAD_CHECKPOINT
+	if _, err := h.executor.uploadCheckpoint(t.Context(), job); err == nil || !strings.Contains(err.Error(), "requires disk upload") {
+		t.Fatalf("full upload: %v", err)
+	}
+	job.SetPayload(`{"checkpointId":"cp","kind":"disk","outbound":{"deny_net":null}}`)
+	if _, err := h.executor.uploadCheckpoint(t.Context(), job); err == nil || !strings.Contains(err.Error(), "deny_net") {
+		t.Fatalf("malformed upload policy: %v", err)
 	}
 }
 

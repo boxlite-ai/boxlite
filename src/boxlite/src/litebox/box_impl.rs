@@ -2281,6 +2281,15 @@ impl BoxImpl {
                 .map_err(|e| BoxliteError::Internal(format!("outbound state read failed: {e}")))??
         };
         let outbound_policy = persisted_state.outbound_policy;
+        if self.config.options.deny_net.is_some()
+            || outbound_policy
+                .as_ref()
+                .is_some_and(|p| p.deny_net.is_some())
+        {
+            return Err(BoxliteError::Unsupported(
+                "full checkpoints cannot represent extended outbound rules".into(),
+            ));
+        }
         let outbound_disabled = outbound_policy
             .as_ref()
             .is_some_and(|policy| policy.mode == NetworkMode::Disabled);

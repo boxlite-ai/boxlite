@@ -84,7 +84,10 @@ func artifactsEqual(a, b Artifact) bool {
 	return *a.MemorySizeBytes == *b.MemorySizeBytes
 }
 
-type Artifacts struct{ Root string }
+type Artifacts struct {
+	Root      string
+	CheckDisk func(string) error
+}
 
 type CaptureResult struct {
 	RequiresAgents  bool
@@ -175,6 +178,11 @@ func (a Artifacts) Export(ctx context.Context, ref Reference, capture Capture) (
 	record := Artifact{Reference: ref, RequiresAgents: result.RequiresAgents, SourceNativeID: result.SourceNativeID, SizeBytes: size, SHA256: digest, PinnedImage: image, MemorySizeBytes: result.MemorySizeBytes}
 	if size == 0 {
 		return Artifact{}, fmt.Errorf("checkpoint archive is empty")
+	}
+	if a.CheckDisk != nil && record.NormalizedKind() == KindDisk {
+		if err := a.CheckDisk(filepath.Join(directory, "archive.boxlite")); err != nil {
+			return Artifact{}, err
+		}
 	}
 	if err := writeRecord(directory, record); err != nil {
 		return Artifact{}, err
@@ -448,6 +456,9 @@ func (a Artifacts) verify(directory string, record Artifact) error {
 	}
 	if size != record.SizeBytes || digest != record.SHA256 {
 		return fmt.Errorf("checkpoint artifact size or checksum mismatch")
+	}
+	if a.CheckDisk != nil && record.NormalizedKind() == KindDisk {
+		return a.CheckDisk(filepath.Join(directory, "archive.boxlite"))
 	}
 	return nil
 }

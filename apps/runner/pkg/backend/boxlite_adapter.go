@@ -6,6 +6,7 @@ package backend
 
 import (
 	"context"
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
@@ -17,6 +18,14 @@ import (
 // BoxliteAdapter wraps the BoxLite Client to implement BoxBackend.
 type BoxliteAdapter struct {
 	client *blclient.Client
+}
+
+func (a *BoxliteAdapter) ValidateDisk(path string, policy *dto.OutboundNetworkPolicy) error {
+	return blclient.ValidateDiskPolicy(path, policy)
+}
+
+func (a *BoxliteAdapter) SavedBoxInfo(ctx context.Context, id string) (*sdk.BoxInfo, error) {
+	return a.client.SavedBoxInfo(ctx, id)
 }
 
 func NewBoxliteAdapter(c *blclient.Client) *BoxliteAdapter {

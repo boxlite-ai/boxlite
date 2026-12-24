@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ApiProperty, ApiSchema } from '@nestjs/swagger'
+import { ApiProperty, ApiPropertyOptional, ApiSchema } from '@nestjs/swagger'
 import { Box } from '../entities/box.entity'
 import { NetworkMode } from '../enums/network-mode.enum'
 import { networkMode } from '../utils/network-policy.util'
@@ -18,11 +18,14 @@ export class OutboundNetworkResponseDto {
   mode: NetworkMode
 
   @ApiProperty({
-    description: 'Outbound allowlist in force; empty means unrestricted egress',
+    description: 'Allowed destinations. An empty list still honors exclusions.',
     type: [String],
     example: ['api.openai.com', '10.0.0.0/8'],
   })
   allow_net: string[]
+
+  @ApiPropertyOptional({ type: [String], description: 'Denied destinations take precedence over allowed ones.' })
+  deny_net?: string[]
 }
 
 @ApiSchema({ name: 'InboundNetworkSpec' })
@@ -46,9 +49,15 @@ export class NetworkInfoResponseDto {
   @ApiProperty({ type: InboundNetworkResponseDto })
   inbound: InboundNetworkResponseDto
 
-  static fromBox(box: Pick<Box, 'inboundEnabled' | 'outboundEnabled' | 'outboundAllowNet'>): NetworkInfoResponseDto {
+  static fromBox(
+    box: Pick<Box, 'inboundEnabled' | 'outboundEnabled' | 'outboundAllowNet' | 'outboundDenyNet'>,
+  ): NetworkInfoResponseDto {
     return {
-      outbound: { mode: networkMode(box.outboundEnabled), allow_net: box.outboundAllowNet ?? [] },
+      outbound: {
+        mode: networkMode(box.outboundEnabled),
+        allow_net: box.outboundAllowNet ?? [],
+        ...(box.outboundDenyNet != null && { deny_net: box.outboundDenyNet }),
+      },
       inbound: { mode: networkMode(box.inboundEnabled), allow_net: [] },
     }
   }

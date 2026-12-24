@@ -5,6 +5,203 @@ use predicates::prelude::*;
 
 mod common;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_serve_historical_port_rewritten_and_reopened() {
+    use boxlite::{
+        BoxOptions, BoxliteOptions, BoxliteRestOptions, BoxliteRuntime, NetworkSpec, RootfsSpec,
+    };
+    use boxlite_test_utils::{home::PerTestBoxHome, test_registries};
+    use serde_json::{Value, json};
+
+    let home = PerTestBoxHome::new();
+    let host = "api.example.com:8443";
+    let id = {
+        let local = BoxliteRuntime::new(BoxliteOptions {
+            home_dir: home.path.clone(),
+            image_registries: test_registries(),
+            ..Default::default()
+        })
+        .unwrap();
+        let bx = local
+            .create(
+                BoxOptions {
+                    rootfs: RootfsSpec::Image("alpine:latest".into()),
+                    network: NetworkSpec::Enabled {
+                        allow_net: vec![host.into()],
+                    },
+                    auto_delete: Some(0),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let id = bx.id().to_string();
+        local.shutdown(Some(10)).await.unwrap();
+        id
+    };
+    // Reproduce the on-disk shape of an old Box, without the rule syntax marker.
+    let db = rusqlite::Connection::open(home.path.join("db/boxlite.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE box_config SET json=json_remove(json, '$.options.deny_net')
+         WHERE id=?1 AND json_type(json, '$.options.deny_net')='array'",
+            [&id],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let mut serve = common::serve::ServeChild::start_with_home(home, &[], None, None);
+    let runtime = BoxliteRuntime::rest(BoxliteRestOptions::new(serve.url())).unwrap();
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/boxes/{id}", serve.url());
+    let check = async |server: &common::serve::ServeChild, extended: bool| {
+        let saved = runtime
+            .get_info(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .network
+            .unwrap()
+            .outbound;
+        assert_eq!(saved.allow_net, [host]);
+        assert_eq!(saved.deny_net, extended.then(Vec::new));
+        let details: Value = client
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let output = server.client(&["inspect", &id]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let inspect: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let expected = extended.then(|| json!([]));
+        assert_eq!(
+            details["network"]["outbound"].get("deny_net"),
+            expected.as_ref()
+        );
+        assert_eq!(
+            inspect[0]["Network"]["Outbound"].get("DenyNet"),
+            expected.as_ref()
+        );
+    };
+    check(&serve, false).await;
+    let bx = runtime.get(&id).await.unwrap().unwrap();
+    bx.start().await.unwrap();
+    let reply: Value = client
+        .put(format!("{url}/network/outbound"))
+        .json(&json!({"mode":"enabled","allow_net":[host]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(reply.get("deny_net").is_none());
+    check(&serve, true).await;
+    bx.stop().await.unwrap();
+    serve.restart();
+    check(&serve, true).await;
+    runtime.remove(&id, true).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_serve_roundtrip() {
+    use boxlite::{BoxliteRestOptions, BoxliteRuntime};
+    use boxlite_test_utils::outbound::GuestDestination;
+    use serde_json::{Value, json};
+    let serve = common::serve::ServeChild::start();
+    let client = reqwest::Client::new();
+    let boxes = format!("{}/v1/boxes", serve.url());
+    let blocked = GuestDestination::bind();
+    let neighbor = GuestDestination::bind();
+    let rules = json!([blocked.rule()]);
+    let response = client
+        .post(&boxes)
+        .json(&json!({
+            "image":"alpine:latest", "network":{"outbound":{"mode":"enabled", "deny_net":rules}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let created: Value = response.json().await.unwrap();
+    let id = created["box_id"].as_str().unwrap();
+    let url = format!("{boxes}/{id}");
+    let update = format!("{url}/network/outbound");
+    let runtime = BoxliteRuntime::rest(BoxliteRestOptions::new(serve.url())).unwrap();
+    let bx = runtime.get(id).await.unwrap().unwrap();
+    bx.start().await.unwrap();
+    let check = async |mode: &str, clear: bool| {
+        let details: Value = client
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let out = serve.client(&["inspect", id]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let display: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let net = &display[0]["Network"];
+        let expected = (!clear).then_some(&rules);
+        assert_eq!(details["network"]["outbound"]["mode"], mode);
+        assert_eq!(details["network"]["outbound"].get("deny_net"), expected);
+        assert_eq!(net["Outbound"]["Mode"], mode);
+        assert_eq!(net["Outbound"].get("DenyNet"), expected);
+        assert!(net["Inbound"].get("DenyNet").is_none());
+        assert!(details["network"]["inbound"].get("deny_net").is_none());
+        blocked.check(&bx, clear).await;
+        neighbor.check(&bx, mode == "enabled").await;
+    };
+    check("enabled", false).await;
+    let omitted = client
+        .put(&update)
+        .json(&json!({"mode":"enabled"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(omitted.status().is_client_error());
+    for (mode, denies) in [
+        ("disabled", rules.clone()),
+        ("enabled", rules.clone()),
+        ("enabled", json!([])),
+    ] {
+        let reply: Value = client
+            .put(&update)
+            .json(&json!({"mode":mode,"deny_net":denies}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["deny_net"], denies);
+        check(mode, denies == json!([])).await;
+    }
+    runtime.remove(id, true).await.unwrap();
+}
+
 /// No args and no --latest
 #[test]
 fn test_inspect_no_args() {

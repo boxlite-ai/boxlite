@@ -229,6 +229,9 @@ func (c *Client) checkpointImportArchive(source *checkpoint.DownloadedArchive, e
 		if err := validateCheckpointImportMemory(data, source.Artifact); err != nil {
 			return nil, err
 		}
+		if err := checkImportPolicy(data, source.Artifact.NormalizedKind() == checkpoint.KindFull, source.Expected); err != nil {
+			return nil, err
+		}
 		if source.Artifact.NormalizedKind() == checkpoint.KindDisk && source.Artifact.SourceNativeID == "" {
 			var err error
 			data, err = c.rebindAgentBundle(data)

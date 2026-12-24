@@ -38,6 +38,7 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
             let network = match &ctx.config.options.network {
                 NetworkSpec::Enabled { allow_net } => Some((
                     allow_net.clone(),
+                    ctx.config.options.deny_net.clone(),
                     ctx.config.options.secrets.clone(),
                     ctx.config.options.advanced.network_rate_limit,
                 )),
@@ -116,15 +117,20 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
         // live gvproxy. No wire spec is produced on reattach; PortPublishTask
         // uses this client to adopt or repair forwards before LiveState is
         // returned.
-        let network_backend = network.and_then(|(allow_net, secrets, rate_limit)| {
+        let network_backend = network.and_then(|(allow_net, deny_net, secrets, rate_limit)| {
             let config = NetworkBackendConfig {
                 outbound_disabled: outbound_policy.as_ref().is_some_and(|policy| {
                     policy.mode == crate::runtime::options::NetworkMode::Disabled
                 }),
                 socket_path: layout.net_backend_socket_path(),
-                allow_net: outbound_policy
-                    .as_ref()
-                    .map_or(allow_net, |policy| policy.allow_net.clone()),
+                allow_net: crate::net::StartupRules::saved(
+                    outbound_policy
+                        .as_ref()
+                        .map_or(allow_net, |policy| policy.allow_net.clone()),
+                    outbound_policy
+                        .as_ref()
+                        .map_or(deny_net, |p| p.deny_net.clone()),
+                ),
                 secrets,
                 ca_dir: layout.ca_dir(),
                 rate_limit,

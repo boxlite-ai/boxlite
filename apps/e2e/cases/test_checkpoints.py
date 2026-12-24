@@ -17,6 +17,7 @@ import pytest_asyncio
 from box_cleanup import remove_box
 from conftest import E2E_AUTO_DELETE_SECONDS, E2E_AUTO_STOP_SECONDS, drain
 from e2e_auth import request_json
+from test_network_egress import REACHABLE_HOST, REACHABLE_URL, _reaches
 
 import boxlite
 
@@ -111,6 +112,9 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
         "mkdir -p /workspace; "
         "printf '%s' \"$CHECKPOINT_E2E\" > /workspace/checkpoint-e2e.txt; sync",
     )
+    assert await _reaches(source, REACHABLE_URL)
+    await source.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=[REACHABLE_HOST]))
+    assert not await _reaches(source, REACHABLE_URL)
     checkpoint = await capture(
         rt, source, names["archive"], options=boxlite.CheckpointOptions(kind="disk")
     )
@@ -128,6 +132,7 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
     assert copy.id != source.id
     copy_info = await rt.get_info(copy.id)
     assert copy_info is not None
+    assert copy_info.network.outbound.deny_net == [REACHABLE_HOST]
     assert copy_info.auto_stop == E2E_AUTO_STOP_SECONDS
     assert copy_info.auto_delete == E2E_AUTO_DELETE_SECONDS
     read_captured = (
@@ -135,6 +140,10 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
         "cat /workspace/checkpoint-e2e.txt"
     )
     assert await shell(copy, read_captured) == f"{marker}\n{copy.id}\n{marker}"
+
+    assert not await _reaches(copy, REACHABLE_URL)
+    await copy.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=[]))
+    assert await _reaches(copy, REACHABLE_URL)
 
     await rt.checkpoints.remove(checkpoint.id)
     with pytest.raises(boxlite.NotFoundError):

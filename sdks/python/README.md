@@ -413,7 +413,11 @@ open. A host matched by a configured `Secret` is additionally reachable on port
 connection is dialed by name, and under a non-empty `allow_net` an answer in a
 private, loopback or CGNAT range is refused unless an IP or CIDR rule covers it.
 
-`mode="disabled"` removes the guest network interface entirely.
+Set `OutboundNetworkSpec(deny_net=["api.example.org:443"])` to deny a destination even when an allow rule or secret grants it.
+Pass `deny_net=[]` to clear denials explicitly.
+Read the saved list from `(await box.info()).network.outbound.deny_net`.
+
+Creating a Box with `mode="disabled"` omits the network interface. Disabling a running Box suspends the existing interface.
 
 **Example:**
 

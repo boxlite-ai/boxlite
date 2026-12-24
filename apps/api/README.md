@@ -1127,7 +1127,7 @@ result.
 REST creation persists the Box before starting its 30-second wait for `STARTED`.
 If a REST wait is still pending after 2 seconds, it checks PostgreSQL directly.
 At the notification deadline, the shared waiter stops listening for that request
-and uses the existing organization-scoped Box lookup. This lookup uses the
+and uses the existing organization-scoped Box lookup. Admitted lookups use the
 normal query cache and shared PostgreSQL pool. REST gives the lookup and response
 enrichment 2 seconds to finish before returning HTTP 408.
 
@@ -1156,6 +1156,61 @@ initialization. `SKIP_CONNECTIONS=true` skips starting the subscriber at boot.
 The shared subscriber probes Redis every 5 seconds. A probe with no
 reply within 1 second closes that connection. The client then reconnects and
 subscribes again so new Box notifications reach active waiters.
+
+### Speculative creation and startup failure
+
+The create waiter and its failure diagnostic read the exact Box ID and
+organization from PostgreSQL while admission is pending. Public reads still
+require admission. A cancellation can race a startup failure, so the API
+allows up to two seconds to retrieve the saved error before falling back.
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant A as API
+    participant D as Database
+    participant R as Runner
+    A->>D: Create pending Box for organization
+    par Admission
+        A->>D: Finalize or reject admission
+    and Startup
+        A->>R: Start Box
+        A->>D: Wait by exact tenant and ID
+    end
+    alt Startup fails first
+        A->>A: Cancel pending admission
+        A-->>C: Report startup failure
+    else Admission conflict or cancellation
+        A->>D: Read recorded error within two seconds
+        A-->>C: Use recorded failure or original fallback
+    else Genuine commercial rejection
+        A-->>C: Preserve rejection
+    else Both succeed
+        A-->>C: Hand off admitted Box
+    end
+```
+
+A detail lookup by name reads fresh data so remote callers can verify an
+explicit denial list on reuse. A matching ID lookup can use the query cache.
+These checks describe the saved rules at the time of the read.
+
+### Extended startup attempts
+
+Deploy the API first and drain older extended jobs before updating Runners.
+Older APIs can acknowledge one attempt more than once and leave acknowledged
+jobs outside the expiry sweep. Resume extended traffic after both sides support
+the same protocol.
+
+The Runner consumes the dispatch marker once, while the attempt is fresh.
+A lost acknowledgement can prevent execution. The ten-minute expiry sweep
+rechecks ownership and age under lock and commits the Box and job changes
+together.
+
+After reassignment it fails only the expired job and leaves the
+successor's Box and reservation intact.
+
+See [Runner recovery and shutdown](../runner/README.md#extended-outbound-startup-and-shutdown)
+for retry guidance.
 
 ## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
 
@@ -2908,12 +2963,14 @@ job ID and starts background processing before returning 202. Other eligible
 work, including checkpoint recovery, uses `PENDING` insertion, Redis notification
 and long polling.
 
-The direct POST is not retried by the API. A rejection the runner itself answered — a
-status other than 202, 404, 502, 503, and 504 — marks the job FAILED under the same
-transactional transition guard as completion handling, which frees the box's incomplete-job
-slot at once so the create can be retried; the Box error state is written exactly once, by
-the sync loop's catch, and the error that reaches the tenant-visible box error reason
-carries neither internal identifiers nor the raw AxiosError. If persisting the FAILED row
+The API sends the direct POST once. A Runner response outside 202, 404, 502, 503 and 504
+marks the job FAILED under the same transaction guard as completion.
+This frees the Box's incomplete-job slot for a retry.
+
+The sync loop writes the Box error state once. The tenant sees neither internal
+identifiers nor the raw AxiosError.
+
+If persisting the FAILED row
 itself fails, the job stays
 `IN_PROGRESS` and the create call resolves, leaving convergence to the callback or the
 stale-job sweep. A failure that provably left no intake behind — a connection that was
@@ -2940,12 +2997,16 @@ must acknowledge execution before the API clears it.
 The recovery listing excludes extended work for callers without
 `extended-outbound`. Unacknowledged startups expire through the sweep.
 
+A restarted Runner fails an acknowledged attempt if it cannot confirm the
+outcome. See [Extended startup attempts](#extended-startup-attempts).
+
 The replay listing only
 excludes flagged rows once every API instance runs this version. During a rolling
 deploy, an older API instance still lists direct-dispatched rows to a Runner that
 restarts, so a row whose dispatch has not resolved can re-enter the restarted
 runner's replay. Deploy all API instances first, then roll the Runner restarts, so
 every replay runs against the filtered view.
+
 Turning the switch off affects only new jobs. The job completes through the same
 callback as polled work, so completion handling and recovery are unchanged.
 

@@ -38,6 +38,21 @@ fn full_checkpoint_manifest_round_trips_and_omits_disk_fields() {
         FullCheckpointManifest::FORMAT_VERSION
     );
     assert_eq!(decoded.memory_checkpoint, manifest.memory_checkpoint);
+    let mut extended = decoded;
+    extended.box_options.deny_net = Some(vec!["192.0.2.1:80".into()]);
+    assert!(extended.to_json_bytes().is_err());
+    let mut invalid = value;
+    for rules in [
+        serde_json::json!(["192.0.2.1:80"]),
+        serde_json::json!([]),
+        serde_json::Value::Null,
+    ] {
+        invalid["box_options"]["deny_net"] = rules;
+        assert!(
+            FullCheckpointManifest::from_json_slice(&serde_json::to_vec(&invalid).unwrap())
+                .is_err()
+        );
+    }
 }
 
 #[test]

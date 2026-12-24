@@ -286,6 +286,7 @@ impl CreateBoxRequest {
             network: Some(CreateBoxNetworkSpec::from_options(
                 &options.network,
                 &options.inbound_network,
+                options.deny_net.clone(),
             )),
             entrypoint: options.entrypoint.clone(),
             cmd: options.cmd.clone(),
@@ -387,11 +388,11 @@ impl From<&crate::runtime::options::VolumeSpec> for CreateBoxVolumeSpec {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub(crate) enum CreateBoxNetworkSpec {
-    /// Pre-split shape — sent when inbound is disabled (the default) so
+    /// Pre-split shape — sent for ordinary rules with disabled inbound so
     /// servers that predate the inbound/outbound split (#1199) keep working.
     /// Servers read the missing inbound as disabled.
     Legacy(CreateBoxLegacyNetworkSpec),
-    /// Inbound/outbound shape — sent when inbound is enabled.
+    /// Inbound/outbound shape for enabled inbound or extended rules.
     Nested(CreateBoxNestedNetworkSpec),
 }
 
@@ -410,6 +411,8 @@ pub(crate) struct CreateBoxNestedNetworkSpec {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct CreateBoxOutboundNetworkSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_net: Option<Vec<String>>,
     pub mode: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_net: Vec<String>,
@@ -433,30 +436,32 @@ impl CreateBoxNetworkSpec {
     fn from_options(
         outbound: &crate::runtime::options::NetworkSpec,
         inbound: &crate::runtime::options::NetworkSpec,
+        deny_net: Option<Vec<String>>,
     ) -> Self {
         let config = crate::runtime::options::NetworkConfig::from_specs(outbound, inbound);
-        // Servers read an omitted inbound as disabled, so the flat shape
-        // carries a disabled inbound; enabling it requires the nested shape
-        // and a server that understands it (#1199+).
+        // The flat shape has no place for denials or inbound options.
         match inbound {
-            crate::runtime::options::NetworkSpec::Disabled => {
+            crate::runtime::options::NetworkSpec::Disabled
+                if deny_net.is_none()
+                    && !config.outbound.needs_extended_storage()
+                    && config.outbound.allow_net.len() <= 10 =>
+            {
                 Self::Legacy(CreateBoxLegacyNetworkSpec {
                     mode: mode_str(config.outbound.mode),
                     allow_net: config.outbound.allow_net,
                 })
             }
-            crate::runtime::options::NetworkSpec::Enabled { .. } => {
-                Self::Nested(CreateBoxNestedNetworkSpec {
-                    outbound: CreateBoxOutboundNetworkSpec {
-                        mode: mode_str(config.outbound.mode),
-                        allow_net: config.outbound.allow_net,
-                    },
-                    inbound: CreateBoxInboundNetworkSpec {
-                        mode: mode_str(config.inbound.mode),
-                        allow_net: config.inbound.allow_net,
-                    },
-                })
-            }
+            _ => Self::Nested(CreateBoxNestedNetworkSpec {
+                outbound: CreateBoxOutboundNetworkSpec {
+                    deny_net,
+                    mode: mode_str(config.outbound.mode),
+                    allow_net: config.outbound.allow_net,
+                },
+                inbound: CreateBoxInboundNetworkSpec {
+                    mode: mode_str(config.inbound.mode),
+                    allow_net: config.inbound.allow_net,
+                },
+            }),
         }
     }
 }
@@ -526,7 +531,7 @@ pub(crate) struct BoxResponse {
     /// The policy in both directions. A server that predates the field
     /// omits it, which reads as "unknown", not as any particular policy.
     #[serde(default)]
-    pub network: Option<crate::NetworkInfo>,
+    pub network: Option<crate::runtime::types::NetworkInfoWire>,
 }
 
 impl BoxResponse {
@@ -576,7 +581,7 @@ impl BoxResponse {
             // Local host bindings never travel over REST, so a published
             // policy arrives with `published_ports: None`; a server that
             // predates the field leaves the whole thing unknown.
-            network: self.network.clone(),
+            network: self.network.clone().map(Into::into),
             labels: self.labels.clone(),
             auto_stop: self.auto_stop,
             auto_delete: self.auto_delete,

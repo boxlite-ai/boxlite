@@ -36,15 +36,12 @@ describe('network allow list validation', () => {
 
   it.each(['[2001:db8::/64]:53', '192.0.2.0/24:443', '::ffff:192.0.2.8/96', 'example.org:65535'])(
     'accepts %s',
-    (entry) => {
-      expect(() => validateNetworkAllowList([entry])).not.toThrow()
-      expect(isValidNetworkAllowEntry(entry)).toBe(false)
-    },
+    (entry) => expect(isValidNetworkAllowEntry(entry)).toBe(true),
   )
 
   it.each(['*.1.2.3.4', '1234.0.1.2', '::ffff:192.0.2.8/95', 'fe80::1%en0', '[::1]:0', 'host:65536'])(
     'rejects %s',
-    (entry) => expect(() => validateNetworkAllowList([entry])).toThrow('Invalid network allow list'),
+    (entry) => expect(isValidNetworkAllowEntry(entry)).toBe(false),
   )
 
   it('rejects invalid allow_net entries', () => {

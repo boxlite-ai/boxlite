@@ -308,12 +308,14 @@ function boxDetail(id, tab) {
 function overview(id, box, panel) {
   const stats = h('dl.stats');
   const kv = (k, v) => [h('dt', { text: k }), h('dd', {}, v)];
-  const out = box.network?.outbound;
+  const out = savedOutbound(box);
   panel.replaceChildren(stats, h('dl.kv', {},
     kv('ID', h('span.mono', { text: box.box_id })),
     kv('Image', h('span.mono', { text: box.image })),
     kv('Size', h('span.mono', { text: `${box.cpus} vCPU · ${bytes(box.memory_mib * 1048576)}` })),
-    kv('Outbound', out ? (out.mode === 'disabled' ? 'Disabled' : out.allow_net.length ? h('span.mono', { text: out.allow_net.join(', ') }) : 'Enabled') : '–'),
+    kv('Outbound', out ? (out.mode === 'disabled' ? 'Disabled' : 'Enabled') : 'Unavailable'),
+    ...(out?.allow_net.length ? kv('Allowed', out.allow_net.join(', ')) : []),
+    ...(out?.deny_net?.length ? kv('Denied', out.deny_net.join(', ')) : []),
     kv('Inbound', box.network?.inbound?.mode === 'enabled' ? 'Enabled' : 'Off'),
     kv('Labels', Object.keys(box.labels || {}).length ? Object.entries(box.labels).map(([k, v]) => h('span.chip', { text: `${k}=${v}` })) : '–'),
     kv('Created', h('span.mono', { text: new Date(box.created_at).toLocaleString() })),
@@ -331,8 +333,8 @@ function overview(id, box, panel) {
       const pct = m.memory_bytes ? Math.min(100, (m.memory_bytes / limit) * 100) : 0;
       stats.replaceChildren(
         h('div', {}, h('dt', { text: 'CPU' }), h('dd', { text: m.cpu_percent === null ? '–' : `${Math.round(m.cpu_percent)}%` })),
-        h('div', {}, h('dt', { text: 'Memory' }), h('dd', {}, bytes(m.memory_bytes), h('small', { text: ` / ${bytes(limit)}` })),
-          h('div.bar', {}, h('span', { style: `width:${pct}%` }))),
+        h('div', {}, h('dt', { text: 'Memory' }), h('dd', {}, bytes(m.memory_bytes), h('small', { text: ` / ${bytes(limit)}` }),
+          h('div.bar', {}, h('span', { style: `width:${pct}%` })))),
         h('div', {}, h('dt', { text: 'Net in / out' }), h('dd', {}, bytes(m.network_bytes_received), h('small', { text: ` / ${bytes(m.network_bytes_sent)}` }))),
         h('div', {}, h('dt', { text: 'Commands' }), h('dd', { text: String(m.commands_executed_total) })),
       );
@@ -541,59 +543,151 @@ function snapshots(id, box, panel) {
   return null;
 }
 
-function network(id, box, panel) {
-  const out = box.network?.outbound || { mode: 'enabled', allow_net: [] };
-  const inbound = box.network?.inbound || { mode: 'disabled' };
-  const outMode = h('select.input', { id: 'out-mode' },
-    h('option', { value: 'enabled', selected: out.mode === 'enabled' && !out.allow_net.length, text: 'Enabled' }),
-    h('option', { value: 'allow', selected: out.mode === 'enabled' && out.allow_net.length > 0, text: 'Allow list' }),
-    h('option', { value: 'disabled', selected: out.mode === 'disabled', text: 'Disabled' }));
-  const allow = h('input.input.mono', { id: 'out-allow', 'aria-label': 'Allowed hosts', value: out.allow_net.join(', '), placeholder: 'pypi.org, github.com' });
-  const inMode = h('select.input', { id: 'in-mode' },
-    h('option', { value: 'disabled', selected: inbound.mode !== 'enabled', text: 'Off' }),
-    h('option', { value: 'enabled', selected: inbound.mode === 'enabled', text: 'Enabled' }));
-  const syncAllow = () => { allow.hidden = outMode.value !== 'allow'; };
-  outMode.addEventListener('change', syncAllow);
-  syncAllow();
-  panel.replaceChildren(
-    h('div.grid2', { style: 'max-width:760px' },
-      h('div.field', {}, h('label', { for: 'out-mode', text: 'Outbound' }), outMode, allow),
-      h('div.field', {}, h('label', { for: 'in-mode', text: 'Inbound' }), inMode)),
-    h('div', {}, h('button.btn.primary', {
-      type: 'button',
-      // Send only the directions that changed: a runtime may not support
-      // updating one of them (the local backend refuses inbound updates).
-      onclick: () => {
-        const hosts = allow.value.split(',').map((s) => s.trim()).filter(Boolean);
-        const outbound = outMode.value === 'disabled' ? { mode: 'disabled', allow_net: [] }
-          : { mode: 'enabled', allow_net: outMode.value === 'allow' ? hosts : [] };
-        const updates = [];
-        if (JSON.stringify(outbound) !== JSON.stringify({ mode: out.mode, allow_net: out.allow_net })) {
-          updates.push(api('PUT', boxPath(id, '/network/outbound'), outbound).then(() => {
-            out.mode = outbound.mode;
-            out.allow_net = outbound.allow_net;
-          }));
-        }
-        if (inMode.value !== (inbound.mode === 'enabled' ? 'enabled' : 'disabled')) {
-          updates.push(api('PUT', boxPath(id, '/network/inbound'), { mode: inMode.value, allow_net: [] })
-            .then(() => { inbound.mode = inMode.value; }));
-        }
-        if (!updates.length) { toast('No changes'); return; }
-        act(Promise.all(updates), 'Network updated');
-      },
-    }, 'Apply')));
-  return null;
+function rulesOf(input, required = false) {
+  const rules = input.value.split(',').map(rule => rule.trim());
+  if (!required && rules.length === 1 && !rules[0]) return [];
+  if (rules.some(rule => !rule)) throw new Error('Enter a rule between each comma.');
+  return rules;
+}
+
+function savedOutbound(box) {
+  const out = box.network?.outbound;
+  const list = rules => Array.isArray(rules) && rules.every(rule => typeof rule === 'string' && rule.trim() && !rule.includes(','));
+  if (!out || !['enabled', 'disabled'].includes(out.mode) || !list(out.allow_net)) return null;
+  if (out.mode === 'disabled' && out.allow_net.length) return null;
+  if ('deny_net' in out && !list(out.deny_net)) return null;
+  return out;
+}
+
+function outboundEditor(out) {
+  const field = h('div.field', {});
+  if (!out) {
+    field.textContent = 'Outbound settings unavailable';
+    return { field, policy: () => null };
+  }
+
+  // Old startup rules ignored the port. Resubmitting the same text can grant a new port.
+  const historical = !('deny_net' in out) && out.allow_net.some(rule => rule.includes(':'));
+  let replacing = false;
+  const mode = h('select.input', { id: 'out-mode' },
+    historical && h('option', { value: '', text: 'Choose a replacement', disabled: true }),
+    h('option', { value: 'enabled', text: 'Enabled without an allow list' }),
+    h('option', { value: 'allow', text: 'Allow list' }),
+    h('option', { value: 'disabled', text: 'Disabled' }));
+  mode.value = historical ? '' : out.mode === 'disabled' ? 'disabled' : out.allow_net.length ? 'allow' : 'enabled';
+  const allow = h('input.input.mono', { id: 'out-allow', value: historical ? '' : out.allow_net.join(', ') });
+  const allowField = h('div.field', {}, h('label', { for: 'out-allow', text: 'Allowed destinations' }), allow);
+  const deny = h('input.input.mono', { id: 'out-deny', value: (out.deny_net || []).join(', ') });
+  const clear = h('input', { id: 'clear-deny', type: 'checkbox' });
+  const controls = h('div.field', {},
+    h('label', { for: 'out-mode', text: 'Outbound' }), mode, allowField,
+    h('label', { for: 'out-deny', text: 'Denied destinations' }), deny,
+    h('small', { text: 'Separate rules with commas. Denied names also block UDP and unnamed TCP on matching ports.' }),
+    h('label.clear-rules', {}, clear, ' Clear all denials on apply'));
+  function resetClear() {
+    clear.checked = false;
+    deny.disabled = false;
+  }
+  function sync() {
+    allowField.hidden = mode.value !== 'allow';
+    resetClear();
+  }
+  mode.onchange = sync;
+  allow.oninput = sync;
+  deny.oninput = sync;
+  clear.onchange = () => { deny.disabled = clear.checked; };
+  sync();
+  if (historical) {
+    controls.hidden = true;
+    const replace = h('button.btn', { id: 'replace-out', type: 'button', onclick: () => {
+      replacing = true;
+      controls.hidden = false;
+      replace.hidden = true;
+      mode.focus();
+    } }, 'Replace outbound rules');
+    field.append(h('span.mono', { text: 'Historical allows: ' + out.allow_net.join(', ') }),
+      h('small', { text: 'Historical rules ignored port suffixes. Re-entering a rule applies the specified port.' }), replace);
+  }
+  field.append(controls);
+
+  function policy() {
+    if (historical && !replacing) return null;
+    if (!mode.value) throw new Error('Choose an outbound mode before replacing historical rules.');
+    const next = {
+      mode: mode.value === 'disabled' ? 'disabled' : 'enabled',
+      allow_net: mode.value === 'allow' ? rulesOf(allow, true) : [],
+    };
+    const denied = clear.checked ? [] : rulesOf(deny);
+    if (out.deny_net?.length && !denied.length && !clear.checked) {
+      throw new Error('Select “Clear all denials” to remove the last denial.');
+    }
+    const same = (draft, saved) => draft.length === saved.length &&
+      draft.every((rule, index) => rule === saved[index].trim());
+    if (!replacing && !clear.checked && next.mode === out.mode &&
+        same(next.allow_net, out.allow_net) && same(denied, out.deny_net || [])) return null;
+    // An empty array in Box details can be a storage marker for port rules.
+    if (denied.length || clear.checked) next.deny_net = denied;
+    return next;
+  }
+  return { field, policy, resetClear };
+}
+
+function network(id, box, panel, _refresh, feedback = '') {
+  const editor = outboundEditor(savedOutbound(box));
+  const inbound = box.network?.inbound?.mode || 'disabled';
+  const inMode = h('select.input', { id: 'in-mode', onchange: editor.resetClear },
+    h('option', { value: 'disabled', selected: inbound !== 'enabled', text: 'Off' }),
+    h('option', { value: 'enabled', selected: inbound === 'enabled', text: 'Enabled' }));
+  const form = h('fieldset.grid2.policy', {},
+    editor.field, h('div.field', {}, h('label', { for: 'in-mode', text: 'Inbound' }), inMode));
+  const message = h('div', { role: 'status', text: feedback });
+  const apply = h('button.btn.primary', { type: 'button', onclick: save }, 'Apply');
+  const cancel = h('button.btn', { id: 'cancel-network', type: 'button', onclick: () => network(id, box, panel) }, 'Cancel');
+  panel.replaceChildren(form, message, h('div.actions', {}, apply, cancel));
+
+  async function save() {
+    let outbound;
+    try {
+      outbound = editor.policy();
+    } catch (err) {
+      message.textContent = err.message;
+      return;
+    } finally {
+      editor.resetClear?.();
+    }
+    const updates = [];
+    if (outbound) updates.push(['Outbound', outbound]);
+    if (inMode.value !== inbound) updates.push(['Inbound', { mode: inMode.value, allow_net: [] }]);
+    if (!updates.length) { message.textContent = 'No changes'; return; }
+    form.disabled = apply.disabled = cancel.disabled = true;
+    const results = await Promise.allSettled(updates.map(([direction, policy]) =>
+      api('PUT', boxPath(id, '/network/' + direction.toLowerCase()), policy)));
+    const report = results.map((result, i) => updates[i][0] + ': ' +
+      (result.status === 'fulfilled' ? 'saved' : result.reason.message)).join(' · ');
+    if (results.every(result => result.status === 'rejected')) {
+      message.textContent = report;
+      form.disabled = apply.disabled = cancel.disabled = false;
+      return;
+    }
+    try {
+      const saved = await api('GET', boxPath(id));
+      network(id, saved, panel, _refresh, report);
+    } catch (err) {
+      message.textContent = report + ' · Reload to verify settings. ' + err.message;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- New box
 
 function newBox() {
-  const form = { image: 'alpine:latest', name: '', cmd: '', cpus: '1', mem: '1024', net: 'enabled', allow: '', env: [['', '']], wake: true, rm: false };
+  const form = { image: 'alpine:latest', name: '', cmd: '', cpus: '1', mem: '1024', net: 'enabled', env: [['', '']], wake: true, rm: false };
   const chips = h('div.chips');
   const cli = h('pre.term', { 'aria-label': 'Equivalent CLI command' });
   const envRows = h('div', { style: 'display:flex;flex-direction:column;gap:6px' });
   const netSeg = h('div.segmented', { role: 'radiogroup', 'aria-labelledby': 'net-label' });
-  const allow = h('input.input.mono', { id: 'allow', 'aria-label': 'Allowed hosts', placeholder: 'pypi.org, github.com', oninput: (e) => { form.allow = e.target.value; preview(); } });
+  const allow = h('input.input.mono', { id: 'allow', 'aria-label': 'Allowed destinations', placeholder: 'pypi.org, github.com', oninput: preview });
+  const deny = h('input.input.mono', { id: 'deny', placeholder: 'example.org:443, [2001:db8::1]:53', oninput: preview });
   const image = h('input.input.mono', { id: 'image', value: form.image, required: true, oninput: (e) => { form.image = e.target.value.trim(); renderChips(); preview(); } });
   const submit = h('button.btn.primary', { type: 'submit' }, 'Create');
   const field = (label, control, id) => h('div.field', {}, h('label', { for: id, text: label }), control);
@@ -601,7 +695,13 @@ function newBox() {
     options.map(([v, t]) => h('option', { value: v, selected: form[key] === v, text: t })));
 
   const words = (s) => s.trim() ? s.trim().split(/\s+/) : [];
-  const hosts = () => form.allow.split(',').map((s) => s.trim()).filter(Boolean);
+  function policy() {
+    const outbound = form.net === 'disabled' ? { mode: 'disabled' }
+      : { mode: 'enabled', allow_net: form.net === 'allow' ? rulesOf(allow, true) : [] };
+    const denied = rulesOf(deny);
+    if (denied.length) outbound.deny_net = denied;
+    return outbound;
+  }
   const env = () => form.env.filter(([k]) => k.trim());
 
   function preview() {
@@ -609,12 +709,18 @@ function newBox() {
     if (form.name) parts.push(`--name ${form.name}`);
     parts.push(`--cpus ${form.cpus} --memory ${form.mem}`);
     if (form.net === 'disabled') parts.push('--network disabled');
-    if (form.net === 'allow') hosts().forEach((x) => parts.push(`--allow-net ${x}`));
+    let error;
+    try {
+      const out = policy();
+      const quote = rule => "'" + rule.replaceAll("'", "'\\''") + "'";
+      out.allow_net?.forEach(rule => parts.push('--allow-net ' + quote(rule)));
+      out.deny_net?.forEach(rule => parts.push('--deny-net ' + quote(rule)));
+    } catch (err) { error = err.message; }
     env().forEach(([k, v]) => parts.push(`-e ${k}=${v}`));
     if (form.rm) parts.push('--rm');
     if (!form.wake) parts.push('--no-auto-resume');
     parts.push([form.image, ...words(form.cmd)].join(' '));
-    cli.textContent = parts.join(' \\\n  ');
+    cli.textContent = error || parts.join(' \\\n  ');
     netSeg.replaceChildren(...[['enabled', 'Enabled'], ['allow', 'Allow list'], ['disabled', 'Disabled']].map(([v, t]) =>
       h('button', { type: 'button', role: 'radio', 'aria-checked': String(form.net === v), onclick: () => { form.net = v; preview(); } }, t)));
     allow.hidden = form.net !== 'allow';
@@ -639,6 +745,8 @@ function newBox() {
 
   async function create(e) {
     e.preventDefault();
+    let outbound;
+    try { outbound = policy(); } catch (err) { toast(err.message); return; }
     submit.disabled = true;
     submit.textContent = 'Creating…';
     const body = {
@@ -646,7 +754,7 @@ function newBox() {
       cpus: Number(form.cpus),
       memory_mib: Number(form.mem),
       auto_resume: form.wake,
-      network: { outbound: form.net === 'disabled' ? { mode: 'disabled' } : { mode: 'enabled', allow_net: form.net === 'allow' ? hosts() : [] } },
+      network: { outbound },
     };
     if (form.name) body.name = form.name;
     if (words(form.cmd).length) body.cmd = words(form.cmd);
@@ -675,6 +783,7 @@ function newBox() {
           field('vCPU', select('cpus', 'cpus', [['1', '1'], ['2', '2'], ['4', '4'], ['8', '8']]), 'cpus'),
           field('Memory', select('mem', 'mem', [['512', '512 MiB'], ['1024', '1 GiB'], ['2048', '2 GiB'], ['4096', '4 GiB'], ['8192', '8 GiB']]), 'mem')),
         h('div.field', {}, h('span.label', { id: 'net-label', text: 'Outbound' }), netSeg, allow),
+        field('Denied destinations (comma-separated)', deny, 'deny'),
         h('div.field', {}, h('span.label', { text: 'Environment' }), envRows),
         h('div.checks', {},
           h('label', {}, h('input', { type: 'checkbox', checked: form.wake, onchange: (e) => { form.wake = e.target.checked; preview(); } }), 'Wake on exec'),

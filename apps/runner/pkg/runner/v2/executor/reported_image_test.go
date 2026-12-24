@@ -176,7 +176,7 @@ func TestBackendWithoutDigestCapabilityOmitsField(t *testing.T) {
 	})}
 	executor := &Executor{reportCtx: t.Context(), log: slog.New(slog.NewTextHandler(io.Discard, nil)), client: apiclient.NewAPIClient(config), backend: backend}
 
-	if err := executor.updateJobStatus(t.Context(), job, apiclient.JOBSTATUS_COMPLETED, nil, nil); err != nil {
+	if err := executor.updateJobStatus(t.Context(), job, &jobResult{status: apiclient.JOBSTATUS_COMPLETED}); err != nil {
 		t.Fatalf("report failed: %v", err)
 	}
 	attempts := reports.snapshot()

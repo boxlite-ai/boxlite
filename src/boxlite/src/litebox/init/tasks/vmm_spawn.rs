@@ -677,7 +677,10 @@ pub(in crate::litebox) fn build_network_backend(
         outbound_disabled: outbound_policy
             .is_some_and(|policy| policy.mode == crate::runtime::options::NetworkMode::Disabled),
         socket_path: layout.net_backend_socket_path(),
-        allow_net: outbound_policy.map_or(allow_net, |policy| policy.allow_net.clone()),
+        allow_net: crate::net::StartupRules::saved(
+            outbound_policy.map_or(allow_net, |policy| policy.allow_net.clone()),
+            outbound_policy.map_or_else(|| options.deny_net.clone(), |p| p.deny_net.clone()),
+        ),
         secrets: options.secrets.clone(),
         ca_dir: layout.ca_dir(),
         rate_limit: options.advanced.network_rate_limit,

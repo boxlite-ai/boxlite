@@ -92,6 +92,11 @@ struct FullCheckpointRaw {
 
 impl Serialize for FullCheckpointManifest {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.box_options.deny_net.is_some() {
+            return Err(serde::ser::Error::custom(
+                "full checkpoints cannot represent extended outbound rules",
+            ));
+        }
         if self.format_version == 0 || self.format_version > MAX_SUPPORTED_FULL_VERSION {
             return Err(serde::ser::Error::custom(format!(
                 "Unsupported full checkpoint version {} (supported: 1..={MAX_SUPPORTED_FULL_VERSION})",
@@ -115,6 +120,11 @@ impl Serialize for FullCheckpointManifest {
 impl<'de> Deserialize<'de> for FullCheckpointManifest {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let r = FullCheckpointRaw::deserialize(d)?;
+        if r.box_options.deny_net.is_some() {
+            return Err(serde::de::Error::custom(
+                "full checkpoints cannot represent extended outbound rules",
+            ));
+        }
         if r.format != "full"
             || !(1..=MAX_SUPPORTED_FULL_VERSION).contains(&r.format_version)
             || r.version.is_some()

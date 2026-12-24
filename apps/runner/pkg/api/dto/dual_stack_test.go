@@ -3,6 +3,7 @@ package dto
 import (
 	"encoding/base64"
 	"os"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -15,9 +16,18 @@ func TestDualStackPlacement(t *testing.T) {
 	}
 	t.Setenv("GCP_PROJECT_ID", "")
 	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "1")
-	if !DualStackReady() {
-		t.Fatal("local dual stack unavailable")
+	compiled := []string{ExtendedOutboundCapability}
+	if !slices.Contains(LiveCapabilities(compiled), DualStackCapability) || len(compiled) != 1 {
+		t.Fatal("local live advertisement")
 	}
+	for rule, want := range map[string]bool{"example.org:443": false, "[::ffff:192.0.2.1]:80": false, "::ffff:c000:200/120": false, "[2606:4700::/32]:443": true, "2606:4700::1": true} {
+		for _, p := range []OutboundNetworkPolicy{{AllowNet: []string{rule}}, {DenyNet: []string{rule}}} {
+			if p.RequiresNativeIPv6() != want {
+				t.Errorf("unexpected classification of %s", rule)
+			}
+		}
+	}
+	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "1")
 	t.Setenv("GCP_PROJECT_ID", "project")
 	if ValidateNetworkScope() == nil || DualStackReady() {
 		t.Fatal("missing managed scope fell back to local")
@@ -26,7 +36,7 @@ func TestDualStackPlacement(t *testing.T) {
 	if err := ValidateNetworkScope(); err != nil {
 		t.Fatal(err)
 	}
-	if DualStackReady() {
+	if slices.Contains(LiveCapabilities(append(CompiledCapabilities(), DualStackCapability)), DualStackCapability) {
 		t.Fatal("stale capability")
 	}
 	t.Setenv(networkEnv, "bad")
