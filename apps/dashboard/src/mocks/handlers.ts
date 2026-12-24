@@ -228,25 +228,30 @@ export const handlers = [
   ),
   // Latest-main Members also loads outgoing invitations; keep desktop preview offline.
   http.get(`${API_URL}/organizations/:organizationId/invitations`, () => HttpResponse.json([])),
-  http.get('*/api/analytics/organization/:organizationId/box/:boxId/telemetry/metrics', ({ request }) => {
-    const end = Date.parse(new URL(request.url).searchParams.get('to') ?? '')
-    if (!Number.isFinite(end)) return HttpResponse.json([], { status: 400 })
-    const samples = (metricName: string, values: number[]) =>
-      values.map((value, i) => ({
-        metricName,
-        value,
-        timestamp: new Date(end - ((values.length - 1 - i) * 3600000) / (values.length - 1)).toISOString(),
-      }))
-    return HttpResponse.json([
-      ...samples(
-        'boxlite.box.cpu.utilization',
-        [22, 30, 27, 31, 63, 35, 33, 29, 38, 74, 51, 53, 36, 26, 27, 46, 37, 87, 54, 58, 33, 32, 34],
-      ),
-      ...samples(
-        'boxlite.box.memory.utilization',
-        [28, 31, 33, 44, 45, 42, 47, 48, 50, 51, 56, 54, 58, 59, 60, 63, 57, 56],
-      ),
-    ])
+  http.get(`${API_URL}/box/:boxId/metrics/history`, ({ request }) => {
+    const params = new URL(request.url).searchParams
+    const start = Number(params.get('from'))
+    const end = Number(params.get('to'))
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return HttpResponse.json([], { status: 400 })
+    const cpu = [22, 30, 27, 31, 63, 35, 33, 29, 38, 74, 51, 53, 36, 26, 27, 46, 37, 87, 54, 58, 33, 32, 34]
+    const mem = [28, 31, 33, 44, 45, 42, 47, 48, 50, 51, 56, 54, 58, 59, 60, 63, 57, 56, 55, 58, 54, 53, 56]
+    const gib = 1024 ** 3
+    const memTotal = 4 * gib
+    const diskTotal = 20 * gib
+    return HttpResponse.json(
+      cpu.map((v, i) => ({
+        timestamp_ms: Math.round(start + (i * (end - start)) / (cpu.length - 1)),
+        cpu_percent: v,
+        peak_cpu_percent: Math.min(100, v + 12),
+        memory_bytes: Math.round((mem[i] / 100) * memTotal),
+        peak_memory_bytes: Math.min(memTotal, Math.round(((mem[i] + 4) / 100) * memTotal)),
+        memory_total_bytes: memTotal,
+        disk_used_bytes: Math.round((4.2 + i * 0.04) * gib),
+        disk_total_bytes: diskTotal,
+        rx_bytes_per_second: 120_000 + (i % 5) * 45_000,
+        tx_bytes_per_second: 65_000 + (i % 4) * 30_000,
+      })),
+    )
   }),
   http.get(`${API_URL}/box/paginated`, ({ request }) => {
     const searchParams = new URL(request.url).searchParams
