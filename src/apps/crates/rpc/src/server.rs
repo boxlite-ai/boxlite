@@ -37,6 +37,34 @@ impl Server {
         F: Fn(Call) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = io::Result<Reply>> + Send + 'static,
     {
+        Self::listen(addr, config, session, transport::server).await
+    }
+
+    pub async fn dispatch<D, F, Fut>(
+        addr: SocketAddr,
+        config: Config,
+        session: impl Fn() -> F + Send + 'static,
+    ) -> io::Result<Self>
+    where
+        D: cp_contracts::dispatch::Dispatch,
+        F: Fn(D) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<D::Reply>> + Send + 'static,
+    {
+        Self::listen(addr, config, session, transport::dispatch_server::<D>).await
+    }
+
+    async fn listen<D, R, F, Fut>(
+        addr: SocketAddr,
+        config: Config,
+        session: impl Fn() -> F + Send + 'static,
+        codec: fn(usize) -> transport::Codec<tarpc::ClientMessage<D>, tarpc::Response<R>>,
+    ) -> io::Result<Self>
+    where
+        D: tarpc::RequestName + Send + Unpin + 'static,
+        R: Send + Unpin + 'static,
+        F: Fn(D) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<R>> + Send + 'static,
+    {
         config.validate()?;
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
@@ -51,7 +79,7 @@ impl Server {
                     accepted = listener.accept(), if sessions.len() < config.connections => {
                         let (stream, _) = accepted?;
                         stream.set_nodelay(true)?;
-                        let framed = Framed::new(stream, transport::server(config.frame_bytes));
+                        let framed = Framed::new(stream, codec(config.frame_bytes));
                         let handler = session();
                         let channel = BaseChannel::with_defaults(framed).max_concurrent_requests(config.in_flight);
                         let service = server::serve(move |_, request| {

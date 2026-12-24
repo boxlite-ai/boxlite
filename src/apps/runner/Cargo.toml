@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+# The external boxlite-shim owns the native VMM and its device backends.
+boxlite = { path = "../../boxlite", default-features = false }
+futures.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 cp-contracts.workspace = true
 cp-common.workspace = true
 cp-rpc.workspace = true
@@ -23,7 +29,6 @@ uuid.workspace = true
 tempfile.workspace = true
 cp-storage.workspace = true
 cp-http.workspace = true
-serde_json.workspace = true
 reqwest.workspace = true
 bytes.workspace = true
 hyper.workspace = true

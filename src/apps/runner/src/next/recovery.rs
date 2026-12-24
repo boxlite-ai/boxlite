@@ -1,0 +1,399 @@
+use super::*;
+use store::Store;
+use tokio::{
+    io::AsyncWriteExt,
+    time::{sleep, timeout},
+};
+
+async fn disk(cfg: &Settings) -> io::Result<()> {
+    let root = cfg
+        .journal
+        .parent()
+        .ok_or(invalid("missing data directory"))?;
+    let marker = root.join("runner.disk");
+    let disk = &cfg.registration.disk_identity;
+    if disk.is_empty() || !cfg.journal.is_absolute() || marker == cfg.journal {
+        return Err(invalid("invalid journal or disk identity"));
+    }
+    match tokio::fs::read_to_string(&marker).await {
+        Ok(saved) if saved == *disk => Ok(()),
+        Ok(_) => Err(invalid("wrong runner disk")),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && !tokio::fs::try_exists(&cfg.journal).await? =>
+        {
+            let mut file = tokio::fs::File::create_new(marker).await?;
+            file.write_all(disk.as_bytes()).await?;
+            file.sync_all().await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+impl Runner {
+    /// Register after acquiring the local Runtime lock. The factory is called
+    /// only after validating the data volume and its journal.
+    pub async fn register<F: Future<Output = io::Result<Arc<dyn InstanceRuntime>>>>(
+        mut cfg: Settings,
+        open_runtime: F,
+        api: Arc<dyn ControlPlane>,
+        heartbeat: Arc<dyn HeartbeatSink>,
+        sample: Arc<dyn SampleSource>,
+    ) -> io::Result<Self> {
+        if !rpc::identifier(&cfg.registration.runner_id)
+            || !rpc::identifier(&cfg.environment)
+            || cfg.registration.physical.is_none()
+            || [
+                cfg.queue,
+                cfg.starts,
+                cfg.admission,
+                cfg.processing,
+                cfg.waiters,
+            ]
+            .iter()
+            .any(|&n| n == 0 || n > Semaphore::MAX_PERMITS)
+            || cfg.report_interval.is_zero()
+            || cfg.heartbeat_interval.is_zero()
+            || cfg.rpc.frame_bytes < 65536
+        {
+            return Err(invalid("invalid runner settings"));
+        }
+        disk(&cfg).await?;
+        let db = Store::open(&cfg).await?;
+        let stats = db.stats();
+        let r = &mut cfg.registration;
+        r.runner_process_id = uuid::Uuid::new_v4().to_string();
+        r.recovered = false;
+        r.event_seq = stats.event_seq;
+        r.acked_seq = stats.acked_seq;
+        r.stream_epoch = stats.stream_epoch;
+        let runtime = open_runtime.await?;
+        let mut delay = Duration::from_millis(500);
+        let response = loop {
+            if let Ok(Ok(reply)) = timeout(cfg.rpc.timeout, api.register(r.clone())).await
+                && reply.runner_id == r.runner_id
+                && reply.runner_process_id == r.runner_process_id
+                && !reply.region_id.is_empty()
+                && reply.position.is_none_or(|p| {
+                    p.stream_epoch == r.stream_epoch
+                        && (r.acked_seq..=r.event_seq).contains(&p.acked_seq)
+                })
+            {
+                break reply;
+            }
+            tracing::warn!("runner registration failed; retrying");
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        };
+        let (process, region) = (r.runner_process_id.clone(), response.region_id.clone());
+        db.run(false, move |tx| {
+            if let Some(c) = response.control {
+                tx.control(c)?;
+            }
+            if let Some(p) = response.position {
+                tx.advance(p)?;
+            }
+            tx.register(&process, &region)
+        })
+        .await?;
+        let state = Arc::new(State {
+            db,
+            runtime,
+            api,
+            heartbeat,
+            sample,
+            region: response.region_id,
+            scheduler: scheduler::Scheduler::new(&cfg),
+            activity: Activity::default(),
+            capacity: Default::default(),
+            ready: false.into(),
+            recovering: false.into(),
+            draining: false.into(),
+            healthy: true.into(),
+            ledger: response.ledger_epoch.into(),
+            beat: Notify::new(),
+            changed: Notify::new(),
+            stop: CancellationToken::new(),
+            abort: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            workers: TaskTracker::new(),
+            routes: Mutex::default(),
+            cfg,
+        });
+        let first = state.publish(1, true).await.is_err();
+        let s = state.clone();
+        state.tasks.spawn(async move {
+            s.heartbeats(first).await;
+        });
+        Ok(Self(state))
+    }
+    /// The caller can expose sessions between register and recover. Durable
+    /// in-flight rows exclude competing mutations even before the scan.
+    pub async fn recover(&self) -> io::Result<()> {
+        let s = &self.0;
+        if s.recovering.swap(true, Ordering::AcqRel) {
+            return Err(invalid("recovery already started"));
+        }
+        s.resume().await?;
+        s.observe(true, true).await?;
+        s.observe(false, true).await?;
+        let protect = s.db.run(false, |tx| tx.protect()).await?;
+        if s.timed(s.runtime.sweep(protect)).await.is_err() {
+            tracing::warn!("deferred orphan sweep failed");
+        }
+        let state = s.clone();
+        let stats = s.db.stats();
+        let replay = stats.event_seq > stats.acked_seq;
+        s.tasks.spawn(async move {
+            tokio::select! {_=state.stop.cancelled()=>{},_=state.reports(replay)=>{}}
+        });
+        for job in [
+            Maintenance::Verify,
+            Maintenance::Cleanup,
+            Maintenance::Digest,
+        ] {
+            let state = s.clone();
+            s.tasks.spawn(async move {
+                tokio::select! {_=state.stop.cancelled()=>{},_=state.maintain(job)=>{}}
+            });
+        }
+        s.ready.store(stats.fault.is_none(), Ordering::Release);
+        s.beat.notify_one();
+        Ok(())
+    }
+    /// Install the signal handler before registering so a pending SIGTERM
+    /// also interrupts recovery. The listener stays open through the drain.
+    pub async fn run_until_termination(
+        &self,
+        mut term: tokio::signal::unix::Signal,
+    ) -> io::Result<bool> {
+        let result = tokio::select! {
+            recovered = self.recover() => {
+                if recovered.is_ok() {
+                    term.recv().await;
+                }
+                recovered
+            },
+            _ = term.recv() => Ok(()),
+        };
+        let drained = self.shutdown().await;
+        result.map(|_| drained)
+    }
+    pub async fn shutdown(&self) -> bool {
+        let s = &self.0;
+        s.draining.store(true, Ordering::Release);
+        s.changed.notify_waiters();
+        s.beat.notify_one();
+        s.workers.close();
+        let done = timeout(s.cfg.drain_wait, s.workers.wait()).await.is_ok();
+        s.abort.cancel();
+        s.stop.cancel();
+        s.tasks.close();
+        s.tasks.wait().await;
+        s.workers.wait().await;
+        if !done {
+            tracing::warn!("runner drain expired; unfinished work remains in the journal");
+        }
+        done
+    }
+}
+
+enum Maintenance {
+    Verify,
+    Cleanup,
+    Digest,
+}
+impl State {
+    async fn heartbeats(&self, mut first: bool) {
+        let mut n = 1;
+        let mut stalled = false;
+        let mut due = tokio::time::Instant::now() + self.cfg.heartbeat_interval;
+        let mut check = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _=self.stop.cancelled()=>{},
+                _=self.beat.notified()=>{},
+                _=self.db.health.notified()=>{},
+                _=tokio::time::sleep_until(due)=>{},
+                _=check.tick()=>{
+                    if stalled==self.db.stalled(){continue}
+                    stalled = !stalled;
+                }
+            }
+            due = tokio::time::Instant::now() + self.cfg.heartbeat_interval;
+            let last = self.stop.is_cancelled();
+            n += 1;
+            match self.publish(n, first).await {
+                Ok(()) => first = false,
+                Err(_) => tracing::warn!("runner heartbeat failed"),
+            }
+            if last {
+                return;
+            }
+        }
+    }
+    async fn maintain(self: &Arc<Self>, job: Maintenance) {
+        let interval = Duration::from_secs(if matches!(job, Maintenance::Verify) {
+            60
+        } else {
+            30
+        });
+        loop {
+            sleep(interval).await;
+            let result = match job {
+                Maintenance::Verify => match self.resume().await {
+                    Ok(()) => self.observe(false, false).await,
+                    Err(e) => Err(e),
+                },
+                Maintenance::Cleanup => self.observe(true, false).await,
+                Maintenance::Digest => self.digests().await,
+            };
+            if let Err(e) = result {
+                tracing::warn!(error=%e,"runner maintenance failed");
+            }
+        }
+    }
+    async fn resume(self: &Arc<Self>) -> io::Result<()> {
+        let mut healthy = true;
+        for work in self.db.run(false, |tx| tx.inflight()).await? {
+            let owner = self.scheduler.owner(&work.item.box_id);
+            let Some(guard) = owner.claim() else {
+                continue;
+            };
+            // A live executor may have committed since the scan.
+            let i = work.item.clone();
+            let status = self
+                .db
+                .run(false, move |tx| {
+                    tx.progress(&i.org_id, &i.operation_id, i.attempt_no)
+                })
+                .await?;
+            if status.state() == OperationProgressState::Accepted {
+                healthy &= self.perform(work, true, Weak::new()).await;
+            }
+            drop(guard);
+            owner.reconciled.notify_waiters();
+        }
+        if self.healthy.swap(healthy, Ordering::AcqRel) != healthy {
+            self.beat.notify_one();
+        }
+        Ok(())
+    }
+    pub(super) async fn observe(&self, cleanup: bool, startup: bool) -> io::Result<()> {
+        for o in self
+            .db
+            .run(false, move |tx| tx.observations(cleanup))
+            .await?
+        {
+            let w = &o.work;
+            if !startup && !cleanup && !matches!(w.before.as_str(), "STARTED" | "PENDING_VERIFY") {
+                continue;
+            }
+            let owner = self.scheduler.owner(&w.item.box_id);
+            let Some(guard) = owner.claim() else {
+                continue;
+            };
+            let o = if cleanup {
+                let Some(current) = self.db.run(false, move |tx| tx.claim_cleanup(o)).await? else {
+                    continue;
+                };
+                current
+            } else {
+                o
+            };
+            let w = &o.work;
+            let id = w.id.clone();
+            let epoch = w.epoch;
+            let box_id = w.item.box_id.clone();
+            let finish = if cleanup {
+                let _slot = self.scheduler.processing.acquire().await;
+                if o.reason == "START_FAILED" {
+                    match self.timed(self.runtime.get(id, false)).await {
+                        Ok(bx) => match self.timed(bx.info()).await {
+                            Ok(Observation::Stopped | Observation::Configured) => Finish::Stopped,
+                            Ok(Observation::Running(_)) => self.stop_verified(&*bx).await,
+                            _ => Finish::Uncertain("START_FAILED"),
+                        },
+                        Err(_) => Finish::Uncertain("START_FAILED"),
+                    }
+                } else {
+                    self.destroy(&id).await
+                }
+            } else {
+                let observation = match self.timed(self.runtime.get(id, false)).await {
+                    Ok(bx) => self.timed(bx.info()).await,
+                    Err(e) => Err(e),
+                };
+                match observation {
+                    Ok(Observation::Running(_)) if w.before == "STARTED" => {
+                        if startup {
+                            self.activity.running(w);
+                        }
+                        continue;
+                    }
+                    Ok(Observation::Running(d))
+                        if w.before == "PENDING_VERIFY" && w.resources.cpu_milli > 0 =>
+                    {
+                        Finish::Running(d)
+                    }
+                    Ok(Observation::Stopped | Observation::Configured)
+                        if matches!(w.before.as_str(), "EXITED" | "STOPPED") =>
+                    {
+                        continue;
+                    }
+                    Ok(Observation::Stopped | Observation::Configured) => Finish::Stopped,
+                    _ if w.before == "PENDING_VERIFY" => continue,
+                    _ => Finish::Uncertain("PENDING_VERIFY"),
+                }
+            };
+            let running = matches!(finish, Finish::Running(_)).then(|| w.clone());
+            let pending = matches!(finish, Finish::Uncertain(_));
+            if self
+                .db
+                .run(true, move |tx| tx.reconcile(&o, finish))
+                .await?
+            {
+                if let Some(work) = running {
+                    self.activity.running(&work);
+                } else if pending {
+                    self.activity.suspend(&box_id, epoch);
+                } else {
+                    self.activity.end(&box_id, epoch);
+                }
+                self.trigger();
+            }
+            drop(guard);
+            owner.reconciled.notify_waiters();
+        }
+        Ok(())
+    }
+    pub(super) async fn digests(&self) -> io::Result<()> {
+        for mut d in self.db.run(false, |tx| tx.digests()).await? {
+            let Ok(bx) = self
+                .timed(self.runtime.get(d.instance_id.clone(), false))
+                .await
+            else {
+                continue;
+            };
+            let Ok(Observation::Running(digest)) = self.timed(bx.info()).await else {
+                continue;
+            };
+            if digest.is_empty() {
+                continue;
+            }
+            d.image_digest = digest;
+            let target = d.clone();
+            if !self.db.run(false, move |tx| tx.current(&target)).await? {
+                continue;
+            }
+            if let Ok(Ok(reply)) = timeout(self.cfg.rpc.timeout, self.api.digest(d.clone())).await
+                && reply.ok
+                && reply.runner_id == d.runner_id
+                && reply.runner_process_id == d.runner_process_id
+            {
+                self.db.run(false, move |tx| tx.digest(d)).await?;
+            }
+        }
+        Ok(())
+    }
+}

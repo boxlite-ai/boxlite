@@ -86,7 +86,33 @@ pub struct BoxliteRuntime {
 // RUNTIME IMPLEMENTATION
 // ============================================================================
 
+/// One-shot startup cleanup for a local runtime with an external inventory.
+/// Dropping this handle leaves unknown directories intact.
+pub struct DeferredSweep(Arc<RuntimeImpl>);
+
+impl DeferredSweep {
+    /// Run after reconciliation, before allowing any new creates.
+    /// `protect` contains complete instance IDs, never paths.
+    pub fn sweep_orphan_directories(self, protect: &[String]) -> BoxliteResult<usize> {
+        self.0.sweep_orphan_directories(protect)
+    }
+}
+
 impl BoxliteRuntime {
+    /// Open a local home without removing directories missing from the
+    /// runtime database. Use the returned handle once inventory is known.
+    pub(crate) fn new_with_deferred_sweep(
+        options: BoxliteOptions,
+        features: ExperimentalFeatures,
+    ) -> BoxliteResult<(Self, DeferredSweep)> {
+        crate::system_check::SystemCheck::run()?;
+        let inner = RuntimeImpl::initialize_local(options, features, true)?;
+        Ok((
+            Self::from_local(LocalRuntime(inner.clone())),
+            DeferredSweep(inner),
+        ))
+    }
+
     /// Create a new BoxliteRuntime with the provided options (local backend).
     ///
     /// **Prepare Before Execute**: All setup (filesystem, locks, managers) completes
