@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/bits"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 // Per-box bandwidth shaping for the guest link.
@@ -411,7 +413,7 @@ type shapedConn struct {
 	// RX queue between Write and the pacer goroutine. Bounded both by frame
 	// count (the channel capacity) and by bytes (maxQueueBytes); a frame that
 	// would exceed either is dropped and counted rather than blocking Write.
-	queue         chan queuedFrame
+	queue         chan guestLinkFrame
 	queueBytes    atomic.Int64 // bytes currently queued
 	maxQueueBytes int64
 
@@ -426,6 +428,16 @@ type shapedConn struct {
 	closeOnce sync.Once
 	stats     shaperStats
 }
+
+type guestLinkFrame struct {
+	admit      func() bool
+	probe      func(context.Context) bool
+	stamp      time.Duration
+	bytes      []byte
+	generation *udpLinkGeneration
+}
+
+var errSealedUDPFrame = errors.New("UDP reply belongs to a sealed generation")
 
 // wrapConn is the single place a connection becomes shaped; main.go and the test
 // harness both go through it so the two cannot drift.
@@ -453,7 +465,7 @@ func newShapedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func(
 		c.rxTokenBucket = newTokenBucket(cfg.RX, now)
 		queueBytes, queueFrames := queueBounds(cfg.RX)
 		c.maxQueueBytes = queueBytes
-		c.queue = make(chan queuedFrame, queueFrames)
+		c.queue = make(chan guestLinkFrame, queueFrames)
 		go c.pace()
 	}
 	return c
@@ -629,7 +641,7 @@ func (c *probeClock) stamp() time.Duration {
 	return c.elapsed
 }
 
-func (c *probeClock) check(frame queuedFrame) bool {
+func (c *probeClock) check(frame guestLinkFrame) bool {
 	c.mu.Lock()
 	remaining := cloudScopeTimeout - (c.elapsed - frame.stamp)
 	if remaining <= 0 {
@@ -648,13 +660,6 @@ func (c *probeClock) check(frame queuedFrame) bool {
 	c.started = time.Time{}
 	c.mu.Unlock()
 	return ok && time.Now().Before(deadline)
-}
-
-type queuedFrame struct {
-	data  []byte
-	admit func() bool
-	probe func(context.Context) bool
-	stamp time.Duration
 }
 
 // Write shapes RX, what reaches the box, by queueing rather than blocking.
@@ -685,8 +690,27 @@ func (c *shapedConn) Paced() bool { return c.rxTokenBucket != nil }
 
 // WriteChecked preserves admission through pacing and zero-byte retries.
 func (c *shapedConn) WriteChecked(p []byte, admit func() bool, probe func(context.Context) bool) (int, error) {
+	return c.WriteOwned(p, nil, admit, probe)
+}
+
+// WriteGuestFrame accepts the optional packet owner from the tap writer. Keep
+// the generation beside the queued bytes so the pacer never has to infer it
+// from addresses or ports that may be reused after reconciliation.
+func (c *shapedConn) WriteGuestFrame(p []byte, owner tcpip.PacketOwner) (int, error) {
+	return c.WriteOwned(p, owner, nil, nil)
+}
+func (c *shapedConn) WriteOwned(p []byte, owner tcpip.PacketOwner, admit func() bool, probe func(context.Context) bool) (int, error) {
+	generation, _ := owner.(*udpLinkGeneration)
 	if c.rxTokenBucket == nil {
-		return c.Conn.Write(p)
+		n, err := c.deliverFrame(guestLinkFrame{bytes: p, generation: generation})
+		if errors.Is(err, errSealedUDPFrame) {
+			return len(p), nil
+		}
+		return n, err
+	}
+	if generation != nil && generation.isSealed() {
+		c.dropped(int64(len(p)))
+		return len(p), nil
 	}
 
 	size := int64(len(p))
@@ -698,14 +722,15 @@ func (c *shapedConn) WriteChecked(p []byte, admit func() bool, probe func(contex
 	frame := make([]byte, len(p))
 	copy(frame, p)
 
-	queued := queuedFrame{data: frame, admit: admit, probe: probe}
+	queued := guestLinkFrame{generation: generation, bytes: frame, admit: admit, probe: probe}
 	if probe != nil {
 		queued.stamp = c.probes.stamp()
 	}
+	c.queueBytes.Add(size)
 	select {
 	case c.queue <- queued:
-		c.queueBytes.Add(size)
 	default:
+		c.queueBytes.Add(-size)
 		c.dropped(size)
 	}
 	return len(p), nil
@@ -716,8 +741,8 @@ func (c *shapedConn) dropped(size int64) {
 	c.stats.rxDroppedBytes.Add(size)
 }
 
-func (c *shapedConn) dequeue(frame []byte) {
-	c.queueBytes.Add(-int64(len(frame)))
+func (c *shapedConn) dequeue(frame guestLinkFrame) {
+	c.queueBytes.Add(-int64(len(frame.bytes)))
 }
 
 // pace drains the RX queue at the configured rate.
@@ -727,45 +752,101 @@ func (c *shapedConn) pace() {
 		case <-c.stop:
 			c.drain()
 			return
-		case queued := <-c.queue:
-			frame := queued.data
+		case frame := <-c.queue:
 			c.dequeue(frame)
+			if frame.generation != nil && frame.generation.isSealed() {
+				c.dropped(int64(len(frame.bytes)))
+				continue
+			}
 
 			// The frame arrives whole, so the only adjustment needed is to
 			// leave the length prefix out of the charge.
-			charge := int64(len(frame))
+			charge := int64(len(frame.bytes))
 			if charge > int64(c.framer.prefixLen) {
 				charge -= int64(c.framer.prefixLen)
 			}
 			if d := c.rxTokenBucket.reserve(charge); d > 0 {
 				c.stats.rxThrottledEvents.Add(1)
 				c.stats.rxThrottledNs.Add(int64(d))
-				if !c.sleep(d) {
+				if !c.waitFrame(d, frame.generation) {
+					if frame.generation != nil && frame.generation.isSealed() {
+						c.dropped(int64(len(frame.bytes)))
+						continue
+					}
 					c.drain()
 					return
 				}
 			}
-			if !c.writeFrame(queued, charge) {
+			delivered, keepPacing := c.writeFrame(frame)
+			if !keepPacing {
+				c.drain()
 				return
+			}
+			if delivered {
+				c.stats.rxDeliveredBytes.Add(charge)
 			}
 		}
 	}
 }
 
-// writeFrame reports whether the pacer should keep running.
-func (c *shapedConn) writeFrame(frame queuedFrame, charge int64) bool {
+func (c *shapedConn) waitFrame(delay time.Duration, generation *udpLinkGeneration) bool {
+	if generation == nil {
+		return c.sleep(delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-c.stop:
+		return false
+	case <-generation.sealed:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (c *shapedConn) deliverFrame(frame guestLinkFrame) (int, error) {
+	generation := frame.generation
+	if generation == nil {
+		return c.Conn.Write(frame.bytes)
+	}
+	if !generation.admit() {
+		return 0, errSealedUDPFrame
+	}
+	n, err := c.Conn.Write(frame.bytes)
+	complete := n == len(frame.bytes) && err == nil
+	retryable := n == 0 && errors.Is(err, syscall.ENOBUFS)
+	uncertain := !complete && !retryable
+	if uncertain {
+		_ = c.Conn.Close()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	generation.finish(uncertain)
+	return n, err
+}
+
+func (c *shapedConn) writeFrame(frame guestLinkFrame) (delivered, keepPacing bool) {
 	for {
 		if (frame.probe != nil && !c.probes.check(frame)) || (frame.admit != nil && !frame.admit()) {
-			c.dropped(int64(len(frame.data)))
-			return true
+			c.dropped(int64(len(frame.bytes)))
+			return false, true
 		}
-		n, err := c.Conn.Write(frame.data)
-		if err != nil || n != len(frame.data) {
-			if n == 0 && errors.Is(err, syscall.ENOBUFS) {
+		if n, err := c.deliverFrame(frame); err != nil || n != len(frame.bytes) {
+			if errors.Is(err, errSealedUDPFrame) {
+				c.dropped(int64(len(frame.bytes)))
+				return false, true
+			}
+			if errors.Is(err, syscall.ENOBUFS) && n == 0 {
 				// The same retry upstream performs (gvisor-tap-vsock#367), but
 				// paced: a bare continue spins a core while the buffer drains.
-				if !c.sleep(200 * time.Microsecond) {
-					return false
+				if !c.waitFrame(200*time.Microsecond, frame.generation) {
+					if frame.generation != nil && frame.generation.isSealed() {
+						c.dropped(int64(len(frame.bytes)))
+						return false, true
+					}
+					return false, false
 				}
 				continue
 			}
@@ -774,20 +855,18 @@ func (c *shapedConn) writeFrame(frame queuedFrame, charge int64) bool {
 			// disconnect. Reaching into the switch from here is neither possible
 			// (disconnect is unexported) nor desirable.
 			_ = c.Conn.Close()
-			return false
+			return false, false
 		}
-		c.stats.rxDeliveredBytes.Add(charge)
-		return true
+		return true, true
 	}
 }
 
 func (c *shapedConn) drain() {
 	for {
 		select {
-		case queued := <-c.queue:
-			frame := queued.data
+		case frame := <-c.queue:
 			c.dequeue(frame)
-			c.dropped(int64(len(frame)))
+			c.dropped(int64(len(frame.bytes)))
 		default:
 			return
 		}

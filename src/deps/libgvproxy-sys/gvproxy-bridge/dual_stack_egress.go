@@ -64,7 +64,7 @@ func socketFamily(protocol string, address netip.Addr) string {
 }
 
 func (d *egressDialer) lookup(ctx context.Context, hostname string) ([]net.IP, error) {
-	if d.nativeReady == nil || !d.nativeReady() {
+	if d.tunneled || d.nativeReady == nil || !d.nativeReady() {
 		return d.resolve(ctx, hostname)
 	}
 	budget := cloudDNSLookupTimeout
