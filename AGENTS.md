@@ -42,7 +42,7 @@
 - High-cohesion facade (the shared Design rule's exemplar here): [`ImageManager`](src/boxlite/src/images/manager.rs) exposes `new`/`pull`/`list`/`load_from_local` and hides `Arc<ImageStore>`, blob sources, and manifest handling.
 - Facade exception — stateless utilities: [`jailer/common/`](src/boxlite/src/jailer/common/) async-signal-safe helpers.
 
-<!-- agent-tooling:guidance:begin rev=f5f2d94fde48 sha256=70dad9f7b292 -->
+<!-- agent-tooling:guidance:begin rev=759f2639c0ed sha256=8c36ece65108 -->
 
 > Managed by **boxlite-ai/agent-tooling** — do not edit between the markers. Change `plugins/boxlite-agent-tooling/guidance/workflow.md` there, then rerun `./.agent-tooling/install.sh` here.
 
@@ -68,7 +68,7 @@ A passed stage starts the next one; never ask whether to continue.
 
 Pause only when:
 
-- A gate asks for a human choice: PR size above 400, a stopped audit loop, an API compatibility decision, or a disclosure approval.
+- A gate asks for a human choice: a stopped audit loop, an API compatibility decision, or a disclosure approval.
 - A recorded advice item would change the design's approach or scope.
 - The next action is destructive or cannot be undone.
 - The request cannot answer a requirement that changes the result.
@@ -90,7 +90,7 @@ Apply the `boxlite-design-doc` skill before implementation.
 - Every PR, including drafts, must add or update meaningful project docs; prefer existing docs.
 - Explain changed behavior, usage, contracts, or maintenance, including refactor rationale.
 - Link the changed section and check it against the final diff.
-- Design links, PR summaries, file lists, formatting, and token edits alone do not count.
+- Investigation notes and review evidence never count as project docs. Design links, PR summaries, file lists, formatting, and token edits alone do not count.
 
 ### Implement
 
@@ -104,15 +104,14 @@ Apply the `boxlite-design-doc` skill before implementation.
 
 | Case | Rule |
 | --- | --- |
-| Target | Prefer 100–200 added code lines; 400 is a bypassable guideline, including drafts |
+| Target | Prefer 100–200 added code lines; 400 is a guideline, including drafts |
 | Measure | Estimate before coding; measure against the intended base before every PR creation/update |
 | Count | Source, scripts, configuration, generated code, and unfamiliar files |
 | Exclude | `*.spec.ts`, `*_test.go`, `tests` directories, recognized documentation, data/assets, and lockfiles |
-| Above 400 | Ask the user to choose **Bypass limit** or **Split PR**; never infer a choice |
-| Bypass | Needs no written justification and applies only to the current diff; diff changes require a new decision |
+| Above 400 | Decide yourself by the size gate's rules: keep the PR whole or split it; an explicit user instruction wins |
+| Keep whole | Retry the same command; for a new PR, first state the reason in its description |
 | Split | Tested PRs under one tracking issue, native GitHub stacks for dependencies; follow the installed plugin's `.agents/prompts/pr/split-pr-tracking-issue.md` |
-| Choice window | Allow **5 minutes**; silence defaults to splitting; follow the installed plugin's `.agents/prompts/pr/pr-size-exception.md` and `.agents/prompts/pr/pr-size-expired.md` |
-| Reconsider | A split choice or expired request, only after explicit human instruction |
+| Cannot decide | Ask once only when instructions conflict or a missing requirement decides it; keep the PR whole as a draft without waiting |
 
 ### Test
 
@@ -152,11 +151,12 @@ For each test added with a fix, run these steps manually, in order:
 - Asserting on a value built entirely by the test proves nothing, for example a substring the test itself inserted.
 - Add or update tests when behavior changes around branching, parsing, retries, security checks, or boundaries.
 - Focus tests on the reason for the change, and test project code, not just stdlib or frameworks.
-- Put temporary tests without project-symbol references in a temporary directory, outside production tests.
 - Fix the code; never weaken a test to force a pass.
 
 ### Cross-cutting (apply at every phase)
 
+- Never create temporary files in the repository, even in ignored directories. Use a private temporary directory outside the repository for one-off scripts, tests, logs, and drafts.
+- Never create, stage, or commit investigation Markdown, before/after screenshots, recordings, or other review evidence in the repository, even under `docs/`. Summarize findings in the PR body within disclosure limits.
 - Verify external findings against the working tree with `git grep` and `git diff` before acting; reviews, lint, and PR comments may reference stale code.
 - Fix every evidenced site of the same defect in one pass; do not speculate.
 - Different nearby defects are adjacent work; one site does not resolve a systemic bug.
@@ -175,11 +175,12 @@ Scope:
 - Public artifacts and other delegates need public evidence or disclosure approval for the exact content and destination.
 - This covers private messages, memory citations, local paths, internal context, and paraphrases.
 - Omit uncertain material.
-- Edits invalidate approval; task authorization and hook passes grant none.
+- Edits invalidate approval, except revisions a typed gate choice covers as its message states; task authorization and hook passes grant none.
 - Exception: ledger issues the post-push hook files in the audited repository need no per-post approval; the hook posts only privacy-scanned text linking pushed code.
 
 ### Communication
 
+- Apply the `boxlite-research` skill before asking decision questions.
 - Apply the `boxlite-writing` skill.
 - Apply `boxlite-pr-preparation` for every PR, including drafts and description edits.
 
