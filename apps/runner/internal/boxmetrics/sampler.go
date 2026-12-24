@@ -32,6 +32,10 @@ type Source interface {
 // Start uses a dedicated, trusted internal endpoint. Never send the Runner
 // credential to a user-configurable telemetry destination.
 func Start(parent context.Context, src Source, endpoint, token string) func() {
+	return startWithInterval(parent, src, endpoint, token, interval)
+}
+
+func startWithInterval(parent context.Context, src Source, endpoint, token string, tickInterval time.Duration) func() {
 	if endpoint == "" || token == "" {
 		return func() {}
 	}
@@ -40,7 +44,7 @@ func Start(parent context.Context, src Source, endpoint, token string) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(queue)
-		ticker := time.NewTicker(interval)
+		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()
 		sampleRounds(ctx, src, ticker.C, queue)
 	}()

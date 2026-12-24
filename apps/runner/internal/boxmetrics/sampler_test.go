@@ -185,3 +185,77 @@ func TestBoxMetricDeliveryRetryAndRedirectPolicy(t *testing.T) {
 	stop()
 	stop()
 }
+
+type failingInventorySource struct{}
+
+func (*failingInventorySource) ListInfo(context.Context) ([]sdk.BoxInfo, error) {
+	return nil, errors.New("inventory unavailable")
+}
+func (*failingInventorySource) BoxMetrics(context.Context, string) (*sdk.BoxMetrics, error) {
+	return nil, nil
+}
+
+func TestBoxMetricStartEndToEndAndEdgeCases(t *testing.T) {
+	// End-to-end Start loop delivers at least one batch and shuts down cleanly.
+	delivered := make(chan struct{}, 4)
+	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case delivered <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okServer.Close()
+
+	stop := startWithInterval(t.Context(), new(fakeSource), okServer.URL, "tok", 5*time.Millisecond)
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Start loop delivery")
+	}
+	stop()
+
+	// Delivery failure inside Start logs warning and drops without blocking shutdown.
+	errReceived := make(chan struct{}, 4)
+	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case errReceived <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer failServer.Close()
+	stopFail := startWithInterval(t.Context(), new(fakeSource), failServer.URL, "tok", 5*time.Millisecond)
+	select {
+	case <-errReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for failed Start loop attempt")
+	}
+	stopFail()
+
+	// sampleRounds exits on context cancellation.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sampleRounds(cancelCtx, new(fakeSource), make(chan time.Time), make(chan []byte, 1))
+
+	// collect handles ListInfo error and pre-canceled context cleanly.
+	queue := make(chan []byte, 2)
+	collect(t.Context(), new(failingInventorySource), queue)
+	collect(cancelCtx, new(fakeSource), queue)
+	if len(queue) != 0 {
+		t.Fatalf("expected 0 batches, got %d", len(queue))
+	}
+
+	// deliver handles invalid URL, transport failure, and canceled retry backoff.
+	if err := deliver(t.Context(), "http://[::1]:namedport", "tok", []byte("x")); err == nil {
+		t.Fatal("expected error for invalid URL")
+	}
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	retryCtx, cancelRetry := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelRetry()
+	if err := deliver(retryCtx, deadURL, "tok", []byte("x")); err == nil {
+		t.Fatal("expected error for unreachable endpoint")
+	}
+}
