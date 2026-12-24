@@ -2329,3 +2329,79 @@ delete confirmation targets the originally selected ID.
 
 In `start:mock`, Secrets are managed in the browser for the current session. The
 mock stores routing metadata and discards the entered credential value.
+
+## Agents preview
+
+1. Set `AGENTS_CONSOLE_ENABLED=true` in the selected stage environment version.
+2. Apply the pre-deploy database migration and deploy the API, Runner and dashboard.
+3. Reload the console and create a new agent. Sessions created while the switch was off were not indexed.
+
+`GET /api/config` exposes the switch as the optional boolean `agentsConsoleEnabled`.
+The dashboard hides Agents when the value is missing or `false`.
+With the switch off, the API disables the hosted routes and keeps existing agent calls available.
+
+When the setting is present, mdeploy checks `agentsConsoleEnabled` at
+`/api/config` after applying the API. A mismatch fails verification after the
+rollout and does not roll it back. Previews and Runner-only deployments skip
+this check.
+
+Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
+the organization list as well.
+
+
+With Box write access, open **Agents → New agent**, choose a running Box
+with model credentials and select OpenCode. Send “Run pwd and report the path”.
+Check the reply, rename the session and reopen it.
+
+### Guide a task
+
+- **Steer now** sends an immediate instruction. **Stop** interrupts the task.
+- In OpenCode, **Queue next** saves a follow-up. **Promote** moves it into
+  the active turn.
+- Ctrl+Enter or Command+Enter follows **Send** or **Queue next**. If the
+  button is disabled, the shortcut leaves the draft in place.
+
+### Find a session
+
+Search by session, provider or Box. Counts reflect your search and the latest
+completed status scan.
+
+- **Recent** lists each session once, excluding closed sessions and deleted
+  Boxes. It includes stopped Boxes and sessions with unavailable status.
+- **Needs you** takes priority over **Working** when an agent is waiting
+  for input, even if another instruction is queued.
+
+### Review a request
+
+Opening a session shows the pending request without sending a response.
+Review the requested file before choosing **Allow once** or **Deny**.
+If a response fails, check the latest status before retrying.
+
+OpenCode accepts a text reply for a single string field with a key.
+Other forms require structured answers that the dashboard cannot send.
+If OpenCode rejects a reply, the dashboard shows the error without retrying.
+
+Expand a command or tool to read its recorded details. A completed turn
+alone does not establish that a test passed. **Terminal** opens the selected
+running Box in a separate tab.
+
+### Read history
+
+New activity keeps your reading position. Choose **Latest** to jump to the
+bottom or **Back** on a phone to return to your filtered list. Opening
+another session releases the event subscription and preserves history.
+
+For a running Box, open a session and select **Load earlier turns** to read
+older messages. Both providers use `GET …/agents/{agentId}/turns` (newest
+first or `order=asc` for oldest first, default 20, `pageSize` 1–100). Pass `next_page_token` back as
+`pageToken`. Each turn includes its items in chronological order. Read one
+turn with `GET …/agents/{agentId}/turns/{turnId}/items`. History stays in
+the Box. Codex reads a native thread snapshot (64 MiB maximum). OpenCode
+uses native message pages (16 MiB per page). If the service is offline or
+the read exceeds its limits, the page reports unavailable history.
+
+Renaming an OpenCode session updates its native title before saving the
+console label. If the second write fails, retry the same title. A change made
+directly in OpenCode does not refresh the saved label.
+
+Codex labels are console-only. **Queue next** and **Promote** are OpenCode actions.

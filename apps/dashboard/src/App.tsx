@@ -55,6 +55,7 @@ const ImageDetails = React.lazy(() => import('./pages/ImageDetails'))
 const EmailVerify = React.lazy(() => import('./pages/EmailVerify'))
 const OrganizationSettings = React.lazy(() => import('@/pages/OrganizationSettings'))
 const UserOrganizationInvitations = React.lazy(() => import('@/pages/UserOrganizationInvitations'))
+const Agents = React.lazy(() => import('./pages/Agents'))
 const BoxDetails = React.lazy(() => import('./components/boxes').then((m) => ({ default: m.BoxDetails })))
 
 const HIDDEN_DASHBOARD_ROUTES = [
@@ -145,6 +146,9 @@ function App() {
       >
         <Route index element={<Navigate to={boxesRedirect} replace />} />
         <Route path={getRouteSubPath(RoutePath.KEYS)} element={<Keys />} />
+        {config.agentsConsoleEnabled === true && (
+          <Route path={getRouteSubPath(RoutePath.AGENTS)} element={<Agents />} />
+        )}
         <Route path={getRouteSubPath(RoutePath.BOXES)} element={<Boxes />} />
         <Route path={getRouteSubPath(RoutePath.APPS)} element={<Apps />} />
         <Route path={getRouteSubPath(RoutePath.APP_DETAILS)} element={<AppDetails />} />
