@@ -2371,6 +2371,20 @@ With Box write access, open **Agents → New agent**, choose a running Box
 with model credentials and select OpenCode. Send “Run pwd and report the path”.
 Check the reply, rename the session and reopen it.
 
+### Preview sample agents
+
+`npm run start:mock` (from `apps/`) lists two sample agents, so you can review the page without a Box or model credentials.
+`src/mocks/agent-fixtures.ts` holds their records in the shapes the Runner forwards.
+
+| Agent | What it covers |
+| --- | --- |
+| OpenCode in `agile-otter` | A running turn with a plan, an edit, a failed command and a pending request |
+| Codex in `web-api` | A finished turn with reasoning, a plan, file changes and a command |
+
+- Both replies include a wide table and a long code line for checking phone widths.
+- Messages are sent, queued and promoted as usual, but no agent runs. A turn stays active until you select **Stop**, and queued messages then wait.
+- Samples exist only in mock mode and reset on reload.
+
 ### Guide a task
 
 - **Steer now** sends an immediate instruction. **Stop** interrupts the task.
