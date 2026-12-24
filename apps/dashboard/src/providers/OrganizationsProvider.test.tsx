@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { OrganizationsContext } from '@/contexts/OrganizationsContext'
+import { OrganizationsContext, type IOrganizationsContext } from '@/contexts/OrganizationsContext'
+import { handleApiError } from '@/lib/error-handling'
 import { QueryClient, QueryClientProvider, keepPreviousData } from '@tanstack/react-query'
 import { act, StrictMode, Suspense, useContext, useEffect, useRef, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -16,6 +17,7 @@ const auth = vi.hoisted(() => ({ user: { profile: { sub: 'first' } } }))
 let organizationsApiMock: { listOrganizations: ReturnType<typeof vi.fn> }
 
 vi.mock('react-oidc-context', () => ({ useAuth: () => auth }))
+vi.mock('@/lib/error-handling', () => ({ handleApiError: vi.fn() }))
 vi.mock('@/hooks/useApi', () => ({
   useApi: () => ({
     organizationsApi: organizationsApiMock,
@@ -56,6 +58,7 @@ describe('OrganizationsProvider', () => {
   beforeEach(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
     localStorage.clear()
+    vi.mocked(handleApiError).mockClear()
     auth.user.profile.sub = 'first'
     organizationsApiMock = { listOrganizations: vi.fn() }
     client = new QueryClient({ defaultOptions: { queries: { placeholderData: keepPreviousData } } })
@@ -124,6 +127,57 @@ describe('OrganizationsProvider', () => {
     await render(list)
     await expectContent('failed')
     expect(organizationsApiMock.listOrganizations).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['success', 'failure'])('isolates a pending %s on a same-account remount', async (outcome) => {
+    const old = Promise.withResolvers<unknown>()
+    organizationsApiMock.listOrganizations.mockReturnValueOnce(old.promise)
+    const list = (
+      <OrganizationsContext.Consumer>{(value) => value?.organizations[0].name}</OrganizationsContext.Consumer>
+    )
+    await render(list)
+    expect(organizationsApiMock.listOrganizations).toHaveBeenCalledOnce()
+    await act(async () => root?.render(null))
+    organizationsApiMock = { listOrganizations: vi.fn().mockResolvedValue({ data: [{ name: 'Current' }] }) }
+    await render(list)
+    await act(async () => {
+      if (outcome === 'success') old.resolve({ data: [{ name: 'Obsolete' }] })
+      else old.reject(new Error('old request'))
+    })
+    await vi.waitFor(async () => {
+      await flushReactWork()
+      expect([document.body.textContent, vi.mocked(handleApiError).mock.calls.length]).toEqual(['Current', 0])
+    })
+    expect(organizationsApiMock.listOrganizations).toHaveBeenCalledOnce()
+  })
+
+  it.each(['a newer refresh', 'unmount'])('ignores a late organization list after %s', async (action) => {
+    const old = Promise.withResolvers<unknown>()
+    organizationsApiMock.listOrganizations
+      .mockResolvedValueOnce({ data: [{ name: 'Initial' }] })
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ data: [{ name: 'Newer' }] })
+    let refresh!: IOrganizationsContext['refreshOrganizations']
+    await render(
+      <OrganizationsContext.Consumer>
+        {(value) => {
+          if (!value) throw new Error('OrganizationsContext missing')
+          refresh = value.refreshOrganizations
+          return value.organizations[0].name
+        }}
+      </OrganizationsContext.Consumer>,
+    )
+    await expectContent('Initial')
+    const first = refresh('older')
+    if (action === 'unmount') await act(async () => root?.render(null))
+    else await act(async () => refresh('newer'))
+    await act(async () => {
+      old.resolve({ data: [{ name: 'Older' }] })
+      await first
+    })
+    expect([document.body.textContent, localStorage.getItem('SelectedOrganizationId')]).toEqual(
+      action === 'unmount' ? ['', null] : ['Newer', 'newer'],
+    )
   })
 
   it('refreshes organization state without forcing a page reload', async () => {

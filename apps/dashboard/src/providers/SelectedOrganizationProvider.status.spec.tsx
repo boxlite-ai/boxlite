@@ -3,6 +3,8 @@ import { act, useContext } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SelectedOrganizationProvider } from './SelectedOrganizationProvider'
+import { ORGANIZATION_SESSION_EVENT, readOrganizationSession } from '@/lib/organization-session'
+import { handleApiError } from '@/lib/error-handling'
 import { SelectedOrganizationContext, ISelectedOrganizationContext } from '@/contexts/SelectedOrganizationContext'
 import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
 const mocks = vi.hoisted(() => ({
@@ -41,6 +43,8 @@ beforeEach(() => {
   mocks.api.listOrganizationMembers.mockReset()
   mocks.organizations = [{ id: 'one', name: 'One' }]
   sessionStorage.clear()
+  localStorage.clear()
+  vi.mocked(handleApiError).mockClear()
   const host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -49,6 +53,38 @@ afterEach(() => {
   act(() => root.unmount())
   document.body.innerHTML = ''
 })
+it.each(['success', 'failure'])('prevents a late switch %s from changing the active session', async (outcome) => {
+  const old = Promise.withResolvers<unknown>()
+  const members = { data: [{ userId: 'user', assignedRoles: [] }] }
+  mocks.organizations.push({ id: 'two', name: 'Two' }, { id: 'three', name: 'Three' })
+  mocks.api.listOrganizationMembers.mockResolvedValue(members)
+  await render()
+  mocks.api.listOrganizationMembers.mockReturnValueOnce(old.promise)
+  const selected = vi.fn()
+  window.addEventListener(ORGANIZATION_SESSION_EVENT, selected)
+  try {
+    const first = context.onSelectOrganization('two').catch(() => 'rejected')
+    await act(async () => {
+      expect(await context.onSelectOrganization('three')).toBe(true)
+    })
+    await act(async () => {
+      if (outcome === 'success') old.resolve(members)
+      else old.reject(new Error('obsolete switch'))
+      await first
+    })
+    expect([
+      context.selectedOrganization?.id,
+      readOrganizationSession('user'),
+      localStorage.getItem('SelectedOrganizationId'),
+      selected.mock.calls.length,
+    ]).toEqual(['three', 'three', 'three', 1])
+    expect(handleApiError).not.toHaveBeenCalled()
+    expect(await first).toBe(false)
+  } finally {
+    window.removeEventListener(ORGANIZATION_SESSION_EVENT, selected)
+  }
+})
+
 describe('key permission readiness', () => {
   it.each([false, true])(
     'intersects a non-owner administrator with the current organization grant (admin=%s)',

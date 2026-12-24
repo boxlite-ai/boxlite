@@ -197,9 +197,16 @@ configuration → sign-in → registration check → organizations → selection
 
 Configuration and organizations render the same public frame while their queries are pending.
 Suspending either read can delay the next request until React retries the render, even after a fast response.
-Keep the organization query scoped to the account and wait for a successful read on each mount.
+
+Scope the organization query to both the account and the mounted provider.
+Returning to the same account starts a fresh read even if the previous client still has a request in flight.
 
 An empty list opens organization setup. A failed initial read goes to the error boundary.
+Ignore errors from a previous visit.
+
+Only the latest list refresh can update the list and its saved selection.
+Track organization switches separately so a background refresh cannot cancel a switch.
+Only the latest switch can save the active session and notify listeners.
 
 To investigate a slow first row, compare the end of each response with the start of the next request in the Network panel.
 In the fleet preview, also check the `boxlite-fleet-ready` mark. It tracks the named fixture `worker-4` with no open dialog.
@@ -791,7 +798,8 @@ text, 24px line height, normal letter spacing and preserved indentation. The
 instead of wrapping commands; longer sections show up to 420px before scrolling.
 
 File and local-terminal headers keep copy actions separate from the code.
-Keyboard users can focus and scroll the plain code while syntax highlighting loads, then focus the highlighted pane.
+Keep the scrollable `<pre>` mounted while syntax highlighting loads.
+Replacing only its contents preserves keyboard focus and scroll position without taking focus back from another control.
 
 Installation commands use the package manager's current release without fixed
 version numbers. Python uses `--upgrade` to update existing installations. Rust
