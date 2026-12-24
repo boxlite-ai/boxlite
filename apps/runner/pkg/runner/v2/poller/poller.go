@@ -34,6 +34,7 @@ type PollerServiceConfig struct {
 
 // Service handles job polling from the API
 type Service struct {
+	proxy        *proxyClient
 	log          *slog.Logger
 	pollTimeout  time.Duration
 	pollLimit    int
@@ -50,6 +51,7 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 	}
 
 	return &Service{
+		proxy:        newProxyClient(apiClient, cfg.Executor),
 		log:          cfg.Logger.With(slog.String("component", "poller")),
 		pollTimeout:  cfg.PollTimeout,
 		pollLimit:    cfg.PollLimit,
@@ -107,8 +109,11 @@ func (s *Service) Start(ctx, intake context.Context) {
 	}
 
 	s.log.InfoContext(ctx, "Starting job poller")
+	if s.proxy != nil {
+		defer s.proxy.active.Wait()
+	}
 	for intake.Err() == nil {
-		jobs, err := s.pollJobs(ctx)
+		batch, err := s.pollJobs(ctx)
 		// Receiving the response orders the API's claim before our exit. A batch
 		// returned after intake closed belongs to the next runner's startup scan.
 		if intake.Err() != nil {
@@ -126,6 +131,10 @@ func (s *Service) Start(ctx, intake context.Context) {
 			}
 			continue
 		}
+		if s.proxy != nil {
+			s.proxy.dispatch(ctx, batch.AdditionalProperties["proxyTicket"])
+		}
+		jobs := batch.GetJobs()
 		if len(jobs) > 0 {
 			s.log.DebugContext(ctx, "Received jobs", "count", len(jobs))
 			for _, job := range jobs {
@@ -200,7 +209,7 @@ func readStartup[T any](ctx context.Context, log *slog.Logger, read func(context
 }
 
 // pollJobs polls the API for pending jobs
-func (s *Service) pollJobs(ctx context.Context) ([]apiclient.Job, error) {
+func (s *Service) pollJobs(ctx context.Context) (*apiclient.PollJobsResponse, error) {
 	// Build poll request
 	timeout := float32(s.pollTimeout.Seconds())
 	limit := float32(s.pollLimit)
@@ -212,8 +221,18 @@ func (s *Service) pollJobs(ctx context.Context) ([]apiclient.Job, error) {
 	// The capabilities travel on every poll rather than only on the stored
 	// healthcheck report: the poll is the claim, so the binary on the other
 	// end must state what it can do at claim time.
-	if len(s.capabilities) > 0 {
-		req = req.Capabilities(strings.Join(dto.LiveCapabilities(s.capabilities), ","))
+	live := dto.LiveCapabilities(s.capabilities)
+	live = slices.DeleteFunc(live, func(c string) bool { return c == dto.OutboundProxyCapability })
+	if s.proxy != nil {
+		if len(s.proxy.slots) < cap(s.proxy.slots) {
+			live = append(live, dto.OutboundProxyCapability)
+		} else {
+			// Keep serving ordinary work while all proxy workers are busy.
+			req = req.Timeout(min(timeout, 5))
+		}
+	}
+	if len(live) > 0 {
+		req = req.Capabilities(strings.Join(live, ","))
 	}
 
 	// Execute poll request
@@ -222,14 +241,14 @@ func (s *Service) pollJobs(ctx context.Context) ([]apiclient.Job, error) {
 		// Check if it's a timeout (expected for long polling)
 		if httpResp != nil && httpResp.StatusCode == 408 {
 			// Timeout is normal for long polling, just return empty
-			return []apiclient.Job{}, nil
+			return &apiclient.PollJobsResponse{}, nil
 		}
 		return nil, err
 	}
 
 	if resp == nil {
-		return []apiclient.Job{}, nil
+		return &apiclient.PollJobsResponse{}, nil
 	}
 
-	return resp.GetJobs(), nil
+	return resp, nil
 }

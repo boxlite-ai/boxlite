@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { restoreBinding } from './proxy-disk'
+import type { Runner } from '../entities/runner.entity'
 import type { Box } from '../entities/box.entity'
 import type { Checkpoint } from '../entities/checkpoint.entity'
 import { createProxySchema } from '../tests/proxy-schema'
@@ -9,6 +10,13 @@ import { ProxyRegistryStore } from './proxy-registry.store'
 import { ProxyCredentialCipher } from './proxy-credential-cipher'
 import { proxyCreate } from './proxy-registration.input'
 import { ProxyWorkStore } from './proxy-work.store'
+import { JobStateHandlerService } from '../services/job-state-handler.service'
+import { Job } from '../entities/job.entity'
+import { JobStatus } from '../enums/job-status.enum'
+import { JobType } from '../enums/job-type.enum'
+import { ResourceType } from '../enums/resource-type.enum'
+import { BoxDestroyAction } from '../managers/box-actions/box-destroy.action'
+import { RunnerState } from '../enums/runner-state.enum'
 
 const target = { organizationId: randomUUID(), runnerId: randomUUID(), boxId: 'testbox00001' }
 const token = randomUUID()
@@ -146,6 +154,25 @@ withDb('proxy reference owner on PostgreSQL', () => {
     expect(await rows()).toEqual([])
   })
 
+  it('waits without locking the Box and checks the committed attempt under lock', async () => {
+    const ticket = await work.reserveUpdate(target, { proxy: 'office' }, direct)
+    const grant = await work.authorize(ticket, token)
+    assert(grant.route)
+    const proof = { ...direct, binding: grant.route.binding, attempt: ticket.attempt, policy: grant.policy }
+    const transactions = jest.spyOn(db, 'transaction')
+    try {
+      const waiting = work.waitForUpdate(ticket, { id: target.runnerId } as Runner, false)
+      await new Promise((resolve) => setTimeout(resolve, 180))
+      const duringWait = transactions.mock.calls.length
+      await replica().confirm(ticket, token, proof)
+      await expect(waiting).resolves.toMatchObject({ id: target.boxId })
+      expect(duringWait).toBe(0)
+      expect(transactions.mock.calls.length).toBeGreaterThan(duringWait)
+    } finally {
+      transactions.mockRestore()
+    }
+  })
+
   it('requires combined capabilities and exact denials on proxy switch and release', async () => {
     const rules = { mode: 'enabled', allow_net: ['example.org:443'], deny_net: ['[2606:4700:4700::1111]:443'] }
     const update = () => work.reserveUpdate(target, { proxy: 'office' }, { ...direct, policy: rules })
@@ -273,10 +300,123 @@ withDb('proxy reference owner on PostgreSQL', () => {
       expect((await db.query('SELECT state FROM box'))[0].state).toBe('error')
       expect(await rows()).toEqual([])
       await expect(work.authorize(ticket, token)).rejects.toMatchObject({ status: 409 })
-    } else await expect(work.confirm(ticket, token, open)).rejects.toMatchObject({ status: 409 })
+    } else {
+      await expect(work.confirm(ticket, token, proof)).rejects.toMatchObject({ status: 409 })
+      await expect(work.confirm(ticket, token, open)).resolves.toBe('confirmed')
+      await expect(work.confirm(ticket, randomUUID(), open)).rejects.toMatchObject({ status: 403 })
+    }
     expect(publish).toHaveBeenCalledTimes(1)
     expect(publish.mock.calls[0][0].state).toBe(late ? 'error' : 'started')
   })
+  it('does not let an ordinary start completion commit a proxy boot or release its lock', async () => {
+    await db.query("UPDATE box SET state='unknown',pending=true")
+    await boot()
+    const [box] = await db.query('SELECT * FROM box')
+    const repository = { findOne: jest.fn().mockResolvedValue(box), update: jest.fn() }
+    const locks = { unlock: jest.fn().mockResolvedValue(undefined) }
+    const receiver = new JobStateHandlerService(
+      repository as never,
+      locks as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      work,
+    )
+    await receiver.handleJobCompletion(
+      new Job({
+        id: randomUUID(),
+        type: JobType.START_BOX,
+        status: JobStatus.COMPLETED,
+        resourceType: ResourceType.BOX,
+        resourceId: box.id,
+        runnerId: target.runnerId,
+      }),
+    )
+    expect(repository.update).not.toHaveBeenCalled()
+    expect(locks.unlock).not.toHaveBeenCalled()
+  })
+
+  it('keeps the pin until a stop receipt matches a destruction request', async () => {
+    await db.query("UPDATE box SET state='unknown',pending=true")
+    const ticket = await boot()
+    const grant = await work.authorize(ticket, token)
+    assert(grant.route)
+    const proof = {
+      attempt: ticket.attempt,
+      binding: grant.route.binding,
+      policy: { ...direct.policy, udp: 'blocked' },
+      proxy_udp: null,
+      recovery_gate: { ...grant.gate, closed: true, sealed: false, unbind_pending: false },
+    }
+    await work.confirm(ticket, token, proof)
+    await work.confirm(ticket, token, { ...proof, recovery_gate: { ...proof.recovery_gate, closed: false } })
+    await db.query(`UPDATE box SET "desiredState"='destroyed',pending=true`)
+    expect(await replica().poll(target.runnerId, token)).toEqual(ticket)
+    const runner = {
+      findOneOrFail: jest.fn().mockResolvedValue({ id: target.runnerId, state: RunnerState.READY, apiVersion: '2' }),
+    }
+    const adapter = { boxInfo: jest.fn().mockResolvedValue({ state: 'started' }), destroyBox: jest.fn() }
+    const action = new BoxDestroyAction(
+      runner as never,
+      { create: async () => adapter } as never,
+      {} as never,
+      {} as never,
+      work,
+    )
+    jest.spyOn(action as any, 'updateBoxState').mockResolvedValue(undefined)
+    await action.run((await db.query('SELECT * FROM box'))[0], {} as never)
+    expect(adapter.destroyBox).not.toHaveBeenCalled()
+    const stop = await work.authorize(ticket, token)
+    expect(stop.operation).toBe('stop')
+    const stopped = { box_id: target.boxId, owner: stop.owner, outcome: 'stopped' }
+    await expect(work.stopped(ticket, token, { ...stopped, owner: null })).rejects.toMatchObject({ status: 409 })
+    expect(await rows()).toHaveLength(1)
+    await replica().stopped(ticket, token, stopped)
+    expect(await db.query('SELECT state,"desiredState",pending FROM box')).toEqual([
+      { state: 'stopped', desiredState: 'destroyed', pending: true },
+    ])
+    expect(await rows()).toHaveLength(1)
+    expect(await work.poll(target.runnerId, token)).toBeUndefined()
+    await action.run((await db.query('SELECT * FROM box'))[0], {} as never)
+    expect(adapter.destroyBox).toHaveBeenCalledTimes(1)
+  })
+  it('preserves dual-stack rules and UDP when a switch races a rule replacement', async () => {
+    await registry.create(target.organizationId, proxyCreate({ name: 'backup', url: 'https://backup.example.org' }))
+    await db.query('UPDATE runner SET capabilities=$1', [
+      JSON.stringify(['outbound-proxy-v2', 'extended-outbound', 'extended_dual_stack']),
+    ])
+    const install = async (ticket: Awaited<ReturnType<typeof bind>>) => {
+      const grant = await work.authorize(ticket, token)
+      assert(grant.route)
+      const relay = { epoch: gate.epoch, generation: randomUUID() }
+      const route = { ...direct, attempt: ticket.attempt, binding: grant.route.binding, policy: grant.policy }
+      const closed = { ...route, proxy_udp: { ...relay, phase: 'installed_closed' } }
+      await expect(work.confirm(ticket, token, closed)).resolves.toBe('release_udp')
+      const open = { ...route, proxy_udp: { ...relay, phase: 'open' } }
+      await expect(replica().confirm(ticket, token, open)).resolves.toBe('confirmed')
+      return open
+    }
+    const live = await install(await bind())
+    const rules = {
+      mode: 'enabled' as const,
+      allow_net: ['example.org:443', '[2606:4700:4700::1111]:443'],
+      deny_net: ['1.1.1.1:8443', '[2606:4700:4700::1111]:8443'],
+    }
+    const change = { proxy: 'backup' }
+    const pending = await work.reserveUpdate(target, { rules }, live)
+    await expect(replica().reserveUpdate(target, change, live)).rejects.toMatchObject({ status: 409 })
+    const updated = await install(pending)
+    expect(updated.binding).toEqual(live.binding)
+    await expect(replica().reserveUpdate(target, change, live)).rejects.toMatchObject({ status: 409 })
+    const switched = await install(await replica().reserveUpdate(target, change, updated))
+    expect(switched.binding).not.toEqual(live.binding)
+    expect(switched.policy).toEqual({ ...rules, udp: 'proxy' })
+    expect(await rows()).toMatchObject([{ kind: 'committed', udp: 'proxy', attempt_id: switched.attempt }])
+  })
+
   it('waits for a concurrent policy writer, refuses its stale probe and merges the newly saved rules', async () => {
     const writer = db.createQueryRunner()
     await writer.startTransaction()

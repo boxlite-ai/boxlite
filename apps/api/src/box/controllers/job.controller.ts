@@ -4,7 +4,20 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Controller, Get, Post, Body, Param, Query, UseGuards, Logger, Req, NotFoundException } from '@nestjs/common'
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Param,
+  Query,
+  UseGuards,
+  Logger,
+  Req,
+  NotFoundException,
+  Optional,
+  Header,
+} from '@nestjs/common'
 import { Request } from 'express'
 import { ApiOAuth2, ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiParam, ApiQuery } from '@nestjs/swagger'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
@@ -18,6 +31,8 @@ import {
   PollJobsResponseDto,
   UpdateJobStatusDto,
 } from '../dto/job.dto'
+import { ProxyWorkStore, Ticket } from '../outbound-proxy/proxy-work.store'
+import { PROXY_CAPABILITY } from '../utils/proxy-runner'
 import { JobService } from '../services/job.service'
 import { JobAccessGuard } from '../guards/job-access.guard'
 import { claimableOutbound, hasExtendedOutbound } from '../utils/extended-outbound'
@@ -31,7 +46,10 @@ import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
 export class JobController {
   private readonly logger = new Logger(JobController.name)
 
-  constructor(private readonly jobService: JobService) {}
+  constructor(
+    private readonly jobService: JobService,
+    @Optional() private readonly proxyWork?: ProxyWorkStore,
+  ) {}
 
   @Get()
   @ApiOperation({
@@ -85,6 +103,7 @@ export class JobController {
   }
 
   @Get('poll')
+  @Header('Cache-Control', 'no-store')
   @ApiOperation({
     summary: 'Long poll for jobs',
     operationId: 'pollJobs',
@@ -122,7 +141,7 @@ export class JobController {
     @Query('timeout') timeout?: number,
     @Query('limit') limit?: number,
     @Query('capabilities') capabilities?: string,
-  ): Promise<PollJobsResponseDto> {
+  ): Promise<PollJobsResponseDto & { proxyTicket?: Ticket }> {
     this.logger.debug(`Runner ${runnerContext.runnerId} polling for jobs (timeout: ${timeout}s, limit: ${limit})`)
 
     const timeoutSeconds = timeout ? Math.min(Number(timeout), 60) : 30
@@ -141,15 +160,30 @@ export class JobController {
     req.on('close', onClose)
 
     try {
+      // Only the ticket travels with the ordinary batch. Authorization and
+      // receipts still require the primary reference and the assigned Runner.
+      const capable = this.proxyWork && declaredCapabilities.includes(PROXY_CAPABILITY)
+      const token = capable && /^Bearer ([^\s]+)$/i.exec(req.headers?.authorization ?? '')?.[1]
+      let proxyTicket: Ticket | undefined
+      if (token && this.proxyWork) {
+        try {
+          proxyTicket = await this.proxyWork.poll(runnerContext.runnerId, token)
+        } catch {
+          // A stale health report or missing grant must not strand ordinary jobs.
+          this.logger.debug('Proxy dispatch unavailable for this poll')
+        }
+      }
+      // Bound recovery after a lost Redis wakeup below the operation deadline.
+      const wait = proxyTicket ? 0 : token ? Math.min(timeoutSeconds, 5) : timeoutSeconds
       const jobs = await this.jobService.pollJobs(
         runnerContext.runnerId,
         limitNumber,
-        timeoutSeconds,
+        wait,
         abortController.signal,
         declaredCapabilities,
       )
       this.logger.debug(`Returning ${jobs.length} jobs to runner ${runnerContext.runnerId}`)
-      return { jobs }
+      return proxyTicket ? { jobs, proxyTicket } : { jobs }
     } catch (error) {
       if (abortController.signal.aborted) {
         this.logger.debug(`Polling aborted for disconnected runner ${runnerContext.runnerId}`)

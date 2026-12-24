@@ -14,6 +14,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxLookupCacheInvalidationService } from '../services/box-lookup-cache-invalidation.service'
 import { BoxService } from '../services/box.service'
 import { BOX_LOOKUP_CACHE_TTL_MS } from '../utils/box-lookup-cache.util'
+import { createProxySchema } from '../tests/proxy-schema'
 import { BoxRepository } from './box.repository'
 
 const withPostgres = process.env.DB_HOST ? describe : describe.skip
@@ -41,6 +42,7 @@ withPostgres('outbound replacement commit acknowledgement', () => {
     await db.query(`CREATE SCHEMA "${schema}"`)
     created = true
     await db.synchronize()
+    await createProxySchema(db)
   })
 
   afterAll(async () => {

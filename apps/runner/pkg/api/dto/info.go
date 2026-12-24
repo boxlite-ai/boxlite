@@ -10,6 +10,8 @@ const (
 	SyncExecCapability           = "sync-exec"
 )
 
+const OutboundProxyCapability = "outbound-proxy-v2"
+
 const DirectCreateCapability = "direct-create-v1"
 
 // CompiledCapabilities lists what this binary supports regardless of runtime

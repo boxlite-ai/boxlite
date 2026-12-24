@@ -30,7 +30,7 @@ export class OrganizationAccessGuard implements CanActivate {
 
   constructor(
     private readonly organizationService: OrganizationService,
-    private readonly organizationUserService: OrganizationUserService,
+    protected readonly organizationUserService: OrganizationUserService,
   ) {}
 
   @WithInstrumentation('auth.organization_access')

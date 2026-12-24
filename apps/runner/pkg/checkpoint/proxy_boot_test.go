@@ -45,6 +45,9 @@ func TestProxyRetirementResumesUnderTargetLease(t *testing.T) {
 	}
 	stale := owner
 	stale.Epoch = uuid.NewString()
+	if !errors.Is(l.ConfirmInstalledBoot(stale), ErrProxyOwner) {
+		t.Fatal("another boot settled an outstanding claim")
+	}
 	if !errors.Is(l.RetireProxyBoot(stale, remove, cleanup), ErrProxyOwner) {
 		t.Fatal("wrong boot allowed")
 	}

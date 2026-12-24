@@ -48,18 +48,12 @@ func (l *TargetLease) proxyState(owner ProxyBoot) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	f, err := regularFile(path)
+	r, err := l.readProxyBoot(owner.Box)
 	if errors.Is(err, os.ErrNotExist) {
 		return path, "", nil
 	}
 	if err != nil {
 		return "", "", err
-	}
-	defer f.Close()
-	var r proxyRecord
-	data, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil || len(data) > 4096 || json.Unmarshal(data, &r) != nil || r.State == "" {
-		return "", "", ErrProxyOwner
 	}
 	if r.Owner != owner {
 		if r.Owner.Box == owner.Box && (r.State == "retired" || r.State == "started") && r.Owner.Attempt != owner.Attempt && r.Owner.Epoch != owner.Epoch {
@@ -135,4 +129,57 @@ func (l *TargetLease) RetireProxyBoot(owner ProxyBoot, remove func(string) error
 	default:
 		return fmt.Errorf("%w: no matching cleanup record", ErrProxyOwner)
 	}
+}
+
+// ProxyBootFor reads the original native ID even after a partial removal.
+func (l *TargetLease) ProxyBootFor(box, runner, epoch, attempt string) (ProxyBoot, error) {
+	record, err := l.readProxyBoot(box)
+	if err != nil {
+		return ProxyBoot{}, err
+	}
+	o := record.Owner
+	if o.Runner != runner || o.Epoch != epoch || o.Attempt != attempt {
+		return ProxyBoot{}, ErrProxyOwner
+	}
+	return o, nil
+}
+
+// A new stop or update grant is issued only after the primary has
+// committed this boot. Reconcile a lost acknowledgement under the same
+// lease. An ordinary direct boot has no journal of its own.
+func (l *TargetLease) ConfirmInstalledBoot(boot ProxyBoot) error {
+	record, err := l.readProxyBoot(boot.Box)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if record.Owner != boot {
+		if record.Owner.Epoch != boot.Epoch && (record.State == "started" || record.State == "retired") {
+			return nil
+		}
+		return ErrProxyOwner
+	}
+	return l.CommitProxyBoot(boot)
+}
+
+func (l *TargetLease) readProxyBoot(box string) (proxyRecord, error) {
+	if l.file == nil || l.target != box {
+		return proxyRecord{}, ErrProxyOwner
+	}
+	file, err := regularFile(l.path + ".boot")
+	if err != nil {
+		return proxyRecord{}, err
+	}
+	defer file.Close()
+	var record proxyRecord
+	data, err := io.ReadAll(io.LimitReader(file, 4097))
+	if err != nil || len(data) > 4096 || json.Unmarshal(data, &record) != nil || record.State == "" {
+		return proxyRecord{}, ErrProxyOwner
+	}
+	if _, err = l.proxyPath(record.Owner); err != nil {
+		return proxyRecord{}, err
+	}
+	return record, nil
 }

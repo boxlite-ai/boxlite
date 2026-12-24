@@ -482,7 +482,12 @@ The pending reference contains the organization, assigned Runner, boot epoch, op
 For unchanged rules the pending record stores one rule set. A null target policy inherits the expected rules and applies the target UDP preference.
 Rule replacements keep both sets for exact receipt checks. Finish pending operations before downgrading to a reader that requires both sets.
 
-A Runner can recover the same operation by polling the primary after losing a notification.
+A V2 Runner advertises proxy support only with an HTTPS control plane and a Runner token.
+The usual jobs poll can return a separate proxyTicket alongside ordinary jobs. It contains only the Box, organization, Runner and attempt IDs.
+The Runner obtains a fresh grant after taking the Box lock. Older workers can still request a ticket through the existing exchange.
+
+Redis wakes the poll after a commit. A capable poll waits at most five seconds before checking the primary again if notification is lost.
+When all four proxy workers are busy the poll requests only ordinary jobs. Shutdown stops intake and lets admitted proxy work finish.
 The retry time controls scheduling only. Credentials travel on the authenticated host connection and stay outside the reference.
 
 A boot starts with forwarding closed. The Runtime checks the bridge receipt and saves the installation before requesting a release.
@@ -491,6 +496,14 @@ The same ordering protects a new UDP relay, whose release must also match its ge
 
 An expired boot cannot publish a running Box. Match the allocation before removing its native Box and volume records.
 The Runner saves cleanup progress under the existing target lease so a retry can finish volume cleanup without repeating removal.
+
+The proxy work endpoint uses the same Runner-only authentication as ordinary job polling.
+A repeated opening receipt must match the committed attempt, Runner, binding and policy.
+The API acknowledges an exact replay without repeating the state change or notification.
+
+If the Runner missed that acknowledgement, a later stop or update grant can confirm the installed boot under the target lease.
+The grant must match the local Box, Runner, epoch and boot generation.
+Ordinary job callbacks cannot finalize that boot or destroy its active disk.
 
 ### Stopped disks
 

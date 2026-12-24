@@ -36,6 +36,15 @@ enum Request {
         route: Box<ManagedProxyRoute>,
         udp: ProxyUdp,
     },
+    CheckFull,
+    Stop {
+        owner: Operation,
+    },
+    RollbackBoot {
+        owner: Operation,
+        #[serde(deserialize_with = "Option::deserialize")]
+        predecessor: Option<Operation>,
+    },
     Inspect,
     Apply {
         owner: Operation,
@@ -92,6 +101,56 @@ impl BoxImpl {
         let command: Request = serde_json::from_str(request)
             .map_err(|_| BoxliteError::InvalidArgument("Invalid Runner proxy operation".into()))?;
         let command = match command {
+            Request::CheckFull => {
+                let _lock = self.enter_operation().await?;
+                if self
+                    .runtime
+                    .box_manager
+                    .store()
+                    .proxy_pin(self.id().as_str())?
+                    .is_some()
+                {
+                    return Err(conflict());
+                }
+                return Ok("{}".into());
+            }
+            Request::Stop { owner } => {
+                let lock = Arc::new(self.enter_operation().await?);
+                let pin = self
+                    .runtime
+                    .box_manager
+                    .store()
+                    .proxy_pin(self.id().as_str())?;
+                if !matches!(pin, Some(Pin::Installed { operation, .. }) if operation == owner) {
+                    return Err(conflict());
+                }
+                if self.state.read().status != BoxStatus::Stopped {
+                    self.stop_inner_with_guard(None, Some(lock)).await?;
+                }
+                return Ok("{}".into());
+            }
+            Request::RollbackBoot { owner, predecessor } => {
+                let lock = Arc::new(self.enter_operation().await?);
+                let store = self.runtime.box_manager.store();
+                let id = self.id().as_str();
+                let pin = store.proxy_pin(id)?;
+                let current = pin.as_ref().map(Pin::operation);
+                if current != Some(&owner) && current != predecessor.as_ref() {
+                    return Err(conflict());
+                }
+                if self.state.read().status == BoxStatus::Running {
+                    if current != Some(&owner) {
+                        return Err(conflict());
+                    }
+                    self.stop_inner_with_guard(None, Some(lock.clone())).await?;
+                }
+                let state = self.refresh_state()?;
+                if !state.status.can_start() || state.pid.is_some() {
+                    return Err(conflict());
+                }
+                store.rollback_boot(id, &owner, predecessor)?;
+                return Ok("{}".into());
+            }
             Request::Direct => {
                 self.start_with_network(Some(Box::new(crate::litebox::init::ProxyBoot {
                     organization: String::new(),
@@ -100,7 +159,9 @@ impl BoxImpl {
                     launch: Launch::Direct {},
                 })))
                 .await?;
-                Request::Inspect
+                // Ordinary creation publishes StartedAt on success. A separate
+                // inspection is required only before a later binding.
+                return Ok("{}".into());
             }
             Request::Boot {
                 organization,

@@ -175,3 +175,32 @@ describe('JobController runner status updates', () => {
     )
   })
 })
+
+describe('V2 job intake', () => {
+  const runner = { runnerId: 'runner-1' } as RunnerContext
+  const req = { headers: { authorization: 'Bearer ' + runner.runnerId }, on: jest.fn(), off: jest.fn() }
+  const ticket = { runnerId: runner.runnerId, organizationId: 'org', boxId: 'box', attempt: 'attempt' }
+
+  it('returns an authorized reference alongside ordinary jobs without waiting or exposing a grant', async () => {
+    const work = { poll: jest.fn().mockResolvedValue(ticket) }
+    const jobs = { pollJobs: jest.fn().mockResolvedValue([{ id: 'ordinary' }]) }
+    const controller = new JobController(jobs as any, work as any)
+    const response = await controller.pollJobs(req as any, runner, 30, 10, 'extended-outbound,outbound-proxy-v2')
+    expect(response).toEqual({ jobs: [{ id: 'ordinary' }], proxyTicket: ticket })
+    expect(work.poll).toHaveBeenCalledWith(runner.runnerId, runner.runnerId)
+    expect(jobs.pollJobs.mock.calls[0][2]).toBe(0)
+  })
+
+  it('keeps ordinary jobs available to old workers and when proxy dispatch fails', async () => {
+    const work = { poll: jest.fn().mockRejectedValue(new Error('unavailable')) }
+    const jobs = { pollJobs: jest.fn().mockResolvedValue([{ id: 'ordinary' }]) }
+    const controller = new JobController(jobs as any, work as any)
+    expect(await controller.pollJobs(req as any, runner, 30, 10)).toEqual({ jobs: [{ id: 'ordinary' }] })
+    expect(work.poll).not.toHaveBeenCalled()
+    expect(jobs.pollJobs.mock.calls[0][2]).toBe(30)
+    expect(await controller.pollJobs(req as any, runner, 30, 10, 'outbound-proxy-v2')).toEqual({
+      jobs: [{ id: 'ordinary' }],
+    })
+    expect(work.poll).toHaveBeenCalledTimes(1)
+  })
+})

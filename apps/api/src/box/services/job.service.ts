@@ -396,6 +396,10 @@ export class JobService implements OnModuleDestroy {
       return claimedJobs
     }
 
+    // Redis BRPOP with zero would wait forever. A ready proxy ticket only
+    // needs the immediate ordinary claim above.
+    if (timeoutSeconds === 0) return []
+
     // STEP 2: No existing jobs - wait for notification via Redis BRPOP
     // Create a new dedicated Redis client for this BRPOP to support concurrent polling from multiple runners
     // Each runner gets its own connection, preventing blocking issues

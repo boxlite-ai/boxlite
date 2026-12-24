@@ -187,7 +187,11 @@ describe('OrganizationRoleService access cache invalidation', () => {
     const { service, redis, manager } = makeService(found, { emitAsync })
     manager.find.mockResolvedValue([{ userId: 'user-1', assignedRoles: [] }])
 
-    const update = service.update('org-1', 'role-1', { name: 'ops', description: '', permissions: [] })
+    const update = service.update('org-1', 'role-1', {
+      name: 'ops',
+      description: '',
+      permissions: [OrganizationResourcePermission.DELETE_BOXES],
+    })
     await new Promise(setImmediate)
     const invalidated = redis.eval.mock.calls.length
     clearKeys()
@@ -199,7 +203,11 @@ describe('OrganizationRoleService access cache invalidation', () => {
   it('touches no cache when the role has no assigned members', async () => {
     const { service, redis } = makeService(role([]))
 
-    await service.update('org-1', 'role-1', { name: 'ops', description: '', permissions: [] })
+    await service.update('org-1', 'role-1', {
+      name: 'ops',
+      description: '',
+      permissions: [OrganizationResourcePermission.WRITE_BOXES],
+    })
 
     expect(redis.eval).not.toHaveBeenCalled()
   })

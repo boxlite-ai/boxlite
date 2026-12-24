@@ -196,6 +196,34 @@ impl BoxStore {
         self.replace_pin(id, Some(installed), None, None)
     }
 
+    #[cfg(feature = "runner-internal")]
+    pub(crate) fn rollback_boot(
+        &self,
+        id: &str,
+        owner: &Operation,
+        predecessor: Option<Operation>,
+    ) -> BoxliteResult<()> {
+        let pin = self.proxy_pin(id)?;
+        if pin.as_ref().map(Pin::operation) == predecessor.as_ref() {
+            return Ok(());
+        }
+        if pin.as_ref().map(Pin::operation) != Some(owner)
+            || predecessor.as_ref().is_some_and(|p| {
+                p.organization != owner.organization
+                    || p.runner != owner.runner
+                    || p.attempt == owner.attempt
+                    || p.binding.is_none()
+            })
+        {
+            return Err(conflict());
+        }
+        let stopped = predecessor.map(|operation| Pin::Installed {
+            operation,
+            relay: None,
+        });
+        self.replace_pin(id, pin.as_ref(), stopped.as_ref(), None)
+    }
+
     fn replace_pin(
         &self,
         id: &str,

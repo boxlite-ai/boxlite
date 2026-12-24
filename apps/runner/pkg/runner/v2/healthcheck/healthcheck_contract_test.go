@@ -12,6 +12,21 @@ import (
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 )
 
+func TestHealthcheckWithoutProxyChannel(t *testing.T) {
+	for _, address := range []string{"http://runner.test/api", "https://runner.test/api"} {
+		config := apiclient.NewConfiguration()
+		config.Servers = apiclient.ServerConfigurations{{URL: address}}
+		if address == "http://runner.test/api" {
+			config.AddDefaultHeader("Authorization", "Bearer "+t.Name())
+		}
+		s := &Service{client: apiclient.NewAPIClient(config)}
+		got := s.newHealthcheck(false).GetCapabilities()
+		if slices.Contains(got, "outbound-proxy-v2") || !slices.Contains(got, "extended-outbound") {
+			t.Fatalf("%s reported %v", address, got)
+		}
+	}
+}
+
 func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	t.Setenv("GCP_PROJECT_ID", "")
 	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "")
@@ -20,7 +35,7 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	payloads := make(chan map[string]any, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Error(err)
@@ -33,6 +48,8 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	t.Cleanup(server.Close)
 	config := apiclient.NewConfiguration()
 	config.Servers = apiclient.ServerConfigurations{{URL: server.URL}}
+	config.HTTPClient = server.Client()
+	config.AddDefaultHeader("Authorization", "Bearer "+t.Name())
 	client := apiclient.NewAPIClient(config)
 	service := &Service{client: client, domain: "runner.test", apiPort: 8080, proxyPort: 8081}
 	healthcheck := service.newHealthcheck(false)
@@ -42,7 +59,7 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	}
 	payload := <-payloads
 	got, present := payload["capabilities"].([]any)
-	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration", "extended-outbound"}
+	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration", "extended-outbound", "outbound-proxy-v2"}
 	if !present || !slices.Equal(got, want) {
 		t.Fatalf("capabilities = %v (present=%t), want %v; body = %v", got, present, want, payload)
 	}
@@ -52,6 +69,9 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := (<-payloads)["capabilities"].([]any)
+		if !slices.Contains(got, any("outbound-proxy-v2")) {
+			t.Fatalf("proxy capability lost on dual-stack setting %s: %v", enabled, got)
+		}
 		if slices.Contains(got, any("extended_dual_stack")) != (enabled == "1") {
 			t.Fatalf("live capability did not follow %s: %v", enabled, got)
 		}

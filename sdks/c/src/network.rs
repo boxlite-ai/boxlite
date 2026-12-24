@@ -76,6 +76,39 @@ fn policy_result(
     }
 }
 
+/// Run one local, Runner-authorized operation without exposing a public SDK method.
+///
+/// # Safety
+/// The handle and NUL-terminated request must remain valid throughout the call.
+/// The caller owns the returned receipt and releases it with boxlite_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_proxy(
+    handle: *mut CBoxHandle,
+    request: *const c_char,
+    out_error: *mut CBoxliteError,
+) -> *mut c_char {
+    let result = (|| {
+        let handle = unsafe { handle.as_ref() }.ok_or_else(|| null_pointer_error("handle"))?;
+        if request.is_null() {
+            return Err(null_pointer_error("request"));
+        }
+        let input = unsafe { CStr::from_ptr(request) }
+            .to_str()
+            .map_err(|_| BoxliteError::InvalidArgument("Invalid proxy request".into()))?;
+        let proof = handle
+            .tokio_rt
+            .block_on(handle.handle.runner_proxy(input))?;
+        CString::new(proof).map_err(|_| BoxliteError::InvalidState("Invalid proxy proof".into()))
+    })();
+    match result {
+        Ok(proof) => proof.into_raw(),
+        Err(error) => {
+            unsafe { write_error(out_error, error) };
+            ptr::null_mut()
+        }
+    }
+}
+
 /// Replace inbound policy from {"mode":"enabled","allow_net":[]}.
 /// Blocks until applied or rejected. Strings are borrowed for the call.
 #[unsafe(no_mangle)]

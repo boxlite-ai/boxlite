@@ -50,6 +50,10 @@ export enum OrganizationResourcePermission {
   DELETE_APPS = 'delete:apps',
   WRITE_SECRETS = 'write:secrets',
   READ_SECRETS = 'read:secrets',
+
+  WRITE_PROXIES = 'write:proxies',
+  DELETE_PROXIES = 'delete:proxies',
+  READ_PROXIES = 'read:proxies',
   WRITE_WEBHOOKS = 'write:webhooks',
 }
 

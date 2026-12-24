@@ -45,7 +45,7 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	service, err := NewService(&PollerServiceConfig{
 		PollTimeout:  time.Second,
 		PollLimit:    10,
-		Capabilities: dto.CompiledCapabilities(),
+		Capabilities: append(dto.CompiledCapabilities(), dto.OutboundProxyCapability),
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -56,7 +56,7 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pollJobs failed: %v", err)
 	}
-	if len(jobs) != 0 {
+	if len(jobs.Jobs) != 0 {
 		t.Fatalf("jobs = %v, want none", jobs)
 	}
 
