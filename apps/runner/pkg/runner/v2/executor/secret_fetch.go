@@ -118,20 +118,33 @@ func newSecretFetcher(baseURL, attestor string) *secretFetcher {
 	}
 }
 
-func (f *secretFetcher) fetch(ctx context.Context, boxID, credential string, requested []dto.SecretDTO) ([]dto.SecretDTO, error) {
+func (f *secretFetcher) identity(ctx context.Context) (string, error) {
+	if f == nil {
+		return "", fmt.Errorf("secret server configuration unavailable")
+	}
 	base, err := url.Parse(f.baseURL)
 	if err != nil || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" ||
 		(base.Scheme != "https" && !(base.Scheme == "http" && (base.Hostname() == "localhost" || net.ParseIP(base.Hostname()).IsLoopback()))) {
-		return nil, fmt.Errorf("invalid SECRET_SERVER_URL")
+		return "", fmt.Errorf("invalid SECRET_SERVER_URL")
 	}
 	if f.attestor != "" && f.attestor != "gcp_iit" {
-		return nil, fmt.Errorf("unsupported runner attestor")
+		return "", fmt.Errorf("unsupported runner attestor")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	identity, err := f.metadata.GetWithContext(ctx, "instance/service-accounts/default/identity?audience="+url.QueryEscape(f.baseURL)+"&format=full")
 	if err != nil || strings.TrimSpace(identity) == "" {
-		return nil, fmt.Errorf("attestation_failed")
+		return "", fmt.Errorf("attestation_failed")
+	}
+	return identity, nil
+}
+
+func (f *secretFetcher) fetch(ctx context.Context, boxID, credential string, requested []dto.SecretDTO) ([]dto.SecretDTO, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	identity, err := f.identity(ctx)
+	if err != nil {
+		return nil, err
 	}
 	body, _ := json.Marshal(struct {
 		Credential string `json:"credential"`

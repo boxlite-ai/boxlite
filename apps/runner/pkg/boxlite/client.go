@@ -23,6 +23,7 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
@@ -885,7 +886,15 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
-	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
+	migration, err := operation.PublishedMigration()
+	if err != nil {
+		return "", err
+	}
+	if migration != nil && migration.Bindings != nil && len(migration.Bindings.Volumes) != 0 {
+		if err := c.prepareMigratedVolumes(ctx, migration, metadata); err != nil {
+			return "", err
+		}
+	} else if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
 		if isFilestoreVolumePreparationError(err) {
 			return "", err
 		}
@@ -910,6 +919,14 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 
 // Stop stops a running box.
 func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
+	return c.stop(ctx, boxId, nil)
+}
+
+func (c *Client) StopForMigration(ctx context.Context, boxId string, preflight checkpoint.DrainStop) error {
+	return c.stop(ctx, boxId, &preflight)
+}
+
+func (c *Client) stop(ctx context.Context, boxId string, preflight *checkpoint.DrainStop) error {
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
 	if err != nil {
 		return err
@@ -919,6 +936,25 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 	bx, err := c.getOrFetchBox(ctx, boxId)
 	if err != nil {
 		return err
+	}
+	if preflight != nil {
+		// Verify the handle about to be stopped, under the existing lifecycle
+		// lease. A public name can refer to a replacement since preflight.
+		info, err := c.nativeBoxInfo(ctx, boxId)
+		if err != nil {
+			return err
+		}
+		if info.State == boxlite.StateStopped && info.ID == preflight.Source.NativeID {
+			return nil
+		}
+		if info.State != boxlite.StateRunning {
+			return fmt.Errorf("migration source is not running")
+		}
+		actual, err := c.inspectMigration(ctx, info, bx, preflight.Bindings)
+		if err != nil || actual != preflight.Source ||
+			(preflight.ExpiresAt != 0 && time.Now().UnixMilli() >= preflight.ExpiresAt) {
+			return checkpoint.ErrDrainChanged
+		}
 	}
 	c.mu.Lock()
 	c.cancelFileUploadsLocked(boxId)

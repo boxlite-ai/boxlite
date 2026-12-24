@@ -556,6 +556,30 @@ impl ImageStore {
         self.resolve(image_ref, CacheUse::First).await
     }
 
+    /// A miss on the first candidate would contact its registry before trying
+    /// another registry. Only a local hit proves what an offline restart uses.
+    pub(super) async fn cached_restart(
+        &self,
+        image_ref: &str,
+    ) -> BoxliteResult<Option<(String, Arc<ImageConfiguration>)>> {
+        let Some(reference) = super::ReferenceIter::new(image_ref, &self.registries)
+            .map_err(|e| BoxliteError::Storage(format!("invalid image reference: {e}")))?
+            .next()
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .lookup_manifest(&reference, &reference.whole(), CacheNeed::Restart)
+            .await?
+            .and_then(|m| {
+                let pin = match reference.digest() {
+                    Some(digest) => super::pinned_ref(image_ref, digest),
+                    None => digest_key(&reference, &m),
+                };
+                Some((pin, m.verified_config?))
+            }))
+    }
+
     /// Resolve an image against its registry even when it is cached, keeping
     /// the cached copy for when the registry gives no answer.
     ///
@@ -886,7 +910,7 @@ impl ImageStore {
 
                 // Select platform-specific manifest descriptor using unified function
                 let platform_manifest =
-                    self.select_platform_manifest(&child_index, platform_os, platform_arch)?;
+                    Self::select_platform_manifest(&child_index, platform_os, platform_arch)?;
 
                 tracing::info!(
                     "Selected platform-specific manifest: {}",
@@ -934,9 +958,39 @@ impl ImageStore {
         reference: &Reference,
         image_ref: &str,
     ) -> BoxliteResult<Option<ImageManifest>> {
+        self.lookup_manifest(reference, image_ref, CacheNeed::Image)
+            .await
+    }
+
+    async fn lookup_manifest(
+        &self,
+        reference: &Reference,
+        image_ref: &str,
+        need: CacheNeed,
+    ) -> BoxliteResult<Option<ImageManifest>> {
         loop {
             let (snapshot_gen, snapshot_evict_gen, storage, mut manifest) = {
                 let inner = self.inner.read().await;
+                // The disk already has the files. A recorded digest can use
+                // its verified config even when layers have been evicted.
+                // Never publish a configuration-only hit as a complete image.
+                if let CacheNeed::Restart = need
+                    && let Some(digest) = reference.digest()
+                {
+                    let Some(cached) = inner.index.get(image_ref)? else {
+                        return Ok(None);
+                    };
+                    if !cached.complete
+                        || !inner.storage.has_manifest(&cached.manifest_digest)
+                        || !inner.storage.has_config(&cached.config_digest)
+                        || !Self::matches_pin(&inner.storage, digest, &cached.manifest_digest)?
+                    {
+                        return Ok(None);
+                    }
+                    return self
+                        .load_manifest_from_disk(&inner, &cached, None)
+                        .map(Some);
+                }
                 if let Some(entry) = inner.verified.get(image_ref) {
                     return Ok(Some(entry.manifest.clone()));
                 }
@@ -1566,7 +1620,7 @@ impl ImageStore {
             std::env::consts::ARCH
         );
 
-        let platform_manifest = self.select_platform_manifest(index, platform_os, platform_arch)?;
+        let platform_manifest = Self::select_platform_manifest(index, platform_os, platform_arch)?;
 
         let platform_ref = build_platform_ref(reference, &platform_manifest.digest);
         let platform_reference: Reference = platform_ref
@@ -1621,8 +1675,29 @@ impl ImageStore {
         (os, arch)
     }
 
+    /// A pin names either the platform manifest itself or the index that
+    /// selected it. An alias alone cannot establish the latter relationship.
+    pub(super) fn matches_pin(
+        storage: &ImageStorage,
+        pin: &str,
+        selected: &str,
+    ) -> BoxliteResult<bool> {
+        crate::runtime::images::checked_digest(pin)?;
+        if pin == selected {
+            return Ok(true);
+        }
+        if !storage.has_manifest(pin) {
+            return Ok(false);
+        }
+        let oci_client::manifest::OciManifest::ImageIndex(index) = storage.load_manifest(pin)?
+        else {
+            return Ok(false);
+        };
+        let (os, arch) = Self::detect_platform();
+        Ok(Self::select_platform_manifest(&index, os, arch)?.digest == selected)
+    }
+
     fn select_platform_manifest<'b>(
-        &self,
         index: &'b oci_client::manifest::OciImageIndex,
         platform_os: &str,
         platform_arch: &str,
@@ -2070,6 +2145,11 @@ fn digest_key(reference: &Reference, manifest: &ImageManifest) -> String {
         manifest.manifest_digest.clone(),
     )
     .whole()
+}
+
+enum CacheNeed {
+    Image,
+    Restart,
 }
 
 type ResolveKey = (String, CacheUse);
@@ -3630,11 +3710,60 @@ pub(super) mod tests {
             .await
             .expect("the ref is still cached");
         assert_eq!(by_ref.manifest_digest, first.manifest_digest);
+        assert_eq!(
+            store
+                .cached_restart(&image_ref)
+                .await
+                .unwrap()
+                .map(|(pin, _)| pin),
+            Some(format!("127.0.0.1:1/acme/app@{}", first.manifest_digest))
+        );
         let by_digest = store
             .pull(&format!("127.0.0.1:1/acme/app@{newer_digest}"))
             .await
             .expect("the newer build is found by its digest");
         assert_eq!(by_digest.manifest_digest, newer_digest);
+    }
+
+    #[tokio::test]
+    async fn pinned_restart_needs_the_verified_config_but_no_layer_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, tag, seeded) = store_with_cached_image(&dir, "127.0.0.1:1").await;
+        let pin = digest_key(&tag.parse().unwrap(), &seeded);
+        let build = seed_cached_build(&store, &pin, &seeded.manifest_digest).await;
+        let storage = store.storage().await;
+        std::fs::remove_file(storage.layer_tarball_path(&build.layers[0].digest)).unwrap();
+        let (found, _) = store
+            .cached_restart(&pin)
+            .await
+            .unwrap()
+            .expect("missing image defaults");
+        assert_eq!(found, pin);
+        assert!(
+            store
+                .cached_manifest(&pin.parse().unwrap(), &pin)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(storage.config_path(&build.config_digest), b"{}").unwrap();
+        let err = store.cached_restart(&pin).await.unwrap_err();
+        assert!(err.to_string().contains("digest mismatch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn cached_restart_pin_never_resolves_a_missing_tag_from_the_registry() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let host = server.local_addr().unwrap().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _, _) = store_with_cached_image(&dir, &host).await;
+        let missing = format!("{host}/acme/app:missing");
+        assert!(store.cached_restart(&missing).await.unwrap().is_none());
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]

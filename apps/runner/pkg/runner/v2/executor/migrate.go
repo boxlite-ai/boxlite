@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/backend"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 )
@@ -31,23 +32,24 @@ func (e *Executor) migrationReference(job *apiclient.Job) (checkpoint.Reference,
 
 func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, error) {
 	var check struct {
-		CheckImageAt string `json:"checkImageAt"`
+		CheckImageAt string                        `json:"checkImageAt"`
+		Bindings     *checkpoint.MigrationBindings `json:"bindings"`
 	}
 	if err := e.parsePayload(job.Payload, &check); err != nil {
 		return nil, err
 	}
 	if check.CheckImageAt != "" {
 		source, ok := e.backend.(interface {
-			MigrationSource(context.Context, string) (string, string, error)
+			MigrationSource(context.Context, string, *checkpoint.MigrationBindings) (checkpoint.MigrationSource, error)
 		})
 		if !ok || job.ResourceType != "BACKUP" || job.ResourceId == "" {
 			return nil, fmt.Errorf("invalid migration image check")
 		}
-		pin, mounts, err := source.MigrationSource(ctx, job.ResourceId)
+		result, err := source.MigrationSource(ctx, job.ResourceId, check.Bindings)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]string{"pinnedImage": pin, "agentMounts": mounts}, nil
+		return result, nil
 	}
 	ref, err := e.migrationReference(job)
 	if err != nil {
@@ -58,13 +60,13 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 		return nil, err
 	}
 	exporter, ok := e.backend.(interface {
-		ExportMigration(context.Context, string, string) (checkpoint.CaptureResult, error)
+		ExportMigration(context.Context, string, string, *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error)
 	})
 	if !ok {
 		return nil, fmt.Errorf("backend cannot capture a migration")
 	}
 	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, directory string) (checkpoint.CaptureResult, error) {
-		capture, err := exporter.ExportMigration(ctx, ref.SourceBoxID, directory)
+		capture, err := exporter.ExportMigration(ctx, ref.SourceBoxID, directory, check.Bindings)
 		if err == nil && capture.SourceNativeID == "" {
 			return capture, fmt.Errorf("migration requires the captured native box ID")
 		}
@@ -110,20 +112,38 @@ func (e *Executor) migrationRestore(job *apiclient.Job) (checkpoint.RestoreReque
 }
 
 func (e *Executor) importBox(ctx context.Context, job *apiclient.Job) (any, error) {
+	// Terminal callbacks and replay caches must never retain a delivery token
+	// or inline value. Only use the claim response for this attempt.
+	defer func() { job.Payload = nil }()
 	var probe struct {
-		CheckAgentsFor string `json:"checkAgentsFor"`
+		CheckAgentsFor string                        `json:"checkAgentsFor"`
+		RequiresAgents bool                          `json:"requiresAgents"`
+		RestartPin     string                        `json:"restartPin"`
+		Bindings       *checkpoint.MigrationBindings `json:"bindings"`
+		Secrets        []dto.SecretDTO               `json:"secrets"`
+		Credential     *struct {
+			Token string `json:"token"`
+		} `json:"secretCredential"`
 	}
 	if err := e.parsePayload(job.Payload, &probe); err != nil {
-		return nil, err
+		if job.Payload == nil || *job.Payload == "" {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to unmarshal migration payload")
 	}
 	if probe.CheckAgentsFor != "" {
-		target, ok := e.backend.(interface{ CheckMigrationAgents() error })
-		if !ok || job.ResourceType != "BACKUP" || job.ResourceId == "" {
+		target, ok := e.backend.(interface {
+			CheckMigrationTarget(context.Context, bool, string, *checkpoint.MigrationBindings) error
+		})
+		if !ok || job.ResourceType != "BACKUP" || job.ResourceId == "" || probe.Credential != nil || len(probe.Secrets) != 0 {
 			return nil, fmt.Errorf("invalid migration target check")
 		}
-		err := target.CheckMigrationAgents()
+		err := target.CheckMigrationTarget(ctx, probe.RequiresAgents, probe.RestartPin, probe.Bindings)
+		if err == nil && probe.Bindings != nil && probe.Bindings.SecretServer {
+			_, err = e.secretFetcher.identity(ctx)
+		}
 		if err != nil {
-			e.log.WarnContext(ctx, "destination agents unavailable for migration", "job_id", job.Id, "error", err)
+			e.log.WarnContext(ctx, "destination unavailable for migration", "job_id", job.Id, "error", err)
 		}
 		return map[string]bool{"agentsReady": err == nil}, nil
 	}
@@ -139,6 +159,35 @@ func (e *Executor) importBox(ctx context.Context, job *apiclient.Job) (any, erro
 	restorer, ok := e.backend.(backend.CheckpointRestorer)
 	if !ok {
 		return failed, fmt.Errorf("backend cannot restore a migration")
+	}
+	if req.Bindings != nil && len(req.Bindings.SecretNames) > 0 {
+		if ctx.Value(startupRecoveryKey{}) == true {
+			return failed, fmt.Errorf("migration requires a fresh secret delivery")
+		}
+		if req.Archive.SourceNativeID == "" {
+			return failed, fmt.Errorf("missing migration source identity")
+		}
+		names := req.Bindings.SecretNames
+		if req.Bindings.SecretServer {
+			if probe.Credential == nil || probe.Credential.Token == "" || len(probe.Secrets) != 0 || e.secretFetcher == nil {
+				return failed, fmt.Errorf("invalid migration secret credential")
+			}
+			requested := make([]dto.SecretDTO, len(names))
+			for i, name := range names {
+				requested[i].Name = name
+			}
+			req.Secrets, err = e.secretFetcher.fetch(ctx, req.Target, probe.Credential.Token, requested)
+			if err != nil {
+				return failed, err
+			}
+		} else {
+			if probe.Credential != nil || len(probe.Secrets) != len(names) {
+				return failed, fmt.Errorf("missing inline migration secrets")
+			}
+			req.Secrets = probe.Secrets
+		}
+	} else if probe.Credential != nil || len(probe.Secrets) != 0 {
+		return failed, fmt.Errorf("unexpected migration secrets")
 	}
 	result, err := restorer.RestoreCheckpoint(ctx, req, job.Id, artifacts, e.archiveStore)
 	if err == nil {

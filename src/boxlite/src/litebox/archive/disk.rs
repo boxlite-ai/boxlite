@@ -5,6 +5,7 @@ use super::container::build_zstd_tar_archive;
 use super::container::{extract_with_manifest_precheck, sha256_file};
 use super::format::{ManifestKind, inspect_manifest_kind};
 use crate::disk::constants::filenames as disk_filenames;
+use crate::litebox::migration::DiskRestart;
 use crate::runtime::options::BoxOptions;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
@@ -168,11 +169,23 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> BoxliteResult<ArchiveManifest> {
 pub(crate) fn build_archive(
     output_path: &Path,
     manifest: &ArchiveManifest,
+    runner_restart: Option<DiskRestart>,
     container_disk: &Path,
     compression_level: i32,
 ) -> BoxliteResult<()> {
-    let manifest_bytes = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| BoxliteError::Storage(format!("Failed to serialize manifest: {e}")))?;
+    // Keep Runner metadata separate from the public ArchiveManifest contract.
+    #[derive(Serialize)]
+    struct Export<'a> {
+        #[serde(flatten)]
+        disk: &'a ArchiveManifest,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        runner_restart: Option<DiskRestart>,
+    }
+    let manifest_bytes = serde_json::to_vec_pretty(&Export {
+        disk: manifest,
+        runner_restart,
+    })
+    .map_err(|e| BoxliteError::Storage(format!("Failed to serialize manifest: {e}")))?;
     build_zstd_tar_archive(
         output_path,
         &manifest_bytes,

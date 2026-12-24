@@ -2,6 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import type { Checkpoint, CheckpointArchive } from '../entities/checkpoint.entity'
+import type { Box } from '../entities/box.entity'
+
+export function checkpointPlatformEnv(box: Box, endpoint?: string): Record<string, string> {
+  return {
+    BOXLITE_BOX_ID: box.id,
+    BOXLITE_ORGANIZATION_ID: box.organizationId,
+    BOXLITE_REGION_ID: box.region,
+    ...(endpoint?.trim() ? { BOXLITE_OTEL_ENDPOINT: endpoint.trim() } : {}),
+  }
+}
 
 export function validateArchive(
   value: Record<string, unknown> | null,

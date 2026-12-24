@@ -28,6 +28,9 @@ import (
 )
 
 func checkpointRESTClient(t *testing.T, handler http.HandlerFunc) *Client {
+	if volumeMountBasePathOverride == "" {
+		useVolumeMountBasePath(t, t.TempDir())
+	}
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
@@ -329,7 +332,8 @@ func TestMigrationPreflightNeedsTheSameNativeBoxForMounts(t *testing.T) {
 				}
 				_, _ = io.WriteString(w, checkpointWireBox("native", "source", "running", pin))
 			})
-			image, mounts, err := client.MigrationSource(t.Context(), "source")
+			check, err := client.MigrationSource(t.Context(), "source", nil)
+			image, mounts := check.PinnedImage, check.AgentMounts
 			if err == nil || image != "" || mounts != "" {
 				t.Fatalf("preflight approved an unverifiable source: %q %q %v", image, mounts, err)
 			}
@@ -340,24 +344,9 @@ func TestMigrationPreflightNeedsTheSameNativeBoxForMounts(t *testing.T) {
 	}
 }
 
-func TestMigrationImageNeedsTheOriginalDigestOnARunningBox(t *testing.T) {
-	pinned := "alpine@sha256:" + strings.Repeat("b", 64)
-	for _, tc := range []struct{ image, state, want string }{
-		{"alpine:3.21", "running", ""},
-		{pinned, "running", pinned},
-		{pinned, "stopped", ""},
-	} {
-		client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodGet {
-				t.Errorf("image check mutated the source: %s", r.Method)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, checkpointWireBox("native", "source", tc.state, tc.image))
-		})
-		got, _, err := client.runningImage(t.Context(), "source")
-		if got != tc.want || (err != nil) != (tc.state != "running") {
-			t.Fatalf("image=%s state=%s: got %q, %v", tc.image, tc.state, got, err)
-		}
+func TestMigrationRejectsTagWithoutCachedBuild(t *testing.T) {
+	if _, err := checkpointImage(&sdk.BoxInfo{Image: "alpine:3.21"}); !errors.Is(err, checkpoint.ErrImageDigest) {
+		t.Fatalf("tag alone supplied a digest: %v", err)
 	}
 }
 
@@ -441,12 +430,54 @@ func TestMigrationDiscardStopsAtAnUnverifiedDisk(t *testing.T) {
 			if err := os.WriteFile(disk, []byte("keep"), 0600); err != nil {
 				t.Fatal(err)
 			}
+			if err := client.recordBoxVolumeMounts(t.Context(), "target", []volumeMount{
+				{rootPath: root, hostPath: root, mountPath: "/data", backend: volumeBackendS3},
+			}); err != nil {
+				t.Fatal(err)
+			}
 			err := client.DiscardMigrationSource(t.Context(), "target", id)
 			if err == nil || deletes.Load() != 1 {
 				t.Fatalf("unverified cleanup: deletes=%d err=%v", deletes.Load(), err)
 			}
+			if record, err := client.readBoxVolumeMountRecord("target"); err != nil || len(record.Entries) != 1 {
+				t.Fatalf("cleanup dropped the mount record before confirming disk removal: %#v, %v", record, err)
+			}
 			if data, err := os.ReadFile(disk); err != nil || string(data) != "keep" {
 				t.Fatalf("cleanup changed unverified data: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestMigrationDiscardPreservesLiveDisksAndReplacementMounts(t *testing.T) {
+	for _, state := range []string{"running", "replaced", "absent"} {
+		t.Run(state, func(t *testing.T) {
+			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected mutation %s", r.Method)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if state == "running" {
+					_, _ = io.WriteString(w, checkpointWireBox("captured", "target", "running", "app"))
+				} else if state == "replaced" && filepath.Base(r.URL.Path) == "target" {
+					_, _ = io.WriteString(w, checkpointWireBox("new-disk", "target", "stopped", "app"))
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"gone"}}`)
+				}
+			})
+			root := t.TempDir()
+			if err := client.recordBoxVolumeMounts(t.Context(), "target", []volumeMount{
+				{rootPath: root, hostPath: root, mountPath: "/data", backend: volumeBackendS3},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.DiscardMigrationSource(t.Context(), "target", "captured"); (err != nil) != (state == "running") {
+				t.Fatalf("discard: %v", err)
+			}
+			record, err := client.readBoxVolumeMountRecord("target")
+			if err != nil || (len(record.Entries) == 0) != (state == "absent") {
+				t.Fatalf("unexpected mount ownership: %#v, %v", record, err)
 			}
 		})
 	}

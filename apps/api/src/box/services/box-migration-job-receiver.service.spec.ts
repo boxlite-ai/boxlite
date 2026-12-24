@@ -39,7 +39,7 @@ function importReceipt() {
     {
       id: 'B',
       state: RunnerState.READY,
-      capabilities: ['checkpoint-migration'],
+      capabilities: ['checkpoint-migration-v2'],
     },
   )
   const stampedAt = new Date(box.updatedAt.getTime() + 1)

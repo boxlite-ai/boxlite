@@ -47,6 +47,11 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
 
+	// The startup GetJob request can replay work claimed by a different
+	// binary. It needs the same capability check as the initial poll.
+	if len(cfg.Capabilities) != 0 {
+		apiClient.GetConfig().AddDefaultHeader("X-BoxLite-Runner-Capabilities", strings.Join(cfg.Capabilities, ","))
+	}
 	return &Service{
 		log:          cfg.Logger.With(slog.String("component", "poller")),
 		pollTimeout:  cfg.PollTimeout,

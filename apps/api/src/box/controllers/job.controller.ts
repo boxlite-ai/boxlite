@@ -4,7 +4,19 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Controller, Get, Post, Body, Param, Query, UseGuards, Logger, Req, NotFoundException } from '@nestjs/common'
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Param,
+  Query,
+  UseGuards,
+  Logger,
+  Req,
+  NotFoundException,
+  Headers,
+} from '@nestjs/common'
 import { Request } from 'express'
 import { ApiOAuth2, ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiParam, ApiQuery } from '@nestjs/swagger'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
@@ -20,6 +32,7 @@ import {
 } from '../dto/job.dto'
 import { JobService } from '../services/job.service'
 import { JobAccessGuard } from '../guards/job-access.guard'
+import { canRunMigrationJob } from '../utils/runner-migration'
 
 @ApiTags('jobs')
 @Controller('jobs')
@@ -175,11 +188,15 @@ export class JobController {
     type: JobDto,
   })
   @UseGuards(JobAccessGuard)
-  async getJob(@RunnerContextDecorator() runnerContext: RunnerContext, @Param('jobId') jobId: string): Promise<JobDto> {
+  async getJob(
+    @RunnerContextDecorator() runnerContext: RunnerContext,
+    @Param('jobId') jobId: string,
+    @Headers('x-boxlite-runner-capabilities') capabilities?: string,
+  ): Promise<JobDto> {
     this.logger.log(`Runner ${runnerContext.runnerId} fetching job ${jobId}`)
 
     const job = await this.jobService.findOne(jobId)
-    if (!job) {
+    if (!job || (job.status === JobStatus.IN_PROGRESS && !canRunMigrationJob(job, capabilities?.split(',') ?? []))) {
       throw new NotFoundException(`Job ${jobId} not found`)
     }
 

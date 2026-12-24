@@ -13,6 +13,7 @@ import (
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
@@ -34,18 +35,18 @@ type migrationCheckBackend struct {
 	agentsReady bool
 }
 
-func (b *migrationCheckBackend) MigrationSource(_ context.Context, id string) (string, string, error) {
+func (b *migrationCheckBackend) MigrationSource(_ context.Context, id string, _ *checkpoint.MigrationBindings) (checkpoint.MigrationSource, error) {
 	b.calls.record("check:%s", id)
 	if b.sourceErr != nil {
-		return "", "", b.sourceErr
+		return checkpoint.MigrationSource{}, b.sourceErr
 	}
 	if b.pinnable {
-		return "app@sha256:" + strings.Repeat("a", 64), "required", nil
+		return checkpoint.MigrationSource{PinnedImage: "app@sha256:" + strings.Repeat("a", 64), AgentMounts: "required"}, nil
 	}
-	return "", "", nil
+	return checkpoint.MigrationSource{}, nil
 }
 
-func (b *migrationCheckBackend) CheckMigrationAgents() error {
+func (b *migrationCheckBackend) CheckMigrationTarget(context.Context, bool, string, *checkpoint.MigrationBindings) error {
 	b.calls.record("prepare-agents")
 	if !b.agentsReady {
 		return errors.New("unavailable")
@@ -138,6 +139,24 @@ type stopBackend struct {
 func (b *stopBackend) Stop(_ context.Context, id string, force bool) error {
 	b.calls.record("stop:%s:%t", id, force)
 	return b.err
+}
+
+func (b *stopBackend) StopForMigration(_ context.Context, id string, check checkpoint.DrainStop) error {
+	b.calls.record("drain:%s:%s", id, check.Source.NativeID)
+	return checkpoint.ErrDrainChanged
+}
+
+func TestMigrationStopReportsChangedSourceWithoutOrdinaryStop(t *testing.T) {
+	h := newHarness(t, nil)
+	h.executor.backend = &stopBackend{fakeBackend: h.backend}
+	job := migrateJob(apiclient.JOBTYPE_STOP_BOX, `{"force":true,"reason":"runner_drain","source":{"sourceNativeId":"first"}}`)
+	job.ResourceType = "BOX"
+	h.executor.Execute(t.Context(), job)
+	report := h.lastReport(t).body
+	if report.Status != apiclient.JOBSTATUS_FAILED || !strings.Contains(report.GetResultMetadata(), `"drainSkipped":true`) ||
+		!equalCalls(h.calls.snapshot(), []string{"drain:box-1:first"}) {
+		t.Fatalf("unexpected stop: %+v, calls %v", report, h.calls.snapshot())
+	}
 }
 
 func TestStopBoxDefaultsToGracefulUnlessForceRequested(t *testing.T) {

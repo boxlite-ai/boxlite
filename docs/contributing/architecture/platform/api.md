@@ -863,9 +863,16 @@ without values. The token uses 32 random bytes and expires 15 minutes after issu
 Boxes without secrets receive no credential. START_BOX reuses runtime state.
 
 The `secret_credential` table stores SHA-256 of the complete token, bound to the
-runner, Box, organization, and granted secret IDs. The job payload temporarily
-stores the bearer token; COMPLETED and FAILED updates remove it in the same
-transaction. Run migration `1794873600000` before deploying the API.
+runner, Box, organization, and granted secret IDs. A CREATE_BOX job temporarily
+stores the bearer token until a COMPLETED or FAILED update removes it
+atomically. Run migration `1794873600000` before deploying the API.
+
+During [Runner drain](#drain-a-runner), only the winning import claim
+receives a credential. The stored job contains no token or secret values.
+
+Issuance and redemption check the active job, operation, target sequence,
+Box version and assigned Runner. Ending the import, canceling drain or
+disabling the target prevents redemption.
 
 `POST /internal/v1/credentials/introspect` accepts `{token, runner_id}`.
 One conditional PostgreSQL UPDATE checks the runner, expiry and unused state
@@ -875,7 +882,7 @@ Invalid requests return only `{active:false}`; a wrong runner does not consume
 the credential. A second valid request is inactive and logs the credential ID
 as a replay warning. Recording logical Box deletion revokes its credentials in
 that same transaction, including deletion during checkpoint recovery. Physical
-deletion also cascades to credentials. Issuance locks the Box row and checks its
+deletion also cascades to credentials. CREATE_BOX issuance locks the Box row and checks its
 runner, organization and deletion state, so deletion cannot leave a newly issued
 credential behind. Credential insertion and CREATE_BOX job insertion share one
 transaction; a rejected duplicate job leaves no extra credential. The `box_id`
@@ -1751,32 +1758,35 @@ The scan ignores inverted intervals and never counts them toward uptime.
 Any gap in the last 72 hours prevents a forced stop. Activity, label edits and
 the time drain began do not reset this clock.
 
-Before queuing a forced stop, the API checks archive configuration, source
-capability, active checkpoint and migration work, and an eligible destination.
-Volumes or secrets block transfer.
+The API requires both Runners to advertise `checkpoint-migration-v2`. It
+checks archive storage, active checkpoint and migration work, and target
+capacity before forcing a stop.
 
-The source checks the original image digest and the mounts that disk export
-would include. The result belongs to that Runner and Box version. Missing
-mount information cannot authorize a forced stop.
+The source reports its native disk ID, restart image and effective
+bindings. Immediately before stopping, it
+compares that evidence with the live Box under the lifecycle lease.
 
 ```text
-72 hours → A checks image and mounts
-           ├─ Missing digest or unsupported mount → keep running
-           ├─ No mounts ────────────────────────────────┐
-           └─ Supported Agent mounts → B prepares tools │
-                                      ├─ unavailable → try another target or wait
-                                      └─ ready ─────────┤
-                                                        ▼
-                                    recheck eligibility → stop → register migration
+72 hours → A checks disk, image and bindings
+           ├─ Unverified image or mount → keep running
+           ├─ No external preparation ───────────────────┐
+           └─ B checks tools, mounts, identity or image  │
+              ├─ unavailable → try another target or wait│
+              └─ ready ──────────────────────────────────┤
+                                                         ▼
+                             recheck eligibility → stop → register migration
 ```
 
-The API matches the target's check to this Box and source job. A positive
+The API matches the target's check to the Box, source job and bindings. A positive
 check lasts at most three minutes. A failed check delays that target for
-five minutes and gives untested candidates priority. A failed source check
-also waits five minutes before retrying the same Box version. A new version
-needs a fresh check. Migration can probe
-eligible Runners beyond the top ten. A pending check occupies only its
-Runner's slot, so another target can respond if that Runner goes offline.
+five minutes and gives untested candidates priority.
+
+A failed source check waits five minutes before retrying the same Box
+version. A new version needs a fresh check.
+
+Migration can probe eligible Runners beyond the top ten. A pending check
+occupies only its Runner's slot, so another target can respond if that
+Runner goes offline.
 
 A retry removes older finished checks that it supersedes. An Agent retry
 keeps checks for other destinations. Capture, restore and cleanup dispatches
@@ -1791,16 +1801,56 @@ The Box keeps its public ID and organization. The source captures
 a disk archive under `CHECKPOINT_ARCHIVE_PREFIX`. A compatible v2 Runner in
 the same region verifies the archive and restores it under that ID.
 
-For a stopped Box with Agent mounts, the API checks the destination against
-the actual export job before assigning a restore sequence. While tools are
-unavailable, the source keeps the archive and the API retries preparation.
-Before the first assignment, the API checks that the probe is still valid
-after reading the locked Runner. Retries stay on the same Runner.
-The import checks the tools again before writing the candidate.
+A stopped Box goes straight to capture. The source uses its recorded
+manifest digest or an immutable image reference.
 
-A stopped source with an unsupported mount or missing digest reports a
-persistent block after cleanup. Changing the source Box or canceling drain
-releases it. Check the reason with the drain status endpoint.
+For an older disk with only a tag, the source can pin the verified local
+configuration that a restart would use. This recovers restart settings
+without establishing the original build. A tag alone with no trustworthy
+local configuration blocks capture.
+
+The private archive carries the flattened disk and any verified image
+defaults for the pin. A destination can start that disk offline and reuse
+its defaults on another move.
+
+If the source only has a digest, the destination must load that build
+before taking ownership. A mutable tag cannot replace a missing recorded
+build.
+
+If a tag-only source lacks verified defaults, restore its original cache.
+The worker rechecks a missing digest after five minutes and retries an
+older protocol's refusal after upgrade.
+
+An unsupported mount requires correcting the source or canceling drain.
+Inspect the drain status endpoint for the blocking reason.
+
+The API authorizes the same Box's ready volumes by ID, organization and
+app scope. It resolves Filestore instances from the configured inventory
+and selects the configured GCS or S3 backend for object storage. The
+[Runner checks the native bindings](../../../../apps/runner/README.md#same-box-migration)
+and transfers the system disk separately.
+
+Both Runners need access to the same storage. Stop closes guest handles
+before capture. Coordinate any other writers to shared volumes separately.
+
+The destination checks managed mounts, Agent tools, secret support and
+any required image pull against the actual export. The API assigns a
+sequence only after the destination passes the required checks.
+
+Import repeats the checks and verifies the candidate. Changing the
+required bindings invalidates the transfer. A retry on the
+same target keeps the original operation, platform variables and sequence.
+
+The winning import claim receives the Box's inline values or a fresh
+single-use Secret Server credential. Issuance checks the active job, target,
+operation, sequence, source ownership and Box version. The stored job and
+recovery listing contain neither values nor tokens.
+
+The credential expires after 15 minutes. A lost delivery needs a fresh attempt.
+
+Redemption rechecks the active import, Runner, operation, target sequence
+and Box version in the same update that consumes it. Canceling drain,
+reassigning the target or finishing the job invalidates any unused grant.
 
 For Box X on Runner A, the API checks the import receipt and the source Box
 stamp before switching ownership to Runner B.
@@ -1834,7 +1884,7 @@ this Box version. If B is the only candidate, it can be selected again.
 
 The migration worker checks pending exports and imports every ten seconds.
 It skips retries for one minute when a source cannot start capture, no
-compatible target is available, or all target Agent checks are in backoff.
+compatible target is available, or all target checks are in backoff.
 The filter runs before choosing the next 100 rows and looking up candidates.
 Concurrent API replicas may still select the same rows. If another replica
 has updated the check time, the later writer skips the stale snapshot.
@@ -1853,7 +1903,7 @@ If B loses eligibility before claiming the first import, the worker fails
 that pending job and releases B for source cleanup. If a poll wins the
 race or a previous attempt could have run, B stays assigned for reconciliation.
 
-The decommission scan expires unclaimed source image and destination Agent
+The decommission scan expires unclaimed source image and destination readiness
 checks on retired or missing Runners and on Runners that have lost the
 required capability. This includes checks queued after retirement. Real
 captures, restores and claimed checks are excluded from probe expiry.
@@ -1874,9 +1924,12 @@ A missing runtime record cannot complete discard while the old disk directory
 still exists. The next cleanup pass checks the captured native ID again.
 
 Before switching protocol versions, cancel active drains, let all migration
-jobs and cleanup finish, and stop old migration workers. The schema migration
-checks for outstanding work in either direction. Configure a shared
-`gs://bucket/prefix/` and grant both Runners access to its migration objects.
+jobs and cleanup finish, and stop old migration workers. Upgrade the API,
+workers and both Runners before resuming drain. The polling binary and the
+binary replaying jobs at startup must both support the protocol.
+
+Configure a shared `gs://bucket/prefix/` and grant both Runners access to
+its migration objects.
 
 ## Runner API
 

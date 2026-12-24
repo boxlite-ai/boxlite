@@ -5,12 +5,15 @@ package boxlite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/boxlite-ai/runner/pkg/validutil"
@@ -39,7 +42,8 @@ func (c *Client) RestoreCheckpoint(ctx context.Context, request checkpoint.Resto
 		Store:      store,
 		Backend: nativeCheckpointRecovery{
 			client: c, target: request.Target, migration: request.Archive.SourceNativeID != "",
-			requiresAgents: request.Archive.RequiresAgents,
+			requiresAgents: request.Archive.RequiresAgents, restartPin: request.Archive.PinnedImage,
+			bindings: request.Bindings, secrets: request.Secrets, restoreKey: request.RestoreKey(),
 		},
 	}
 	return restorer.Restore(ctx, request, attemptID)
@@ -116,7 +120,14 @@ func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID st
 }
 
 func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
+	if _, err := validutil.SafePathElement(target); err != nil {
+		return err
+	}
 	id, err := validutil.SafePathElement(nativeID)
+	if err != nil {
+		return err
+	}
+	mapped, err := c.nativeBoxID(target)
 	if err != nil {
 		return err
 	}
@@ -125,29 +136,45 @@ func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.Tar
 	if err != nil && !boxlite.IsNotFound(err) {
 		return err
 	}
+	ownsRecord := mapped == id
 	if err == nil && info.ID == id {
-		if err := c.removeMigrationDisk(context.WithoutCancel(ctx), lease, target, id); err != nil && !boxlite.IsNotFound(err) {
+		if info.State != boxlite.StateStopped || info.PID != 0 {
+			return fmt.Errorf("migration disk %s is not stopped", id)
+		}
+		ownsRecord = ownsRecord || (mapped == target && info.Name == target)
+		ctx = context.WithoutCancel(ctx)
+		backend := nativeCheckpointRecovery{client: c, target: target}
+		if err := backend.Remove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
+	} else if mapped == target && !ownsRecord {
+		// A retry may find that removal committed before reference cleanup.
+		// Leave the record alone if a replacement owns the public name.
+		_, err = c.runtime.GetInfo(ctx, target)
+		if err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
+		ownsRecord = boxlite.IsNotFound(err)
+	}
+	if err := c.reclaimMigrationDirectory(ctx, id); err != nil {
+		return err
+	}
+	if ownsRecord {
+		instances, err := c.readFilestoreInstancesFromRecord(target)
+		if err != nil {
+			return err
+		}
+		if err := c.removeBoxVolumeMountRecordLocked(ctx, target, instances); err != nil {
 			return err
 		}
 	}
-
-	return c.reclaimMigrationDirectory(ctx, id)
-}
-
-func (c *Client) removeMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
-	mapped, err := c.nativeBoxID(target)
-	if err != nil {
-		return err
-	}
-	if mapped == nativeID {
+	if mapped == id {
 		if err := lease.Invalidate(); err != nil {
 			return err
 		}
-		if err := lease.ClearPublished(); err != nil {
-			return err
-		}
+		return lease.ClearPublished()
 	}
-	return (nativeCheckpointRecovery{client: c, target: target}).Remove(ctx, nativeID)
+	return nil
 }
 
 // This adapter is invoked with the logical target lease already held. Calling
@@ -157,6 +184,10 @@ type nativeCheckpointRecovery struct {
 	target         string
 	migration      bool
 	requiresAgents bool
+	restartPin     string
+	bindings       *checkpoint.MigrationBindings
+	secrets        []dto.SecretDTO
+	restoreKey     string
 }
 
 func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string) (*checkpoint.NativeBox, error) {
@@ -171,17 +202,20 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string
 	if err != nil {
 		return nil, err
 	}
-	if key != "" {
+	if key != "" || (n.migration && target == n.target) {
 		bx, err := n.client.runtime.Get(ctx, info.ID)
 		if err != nil {
 			return nil, err
 		}
 		defer bx.Close()
+		if key == "" {
+			key = n.restoreKey
+		}
 		if info.Name != target || bx.ID() != info.ID || !bx.RunnerMatchesRestore(key) {
 			return nil, fmt.Errorf("cannot verify checkpoint candidate %s for this restore", info.ID)
 		}
 		if n.migration {
-			if err := n.verifyMigrationCandidate(ctx, bx); err != nil {
+			if err := n.verifyMigrationCandidate(ctx, bx, target == n.target); err != nil {
 				return nil, err
 			}
 		}
@@ -200,23 +234,46 @@ func (c *Client) unpublishedCheckpoint(ctx context.Context, lease *checkpoint.Ta
 
 // A source can have an older layout. An interrupted import must already
 // point at the destination directory before replay can publish it.
-func (n nativeCheckpointRecovery) verifyMigrationCandidate(ctx context.Context, bx *boxlite.Box) error {
-	binds, err := n.client.exportedMigrationBinds(ctx, bx)
+func (n nativeCheckpointRecovery) verifyMigrationCandidate(ctx context.Context, bx *boxlite.Box, published bool) error {
+	fields, err := bx.RunnerMigrationSource(ctx)
+	if err != nil {
+		return err
+	}
+	binds, err := n.client.checkMigrationBindings(fields, n.bindings, targetDisk)
 	if err != nil {
 		return err
 	}
 	if (len(binds) > 0) != n.requiresAgents {
 		return fmt.Errorf("migration candidate mounts differ from the archive")
 	}
-	if !n.requiresAgents {
-		return nil
+	if n.requiresAgents {
+		plan, err := n.client.prepareMigrationAgents()
+		if err != nil {
+			return err
+		}
+		if len(binds) != 1 || binds[0].Host != plan.source {
+			return fmt.Errorf("migration candidate does not use the destination Agent directory")
+		}
 	}
-	plan, err := n.client.prepareMigrationAgents()
-	if err != nil {
-		return err
+	var pin string
+	if json.Unmarshal(fields["cachedRestartPin"], &pin) != nil || pin == "" || pin != n.restartPin {
+		return fmt.Errorf("migration candidate lacks the pinned restart configuration")
 	}
-	if len(binds) != 1 || binds[0].Host != plan.source {
-		return fmt.Errorf("migration candidate does not use the destination Agent directory")
+	if n.bindings != nil && len(n.bindings.Volumes) != 0 {
+		volumes := slices.Clone(n.bindings.Volumes)
+		if err := n.client.preflightRecoveryVolumes(ctx, volumes); err != nil {
+			return err
+		}
+		// Publish references only after the journal binds this disk to the
+		// logical Box. A cancelled candidate has no Box record to release.
+		if !published {
+			return nil
+		}
+		mounts, err := n.client.getVolumeMounts(ctx, n.target, volumes)
+		if err != nil {
+			return err
+		}
+		return n.client.recordBoxVolumeMounts(ctx, n.target, mounts)
 	}
 	return nil
 }
@@ -244,7 +301,16 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 	if err != nil {
 		return "", err
 	}
-	bx, err := n.client.runtime.RunnerRestore(ctx, path, name, archive.RestoreKey)
+	var bx *boxlite.Box
+	if n.migration {
+		options, prepareErr := n.migrationOptions(ctx, archive.Artifact)
+		if prepareErr != nil {
+			return "", prepareErr
+		}
+		bx, err = n.client.runtime.RunnerMigrate(ctx, path, name, archive.RestoreKey, archive.Artifact.PinnedImage, options...)
+	} else {
+		bx, err = n.client.runtime.RunnerRestore(ctx, path, name, archive.RestoreKey)
+	}
 	if err != nil {
 		return "", err
 	}

@@ -9,6 +9,7 @@ import { InjectRepository } from '@nestjs/typeorm'
 import { Not, Repository } from 'typeorm'
 
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { isDeepStrictEqual } from 'node:util'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
@@ -26,6 +27,7 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { recordBoxRequested } from '../utils/box-business-event.util'
 import {
   canReceive,
+  MIGRATION_CAPABILITY,
   DRAIN_AFTER_SECONDS,
   exportBlockReason,
   migrationImageChecks,
@@ -35,6 +37,8 @@ import {
   migrationTargets,
 } from '../utils/runner-migration'
 import { JobService } from './job.service'
+import { FilestoreInstanceResolver } from './filestore-instance.resolver'
+import { migrationBindings, ownsMigrationVolumes } from '../utils/migration-bindings'
 import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BoxRepository } from '../repositories/box.repository'
@@ -69,6 +73,7 @@ export class BoxMigrationService {
     private readonly runnerService: RunnerService,
     private readonly jobService: JobService,
     private readonly configService: TypedConfigService,
+    private readonly filestore: FilestoreInstanceResolver,
   ) {}
 
   @Cron(CronExpression.EVERY_MINUTE, { name: MARKER_LOOP })
@@ -116,7 +121,6 @@ export class BoxMigrationService {
       .createQueryBuilder(Box, 'b')
       .where('b.runnerId IN (:...runnerIds)', { runnerIds })
       .andWhere({ organizationId: Not(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) })
-      .andWhere("b.volumes = '[]'::jsonb AND b.secrets = '[]'::jsonb")
       .andWhere({
         state: BoxState.STARTED,
         desiredState: BoxDesiredState.STARTED,
@@ -144,6 +148,8 @@ export class BoxMigrationService {
   private async stopForDrain(box: Box, checked?: SourceCheck) {
     const prefix = this.configService.get('checkpoint.archivePrefix')
     if (!prefix) return
+    const bindings = await migrationBindings(this.runnerRepository.manager, box, this.configService, this.filestore)
+    if (typeof bindings === 'string') return
     // Resolve candidates before taking the single transaction connection.
     const candidates = (await this.runnerService.findAvailableRunners(migrationTargets(box))).filter((r) =>
       canReceive(box, r),
@@ -151,18 +157,23 @@ export class BoxMigrationService {
     if (!candidates.length) return
     let targetId = candidates[0].id
     let expiresAt: number | undefined
-    if (checked !== 'ready') {
+    const verified =
+      typeof checked === 'object' && 'source' in checked && isDeepStrictEqual(checked.bindings, bindings)
+        ? checked
+        : undefined
+    if (!verified || verified.agentsFor) {
       const em = this.runnerRepository.manager
       const source = await em.findOneBy(Runner, { id: box.runnerId })
       if (!source?.draining || exportBlockReason(box, source, prefix)) return
       if ((await em.findOneBy(BoxCheckpointState, { boxId: box.id }))?.activeJobId) return
       if (await em.existsBy(BoxMigration, { boxId: box.id, state: Not(BoxMigrationState.COMPLETED) })) return
-      if (typeof checked === 'object' && 'agentsFor' in checked) {
+      if (verified?.agentsFor) {
         const target = await migrationAgentTarget(
           em,
           box.id,
           candidates.map((r) => r.id),
-          checked.agentsFor,
+          verified.agentsFor,
+          bindings,
         )
         if (target.state === 'probe') {
           const probe = await this.jobService.createJob(
@@ -171,7 +182,12 @@ export class BoxMigrationService {
             target.id,
             ResourceType.BACKUP,
             box.id,
-            { checkAgentsFor: checked.agentsFor },
+            {
+              checkAgentsFor: verified.agentsFor,
+              requiresAgents: verified.source.agentMounts === 'required',
+              restartPin: verified.source.requiresImage ? verified.source.pinnedImage : undefined,
+              bindings,
+            },
             { boxSnapshot: box },
           )
           await pruneMigrationProbes(em, probe)
@@ -186,7 +202,7 @@ export class BoxMigrationService {
           box.runnerId,
           ResourceType.BACKUP,
           box.id,
-          { checkImageAt: box.updatedAt.toISOString() },
+          { checkImageAt: box.updatedAt.toISOString(), capability: MIGRATION_CAPABILITY, bindings },
           { boxSnapshot: box },
         )
         await pruneMigrationProbes(em, probe)
@@ -207,6 +223,7 @@ export class BoxMigrationService {
       cause: ctx,
       onLocked: async (em, current) => {
         if (current.updatedAt.getTime() !== box.updatedAt.getTime()) throw new BoxConflictError()
+        if (!(await ownsMigrationVolumes(em, current))) throw new BoxConflictError()
         const lock = { mode: 'pessimistic_read' as const }
         const source = await em.findOne(Runner, { where: { id: current.runnerId }, lock })
         if (!source?.draining || exportBlockReason(current, source, prefix)) throw new BoxConflictError()
@@ -227,6 +244,9 @@ export class BoxMigrationService {
         const job = await this.jobService.createJob(em, JobType.STOP_BOX, source.id, ResourceType.BOX, current.id, {
           force: true,
           reason: PlatformReason.RUNNER_DRAIN,
+          source: verified.source,
+          bindings,
+          expiresAt,
         })
         jobId = job.id
       },

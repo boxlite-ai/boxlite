@@ -71,6 +71,15 @@ func (b *Box) Export(ctx context.Context, dest string) (string, error) {
 // ExportWithOptions exports the box to a .boxlite archive with the given options.
 // Destination handling and archive ownership are the same as for Export.
 func (b *Box) ExportWithOptions(ctx context.Context, dest string, opts ExportOptions) (string, error) {
+	return b.exportArchive(ctx, dest, func(box *C.CBoxHandle, path *C.char, data unsafe.Pointer, out *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		options := C.CExportOptions{include_memory: boolToCInt(opts.IncludeMemory)}
+		return C.boxlite_box_export_with_options(box, path, &options, C.cbBoxExport(), data, out)
+	})
+}
+
+type submitExport func(*C.CBoxHandle, *C.char, unsafe.Pointer, *C.CBoxliteError) C.enum_BoxliteErrorCode
+
+func (b *Box) exportArchive(ctx context.Context, dest string, submit submitExport) (string, error) {
 	if err := validateArchiveArgument(dest, "export destination", false); err != nil {
 		return "", err
 	}
@@ -95,20 +104,8 @@ func (b *Box) ExportWithOptions(ctx context.Context, dest string, opts ExportOpt
 	result := make(chan handleResult[*C.char], 1)
 	handle := registerHandleForDispatch(cgo.NewHandle(result))
 
-	var includeMemory C.int
-	if opts.IncludeMemory {
-		includeMemory = 1
-	}
-	cOptions := C.CExportOptions{include_memory: includeMemory}
 	var cError C.CBoxliteError
-	code := C.boxlite_box_export_with_options(
-		boxHandle,
-		cDest,
-		&cOptions,
-		C.cbBoxExport(),
-		handleToPtr(handle),
-		&cError,
-	)
+	code := submit(boxHandle, cDest, handleToPtr(handle), &cError)
 	unlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(handle)
