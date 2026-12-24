@@ -39,8 +39,8 @@ func TestPulledImageIsReadAfterTheBoxStarts(t *testing.T) {
 			t.Fatalf("Client.%s not found in client.go; update this guard if it was renamed", method)
 		}
 
-		startPos := positionOfCall(fn, "bx", "Start")
-		if startPos == token.NoPos {
+		start := findStart(fn.Body)
+		if start == nil {
 			t.Fatalf("Client.%s no longer starts the box; this guard assumes it does", method)
 		}
 		recordPos := positionOfSelfCall(fn, "recordPulledImage")
@@ -51,13 +51,13 @@ func TestPulledImageIsReadAfterTheBoxStarts(t *testing.T) {
 				method,
 			)
 		}
-		if recordPos < startPos {
+		if recordPos < start.Pos() {
 			t.Errorf(
-				"Client.%s reads the pulled image at %s, before bx.Start at %s. Nothing is "+
+				"Client.%s reads the pulled image at %s, before startNative at %s. Nothing is "+
 					"pulled until the box starts, so that read always comes back empty.",
 				method,
 				fileSet.Position(recordPos),
-				fileSet.Position(startPos),
+				fileSet.Position(start.Pos()),
 			)
 		}
 	}

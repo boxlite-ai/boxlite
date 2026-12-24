@@ -5,6 +5,9 @@
  */
 
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
+import type { EntityManager } from 'typeorm'
+import { ProxyWorkStore } from '../../outbound-proxy/proxy-work.store'
+import { RunnerAdapterV2 } from '../../runner-adapter/runnerAdapter.v2'
 import { BoxRepository } from '../../repositories/box.repository'
 import { Box } from '../../entities/box.entity'
 import { requiresExtendedOutbound, supportsExtendedOutbound } from '../../utils/extended-outbound'
@@ -49,6 +52,7 @@ export class BoxStartAction extends BoxAction {
     private readonly boxActivityService: BoxActivityService,
     private readonly curatedImagePins: CuratedImagePinService,
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
+    private readonly proxyWork?: ProxyWorkStore,
   ) {
     super(runnerService, runnerAdapterFactory, boxRepository, redisLockProvider)
   }
@@ -62,6 +66,7 @@ export class BoxStartAction extends BoxAction {
       this.logger.warn(`Refusing to start commercially rejected Box ${box.id}`)
       return DONT_SYNC_AGAIN
     }
+    if (await this.proxyWork?.ownsLifecycle(box)) return DONT_SYNC_AGAIN
     switch (box.state) {
       case BoxState.UNKNOWN: {
         return this.handleRunnerBoxUnknownStateOnDesiredStateStart(box, context, fenceCommittedSnapshot)
@@ -220,6 +225,28 @@ export class BoxStartAction extends BoxAction {
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN
+  }
+
+  async proxyPayload(tx: EntityManager, box: Box, runner: Runner, restart: boolean) {
+    const adapter = await this.runnerAdapterFactory.create(runner)
+    if (!(adapter instanceof RunnerAdapterV2)) throw new ServiceUnavailableException()
+    const organization = await this.organizationService.findOne(box.organizationId, true)
+    const volumes = await this.resolveBoxVolumes(box)
+    const metadata = this.volumeMetadata({ ...organization?.boxMetadata }, volumes)
+    const dispatch = this.withVolumes(box, volumes)
+    const timeout = this.configService.getOrThrow('runnerHealthTimeout') * 1000
+    if (
+      requiresVolumeMountOptions(volumes) &&
+      (await this.mountOptionsAdmission(runner, adapter, timeout)) !== 'allowed'
+    )
+      throw new ServiceUnavailableException('Cannot verify volume mount support')
+    if (restart) {
+      await adapter.assertFilestoreVolumeSupport(dispatch)
+      return { metadata }
+    }
+    const image = boxImageIsOrgOwned(box) ? box.image : await this.curatedImagePins.refFor(runner.id, box.image)
+    const nested = await resolveNestedVirtualization(box.organizationId, this.organizationService, adapter, timeout)
+    return { create: await adapter.proxyCreatePayload(tx, dispatch, image, metadata, nested) }
   }
 
   private async resolveBoxVolumes(box: Box): Promise<Box['volumes']> {

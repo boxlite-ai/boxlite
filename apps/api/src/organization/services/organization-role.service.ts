@@ -4,14 +4,22 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { InjectRepository } from '@nestjs/typeorm'
 import { In, Repository } from 'typeorm'
 import { CreateOrganizationRoleDto } from '../dto/create-organization-role.dto'
+import { splitResourcePermissions } from '../dto/proxy-permissions.dto'
 import { UpdateOrganizationRoleDto } from '../dto/update-organization-role.dto'
 import { OrganizationRole } from '../entities/organization-role.entity'
+import { OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
 import { invalidateMembershipAccessCaches, OrganizationMembershipReference } from './organization-access-cache.service'
 
 // Thrown inside the delete transaction so the assignment rows it already removed are
@@ -51,7 +59,10 @@ export class OrganizationRoleService {
     role.organizationId = organizationId
     role.name = createOrganizationRoleDto.name
     role.description = createOrganizationRoleDto.description
-    role.permissions = createOrganizationRoleDto.permissions
+    role.permissions = rolePermissions(
+      createOrganizationRoleDto.permissions,
+      createOrganizationRoleDto.proxyPermissions,
+    )
     return this.organizationRoleRepository.save(role)
   }
 
@@ -85,32 +96,36 @@ export class OrganizationRoleService {
       throw new NotFoundException('Organization role not found')
     }
 
-    const role = await this.organizationRoleRepository.findOne({
-      where: [
-        { id: roleId, organizationId },
-        { id: roleId, isGlobal: true },
-      ],
-      relations: { users: true },
+    const { saved, users } = await this.organizationRoleRepository.manager.transaction(async (manager) => {
+      const roles = manager.getRepository(OrganizationRole)
+      const role = await roles.findOne({
+        where: [
+          { id: roleId, organizationId },
+          { id: roleId, isGlobal: true },
+        ],
+        lock: { mode: 'for_no_key_update' },
+      })
+
+      if (!role) {
+        throw new NotFoundException(`Organization role with ID ${roleId} not found`)
+      }
+
+      if (role.isGlobal) {
+        throw new ForbiddenException('Global roles cannot be updated')
+      }
+
+      role.name = updateOrganizationRoleDto.name
+      role.description = updateOrganizationRoleDto.description
+      role.permissions = rolePermissions(
+        updateOrganizationRoleDto.permissions,
+        updateOrganizationRoleDto.proxyPermissions ?? splitResourcePermissions(role.permissions).proxyPermissions,
+      )
+
+      const saved = await roles.save(role)
+      const users = await roles.createQueryBuilder().relation(OrganizationRole, 'users').of(role.id).loadMany()
+      return { saved, users }
     })
-
-    if (!role) {
-      throw new NotFoundException(`Organization role with ID ${roleId} not found`)
-    }
-
-    if (role.isGlobal) {
-      throw new ForbiddenException('Global roles cannot be updated')
-    }
-
-    role.name = updateOrganizationRoleDto.name
-    role.description = updateOrganizationRoleDto.description
-    role.permissions = updateOrganizationRoleDto.permissions
-
-    // `save()` reconciles a loaded `users` array against organization_role_assignment,
-    // undoing every assignment change made since the read above; only scalar columns
-    // may reach it. The array just names the memberships whose cached roles change.
-    const { users, ...scalars } = role
-    const saved = await this.organizationRoleRepository.save(scalars as OrganizationRole)
-    await invalidateMembershipAccessCaches(this.redis, users ?? [])
+    await invalidateMembershipAccessCaches(this.redis, users)
     return saved
   }
 
@@ -180,4 +195,15 @@ export class OrganizationRoleService {
       if (attempt >= 2) throw new ConflictException('The role is being assigned; retry the delete')
     }
   }
+}
+
+function rolePermissions(
+  permissions: OrganizationResourcePermission[],
+  proxyPermissions: OrganizationResourcePermission[] = [],
+): OrganizationResourcePermission[] {
+  if (permissions.length === 0 && proxyPermissions.length === 0) {
+    throw new BadRequestException(['permissions should not be empty'])
+  }
+
+  return [...permissions, ...proxyPermissions]
 }

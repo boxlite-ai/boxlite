@@ -1,0 +1,258 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0
+package boxlite
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
+)
+
+type v2LaunchKey struct{}
+type v2Launch struct{ owner checkpoint.ProxyBoot }
+
+// Only the V2 executor opts into managed direct networking. Neither JSON
+// request bodies nor public metadata can select the native start method.
+func DirectV2(ctx context.Context) context.Context {
+	return context.WithValue(ctx, v2LaunchKey{}, (*v2Launch)(nil))
+}
+
+func (v *v2Launch) claim(l *checkpoint.TargetLease, native string) error {
+	v.owner.Native = native
+	return l.ClaimProxyBoot(v.owner)
+}
+
+func startNative(ctx context.Context, bx *sdk.Box) error {
+	if _, ok := ctx.Value(v2LaunchKey{}).(*v2Launch); !ok {
+		return bx.Start(ctx)
+	}
+	_, err := bx.RunnerProxy(ctx, []byte(`{"operation":"direct"}`))
+	return err
+}
+
+var inspect = json.RawMessage(`{"operation":"inspect"}`)
+
+func (c *Client) ProxyProof(ctx context.Context, id string) (json.RawMessage, error) {
+	lease, err := c.lockCheckpointTarget(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Close()
+	bx, err := c.getOrFetchBox(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return bx.RunnerProxy(ctx, inspect)
+}
+
+type ProxyTicket struct {
+	Box          string `json:"boxId"`
+	Organization string `json:"organizationId"`
+	Runner       string `json:"runnerId"`
+	Attempt      string `json:"attempt"`
+}
+
+type proxyOwner struct {
+	Runner       string
+	Organization string
+	Attempt      string
+	Gate         struct{ Epoch, Generation string }
+}
+
+type ProxyCommand struct {
+	Operation            string
+	Owner                json.RawMessage
+	Predecessor          json.RawMessage
+	Preserve             bool
+	Runner, Organization string
+	Gate                 struct{ Epoch, Generation string }
+}
+
+func (t ProxyTicket) validate(cmd ProxyCommand) (checkpoint.ProxyBoot, error) {
+	var zero checkpoint.ProxyBoot
+	if t.Box == "" || strings.ContainsAny(t.Box, "/\\") || strings.Contains(t.Box, "..") || t.Attempt == "" || t.Runner == "" || t.Organization == "" {
+		return zero, checkpoint.ErrProxyOwner
+	}
+	if cmd.Operation == "inspect" {
+		return zero, nil
+	}
+	var owner proxyOwner
+	if cmd.Operation == "boot" {
+		owner = proxyOwner{cmd.Runner, cmd.Organization, cmd.Gate.Generation, cmd.Gate}
+	} else if json.Unmarshal(cmd.Owner, &owner) != nil {
+		return zero, checkpoint.ErrProxyOwner
+	}
+	if owner.Runner != t.Runner || owner.Organization != t.Organization || owner.Attempt != t.Attempt || owner.Gate.Epoch == "" || owner.Gate.Generation == "" {
+		return zero, checkpoint.ErrProxyOwner
+	}
+	return checkpoint.ProxyBoot{Box: t.Box, Runner: t.Runner, Attempt: t.Attempt, Epoch: owner.Gate.Epoch}, nil
+}
+
+func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessage, create *dto.CreateBoxDTO, metadata map[string]string) (json.RawMessage, error) {
+	var cmd ProxyCommand
+	if json.Unmarshal(raw, &cmd) != nil {
+		return nil, checkpoint.ErrProxyOwner
+	}
+	owner, err := t.validate(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if create != nil {
+		if cmd.Operation != "boot" || create.Id != t.Box {
+			return nil, checkpoint.ErrProxyOwner
+		}
+		// Only the first delivery allocates a fresh native disk. A redelivery
+		// must match the durable lease record before it can touch that disk.
+		_, lookup := c.nativeBoxInfo(ctx, t.Box)
+		if sdk.IsNotFound(lookup) {
+			skip := true
+			create.SkipStart = &skip
+			launch := &v2Launch{owner: owner}
+			if _, _, err = c.Create(context.WithValue(ctx, v2LaunchKey{}, launch), *create); err != nil {
+				return nil, err
+			}
+		} else if lookup != nil {
+			return nil, lookup
+		}
+	}
+	lease, err := c.lockCheckpointTarget(ctx, t.Box)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Close()
+	if cmd.Operation == "retire" {
+		return c.retireProxy(ctx, lease, t, cmd, owner)
+	}
+	bx, err := c.getOrFetchBox(ctx, t.Box)
+	if err != nil {
+		return nil, err
+	}
+	owner.Native = bx.ID()
+	if cmd.Operation == "stop" || cmd.Operation == "apply" {
+		var installed proxyOwner
+		if json.Unmarshal(cmd.Owner, &installed) != nil {
+			return nil, checkpoint.ErrProxyOwner
+		}
+		boot := owner
+		boot.Attempt = installed.Gate.Generation
+		if err = lease.ConfirmInstalledBoot(boot); err != nil {
+			return nil, err
+		}
+	}
+	switch cmd.Operation {
+	case "boot":
+		if create != nil {
+			existing, e := lease.ProxyBootFor(t.Box, t.Runner, owner.Epoch, t.Attempt)
+			if e != nil || existing != owner {
+				return nil, checkpoint.ErrProxyOwner
+			}
+		}
+		if err = lease.ClaimProxyBoot(owner); err != nil {
+			return nil, err
+		}
+		if create == nil {
+			if err = c.ensureVolumeMountsFromMetadata(ctx, t.Box, metadata); err != nil {
+				return nil, err
+			}
+		}
+	case "stop":
+		if _, err = bx.RunnerProxy(ctx, raw); err != nil {
+			return nil, err
+		}
+		c.evictBox(t.Box, bx)
+		return json.Marshal(map[string]any{"box_id": t.Box, "owner": cmd.Owner, "outcome": "stopped"})
+	case "inspect", "apply", "gate":
+	default:
+		return nil, checkpoint.ErrProxyOwner
+	}
+	// A previous operation may have installed successfully and lost only
+	// its reply. Inspect never reopens a route or transmits credentials.
+	proof, err := bx.RunnerProxy(ctx, raw)
+	if err != nil && cmd.Operation != "inspect" {
+		return bx.RunnerProxy(ctx, inspect)
+	}
+	return proof, err
+}
+
+func (c *Client) retireProxy(ctx context.Context, l *checkpoint.TargetLease, t ProxyTicket, cmd ProxyCommand, owner checkpoint.ProxyBoot) (json.RawMessage, error) {
+	record, err := l.ProxyBootFor(t.Box, t.Runner, owner.Epoch, t.Attempt)
+	result := map[string]any{"box_id": t.Box, "owner": cmd.Owner, "outcome": "retired"}
+	if cmd.Preserve {
+		result["preserved"] = true
+	} else {
+		result["removed"] = true
+		result["volumes_removed"] = true
+	}
+	if errors.Is(err, os.ErrNotExist) && !cmd.Preserve {
+		if _, lookup := c.nativeBoxInfo(ctx, t.Box); !sdk.IsNotFound(lookup) {
+			return nil, checkpoint.ErrProxyOwner
+		}
+		if mounts, e := c.readBoxVolumeMountRecord(t.Box); e != nil || mounts != nil {
+			return nil, checkpoint.ErrProxyOwner
+		}
+		return json.Marshal(result)
+	}
+	if err != nil {
+		return nil, err
+	}
+	err = l.RetireProxyBoot(record, func(native string) error {
+		bx, e := c.getOrFetchBox(ctx, t.Box)
+		if !cmd.Preserve && sdk.IsNotFound(e) {
+			return nil
+		}
+		if e != nil || bx.ID() != native {
+			return checkpoint.ErrProxyOwner
+		}
+		if cmd.Preserve {
+			rollback, e := json.Marshal(map[string]any{"operation": "rollback_boot", "owner": cmd.Owner, "predecessor": cmd.Predecessor})
+			if e != nil {
+				return e
+			}
+			_, e = bx.RunnerProxy(ctx, rollback)
+			if e == nil {
+				c.evictBox(t.Box, bx)
+			}
+			return e
+		}
+		c.forgetBox(t.Box)
+		if err := c.runtime.ForceRemove(ctx, native); err != nil && !sdk.IsNotFound(err) {
+			return err
+		}
+		return nil
+	}, func() error {
+		if cmd.Preserve {
+			return nil
+		}
+		if _, lookup := c.nativeBoxInfo(ctx, t.Box); !sdk.IsNotFound(lookup) {
+			return checkpoint.ErrProxyOwner
+		}
+		instances, e := c.readFilestoreInstancesFromRecord(t.Box)
+		if e != nil {
+			return e
+		}
+		return c.removeBoxVolumeMountRecordLocked(ctx, t.Box, instances)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(result)
+}
+
+func (c *Client) CommitProxy(ctx context.Context, t ProxyTicket, epoch string) error {
+	l, err := c.lockCheckpointTarget(ctx, t.Box)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	owner, err := l.ProxyBootFor(t.Box, t.Runner, epoch, t.Attempt)
+	if err != nil {
+		return err
+	}
+	return l.CommitProxyBoot(owner)
+}

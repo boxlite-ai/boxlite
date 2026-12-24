@@ -741,6 +741,41 @@ describe('BoxService inbound defaults', () => {
     expect(boxRepository.update).not.toHaveBeenCalled()
   })
 
+  it.each([false, true])('skips warm claims for proxy creation (extended=%s)', async (extended) => {
+    const { service, warmPoolService, runnerService, boxRepository } = makeCreateService({
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      proxyBoots: { reserveBoot: jest.fn() },
+    })
+    const candidate = {
+      id: 'runner-1',
+      apiVersion: '2',
+      state: RunnerState.READY,
+      lastChecked: new Date(),
+      capabilities: ['outbound-proxy-v2', 'extended-outbound', 'extended_dual_stack'],
+    }
+    runnerService.getRandomAvailableRunner.mockResolvedValue(candidate)
+    await service.create(
+      {
+        name: 'bound',
+        image: 'quay.io/acme/app:v1',
+        ...(extended && { outboundDenyNet: ['[2606:4700:4700::1111]:443'] }),
+      } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+      { proxy: 'office' },
+    )
+    expect(warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
+    const selection = runnerService.getRandomAvailableRunner.mock.calls[0][0]
+    expect(selection.accepts(candidate)).toBe(true)
+    expect(selection.accepts({ ...candidate, apiVersion: '0' })).toBe(false)
+    expect(!!selection.requiresExtendedOutbound).toBe(extended)
+    expect(!!selection.requiresNativeIPv6).toBe(extended)
+    expect(boxRepository.insert).toHaveBeenCalled()
+  })
+
   it.each([true, false])('claims pending ownership before applying the warm policy (ack=%s)', async (ack) => {
     const runner = { id: 'runner-1', apiVersion: '2', capabilities: ['extended-outbound'] }
     const { service, warmPoolService, boxRepository } = makeCreateService({

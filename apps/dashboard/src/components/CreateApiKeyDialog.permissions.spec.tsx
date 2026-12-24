@@ -2,8 +2,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CreateApiKeyPermissionsEnum as P } from '@boxlite-ai/api-client'
-import { SUPPORTED_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
+import { CreateApiKeyPermissionsEnum as P, CreateApiKeyProxyPermissionsEnum as Proxy } from '@boxlite-ai/api-client'
+import type { ResourcePermission } from '@/lib/resource-permissions'
 import { CreateApiKeyDialog } from './CreateApiKeyDialog'
 
 const mocks = vi.hoisted(() => ({ create: vi.fn() }))
@@ -12,11 +12,12 @@ vi.mock('@/hooks/mutations/useCreateApiKeyMutation', () => ({
 }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 let root: Root
+const ordinary = Object.values(P).filter((p) => p !== P.UNKNOWN_DEFAULT_OPEN_API && p !== P.WRITE_WEBHOOKS)
 const all = [P.WRITE_BOXES, P.DELETE_BOXES, P.WRITE_MEMBERS]
 function button(text: string) {
   return [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text)!
 }
-async function render(permissions = all, organizationId = 'org-1') {
+async function render(permissions: ResourcePermission[] = all, organizationId = 'org-1') {
   await act(async () =>
     root.render(<CreateApiKeyDialog organizationId={organizationId} apiUrl="" availablePermissions={permissions} />),
   )
@@ -53,6 +54,26 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 describe('API key permission contract', () => {
+  it('requires explicit proxy grants and drops them when access is revoked', async () => {
+    await render([P.WRITE_BOXES, Proxy.READ_PROXIES, Proxy.WRITE_PROXIES, Proxy.DELETE_PROXIES])
+    await open()
+    expect(document.querySelector('[aria-label="Access preset"]')?.textContent).toBe('All standard permissions')
+    await act(async () => button('Adjust permissions').click())
+    const read = document.querySelector<HTMLButtonElement>('[id$="-read:proxies"]')
+    const write = document.querySelector<HTMLButtonElement>('[id$="-write:proxies"]')
+    const remove = document.querySelector<HTMLButtonElement>('[id$="-delete:proxies"]')
+    if (!read || !write || !remove) throw new Error('Missing proxy permission checkboxes')
+    expect(read.getAttribute('aria-checked')).toBe('false')
+    expect(write.getAttribute('aria-checked')).toBe('false')
+    expect(remove.getAttribute('aria-checked')).toBe('false')
+    await act(async () => read.click())
+    await act(async () => write.click())
+    await act(async () => remove.click())
+    await render([P.WRITE_BOXES, Proxy.WRITE_PROXIES])
+    await submit()
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual([P.WRITE_BOXES, Proxy.WRITE_PROXIES])
+  })
+
   it('excludes webhook management when returning to the standard preset after manual opt-in', async () => {
     await render(Object.values(P))
     await open()
@@ -63,9 +84,7 @@ describe('API key permission contract', () => {
     expect(webhook?.getAttribute('aria-checked')).toBe('true')
     await chooseAccess('All standard permissions')
     await submit()
-    expect(mocks.create.mock.calls[0][0].permissions).toEqual(
-      SUPPORTED_API_KEY_PERMISSIONS.filter((p) => p !== 'write:webhooks'),
-    )
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual(ordinary)
   })
   it('clears an explicit webhook selection when the owner loses grant access', async () => {
     await render([P.WRITE_BOXES, P.WRITE_WEBHOOKS])
@@ -102,9 +121,7 @@ describe('API key permission contract', () => {
 
     await submit()
     const removedPermissions = new Set<P>(newlyVisibleGrants.map(([, permission]) => permission))
-    expect(mocks.create.mock.calls[0][0].permissions).toEqual(
-      SUPPORTED_API_KEY_PERMISSIONS.filter((p) => !removedPermissions.has(p) && p !== 'write:webhooks'),
-    )
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual(ordinary.filter((p) => !removedPermissions.has(p)))
   })
   it('sets a finite thirty-day expiry', async () => {
     await render([P.WRITE_BOXES])
@@ -229,7 +246,7 @@ async function chooseAccess(label: string) {
   await act(async () => option!.click())
 }
 describe('API key selection completeness', () => {
-  const supported = SUPPORTED_API_KEY_PERMISSIONS.filter((p) => p !== 'write:webhooks')
+  const supported = ordinary
   const summary = () => document.querySelector('[aria-live="polite"]')!.textContent
   async function toggle(label: string) {
     const field = [...document.querySelectorAll('label')].find((item) => item.textContent?.startsWith(label))!

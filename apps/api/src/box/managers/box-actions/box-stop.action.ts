@@ -11,6 +11,7 @@ import { DONT_SYNC_AGAIN, BoxAction, BoxActionContext, SyncState, SYNC_AGAIN } f
 import { RunnerState } from '../../enums/runner-state.enum'
 import { RunnerService } from '../../services/runner.service'
 import { RunnerAdapterFactory } from '../../runner-adapter/runnerAdapter'
+import { ProxyWorkStore } from '../../outbound-proxy/proxy-work.store'
 import { BoxRepository } from '../../repositories/box.repository'
 import { RedisLockProvider } from '../../common/redis-lock.provider'
 import { WithSpan } from '../../../common/decorators/otel.decorator'
@@ -22,12 +23,14 @@ export class BoxStopAction extends BoxAction {
     protected runnerAdapterFactory: RunnerAdapterFactory,
     protected boxRepository: BoxRepository,
     protected redisLockProvider: RedisLockProvider,
+    private readonly proxyWork?: ProxyWorkStore,
   ) {
     super(runnerService, runnerAdapterFactory, boxRepository, redisLockProvider)
   }
 
   @WithSpan()
   async run(box: Box, context: BoxActionContext, force?: boolean): Promise<SyncState> {
+    if (await this.proxyWork?.ownsLifecycle(box)) return DONT_SYNC_AGAIN
     const runner = await this.runnerService.findOneOrFail(box.runnerId)
     if (runner.state !== RunnerState.READY) {
       return DONT_SYNC_AGAIN

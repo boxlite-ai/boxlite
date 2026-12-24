@@ -436,6 +436,14 @@ The same ordering protects a new UDP relay, whose release must also match its ge
 An expired boot cannot publish a running Box. Match the allocation before removing its native Box and volume records.
 The Runner saves cleanup progress under the existing target lease so a retry can finish volume cleanup without repeating removal.
 
+The proxy work endpoint uses the same Runner-only authentication as ordinary job polling.
+A repeated opening receipt must match the committed attempt, Runner, binding and policy.
+The API acknowledges an exact replay without repeating the state change or notification.
+
+If the Runner missed that acknowledgement, a later stop or update grant can confirm the installed boot under the target lease.
+The grant must match the local Box, Runner, epoch and boot generation.
+Ordinary job callbacks cannot finalize that boot or destroy its active disk.
+
 ### Stopped disks
 
 Capture a bound Box only as a stopped disk. Keep the registration ID, exact revision and UDP preference with the trusted checkpoint metadata.

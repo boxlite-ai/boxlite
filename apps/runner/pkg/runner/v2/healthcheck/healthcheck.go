@@ -131,7 +131,7 @@ func (s *Service) newHealthcheck(nestedVirtualizationEnabled bool) *apiclient.Ru
 	// Mount options include both readOnly and subpath; a runner must not
 	// advertise only one half because guest/VMM/core support is one atomic
 	// implementation contract.
-	healthcheck.SetCapabilities(dto.LiveCapabilities(dto.CompiledCapabilities()))
+	healthcheck.SetCapabilities(dto.LiveCapabilities(append(dto.CompiledCapabilities(), dto.OutboundProxyCapability)))
 	healthcheck.SetNestedVirtualizationEnabled(nestedVirtualizationEnabled)
 
 	proxyUrl := fmt.Sprintf("http://%s:%d", s.domain, s.proxyPort)

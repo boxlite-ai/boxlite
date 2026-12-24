@@ -2,7 +2,7 @@
  * Copyright 2026 BoxLite AI
  * SPDX-License-Identifier: AGPL-3.0
  */
-import { ForbiddenException, NotFoundException } from '@nestjs/common'
+import { ForbiddenException, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { DataSource, EntityManager } from 'typeorm'
@@ -30,7 +30,8 @@ import {
 
 type Change = { proxy: string | null; udp?: ProxyPolicy['udp'] } | { rules: OutboundPolicy; udp?: ProxyPolicy['udp'] }
 type Target = { boxId: string; organizationId: string; runnerId: string }
-type Ticket = Target & { attempt: string }
+export type Ticket = Target & { attempt: string }
+type Payload = (tx: EntityManager, box: Box, runner: Runner, restart: boolean) => Promise<unknown>
 type Version = { id: string; revision: number }
 type Reference = Version & {
   kind: 'committed' | 'pending' | 'retained'
@@ -174,6 +175,47 @@ export class ProxyWorkStore {
     private readonly publish: Publish,
   ) {}
 
+  async boundProxies(boxes: Box[]): Promise<Map<string, { proxy: string; udp: 'blocked' | 'proxy' }>> {
+    if (!boxes.length) return new Map()
+    const rows: { box_id: string; organization_id: string; name: string; udp: 'blocked' | 'proxy' }[] =
+      await this.db.query(
+        `SELECT p.box_id, p.organization_id, p.udp, r.name
+       FROM outbound_proxy_reference p JOIN outbound_proxy_registration r
+         ON r.organization_id = p.organization_id AND r.id = p.registration_id
+       WHERE p.box_id = ANY($1::varchar[]) AND p.kind = 'committed'`,
+        [boxes.map((box) => box.id)],
+      )
+    const owners = new Map(boxes.map((box) => [box.id, box.organizationId]))
+    return new Map(
+      rows
+        .filter((row) => owners.get(row.box_id) === row.organization_id)
+        .map((row) => [row.box_id, { proxy: row.name, udp: row.udp }]),
+    )
+  }
+
+  async waitForUpdate(ticket: Ticket, runner: Runner, unbind: boolean) {
+    const deadline = Date.now() + 30000
+    while (Date.now() < deadline) {
+      const status = await this.db.transaction(async (tx) => {
+        const box = await lockBox(tx, ticket)
+        requireAdmission(box, false)
+        const rows = await references(tx, ticket.boxId)
+        if (rows.some((r) => r.kind === 'pending' && r.attempt === ticket.attempt)) return
+        const installed = rows.find((r) => r.kind === 'committed')
+        if (rows.length !== (unbind ? 0 : 1) || (!unbind && installed?.attempt !== ticket.attempt)) throw changed()
+        return box
+      })
+      if (status) {
+        // Removing the reference does not by itself prove which operation released direct traffic.
+        if (unbind && checkRoute(await inspectRoute(runner, ticket.boxId), policyOf(status)).attempt !== ticket.attempt)
+          throw changed()
+        return status
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150))
+    }
+    throw new ServiceUnavailableException({ boxId: ticket.boxId, message: 'Proxy update is unconfirmed' })
+  }
+
   async reserveBoot(
     tx: EntityManager,
     target: Target,
@@ -288,6 +330,42 @@ export class ProxyWorkStore {
     })
   }
 
+  // Ordinary completions and reconciliation never stand in for an
+  // installation or stop receipt. Native destruction can follow a proven
+  // stop, but its reference stays pinned through successful deletion.
+  async blocksOrdinaryLifecycle(boxId: string, destroyRunner?: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `SELECT 1 FROM outbound_proxy_reference p JOIN box b ON b.id=p.box_id
+       WHERE p.box_id=$1 AND NOT COALESCE((
+         $2::text IS NOT NULL AND p.kind='committed' AND p.runner_id=$2
+         AND b."runnerId"::text=p.runner_id AND b."desiredState"='destroyed'
+         AND b.state IN ('stopped','destroying','error') AND p.intent->>'phase'='stopped'
+       ),false) LIMIT 1`,
+      [boxId, destroyRunner ?? null],
+    )
+    return rows.length > 0
+  }
+
+  async ownsLifecycle(candidate: Box) {
+    const target = { boxId: candidate.id, runnerId: candidate.runnerId, organizationId: candidate.organizationId }
+    return this.db.transaction(async (tx) => {
+      const box = await lockBox(tx, target)
+      const refs = await references(tx, box.id)
+      if (!refs.length) return false
+      if (
+        refs.length === 1 &&
+        refs[0].kind === 'committed' &&
+        refs[0].intent.phase === 'stopped' &&
+        box.state === BoxState.STOPPED &&
+        box.desiredState === BoxDesiredState.STARTED
+      ) {
+        await tx.query("UPDATE box SET state='starting',pending=true WHERE id=$1", [box.id])
+        await this.reserveBoot(tx, target, undefined)
+      }
+      return true
+    })
+  }
+
   async poll(runnerId: string, token: string): Promise<Ticket | undefined> {
     if (!token) throw denied()
     return this.db.transaction(async (tx) => {
@@ -305,14 +383,22 @@ export class ProxyWorkStore {
       ) SELECT * FROM due`,
         [runnerId],
       )
-      return ticket
+      if (ticket) return ticket
+      const [stop] = await tx.query(
+        `SELECT p.box_id AS "boxId",p.organization_id AS "organizationId",p.runner_id AS "runnerId",p.attempt_id AS attempt
+         FROM outbound_proxy_reference p JOIN box b ON p.box_id=b.id
+         WHERE p.runner_id=$1 AND p.kind='committed' AND b."runnerId"::text=p.runner_id AND b."desiredState" IN ('stopped','destroyed')
+         AND b.state IN ('started','stopping') AND p.intent->>'phase'='running'
+         AND NOT EXISTS (SELECT 1 FROM outbound_proxy_reference q WHERE q.box_id=b.id AND q.kind='pending')
+         ORDER BY b."updatedAt" LIMIT 1`,
+        [runnerId],
+      )
+      return stop
     })
   }
 
-  private async pending(tx: EntityManager, ticket: Ticket, token: string) {
+  private async pending(tx: EntityManager, ticket: Ticket, token: string, box: Box, rows: Reference[]) {
     if (!token) throw denied()
-    const box = await lockBox(tx, ticket)
-    const rows = await references(tx, box.id)
     const ref = rows.find((r) => r.kind === 'pending')
     if (
       !ref ||
@@ -364,13 +450,45 @@ export class ProxyWorkStore {
     )
   }
 
-  async authorize(ticket: Ticket, token: string) {
+  async authorize(ticket: Ticket, token: string, prepare?: Payload) {
     return this.db.transaction(async (tx) => {
-      const { box, intent, boot, retiring } = await this.pending(tx, ticket, token)
+      if (!token) throw denied()
+      const locked = await lockBox(tx, ticket)
+      const pins = await references(tx, ticket.boxId)
+      if ([BoxDesiredState.STOPPED, BoxDesiredState.DESTROYED].includes(locked.desiredState)) {
+        const pin = pins[0]
+        if (
+          pins.length === 1 &&
+          pin.kind === 'committed' &&
+          pin.intent.phase === 'running' &&
+          pin.runner === ticket.runnerId &&
+          pin.attempt === ticket.attempt &&
+          pin.intent.key.organization === ticket.organizationId &&
+          [BoxState.STARTED, BoxState.STOPPING].includes(locked.state)
+        ) {
+          await runnerFor(tx, ticket.runnerId, token, true)
+          return { operation: 'stop', owner: pin.intent.key }
+        }
+      }
+      const { box, intent, boot, retiring } = await this.pending(tx, ticket, token, locked, pins)
       const { key, phase, previous, expected, policy } = intent
       if (retiring) {
         await this.save(tx, box, { ...intent, phase: 'retire' })
-        return { operation: 'retire', owner: key, preserve: previous !== null }
+        const predecessor = (await references(tx, box.id)).find((r) => r.kind === 'committed')
+        if (
+          previous !== null &&
+          (predecessor?.attempt !== previous ||
+            predecessor.intent.phase !== 'stopped' ||
+            predecessor.runner !== ticket.runnerId ||
+            !isDeepStrictEqual(predecessor.intent.disk, intent.disk))
+        )
+          throw changed()
+        return {
+          operation: 'retire',
+          owner: key,
+          preserve: previous !== null,
+          predecessor: intent.disk ? null : (predecessor?.intent.key ?? null),
+        }
       }
       if (phase === 'release' || phase === 'release_udp' || phase === 'settle_unbind')
         return {
@@ -383,11 +501,17 @@ export class ProxyWorkStore {
       // Never reapply an expired switch. The same installed attempt can
       // still be proved after a lost reply, without disclosing credentials.
       if (intent.deadline <= Date.now()) return { operation: 'inspect' }
+      const payload =
+        boot && prepare
+          ? await prepare(tx, box, await runnerFor(tx, ticket.runnerId, token), previous !== null)
+          : undefined
+      if (Date.now() >= intent.deadline) throw changed()
       const route = await this.route(tx, key)
       if (phase === 'reserved') await this.save(tx, box, { ...intent, phase: 'granted' })
       return boot
         ? {
             operation: 'boot',
+            payload,
             disk: intent.disk,
             organization: key.organization,
             runner: key.runner,
@@ -423,7 +547,26 @@ export class ProxyWorkStore {
 
   async confirm(ticket: Ticket, token: string, proof: unknown) {
     const result = await this.db.transaction(async (tx) => {
-      const { box, intent, boot, retiring } = await this.pending(tx, ticket, token)
+      if (!token) throw denied()
+      const locked = await lockBox(tx, ticket)
+      const pins = await references(tx, locked.id)
+      const [pin] = pins
+      // A lost opening acknowledgement may reach another replica. Only
+      // replay the exact committed route, without writing or notifying.
+      if (
+        pins.length === 1 &&
+        pin.kind === 'committed' &&
+        pin.attempt === ticket.attempt &&
+        pin.runner === ticket.runnerId &&
+        pin.intent.key.organization === ticket.organizationId &&
+        pin.intent.phase === 'running'
+      ) {
+        await runnerFor(tx, ticket.runnerId, token)
+        requireAdmission(locked, false)
+        checkRoute(proof, policyOf(locked, pin.intent), pin.intent)
+        return { status: 'confirmed' as const }
+      }
+      const { box, intent, boot, retiring } = await this.pending(tx, ticket, token, locked, pins)
       if (retiring) {
         await this.save(tx, box, { ...intent, phase: 'retire' })
         return { status: 'retire' as const }
@@ -471,7 +614,9 @@ export class ProxyWorkStore {
   // and its prior pin remain available for another authorized restart.
   async retired(ticket: Ticket, token: string, proof: unknown) {
     const { box, updated } = await this.db.transaction(async (tx) => {
-      const { box, intent, boot } = await this.pending(tx, ticket, token)
+      const locked = await lockBox(tx, ticket)
+      const rows = await references(tx, locked.id)
+      const { box, intent, boot } = await this.pending(tx, ticket, token, locked, rows)
       const restart = intent.previous !== null
       const expected = {
         box_id: box.id,
@@ -486,7 +631,6 @@ export class ProxyWorkStore {
         ![BoxState.UNKNOWN, BoxState.STARTING, BoxState.CREATING, BoxState.RESTORING].includes(box.state)
       )
         throw changed()
-      const rows = await references(tx, box.id)
       const old = rows.find((r) => r.kind === 'committed')
       if (
         restart
@@ -539,13 +683,13 @@ export class ProxyWorkStore {
         !pin.intent.key.binding ||
         pin.intent.key.organization !== target.organizationId ||
         ![BoxState.STARTED, BoxState.STOPPING].includes(box.state) ||
-        box.desiredState !== BoxDesiredState.STOPPED ||
+        ![BoxDesiredState.STOPPED, BoxDesiredState.DESTROYED].includes(box.desiredState) ||
         !isDeepStrictEqual(proof, { box_id: box.id, owner: pin.intent.key, outcome: 'stopped' })
       )
         throw changed()
       const [row] = await tx.query(
-        `WITH terminal AS (UPDATE box SET state='stopped',pending=false,
-        "desiredState"='stopped',"updatedAt"=${BOX_MONOTONIC_UPDATED_AT_SQL}
+        `WITH terminal AS (UPDATE box SET state='stopped',pending=("desiredState"='destroyed'),
+        "updatedAt"=${BOX_MONOTONIC_UPDATED_AT_SQL}
         WHERE id=$1 RETURNING *) SELECT * FROM terminal`,
         [box.id],
       )
@@ -577,4 +721,27 @@ export class ProxyWorkStore {
       )
     return updated
   }
+}
+
+export async function inspectRoute(runner: Runner, boxId: string): Promise<unknown> {
+  if (!readyForProxy(runner) || !runner.apiKey) throw changed()
+  try {
+    const endpoint = new URL(runner.apiUrl || runner.proxyUrl)
+    if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash)
+      throw changed()
+    endpoint.pathname =
+      endpoint.pathname.replace(/\/$/, '') + '/v1/boxes/' + encodeURIComponent(boxId) + '/network/proxy-proof'
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { Authorization: 'Bearer ' + runner.apiKey },
+      signal: AbortSignal.timeout(5000),
+    })
+    if (response.ok) return await response.json()
+  } catch {
+    // A transport error may carry authorization headers.
+  }
+  throw new ServiceUnavailableException(
+    'Proxy readiness could not be verified. Restart older Boxes on a current V2 Runner.',
+  )
 }

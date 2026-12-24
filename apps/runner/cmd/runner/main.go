@@ -279,9 +279,11 @@ func run() int {
 		}
 
 		pollerService, err = poller.NewService(&poller.PollerServiceConfig{
+			APIURL:       cfg.BoxliteApiUrl,
+			APIToken:     cfg.ApiToken,
 			PollTimeout:  cfg.PollTimeout,
 			PollLimit:    cfg.PollLimit,
-			Capabilities: rundto.CompiledCapabilities(),
+			Capabilities: append(rundto.CompiledCapabilities(), rundto.OutboundProxyCapability),
 			Logger:       logger,
 			Executor:     executorService,
 		})
