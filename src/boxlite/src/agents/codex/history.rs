@@ -63,9 +63,10 @@ impl Session {
         })
     }
 
-    /// The turn an active thread is running, or `None` when Codex cannot page
-    /// this thread's turns. The whole-thread read is no fallback: its size has
-    /// no bound, and overflowing the frame limit ends the shared connection.
+    /// The turn an active thread is running, by the ID its items carry, or
+    /// `None` when Codex cannot page this thread's turns. The whole-thread read
+    /// is no fallback: its size has no bound, and overflowing the frame limit
+    /// ends the shared connection.
     async fn newest_open_turn(&self) -> BoxliteResult<Option<String>> {
         let params = json!({
             "threadId": self.thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
@@ -78,7 +79,10 @@ impl Session {
         // An active thread can still show its turn as interrupted before the
         // first model response. A completed one belongs to earlier work.
         match turn["status"].as_str() {
-            Some("inProgress" | "interrupted") => Ok(Some(protocol::field(turn, "id")?.to_owned())),
+            Some("inProgress" | "interrupted") => {
+                let id = bounded_id(protocol::field(turn, "id")?);
+                Ok(Some(id.into_owned()))
+            }
             _ => Ok(None),
         }
     }
@@ -94,7 +98,7 @@ impl Session {
         }
         let state = self.read_state().await?;
         match (state.status, state.active_turn_id) {
-            (_, Some(active)) => ended.retain(|turn| *turn != bounded_id(&active)),
+            (_, Some(active)) => ended.retain(|turn| *turn != active),
             (AgentStatus::Ready, None) => {}
             // Busy or unknown without a turn: nothing proves these turns ended.
             _ => return Ok(page),
@@ -128,9 +132,13 @@ impl Session {
             let entries = reply["data"]
                 .as_array()
                 .ok_or_else(|| invalid("missing item page"))?;
+            // Bounds the work of one read; dropping the rest would lose items.
+            if entries.len() > NATIVE_PAGE {
+                return Err(invalid("oversized item page"));
+            }
             for (index, entry) in entries.iter().enumerate() {
-                let turn = protocol::field(entry, "turnId")?;
-                offer(&mut page, cursor.as_deref(), turn, &entry["item"])?;
+                let turn = bounded_id(protocol::field(entry, "turnId")?);
+                offer(&mut page, cursor.as_deref(), &turn, &entry["item"])?;
                 if page.is_full() {
                     let more = index + 1 < entries.len() || reply["nextCursor"].is_string();
                     return page.finish(more);
@@ -155,9 +163,10 @@ impl Session {
             .as_array()
             .ok_or_else(|| invalid("missing turns"))?;
         for turn in turns.iter().rev() {
-            let id = protocol::field(turn, "id")?;
+            // Once per turn: its items may be many and its ID long.
+            let id = bounded_id(protocol::field(turn, "id")?);
             for item in turn["items"].as_array().into_iter().flatten().rev() {
-                offer(&mut page, None, id, item)?;
+                offer(&mut page, None, &id, item)?;
                 if page.is_full() {
                     // An empty last page is cheaper than searching for older items.
                     return page.finish(true);
@@ -214,6 +223,7 @@ pub(super) async fn list_threads(
     })
 }
 
+/// Offer one native item of the turn with this already bounded ID.
 fn offer(
     page: &mut PageBuilder,
     cursor: Option<&str>,
@@ -225,7 +235,8 @@ fn offer(
         turn_id: Some(turn.to_owned()),
         ..item
     });
-    page.offer(cursor, &format!("{turn}/{id}"), part.into_iter().collect());
+    let record = format!("{turn}/{}", bounded_id(id));
+    page.offer(cursor, &record, part.into_iter().collect());
     Ok(())
 }
 

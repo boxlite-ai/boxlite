@@ -471,6 +471,60 @@ async fn a_page_token_continues_with_a_smaller_page_size() {
 }
 
 #[tokio::test]
+async fn state_and_items_shorten_a_long_turn_id_alike() {
+    let long = "t".repeat(2000);
+    let (client, socket) = pair().await;
+    let agent = session_for_lookup(client);
+    let script = vec![
+        ("thread/read", thread("active")),
+        ("thread/turns/list", turns(&long, "inProgress")),
+    ];
+    let (state, _) = tokio::join!(agent.get_state(), serve(socket, script));
+    let entries = vec![entry(&long, command("c", "completed"))];
+    let (items, _) = items_of(
+        vec![("thread/items/list", page(entries, None))],
+        Default::default(),
+    )
+    .await;
+    let active = state.unwrap().active_turn_id;
+    assert!(active.is_some());
+    assert_eq!(active, items.unwrap().items[0].turn_id);
+}
+
+#[tokio::test]
+async fn a_long_turn_id_is_not_processed_again_for_every_item() {
+    let items: Vec<Value> = (0..2000)
+        .map(|n| json!({"type":"sleep","id":n.to_string()}))
+        .collect();
+    let turn = json!({"id":"t".repeat(8 << 20),"items":items});
+    let started = std::time::Instant::now();
+    let (result, _) = items_of(
+        vec![
+            ("thread/items/list", Err("legacy")),
+            ("thread/read", Ok(json!({"thread":{"turns":[turn]}}))),
+        ],
+        Default::default(),
+    )
+    .await;
+    assert!(result.unwrap().items.is_empty());
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 10, "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn a_native_page_longer_than_requested_is_refused() {
+    let entries = (0..51)
+        .map(|n| entry("t", json!({"type":"plan","id":n.to_string(),"text":"x"})))
+        .collect();
+    let (result, _) = items_of(
+        vec![("thread/items/list", page(entries, None))],
+        Default::default(),
+    )
+    .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
 async fn huge_native_items_stay_within_the_page_bounds() {
     let changes: Vec<Value> = (0..200)
         .map(|n| json!({"path":format!("{n}.rs"),"kind":{"type":"update","move_path":null},"diff":"+".repeat(20_000)}))

@@ -1540,6 +1540,62 @@ async fn an_oversized_page_cannot_multiply_the_reads() {
 }
 
 #[tokio::test]
+async fn many_requests_and_running_inputs_are_matched_in_linear_time() {
+    // 1,000 running inputs, newest first, one created each millisecond.
+    let pages = (0..HISTORY_MAX_PAGES).map(|page| {
+        let inputs: Vec<Value> = (page * HISTORY_PAGE..(page + 1) * HISTORY_PAGE)
+            .map(|index| user(&format!("msg_u{index}"), 2000.0 - index as f64))
+            .collect();
+        ok(json!({ "data": inputs, "cursor": { "next": format!("cGFnZQ{page}") } }))
+    });
+    // Requests that block no input, then one from a child of `msg_u500`.
+    let mut permissions: Vec<Value> = (0..100_000)
+        .map(|index| json!({ "id": format!("per_{index}"), "sessionID": "ses_test", "source": { "messageID": "msg_x" } }))
+        .collect();
+    permissions.push(json!({ "id": "per_child", "sessionID": "ses_child" }));
+    let child = json!({ "id": "ses_child", "parentID": "ses_test", "time": { "created": 1500.5 } });
+    let mut responses = vec![empty()];
+    responses.extend(pages);
+    responses.extend([
+        ok(json!({ "data": permissions })),
+        empty(),
+        ok(json!({ "data": child })),
+    ]);
+    let (session, _) = scripted_session(responses);
+
+    let started = std::time::Instant::now();
+    let state = session.get_state().await.unwrap();
+
+    let requests = state.requests.iter();
+    let listed: Vec<_> = requests
+        .map(|r| (r.id.as_str(), r.turn_id.as_str()))
+        .collect();
+    assert_eq!(listed, [("per_child", "msg_u500")]);
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 10, "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn a_long_input_id_is_not_copied_into_every_request() {
+    let page = history(vec![
+        assistant("msg_2", "tick", None),
+        user(&format!("msg_{}", "x".repeat(1 << 20)), 10.0),
+        earlier_idle(),
+    ]);
+    let permissions: Vec<Value> = (0..500)
+        .map(|index| json!({ "id": format!("per_{index}"), "sessionID": "ses_test", "source": { "messageID": "msg_2" } }))
+        .collect();
+    let permissions = ok(json!({ "data": permissions }));
+    let (session, _) = scripted_session(vec![empty(), page, permissions, empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    let copied: usize = state.requests.iter().map(|r| r.turn_id.len()).sum();
+    assert!(copied <= 500 * MAX_NATIVE_ID_BYTES, "{copied} bytes");
+    assert_eq!(state.active_turn_id, None);
+}
+
+#[tokio::test]
 async fn pending_requests_cannot_name_unbounded_subagent_sessions() {
     // The server in the Box names these sessions; each distinct one costs a lookup.
     let page = history(vec![
@@ -1634,6 +1690,23 @@ async fn an_input_that_finished_between_the_two_reads_is_not_queued() {
 }
 
 #[tokio::test]
+async fn a_huge_inbox_is_compared_in_linear_time() {
+    let inputs: Vec<Value> = (0..100_000)
+        .map(|n| json!({ "id": format!("msg_{n}"), "type": "user" }))
+        .collect();
+    let inbox = ok(json!({ "data": inputs }));
+    let page = history(vec![idle("succeeded")]);
+    let (session, _) = scripted_session(vec![inbox.clone(), page, inbox]);
+
+    let started = std::time::Instant::now();
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.queued_turn_ids.len(), 100_000);
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 10, "{elapsed:?}");
+}
+
+#[tokio::test]
 async fn a_cut_off_input_is_not_the_active_turn() {
     let page = history(vec![
         assistant("msg_4", "again", None),
@@ -1654,6 +1727,7 @@ async fn inputs_still_in_the_inbox_are_queued_turns() {
     let inbox = ok(json!({ "data": [
         { "id": "msg_8", "type": "user", "delivery": "queue" },
         { "id": "msg_syn", "type": "synthetic" },
+        { "id": "../msg_7", "type": "user", "delivery": "queue" },
         { "id": "msg_9", "type": "user", "delivery": "queue" },
     ] }));
     let page = history(vec![idle("succeeded"), user("msg_1", 10.0)]);
