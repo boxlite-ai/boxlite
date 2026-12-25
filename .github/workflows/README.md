@@ -25,7 +25,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
-| GitHub-hosted Ubuntu | CodeRabbit admission, API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
+| GitHub-hosted Ubuntu | CodeRabbit admission, API tests, CI Listener tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 In `mbuild-release`, release planning, E2E waiver reviews and failure reporting use `boxlite`. The two draft transfer jobs each use `boxlite-2vcpu-4gbmem-30gbdisk`.
 Runtime, wheel and Node builds and Runtime packaging always load the shared platform matrix on `boxlite`, including scheduled Runtime builds.
@@ -115,7 +115,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | [`coderabbit.yml`](coderabbit.yml) | PR (target), merge_group | — | Reads the CodeRabbit App result for ready PR heads using the workflow on main. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
-| `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
+| `api-client-drift.yml` | PR | — | Regenerates the product API clients with Ubuntu's Java 21 package and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
 | `build-runtime.yml` | weekly, `workflow_call` | yes | Builds per-platform runtime and CLI archives. |
 | `package-runtime.yml` | `workflow_call` | yes | Renders the tagged installer, runs its tagged smoke test, verifies the generated checksums, and stages the runtime distribution. |
@@ -344,14 +344,19 @@ the five-field metadata test and the 101-record pagination test. To run the same
 checks locally, set `SECRET_TEST_DATABASE_URL` to a fresh database and run
 `make test:apps:secret-server:secret-list-api`.
 
-`API Tests` also runs the shared CI Listener and standalone host suites, using
-the job's disposable PostgreSQL service through the same `DB_HOST`, `DB_PORT`,
-`DB_USERNAME`, `DB_PASSWORD` and `DB_DATABASE` settings as other API tests.
-Changes to either CI project select this job on ready PRs. Their
-LCOV reports are uploaded with the API report under the `api` flag; local checks
-use `make coverage:ci-listener` and `make coverage:github-ci-runner`. Leaving the
-database URL unset skips the PostgreSQL contracts locally, so that run cannot
-certify hosted persistence or rollback behavior.
+`API Tests` runs `make typecheck:apps:api` before the API suite. Jest compiles each
+API file alone without checking types, so this step is what fails CI on a type error
+in a spec. See [API test compilation](../../apps/api/README.md#test-compilation).
+
+`CI Listener Tests` runs the shared CI Listener and standalone host suites beside
+`API Tests`. It has its own disposable PostgreSQL service, configured through the
+same `DB_*` settings. The API path filter selects both jobs, so changes to either CI
+project run them on ready PRs.
+
+The job uploads its LCOV reports under the same `api` flag. Local checks use
+`make coverage:ci-listener` and `make coverage:github-ci-runner`. Leaving `DB_HOST`
+unset skips the PostgreSQL contracts locally, so that run cannot certify hosted
+persistence or rollback behavior.
 
 On a ready PR or a selected merge group with no coverage suites, the
 `Codecov (no coverage changes)` job runs a validated `empty-upload`. Codecov
