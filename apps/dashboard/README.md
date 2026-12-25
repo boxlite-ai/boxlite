@@ -15,7 +15,7 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Goal | Action |
 | --- | --- |
 | Find a Box | Press `/` and enter a name prefix or an exact UUID |
-| Turn off the shortcut | Uncheck **Use / to search Boxes** in the profile menu. This browser remembers your choice |
+| Turn off the shortcut | Uncheck **Use / to search Boxes and Secrets** in the profile menu. This browser remembers your choice |
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
 | Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
@@ -26,6 +26,10 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Open **Quickstart** in the profile menu |
+
+Choose **Copy name** to copy a Box name without opening the Box.
+Each successful copy keeps the check mark visible for 1.3 seconds, even when you copy the same name again.
+Closing the view cancels its pending reset.
 
 Copy the URL to share your view with a teammate in the same organization.
 The link includes the search text, statuses, sort, page, page size and layout.
@@ -74,6 +78,31 @@ Compare the [original inventory](review-assets/box-filters/before.png) with [car
 
 To check keyboard focus, tab to **Next Box** and wait for a refresh.
 Compare the [missing focus ring](review-assets/inspector-focus/before.png) with the [restored focus ring](review-assets/inspector-focus/after.png).
+
+## Production dashboard checks
+
+With Google Chrome installed, run the [live checks](../../.github/workflows/README.md#production-dashboard-checks) from the repository root.
+
+```sh
+make test:apps:dashboard:live
+make test:apps:dashboard:live DEVICE=mobile
+```
+
+The first command checks both mobile and desktop. The second isolates mobile. Each device replaces its directory under `target/dashboard-production/`.
+
+An anonymous browser opens `/dashboard/boxes` and follows the **Continue to BoxLite** prompt when present.
+It checks for an authorization request to `auth.boxlite.ai` and closes without entering credentials or saving the login journey.
+
+Three fresh Chrome sessions then open `https://app.boxlite.ai/ci/dashboard-shell`.
+This intentionally unmatched path loads the production bundle and configuration without redirecting to hosted sign-in.
+
+The server must serve the app successfully. The Console must render its **404** heading and **Go to Dashboard** button at that address.
+Each run must provide every metric for the requested device.
+
+Inspect the HTML and JSON reports for individual runs and `summary.json` for the medians and budget warnings.
+These checks cover public entry only. They cannot verify authenticated access to Boxes.
+
+The `landmark-one-main` warning points to the [page-not-found screen](src/pages/NotFound.tsx), which lacks a main landmark.
 
 ## Dashboard quality checks
 
@@ -159,6 +188,28 @@ If the early request exhausts its retries before the application loads, the prov
 
 Registration can refresh the configuration.
 Mock builds wait for the service worker before requesting configuration.
+
+For a signed-in visit, measure the first visible Box name separately from the public frame.
+
+```text
+configuration → sign-in → registration check → organizations → selection → inventory → first visible Box name
+```
+
+Configuration and organizations render the same public frame while their queries are pending.
+Suspending either read can delay the next request until React retries the render, even after a fast response.
+
+Scope the organization query to both the account and the mounted provider.
+Returning to the same account starts a fresh read even if the previous client still has a request in flight.
+
+An empty list opens organization setup. A failed initial read goes to the error boundary.
+Ignore errors from a previous visit.
+
+Only the latest list refresh can update the list and its saved selection.
+Track organization switches separately so a background refresh cannot cancel a switch.
+Only the latest switch can save the active session and notify listeners.
+
+To investigate a slow first row, compare the end of each response with the start of the next request in the Network panel.
+In the fleet preview, also check the `boxlite-fleet-ready` mark. It tracks the named fixture `worker-4` with no open dialog.
 
 Keep the bootstrap group first in [Vite](vite.config.mts). Rolldown assigns shared dependencies to the first matching group.
 Keep application helpers out of bootstrap so URL cleanup runs independently.
@@ -375,7 +426,7 @@ Each switch shows the signed-in account's choice, which also applies to organiza
 
 | Switch | Default | What turning it off does |
 | --- | --- | --- |
-| Usage analytics | On | Stops all analytics and preserves the other three switches. |
+| Usage analytics | On | Stops all analytics, including API usage and [account facts](../api/README.md#account-facts), and preserves the other three switches. |
 | Session recordings | On | Stops only masked replay. |
 | Error reports | On | Stops only redacted browser errors. |
 | Signup attribution | On | Stops sharing the referring site or campaign. |
@@ -395,6 +446,8 @@ The [proposed Privacy Policy changes](console-privacy-notice.md) cover the four 
 #### Joining boxlite.ai visits
 
 boxlite.ai links into the Console with `#bl_ph=<anonymous ID>` once a visitor accepts statistics. Before sign-in, the Console keeps a valid ID for the tab and strips it from the URL, leaving any `bl_referrer` for signup attribution. It keeps the ID only when the referrer is the Console's parent domain, so links from email, other sites or tenant previews can't plant one.
+
+With marketing consent, the same fragment can carry `bl_hs=<HubSpot visitor token>`, with or without `bl_ph`. The Console applies the same referrer check and strips it. It sends the token once under signup attribution, so HubSpot can link earlier boxlite.ai visits; see [HubSpot visit linking](../api/README.md#hubspot-visit-linking).
 
 The Console's posthog-js uses the website's project key and `localStorage` persistence. It sets no cookie, because tenant previews on other boxlite.ai subdomains could read a shared one. It stays opted out until the account's choice loads.
 
@@ -745,7 +798,10 @@ The walkthrough uses a dedicated `quickstart-code` type style: 14px monospaced
 text, 24px line height, normal letter spacing and preserved indentation. The
 10px tracked label style is reserved for labels. Code panes scroll horizontally
 instead of wrapping commands; longer sections show up to 420px before scrolling.
+
 File and local-terminal headers keep copy actions separate from the code.
+Keep the scrollable `<pre>` mounted while syntax highlighting loads.
+Replacing only its contents preserves keyboard focus and scroll position without taking focus back from another control.
 
 Installation commands use the package manager's current release without fixed
 version numbers. Python uses `--upgrade` to update existing installations. Rust
@@ -854,6 +910,14 @@ stack and `https://dev.boxlite.ai` do. A public API host such as
 
 `@nx/vite` infers the test command from the `test` block in `vite.config.mts`.
 Keep that block for [CI coverage](../../.github/workflows/README.md).
+
+Unit tests skip PostCSS and Tailwind. Vitest replaces stylesheets with empty text,
+so loading `tailwind.config.js` would only add seconds of blocking work and push
+other tests past their five-second limit.
+
+The `css` setting in `vite.config.mts` turns PostCSS off only while Vitest runs;
+development and production builds load it. Check Tailwind output in the
+[browser checks](#dashboard-quality-checks), not in a unit test.
 
 The [dashboard test inputs](project.json) run a [Node script](scripts/hash-artwork.mjs) to track artwork outside the Nx workspace.
 It hashes sorted paths and contents for the [logo kit](../../assets/logo/README.md), its export scripts, the CLI logo and both CLI favicons.
@@ -2257,23 +2321,36 @@ Owners can cancel from Billing Overview or the Plans current-plan card using one
 ## Organization secrets
 
 Open **Infrastructure → Secrets** to manage credentials for the selected organization.
-Members with `read:secrets` can page through names and allowed hosts. Expand a row for
-its immutable ID, request header templates and guest placeholder. System
+Members with `read:secrets` can see names, allowed hosts and request header names.
+Press **/** to search the current page by name or any allowed host. The search
+stays active when you change pages. A provider icon identifies a single matching
+host. Select a row to see all hosts, the immutable ID, request header templates
+and guest placeholder. System
 administrators can manage organization secrets with the same access as the API.
 
-With `write:secrets`, choose **Create secret**. Give it a name of 1–64 ASCII
+With `write:secrets`, choose **Create secret** and select OpenAI, Anthropic,
+Gemini, DeepSeek, OpenRouter or GitHub. Check the destination, paste your key
+or token and save.
+
+**Advanced settings** shows the header template.
+Use **Back** to discard the draft and choose another template.
+
+Keep the suggested name or give it a name of 1–64 ASCII
 letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
 asks you to correct spaces anywhere in the name before submitting. Names such
 as `registry-pull` and `registry_pull` conflict within the same organization.
 
-Enter the value in the masked field and supply at least one host and one header. For example, a template of
+For other endpoints, choose **Custom secret**. Enter the value in the masked field
+and supply at least one trusted host and one header.
+
+For example, a template of
 `Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
 Each template takes one literal `{value}`.
 
 Closing the form, creating the secret or
 switching organizations clears the draft. Saved records show routing metadata.
 
-To remove a secret, choose **Delete** on its row and confirm the name.
+To remove a secret, open the row menu, choose **Delete** and confirm the name.
 A Box that references the secret prevents removal, even while stopped. Destroy the
 referencing Box before retrying.
 
@@ -2283,3 +2360,104 @@ delete confirmation targets the originally selected ID.
 
 In `start:mock`, Secrets are managed in the browser for the current session. The
 mock stores routing metadata and discards the entered credential value.
+
+### Use saved secrets in New Box
+
+Choose **Add secret** to search the loaded names and hosts. Use **Load more secrets**
+for later pages. Check the secrets this Box needs and choose **Done**.
+
+Use **Remove** to undo a selection. With nothing selected, the request omits `secrets`.
+
+Readers with write access can choose **Create new secret** without leaving New Box.
+Saving selects the new secret and stores it in the organization even if you cancel
+the Box or creation fails. Switching organizations clears the selection.
+
+The API resolves names when creating the Box. Any process in that Box can use
+the credential on its allowed hosts.
+
+For example, with `openai`, set
+`OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
+This variable holds a placeholder.
+
+The proxy replaces an existing Authorization
+header on HTTPS requests to `api.openai.com`. See the
+[injection rules](../../docs/reference/configuration.md#secrets).
+
+Provider icons come from @lobehub/icons-static-svg 1.107.0 under the
+[MIT license](public/providers/LICENSE.txt).
+
+## Agents preview
+
+1. Set `AGENTS_CONSOLE_ENABLED=true` in the selected stage environment version.
+2. Apply the pre-deploy database migration and deploy the API, Runner and dashboard.
+3. Reload the console and create a new agent. Sessions created while the switch was off were not indexed.
+
+`GET /api/config` exposes the switch as the optional boolean `agentsConsoleEnabled`.
+The dashboard hides Agents when the value is missing or `false`.
+With the switch off, the API disables the hosted routes and keeps existing agent calls available.
+
+When the setting is present, mdeploy checks `agentsConsoleEnabled` at
+`/api/config` after applying the API. A mismatch fails verification after the
+rollout and does not roll it back. Previews and Runner-only deployments skip
+this check.
+
+Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
+the organization list as well.
+
+
+With Box write access, open **Agents → New agent**, choose a running Box
+with model credentials and select OpenCode. Send “Run pwd and report the path”.
+Check the reply, rename the session and reopen it.
+
+### Guide a task
+
+- **Steer now** sends an immediate instruction. **Stop** interrupts the task.
+- In OpenCode, **Queue next** saves a follow-up. **Promote** moves it into
+  the active turn.
+- Ctrl+Enter or Command+Enter follows **Send** or **Queue next**. If the
+  button is disabled, the shortcut leaves the draft in place.
+
+### Find a session
+
+Search by session, provider or Box. Counts reflect your search and the latest
+completed status scan.
+
+- **Recent** lists each session once, excluding closed sessions and deleted
+  Boxes. It includes stopped Boxes and sessions with unavailable status.
+- **Needs you** takes priority over **Working** when an agent is waiting
+  for input, even if another instruction is queued.
+
+### Review a request
+
+Opening a session shows the pending request without sending a response.
+Review the requested file before choosing **Allow once** or **Deny**.
+If a response fails, check the latest status before retrying.
+
+OpenCode accepts a text reply for a single string field with a key.
+Other forms require structured answers that the dashboard cannot send.
+If OpenCode rejects a reply, the dashboard shows the error without retrying.
+
+Expand a command or tool to read its recorded details. A completed turn
+alone does not establish that a test passed. **Terminal** opens the selected
+running Box in a separate tab.
+
+### Read history
+
+New activity keeps your reading position. Choose **Latest** to jump to the
+bottom or **Back** on a phone to return to your filtered list. Opening
+another session releases the event subscription and preserves history.
+
+For a running Box, open a session and select **Load earlier turns** to read
+older messages. Both providers use `GET …/agents/{agentId}/turns` (newest
+first or `order=asc` for oldest first, default 20, `pageSize` 1–100). Pass `next_page_token` back as
+`pageToken`. Each turn includes its items in chronological order. Read one
+turn with `GET …/agents/{agentId}/turns/{turnId}/items`. History stays in
+the Box. Codex reads a native thread snapshot (64 MiB maximum). OpenCode
+uses native message pages (16 MiB per page). If the service is offline or
+the read exceeds its limits, the page reports unavailable history.
+
+Renaming an OpenCode session updates its native title before saving the
+console label. If the second write fails, retry the same title. A change made
+directly in OpenCode does not refresh the saved label.
+
+Codex labels are console-only. **Queue next** and **Promote** are OpenCode actions.

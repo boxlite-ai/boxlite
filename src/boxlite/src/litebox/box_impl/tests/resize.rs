@@ -20,6 +20,7 @@ use tonic::{Request, Response, Status};
 
 struct MemoryGate {
     status: Mutex<vmm_socket::MemoryObservation>,
+    get_error: Mutex<Option<ControlError>>,
     managed_bytes: std::sync::atomic::AtomicU64,
     drop_once: AtomicBool,
     retain_empty_once: AtomicBool,
@@ -41,6 +42,7 @@ impl MemoryGate {
                 mapped_mib: 0,
                 retained_empty_mib: 0,
             }),
+            get_error: Mutex::new(None),
             managed_bytes: std::sync::atomic::AtomicU64::new(GUEST_BASELINE),
             drop_once: AtomicBool::new(drop_once),
             retain_empty_once: AtomicBool::new(false),
@@ -432,6 +434,9 @@ async fn staged_resources(
                         .managed_bytes
                         .store(GUEST_BASELINE + (u64::from(target) << 20), Ordering::SeqCst);
                     return Ok(ControlReply::MemoryTargetPublished);
+                }
+                if let Some(err) = memory.get_error.lock().unwrap().clone() {
+                    return Err(err);
                 }
                 if memory.wrong_get_reply.swap(false, Ordering::SeqCst) {
                     return Ok(ControlReply::DiskSize(0));
@@ -2686,4 +2691,77 @@ async fn memory_resize_checkpoint_ready_allows_converged_unsupported_and_zero_ho
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn memory_resize_checkpoint_ready_guards_unsupported_and_wouldblock_errors() {
+    let memory = MemoryGate::new(false);
+    let gate = GuestGate::with_memory(Some(memory.clone()));
+    let fixture = fixture(gate, VmmKind::Native).await;
+    let inner = &fixture.inner;
+    let manager = &inner.runtime.box_manager;
+    let vm = &inner.live.get().unwrap().vm;
+    let shim = manager.memory_resize(inner.id()).unwrap().unwrap().shim;
+
+    // 1. Unsupported with no persisted resize (completed_mib == boot_mib) is allowed.
+    *memory.get_error.lock().unwrap() =
+        Some(ControlError::Unsupported("virtio-mem is inactive".into()));
+    manager
+        .save_memory_resize(
+            inner.id(),
+            crate::litebox::state::MemoryResizeState {
+                shim,
+                completed_mib: BOOT_MEMORY,
+                baseline_bytes: GUEST_BASELINE,
+                pending_mib: None,
+            },
+        )
+        .unwrap();
+    crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+        .await
+        .unwrap();
+
+    // 2. Unsupported with persisted resize (completed_mib != boot_mib) is rejected.
+    manager
+        .save_memory_resize(
+            inner.id(),
+            crate::litebox::state::MemoryResizeState {
+                shim,
+                completed_mib: BOOT_MEMORY + 256,
+                baseline_bytes: GUEST_BASELINE,
+                pending_mib: None,
+            },
+        )
+        .unwrap();
+    let err = crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("persisted memory target")),
+        "expected InvalidState for persisted resize with unsupported VMM, got {err:?}"
+    );
+
+    // 3. Paused and queue-full errors remain failures even without a persisted resize.
+    manager
+        .save_memory_resize(
+            inner.id(),
+            crate::litebox::state::MemoryResizeState {
+                shim,
+                completed_mib: BOOT_MEMORY,
+                baseline_bytes: GUEST_BASELINE,
+                pending_mib: None,
+            },
+        )
+        .unwrap();
+    for message in ["virtio-mem is paused", "the memory control queue is full"] {
+        *memory.get_error.lock().unwrap() = Some(ControlError::Failed(message.into()));
+        let err =
+            crate::litebox::memory_resize::ensure_checkpoint_ready(manager, &inner.config, vm)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&err, BoxliteError::Engine(msg) if msg.contains(message)),
+            "expected Engine error preserving {message:?}, got {err:?}"
+        );
+    }
 }

@@ -332,15 +332,29 @@ func TestEgressTransport_GuestMITM(t *testing.T) {
 	}
 }
 
-func TestOutboundGuestExplicitNamePort(t *testing.T) {
-	for _, secure := range []bool{false, true} {
-		t.Run(fmt.Sprintf("tls=%v", secure), func(t *testing.T) {
+func TestOutboundGuestNamePorts(t *testing.T) {
+	const legacy = "api_internal.example"
+	for _, tc := range []struct {
+		port   uint16
+		secure bool
+	}{
+		{80, false}, {443, true}, {8443, false}, {8443, true},
+	} {
+		t.Run(fmt.Sprintf("port=%d/tls=%v", tc.port, tc.secure), func(t *testing.T) {
 			target := connectionExamples(t)[1].target()
-			target.Port = 8443
+			target.Port = tc.port
+			cfg := testGvproxyConfig()
+			if tc.port == 8443 {
+				cfg.AllowNet = []string{"*.example.com:8443"}
+				cfg.DenyNet = []string{"*.blocked.example.com"}
+			} else {
+				target.Hostname = legacy
+				cfg.AllowNet = []string{legacy}
+			}
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.Host) })
 			var server *httptest.Server
 			var tlsConfig *tls.Config
-			if secure {
+			if tc.secure {
 				ca := newTestCA(t)
 				server = transportTLSServer(t, ca, target.Hostname, handler)
 				pool, _ := ca.CACertPool()
@@ -349,9 +363,6 @@ func TestOutboundGuestExplicitNamePort(t *testing.T) {
 				server = httptest.NewServer(handler)
 				defer server.Close()
 			}
-			cfg := testGvproxyConfig()
-			cfg.AllowNet = []string{"*.example.com:8443"}
-			cfg.DenyNet = []string{"*.blocked.example.com"}
 			tap := startNetworkWithSeams(t, cfg, networkSeams{
 				resolve: staticResolve(target.ConnectionIP.String()), dial: refuseDial,
 				connect: func(ctx context.Context, got egressTarget) (net.Conn, error) {
@@ -365,6 +376,7 @@ func TestOutboundGuestExplicitNamePort(t *testing.T) {
 			if status != 200 || body != target.Hostname {
 				t.Fatalf("status %d, host %q", status, body)
 			}
+			replacePolicy(t, tap, `{"mode":"enabled","allow_net":["api_internal.example"],"deny_net":[]}`, http.StatusBadRequest)
 		})
 	}
 }

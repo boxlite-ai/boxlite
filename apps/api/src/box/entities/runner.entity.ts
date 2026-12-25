@@ -171,6 +171,27 @@ export class Runner {
   })
   capabilities: string[] | null
 
+  /**
+   * Host CPU model reported in the runner's latest healthcheck. Nullable for
+   * runners predating CPU metadata reporting.
+   */
+  @Column({
+    type: 'varchar',
+    nullable: true,
+  })
+  cpuModel: string | null
+
+  /**
+   * Normalized CPU fingerprint reported in the runner's latest healthcheck.
+   * Full checkpoint recovery requires an exact match when the checkpoint
+   * recorded a source fingerprint.
+   */
+  @Column({
+    type: 'varchar',
+    nullable: true,
+  })
+  cpuFingerprint: string | null
+
   @Column({
     nullable: true,
     type: 'timestamp with time zone',

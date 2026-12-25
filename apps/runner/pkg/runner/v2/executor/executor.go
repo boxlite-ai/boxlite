@@ -28,11 +28,12 @@ import (
 )
 
 type ExecutorConfig struct {
-	Backend           backend.BoxBackend
-	Collector         *metrics.Collector
-	Logger            *slog.Logger
-	ArchiveStore      storage.ArchiveStore
-	CheckpointWorkDir string
+	DirectCreateJobCacheCapacity int
+	Backend                      backend.BoxBackend
+	Collector                    *metrics.Collector
+	Logger                       *slog.Logger
+	ArchiveStore                 storage.ArchiveStore
+	CheckpointWorkDir            string
 }
 
 // Executor handles job execution
@@ -86,6 +87,10 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
 
+	capacity := cfg.DirectCreateJobCacheCapacity
+	if capacity == 0 {
+		capacity = defaultJobCacheCapacity
+	}
 	return &Executor{
 		log:               cfg.Logger.With(slog.String("component", "executor")),
 		client:            apiClient,
@@ -95,7 +100,7 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		archiveStore:      cfg.ArchiveStore,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
 		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
-		jobcache:          newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now),
+		jobcache:          newJobCache(defaultJobCacheTTL, capacity, time.Now),
 	}, nil
 }
 

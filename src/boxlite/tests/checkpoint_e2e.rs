@@ -12,8 +12,8 @@ use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
 use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
 use boxlite::runtime::options::{BoxliteOptions, PortSpec, VolumeSpec};
 use boxlite::{
-    BoxCommand, BoxStatus, BoxliteError, BoxliteRuntime, ExportOptions, LiteBox, NetworkSpec,
-    PortProtocol, ResizeOptions, VmmKind,
+    BoxCommand, BoxStatus, BoxliteRuntime, ExportOptions, LiteBox, NetworkSpec, PortProtocol,
+    ResizeOptions, VmmKind,
 };
 use boxlite_test_utils::home::PerTestBoxHome;
 use futures::StreamExt;
@@ -506,11 +506,19 @@ async fn read_tcp_line_with_retry(port: u16, expected_prefix: &str, timeout: Dur
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
 async fn full_checkpoint_preserves_and_resizes_virtio_mem() {
+    for max_cpus in [2, 4] {
+        restore_and_resize(max_cpus).await;
+    }
+}
+
+async fn restore_and_resize(max_cpus: u8) {
     let home = PerTestBoxHome::isolated();
     let runtime = native_runtime(&home);
 
     let mut options = native_kernel_opts();
     options.memory_mib = Some(512);
+    options.cpus = Some(2.0);
+    options.max_cpus = Some(max_cpus);
     let source = runtime
         .create(options, Some("ckpt-mem-source".to_string()))
         .await
@@ -547,6 +555,8 @@ async fn full_checkpoint_preserves_and_resizes_virtio_mem() {
         .await
         .expect("import full checkpoint with grown virtio-mem");
     start_box_or_panic(&home, &restored, "mem restored box").await;
+    let online = "cat /sys/devices/system/cpu/online";
+    assert_eq!(shell_output(&restored, online).await.trim(), "0-1");
 
     // Box B must keep the grown memory and expose a live baseline for further resize.
     assert_eq!(guest_mem_total_bytes(&restored).await, grown_guest_bytes);
@@ -559,6 +569,20 @@ async fn full_checkpoint_preserves_and_resizes_virtio_mem() {
     assert_eq!(queried_b.requested_memory_mib, Some(768));
     assert_eq!(queried_b.plugged_hotplug_memory_mib, Some(256));
     assert_eq!(queried_b.pending_memory_mib, None);
+    assert_eq!(queried_b.max_cpus, max_cpus);
+    assert_eq!(queried_b.cpus.unwrap().cores(), 2.0);
+    if max_cpus == 4 {
+        for (cores, ids) in [(4.0, "0-3"), (2.0, "0-1")] {
+            restored
+                .resize(ResizeOptions {
+                    cpus: Some(cores),
+                    ..Default::default()
+                })
+                .await
+                .expect("resize restored CPUs");
+            assert_eq!(shell_output(&restored, online).await.trim(), ids);
+        }
+    }
 
     // Resize Box B upward: 768 -> 896 MiB.
     let grown_b = restored
@@ -614,7 +638,7 @@ async fn full_checkpoint_preserves_and_resizes_virtio_mem() {
 
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
-async fn full_checkpoint_rebinds_private_shared_fs_and_rejects_user_volume() {
+async fn full_checkpoint_rebinds_shared_and_user_virtiofs_volumes() {
     let home = PerTestBoxHome::isolated();
     let runtime = native_runtime(&home);
 
@@ -703,31 +727,291 @@ async fn full_checkpoint_rebinds_private_shared_fs_and_rejects_user_volume() {
         .await
         .expect("remove source fs box");
 
-    // 2. Boxes with user volumes remain rejected for full memory checkpoints.
-    let user_vol_dir = TempDir::new_in("/tmp").expect("create user volume dir");
-    let mut vol_options = native_kernel_opts();
-    vol_options.volumes = vec![VolumeSpec::bind_mount(
-        user_vol_dir.path().to_str().expect("utf-8 volume path"),
-        "/mnt/uservol",
-    )];
-    let vol_box = runtime
-        .create(vol_options, Some("ckpt-uservol-box".to_string()))
+    // 2. Read-only bind mount (simulating /opt/boxlite/agents): full checkpoint
+    //    preserves live process and memory state, keeps the mount readable, and
+    //    survives stop/start cold restart.
+    let ro_vol_dir = TempDir::new_in("/tmp").expect("create read-only volume dir");
+    std::fs::write(ro_vol_dir.path().join("agent.txt"), "agent-ro-v1")
+        .expect("write read-only marker");
+    let mut ro_vol = VolumeSpec::bind_mount(
+        ro_vol_dir.path().to_str().expect("utf-8 ro volume path"),
+        "/opt/boxlite/agents",
+    );
+    ro_vol.read_only = true;
+    let mut ro_options = native_kernel_opts();
+    ro_options.volumes = vec![ro_vol];
+    let ro_source = runtime
+        .create(ro_options, Some("ckpt-ro-vol-source".to_string()))
         .await
-        .expect("create user volume box");
-    start_box_or_panic(&home, &vol_box, "user volume box").await;
-    let vol_err = vol_box
+        .expect("create read-only volume box");
+    start_box_or_panic(&home, &ro_source, "read-only volume source box").await;
+
+    assert_eq!(
+        shell_output(&ro_source, "cat /opt/boxlite/agents/agent.txt").await,
+        "agent-ro-v1"
+    );
+    let ro_write_check = shell_output(
+        &ro_source,
+        "if touch /opt/boxlite/agents/should_fail 2>/dev/null; then printf 'writable'; else printf 'readonly'; fi",
+    )
+    .await;
+    assert_eq!(ro_write_check, "readonly");
+
+    let ro_ram_path = "/dev/shm/ckpt_ro_ram_sentinel";
+    let ro_ram_val = "ro-ram-state-v1";
+    let ro_setup = format!(
+        "printf '%s' '{ro_ram_val}' > {ro_ram_path} && \
+         sh -c 'echo $$ > {PID_FILE}; i=0; while true; do i=$((i+1)); echo \"$i\" > {TICK_FILE}.tmp && mv {TICK_FILE}.tmp {TICK_FILE}; sleep 0.2; done' \
+         </dev/null >/dev/null 2>&1 &"
+    );
+    shell_output(&ro_source, &ro_setup).await;
+    let ro_wait = format!(
+        "i=0; while [ \"$i\" -lt 50 ]; do \
+           if [ -s {PID_FILE} ] && [ -s {TICK_FILE} ]; then \
+             pid=$(cat {PID_FILE}); tick=$(cat {TICK_FILE}); \
+             if [ -d \"/proc/$pid\" ] && [ \"$tick\" -ge 2 ]; then \
+               printf '%s %s' \"$pid\" \"$tick\"; exit 0; \
+             fi; \
+           fi; \
+           i=$((i+1)); sleep 0.1; \
+         done; \
+         exit 1"
+    );
+    let ro_snapshot_state = shell_output(&ro_source, &ro_wait).await;
+    let mut ro_parts = ro_snapshot_state.split_whitespace();
+    let ro_pid: u64 = ro_parts
+        .next()
+        .expect("ro worker pid")
+        .parse()
+        .expect("parse ro worker pid");
+    let ro_tick_before: u64 = ro_parts
+        .next()
+        .expect("ro worker tick")
+        .parse()
+        .expect("parse ro worker tick");
+
+    let ro_archive = ro_source
         .export(ExportOptions::full(), export_dir.path())
         .await
-        .expect_err("full checkpoint export must reject boxes with user volumes");
-    assert!(
-        matches!(&vol_err, BoxliteError::Unsupported(msg) if msg.contains("checkpoint disk generation unavailable")),
-        "unexpected error for user-volume full checkpoint: {vol_err:?}"
-    );
-    vol_box.stop().await.expect("stop user volume box");
-    runtime
-        .remove(vol_box.id().as_str(), true)
+        .expect("export full checkpoint with read-only bind mount");
+    let ro_restored = runtime
+        .import_box(ro_archive, Some("ckpt-ro-vol-restored".to_string()))
         .await
-        .expect("remove user volume box");
+        .expect("import full checkpoint with read-only bind mount");
+    start_box_or_panic(&home, &ro_restored, "read-only volume restored box").await;
+
+    let ro_state = shell_output(&ro_restored, &worker_liveness_script(ro_pid)).await;
+    assert_ne!(ro_state.trim(), "Z", "restored ro worker must stay alive");
+    assert_eq!(
+        shell_output(&ro_restored, &format!("cat {ro_ram_path}")).await,
+        ro_ram_val
+    );
+    let ro_tick_base: u64 = shell_output(&ro_restored, &format!("cat {TICK_FILE}"))
+        .await
+        .trim()
+        .parse()
+        .expect("parse ro post-restore tick baseline");
+    assert!(
+        ro_tick_base >= ro_tick_before,
+        "expected ro tick baseline >= {ro_tick_before}, got {ro_tick_base}"
+    );
+    let ro_tick_after: u64 = shell_output(
+        &ro_restored,
+        &format!(
+            "i=0; while [ \"$i\" -lt 50 ]; do \
+               tick=$(cat {TICK_FILE}); \
+               if [ \"$tick\" -gt {ro_tick_base} ]; then printf '%s' \"$tick\"; exit 0; fi; \
+               i=$((i+1)); sleep 0.1; \
+             done; \
+             exit 1"
+        ),
+    )
+    .await
+    .trim()
+    .parse()
+    .expect("parse ro tick after restore");
+    assert!(
+        ro_tick_after > ro_tick_base,
+        "expected ro worker tick to advance past {ro_tick_base}, got {ro_tick_after}"
+    );
+    assert_eq!(
+        shell_output(&ro_restored, "cat /opt/boxlite/agents/agent.txt").await,
+        "agent-ro-v1"
+    );
+    let ro_restored_write_check = shell_output(
+        &ro_restored,
+        "if touch /opt/boxlite/agents/write-check 2>/dev/null; then printf 'writable'; else printf 'readonly'; fi",
+    )
+    .await;
+    assert_eq!(
+        ro_restored_write_check, "readonly",
+        "restored ro mount must remain read-only"
+    );
+
+    // Cold restart on the restored box keeps the read-only mount readable and
+    // non-writable. A spent handle cannot boot another VM, so look up a fresh
+    // handle after stop.
+    let ro_restored_id = ro_restored.id().to_string();
+    ro_restored.stop().await.expect("stop restored ro box");
+    drop(ro_restored);
+    let ro_restarted = runtime
+        .get(&ro_restored_id)
+        .await
+        .expect("lookup restored ro box")
+        .expect("restored ro box exists");
+    start_box_or_panic(&home, &ro_restarted, "read-only volume cold restart").await;
+    assert_eq!(
+        shell_output(&ro_restarted, "cat /opt/boxlite/agents/agent.txt").await,
+        "agent-ro-v1"
+    );
+    let ro_restarted_write_check = shell_output(
+        &ro_restarted,
+        "if touch /opt/boxlite/agents/write-check 2>/dev/null; then printf 'writable'; else printf 'readonly'; fi",
+    )
+    .await;
+    assert_eq!(
+        ro_restarted_write_check, "readonly",
+        "cold-restarted ro mount must remain read-only"
+    );
+
+    ro_restarted
+        .stop()
+        .await
+        .expect("stop cold-restarted ro box");
+    ro_source.stop().await.expect("stop source ro box");
+    runtime
+        .remove(&ro_restored_id, true)
+        .await
+        .expect("remove restored ro box");
+    runtime
+        .remove(ro_source.id().as_str(), true)
+        .await
+        .expect("remove source ro box");
+
+    // 3. Writable bind mount with a host-deleted file before restore: snapshot
+    //    restore succeeds, untouched files stay readable, path lookup returns
+    //    ESTALE/ENOENT, open-fd read returns ESTALE, and the VM remains healthy.
+    let rw_vol_dir = TempDir::new_in("/tmp").expect("create writable volume dir");
+    std::fs::write(rw_vol_dir.path().join("keep.txt"), "keep-from-host").expect("write keep.txt");
+    let vanish_path = rw_vol_dir.path().join("vanish.txt");
+    std::fs::write(&vanish_path, "vanish-from-host").expect("write vanish.txt");
+    let mut rw_options = native_kernel_opts();
+    rw_options.volumes = vec![VolumeSpec::bind_mount(
+        rw_vol_dir.path().to_str().expect("utf-8 rw volume path"),
+        "/mnt/rwvol",
+    )];
+    let rw_source = runtime
+        .create(rw_options, Some("ckpt-rw-vol-source".to_string()))
+        .await
+        .expect("create writable volume box");
+    start_box_or_panic(&home, &rw_source, "writable volume source box").await;
+
+    // Prove the mount is writable while leaving vanish.txt unread so its page
+    // cache stays empty when the holder reads through the open fd after restore.
+    shell_output(
+        &rw_source,
+        "printf 'guest-write-ok' > /mnt/rwvol/guest_ok.txt && sync",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(rw_vol_dir.path().join("guest_ok.txt"))
+            .expect("read guest_ok.txt on host"),
+        "guest-write-ok"
+    );
+    shell_output(
+        &rw_source,
+        "sh -c 'exec 3</mnt/rwvol/vanish.txt; echo $$ > /tmp/vanish_holder_pid; \
+                while [ ! -e /tmp/probe_vanish ]; do sleep 0.05; done; \
+                if cat <&3 >/tmp/vanish_fd_out 2>/tmp/vanish_fd_err; then \
+                  echo 0 > /tmp/vanish_fd_rc; \
+                else \
+                  echo $? > /tmp/vanish_fd_rc; \
+                fi; \
+                while true; do sleep 0.2; done' \
+         </dev/null >/dev/null 2>&1 &",
+    )
+    .await;
+    let holder_pid: u64 = shell_output(
+        &rw_source,
+        "i=0; while [ \"$i\" -lt 50 ]; do \
+           if [ -s /tmp/vanish_holder_pid ]; then \
+             pid=$(cat /tmp/vanish_holder_pid); \
+             if [ -e \"/proc/$pid/fd/3\" ]; then printf '%s' \"$pid\"; exit 0; fi; \
+           fi; \
+           i=$((i+1)); sleep 0.1; \
+         done; \
+         exit 1",
+    )
+    .await
+    .trim()
+    .parse()
+    .expect("parse vanish holder pid");
+
+    let rw_archive = rw_source
+        .export(ExportOptions::full(), export_dir.path())
+        .await
+        .expect("export full checkpoint with writable bind mount");
+    std::fs::remove_file(&vanish_path).expect("remove vanish.txt on host before restore");
+
+    let rw_restored = runtime
+        .import_box(rw_archive, Some("ckpt-rw-vol-restored".to_string()))
+        .await
+        .expect("import full checkpoint with deleted file on writable bind mount");
+    start_box_or_panic(&home, &rw_restored, "writable volume restored box").await;
+
+    assert_eq!(
+        shell_output(&rw_restored, "cat /mnt/rwvol/keep.txt").await,
+        "keep-from-host"
+    );
+    assert_eq!(
+        shell_output(&rw_restored, "cat /mnt/rwvol/guest_ok.txt").await,
+        "guest-write-ok"
+    );
+
+    let vanish_path_probe = shell_output(
+        &rw_restored,
+        "out=$(cat /mnt/rwvol/vanish.txt 2>&1); rc=$?; printf 'rc=%d err=%s' \"$rc\" \"$out\"",
+    )
+    .await;
+    assert!(
+        !vanish_path_probe.starts_with("rc=0 ")
+            && (vanish_path_probe.contains("Stale file handle")
+                || vanish_path_probe.contains("No such file or directory")),
+        "expected ESTALE/ENOENT reading deleted vanish.txt by path, got: {vanish_path_probe:?}"
+    );
+
+    shell_output(&rw_restored, "touch /tmp/probe_vanish").await;
+    let vanish_fd_probe = shell_output(
+        &rw_restored,
+        "i=0; while [ \"$i\" -lt 50 ]; do \
+           if [ -s /tmp/vanish_fd_rc ]; then \
+             printf 'rc=%s err=%s' \"$(cat /tmp/vanish_fd_rc)\" \"$(cat /tmp/vanish_fd_err)\"; \
+             exit 0; \
+           fi; \
+           i=$((i+1)); sleep 0.1; \
+         done; \
+         exit 1",
+    )
+    .await;
+    assert!(
+        !vanish_fd_probe.starts_with("rc=0 ") && vanish_fd_probe.contains("Stale file handle"),
+        "expected ESTALE reading deleted vanish.txt through fd {holder_pid}/3, got: {vanish_fd_probe:?}"
+    );
+    assert_eq!(
+        shell_output(&rw_restored, "printf 'healthy'").await,
+        "healthy"
+    );
+
+    rw_restored.stop().await.expect("stop restored rw box");
+    rw_source.stop().await.expect("stop source rw box");
+    runtime
+        .remove(rw_restored.id().as_str(), true)
+        .await
+        .expect("remove restored rw box");
+    runtime
+        .remove(rw_source.id().as_str(), true)
+        .await
+        .expect("remove source rw box");
 }
 
 #[tokio::test]

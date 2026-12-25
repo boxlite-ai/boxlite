@@ -23,6 +23,21 @@ Node's native loader to exercise the published ESM package and its bundled domai
 The API test configuration repeats the shared CI Listener aliases alongside that
 dependency's type mapping because TypeScript replaces inherited `paths` as a whole.
 
+### Test compilation
+
+Jest compiles each API file on its own (`isolatedModules` in
+[`tsconfig.spec.json`](tsconfig.spec.json)), so workers do not each type-check the
+whole program. `make test:apps:api` therefore passes on code with type errors. Run
+`make typecheck:apps:api` to check the API and its specs; `API Tests` does so in CI.
+
+Compiling a file alone makes TypeScript add a run-time guard around every decorator
+type it imports. [`test/jest-transformer.cjs`](test/jest-transformer.cjs) wraps
+`ts-jest` and hides those guards from Istanbul, because Codecov would report each one
+as a partly covered line. If a TypeScript upgrade changes the guard's text,
+`src/jest-transformer.spec.ts` fails; update the pattern in the wrapper.
+
+### Test fixtures
+
 Account-link flow tests load the Auth0 Action template with every deployment placeholder filled.
 Their SPA fixtures leave the optional MCP resource URL empty, matching the deployment default.
 
@@ -795,6 +810,59 @@ The `api:test` cache includes PostgreSQL and Redis hosts, ports, usernames, pass
 and the database name, so changing connection settings invalidates cached results.
 Coverage runs bypass the cache.
 
+## Hosted file upload sessions
+
+The hosted REST API accepts ordered, binary upload chunks when
+`FILE_UPLOAD_CHUNKS_ENABLED=true`. Enable it after the serving API revisions and
+Runner fleet support upload sessions. Session creation verifies that the Runner
+accepts upload admissions and that the target Box is currently running; it does
+not probe the live Guest's streaming version or cancellation capability.
+
+`GET /api/v1/config` advertises the switch as `capabilities.file_upload_chunks_enabled`.
+Turning it off stops new sessions while existing sessions can finish.
+
+Create a session with `POST /api/v1/boxes/{box_id}/file-uploads` and a JSON body
+containing a non-empty `path` (no NUL bytes) and optional boolean `overwrite`
+(default `true`). The `201` response returns `upload_id`, `chunk_size_bytes`
+(up to `1 MiB` / `1,048,576` bytes), and the canonical `upload_url` (also sent in
+`Location`).
+
+Send each chunk via `PATCH` to the returned `upload_url` with:
+
+- `Content-Type: application/octet-stream` (optional `Content-Encoding: identity`
+  only; other types or encodings return `415`)
+- a positive `Content-Length` without `Transfer-Encoding`, at most `1 MiB`
+  (`413` above the limit)
+- a single decimal `Upload-Offset` matching the session's next expected byte
+
+For example, a five-byte chunk at offset zero returns `204` with
+`Upload-Offset: 5`.
+
+After an interrupted append, query the session with `GET` (checking both `state`
+and `next_offset` to confirm the session is still `receiving` rather than in a
+terminal state) or `HEAD` (which returns `Cache-Control: no-store` and
+`Upload-Offset` with an empty body when only the offset is needed) before
+sending more bytes. Complete the session with `POST .../complete` and a JSON body
+containing positive `total_bytes`, then wait for the Guest extraction result.
+
+Suspended organizations are rejected on `POST` session creation, `PATCH` chunk
+append, and `POST .../complete` even when auto-resume is disabled or skipped;
+`GET`, `HEAD`, and cancel `DELETE` remain available. Upstream Runner `401`
+rejections are sanitized to `502 Bad Gateway` (`code: "upstream_unavailable"`).
+
+`POST /api/v1/boxes/{box_id}/file-uploads` records `UPLOAD_FILES` audit events
+on session creation (not extraction completion) using the same standard `@Audit`
+hook as `PUT /files`, without adding new Redis state. CORS exposes the
+`Upload-Offset`, `Location`, and `Retry-After` response headers. This REST
+upload path is outside the MCP catalog.
+
+```mermaid
+flowchart LR
+    Client -->|binary PATCH| API[Hosted API]
+    API -->|authenticated stream| Runner[Runner upload session]
+    Runner -->|ordered tar stream| Guest[Guest extractor]
+```
+
 ## Checkpoint capture
 
 `POST /api/v1/checkpoints` accepts `source_box_id`, an optional `name` and an optional
@@ -807,7 +875,15 @@ Coverage runs bypass the cache.
   lacks `memory_checkpoint`. When enabled, full capture requires an idle, running
   (`started`) Box on a runner with `memory_checkpoint`. Its responses include
   `kind: "full"` and omit `memory_size_bytes` while `creating`. Once `ready`, they
-  report the known memory size, including `0`.
+  report the known memory size, including `0`. Full checkpoints also persist the
+  source runner's `sourceCpuModel` and `sourceCpuFingerprint` (disk checkpoints
+  leave both `null`).
+
+Runners optionally report `cpuModel` and `cpuFingerprint` (strings, max 255
+characters) on `POST /runners/healthcheck`. Values are trimmed and empty or
+whitespace-only inputs are stored as `null`; heartbeats with `infoFailed` leave
+the stored values untouched. Changes to either field clear the candidate cache
+(`topScoreRunnersCache`) and bump `runnerSelectionGeneration`.
 
 `GET /api/v1/config` reports `capabilities.memory_checkpoints_enabled: false` when
 full capture is disabled and `true` when it is enabled.
@@ -844,8 +920,16 @@ write permission. `checkpoint_id` is mutually exclusive with `image` and
 `rootfs_path`. The Box inherits the checkpoint's saved settings, so any other
 field returns `400`. Requests without `checkpoint_id` are unchanged.
 The existing scheduler selects a compatible ready v2 runner; creation skips the
-warm pool. Box admission, the import operation and its job commit together, so
-quota, name conflicts or a checkpoint deleted during admission leave no job.
+warm pool. When restoring a `full` checkpoint that recorded a
+`sourceCpuFingerprint`, scheduling passes `requiredCpuFingerprint` to the SQL
+`where` filter (keeping `topScoreRunnersCache` active) and the transaction
+rechecks `runner.cpuFingerprint === checkpoint.sourceCpuFingerprint` in
+`assertRunner`, failing closed with `503` (`code: "upstream_unavailable"`) on a
+mismatch or `null` runner fingerprint. Legacy `full` checkpoints with
+`sourceCpuFingerprint: null` remain recoverable on any runner advertising
+`memory_checkpoint`, and `disk` checkpoints apply no CPU constraint. Box
+admission, the import operation and its job commit together, so quota, name
+conflicts or a checkpoint deleted during admission leave no job.
 
 `DELETE /api/v1/checkpoints/{id-or-name}` requires Box write permission and
 returns 204 after object and metadata deletion. It refuses active capture and
@@ -1230,6 +1314,37 @@ invariant would then block destroy with "state change in progress". Real runtime
 exits (`stopped`, `error`) still write. A `started` report for a Box still shown
 as starting completes its stalled startup job once that job has stopped making
 progress on its own.
+
+## Runner disk expansion decisions
+
+Use one `runner.disk_expansion` entry with `disk.expansion_result` equal to
+`requested`, `not_accepted` or `rate_limited` to replay the capacity decision.
+The following fields use the `disk.` prefix.
+
+1. **Check the heartbeat.** `evaluated_at` is the time of this runner's decision,
+   before the cloud request. `heartbeat_at` is the API's receipt time (`lastChecked`).
+   Their difference is `heartbeat_age_ms`. Both heartbeat fields are absent when
+   the receipt time is unavailable. Timestamps use UTC.
+2. **Check free space.** `free_gib = from_gib - used_gib` uses the filesystem
+   capacity and usage from the runner. `usage_percent` is the reported percentage;
+   the comparison uses the GiB values directly.
+3. **Check growth.** `growth_start_at` and `growth_end_at` are **bucket start times**.
+   `growth_start_gib` and `growth_end_gib` are the maximum usage readings in those
+   `sample_interval_min` buckets. `growth_gib` is the largest positive increase
+   across pairs at most `growth_window_hours` apart within `sample_retention_hours`.
+   The first pair wins ties. With fewer than two samples, an oldest sample under
+   30 minutes old at round start, or no qualifying increase, growth is zero.
+   The four pair fields are absent and headroom falls back to the floor.
+4. **Check the trigger.** `headroom_gib = max(growth_gib × safety_factor, headroom_floor_gib)`.
+   Free space must be strictly below `trigger_threshold_gib`, the larger of
+   `headroom_gib` and `from_gib × trigger_percent / 100`. `trigger_reason` names
+   the larger threshold (`headroom` or `percentage`), or `both` for a tie.
+5. **Reproduce the requested device size.** `step_gib = max(headroom_gib, from_gib × step_percent / 100)`.
+   Apply the effective cap before rounding: `to_gib = ceil(min(cap_gib, from_gib + step_gib))`.
+
+For example, a 200 GiB filesystem with 55 GiB free and 60.5 GiB of headroom
+triggers at 60.5 GiB with `trigger_percent = 20`. With `step_percent = 25`
+and `cap_gib = 400`, the request is `ceil(200 + 60.5) = 261` GiB.
 
 ## Registry credential rotation
 
@@ -1811,6 +1926,8 @@ Filter on `properties.environment` to select the deployment for Cloud API operat
 
 Use `cloud.api.operation` for finished Cloud API requests. Select `properties['api.operation']` for the action, `properties['http.status_class']` for `2xx`, `4xx` or `5xx`, and `properties['client.source']` for attribution. For example, filter on `image.alias.create` and `2xx` to count successful alias requests across the supported clients. Each completed HTTP attempt counts separately, including client retries.
 
+`http.status_code` holds the exact code and `duration_ms` the time from admission to the finished response.
+
 | Product                        | Actions measured                                                                                                                                                            |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Boxes, executions, files       | Create, delete, start, stop, recover, request an attach ticket, start/signal/kill an execution, upload/download files                                                       |
@@ -1825,6 +1942,8 @@ Use `cloud.api.operation` for finished Cloud API requests. Select `properties['a
 For `volume.create`, group by `volume.storage_backend` to distinguish standard object storage (`standard`) from GCP Filestore (`performance`). The field reflects the requested class, including the default `standard` when omitted. Filter on `http.status_class=2xx` for successful requests. An unrecognized or null class leaves the field absent. Historical events without the field have an unknown class.
 
 Both v1 route spellings and the equivalent Console routes use the same action where available. The shared native SDK and CLI report `sdk`, the Dashboard reports `dashboard`, and verified in-process tool delegation reports `mcp`. Client source is descriptive; unmarked or unrecognized clients are `unattributed`.
+
+`client.family` tells unmarked REST clients apart. The API maps the user agent to `boxlite`, `python`, `node`, `go`, `curl`, `browser`, `other` or `none` and never adds the raw value to these events.
 
 The HTTP response must finish after the guards verify the actor's organization membership. The request admission time anchors the consent check for the member and the org creator. A full queue, disabled analytics or early disconnect drops the measurement. The listener does no network or database work that the handler must await.
 
@@ -1903,6 +2022,27 @@ For steps, select the fields above, group equal steps per minute, and request th
 to report truncation. Include requested/exception outcomes plus successes for `org.active`, `box.open`,
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
+
+### Account facts
+
+A blocked or lost browser request can leave a PostHog person without a name, and API-only users have no browser.
+So one delivered event per user every 24 hours also sets these person properties through `$set`:
+
+| Property | Value |
+| --- | --- |
+| `email`, `name`, `email_verified` | The BoxLite account's current values; an empty email or name is omitted |
+| `signed_up_at` | When the account was created |
+| `sign_in_method` | The connection part of the OIDC subject, such as `github` |
+| `organization_count`, `owns_organization` | Current memberships, and whether any has the owner role |
+
+The consent check runs first. A member who turned usage analytics off shares no facts, and a creator's refusal covers events tied to the organization.
+`user.login` belongs to no organization, so only the member's choice applies.
+
+Redis key `analytics:account-facts:<user id>` marks the window. If the database read or the delivery fails, the API deletes the key and a later event tries again. If Redis cannot claim the key, the event goes out without facts.
+
+A timeout can hide a delivery that PostHog accepted, so a second event can repeat the facts within the window.
+
+Nothing deletes the PostHog person when an account is deleted. Whoever handles the deletion must also find the user ID under **People** in PostHog and delete the person with their events and recordings.
 
 ### Console onboarding analytics
 
@@ -2063,6 +2203,57 @@ A dropped event or unreadable result produces a warning even on HTTP 200.
 Query visibility depends on subsequent ingestion.
 
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
+
+#### HubSpot visit linking
+
+With marketing consent, boxlite.ai adds its HubSpot visitor token to Console links as `#bl_hs=<32 hex>`. The Console keeps it like a signup source: it binds to the first account and holds while the decision loads. It drops on refusal, sign-out, another account or after 24 hours.
+
+Once `signupEnabled` is true, the Console posts the token once to `POST /analytics/organizations/:organizationId/hubspot-signup`. The API then claims the send in one database statement. The claim succeeds only when all of these hold:
+
+- Usage and signup choices are on for the member and the organization creator.
+- The user record has a verified email, and the account is under 24 hours old.
+- `product_analytics_consent.hubspot_claimed` is still false for the account. The claim sets it to true.
+
+So an account's email goes to HubSpot at most once, across tabs, organizations and API instances. A refusal saved before the claim starts prevents the send, and a later one can lose the race. A failed send is not retried.
+
+With a claim, the API submits the record email and token to the HubSpot Forms API secure endpoint. HubSpot attaches that browser's earlier boxlite.ai visits to the contact. The browser never supplies the email.
+
+```mermaid
+sequenceDiagram
+    participant W as boxlite.ai
+    participant C as Console (browser tab)
+    participant A as API
+    participant D as PostgreSQL
+    participant H as HubSpot Forms API
+    W->>C: Link with #bl_hs=token
+    C->>C: Check referrer, keep token, strip it from the URL
+    C->>C: Sign-in binds token to the account
+    C->>A: GET the organization's consent
+    A-->>C: signupEnabled
+    alt signupEnabled is true
+        C->>A: POST hubspot-signup with token (once)
+        A->>D: Claim the send if still allowed, verified, new and unclaimed
+        opt HubSpot configured and claim accepted
+            A->>H: Submit record email and token (3-second timeout)
+        end
+        A-->>C: 204
+    else Refused
+        C->>C: Drop token
+    end
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `HUBSPOT_ACCESS_TOKEN` | Secret. A HubSpot service key or private app token with the `forms` scope. mdeploy accepts only a [secret reference](../infra/docs/configuration.md#hubspot-signup-linking) |
+| `HUBSPOT_PORTAL_ID` | Numeric portal ID |
+| `HUBSPOT_SIGNUP_FORM_ID` | GUID of a HubSpot form with an email field |
+| `HUBSPOT_REGION` | Portal region such as `na2`; empty or `na1` uses `api.hsforms.com`, others `api-<region>.hsforms.com` |
+
+Without the token, portal and form, the route answers 204 and sends nothing. A HubSpot error or a 3-second timeout never affects the Console.
+
+Filter info logs by `event.name = hubspot.signup`. Outcomes are `delivered` or `rejected` with `http_status`, or `skipped` with a `reason`: `not_configured`, `invalid_token`, `claim_not_accepted`, `claim_failed` or `unreachable`. Logs never contain the email, token or access token.
+
+Roll out in this order: the Console and API first, then the HubSpot settings, then boxlite.ai starts adding `bl_hs`. An older Console ignores a fragment that doesn't start with `#bl_ph=`. It would leave `bl_hs` in the URL and hide `bl_referrer` from signup attribution.
 
 ### Who asked: the operation context
 

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ConfigContext } from '@/contexts/ConfigContext'
+import { useContext } from 'react'
 import { NavigationIcon, type NavigationIconName } from '@/components/NavigationIcon'
 import { SidebarBalance } from '@/components/billing/SidebarBalance'
 import { AccountAvatar, accountInitials } from '@/components/AccountAvatar'
@@ -97,6 +99,7 @@ function ThemeMenuItems({ theme, setTheme }: { theme: Theme; setTheme: (theme: T
 export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisible: boolean; children?: ReactNode }) {
   const { theme, setTheme } = useTheme()
   const { user } = useAuth()
+  const agentsEnabled = useContext(ConfigContext)?.agentsConsoleEnabled === true
   const { pathname: locationPathname, search, hash, key: locationKey } = useLocation()
   // Quickstart is where Boxes sends an organization with no Boxes, so Boxes stays current there.
   const pathname = matchPath(RoutePath.QUICKSTART, locationPathname) ? RoutePath.BOXES : locationPathname
@@ -170,6 +173,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
       className={compact ? 'workspace-drawer' : 'workspace-links'}
     >
       {link(boxes)}
+      {agentsEnabled && link({ label: 'Agents', path: RoutePath.AGENTS, icon: 'app' })}
       {groups.map((group) => (
         <div key={group.label} role="group" aria-label={group.label} className="mt-[17px]">
           <div className="mb-1.5 px-3 text-meta font-semibold text-muted-foreground">{group.label}</div>
@@ -298,7 +302,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
                 setLocalStorageItem(BOX_SEARCH_SHORTCUT_KEY, String(enabled))
               }}
             >
-              Use / to search Boxes
+              Use / to search Boxes and Secrets
             </DropdownMenuCheckboxItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem asChild className="cursor-pointer">

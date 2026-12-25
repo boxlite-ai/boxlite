@@ -121,6 +121,7 @@ describe('API timing trace relationships', () => {
       redis: { exists: async () => 0 },
       warmPoolService: { fetchWarmPoolBox: jest.fn() },
       assignWarmPoolBox: (BoxService.prototype as any).assignWarmPoolBox,
+      resolveOutboundAllowNet: BoxService.prototype['resolveOutboundAllowNet'],
       boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
       secretServerClient: { storeBoxSecrets: async () => [] },
       resolveLifecyclePolicy: () => ({ autoStop: 0, autoDelete: 0, autoResume: false }),

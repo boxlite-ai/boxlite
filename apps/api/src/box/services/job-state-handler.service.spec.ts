@@ -525,6 +525,16 @@ describe('JobStateHandlerService CREATE_BOX completion image pin', () => {
     expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
   })
 
+  it('pins an extended creation only after its transaction commits', async () => {
+    const h = makePinService(box)
+    h.boxRepository.updateWhere = jest.fn().mockRejectedValueOnce(new Error('rollback')).mockResolvedValue(box)
+    const settle = () => h.service.settleStartup(create(), jest.fn(), digest)
+    await expect(settle()).rejects.toThrow('rollback')
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+    await settle()
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
   it('pins nothing when the callback carries no digest', async () => {
     const h = makePinService(box)
 

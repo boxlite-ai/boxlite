@@ -41,7 +41,16 @@ An ordinary speculative create can refresh startup state by ID and organization
 before admission completes. The request still waits for the admission decision.
 Other clients cannot read a pending Box through public lookup.
 
-During shutdown the Runner seals new work before draining native calls.
+Runner shutdown stops intake and uses the normal VM shutdown budget.
+An assigned recovery job still requires a capable worker. The Runner checks
+migration support before recovery, including rollback. Drain active migrations
+before downgrading to binaries without this check.
+
+When a terminal startup report is settling, competing reports for the same
+Box may receive HTTP 503. Retry the report within its original deadline
+without running the operation again. Ordinary reports share the initial SQL
+batch, but need not wait for the later startup transaction.
+
 A local outbound writer retains the Runtime and Box lock through SQLite
 persistence and any compensation, even when the caller stops waiting.
 The Runtime uses the existing SQLite migration from v10 to v11 for old Box states.
@@ -102,8 +111,14 @@ For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and st
 
 ### Bridge rule matching
 
+Denying `example.org:443` blocks UDP on port 443 even to other destinations, because UDP supplies no hostname.
+It also blocks TCP on that port when inspection cannot establish a name.
+
 On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
 TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule. UDP uses address and port rules.
+
+When an unmarked startup list contains `api_internal.example`, the bridge matches that spelling in HTTP Host on 80 and TLS SNI on 443.
+New rules reject underscores. IP literals in either header cannot satisfy a hostname rule.
 
 An unmarked startup list retains the historical interpretation of `example.com:443` as a bare name on HTTP port 80 and TLS port 443.
 An explicit `deny_net` list, even an empty one, marks strict startup rules. A replacement also parses the port strictly, so the same rule cannot grant port 80.
@@ -233,6 +248,9 @@ While a change is pending or uncertain, GET returns 503. Only the exact
 `outbound policy application is uncertain` response after a NIC failure
 permits a fresh replacement without a known predecessor. The gate stays
 closed until a successful enable.
+
+An older Runtime can retry a failed NIC change without sending `deny_net` only when both the previous and attempted policies omitted it.
+If either supplied a list, even `[]`, the bridge requires an explicit list on retry.
 
 ## Backend migration
 

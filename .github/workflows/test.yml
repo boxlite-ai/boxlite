@@ -57,6 +57,7 @@ on:
       - 'assets/logo/**'
       - '.github/assets/boxlite-banner-*.png'
       - 'apps/libs/api-client/**'
+      - 'apps/libs/analytics-api-client/**'
       - 'apps/runner/**'
       - 'apps/go.work'
       - 'apps/go.work.sum'
@@ -68,6 +69,8 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/test.yml'
       - '.github/workflows/auth0-branding.yml'
+      - '.github/workflows/dashboard-production.yml'
+      - '.github/workflows/mdeploy-all.yml'
       - '.github/workflows/lint.yml'
       - '.pre-commit-config.yaml'
       - '.github/workflows/config.yml'
@@ -325,6 +328,8 @@ jobs:
               - '.github/workflows/test.yml'
             dashboard:
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
+              - '.github/workflows/dashboard-production.yml'
+              - 'make/test.mk'
               - 'apps/dashboard/**/!(*.md)'
               - 'apps/infra/auth0/*.ts'
               - 'apps/infra/auth0/tests/hosted-login*.ts'
@@ -338,6 +343,7 @@ jobs:
               - 'src/cli/web/logo.svg'
               - 'apps/shared/**/!(*.md)'
               - 'apps/libs/api-client/**/!(*.md)'
+              - 'apps/libs/analytics-api-client/**/!(*.md)'
               - 'apps/package.json'
               - 'apps/yarn.lock'
               - 'apps/nx.json'
@@ -536,12 +542,29 @@ jobs:
         with:
           name: test-guest-${{ runner.arch }}
           path: ${{ runner.temp }}
+      - name: Restore the VMM boot kernel
+        id: vmm-kernel
+        if: matrix.platform.target == 'linux-x64-gnu'
+        uses: actions/cache@v4
+        with:
+          path: target/vmm/boot/x86_64
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+      - name: Build the VMM boot kernel
+        if: matrix.platform.target == 'linux-x64-gnu' && steps.vmm-kernel.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        run: |
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+            gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
+          make vmm:boot:host
       - &assemble-test-runtime
         name: Assemble runtime from the matching Linux guest
         run: |
           guest="target/$(scripts/util.sh --target)/debug"
           mkdir -p "$guest"
           tar -xzf "$RUNNER_TEMP/guest.tar.gz" -C "$guest" boxlite-guest mke2fs resize2fs
+          if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+            export SKIP_VMM_KERNEL_BUILD=1
+          fi
           SKIP_GUEST_BUILD=1 make runtime:debug
       - name: Pack standalone runtime files
         id: pack
@@ -1199,6 +1222,25 @@ jobs:
       - name: Check the flake
         run: nix flake check
 
+      # Restore the shared VMM boot kernel read-only (build-test-runtime owns
+      # cache writes) and build it on the host on a miss so the dev shell reuses
+      # target/vmm/boot/x86_64/vmlinux without recompiling Linux.
+      - name: Restore the VMM boot kernel
+        id: vmm-kernel
+        uses: actions/cache/restore@v4
+        with:
+          path: target/vmm/boot/x86_64
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+
+      - name: Build the VMM boot kernel
+        if: steps.vmm-kernel.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+            gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
+          make vmm:boot:host
+
       # Drop the runner's environment so preinstalled compilers cannot mask a
       # tool missing from flake.nix. The flake puts $CARGO_HOME/bin first on
       # PATH, where the runner preinstalls rustup, so both Rust homes start
@@ -1207,6 +1249,7 @@ jobs:
       - name: Build the CLI in the dev shell
         run: |
           export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          export SKIP_VMM_KERNEL_BUILD=1
           if [ -n "${RUSTC_WRAPPER:-}" ]; then
             RUSTC_WRAPPER="$(command -v "$RUSTC_WRAPPER")"
             export RUSTC_WRAPPER
@@ -1214,6 +1257,7 @@ jobs:
           nix develop --ignore-environment --keep HOME --keep USER \
             --keep CARGO_HOME --keep RUSTUP_HOME --keep RUSTC_WRAPPER \
             --keep CARGO_INCREMENTAL --keep SCCACHE_IGNORE_SERVER_IO_ERROR \
+            --keep SKIP_VMM_KERNEL_BUILD \
             -c make cli
 
       - name: Enable KVM and verify unprivileged user namespaces
@@ -1295,16 +1339,70 @@ jobs:
         run: |
           createdb -h 127.0.0.1 -U postgres secret_list_test
           make test:apps:secret-server:secret-list-api
+      # Jest transpiles each file alone, so this is the only check of types in API specs.
+      - name: Type-check the API and its specs
+        working-directory: .
+        run: make typecheck:apps:api
       - name: Run API unit tests
         run: "yarn nx run api:test --coverage --skip-nx-cache"
-      - name: Run shared and standalone CI Listener tests
-        working-directory: .
-        run: make coverage:ci-listener coverage:github-ci-runner
 
       - name: Upload API coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
-          files: target/coverage/api/lcov.info,target/coverage/ci-listener/lcov.info,target/coverage/github-ci-runner/lcov.info
+          files: target/coverage/api/lcov.info
+          flags: api
+          use_oidc: true
+          disable_search: true
+          fail_ci_if_error: true
+
+  # The API filter selects these suites because the API embeds the shared listener.
+  ci-listener:
+    name: CI Listener Tests
+    needs: changes
+    if: ${{ needs.changes.outputs.api == 'true' }}
+    runs-on: ubuntu-latest
+    permissions: # Read source; OIDC authenticates the coverage upload.
+      contents: read
+      id-token: write
+    services:
+      postgres: # Shared state and journal contracts run against a real database.
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: boxlite
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env: # Service connection values are non-secret CI-local defaults.
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USERNAME: postgres
+      DB_PASSWORD: postgres
+      DB_DATABASE: boxlite
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Enable Corepack
+        run: corepack enable
+      - uses: actions/setup-node@v4
+        with: # Match the apps workspace toolchain and cache key.
+          node-version: '22'
+          cache: yarn
+          cache-dependency-path: apps/yarn.lock
+      - name: Install app dependencies
+        working-directory: apps
+        run: yarn install --immutable
+      - name: Run shared and standalone CI Listener tests
+        run: make coverage:ci-listener coverage:github-ci-runner
+      - name: Upload CI Listener coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          files: target/coverage/ci-listener/lcov.info,target/coverage/github-ci-runner/lcov.info
           flags: api
           use_oidc: true
           disable_search: true
@@ -1465,6 +1563,7 @@ jobs:
       - secret-server-postgres
       - setup
       - api
+      - ci-listener
       - dashboard
       - plugins
       - guest_artifacts

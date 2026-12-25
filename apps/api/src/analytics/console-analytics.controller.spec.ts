@@ -13,6 +13,7 @@ import { swapMessageAndObject } from '../common/utils/pino.util'
 import { ConsoleAnalyticsController } from './console-analytics.controller'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
 import { AnalyticsService } from './services/analytics.service'
+import { HubSpotSignupService } from './services/hubspot-signup.service'
 import { analyticsNoticeVersion } from '../../../shared/console-analytics'
 
 // Exercise the same Pino instrumentation used by the API bootstrap.
@@ -26,6 +27,7 @@ describe('Console analytics HTTP boundary', () => {
   const org = 'a98b01ab-0a84-4b06-955a-2cfacf733f09'
   const capture = jest.fn()
   const analytics = { capture, enabled: true }
+  const hubspot = { link: jest.fn(async () => {}) }
   const logs: string[] = []
   const exporter = new InMemoryLogRecordExporter()
   const provider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor(exporter)] })
@@ -96,6 +98,7 @@ describe('Console analytics HTTP boundary', () => {
         { provide: JwtStrategy, useValue: strategy },
         { provide: AnalyticsConsentService, useValue: consent },
         { provide: AnalyticsService, useValue: analytics },
+        { provide: HubSpotSignupService, useValue: hubspot },
       ],
     }).compile()
     app = module.createNestApplication()
@@ -356,5 +359,17 @@ describe('Console analytics HTTP boundary', () => {
       expect((await request(path, 'POST', bearer, input)).status).toBe(400)
     }
     expect(capture).not.toHaveBeenCalled()
+  })
+
+  it('hands a HubSpot visitor to the signup link only for a signed-in member and a valid token', async () => {
+    const path = `/analytics/organizations/${org}/hubspot-signup`
+    const hutk = '0123456789abcdef0123456789abcdef'
+    expect((await request(path, 'POST', undefined, { hutk })).status).toBe(401)
+    for (const bad of [{}, { hutk: 'ABC' }, { hutk: hutk + '0' }]) {
+      expect((await request(path, 'POST', bearer, bad)).status).toBe(400)
+    }
+    expect(hubspot.link).not.toHaveBeenCalled()
+    expect((await request(path, 'POST', bearer, { hutk })).status).toBe(204)
+    expect(hubspot.link).toHaveBeenCalledWith('member', org, hutk)
   })
 })

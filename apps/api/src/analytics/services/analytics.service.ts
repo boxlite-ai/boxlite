@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { AccountFacts, AccountFactsService } from './account-facts.service'
 import { AnalyticsConsentService, AnalyticsSubjects } from './analytics-consent.service'
 import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
@@ -41,6 +42,7 @@ export class AnalyticsService implements OnApplicationShutdown {
   constructor(
     private readonly configService: TypedConfigService,
     private readonly consent: AnalyticsConsentService,
+    private readonly accountFacts: AccountFactsService,
   ) {
     const apiKey = this.configService.get('posthog.apiKey')
     const host = this.configService.get('posthog.host')
@@ -90,16 +92,26 @@ export class AnalyticsService implements OnApplicationShutdown {
     if (this.closing) return onSkip?.('shutdown_in_progress')
     if (!subjects.users.length && !subjects.organizations.length) return onSkip?.('no_subjects')
     const occurredAt = event.timestamp ?? new Date()
+    const { distinctId } = event
+    const identified =
+      !!distinctId && subjects.users.includes(distinctId) && event.options?.process_person_profile !== false
+    const deliver = (facts?: AccountFacts) =>
+      client.deliver({
+        ...event,
+        timestamp: occurredAt,
+        properties: {
+          ...event.properties,
+          environment: this.configService.get('posthog.environment'),
+          ...(facts && { $set: facts }),
+        },
+      })
     const delivery = this.consent
       .dispatch(
         subjects,
         consentSince ?? occurredAt,
-        () =>
-          client.deliver({
-            ...event,
-            timestamp: occurredAt,
-            properties: { ...event.properties, environment: this.configService.get('posthog.environment') },
-          }),
+        async () => {
+          await (identified ? this.accountFacts.attach(distinctId, deliver) : deliver())
+        },
         onSkip,
         event.event === signupAttributionEvent ? 'signup' : 'product',
       )

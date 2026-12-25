@@ -666,6 +666,7 @@ const configuration = {
   turnstile: turnstileConfig(),
   legal: legalConfig(),
   checkpoint: checkpointConfig(),
+  fileUploadChunksEnabled: process.env.FILE_UPLOAD_CHUNKS_ENABLED === 'true',
   customDomains: customDomainConfig(),
   cloudApps: cloudAppConfig(),
   production: process.env.NODE_ENV === 'production',
@@ -869,6 +870,14 @@ const configuration = {
   organizationBoxDefaultLimitedNetworkEgress: process.env.ORGANIZATION_BOX_DEFAULT_LIMITED_NETWORK_EGRESS === 'true',
   pylonAppId: process.env.PYLON_APP_ID,
   googleTagManagerId: process.env.GOOGLE_TAG_MANAGER_ID,
+  // Links a new signup's earlier boxlite.ai visits to its HubSpot contact; all three IDs are
+  // needed, and HUBSPOT_REGION picks the Forms API host for portals outside na1.
+  hubspot: {
+    portalId: process.env.HUBSPOT_PORTAL_ID,
+    signupFormId: process.env.HUBSPOT_SIGNUP_FORM_ID,
+    region: process.env.HUBSPOT_REGION,
+    accessToken: process.env.HUBSPOT_ACCESS_TOKEN,
+  },
   billingApiUrl: billingApiUrlConfig(),
   analyticsApiUrl: process.env.ANALYTICS_API_URL,
   usageExport: usageExportConfig(),

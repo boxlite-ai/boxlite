@@ -164,7 +164,7 @@ describe('generated AdminApi organization requests', () => {
     })
   })
 
-  // ts-jest type-checks this file, so a wider generated include type fails the suite.
+  // `make typecheck:apps:api` checks this file, so a wider generated include type fails there.
   it('types include as the one value the list accepts', () => {
     type Include = Parameters<AdminApi['adminListOrganizationsOverview']>[7]
     const accepted: Include = 'memberEmails'

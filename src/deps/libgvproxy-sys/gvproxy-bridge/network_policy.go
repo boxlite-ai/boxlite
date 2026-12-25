@@ -83,6 +83,10 @@ type outboundPolicyController struct {
 	nic       tcpip.NICID
 	nicOps    nicOperations
 	transport egressTransport
+
+	// Under mu, only a failed transition between two unmarked policies
+	// can be retried by a Runtime that cannot send deny_net.
+	legacyNICRetry bool
 }
 
 func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
@@ -145,9 +149,11 @@ func (p *outboundPolicyController) apply(candidate *outboundSnapshot) error {
 		nicErr = p.nicOps.EnableNIC(p.nic)
 	}
 	if nicErr != nil {
+		p.legacyNICRetry = previous.policy.DenyNet == nil && policy.DenyNet == nil
 		p.publish(transition, "uncertain")
 		return fmt.Errorf("change guest NIC state: %s", nicErr)
 	}
+	p.legacyNICRetry = false
 	p.publish(candidate, "confirmed")
 	return nil
 }
@@ -183,7 +189,8 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 		}
 		// An earlier request can reach this lock after a newer rule was installed.
 		current := p.active.Load()
-		if policy.DenyNet == nil && (len(current.policy.DenyNet) != 0 || current.state != "confirmed") {
+		canReplace := current.state == "confirmed" || (current.state == "uncertain" && p.legacyNICRetry)
+		if policy.DenyNet == nil && (len(current.policy.DenyNet) != 0 || !canReplace) {
 			http.Error(w, "specify deny_net to replace this policy", http.StatusBadRequest)
 			return
 		}

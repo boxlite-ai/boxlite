@@ -54,7 +54,11 @@ export class JobStateHandlerService {
 
   // Keep the incomplete job slot until its Box transition commits. A late
   // result cannot cross another claim or release its state-change lock.
-  async settleStartup(job: Job, onPersist: (manager: EntityManager) => Promise<void>): Promise<void> {
+  async settleStartup(
+    job: Job,
+    onPersist: (manager: EntityManager) => Promise<void>,
+    reportedImageDigest?: string,
+  ): Promise<void> {
     const create = job.type === JobType.CREATE_BOX
     const updateData: Partial<Box> = { pending: false }
     if (job.status === JobStatus.COMPLETED) {
@@ -81,6 +85,7 @@ export class JobStateHandlerService {
       updateData,
       onPersist,
     })
+    if (create && job.status === JobStatus.COMPLETED) void this.pinCreatedBoxImage(box, reportedImageDigest)
     if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
       recordBoxJobOutcome(create ? 'box.create' : 'box.start', job.status, box, job)
     }

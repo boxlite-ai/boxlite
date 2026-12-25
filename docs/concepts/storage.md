@@ -146,10 +146,12 @@ two independent formats and version namespaces:
    - `memory_checkpoint` records `memory_size_bytes` (logical size of
      `memory`), lowercase `engine` (`"native"`), checkpoint `platform`,
      `container_id`, `state_checksum`, `state_size_bytes`, `memory_checksum`,
-     and `guest_rootfs_checksum`, plus an optional `outbound_disabled` flag
-     (defaulting to `false`). The `format: "full"` archive payload packs
-     `disk.qcow2`, `state`, `memory`, and `guest-rootfs.ext4` in that order
-     after the leading `manifest.json`.
+     optional `guest_rootfs_checksum` (present for disk-backed guest rootfs
+     checkpoints; omitted for initramfs native checkpoints whose rootfs lives in
+     guest memory), and an optional `outbound_disabled` flag (defaulting to
+     `false`). The `format: "full"` archive payload packs `disk.qcow2`,
+     `state`, `memory`, and optionally `guest-rootfs.ext4` in that order after
+     the leading `manifest.json`.
    - `memory_checksum` uses a 64 KiB block-aligned canonical sparse digest
      (`sparse-sha256:<hex>`): it hashes the domain prefix
      `boxlite-sparse-sha256-v1\0`, the little-endian `u64` logical file length,
@@ -170,10 +172,13 @@ two independent formats and version namespaces:
      (rejected for unsupported engines/platforms or nested virtualization),
      the `sha256:` prefix on `state_checksum`, and the `sparse-sha256:` prefix
      on `memory_checksum` before extracting, checking logical sizes of `state`
-     and `memory`, and verifying all four checksums (`disk.qcow2`, `state`,
-     `memory`, `guest-rootfs.ext4`) in parallel.
+     and `memory`, and verifying checksums (`disk.qcow2`, `state`, `memory`,
+     and `guest-rootfs.ext4` when `guest_rootfs_checksum` is present) in
+     parallel. When `guest_rootfs_checksum` is omitted, an unexpected
+     `guest-rootfs.ext4` member is rejected fail-closed.
    - **Isolated staging, DB restore latch, and offline fencing:** Extracted
-     `disk.qcow2`, `state`, `memory`, and `guest-rootfs.ext4` are staged inside
+     `disk.qcow2`, `state`, `memory`, and (when present) `guest-rootfs.ext4` are
+     staged inside
      an isolated `import-staging-*` directory under the runtime `temp_dir` so
      extra archive members cannot leak into `box_home`. No disk receipt file is
      written; the box is provisioned in `Configured` status with

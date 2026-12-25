@@ -123,6 +123,114 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
 
   const extended = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
 
+  it('limits concurrent settlements and reuses slots after both commit and rejection', async () => {
+    const jobs: Job[] = []
+    for (let i = 0; i < 5; i++) jobs.push(await insertJob(JobStatus.IN_PROGRESS, extended))
+    const submit = (job: Job) => updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED)
+    const rejected = jobs[1]
+    await dataSource.query("UPDATE box SET state='error' WHERE id=$1", [rejected.resourceId])
+    const first = await Promise.allSettled(jobs.map(submit))
+    expect(first[1].status).toBe('rejected')
+    expect(first.filter((reply) => reply.status === 'fulfilled')).toHaveLength(3)
+    expect(first[4]).toMatchObject({ status: 'rejected', reason: { status: 503 } })
+    await dataSource.query("UPDATE box SET state='creating' WHERE id=$1", [rejected.resourceId])
+    const more = [
+      rejected,
+      jobs[4],
+      await insertJob(JobStatus.IN_PROGRESS, extended),
+      await insertJob(JobStatus.IN_PROGRESS, extended),
+    ]
+    await expect(Promise.all(more.map(submit))).resolves.toHaveLength(4)
+  })
+
+  it('joins 32 matching callers but rejects the excess without a second settlement', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended)
+    jobStateHandlerService.settleStartup.mockClear()
+    const results = await Promise.allSettled(
+      Array.from({ length: 33 }, () => updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED)),
+    )
+    expect(results.filter((reply) => reply.status === 'fulfilled')).toHaveLength(32)
+    expect(results[32]).toMatchObject({ status: 'rejected', reason: { status: 503 } })
+    expect(jobStateHandlerService.settleStartup).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects new settlement when shutdown starts during classification', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended)
+    const closing = new JobService(repository, {} as any, {} as any, jobStateHandlerService as any)
+    const find = repository.findBy.bind(repository)
+    const read = jest.spyOn(repository, 'findBy').mockImplementationOnce(async (where) => {
+      const rows = await find(where)
+      closing.onModuleDestroy()
+      return rows
+    })
+    try {
+      await expect(updateRunnerJobStatus(closing, job.id, runnerId, JobStatus.COMPLETED)).rejects.toMatchObject({
+        status: 503,
+      })
+      expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.IN_PROGRESS)
+    } finally {
+      read.mockRestore()
+    }
+  })
+
+  it('settles unrelated callbacks while a terminal Box update waits on a lock', async () => {
+    const a = await insertJob(JobStatus.IN_PROGRESS, extended)
+    const b = await insertJob(JobStatus.IN_PROGRESS, extended)
+    const blocker = dataSource.createQueryRunner()
+    await blocker.startTransaction()
+    await blocker.query('SELECT id FROM box WHERE id=$1 FOR UPDATE', [a.resourceId])
+    const stalled = updateRunnerJobStatus(service, a.id, runnerId, JobStatus.COMPLETED)
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      await waitForBlockedClaims(blocker, 1)
+      const other = updateRunnerJobStatus(service, b.id, runnerId, JobStatus.COMPLETED)
+      const deadline = new Promise((resolve) => {
+        timeout = setTimeout(() => resolve('blocked'), 2000)
+      })
+      const winner = await Promise.race([other, deadline])
+      expect(winner).toMatchObject({ id: b.id, status: JobStatus.COMPLETED })
+      const duplicate = updateRunnerJobStatus(service, a.id, runnerId, JobStatus.COMPLETED)
+      await expect(Promise.race([duplicate, deadline])).rejects.toMatchObject({ status: 503 })
+    } finally {
+      clearTimeout(timeout)
+      await blocker.rollbackTransaction()
+      await blocker.release()
+      await stalled
+    }
+    await expect(updateRunnerJobStatus(service, a.id, runnerId, JobStatus.COMPLETED)).resolves.toMatchObject({
+      id: a.id,
+    })
+  })
+
+  it('filters recovery by live capabilities before counting or paging', async () => {
+    const native = JSON.stringify({ outbound: { deny_net: ['[2001:db8::1]:443'] } })
+    const mapped = JSON.stringify({ outbound: { allow_net: ['::ffff:192.0.2.1'] } })
+    await insertJob(JobStatus.IN_PROGRESS, native)
+    const eligible = await insertJob(JobStatus.IN_PROGRESS, mapped)
+    await insertJob(JobStatus.IN_PROGRESS, null, undefined, JobType.ROLLBACK_IMPORT_BOX)
+    await insertJob(JobStatus.IN_PROGRESS, native, undefined, JobType.EXPORT_BOX)
+    const page = (...caps: string[]) =>
+      service.findJobsForRunner(runnerId, JobStatus.IN_PROGRESS, 1, 1, undefined, caps)
+    expect(await page('extended-outbound')).toMatchObject({ total: 1, items: [{ id: eligible.id }] })
+    expect((await page('extended-outbound', 'checkpoint-migration')).total).toBe(3)
+    expect((await page('extended-outbound', 'extended_dual_stack', 'checkpoint-migration')).total).toBe(4)
+    expect((await page()).total).toBe(0)
+    expect((await service.findJobsForRunner(runnerId, JobStatus.IN_PROGRESS)).total).toBe(1)
+  })
+
+  it('forwards only a valid digest to extended create settlement without stripping embedded NULs', async () => {
+    const digest = 'sha256:' + 'a'.repeat(64)
+    for (const input of [digest, digest + '\0']) {
+      const job = await insertJob(JobStatus.IN_PROGRESS, extended)
+      await service.updateRunnerJobStatus(job.id, runnerId, JobStatus.COMPLETED, undefined, undefined, input)
+      expect(jobStateHandlerService.settleStartup).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: job.id }),
+        expect.any(Function),
+        input === digest ? digest : undefined,
+      )
+    }
+  })
+
   it.each([JobType.CREATE_BOX, JobType.START_BOX])('authorizes only one batched %s acknowledgement', async (type) => {
     const job = await insertJob(JobStatus.IN_PROGRESS, extended, undefined, type)
     await repository.update(job.id, { directDispatching: true })

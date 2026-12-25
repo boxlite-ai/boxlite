@@ -304,27 +304,14 @@ fn timeout_error(
     timeout: Duration,
 ) -> BoxliteError {
     let shim_alive = shim_pid.map(crate::util::is_process_alive).unwrap_or(false);
+    // Guest output can mimic a new tracing record and escape downstream masking.
     let console_bytes = std::fs::metadata(console_log).map(|m| m.len()).unwrap_or(0);
     let ready_socket_present = ready_socket_path.is_some_and(|p| p.exists());
-    let console_tail = if console_bytes > 0 {
-        read_tail(console_log, 1024).unwrap_or_default()
-    } else {
-        String::new()
-    };
     let likely_cause = match (shim_alive, console_bytes > 0, ready_socket_path.is_some()) {
         (false, _, _) => "shim died silently (see stderr / exit file)",
         (true, false, true) => "guest agent never wrote to console (init or vsock plumbing broken)",
         (true, true, true) => "guest booted but agent did not connect to vsock READY port",
         (true, _, false) => "restored guest agent did not answer ping over vsock",
-    };
-    let tail_section = if console_tail.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nConsole tail (last {} bytes):\n{}\n",
-            console_tail.len(),
-            console_tail
-        )
     };
     let diagnostic = HostDiagnostic::new(
         format!(
@@ -343,8 +330,7 @@ fn timeout_error(
              • Network configuration issues\n\
              • Guest agent failed to start\n\n\
              Debug files:\n\
-             • Console: {}\n\
-             {tail_section}\n\
+             • Console: {}\n\n\
              Tip: Run with RUST_LOG=debug for more details",
             timeout.as_secs(),
             timeout.as_secs(),
@@ -353,26 +339,6 @@ fn timeout_error(
     );
     tracing::error!("{}", diagnostic.operator());
     BoxliteError::Engine(diagnostic.into_client())
-}
-
-/// Read at most `max_bytes` from the end of `path`, lossily as UTF-8.
-/// Returns the trailing bytes, with a leading `…` marker if the file was
-/// longer than `max_bytes`. Used only for human diagnostic strings — not for
-/// machine parsing — so silently returns `None` on any IO error.
-fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity(max_bytes as usize);
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    let tail = String::from_utf8_lossy(&buf).into_owned();
-    if start > 0 {
-        Some(format!("…{}", tail))
-    } else {
-        Some(tail)
-    }
 }
 
 /// Async poll until a process exits. Returns exit code when process terminates.
@@ -407,6 +373,30 @@ async fn wait_for_process_exit(pid: Option<u32>) -> Option<i32> {
 pub(super) mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn timeout_keeps_guest_output_out_of_runtime_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("console.log");
+        let content = "boot marker\n2026-12-01T00:00:00Z INFO synthetic-console-marker\n";
+        std::fs::write(&console, content).unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let error = tracing::subscriber::with_default(subscriber, || {
+            timeout_error(None, None, &console, "test-box", Duration::from_secs(30))
+        });
+        let recorded = std::fs::read_to_string(log.path()).unwrap();
+        assert!(recorded.contains("test-box failed to start"));
+        assert!(recorded.contains(&format!("console_bytes       = {}", content.len())));
+        assert!(recorded.contains("Tip: Run with RUST_LOG=debug"));
+        assert!(!recorded.contains("synthetic-console-marker"));
+        assert!(!recorded.contains("boot marker"));
+        assert_eq!(std::fs::read_to_string(&console).unwrap(), content);
+        crate::util::assert_client_safe(&error.to_string(), "test-box");
+    }
 
     // ─────────────────────────────────────────────────────────────────────
     // wait_for_guest_ready tests
@@ -838,48 +828,11 @@ pub(super) mod tests {
 
         let err = result.expect_err("timeout branch must fire").to_string();
         // The client message is terse and must not carry host internals. The
-        // evidence block (shim_alive, console bytes, tail) is operator-only.
+        // evidence block (shim_alive, console bytes, likely cause) is operator-only.
         assert!(err.contains("timed out"), "got: {err}");
         crate::util::assert_client_safe(&err, "test-box");
         assert!(!err.contains("Evidence at T+"), "got: {err}");
         assert!(!err.contains("shim_alive"), "got: {err}");
         assert!(!err.contains("Console tail"), "got: {err}");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // read_tail tests (used by the enriched timeout diagnostic)
-    // ─────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_read_tail_missing_file_returns_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let nonexistent = dir.path().join("nope.log");
-        assert!(read_tail(&nonexistent, 1024).is_none());
-    }
-
-    #[test]
-    fn test_read_tail_short_file_returns_whole_content_no_ellipsis() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("short.log");
-        std::fs::write(&path, b"abc").unwrap();
-        let tail = read_tail(&path, 1024).expect("read");
-        assert_eq!(tail, "abc");
-    }
-
-    #[test]
-    fn test_read_tail_long_file_returns_suffix_with_ellipsis() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("long.log");
-        // Content exceeds max_bytes; tail should start with '…' marker.
-        let content = "x".repeat(1500);
-        std::fs::write(&path, &content).unwrap();
-        let tail = read_tail(&path, 100).expect("read");
-        assert!(
-            tail.starts_with('…'),
-            "expected ellipsis marker, got: {:?}",
-            &tail[..10]
-        );
-        // 100 bytes plus the leading '…' char (3 bytes UTF-8).
-        assert!(tail.len() <= 1024);
     }
 }

@@ -42,6 +42,7 @@ help:
 	@echo "    make build:apps:dashboard - Build and type-check the dashboard"
 
 	@echo "    make build:apps:api - Compile the production API"
+	@echo "    make typecheck:apps:api - Type-check the API and its specs"
 	@echo "    make build:apps:ci-listener - Build the shared TypeScript CI Listener core"
 	@echo "    make build:apps:github-ci-runner - Build the standalone Node CI Listener"
 	@echo "    make github-ci-runner-image - Build the local Node Listener image"
@@ -118,12 +119,14 @@ help:
 	@echo "    make test:all:c             - Run C SDK full suite (unit + integration)"
 	@echo "    make test:apps              - Run the apps workspace test matrix"
 	@echo "    make test:apps:infra:mdeploy - Type-check and test deployment tooling"
+	@echo "    make test:e2e:runner-logs   - Check Runner log routing and recovery on Linux with KVM"
 	@echo "    make test:apps:infra:mstage  - Type-check and test stage configuration tooling"
 	@echo "    make test:apps:api          - Run API unit tests (FILTER=<pattern>)"
 	@echo "    make test:apps:infra:auth0  - Typecheck infra and test Auth0 configuration and login policies locally"
 	@echo "    make test:apps:infra-local  - Test local-stack startup without VMs"
 	@echo "    make test:apps:dashboard    - Run Dashboard tests (FILTER=<pattern>)"
 	@echo "    make test:apps:dashboard:auth0 - Check Auth0 Forms and sign-in flows in a local browser"
+	@echo "    make test:apps:dashboard:live - Check the live Console (DEVICE=mobile or desktop, default both)"
 	@echo "    make test:apps:dashboard:quality - Run browser, accessibility and Lighthouse checks"
 	@echo "    make test:apps:dashboard:production - Check production dashboard packaging and sign-in in Chromium"
 

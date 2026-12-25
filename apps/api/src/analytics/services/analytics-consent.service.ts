@@ -165,6 +165,34 @@ export class AnalyticsConsentService {
     return row?.id
   }
 
+  /**
+   * Returns the account email the one time it may go to HubSpot, or undefined. One statement checks
+   * the member's and creator's signup choices and records the claim, so neither a second request nor
+   * a refusal saved before it can lead to a send.
+   */
+  async claimHubSpotSignup(userId: string, organizationId: string): Promise<string | undefined> {
+    const [row]: { email: string }[] = await this.db.query(
+      `WITH eligible AS (
+         SELECT u.email
+         FROM "user" u
+         JOIN organization_user m ON m."userId" = u.id AND m."organizationId" = $2
+         JOIN organization o ON o.id = m."organizationId"
+         JOIN "user" owner ON owner.id = o."createdBy"
+         LEFT JOIN product_analytics_consent creator ON creator.user_id = o."createdBy"
+         WHERE u.id = $1 AND u."emailVerified" AND u.email <> ''
+           AND u."createdAt" BETWEEN CURRENT_TIMESTAMP - INTERVAL '24 hours' AND CURRENT_TIMESTAMP
+           AND creator.allowed IS NOT FALSE AND creator.signup IS NOT FALSE
+       )
+       INSERT INTO product_analytics_consent AS c (user_id, notice_version, hubspot_claimed, restrict_legacy_grants)
+       SELECT $1, 0, true, false FROM eligible
+       ON CONFLICT (user_id) DO UPDATE SET hubspot_claimed = true
+       WHERE c.allowed IS NOT FALSE AND c.signup AND NOT c.hubspot_claimed
+       RETURNING (SELECT email FROM eligible) AS email`,
+      [userId, organizationId],
+    )
+    return row?.email
+  }
+
   async requireMember(userId: string, organizationId: string) {
     const rows = await this.db.query('SELECT 1 FROM organization_user WHERE "userId" = $1 AND "organizationId" = $2', [
       userId,
@@ -219,25 +247,32 @@ export class AnalyticsConsentService {
     return sharedRead(this.databaseReads, key, () => this.readDatabase(kind, id, key))
   }
 
-  private async readDatabase(kind: Subject, id: string, key?: string): Promise<string | null> {
+  /** Runs `read` in one of the few SQL slots analytics may hold, so requests keep the rest of the pool. */
+  async withSqlSlot<T>(read: () => Promise<T>): Promise<T> {
+    if (!this.maxSqlReads) throw new Error('The database pool leaves no connection for analytics')
     if (this.activeSqlReads < this.maxSqlReads) this.activeSqlReads++
     else await new Promise<void>((resolve) => this.sqlWaiters.push(resolve))
-    const expiresAt = Date.now() + ttlMs
-    let value: string
     try {
-      const sql =
-        kind === 'creator'
-          ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
-          : `SELECT CASE WHEN NOT allowed THEN 'off' WHEN NOT signup THEN 'usage' ELSE 'default' END AS value
-             FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
-      const [row]: { value: string | null }[] = await this.db.query(sql, [id])
-      value = row?.value ?? ''
+      return await read()
     } finally {
-      // Hand this slot to the next reader before doing any cache write or HTTP work.
       const next = this.sqlWaiters.shift()
       if (next) next()
       else this.activeSqlReads--
     }
+  }
+
+  private async readDatabase(kind: Subject, id: string, key?: string): Promise<string | null> {
+    const sql =
+      kind === 'creator'
+        ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
+        : `SELECT CASE WHEN NOT allowed THEN 'off' WHEN NOT signup THEN 'usage' ELSE 'default' END AS value
+           FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
+    // The slot is free again before any cache write or HTTP work.
+    const { value, expiresAt } = await this.withSqlSlot(async () => {
+      const expiresAt = Date.now() + ttlMs
+      const [row]: { value: string | null }[] = await this.db.query(sql, [id])
+      return { value: row?.value ?? '', expiresAt }
+    })
     // Cache misses and denials, too. Slow reads must not extend a stale decision's lifetime.
     if (Date.now() >= expiresAt) return null
     if (key) await this.redis.set(key, value, 'PXAT', expiresAt, 'NX')

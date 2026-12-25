@@ -27,6 +27,10 @@ type RunnerHealthcheck struct {
 	SupportsPrivileged *bool `json:"supportsPrivileged,omitempty"`
 	// Capabilities the runner binary supports (e.g. \"filestore\"). Absent from runners predating capability reporting, which the API treats as supporting none of them
 	Capabilities []string `json:"capabilities,omitempty"`
+	// Host CPU model reported by the runner for full-checkpoint compatibility visibility
+	CpuModel *string `json:"cpuModel,omitempty"`
+	// Normalized CPU feature fingerprint reported by the runner. Full checkpoints record this value and only restore onto runners reporting the same fingerprint.
+	CpuFingerprint *string `json:"cpuFingerprint,omitempty"`
 	// Runner metrics
 	Metrics *RunnerHealthMetrics `json:"metrics,omitempty"`
 	// Health status of individual services on the runner
@@ -158,6 +162,70 @@ func (o *RunnerHealthcheck) HasCapabilities() bool {
 // SetCapabilities gets a reference to the given []string and assigns it to the Capabilities field.
 func (o *RunnerHealthcheck) SetCapabilities(v []string) {
 	o.Capabilities = v
+}
+
+// GetCpuModel returns the CpuModel field value if set, zero value otherwise.
+func (o *RunnerHealthcheck) GetCpuModel() string {
+	if o == nil || IsNil(o.CpuModel) {
+		var ret string
+		return ret
+	}
+	return *o.CpuModel
+}
+
+// GetCpuModelOk returns a tuple with the CpuModel field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *RunnerHealthcheck) GetCpuModelOk() (*string, bool) {
+	if o == nil || IsNil(o.CpuModel) {
+		return nil, false
+	}
+	return o.CpuModel, true
+}
+
+// HasCpuModel returns a boolean if a field has been set.
+func (o *RunnerHealthcheck) HasCpuModel() bool {
+	if o != nil && !IsNil(o.CpuModel) {
+		return true
+	}
+
+	return false
+}
+
+// SetCpuModel gets a reference to the given string and assigns it to the CpuModel field.
+func (o *RunnerHealthcheck) SetCpuModel(v string) {
+	o.CpuModel = &v
+}
+
+// GetCpuFingerprint returns the CpuFingerprint field value if set, zero value otherwise.
+func (o *RunnerHealthcheck) GetCpuFingerprint() string {
+	if o == nil || IsNil(o.CpuFingerprint) {
+		var ret string
+		return ret
+	}
+	return *o.CpuFingerprint
+}
+
+// GetCpuFingerprintOk returns a tuple with the CpuFingerprint field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *RunnerHealthcheck) GetCpuFingerprintOk() (*string, bool) {
+	if o == nil || IsNil(o.CpuFingerprint) {
+		return nil, false
+	}
+	return o.CpuFingerprint, true
+}
+
+// HasCpuFingerprint returns a boolean if a field has been set.
+func (o *RunnerHealthcheck) HasCpuFingerprint() bool {
+	if o != nil && !IsNil(o.CpuFingerprint) {
+		return true
+	}
+
+	return false
+}
+
+// SetCpuFingerprint gets a reference to the given string and assigns it to the CpuFingerprint field.
+func (o *RunnerHealthcheck) SetCpuFingerprint(v string) {
+	o.CpuFingerprint = &v
 }
 
 // GetMetrics returns the Metrics field value if set, zero value otherwise.
@@ -395,6 +463,12 @@ func (o RunnerHealthcheck) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.Capabilities) {
 		toSerialize["capabilities"] = o.Capabilities
 	}
+	if !IsNil(o.CpuModel) {
+		toSerialize["cpuModel"] = o.CpuModel
+	}
+	if !IsNil(o.CpuFingerprint) {
+		toSerialize["cpuFingerprint"] = o.CpuFingerprint
+	}
 	if !IsNil(o.Metrics) {
 		toSerialize["metrics"] = o.Metrics
 	}
@@ -460,6 +534,8 @@ func (o *RunnerHealthcheck) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "nestedVirtualizationEnabled")
 		delete(additionalProperties, "supportsPrivileged")
 		delete(additionalProperties, "capabilities")
+		delete(additionalProperties, "cpuModel")
+		delete(additionalProperties, "cpuFingerprint")
 		delete(additionalProperties, "metrics")
 		delete(additionalProperties, "serviceHealth")
 		delete(additionalProperties, "dataDiskRef")

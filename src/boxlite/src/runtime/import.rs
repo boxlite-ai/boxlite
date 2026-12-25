@@ -79,6 +79,7 @@ async fn import_box_inner(
             &layout,
             import_policy,
             owned_platform.as_deref(),
+            None,
         )
     })
     .await
@@ -100,7 +101,7 @@ async fn import_box_inner(
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
             });
-            Some((cid, outbound))
+            Some((cid, outbound, mem.guest_rootfs_checksum.is_some()))
         }
     };
 
@@ -120,18 +121,22 @@ async fn import_box_inner(
     let staging_dir = staging_temp.path().to_path_buf();
     let temp_path = temp_dir.path().to_path_buf();
     let staging_clone = staging_dir.clone();
+    let has_guest_rootfs = memory_checkpoint
+        .as_ref()
+        .is_some_and(|(_, _, has_guest_rootfs)| *has_guest_rootfs);
     let has_memory_checkpoint = memory_checkpoint.is_some();
     tokio::task::spawn_blocking(move || {
         install_disks(&temp_path, &staging_clone)?;
         if has_memory_checkpoint {
-            install_checkpoint_artifacts(&temp_path, &staging_clone)?;
+            install_checkpoint_artifacts(&temp_path, &staging_clone, has_guest_rootfs)?;
         }
         Ok::<(), BoxliteError>(())
     })
     .await
     .map_err(|e| BoxliteError::Internal(format!("Import install task panicked: {}", e)))??;
 
-    let litebox = if let Some((container_id, outbound_policy)) = memory_checkpoint {
+    let litebox = if let Some((container_id, outbound_policy, has_guest_rootfs)) = memory_checkpoint
+    {
         runtime
             .provision_box_with_restore(
                 staging_dir,
@@ -142,6 +147,7 @@ async fn import_box_inner(
                 None,
                 Some(container_id),
                 outbound_policy,
+                Some(has_guest_rootfs),
             )
             .await?
     } else {
@@ -167,6 +173,7 @@ fn parse_import_manifest(
     bytes: &[u8],
     policy: ArchiveImportPolicy,
     platform_override: Option<&str>,
+    cpu_fingerprint_override: Option<Option<&str>>,
 ) -> BoxliteResult<ImportedManifest> {
     match inspect_manifest_kind(bytes)? {
         ManifestKind::LegacyDisk(_) | ManifestKind::TaggedDisk(_) => {
@@ -178,7 +185,12 @@ fn parse_import_manifest(
         )),
         ManifestKind::FullCheckpoint(_) => {
             let manifest = FullCheckpointManifest::from_json_slice(bytes)?;
-            validate_full_checkpoint_manifest(&manifest, policy, platform_override)?;
+            validate_full_checkpoint_manifest(
+                &manifest,
+                policy,
+                platform_override,
+                cpu_fingerprint_override,
+            )?;
             Ok(ImportedManifest::Full(manifest))
         }
     }
@@ -188,6 +200,7 @@ fn validate_full_checkpoint_manifest(
     manifest: &FullCheckpointManifest,
     policy: ArchiveImportPolicy,
     platform_override: Option<&str>,
+    cpu_fingerprint_override: Option<Option<&str>>,
 ) -> BoxliteResult<()> {
     if manifest.container_disk_checksum.is_empty() {
         return Err(BoxliteError::Storage(
@@ -246,6 +259,36 @@ fn validate_full_checkpoint_manifest(
             "memory checkpoint platform '{}' is incompatible with host platform '{}'",
             mem.platform, current_platform
         )));
+    }
+    if let Some(ref archive_fp) = mem.cpu_fingerprint {
+        if archive_fp.trim().is_empty() {
+            return Err(BoxliteError::InvalidArgument(
+                "Invalid manifest: memory_checkpoint.cpu_fingerprint must not be empty".into(),
+            ));
+        }
+        let detected = cpu_fingerprint_override
+            .is_none()
+            .then(crate::litebox::archive::cpu_identity::detect_host_cpu_identity)
+            .flatten();
+        let host_fp = match cpu_fingerprint_override {
+            Some(override_fp) => override_fp,
+            None => detected.as_ref().map(|id| id.fingerprint.as_str()),
+        };
+        let model_suffix = mem
+            .cpu_model
+            .as_deref()
+            .map(|m| format!(" (model: '{m}')"))
+            .unwrap_or_default();
+        let Some(host_fp) = host_fp else {
+            return Err(BoxliteError::Unsupported(format!(
+                "memory checkpoint cpu_fingerprint '{archive_fp}'{model_suffix} cannot be verified because host CPU fingerprint is unavailable"
+            )));
+        };
+        if host_fp != archive_fp.as_str() {
+            return Err(BoxliteError::Unsupported(format!(
+                "memory checkpoint cpu_fingerprint '{archive_fp}'{model_suffix} is incompatible with host cpu_fingerprint '{host_fp}'"
+            )));
+        }
     }
     if !mem.state_checksum.starts_with("sha256:") {
         return Err(BoxliteError::Storage(format!(
@@ -350,7 +393,13 @@ fn extract_and_validate(
     archive_path: &Path,
     layout: &crate::runtime::layout::FilesystemLayout,
 ) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
-    extract_and_validate_with_policy(archive_path, layout, ArchiveImportPolicy::Trusted, None)
+    extract_and_validate_with_policy(
+        archive_path,
+        layout,
+        ArchiveImportPolicy::Trusted,
+        None,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -360,7 +409,24 @@ fn extract_and_validate_with_platform(
     policy: ArchiveImportPolicy,
     platform: &str,
 ) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
-    extract_and_validate_with_policy(archive_path, layout, policy, Some(platform))
+    extract_and_validate_with_policy(archive_path, layout, policy, Some(platform), None)
+}
+
+#[cfg(test)]
+fn extract_and_validate_with_platform_and_cpu(
+    archive_path: &Path,
+    layout: &crate::runtime::layout::FilesystemLayout,
+    policy: ArchiveImportPolicy,
+    platform: &str,
+    host_cpu_fingerprint: Option<&str>,
+) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
+    extract_and_validate_with_policy(
+        archive_path,
+        layout,
+        policy,
+        Some(platform),
+        Some(host_cpu_fingerprint),
+    )
 }
 
 /// Validate the manifest before extracting and hashing archive members.
@@ -369,10 +435,11 @@ fn extract_and_validate_with_policy(
     layout: &crate::runtime::layout::FilesystemLayout,
     policy: ArchiveImportPolicy,
     platform_override: Option<&str>,
+    cpu_fingerprint_override: Option<Option<&str>>,
 ) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
     let (manifest, temp_dir) =
         extract_with_manifest_precheck(archive_path, &layout.temp_dir(), |bytes| {
-            parse_import_manifest(bytes, policy, platform_override)
+            parse_import_manifest(bytes, policy, platform_override, cpu_fingerprint_override)
         })?;
 
     let container_disk_checksum = match &manifest {
@@ -430,13 +497,32 @@ fn extract_and_validate_with_policy(
             )));
         }
 
-        if !extracted_guest_rootfs.exists() {
-            return Err(BoxliteError::Storage(format!(
-                "Invalid archive: {} not found",
-                GUEST_ROOTFS_FILENAME
-            )));
+        match &mem.guest_rootfs_checksum {
+            Some(_) => {
+                if !extracted_guest_rootfs.exists() {
+                    return Err(BoxliteError::Storage(format!(
+                        "Invalid archive: {} not found",
+                        GUEST_ROOTFS_FILENAME
+                    )));
+                }
+                ensure_within_extraction_dir(&extracted_guest_rootfs, temp_dir.path())?;
+            }
+            None => match extracted_guest_rootfs.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(BoxliteError::Storage(format!(
+                        "Invalid archive: unexpected {} when guest_rootfs_checksum is omitted",
+                        GUEST_ROOTFS_FILENAME
+                    )));
+                }
+                Err(error) => {
+                    return Err(BoxliteError::Storage(format!(
+                        "Failed to inspect extracted {}: {error}",
+                        GUEST_ROOTFS_FILENAME
+                    )));
+                }
+            },
         }
-        ensure_within_extraction_dir(&extracted_guest_rootfs, temp_dir.path())?;
     }
 
     // Phase 2: verify all checksums in parallel (`disk`, `state`, `memory`, `guest-rootfs`).
@@ -480,12 +566,14 @@ fn extract_and_validate_with_policy(
             })
         });
 
-        let guest_rootfs_res = if let Some(mem) = mem_checkpoint {
+        let guest_rootfs_res = if let Some(expected) =
+            mem_checkpoint.and_then(|mem| mem.guest_rootfs_checksum.as_deref())
+        {
             let actual = sha256_file(&extracted_guest_rootfs)?;
-            if actual != mem.guest_rootfs_checksum {
+            if actual != expected {
                 Err(BoxliteError::Storage(format!(
                     "Guest rootfs checksum mismatch: expected {}, got {}",
-                    mem.guest_rootfs_checksum, actual
+                    expected, actual
                 )))
             } else {
                 Ok(())
@@ -516,7 +604,11 @@ fn extract_and_validate_with_policy(
 }
 
 /// Validate and stage memory checkpoint artifacts into `box_home/checkpoint/`.
-fn install_checkpoint_artifacts(temp_dir: &Path, box_home: &Path) -> BoxliteResult<()> {
+fn install_checkpoint_artifacts(
+    temp_dir: &Path,
+    box_home: &Path,
+    has_guest_rootfs: bool,
+) -> BoxliteResult<()> {
     let checkpoint_dir = BoxFilesystemLayout::checkpoint_dir_for(box_home);
     std::fs::create_dir_all(&checkpoint_dir).map_err(|e| {
         BoxliteError::Storage(format!(
@@ -526,10 +618,15 @@ fn install_checkpoint_artifacts(temp_dir: &Path, box_home: &Path) -> BoxliteResu
         ))
     })?;
 
-    for filename in [STATE_FILENAME, MEMORY_FILENAME, GUEST_ROOTFS_FILENAME] {
+    for filename in [STATE_FILENAME, MEMORY_FILENAME] {
         let extracted = temp_dir.join(filename);
         ensure_within_extraction_dir(&extracted, temp_dir)?;
         move_file(&extracted, &checkpoint_dir.join(filename))?;
+    }
+    if has_guest_rootfs {
+        let extracted = temp_dir.join(GUEST_ROOTFS_FILENAME);
+        ensure_within_extraction_dir(&extracted, temp_dir)?;
+        move_file(&extracted, &checkpoint_dir.join(GUEST_ROOTFS_FILENAME))?;
     }
     Ok(())
 }

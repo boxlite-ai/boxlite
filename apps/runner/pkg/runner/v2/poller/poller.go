@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,6 +58,19 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 	}, nil
 }
 
+// A replacement Runner can inherit jobs assigned to a more capable binary.
+// Leave unsupported migrations for a worker that can finish their cleanup.
+func (s *Service) canRecover(kind apiclient.JobType) bool {
+	switch kind {
+	case apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_IMPORT_BOX,
+		apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX,
+		apiclient.JOBTYPE_DISCARD_EXPORTED_BOX:
+		return slices.Contains(s.capabilities, "checkpoint-migration")
+	default:
+		return true
+	}
+}
+
 // Start runs until intake closes. The process context keeps admitted work and
 // the last mutating poll alive while the runner drains.
 func (s *Service) Start(ctx, intake context.Context) {
@@ -82,7 +96,7 @@ func (s *Service) Start(ctx, intake context.Context) {
 		if err != nil || intake.Err() != nil {
 			return
 		}
-		if job != nil && job.Status == apiclient.JOBSTATUS_IN_PROGRESS {
+		if job != nil && job.Status == apiclient.JOBSTATUS_IN_PROGRESS && s.canRecover(job.Type) {
 			go s.executor.Recover(ctx, job)
 		}
 	}

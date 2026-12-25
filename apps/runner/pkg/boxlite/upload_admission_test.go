@@ -24,7 +24,7 @@ func TestUploadAdmissionClosesDuringFetch(t *testing.T) {
 	c.uploadBoxFetcher = func(context.Context, string) (*sdk.Box, error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		c.sealAdmissionsLocked()
+		c.closeUploadAdmissionsLocked()
 		return &sdk.Box{}, nil
 	}
 	box, live, err := c.PrepareFileUpload(t.Context(), "box-1")

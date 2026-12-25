@@ -65,6 +65,10 @@ For outbound HTTPS with secret injection, the sandbox reads the NixOS CA
 bundle through `/etc/static/ssl/certs/ca-certificates.crt`. The jailer mounts
 that file read-only when present, without exposing the rest of `/etc/static`.
 
+To match the Runner host, the shell builds Mountpoint for S3 1.20.0 from source
+and runs its tests. `checkFlags` skips three upstream tests whose results depend
+on builder load. Recheck those skips when the version changes.
+
 - `flake.lock` pins nixpkgs (`nixos-26.05`), so every host gets the same gcc,
   musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin. Go is `go_1_25`,
   the minor version that `apps/go.work` and CI use.

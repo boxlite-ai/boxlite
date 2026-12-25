@@ -520,7 +520,11 @@ pub(super) fn do_export_full_finalize(
             let disk = s.spawn(|| sha256_file(&captured.disk_path));
             let state = s.spawn(|| sha256_file(&captured.state_path));
             let memory = s.spawn(|| sparse_sha256_file(&captured.memory_path));
-            let rootfs = sha256_file(&captured.guest_rootfs_path);
+            let rootfs = captured
+                .guest_rootfs_path
+                .as_deref()
+                .map(sha256_file)
+                .transpose();
             let (disk_join, state_join, memory_join) = (disk.join(), state.join(), memory.join());
             let disk_res = disk_join
                 .map_err(|_| BoxliteError::Storage("Checksum thread panicked for disk".into()))?;
@@ -533,6 +537,11 @@ pub(super) fn do_export_full_finalize(
     let checksum_ms = t_checksum.elapsed().as_millis() as u64;
 
     let image = image_name_for_export(config_options)?;
+    let (cpu_model, cpu_fingerprint) =
+        match super::archive::cpu_identity::detect_host_cpu_identity() {
+            Some(id) => (Some(id.model), Some(id.fingerprint)),
+            None => (None, None),
+        };
 
     let manifest = FullCheckpointManifest {
         format_version: FullCheckpointManifest::FORMAT_VERSION,
@@ -549,6 +558,8 @@ pub(super) fn do_export_full_finalize(
             memory_checksum,
             guest_rootfs_checksum,
             outbound_disabled: captured.outbound_disabled,
+            cpu_model,
+            cpu_fingerprint,
         },
         container_disk_checksum,
         exported_at: chrono::Utc::now().to_rfc3339(),
@@ -565,7 +576,7 @@ pub(super) fn do_export_full_finalize(
         &captured.disk_path,
         &captured.state_path,
         &captured.memory_path,
-        &captured.guest_rootfs_path,
+        captured.guest_rootfs_path.as_deref(),
         3,
     )?;
     let archive_ms = t_archive.elapsed().as_millis() as u64;

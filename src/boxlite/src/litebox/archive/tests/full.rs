@@ -18,8 +18,10 @@ fn full_checkpoint_manifest_round_trips_and_omits_disk_fields() {
             state_checksum: "sha256:state".into(),
             state_size_bytes: 4096,
             memory_checksum: "sparse-sha256:memory".into(),
-            guest_rootfs_checksum: "sha256:guest".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
             outbound_disabled: true,
+            cpu_model: Some("Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz".into()),
+            cpu_fingerprint: Some("v1:x86_64:GenuineIntel:f6m106s6:3ab310024e7909bf".into()),
         },
         container_disk_checksum: "sha256:deadbeef".into(),
         exported_at: "2026-07-26T00:00:00Z".into(),
@@ -31,6 +33,14 @@ fn full_checkpoint_manifest_round_trips_and_omits_disk_fields() {
     assert_eq!(value["format_version"], 1);
     assert!(value.get("version").is_none());
     assert!(value.get("guest_disk_checksum").is_none());
+    assert_eq!(
+        value["memory_checkpoint"]["cpu_model"],
+        "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz"
+    );
+    assert_eq!(
+        value["memory_checkpoint"]["cpu_fingerprint"],
+        "v1:x86_64:GenuineIntel:f6m106s6:3ab310024e7909bf"
+    );
 
     let decoded = FullCheckpointManifest::from_json_slice(&bytes).unwrap();
     assert_eq!(
@@ -72,8 +82,10 @@ fn full_checkpoint_manifest_wire_format_and_memory_size_bounds() {
                 state_checksum: "sha256:state".into(),
                 state_size_bytes: 1024,
                 memory_checksum: "sparse-sha256:memory".into(),
-                guest_rootfs_checksum: "sha256:guest".into(),
+                guest_rootfs_checksum: Some("sha256:guest".into()),
                 outbound_disabled: false,
+                cpu_model: None,
+                cpu_fingerprint: None,
             },
             container_disk_checksum: "sha256:cafe".into(),
             exported_at: "2026-07-26T00:00:00Z".into(),
@@ -208,8 +220,10 @@ fn full_checkpoint_manifest_serialize_validates_format_version() {
             state_checksum: "sha256:state".into(),
             state_size_bytes: 16,
             memory_checksum: "sparse-sha256:memory".into(),
-            guest_rootfs_checksum: "sha256:guest".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
             outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
         },
         container_disk_checksum: String::new(),
         exported_at: "2026-07-26T00:00:00Z".into(),
@@ -305,8 +319,10 @@ fn build_full_archive_prechecks_manifest_and_roundtrips_payload() {
                 state_checksum: "sha256:state".into(),
                 state_size_bytes: 11,
                 memory_checksum: "sparse-sha256:memory".into(),
-                guest_rootfs_checksum: "sha256:guest".into(),
+                guest_rootfs_checksum: Some("sha256:guest".into()),
                 outbound_disabled,
+                cpu_model: None,
+                cpu_fingerprint: None,
             },
             container_disk_checksum: "sha256:disk".into(),
             exported_at: "2026-11-25T00:00:00Z".into(),
@@ -318,7 +334,7 @@ fn build_full_archive_prechecks_manifest_and_roundtrips_payload() {
             &container_path,
             &state_path,
             &memory_path,
-            &guest_rootfs_path,
+            Some(&guest_rootfs_path),
             3,
         )
         .unwrap();
@@ -424,8 +440,10 @@ fn build_full_archive_rejects_oversized_manifest_without_creating_output() {
             state_checksum: "sha256:state".into(),
             state_size_bytes: 5,
             memory_checksum: "sparse-sha256:memory".into(),
-            guest_rootfs_checksum: "sha256:guest".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
             outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
         },
         container_disk_checksum: "sha256:disk".into(),
         exported_at: "2026-11-25T00:00:00Z".into(),
@@ -437,10 +455,45 @@ fn build_full_archive_rejects_oversized_manifest_without_creating_output() {
         &container_path,
         &state_path,
         &memory_path,
-        &guest_rootfs_path,
+        Some(&guest_rootfs_path),
         1,
     )
     .expect_err("oversized full manifest must fail before creating output");
     assert!(matches!(err, BoxliteError::Storage(ref msg) if msg.contains("exceeds")));
     assert!(!output_path.exists());
+}
+
+#[test]
+fn full_checkpoint_manifest_omits_none_cpu_fields_and_accepts_legacy_json() {
+    let manifest = FullCheckpointManifest {
+        format_version: FullCheckpointManifest::FORMAT_VERSION,
+        box_name: None,
+        image: "alpine:latest".into(),
+        box_options: BoxOptions::default(),
+        memory_checkpoint: MemoryCheckpointMetadata {
+            memory_size_bytes: 64,
+            engine: "native".into(),
+            platform: "linux-x86_64-kvm".into(),
+            container_id: "container".into(),
+            state_checksum: "sha256:state".into(),
+            state_size_bytes: 16,
+            memory_checksum: "sparse-sha256:memory".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
+            outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
+        },
+        container_disk_checksum: "sha256:disk".into(),
+        exported_at: "2026-12-23T00:00:00Z".into(),
+    };
+
+    let bytes = manifest.to_json_bytes().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value["memory_checkpoint"].get("cpu_model").is_none());
+    assert!(value["memory_checkpoint"].get("cpu_fingerprint").is_none());
+
+    let legacy_json = br#"{"format":"full","format_version":1,"box_name":null,"image":"alpine:latest","box_options":{},"memory_checkpoint":{"memory_size_bytes":64,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":16,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest"},"container_disk_checksum":"sha256:disk","exported_at":"2026-12-23T00:00:00Z"}"#;
+    let decoded = FullCheckpointManifest::from_json_slice(legacy_json).unwrap();
+    assert_eq!(decoded.memory_checkpoint.cpu_model, None);
+    assert_eq!(decoded.memory_checkpoint.cpu_fingerprint, None);
 }

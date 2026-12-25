@@ -31,9 +31,20 @@ const VMX: u32 = 1 << 5;
 const SVM: u32 = 1 << 2;
 const LEAF_STRUCTURED_FEATURES: u32 = 7;
 const LEAF_TOPOLOGY: u32 = 0xb;
+#[cfg(any(test, target_os = "linux"))]
+const LEAF_XSAVE: u32 = 0xd;
 const LEAF_TOPOLOGY_V2: u32 = 0x1f;
 const LEAF_AMD_ADDRESS_SIZES: u32 = 0x8000_0008;
 const LEAF_AMD_TOPOLOGY: u32 = 0x8000_001e;
+#[cfg(any(test, target_os = "linux"))]
+const LEAF_AMD_EXT_FEATURES_2: u32 = 0x8000_0021;
+
+/// Fixed size of Linux's legacy `struct kvm_xsave` buffer in bytes.
+#[cfg(any(test, target_os = "linux"))]
+const LEGACY_XSAVE_BYTES: u64 = 4096;
+/// Matches Linux's `KVM_CPUID_FLAG_SIGNIFCANT_INDEX` bit in `kvm_cpuid_entry2.flags`.
+#[cfg(target_os = "linux")]
+const KVM_CPUID_FLAG_SIGNIFCANT_INDEX: u32 = 1 << 0;
 
 /// Leaf 1 ECX: a hypervisor is present, which Linux checks before it looks
 /// for KVM and kvmclock.
@@ -41,6 +52,14 @@ const HYPERVISOR: u32 = 1 << 31;
 /// Leaf 1 ECX: the TSC-deadline timer, which the in-kernel local APIC
 /// emulates and which spares Linux its APIC timer calibration.
 const TSC_DEADLINE: u32 = 1 << 24;
+/// Leaf 1 ECX: mirrors guest `CR4.OSXSAVE`; KVM reports it on live guest
+/// vCPU CPUID but omits it from `KVM_GET_SUPPORTED_CPUID` (backing feature: XSAVE bit 26).
+#[cfg(any(test, target_os = "linux"))]
+const OSXSAVE: u32 = 1 << 27;
+/// Leaf 7 subleaf 0 ECX: mirrors guest `CR4.PKE`; KVM reports it on live guest
+/// vCPU CPUID but omits it from `KVM_GET_SUPPORTED_CPUID` (backing feature: PKU bit 3).
+#[cfg(any(test, target_os = "linux"))]
+const OSPKE: u32 = 1 << 4;
 /// Leaf 7 subleaf 0 ECX: CET shadow stack (CET_SS or SHSTK).
 const SHSTK: u32 = 1 << 7;
 /// Leaf 1 EDX: more than one logical processor per package.
@@ -209,6 +228,324 @@ fn supported_nesting(entries: &[X86CpuidEntry]) -> io::Result<Nesting> {
 #[cfg(target_os = "linux")]
 pub(crate) fn advertises_nesting(leaf: u32, ecx: u32) -> bool {
     (leaf == LEAF_FEATURES && ecx & VMX != 0) || (leaf == LEAF_EXT_FEATURES && ecx & SVM != 0)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn cpuid_leaf_subleaf(
+    entries: &[X86CpuidEntry],
+    leaf: u32,
+    subleaf: u32,
+) -> io::Result<Option<&X86CpuidEntry>> {
+    let mut matches = entries.iter().filter(|entry| {
+        if subleaf == 0 {
+            entry.leaf == leaf && (!entry.subleaf_required || entry.subleaf == 0)
+        } else {
+            entry.leaf == leaf && entry.subleaf_required && entry.subleaf == subleaf
+        }
+    });
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.any(|other| {
+        other.eax != first.eax
+            || other.ebx != first.ebx
+            || other.ecx != first.ecx
+            || other.edx != first.edx
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("host CPUID has conflicting entries for leaf {leaf:#x} subleaf {subleaf}"),
+        ));
+    }
+    Ok(Some(first))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn vendor_bytes(entry: &X86CpuidEntry) -> [u8; 12] {
+    let mut name = [0u8; 12];
+    name[0..4].copy_from_slice(&entry.ebx.to_le_bytes());
+    name[4..8].copy_from_slice(&entry.edx.to_le_bytes());
+    name[8..12].copy_from_slice(&entry.ecx.to_le_bytes());
+    name
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn check_register_subset(
+    vcpu_id: u8,
+    leaf: u32,
+    subleaf: u32,
+    register: &str,
+    snapshot_bits: u32,
+    host_bits: u32,
+) -> io::Result<()> {
+    let missing = snapshot_bits & !host_bits;
+    if missing != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "vCPU {vcpu_id} snapshot requires unsupported CPUID features in leaf {leaf:#x} subleaf {subleaf} {register}: missing {missing:#x} (snapshot {snapshot_bits:#x}, host {host_bits:#x})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a snapshot vCPU's CPUID vendor, feature bits, and XSAVE size
+/// against the host's `KVM_GET_SUPPORTED_CPUID` table before RAM is loaded.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn check_snapshot_vcpu_compat(
+    vcpu_id: u8,
+    cpuid: &[X86CpuidEntry],
+    xsave_words: usize,
+    host_supported: &[X86CpuidEntry],
+) -> io::Result<()> {
+    let host_vendor = cpuid_leaf_subleaf(host_supported, LEAF_VENDOR, 0)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host CPUID missing vendor leaf 0x0",
+        )
+    })?;
+    let host_vendor = vendor_bytes(host_vendor);
+
+    let mut snap_vendors = cpuid
+        .iter()
+        .filter(|entry| {
+            entry.leaf == LEAF_VENDOR && (!entry.subleaf_required || entry.subleaf == 0)
+        })
+        .peekable();
+    if snap_vendors.peek().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vCPU {vcpu_id} snapshot missing CPUID vendor leaf 0x0"),
+        ));
+    }
+    for snap_vendor in snap_vendors {
+        let snap_vendor = vendor_bytes(snap_vendor);
+        if snap_vendor != host_vendor {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "vCPU {vcpu_id} snapshot CPU vendor {:?} does not match host {:?}",
+                    String::from_utf8_lossy(&snap_vendor),
+                    String::from_utf8_lossy(&host_vendor),
+                ),
+            ));
+        }
+    }
+
+    let host_leaf_1 = cpuid_leaf_subleaf(host_supported, LEAF_FEATURES, 0)?;
+    let host_leaf_7 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 0)?;
+    let host_leaf_7_1 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 1)?;
+    let host_leaf_7_2 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 2)?;
+    let host_leaf_ext = cpuid_leaf_subleaf(host_supported, LEAF_EXT_FEATURES, 0)?;
+    let host_leaf_amd_ext2 = cpuid_leaf_subleaf(host_supported, LEAF_AMD_EXT_FEATURES_2, 0)?;
+    let host_leaf_xsave = cpuid_leaf_subleaf(host_supported, LEAF_XSAVE, 0)?;
+    let host_leaf_xsave_1 = cpuid_leaf_subleaf(host_supported, LEAF_XSAVE, 1)?;
+
+    for entry in cpuid {
+        if !entry.subleaf_required || entry.subleaf == 0 {
+            match entry.leaf {
+                LEAF_FEATURES => {
+                    // Ignore bits the VMM synthesizes per VM/vCPU count or KVM mirrors from guest CR4.
+                    let snap_ecx = entry.ecx & !(HYPERVISOR | TSC_DEADLINE | OSXSAVE);
+                    let snap_edx = entry.edx & !HTT;
+                    let (host_ecx, host_edx) = host_leaf_1.map_or((0, 0), |h| (h.ecx, h.edx));
+                    check_register_subset(vcpu_id, LEAF_FEATURES, 0, "ECX", snap_ecx, host_ecx)?;
+                    check_register_subset(vcpu_id, LEAF_FEATURES, 0, "EDX", snap_edx, host_edx)?;
+                }
+                LEAF_STRUCTURED_FEATURES => {
+                    let (host_ebx, host_ecx, host_edx) =
+                        host_leaf_7.map_or((0, 0, 0), |h| (h.ebx, h.ecx, h.edx));
+                    let snap_ecx = entry.ecx & !OSPKE;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        0,
+                        "EBX",
+                        entry.ebx,
+                        host_ebx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        0,
+                        "ECX",
+                        snap_ecx,
+                        host_ecx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        0,
+                        "EDX",
+                        entry.edx,
+                        host_edx,
+                    )?;
+                }
+                LEAF_EXT_FEATURES => {
+                    let (host_ecx, host_edx) = host_leaf_ext.map_or((0, 0), |h| (h.ecx, h.edx));
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_EXT_FEATURES,
+                        0,
+                        "ECX",
+                        entry.ecx,
+                        host_ecx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_EXT_FEATURES,
+                        0,
+                        "EDX",
+                        entry.edx,
+                        host_edx,
+                    )?;
+                }
+                LEAF_AMD_EXT_FEATURES_2 => {
+                    let host_eax = host_leaf_amd_ext2.map_or(0, |h| h.eax);
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_AMD_EXT_FEATURES_2,
+                        0,
+                        "EAX",
+                        entry.eax,
+                        host_eax,
+                    )?;
+                }
+                LEAF_XSAVE => {
+                    let (host_eax, host_edx) = host_leaf_xsave.map_or((0, 0), |h| (h.eax, h.edx));
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 0, "EAX", entry.eax, host_eax)?;
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 0, "EDX", entry.edx, host_edx)?;
+                }
+                _ => {}
+            }
+        } else {
+            match (entry.leaf, entry.subleaf) {
+                (LEAF_STRUCTURED_FEATURES, 1) => {
+                    let (host_eax, host_ebx, host_ecx, host_edx) =
+                        host_leaf_7_1.map_or((0, 0, 0, 0), |h| (h.eax, h.ebx, h.ecx, h.edx));
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        1,
+                        "EAX",
+                        entry.eax,
+                        host_eax,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        1,
+                        "EBX",
+                        entry.ebx,
+                        host_ebx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        1,
+                        "ECX",
+                        entry.ecx,
+                        host_ecx,
+                    )?;
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        1,
+                        "EDX",
+                        entry.edx,
+                        host_edx,
+                    )?;
+                }
+                (LEAF_STRUCTURED_FEATURES, 2) => {
+                    let host_edx = host_leaf_7_2.map_or(0, |h| h.edx);
+                    check_register_subset(
+                        vcpu_id,
+                        LEAF_STRUCTURED_FEATURES,
+                        2,
+                        "EDX",
+                        entry.edx,
+                        host_edx,
+                    )?;
+                }
+                (LEAF_XSAVE, 1) => {
+                    // Skip EBX: it reports the dynamic size of enabled XSAVE areas.
+                    let (host_eax, host_ecx, host_edx) =
+                        host_leaf_xsave_1.map_or((0, 0, 0), |h| (h.eax, h.ecx, h.edx));
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 1, "EAX", entry.eax, host_eax)?;
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 1, "ECX", entry.ecx, host_ecx)?;
+                    check_register_subset(vcpu_id, LEAF_XSAVE, 1, "EDX", entry.edx, host_edx)?;
+                }
+                (LEAF_FEATURES | LEAF_EXT_FEATURES | LEAF_AMD_EXT_FEATURES_2, _) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "vCPU {vcpu_id} snapshot has unexpected non-zero subleaf {} for CPUID leaf {:#x}",
+                            entry.subleaf, entry.leaf
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let xsave_bytes = u64::try_from(xsave_words)
+        .ok()
+        .and_then(|words| words.checked_mul(size_of::<u32>() as u64))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vCPU {vcpu_id} snapshot XSAVE byte length overflows"),
+            )
+        })?;
+    if xsave_bytes < LEGACY_XSAVE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "vCPU {vcpu_id} snapshot XSAVE size {xsave_bytes} bytes is smaller than legacy KVM minimum {LEGACY_XSAVE_BYTES} bytes"
+            ),
+        ));
+    }
+    let host_max_xsave_bytes = host_leaf_xsave.map_or(LEGACY_XSAVE_BYTES, |h| {
+        LEGACY_XSAVE_BYTES.max(u64::from(h.ecx))
+    });
+    if xsave_bytes > host_max_xsave_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "vCPU {vcpu_id} snapshot XSAVE size {xsave_bytes} bytes exceeds host maximum {host_max_xsave_bytes} bytes"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cpuid_entry_from_kvm(entry: &boxlite_hypervisor::kvm_cpuid_entry2) -> X86CpuidEntry {
+    X86CpuidEntry {
+        leaf: entry.function,
+        subleaf: entry.index,
+        subleaf_required: entry.flags & KVM_CPUID_FLAG_SIGNIFCANT_INDEX != 0,
+        eax: entry.eax,
+        ebx: entry.ebx,
+        ecx: entry.ecx,
+        edx: entry.edx,
+    }
+}
+
+/// Validates every snapshot vCPU against the host's supported CPUID before RAM is loaded.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_snapshot_cpu_compat(
+    vcpus: &[crate::snapshot::state::VcpuRecord],
+    host_supported: &[X86CpuidEntry],
+) -> io::Result<()> {
+    for vcpu in vcpus {
+        let cpuid: Vec<X86CpuidEntry> = vcpu.state.cpuid.iter().map(cpuid_entry_from_kvm).collect();
+        check_snapshot_vcpu_compat(vcpu.id, &cpuid, vcpu.state.xsave.len(), host_supported)?;
+    }
+    Ok(())
 }
 
 /// The CPUID of vCPU `index` of `count`: `supported` with APIC ID `index`, one

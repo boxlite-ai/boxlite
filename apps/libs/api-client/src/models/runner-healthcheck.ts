@@ -37,6 +37,14 @@ export interface RunnerHealthcheck {
      */
     'capabilities'?: Array<string>;
     /**
+     * Host CPU model reported by the runner for full-checkpoint compatibility visibility
+     */
+    'cpuModel'?: string;
+    /**
+     * Normalized CPU feature fingerprint reported by the runner. Full checkpoints record this value and only restore onto runners reporting the same fingerprint.
+     */
+    'cpuFingerprint'?: string;
+    /**
      * Runner metrics
      */
     'metrics'?: RunnerHealthMetrics;

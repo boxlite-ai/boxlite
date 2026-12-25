@@ -121,6 +121,17 @@ it('requires outbound and migration capabilities together on a native IPv6 targe
   expect(accepts(target)).toBe(false)
 })
 
+it('keeps migration rollback available when a target loses outbound support', async () => {
+  const { manager, box, m, jobs } = sourceBox()
+  box.outboundDenyNet = ['2001:db8::1']
+  Object.assign(m, { state: State.PENDING_ROLLBACK, runnerId: 'b', targetSequence: 2 })
+  await manager.submitRollbackJobs()
+  expect(jobs.createJob).toHaveBeenCalledTimes(1)
+  const payload = (jobs.createJob.mock.calls[0] as unknown[])[5]
+  expect(payload).toMatchObject({ operationId: m.operationId, targetSequence: 2, targetBoxId: box.id })
+  expect(payload).not.toHaveProperty('outbound')
+})
+
 it('keeps the source when there is no compatible target', async () => {
   const { manager, m, jobs } = sourceBox()
   Object.assign(m, {

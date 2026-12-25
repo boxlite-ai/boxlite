@@ -3,7 +3,10 @@
 
 //! Machine configuration and boundary validation.
 
-use std::path::PathBuf;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use crate::error::{Error, Result};
 
@@ -47,6 +50,54 @@ pub struct DiskConfig {
     pub read_only: bool,
 }
 
+/// Source for a guest boot artifact (kernel ELF64 or initramfs archive).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootBlob {
+    /// Load from a filesystem path.
+    Path(PathBuf),
+    /// Load directly from an embedded static byte slice.
+    Bytes(&'static [u8]),
+}
+
+impl BootBlob {
+    /// Returns the filesystem path when backed by [`BootBlob::Path`].
+    pub fn as_path(&self) -> Option<&Path> {
+        match self {
+            Self::Path(path) => Some(path.as_path()),
+            Self::Bytes(_) => None,
+        }
+    }
+
+    /// Returns the embedded bytes when backed by [`BootBlob::Bytes`].
+    pub fn as_bytes(&self) -> Option<&'static [u8]> {
+        match self {
+            Self::Path(_) => None,
+            Self::Bytes(bytes) => Some(bytes),
+        }
+    }
+}
+
+impl From<PathBuf> for BootBlob {
+    fn from(path: PathBuf) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl From<&'static [u8]> for BootBlob {
+    fn from(bytes: &'static [u8]) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl fmt::Display for BootBlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path) => write!(f, "{}", path.display()),
+            Self::Bytes(_) => f.write_str("<builtin>"),
+        }
+    }
+}
+
 /// The machine the VMM builds. The M2 engine adapter fills it from the
 /// runtime's `InstanceSpec`, whose `memory_mib` field shares the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,11 +113,11 @@ pub struct VmConfig {
     /// Guest RAM in MiB; must be nonzero and fit the host and boot layout.
     pub memory_mib: u32,
     /// The ELF kernel image to load.
-    pub kernel: PathBuf,
+    pub kernel: BootBlob,
     /// The kernel command line: printable ASCII, under `MAX_CMDLINE_BYTES`.
     pub cmdline: String,
     /// The uncompressed newc archive to load as the initramfs, if any.
-    pub initramfs: Option<PathBuf>,
+    pub initramfs: Option<BootBlob>,
     /// The disks, in order: disk 0 is `vda`, disk 1 is `vdb`, and so on;
     /// `Vm::new` names each one on the command line so the kernel probes it.
     pub disks: Vec<DiskConfig>,
@@ -247,10 +298,14 @@ impl VmConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
+    use std::{
+        error::Error as _,
+        path::{Path, PathBuf},
+    };
 
     use super::{
-        DiskConfig, DiskFormat, MAX_CMDLINE_BYTES, MAX_DISKS, MAX_VCPUS, RestoreConfig, VmConfig,
+        BootBlob, DiskConfig, DiskFormat, MAX_CMDLINE_BYTES, MAX_DISKS, MAX_VCPUS, RestoreConfig,
+        VmConfig,
     };
     use crate::error::Error;
 
@@ -259,7 +314,7 @@ mod tests {
             vcpu_count,
             max_vcpus: vcpu_count,
             memory_mib,
-            kernel: "vmlinux".into(),
+            kernel: PathBuf::from("vmlinux").into(),
             cmdline: "console=ttyS0".into(),
             initramfs: None,
             disks: Vec::new(),
@@ -390,5 +445,20 @@ mod tests {
     #[test]
     fn restore_config_defaults_rebind_fs_roots_to_false() {
         assert!(!RestoreConfig::default().rebind_fs_roots);
+    }
+
+    #[test]
+    fn boot_blob_accessors_conversions_and_display() {
+        let path_blob = BootBlob::from(PathBuf::from("/boot/vmlinux"));
+        assert_eq!(path_blob.as_path(), Some(Path::new("/boot/vmlinux")));
+        assert_eq!(path_blob.as_bytes(), None);
+        assert_eq!(path_blob.to_string(), "/boot/vmlinux");
+
+        const DATA: &[u8] = b"\x7fELF";
+        let bytes_blob = BootBlob::from(DATA);
+        assert_eq!(bytes_blob.as_path(), None);
+        assert_eq!(bytes_blob.as_bytes(), Some(DATA));
+        assert_eq!(bytes_blob.to_string(), "<builtin>");
+        assert_ne!(path_blob, bytes_blob);
     }
 }

@@ -220,9 +220,9 @@ export async function lockMigration(manager: EntityManager, boxId: string, onLoc
   return { box, migration, undisturbed }
 }
 
-export function restoreRequest(m: BoxMigration, box: Box) {
+export function restoreRequest(m: BoxMigration, box: Box, rollback = false) {
   return {
-    ...outboundJobFields(box),
+    ...(!rollback && outboundJobFields(box)),
     operationId: m.operationId,
     targetSequence: m.targetSequence,
     targetBoxId: box.id,

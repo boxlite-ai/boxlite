@@ -272,7 +272,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       return { type: JobType.DISCARD_EXPORTED_BOX, runnerId: m.sourceRunnerId, payload: ref }
     if (m.state === State.PENDING_ROLLBACK) {
       if (m.runnerId)
-        return { type: JobType.ROLLBACK_IMPORT_BOX, runnerId: m.runnerId, payload: restoreRequest(m, box) }
+        return { type: JobType.ROLLBACK_IMPORT_BOX, runnerId: m.runnerId, payload: restoreRequest(m, box, true) }
       if (m.arcPath) return { type: JobType.ROLLBACK_EXPORT_BOX, runnerId: m.sourceRunnerId, payload: ref }
       return null
     }

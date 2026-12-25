@@ -15,7 +15,8 @@ import {
 import { JobConflictError } from '../errors/job-conflict.error'
 import { BoxConflictError, BoxJobSnapshotConflictError } from '../errors/box-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Repository, LessThan, MoreThan, In, EntityManager, Raw } from 'typeorm'
+import { Repository, LessThan, MoreThan, In, EntityManager, Raw, Not } from 'typeorm'
+import { isSha256Digest } from '../../image/utils/image-ref.util'
 import {
   claimableOutbound,
   EXTENDED_OUTBOUND,
@@ -94,6 +95,7 @@ function sameRunnerStatusPayload(a: RunnerStatusUpdate, b: RunnerStatusUpdate): 
 export class JobService implements OnModuleDestroy {
   private readonly logger = new Logger(JobService.name)
   private readonly pendingRunnerStatusUpdates = new Map<string, PendingRunnerStatusUpdate[]>()
+  private readonly settlingBoxes = new Set<string>()
   private runnerStatusFlush?: Promise<void>
   private runnerStatusTimer?: NodeJS.Timeout
   private destroyed = false
@@ -659,7 +661,7 @@ export class JobService implements OnModuleDestroy {
       status,
       errorMessage: errorMessage == null ? undefined : sanitize(errorMessage),
       resultMetadata: resultMetadata == null ? undefined : sanitize(resultMetadata),
-      reportedImageDigest: reportedImageDigest == null ? undefined : sanitize(reportedImageDigest),
+      reportedImageDigest: reportedImageDigest && isSha256Digest(reportedImageDigest) ? reportedImageDigest : undefined,
     }
 
     if (!this.batchFlushEnabled) {
@@ -962,7 +964,7 @@ export class JobService implements OnModuleDestroy {
     }
     // Each job contributes only one payload to this batch. Joined callbacks
     // share the commit result, including a rollback after an in-memory update.
-    const startups = new Map<string, Promise<Job>>()
+    const startups = new Map<Job, PendingRunnerStatusUpdate[]>()
     for (const waiter of unmatched) {
       const job = storedById.get(waiter.jobId)
       if (!job || job.runnerId !== waiter.runnerId) {
@@ -974,16 +976,13 @@ export class JobService implements OnModuleDestroy {
         (job.type === JobType.CREATE_BOX || job.type === JobType.START_BOX) &&
         hasExtendedOutbound(job)
       ) {
-        try {
-          let settlement = startups.get(job.id)
-          if (!settlement) {
-            settlement = this.settleRunnerStartup(job, waiter)
-            startups.set(job.id, settlement)
-          }
-          waiter.resolve(await settlement)
-        } catch (error) {
-          waiter.reject(error)
+        const group = startups.get(job) ?? []
+        if (group.length >= JOB_STATUS_BATCH_MAX_SIZE) {
+          waiter.reject(new ServiceUnavailableException('Too many startup reports'))
+          continue
         }
+        group.push(waiter)
+        startups.set(job, group)
         continue
       }
       waiter.reject(
@@ -991,6 +990,30 @@ export class JobService implements OnModuleDestroy {
           `Invalid job status transition from ${job.status} to ${waiter.status} for job ${waiter.jobId}`,
         ),
       )
+    }
+    for (const [job, group] of startups) {
+      void this.finishStartupReports(job, group)
+    }
+  }
+
+  // A Box lock can outlive the shared flush. Keep a slot for ordinary work
+  // where possible and let the Runner retry contention within its deadline.
+  private async finishStartupReports(job: Job, group: PendingRunnerStatusUpdate[]): Promise<void> {
+    const options = this.jobRepository.manager.connection?.options
+    const poolSize = options?.extra?.max ?? options?.poolSize ?? 10
+    const limit = Math.max(1, Math.min(4, poolSize - 1))
+    if (this.destroyed || this.settlingBoxes.has(job.resourceId) || this.settlingBoxes.size >= limit) {
+      for (const waiter of group) waiter.reject(new ServiceUnavailableException('Startup settlement busy'))
+      return
+    }
+    this.settlingBoxes.add(job.resourceId)
+    try {
+      const settled = await this.settleRunnerStartup(job, group[0])
+      for (const waiter of group) waiter.resolve(settled)
+    } catch (error) {
+      for (const waiter of group) waiter.reject(error)
+    } finally {
+      this.settlingBoxes.delete(job.resourceId)
     }
   }
 
@@ -1014,18 +1037,27 @@ export class JobService implements OnModuleDestroy {
       job.payload = JSON.stringify(payload)
     }
     try {
-      await this.jobStateHandlerService.settleStartup(job, async (manager) => {
-        // Lock order is Box then job, the same as creating a successor.
-        const current = await manager.findOne(Job, {
-          where: { id: job.id, runnerId: job.runnerId, resourceId: job.resourceId, type: job.type },
-          lock: { mode: 'pessimistic_write' },
-        })
-        if (!current || current.status !== JobStatus.IN_PROGRESS || current.directDispatching || current.completedAt) {
-          throw new BoxConflictError()
-        }
-        job.version = current.version
-        await manager.save(Job, job)
-      })
+      await this.jobStateHandlerService.settleStartup(
+        job,
+        async (manager) => {
+          // Lock order is Box then job, the same as creating a successor.
+          const current = await manager.findOne(Job, {
+            where: { id: job.id, runnerId: job.runnerId, resourceId: job.resourceId, type: job.type },
+            lock: { mode: 'pessimistic_write' },
+          })
+          if (
+            !current ||
+            current.status !== JobStatus.IN_PROGRESS ||
+            current.directDispatching ||
+            current.completedAt
+          ) {
+            throw new BoxConflictError()
+          }
+          job.version = current.version
+          await manager.save(Job, job)
+        },
+        reply.reportedImageDigest,
+      )
     } catch (error) {
       if (!(error instanceof BoxConflictError)) throw error
       const current = await this.jobRepository.findOneBy({ id: job.id })
@@ -1054,26 +1086,42 @@ export class JobService implements OnModuleDestroy {
     page = 1,
     limit = 100,
     afterId?: string,
-    capabilities: string[] = [],
+    capabilities?: string[],
   ): Promise<PaginatedList<JobDto>> {
     // Recovery skips a direct dispatch while the POST may still be in flight.
     // Extended startups remain hidden until the Runner acknowledges the claim.
     // An unconfirmed dispatch converges through the stale-job sweep.
     const recoveryListing = status === JobStatus.IN_PROGRESS
-    const [jobs, total] = await this.jobRepository.findAndCount({
-      where: {
-        runnerId,
-        ...(status && { status }),
-        ...(afterId && { id: MoreThan(afterId) }),
-        ...(recoveryListing && { directDispatching: false }),
-        ...(!capabilities.includes(EXTENDED_OUTBOUND) && {
-          payload: Raw(() => `NOT ${extendedOutboundSql('"payload"')}`),
+    const extended = capabilities?.includes(EXTENDED_OUTBOUND)
+    const where = {
+      runnerId,
+      ...(status && { status }),
+      ...(afterId && { id: MoreThan(afterId) }),
+      ...(recoveryListing && { directDispatching: false }),
+      ...(recoveryListing &&
+        capabilities &&
+        !capabilities.includes(MIGRATION_CAPABILITY) && {
+          type: Not(In([...migrationJobs])),
         }),
-      },
-      order: afterId ? { id: 'ASC' } : { createdAt: 'DESC' },
-      skip: afterId ? 0 : (page - 1) * limit,
-      take: limit,
-    })
+      ...(!extended && {
+        payload: Raw(() => `NOT ${extendedOutboundSql('"payload"')}`),
+      }),
+    }
+    const order = afterId ? { id: 'ASC' as const } : { createdAt: 'DESC' as const }
+    const skip = afterId ? 0 : (page - 1) * limit
+    // Only active work needs the same address parsing as polling. Filter before
+    // pagination so an unsupported job cannot hide later jobs behind an empty page.
+    if (recoveryListing && extended) {
+      const active = await this.jobRepository.find({ where, order })
+      const eligible = active.filter((job) => claimableOutbound(job, capabilities))
+      return {
+        items: eligible.slice(skip, skip + limit).map((job) => new JobDto(job)),
+        total: eligible.length,
+        page,
+        totalPages: Math.ceil(eligible.length / limit),
+      }
+    }
+    const [jobs, total] = await this.jobRepository.findAndCount({ where, order, skip, take: limit })
 
     return {
       items: jobs.map((job) => new JobDto(job)),

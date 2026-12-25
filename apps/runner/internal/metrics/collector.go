@@ -92,13 +92,11 @@ func NewCollector(cfg CollectorConfig) *Collector {
 	}
 }
 
-func (c *Collector) Start(ctx context.Context) func() {
-	var workers sync.WaitGroup
-	workers.Go(func() { c.snapshotCPUUsage(ctx) })
-	workers.Go(func() { c.snapshotAllocatedResources(ctx) })
-	workers.Go(func() { c.snapshotRuntimeMetrics(ctx) })
-	workers.Go(func() { c.logResourceUsage(ctx) })
-	return workers.Wait
+func (c *Collector) Start(ctx context.Context) {
+	go c.snapshotCPUUsage(ctx)
+	go c.snapshotAllocatedResources(ctx)
+	go c.snapshotRuntimeMetrics(ctx)
+	go c.logResourceUsage(ctx)
 }
 
 func (c *Collector) Collect(ctx context.Context) (*Metrics, error) {

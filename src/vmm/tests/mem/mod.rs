@@ -756,3 +756,153 @@ fn reset_before_snapshot_preserves_requested_size_on_cold_restore() {
         128
     );
 }
+
+#[test]
+fn memory_status_if_active_tracks_reset_plugged_and_retained_empty_slots() {
+    let view = view();
+    let window = HotplugWindow::plan(&[(GuestAddress(0), 0x1_0000)], 256, 1 << 36, 16).unwrap();
+    let memory = HotplugMemory::new(Arc::new(MockVm::failing_at(&[1])), view.clone(), window);
+    let mut registry = crate::control::ControlRegistry::default();
+    let mut mem = VirtioMem::new(memory, registry.register_memory().unwrap());
+    let control = registry.finish(Arc::new(crate::lifecycle::Lifecycle::new(
+        EventLoop::new().unwrap().sender(),
+        false,
+    )));
+
+    // 1. Fresh inactive device with zero hotplug state -> Ok(None); strict status -> WouldBlock.
+    assert_eq!(
+        control.memory_status_if_active(Duration::ZERO).unwrap(),
+        None
+    );
+    let strict = control.memory_status(Duration::ZERO).unwrap_err();
+    assert_eq!(strict.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(strict.to_string(), "virtio-mem is inactive");
+
+    // 2. Paused empty inactive device -> WouldBlock("virtio-mem is paused").
+    mem.quiesce().unwrap();
+    let paused = control.memory_status_if_active(Duration::ZERO).unwrap_err();
+    assert_eq!(paused.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(paused.to_string(), "virtio-mem is paused");
+    mem.resume().unwrap();
+
+    // 3. Plug a block, lower target to 0, then reset: surviving plugged block alone
+    //    keeps inactive_empty false.
+    let sources = Arc::new(Sources::default());
+    let mut ctx = context(&view, Arc::default());
+    ctx.events = sources.clone();
+    mem.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem.activate(ctx).unwrap();
+    sources.0.lock().unwrap().as_mut().unwrap().worker_started();
+    mem.set_target(128).unwrap();
+    assert_eq!(mem.handle(PLUG, block(0), 1), (ACK, 0));
+    mem.set_target(0).unwrap();
+    assert_eq!(mem.requested, 0);
+    assert_eq!(mem.memory.plugged_bytes(), BLOCK_SIZE);
+    mem.reset().unwrap();
+    let after_plug_reset = control.memory_status_if_active(Duration::ZERO).unwrap_err();
+    assert_eq!(after_plug_reset.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(after_plug_reset.to_string(), "virtio-mem is inactive");
+
+    // 4. Unplug leaves a retained empty slot; setting requested back to 0 still keeps
+    //    inactive_empty false after reset.
+    let mut ctx2 = context(&view, Arc::default());
+    ctx2.events = sources.clone();
+    mem.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem.activate(ctx2).unwrap();
+    sources.0.lock().unwrap().as_mut().unwrap().worker_started();
+    assert_eq!(mem.handle(UNPLUG, block(0), 1), (ACK, 0));
+    assert_eq!(mem.memory.retained_empty_mapped_bytes(), SLOT_SIZE);
+    mem.set_target(0).unwrap();
+    // MockVm failed only unmap #1 (during unplug); set_target reclaims it cleanly.
+    assert_eq!(mem.memory.retained_empty_mapped_bytes(), 0);
+    mem.reset().unwrap();
+    assert_eq!(
+        control.memory_status_if_active(Duration::ZERO).unwrap(),
+        None
+    );
+
+    // 5. Repeat with unmap failing on both unplug and set_target reclaim so a retained
+    //    empty slot survives reset with requested == 0 && plugged == 0.
+    let view2 = view;
+    let window2 = HotplugWindow::plan(&[(GuestAddress(0), 0x1_0000)], 256, 1 << 36, 16).unwrap();
+    let memory2 = HotplugMemory::new(
+        Arc::new(MockVm::failing_at(&[1, 2])),
+        view2.clone(),
+        window2,
+    );
+    let mut registry2 = crate::control::ControlRegistry::default();
+    let mut mem2 = VirtioMem::new(memory2, registry2.register_memory().unwrap());
+    let control2 = registry2.finish(Arc::new(crate::lifecycle::Lifecycle::new(
+        EventLoop::new().unwrap().sender(),
+        false,
+    )));
+    let sources2 = Arc::new(Sources::default());
+    let mut ctx3 = context(&view2, Arc::default());
+    ctx3.events = sources2.clone();
+    mem2.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem2.activate(ctx3).unwrap();
+    sources2
+        .0
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .worker_started();
+    mem2.set_target(128).unwrap();
+    assert_eq!(mem2.handle(PLUG, block(0), 1), (ACK, 0));
+    assert_eq!(mem2.handle(UNPLUG, block(0), 1), (ACK, 0));
+    mem2.set_target(0).unwrap();
+    assert_eq!(mem2.requested, 0);
+    assert_eq!(mem2.memory.plugged_bytes(), 0);
+    assert_eq!(mem2.memory.retained_empty_mapped_bytes(), SLOT_SIZE);
+    mem2.reset().unwrap();
+    let retained_err = control2
+        .memory_status_if_active(Duration::ZERO)
+        .unwrap_err();
+    assert_eq!(retained_err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(retained_err.to_string(), "virtio-mem is inactive");
+}
+
+#[test]
+fn invalid_set_target_restores_inactive_empty() {
+    let view = view();
+    let window = HotplugWindow::plan(&[(GuestAddress(0), 0x1_0000)], 256, 1 << 36, 16).unwrap();
+    let memory = HotplugMemory::new(Arc::new(MockVm::new()), view.clone(), window);
+    let mut registry = crate::control::ControlRegistry::default();
+    let mut mem = VirtioMem::new(memory, registry.register_memory().unwrap());
+    let control = registry.finish(Arc::new(crate::lifecycle::Lifecycle::new(
+        EventLoop::new().unwrap().sender(),
+        false,
+    )));
+
+    let sources = Arc::new(Sources::default());
+    let mut ctx = context(&view, Arc::default());
+    ctx.events = sources.clone();
+    mem.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem.activate(ctx).unwrap();
+    sources.0.lock().unwrap().as_mut().unwrap().worker_started();
+
+    let control_thread = control.clone();
+    let request = std::thread::spawn(move || {
+        control_thread.set_memory_target_mib(512, Duration::from_secs(1))
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while mem.controls.batch_len().unwrap() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for SetTarget request"
+        );
+        std::thread::yield_now();
+    }
+    mem.apply_controls();
+    assert_eq!(
+        request.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    mem.reset().unwrap();
+    assert_eq!(
+        control.memory_status_if_active(Duration::ZERO).unwrap(),
+        None
+    );
+}

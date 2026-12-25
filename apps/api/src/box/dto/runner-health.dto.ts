@@ -5,7 +5,16 @@
  */
 
 import { ApiProperty, ApiPropertyOptional, ApiSchema } from '@nestjs/swagger'
-import { IsArray, IsBoolean, IsNumber, IsOptional, IsString, ValidateIf, ValidateNested } from 'class-validator'
+import {
+  IsArray,
+  IsBoolean,
+  IsNumber,
+  IsOptional,
+  IsString,
+  MaxLength,
+  ValidateIf,
+  ValidateNested,
+} from 'class-validator'
 import { Type } from 'class-transformer'
 
 @ApiSchema({ name: 'RunnerHealthMetrics' })
@@ -179,6 +188,25 @@ export class RunnerHealthcheckDto {
   @IsArray()
   @IsString({ each: true })
   capabilities?: string[]
+
+  @ApiPropertyOptional({
+    description: 'Host CPU model reported by the runner for full-checkpoint compatibility visibility',
+    example: 'Intel(R) Xeon(R) Platinum 8481C',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  cpuModel?: string
+
+  @ApiPropertyOptional({
+    description:
+      'Normalized CPU feature fingerprint reported by the runner. Full checkpoints record this value and only restore onto runners reporting the same fingerprint.',
+    example: 'x86_64:intel:6-143-8:avx512f',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  cpuFingerprint?: string
 
   @ApiPropertyOptional({
     description: 'Runner metrics',

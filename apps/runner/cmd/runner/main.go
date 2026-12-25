@@ -126,14 +126,7 @@ func run() int {
 		Boxlite:          boxliteClient,
 		Interval:         10 * time.Second,
 	})
-	readCtx, stopReads := context.WithCancel(ctx)
-	syncDone := boxSyncService.StartSyncProcess(readCtx)
-	var readers sync.WaitGroup
-	readers.Go(func() { <-syncDone })
-	defer func() {
-		stopReads()
-		readers.Wait()
-	}()
+	boxSyncService.StartSyncProcess(ctx)
 
 	var observeCPU func(time.Time, float64)
 	var observeMemory func(context.Context, time.Time, float64)
@@ -160,7 +153,9 @@ func run() int {
 			return result, nil
 		}, report)
 		observeCPU = monitor.Observe
-		readers.Go(func() { monitor.Run(readCtx) })
+		monitorDone := make(chan struct{})
+		go func() { defer close(monitorDone); monitor.Run(ctx) }()
+		defer func() { cancel(); <-monitorDone }()
 
 		memoryReport, err := memorymonitor.NewReporter(cfg.BoxliteApiUrl, cfg.ApiToken, &http.Client{
 			Timeout:       10 * time.Second,
@@ -184,7 +179,9 @@ func run() int {
 			return result, nil
 		}, memoryReport)
 		observeMemory = memoryMonitor.Observe
-		readers.Go(func() { memoryMonitor.Run(readCtx) })
+		memoryDone := make(chan struct{})
+		go func() { defer close(memoryDone); memoryMonitor.Run(ctx) }()
+		defer func() { cancel(); <-memoryDone }()
 	}
 
 	metricsCollector := metrics.NewCollector(metrics.CollectorConfig{
@@ -197,7 +194,7 @@ func run() int {
 		ObserveCPU:                         observeCPU,
 		ObserveMemory:                      observeMemory,
 	})
-	readers.Go(metricsCollector.Start(readCtx))
+	metricsCollector.Start(ctx)
 
 	// Grow the data disk filesystem whenever the block device gets larger
 	// (hyperdisk LLD §5.1). No-op on hosts without the data disk device.
@@ -261,11 +258,12 @@ func run() int {
 		})
 
 		executorService, err = executor.NewExecutor(intake, &executor.ExecutorConfig{
-			Logger:            logger,
-			Backend:           boxBackend,
-			Collector:         metricsCollector,
-			ArchiveStore:      archiveStore(cfg, logger),
-			CheckpointWorkDir: filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
+			Logger:                       logger,
+			Backend:                      boxBackend,
+			Collector:                    metricsCollector,
+			ArchiveStore:                 archiveStore(cfg, logger),
+			CheckpointWorkDir:            filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
+			DirectCreateJobCacheCapacity: cfg.DirectCreateJobCacheCapacity,
 		})
 		if err != nil {
 			logger.Error("Failed to create executor service", "error", err)
@@ -326,10 +324,10 @@ func run() int {
 		if cfg.ApiVersion != 2 {
 			return
 		}
-		readers.Go(func() {
+		go func() {
 			logger.Info("Starting healthcheck service")
-			healthcheckService.Start(readCtx)
-		})
+			healthcheckService.Start(ctx)
+		}()
 
 		go func() {
 			defer close(pollerDone)
@@ -357,10 +355,15 @@ func run() int {
 		defer cancelDrain()
 		logger.Info("Signal received, shutting down")
 
-		// Submit the stop before joining readers. Deferred cleanup waits
-		// for them and the native shutdown before releasing the runtime.
-		stopReads()
-		shutdownVMs(boxliteClient.Shutdown, logger)
+		// Gracefully stop all running boxes BEFORE freeing the runtime / killing
+		// the API server. Without this step, the systemd SIGTERM that restarts
+		// this runner would kill libkrun mid-write, leaving boxes that can't
+		// re-boot (the original CL84LvGx7RBE incident).
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := boxliteClient.Shutdown(shutdownCtx, 25*time.Second); err != nil {
+			logger.Warn("BoxLite graceful shutdown failed; boxes may be in inconsistent state", "error", err)
+		}
+		shutdownCancel()
 
 		apiServer.Stop()
 		select {
@@ -370,14 +373,6 @@ func run() int {
 		}
 		logger.Info("Shutdown complete")
 		return 143
-	}
-}
-
-func shutdownVMs(shutdown func(context.Context, time.Duration) error, logger *slog.Logger) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := shutdown(ctx, 25*time.Second); err != nil {
-		logger.Warn("BoxLite graceful shutdown failed; boxes may be in inconsistent state", "error", err)
 	}
 }
 

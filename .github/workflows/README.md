@@ -25,7 +25,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
-| GitHub-hosted Ubuntu | CodeRabbit admission, API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
+| GitHub-hosted Ubuntu | CodeRabbit admission, API tests, CI Listener tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 In `mbuild-release`, release planning, E2E waiver reviews and failure reporting use `boxlite`. The two draft transfer jobs each use `boxlite-2vcpu-4gbmem-30gbdisk`.
 Runtime, wheel and Node builds and Runtime packaging always load the shared platform matrix on `boxlite`, including scheduled Runtime builds.
@@ -115,7 +115,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | [`coderabbit.yml`](coderabbit.yml) | PR (target), merge_group | — | Reads the CodeRabbit App result for ready PR heads using the workflow on main. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
-| `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
+| `api-client-drift.yml` | PR | — | Regenerates the product API clients with Ubuntu's Java 21 package and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
 | `build-runtime.yml` | weekly, `workflow_call` | yes | Builds per-platform runtime and CLI archives. |
 | `package-runtime.yml` | `workflow_call` | yes | Renders the tagged installer, runs its tagged smoke test, verifies the generated checksums, and stages the runtime distribution. |
@@ -129,6 +129,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `deploy-release.yml` | dispatch | — | Deploys already-published artifacts for one `X.Y.Z`. Compiles nothing. Retained legacy AWS path |
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
 | [`auth0-branding.yml`](auth0-branding.yml) | main branding changes, dispatch, published main release | — | [Compares production Auth0 with main](../../apps/infra/docs/identity-and-mail.md#independent-branding-updates). Only changes need a dev browser preview and production approval. |
+| [`dashboard-production.yml`](dashboard-production.yml) | Production API deployment, daily, dispatch | yes | [Checks Console sign-in and reports live mobile and desktop measurements](#production-dashboard-checks). |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
 | `start-product-release.yml` | merged PR to main | — | Tags the verified merge commit, creates the GitHub draft, notifies #release and dispatches publication. |
@@ -204,7 +205,10 @@ run `make coverage:infra` in a separate, path-filtered job whose failures block
 TypeScript source coverage with c8, and uploads `target/coverage/infra/lcov.info` using OIDC
 under the `infra` flag. These changes cannot select the empty-upload path.
 The `nix` job builds the CLI in the flake dev shell, with the runner's
-environment and Rust homes dropped, and boots `alpine:latest`. It runs when the
+environment and Rust homes dropped, and boots `alpine:latest`. It restores the
+shared `vmm-kernel-*` cache read-only (building it on the host on a miss) and
+forwards `SKIP_VMM_KERNEL_BUILD=1` into the dev shell so the CLI reuses
+`target/vmm/boot/x86_64/vmlinux` without recompiling Linux. It runs when the
 flake or an input of `make cli` changes (Make recipes, build scripts,
 `src/deps/`, `build.rs`, Cargo manifests, the toolchain), or on manual
 dispatch; not weekly, because `flake.lock` pins its inputs. It is not yet in
@@ -334,20 +338,28 @@ dashboard-only change reaches Codecov with no report — which the patch status
 rejects as a missing report rather than as low coverage. Specs choose their own
 environment with a `// @vitest-environment jsdom` pragma.
 
+Those unit tests skip PostCSS. The job's later build steps still load it, so a
+broken Tailwind or PostCSS config fails there instead.
+
 `API Tests` exercises the public organization secret list against the Go Secret
 Server and a fresh PostgreSQL database. The job checks Jest's results for both
 the five-field metadata test and the 101-record pagination test. To run the same
 checks locally, set `SECRET_TEST_DATABASE_URL` to a fresh database and run
 `make test:apps:secret-server:secret-list-api`.
 
-`API Tests` also runs the shared CI Listener and standalone host suites, using
-the job's disposable PostgreSQL service through the same `DB_HOST`, `DB_PORT`,
-`DB_USERNAME`, `DB_PASSWORD` and `DB_DATABASE` settings as other API tests.
-Changes to either CI project select this job on ready PRs. Their
-LCOV reports are uploaded with the API report under the `api` flag; local checks
-use `make coverage:ci-listener` and `make coverage:github-ci-runner`. Leaving the
-database URL unset skips the PostgreSQL contracts locally, so that run cannot
-certify hosted persistence or rollback behavior.
+`API Tests` runs `make typecheck:apps:api` before the API suite. Jest compiles each
+API file alone without checking types, so this step is what fails CI on a type error
+in a spec. See [API test compilation](../../apps/api/README.md#test-compilation).
+
+`CI Listener Tests` runs the shared CI Listener and standalone host suites beside
+`API Tests`. It has its own disposable PostgreSQL service, configured through the
+same `DB_*` settings. The API path filter selects both jobs, so changes to either CI
+project run them on ready PRs.
+
+The job uploads its LCOV reports under the same `api` flag. Local checks use
+`make coverage:ci-listener` and `make coverage:github-ci-runner`. Leaving `DB_HOST`
+unset skips the PostgreSQL contracts locally, so that run cannot certify hosted
+persistence or rollback behavior.
 
 On a ready PR or a selected merge group with no coverage suites, the
 `Codecov (no coverage changes)` job runs a validated `empty-upload`. Codecov
@@ -417,6 +429,29 @@ Service worker responses can record zero transferred bytes. This limit covers th
 
 Use the [local reproduction steps](../../apps/dashboard/README.md#dashboard-quality-checks) to inspect failures.
 Review the reports and screenshots before adjusting a budget.
+
+### Production dashboard checks
+
+The [live workflow](dashboard-production.yml) runs at 03:37 UTC daily and accepts manual dispatches on `main` in this repository.
+The [deployment workflow](mdeploy-all.yml) also calls it after a successful tagged production apply that includes the API, which packages the Console.
+
+```text
+Tagged production API apply in plan ─┐
+Daily schedule or manual dispatch ───┴─> mobile and desktop jobs
+                                       ├─> Boxes deep link → authorization request
+                                       └─> Console shell → three Lighthouse runs
+```
+
+Previews, runner-only deployments and other stages skip the call. Both jobs run without production credentials.
+
+Lighthouse opens an unmatched path to measure the deployed Console shell without following the sign-in redirect.
+The mock browser checks measure the populated Boxes page.
+
+The jobs run alongside result notification and can extend the deployment workflow by up to 15 minutes of execution.
+Live failures and budget misses produce warnings. The mock checks remain mandatory.
+
+Each device gets a separate `dashboard-production-<device>` artifact for seven days.
+Inspect completed reports and `summary.json` using the [local reproduction guide](../../apps/dashboard/README.md#production-dashboard-checks).
 
 ### Shared test builds
 
@@ -584,6 +619,16 @@ Two ordering rules, stated in each action's own header: `sccache` runs after `se
 `build-guest` and `run-in-manylinux` run after both. They are separate actions rather than one
 because sccache is job-scoped — `run-in-manylinux` mounts the sccache binary and reads the
 variables `sccache` exported, long after `build-guest` is done with them.
+
+On Linux x86_64 runners, `build-guest` restores the pinned VMM boot kernel
+(`target/vmm/boot/x86_64/vmlinux`) read-only via `actions/cache/restore` using the shared
+`vmm-kernel-*` Actions cache key maintained by `test.yml`, builds it on the host inside
+the guest build step on a cache miss, stages it at `.cache/vmm/boot/x86_64/vmlinux`, and
+removes `target/vmm/boot`.
+Both `run-in-manylinux` and Python wheel builds (`sdks/python/pyproject.toml`) restore that
+staged file into `target/vmm/boot/x86_64/vmlinux` and export `SKIP_VMM_KERNEL_BUILD=1`.
+In `test.yml`, `build-test-runtime` restores or builds the same kernel cache key for
+`linux-x64-gnu` before assembling `runtime:debug` with `SKIP_VMM_KERNEL_BUILD=1`.
 
 A `uses: ./...` action is resolved from the **checked-out tree**, not from the ref that defines the
 workflow. Jobs that check out a caller-selected commit — `build-c` and `build-runner-binary`, when

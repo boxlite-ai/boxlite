@@ -62,6 +62,7 @@ struct VmmSpawnInputs {
     runtime: SharedRuntimeImpl,
     reuse_rootfs: bool,
     checkpoint_restore: bool,
+    checkpoint_restore_guest_rootfs: Option<bool>,
     never_started: bool,
 }
 
@@ -110,6 +111,7 @@ impl VmmSpawnInputs {
             runtime: ctx.runtime.clone(),
             reuse_rootfs: ctx.reuse_rootfs,
             checkpoint_restore,
+            checkpoint_restore_guest_rootfs: ctx.checkpoint_restore_guest_rootfs,
             never_started: ctx.never_started,
         })
     }
@@ -169,18 +171,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let eligible = inputs
             .engine_kind
             .validate_memory_checkpoint("restore", instance_spec.nested_virtualization);
-        let private = inputs.options.volumes.is_empty() && inputs.options.mounts.is_empty();
         if inputs.checkpoint_restore {
             eligible
                 .as_ref()
                 .map_err(|e| BoxliteError::Unsupported(e.to_string()))?;
-            if !private {
-                return Err(BoxliteError::Unsupported(
-                    "checkpoint requires private disk paths".into(),
-                ));
-            }
         }
-        let mut disks = if eligible.is_ok() && private {
+        // Static `volumes` and `mounts` attach through virtio-fs (`fs_shares`),
+        // while `LaunchDisks::pin` validates the `[vda, vdb]` block disks.
+        let mut disks = if eligible.is_ok() {
             let pin = LaunchDisks::pin(
                 &instance_spec,
                 &inputs.layout,
@@ -281,6 +279,7 @@ async fn build_config(
         runtime,
         reuse_rootfs,
         checkpoint_restore,
+        checkpoint_restore_guest_rootfs,
         never_started,
     } = inputs;
 
@@ -412,28 +411,55 @@ async fn build_config(
         let guest_rootfs_path = checkpoint_dir.join(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
         validate_checkpoint_regular_file("state", &files.state_path)?;
         validate_checkpoint_regular_file("memory", &files.memory_path)?;
-        validate_checkpoint_regular_file("guest rootfs", &guest_rootfs_path)?;
-        let guest_rootfs = GuestRootfs::new(
-            guest_rootfs_path.clone(),
-            Strategy::Disk {
-                disk_path: guest_rootfs_path,
-                device_path: None,
-            },
-            None,
-            None,
-            Vec::new(),
-        )?;
-        (
-            configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?,
-            Some(files),
-        )
+        // Legacy DB rows created before `pending_memory_restore_guest_rootfs`
+        // existed default to expecting `guest-rootfs.ext4`.
+        let expect_guest_rootfs = checkpoint_restore_guest_rootfs.unwrap_or(true);
+        if expect_guest_rootfs {
+            validate_checkpoint_regular_file("guest rootfs", &guest_rootfs_path)?;
+            let guest_rootfs = GuestRootfs::new(
+                guest_rootfs_path.clone(),
+                Strategy::Disk {
+                    disk_path: guest_rootfs_path,
+                    device_path: None,
+                },
+                None,
+                None,
+                Vec::new(),
+            )?;
+            (
+                Some(configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?),
+                Some(files),
+            )
+        } else {
+            match guest_rootfs_path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Some(files)),
+                Ok(_) => {
+                    return Err(BoxliteError::InvalidState(
+                        "unexpected checkpoint guest rootfs for diskless native restore".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(BoxliteError::Storage(format!(
+                        "failed to inspect checkpoint guest rootfs {}: {error}",
+                        guest_rootfs_path.display()
+                    )));
+                }
+            }
+        }
     } else {
-        let guest_rootfs = runtime
-            .guest_rootfs
-            .get()
-            .ok_or_else(|| BoxliteError::Internal("guest_rootfs not initialized".into()))?
-            .clone();
-        (configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?, None)
+        // Native boots from its built-in (or custom kernel) initramfs without a guest rootfs disk.
+        let guest_rootfs = match engine_kind {
+            VmmKind::Native => None,
+            _ => {
+                let guest_rootfs = runtime
+                    .guest_rootfs
+                    .get()
+                    .ok_or_else(|| BoxliteError::Internal("guest_rootfs not initialized".into()))?
+                    .clone();
+                Some(configure_guest_rootfs(guest_rootfs, &mut volume_mgr)?)
+            }
+        };
+        (guest_rootfs, None)
     };
 
     // Build VMM config from volume manager
@@ -441,7 +467,7 @@ async fn build_config(
 
     // Guest entrypoint
     let guest_entrypoint =
-        build_guest_entrypoint(&transport, &ready_transport, &guest_rootfs, options)?;
+        build_guest_entrypoint(&transport, &ready_transport, guest_rootfs.as_ref(), options)?;
 
     // The box's one network backend: it produces the wire spec now, and is
     // threaded on to LiveState (via the init ctx) for runtime control.
@@ -620,7 +646,7 @@ fn configure_guest_rootfs(
 fn build_guest_entrypoint(
     transport: &BoxTransport,
     ready_transport: &BoxTransport,
-    guest_rootfs: &GuestRootfs,
+    guest_rootfs: Option<&GuestRootfs>,
     options: &crate::runtime::options::BoxOptions,
 ) -> BoxliteResult<Entrypoint> {
     let listen_uri = transport.to_uri();
@@ -642,8 +668,10 @@ fn build_guest_entrypoint(
     }
 
     // FILO order: image → user (later overrides earlier)
-    for (key, value) in &guest_rootfs.env {
-        builder.with_env(key, value);
+    if let Some(guest_rootfs) = guest_rootfs {
+        for (key, value) in &guest_rootfs.env {
+            builder.with_env(key, value);
+        }
     }
     for (key, value) in &options.env {
         builder.with_env(key, value);
@@ -944,6 +972,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_vmm_spawn_omits_guest_rootfs_and_attaches_only_vda() {
+        use crate::litebox::{config::*, init::types::*};
+        use crate::runtime::{
+            id::BoxIDMint, layout::FsLayoutConfig, options::*, rt_impl::RuntimeImpl,
+        };
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("rt"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(runtime.guest_rootfs.get().is_none());
+
+        let id = BoxIDMint::mint();
+        let box_home = dir.path().join(id.as_str());
+        let layout = BoxFilesystemLayout::new(
+            box_home.clone(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+
+        let config = BoxConfig {
+            id,
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: crate::ContainerID::new(),
+            },
+            options: BoxOptions {
+                network: NetworkSpec::Disabled,
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Native,
+            box_home,
+        };
+        let mut ctx = InitPipelineContext::new(config, runtime, false, false, None);
+        ctx.guard.disarm();
+        ctx.layout = Some(layout.clone());
+        ctx.boot_assets = Some(PreparedBootAssets::default());
+        ctx.container_image_config = Some(Default::default());
+        ctx.container_disk = Some(crate::disk::Disk::new(
+            layout.disk_path(),
+            crate::disk::DiskFormat::Qcow2,
+            true,
+        ));
+        let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(ctx));
+
+        let result = START_VM
+            .scope(
+                |spec| {
+                    assert!(
+                        spec.guest_rootfs.is_none(),
+                        "native InstanceSpec must omit guest_rootfs"
+                    );
+                    let block_ids: Vec<&str> = spec
+                        .block_devices
+                        .devices()
+                        .iter()
+                        .map(|d| d.block_id.as_str())
+                        .collect();
+                    assert_eq!(block_ids, vec!["vda"]);
+                    assert_eq!(
+                        spec.guest_entrypoint.executable,
+                        format!("{}/boxlite-guest", guest_paths::BIN_DIR)
+                    );
+                    Ok(())
+                },
+                Box::new(VmmSpawnTask).run(ctx),
+            )
+            .await;
+
+        layout.sockets().remove();
+        result.expect("native VmmSpawnTask must succeed without runtime.guest_rootfs");
+    }
+
+    #[tokio::test]
     async fn volume_preparation_fast_path_respects_declared_and_options() {
         use crate::db::{BoxStore, Database};
         use crate::litebox::BoxManager;
@@ -1089,14 +1195,15 @@ mod tests {
             spec.box_id = box_id.to_string();
             spec.memory_mib = Some(512);
             spec.hotplug_mib = 3584;
+            spec.guest_rootfs = None;
             spec.kernel = Some(PreparedKernel {
                 path: PathBuf::from("/tmp/vmlinux"),
                 format: KernelFormat::Elf,
                 initramfs: None,
-                command_line: Some("console=hvc0 ".to_string()),
+                command_line: Some("console=hvc0 a".to_string()),
             });
             let base_len = announced_cmdline_len(&spec, false);
-            let pad = "a".repeat(MAX_CMDLINE_BYTES - 1 - base_len);
+            let pad = "a".repeat(MAX_CMDLINE_BYTES - 1 - base_len + 1);
             spec.kernel.as_mut().unwrap().command_line = Some(format!("console=hvc0 {pad}"));
             assert_eq!(announced_cmdline_len(&spec, false), MAX_CMDLINE_BYTES - 1);
             assert!(announced_cmdline_len(&spec, true) >= MAX_CMDLINE_BYTES);

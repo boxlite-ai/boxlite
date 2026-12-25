@@ -5,6 +5,7 @@
  */
 import type { AuthContextProps } from 'react-oidc-context'
 import { clearSignupSource } from './signup-attribution'
+import { clearWebsiteHubspotVisitor } from './website-visitor'
 import { RoutePath } from '@/enums/RoutePath'
 import { CI_CALLBACK_PATH, clearCiConnectSession } from './ci-connect'
 import { ORGANIZATION_SESSION_KEY } from './organization-session'
@@ -112,6 +113,7 @@ export function getSignInIntent(): SignInIntent | null {
 
 export function markJustLoggedOut(returnTo?: unknown) {
   clearSignupSource()
+  clearWebsiteHubspotVisitor()
   clearPendingPlanUpgrade()
   sessionStorage.setItem(SIGN_IN_INTENT_KEY, JSON.stringify({ signedOut: true, returnTo: safeReturnTo(returnTo) }))
   sessionStorage.removeItem(ORGANIZATION_SESSION_KEY)

@@ -76,7 +76,12 @@ export class CheckpointRecoverService {
       boxClass: selected.environment.class,
       requiresPrivileged: selected.environment.privileged,
       ...placement(selected.environment),
-      ...(selected.kind === 'full' ? { requiredCapability: 'memory_checkpoint' } : {}),
+      ...(selected.kind === 'full'
+        ? {
+            requiredCapability: 'memory_checkpoint',
+            ...(selected.sourceCpuFingerprint ? { requiredCpuFingerprint: selected.sourceCpuFingerprint } : {}),
+          }
+        : {}),
     })
     if (runner.apiVersion !== '2') {
       throw new ServiceUnavailableException('Checkpoint creation requires a v2 runner')
@@ -177,6 +182,9 @@ export class CheckpointRecoverService {
       runner.draining ||
       runner.unschedulable ||
       (checkpoint.kind === 'full' && !runner.capabilities?.includes('memory_checkpoint')) ||
+      (checkpoint.kind === 'full' &&
+        checkpoint.sourceCpuFingerprint &&
+        runner.cpuFingerprint !== checkpoint.sourceCpuFingerprint) ||
       runner.region !== env.region ||
       runner.class !== env.class ||
       (env.privileged && !runner.supportsPrivileged) ||

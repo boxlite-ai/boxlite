@@ -1,6 +1,7 @@
 //! Archive operations for box export and import.
 
 mod container;
+pub(crate) mod cpu_identity;
 pub(crate) mod disk;
 pub(crate) mod format;
 pub(crate) mod full;

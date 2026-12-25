@@ -405,7 +405,7 @@ test\:integration\:vmm\:mounts: _ensure-kvm _ensure-vmm-kernel vmm\:guest-mount-
 
 # Boot the real kernel through the native engine inside boxlite-shim: the M1 initramfs to its marker,
 # a typed Unsupported failure into the exit file, and an alpine box through the runtime up to
-# PID 1 on the ext4 root, readiness, shebang exec, stop and removal.
+# PID 1 on the initramfs root, readiness, shebang exec, stop and removal.
 VMM_GUEST ?= $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(PROJECT_ROOT)/target)/x86_64-unknown-linux-musl/debug/boxlite-guest
 VMM_GUEST_PROBE ?= $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(PROJECT_ROOT)/target)/x86_64-unknown-linux-musl/debug/examples/guest-boot-probe
 export VMM_GUEST VMM_GUEST_PROBE
@@ -868,6 +868,10 @@ PHONY_TARGETS += test\:apps\:dashboard\:auth0 test\:apps\:dashboard\:quality tes
 test\:apps\:dashboard\:auth0: _ensure-apps-deps
 	@cd apps && node --import tsx --test dashboard/scripts/tests/auth0.test.mjs infra/auth0/tests/hosted-login.spec.ts
 
+PHONY_TARGETS += test\:apps\:dashboard\:live
+test\:apps\:dashboard\:live: _ensure-apps-deps
+	@cd apps && node dashboard/scripts/production.mjs
+
 test\:apps\:dashboard\:quality:
 	@$(MAKE) test:apps:dashboard:auth0
 	@cd apps && node --test dashboard/scripts/tests/lighthouse.test.mjs
@@ -1140,3 +1144,10 @@ test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE
 	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image target/x86_64-unknown-linux-gnu/debug/examples/nested_linux "$(VMM_KERNEL)"
 	@cargo test -p boxlite --features native --test native_nested --no-run
 	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" timeout 180s cargo test -p boxlite --features native --test native_nested -- --ignored --test-threads=1 --nocapture
+
+# Keep the Runner and any orphaned VM descendants in a disposable user unit.
+PHONY_TARGETS += test\:e2e\:runner-logs
+test\:e2e\:runner-logs: _ensure-infra-deps
+	@systemd-run --user --wait --collect --pipe --same-dir --property=RuntimeMaxSec=180 \
+		--setenv=PATH --setenv=RUNNER_LOG_IMAGE --setenv=INSECURE_REGISTRIES \
+		./apps/infra/node_modules/.bin/tsx --test apps/infra/mdeploy/tests/runner-logs.test.ts

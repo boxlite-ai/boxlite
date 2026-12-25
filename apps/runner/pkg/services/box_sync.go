@@ -276,11 +276,9 @@ func (s *BoxSyncService) canReport(local localContainerState, remoteState apicli
 	}
 }
 
-func (s *BoxSyncService) StartSyncProcess(ctx context.Context) <-chan struct{} {
+func (s *BoxSyncService) StartSyncProcess(ctx context.Context) {
 	s.log.InfoContext(ctx, "Starting box sync process")
-	done := make(chan struct{})
 	go func() {
-		defer close(done)
 		err := s.PerformSync(ctx)
 		if err != nil {
 			s.log.ErrorContext(ctx, "Failed to perform initial sync", "error", err)
@@ -302,7 +300,6 @@ func (s *BoxSyncService) StartSyncProcess(ctx context.Context) <-chan struct{} {
 			}
 		}
 	}()
-	return done
 }
 
 func (s *BoxSyncService) convertToApiState(localState enums.BoxState) apiclient.BoxState {

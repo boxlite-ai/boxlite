@@ -110,13 +110,23 @@ pub(crate) fn add<H: Vm + Send + Sync + 'static>(
 
 impl<H: Vm + ?Sized> VirtioMem<H> {
     pub(crate) fn new(memory: HotplugMemory<H>, controls: MemoryRequests) -> Self {
-        Self {
+        let device = Self {
             memory,
             controls,
             requested: 0,
             features: 0,
             active: None,
-        }
+        };
+        device.sync_inactive_empty();
+        device
+    }
+
+    fn sync_inactive_empty(&self) {
+        self.controls.set_inactive_empty(
+            self.requested == 0
+                && self.memory.plugged_bytes() == 0
+                && self.memory.retained_empty_mapped_bytes() == 0,
+        );
     }
 
     #[cfg_attr(
@@ -136,6 +146,7 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
         }
         self.memory.restore_slots(restored)?;
         self.requested = requested;
+        self.sync_inactive_empty();
         Ok(())
     }
 
@@ -187,6 +198,7 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
     fn set_target(&mut self, added_mib: u32) -> io::Result<()> {
         let bytes = u64::from(added_mib) * MIB;
         if !bytes.is_multiple_of(SLOT_SIZE) || bytes > self.memory.size() {
+            self.sync_inactive_empty();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid hotplug memory size: {added_mib} MiB"),
@@ -200,6 +212,7 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
             .as_ref()
             .expect("host controls run on the active device");
         self.requested = bytes;
+        self.sync_inactive_empty();
         active.context.interrupt.raise_config();
         Ok(())
     }
@@ -236,6 +249,7 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
             if let Err(error) = self.memory.unplug_all() {
                 tracing::warn!(%error, "virtio-mem unplug-all left a slot mapped");
             }
+            self.sync_inactive_empty();
             return (ACK, 0);
         }
         let Some(blocks) = self.memory.blocks(addr, count) else {
@@ -251,6 +265,7 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
                 } else if self.memory.plug(blocks).is_err() {
                     (BUSY, 0)
                 } else {
+                    self.sync_inactive_empty();
                     (ACK, 0)
                 }
             }
@@ -258,6 +273,7 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
                 if let Err(error) = self.memory.unplug(blocks.clone()) {
                     tracing::warn!(%error, "virtio-mem unplug left a slot mapped");
                 }
+                self.sync_inactive_empty();
                 // The blocks are unplugged even when a slot stays mapped.
                 match self.memory.state(blocks) {
                     BlockState::Unplugged => (ACK, 0),
@@ -456,6 +472,7 @@ impl<H: Vm + Send + Sync + ?Sized> VirtioDevice for VirtioMem<H> {
             ));
         }
         self.attach_active(ctx.into_activation())?;
+        self.sync_inactive_empty();
         Ok(())
     }
 
@@ -465,6 +482,7 @@ impl<H: Vm + Send + Sync + ?Sized> VirtioDevice for VirtioMem<H> {
         if let Some(active) = self.active.take() {
             active.context.events.deregister(active.control);
         }
+        self.sync_inactive_empty();
         Ok(())
     }
 

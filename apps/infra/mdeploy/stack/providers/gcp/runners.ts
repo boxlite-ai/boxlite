@@ -48,6 +48,7 @@ import {
   registrationDir,
   registrationPayload,
 } from '../../runner-registration.ts'
+import { runnerLogPolicy } from '../../runner-log-service.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
 import { managedAgentsEnabled } from '../../runner-binary.ts'
 import { renderStagedCodexPolicy } from '../../runner-codex.ts'
@@ -276,6 +277,7 @@ export const gcpRunnerProvider =
     dependsOn: any[]
   }): RunnerProvider =>
   (request: RunnerRequest): Runners => {
+    const logs = runnerLogPolicy(Boolean(request.internalLogs))
     const labels = request.fleet.map(({ slot }) => runnerLabelValue(slot.controlPlaneRunnerName))
     if (new Set(labels).size !== labels.length) {
       throw new Error(
@@ -607,7 +609,15 @@ udevadm trigger --name-match=kvm || true`,
            */
           'enable-osconfig': 'TRUE',
           'startup-script': startupScript(vm, startup, () => userData().apply((encoded: string) =>
-            Buffer.from(encoded, 'base64').toString('utf8'),
+            Buffer.from(encoded, 'base64').toString('utf8') + (request.internalLogs ? `
+# Install after Runner starts. OS Config owns subsequent upgrades and retries.
+if [[ ! -e /etc/boxlite/runner-logs-bootstrapped ]]; then
+  touch /etc/boxlite/runner-logs-bootstrapped
+  bash <<'LOG_INSTALL' || { status=$?; if [[ $status != 100 ]]; then echo "Log reader installation failed" >&2; fi; }
+${logs.enforce}
+LOG_INSTALL
+fi
+` : ''),
           )),
         },
         labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
@@ -858,6 +868,17 @@ udevadm trigger --name-match=kvm || true`,
                 },
               ],
             },
+            ...(request.internalLogs === undefined ? [] : [{
+              id: 'runner-logs',
+              mode: 'ENFORCEMENT',
+              resourceGroups: [{ resources: [{
+                id: 'configure-log-reader',
+                exec: {
+                  validate: { interpreter: 'NONE', script: logs.validate },
+                  enforce: { interpreter: 'NONE', script: logs.enforce },
+                },
+              }] }],
+            }]),
             ...(agentPolicies ?? []).map(policy => ({
               id: `runner-${policy.name}`,
               mode: 'ENFORCEMENT',

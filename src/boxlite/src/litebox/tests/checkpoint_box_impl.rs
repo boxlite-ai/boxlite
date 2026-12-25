@@ -279,7 +279,7 @@ async fn checkpoint_uses_frozen_chain_and_cleans_capture_dir() {
     assert!(!checkpoint_capture_dir(&bx.layout.tmp_dir()).exists());
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        fs::read(&captured.guest_rootfs_path).unwrap(),
+        fs::read(captured.guest_rootfs_path.as_ref().unwrap()).unwrap(),
         b"guest disk"
     );
     assert_eq!(fs::read(&captured.state_path).unwrap(), b"state-bytes");
@@ -752,7 +752,7 @@ async fn do_export_full_finalize_and_import_round_trip() {
         disk_path,
         state_path,
         memory_path,
-        guest_rootfs_path,
+        guest_rootfs_path: Some(guest_rootfs_path),
         state_size_bytes: state_bytes.len() as u64,
         memory_size_bytes: memory_bytes.len() as u64,
         container_id: container_id.clone(),
@@ -789,7 +789,10 @@ async fn do_export_full_finalize_and_import_round_trip() {
             assert_eq!(ckpt.state_size_bytes, state_bytes.len() as u64);
             assert_eq!(ckpt.memory_checksum, expected_memory);
             assert_eq!(ckpt.memory_size_bytes, memory_bytes.len() as u64);
-            assert_eq!(ckpt.guest_rootfs_checksum, expected_rootfs);
+            assert_eq!(
+                ckpt.guest_rootfs_checksum.as_deref(),
+                Some(expected_rootfs.as_str())
+            );
             assert_eq!(ckpt.engine, "native");
             assert_eq!(ckpt.platform, "linux-x86_64-kvm");
             assert_eq!(ckpt.container_id, container_id);

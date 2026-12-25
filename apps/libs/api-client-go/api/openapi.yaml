@@ -5442,6 +5442,8 @@ components:
         supportsPrivileged: true
         capabilities:
         - filestore
+        cpuModel: Intel(R) Xeon(R) Platinum 8481C
+        cpuFingerprint: x86_64:intel:6-143-8:avx512f
         metrics: ""
         serviceHealth:
         - serviceName: runner
@@ -5471,6 +5473,17 @@ components:
           items:
             type: string
           type: array
+        cpuModel:
+          description: Host CPU model reported by the runner for full-checkpoint compatibility
+            visibility
+          example: Intel(R) Xeon(R) Platinum 8481C
+          type: string
+        cpuFingerprint:
+          description: Normalized CPU feature fingerprint reported by the runner.
+            Full checkpoints record this value and only restore onto runners reporting
+            the same fingerprint.
+          example: x86_64:intel:6-143-8:avx512f
+          type: string
         metrics:
           allOf:
           - $ref: "#/components/schemas/RunnerHealthMetrics"
@@ -7787,6 +7800,7 @@ components:
         oidc: ""
         linkedAccountsEnabled: true
         webhooksEnabled: true
+        agentsConsoleEnabled: true
         announcements:
           feature-update:
             text: New feature available!
@@ -7823,6 +7837,10 @@ components:
           type: boolean
         webhooksEnabled:
           description: Whether webhooks are enabled on this deployment
+          example: true
+          type: boolean
+        agentsConsoleEnabled:
+          description: Whether the Agents console is enabled on this deployment
           example: true
           type: boolean
         announcements:

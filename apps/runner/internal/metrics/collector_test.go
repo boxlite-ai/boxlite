@@ -146,12 +146,12 @@ func TestCollectorKeepsLastAllocationWhenRuntimeCloses(t *testing.T) {
 			ObserveCPU:                         func(_ time.Time, value float64) { observed = append(observed, value) },
 		})
 		c.allocatedCPU, c.allocatedMemoryGiB, c.startedBoxCount = 4, 1.5, 2
-		join := c.Start(ctx)
+		c.Start(ctx)
 		synctest.Wait()
 		time.Sleep(runtimeMetricsSnapshotInterval)
 		synctest.Wait()
 		cancel()
-		join()
+		synctest.Wait()
 		if !strings.Contains(logs.String(), "Error listing boxes") || runtimeSampleFailures.Load() != 1 {
 			t.Fatalf("expected allocation and runtime read failures: %s", logs.String())
 		}
