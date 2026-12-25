@@ -358,3 +358,40 @@ describe('JobService.findJobsForRunner', () => {
     })
   })
 })
+
+describe('JobService.handleStaleJobs (box operation jobs)', () => {
+  it('leaves ineligible box-op jobs pending without starving eligible jobs behind them and expires stale pending box-op jobs', async () => {
+    const gatedResize = Object.assign(makePendingJob('job-resize'), {
+      type: JobType.RESIZE_BOX,
+      updatedAt: new Date(Date.now() - 60 * 60_000),
+    })
+    const eligibleCreate = makePendingJob('job-create')
+    const { service } = makeService([gatedResize, eligibleCreate], (id) => id === 'job-create')
+
+    // Runner without box-resize capability skips gatedResize and claims eligibleCreate behind it.
+    const claimed = await claimPendingJobs(service, 'runner-1', 1, [])
+    expect(claimed.map((job) => job.id)).toEqual(['job-create'])
+
+    // Stale-job sweep expires the unclaimed PENDING RESIZE_BOX job and dispatches failure completion.
+    const handleJobCompletion = jest.fn().mockResolvedValue(undefined)
+    const manager = {
+      findOne: jest.fn().mockResolvedValue(gatedResize),
+      save: jest.fn(async (_entity: unknown, row: Job) => row),
+    }
+    const jobRepository = {
+      find: jest.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([gatedResize]),
+      manager: {
+        transaction: jest.fn(async (cb: (m: typeof manager) => Promise<Job>) => cb(manager)),
+      },
+    }
+    const sweepService = new JobService(jobRepository as any, {} as any, {} as any, { handleJobCompletion } as any)
+
+    await sweepService.handleStaleJobs()
+
+    expect(gatedResize.status).toBe(JobStatus.FAILED)
+    expect(gatedResize.completedAt).toBeInstanceOf(Date)
+    expect(handleJobCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'job-resize', status: JobStatus.FAILED }),
+    )
+  })
+})

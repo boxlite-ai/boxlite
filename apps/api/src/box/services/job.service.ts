@@ -36,7 +36,11 @@ import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
-import { requiredBoxOperationCapability } from '../utils/runner-box-operations'
+import {
+  BOX_OPERATION_JOB_TYPES,
+  isBoxOperationJobType,
+  requiredBoxOperationCapability,
+} from '../utils/runner-box-operations'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
@@ -49,7 +53,10 @@ const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 function canExpire(job: Job, threshold: Date): boolean {
   if (job.updatedAt >= threshold) return false
-  return job.status === JobStatus.IN_PROGRESS || (job.status === JobStatus.PENDING && hasExtendedOutbound(job))
+  return (
+    job.status === JobStatus.IN_PROGRESS ||
+    (job.status === JobStatus.PENDING && (hasExtendedOutbound(job) || isBoxOperationJobType(job.type)))
+  )
 }
 
 function extendedStart(job: Job): boolean {
@@ -1269,11 +1276,18 @@ export class JobService implements OnModuleDestroy {
         take: 500,
       })
       const pending = await this.jobRepository.find({
-        where: {
-          status: JobStatus.PENDING,
-          payload: Raw(() => extendedOutboundSql('"payload"')),
-          updatedAt: LessThan(threshold),
-        },
+        where: [
+          {
+            status: JobStatus.PENDING,
+            payload: Raw(() => extendedOutboundSql('"payload"')),
+            updatedAt: LessThan(threshold),
+          },
+          {
+            status: JobStatus.PENDING,
+            type: In([...BOX_OPERATION_JOB_TYPES]),
+            updatedAt: LessThan(threshold),
+          },
+        ],
         order: { updatedAt: 'ASC', id: 'ASC' },
         take: 500,
       })

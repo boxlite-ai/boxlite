@@ -27,7 +27,7 @@ func (c *Client) Resize(ctx context.Context, boxId string, opts boxlite.ResizeOp
 func (c *Client) MountVolume(ctx context.Context, boxId string, vol dto.VolumeDTO) (boxlite.MountInfo, error) {
 	priorRecord, readErr := c.readBoxVolumeMountRecord(boxId)
 	if readErr != nil {
-		priorRecord = nil
+		return boxlite.MountInfo{}, fmt.Errorf("failed to read volume mount record for box %s: %w", boxId, readErr)
 	}
 
 	mounts, err := c.getVolumeMounts(ctx, boxId, []dto.VolumeDTO{vol})
@@ -120,20 +120,19 @@ func (c *Client) UnmountVolume(ctx context.Context, boxId string, mountPath stri
 		return err
 	}
 
-	if err := bx.Mount().Remove(ctx, mountPath); err != nil {
-		return err
+	removeErr := bx.Mount().Remove(ctx, mountPath)
+	if removeErr != nil && !boxlite.IsNotFound(removeErr) {
+		return removeErr
 	}
 
 	remaining, listErr := bx.Mount().List(ctx)
 	if listErr != nil {
-		c.logger.WarnContext(ctx, "failed to list remaining mounts after unmount; skipping record prune", "box", boxId, "error", listErr)
-		return nil
+		return fmt.Errorf("failed to list remaining mounts after unmount for box %s: %w", boxId, listErr)
 	}
 
 	record, readErr := c.readBoxVolumeMountRecord(boxId)
 	if readErr != nil {
-		c.logger.WarnContext(ctx, "failed to read box volume mount record after unmount", "box", boxId, "error", readErr)
-		return nil
+		return fmt.Errorf("failed to read volume mount record after unmount for box %s: %w", boxId, readErr)
 	}
 
 	kept := make([]boxVolumeMountEntry, 0, len(record.Entries))
@@ -147,12 +146,15 @@ func (c *Client) UnmountVolume(ctx context.Context, boxId string, mountPath stri
 	}
 
 	if len(kept) == len(record.Entries) {
+		if removeErr != nil {
+			return removeErr
+		}
 		return nil
 	}
 
 	if len(kept) == 0 {
 		if err := c.removeBoxVolumeMountRecordLocked(ctx, boxId, removedInstances); err != nil {
-			c.logger.WarnContext(ctx, "failed to remove empty volume mount record", "box", boxId, "error", err)
+			return fmt.Errorf("failed to remove empty volume mount record for box %s: %w", boxId, err)
 		}
 	} else {
 		updated := boxVolumeMountRecord{
@@ -163,7 +165,7 @@ func (c *Client) UnmountVolume(ctx context.Context, boxId string, mountPath stri
 		if err := c.mutateBoxVolumeMountRecordLocked(ctx, boxId, removedInstances, func() error {
 			return c.writeBoxVolumeMountRecord(ctx, boxId, updated)
 		}); err != nil {
-			c.logger.WarnContext(ctx, "failed to update box volume mount record after unmount", "box", boxId, "error", err)
+			return fmt.Errorf("failed to update volume mount record after unmount for box %s: %w", boxId, err)
 		}
 	}
 
