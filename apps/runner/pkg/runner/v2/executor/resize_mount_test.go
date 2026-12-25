@@ -75,7 +75,6 @@ func TestExecutorResizeBoxJob(t *testing.T) {
 		resizeResult: boxlite.BoxResources{
 			DiskSizeGB: 20,
 			CPUs:       &cpus,
-			MaxCPUs:    8,
 			MemoryMiB:  &mem,
 		},
 	}

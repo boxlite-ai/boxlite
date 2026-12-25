@@ -29,7 +29,7 @@ func TestBoxResizeRoundTrip(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			_, _ = fmt.Fprintf(w, `{"disk_size_gb":%d,"cpus":%v,"max_cpus":8,"memory_mib":%d}`, wantDisk, wantCpus, wantMem)
+			_, _ = fmt.Fprintf(w, `{"disk_size_gb":%d,"cpus":%v,"memory_mib":%d}`, wantDisk, wantCpus, wantMem)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -70,7 +70,7 @@ func TestBoxResizeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resize failed: %v", err)
 	}
-	if res.DiskSizeGB != wantDisk || res.CPUs == nil || *res.CPUs != wantCpus || res.MemoryMiB == nil || *res.MemoryMiB != wantMem || res.MaxCPUs != 8 {
+	if res.DiskSizeGB != wantDisk || res.CPUs == nil || *res.CPUs != wantCpus || res.MemoryMiB == nil || *res.MemoryMiB != wantMem {
 		t.Fatalf("Resize returned %+v", res)
 	}
 	if seenBody["cpus"] != wantCpus || seenBody["memory_mib"] != float64(wantMem) || seenBody["disk_size_gb"] != float64(wantDisk) {

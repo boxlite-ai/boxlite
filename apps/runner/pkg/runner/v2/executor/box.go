@@ -145,20 +145,8 @@ func (e *Executor) resizeBox(ctx context.Context, job *apiclient.Job) (any, erro
 	if res.CPUs != nil {
 		metadata["cpus"] = *res.CPUs
 	}
-	if res.MaxCPUs > 0 {
-		metadata["max_cpus"] = res.MaxCPUs
-	}
 	if res.MemoryMiB != nil {
 		metadata["memory_mib"] = *res.MemoryMiB
-	}
-	if res.RequestedMemoryMiB != nil {
-		metadata["requested_memory_mib"] = *res.RequestedMemoryMiB
-	}
-	if res.PluggedHotplugMemoryMiB != nil {
-		metadata["plugged_hotplug_memory_mib"] = *res.PluggedHotplugMemoryMiB
-	}
-	if res.PendingMemoryMiB != nil {
-		metadata["pending_memory_mib"] = *res.PendingMemoryMiB
 	}
 	return metadata, nil
 }

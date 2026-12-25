@@ -169,15 +169,7 @@ export class BoxRuntimeOperationsService {
     return {
       disk_size_gb: typeof metadata.disk_size_gb === 'number' ? metadata.disk_size_gb : targetDisk,
       cpus: typeof metadata.cpus === 'number' ? metadata.cpus : targetCpu,
-      ...(typeof metadata.max_cpus === 'number' ? { max_cpus: metadata.max_cpus } : {}),
       memory_mib: typeof metadata.memory_mib === 'number' ? metadata.memory_mib : targetMemoryMib,
-      ...(typeof metadata.requested_memory_mib === 'number'
-        ? { requested_memory_mib: metadata.requested_memory_mib }
-        : {}),
-      ...(typeof metadata.plugged_hotplug_memory_mib === 'number'
-        ? { plugged_hotplug_memory_mib: metadata.plugged_hotplug_memory_mib }
-        : {}),
-      ...(typeof metadata.pending_memory_mib === 'number' ? { pending_memory_mib: metadata.pending_memory_mib } : {}),
     }
   }
 

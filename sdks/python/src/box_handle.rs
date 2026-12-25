@@ -22,15 +22,7 @@ pub(crate) struct PyBoxResources {
     #[pyo3(get)]
     pub(crate) memory_mib: Option<u32>,
     #[pyo3(get)]
-    pub(crate) requested_memory_mib: Option<u32>,
-    #[pyo3(get)]
-    pub(crate) plugged_hotplug_memory_mib: Option<u32>,
-    #[pyo3(get)]
-    pub(crate) pending_memory_mib: Option<u32>,
-    #[pyo3(get)]
     pub(crate) cpus: Option<f64>,
-    #[pyo3(get)]
-    pub(crate) max_cpus: u8,
 }
 
 impl From<BoxResources> for PyBoxResources {
@@ -38,11 +30,7 @@ impl From<BoxResources> for PyBoxResources {
         Self {
             disk_size_gb: res.disk_size_gb,
             memory_mib: res.memory_mib,
-            requested_memory_mib: res.requested_memory_mib,
-            plugged_hotplug_memory_mib: res.plugged_hotplug_memory_mib,
-            pending_memory_mib: res.pending_memory_mib,
             cpus: res.cpus.map(|c| c.cores()),
-            max_cpus: res.max_cpus,
         }
     }
 }

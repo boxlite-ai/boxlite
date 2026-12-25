@@ -4973,26 +4973,10 @@ components:
           type: integer
           minimum: 1
           description: Effective VM memory in MiB
-        requested_memory_mib:
-          type: integer
-          minimum: 1
-          description: Target memory currently requested from the VMM
-        plugged_hotplug_memory_mib:
-          type: integer
-          minimum: 0
-          description: Hotplug memory currently plugged above boot RAM
-        pending_memory_mib:
-          type: integer
-          minimum: 1
-          description: Pending memory resize target if not yet converged
         cpus:
           type: number
           minimum: 0.125
           description: Effective CPU allocation
-        max_cpus:
-          type: integer
-          minimum: 0
-          description: Fixed vCPU capacity ceiling for the live VM
 
     MountRequest:
       type: object

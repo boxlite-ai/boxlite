@@ -89,7 +89,21 @@ unsafe fn schedule(
             MountOp::List => mount.list().await.and_then(json),
             MountOp::Export => mount.runner_export_mounts().await.and_then(json),
             MountOp::Get(target) => mount.get(target).await.and_then(json),
-            MountOp::Resize(options) => handle_box.resize(options).await.and_then(json),
+            MountOp::Resize(options) => handle_box.resize(options).await.and_then(|res| {
+                #[derive(serde::Serialize)]
+                struct CBoxResources {
+                    disk_size_gb: u64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cpus: Option<f64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    memory_mib: Option<u32>,
+                }
+                json(CBoxResources {
+                    disk_size_gb: res.disk_size_gb,
+                    cpus: res.cpus.map(|c| c.cores()),
+                    memory_mib: res.memory_mib,
+                })
+            }),
         };
         push_event(
             &queue,

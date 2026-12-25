@@ -58,36 +58,8 @@ export class BoxResourcesResponseDto {
 
   @ApiPropertyOptional({
     type: 'integer',
-    description: 'Online CPU hotplug ceiling',
-    example: 8,
-  })
-  max_cpus?: number
-
-  @ApiPropertyOptional({
-    type: 'integer',
     description: 'Current allocated memory in MiB',
     example: 2048,
   })
   memory_mib?: number
-
-  @ApiPropertyOptional({
-    type: 'integer',
-    description: 'Requested memory target in MiB',
-    example: 2048,
-  })
-  requested_memory_mib?: number
-
-  @ApiPropertyOptional({
-    type: 'integer',
-    description: 'Virtio-mem plugged hotplug memory in MiB',
-    example: 1024,
-  })
-  plugged_hotplug_memory_mib?: number
-
-  @ApiPropertyOptional({
-    type: 'integer',
-    description: 'Pending memory target in MiB if not yet converged',
-    example: 2048,
-  })
-  pending_memory_mib?: number
 }

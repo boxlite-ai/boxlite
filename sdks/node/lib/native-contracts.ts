@@ -826,11 +826,7 @@ export interface JsResizeOptions {
 export interface JsBoxResources {
   diskSizeGb: number;
   memoryMib?: number;
-  requestedMemoryMib?: number;
-  pluggedHotplugMemoryMib?: number;
-  pendingMemoryMib?: number;
   cpus?: number;
-  maxCpus: number;
 }
 
 export interface JsExportOptions {

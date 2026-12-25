@@ -22,13 +22,9 @@ type ResizeOptions struct {
 
 // BoxResources describes the effective resource allocation of a box.
 type BoxResources struct {
-	DiskSizeGB              uint64   `json:"disk_size_gb"`
-	MemoryMiB               *uint32  `json:"memory_mib,omitempty"`
-	RequestedMemoryMiB      *uint32  `json:"requested_memory_mib,omitempty"`
-	PluggedHotplugMemoryMiB *uint32  `json:"plugged_hotplug_memory_mib,omitempty"`
-	PendingMemoryMiB        *uint32  `json:"pending_memory_mib,omitempty"`
-	CPUs                    *float64 `json:"cpus,omitempty"`
-	MaxCPUs                 uint8    `json:"max_cpus,omitempty"`
+	DiskSizeGB uint64   `json:"disk_size_gb"`
+	MemoryMiB  *uint32  `json:"memory_mib,omitempty"`
+	CPUs       *float64 `json:"cpus,omitempty"`
 }
 
 // Resize applies absolute target CPU, memory, and/or root disk resources to a

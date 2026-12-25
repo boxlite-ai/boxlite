@@ -140,7 +140,6 @@ describe('BoxRuntimeOperationsService', () => {
     const { service, org, completedJob, createdJobs, lookupCache } = createFixture(makeBox())
     completedJob.resultMetadata = JSON.stringify({
       cpus: 4,
-      max_cpus: 8,
       memory_mib: 4096,
       disk_size_gb: 20,
     })
@@ -153,7 +152,7 @@ describe('BoxRuntimeOperationsService', () => {
       },
     ])
     expect(lookupCache.invalidateAndWait).toHaveBeenCalledWith(expect.objectContaining({ pending: true }))
-    expect(res).toEqual({ disk_size_gb: 20, cpus: 4, max_cpus: 8, memory_mib: 4096 })
+    expect(res).toEqual({ disk_size_gb: 20, cpus: 4, memory_mib: 4096 })
   })
 
   it('returns 501 when runner lacks box-resize capability', async () => {

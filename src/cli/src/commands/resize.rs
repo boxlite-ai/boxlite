@@ -43,21 +43,36 @@ pub async fn execute(args: ResizeArgs, global: &GlobalFlags) -> anyhow::Result<(
 
     let res = litebox.resize(options).await?;
 
+    #[derive(serde::Serialize)]
+    struct ResizeOutput {
+        disk_size_gb: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpus: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_mib: Option<u32>,
+    }
+
+    let output = ResizeOutput {
+        disk_size_gb: res.disk_size_gb,
+        cpus: res.cpus.map(|c| c.cores()),
+        memory_mib: res.memory_mib,
+    };
+
     match args.format {
-        OutputFormat::Json => println!("{}", formatter::format_json(&res)?),
-        OutputFormat::Yaml => println!("{}", formatter::format_yaml(&res)?),
+        OutputFormat::Json => println!("{}", formatter::format_json(&output)?),
+        OutputFormat::Yaml => println!("{}", formatter::format_yaml(&output)?),
         OutputFormat::Table => {
-            let cpus = res
+            let cpus = output
                 .cpus
-                .map(|c| format!("{}", c.cores()))
+                .map(|c| format!("{c}"))
                 .unwrap_or_else(|| "-".into());
-            let mem = res
+            let mem = output
                 .memory_mib
                 .map(|m| format!("{m} MiB"))
                 .unwrap_or_else(|| "-".into());
             println!(
                 "CPUS: {cpus}  MEMORY: {mem}  DISK: {} GiB",
-                res.disk_size_gb
+                output.disk_size_gb
             );
         }
     }

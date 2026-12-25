@@ -23,15 +23,7 @@ pub struct JsBoxResources {
     pub disk_size_gb: i64,
     #[napi(js_name = "memoryMib")]
     pub memory_mib: Option<u32>,
-    #[napi(js_name = "requestedMemoryMib")]
-    pub requested_memory_mib: Option<u32>,
-    #[napi(js_name = "pluggedHotplugMemoryMib")]
-    pub plugged_hotplug_memory_mib: Option<u32>,
-    #[napi(js_name = "pendingMemoryMib")]
-    pub pending_memory_mib: Option<u32>,
     pub cpus: Option<f64>,
-    #[napi(js_name = "maxCpus")]
-    pub max_cpus: u32,
 }
 
 impl From<BoxResources> for JsBoxResources {
@@ -39,11 +31,7 @@ impl From<BoxResources> for JsBoxResources {
         Self {
             disk_size_gb: i64::try_from(res.disk_size_gb).unwrap_or(i64::MAX),
             memory_mib: res.memory_mib,
-            requested_memory_mib: res.requested_memory_mib,
-            plugged_hotplug_memory_mib: res.plugged_hotplug_memory_mib,
-            pending_memory_mib: res.pending_memory_mib,
             cpus: res.cpus.map(|c| c.cores()),
-            max_cpus: u32::from(res.max_cpus),
         }
     }
 }
