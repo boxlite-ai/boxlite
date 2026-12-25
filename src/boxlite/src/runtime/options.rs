@@ -1663,6 +1663,14 @@ fn has_extended_allow(rules: &[String]) -> bool {
     rules.iter().any(|rule| rule.contains(':'))
 }
 
+/// External datagram routing for a managed outbound proxy binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundUdpMode {
+    Blocked,
+    Proxy,
+}
+
 impl OutboundNetworkConfig {
     pub(crate) const WIRE_LIMIT: usize = 64 * 1024;
 

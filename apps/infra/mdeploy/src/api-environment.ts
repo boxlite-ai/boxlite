@@ -20,6 +20,7 @@
  * stack on top of this, because those modules own them.
  */
 
+import { splitSecretRef } from '../stack/providers/gcp/secret-env.ts'
 import { API_GROUP, serviceSecretsFrom, splitServiceChannels, type Environment, type GroupDeclaration } from './env.ts'
 import { API_PORT, publicHostsFor, type PublicHosts } from '../stack/api.ts'
 import { SECRET_GROUP } from 'mstage/secret-address'
@@ -387,6 +388,8 @@ export const apiEnvironmentFrom = ({
   // below asks whether a credential arrived, and asking the raw environment
   // would miss one delivered as an address.
   const delivered = serviceSecretsFrom({ group: API_GROUP, declaration, environment })
+  const proxyKey = 'OUTBOUND_PROXY_REGISTRY_KEYS'
+  if (home !== 'gcp') delete delivered[proxyKey]
   if (delivered.TURNSTILE_SITEKEY) {
     for (const key of ['TURNSTILE_SECRET_KEY', 'TURNSTILE_EXPECTED_HOSTNAMES']) {
       if (!delivered[key]) throw new ApiEnvironmentError(`${key} is required when TURNSTILE_SITEKEY is set`)
@@ -397,6 +400,13 @@ export const apiEnvironmentFrom = ({
     }
   }
   const { values, addresses } = splitServiceChannels({ delivered, declaration, home })
+  const ring = addresses[proxyKey]
+  if (
+    home === 'gcp' &&
+    environment[proxyKey] !== undefined &&
+    (!ring || !/^[1-9][0-9]*$/.test(splitSecretRef(ring).version))
+  )
+    throw new ApiEnvironmentError('OUTBOUND_PROXY_REGISTRY_KEYS requires a positive numeric Secret Manager version')
   validateCiChannels(values, addresses)
   const configuredFilestoreInstances = environment.FILESTORE_INSTANCES?.trim()
   const filestoreInstances = configuredFilestoreInstances ?? (home === 'gcp' ? '[]' : undefined)

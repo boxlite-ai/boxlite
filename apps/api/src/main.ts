@@ -5,6 +5,9 @@
  */
 
 import './tracing'
+import { configuration } from './config/configuration'
+import { ProxyCredentialCipher } from './box/outbound-proxy/proxy-credential-cipher'
+import { ProxyRegistryStore } from './box/outbound-proxy/proxy-registry.store'
 import { SECRET_CREDENTIAL_PATH } from './box/controllers/secret-credential.controller'
 import { installCiWebhookBodyParser } from './ci/ci-webhook-body'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -87,7 +90,40 @@ async function warmDatabasePool(app: INestApplication): Promise<void> {
   if (failed > 0) Logger.warn(`PG pool warmup: ${failed}/${minimum} connections failed`, 'Bootstrap')
 }
 
+// Rotation runs with the API identity without starting migrations or a listener.
+async function activateProxyKey(expected: string, next: string) {
+  const { host, port, username, password, database, tls } = configuration.database
+  if (!host || !database || !username || process.argv.length !== 5 || !expected || !next || next === expected)
+    throw new Error('Invalid deployment arguments')
+  const source = await new DataSource({
+    type: 'postgres',
+    host,
+    port,
+    username,
+    password,
+    database,
+    ssl: tls.enabled ? { rejectUnauthorized: tls.rejectUnauthorized } : undefined,
+    installExtensions: false,
+    extra: { max: 1, connectionTimeoutMillis: 10000, statement_timeout: 30000 },
+  }).initialize()
+  try {
+    const registry = new ProxyRegistryStore(source, new ProxyCredentialCipher(process.env.OUTBOUND_PROXY_REGISTRY_KEYS))
+    await registry.activateKey(next, expected)
+  } finally {
+    await source.destroy()
+  }
+}
+
 async function bootstrap() {
+  if (process.argv[2] === '--activate-proxy-key') {
+    try {
+      await activateProxyKey(process.argv[3], process.argv[4])
+    } catch {
+      Logger.error('Could not confirm proxy key rotation')
+      process.exit(1)
+    }
+    process.exit(0)
+  }
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bufferLogs: true,
     rawBody: true,

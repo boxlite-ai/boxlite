@@ -124,6 +124,13 @@ describe('DomainService.parseSubdomain', () => {
 })
 
 describe('DomainService.claim', () => {
+  it('reserves the proxies collection but preserves an existing owner’s claim', async () => {
+    await expect(makeService().service.claim(ORG, 'PROXIES')).rejects.toThrow('reserved')
+    const { service, manager } = makeService({ held: { organizationId: ORG } })
+    await expect(service.claim(ORG, 'proxies')).resolves.toMatchObject({ hostname: 'proxies.app.boxlite.test' })
+    expect(manager.count).not.toHaveBeenCalled()
+  })
+
   it.each([
     { status: 'active', expiresAt: Number.MAX_SAFE_INTEGER },
     { status: 'active', expiresAt: 0, rank: 2000 },

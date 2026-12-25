@@ -33,6 +33,64 @@ pub(crate) struct RestRuntime {
 }
 
 impl RestRuntime {
+    pub(crate) fn outbound_proxy_backend(
+        &self,
+    ) -> Arc<dyn crate::runtime::outbound_proxy::OutboundProxyBackend> {
+        Arc::new(self.client.clone())
+    }
+
+    async fn validate_create(&self, options: &crate::CreateBoxOptions) -> BoxliteResult<()> {
+        options.sanitize_remote()?;
+        BoxOptions::validate_secret_entries(options.secrets.entries.iter().filter_map(|entry| {
+            match entry {
+                SecretBinding::Inline(secret) => Some(secret),
+                SecretBinding::Named(_) => None,
+            }
+        }))?;
+
+        // Validate only the caller's requested policy. An unset auto_stop means
+        // "no auto-stop", so it must not borrow the server's default here —
+        // otherwise a plain remove-on-stop box (`--rm` → auto_delete=1) is
+        // wrongly rejected by the ordering check before the request is even sent.
+        crate::runtime::types::BoxLifecyclePolicy {
+            auto_stop: options.auto_stop.unwrap_or(0),
+            auto_delete: options.auto_delete.unwrap_or(0),
+            auto_resume: options.auto_resume.unwrap_or(true),
+        }
+        .validate()?;
+
+        // A server that does not advertise the capability policy would accept
+        // the request and drop the field, silently granting default privileges.
+        // `Some` alone is the trigger, even an explicitly empty policy: the
+        // caller configured something, and a server that can't represent the
+        // concept at all can't be trusted to preserve that from a no-op value.
+        if options.advanced.capabilities().is_some() {
+            self.client.require_linux_capabilities_enabled().await?;
+        }
+        if options.advanced.privileged {
+            self.client.require_privileged_enabled().await?;
+        }
+        let uses_mounts_field_for_new_mountspec = !options.mounts.is_empty();
+        let has_read_only_mounts = options.volumes.iter().any(|volume| volume.read_only)
+            || options.mounts.iter().any(|mount| mount.read_only);
+        if uses_mounts_field_for_new_mountspec || has_read_only_mounts {
+            self.client
+                .require_mount_capabilities(
+                    uses_mounts_field_for_new_mountspec,
+                    has_read_only_mounts,
+                )
+                .await?;
+        }
+
+        // The hosted store accepts at most 64 total entries in a mixed request.
+        if options.secrets.entries.len() > 64 && options.has_named_secrets() {
+            return Err(BoxliteError::InvalidArgument(
+                "secrets must contain at most 64 entries".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(config: &BoxliteRestOptions) -> BoxliteResult<Self> {
         let client = ApiClient::new(config)?;
         Ok(Self { client })
@@ -565,59 +623,36 @@ impl RuntimeBackend for RestRuntime {
                 .create_from_checkpoint(checkpoint, name.as_deref())
                 .await;
         }
-        options.sanitize_remote()?;
-        BoxOptions::validate_secret_entries(options.secrets.entries.iter().filter_map(|entry| {
-            match entry {
-                SecretBinding::Inline(secret) => Some(secret),
-                SecretBinding::Named(_) => None,
-            }
-        }))?;
-
-        // Validate only the caller's requested policy. An unset auto_stop means
-        // "no auto-stop", so it must not borrow the server's default here —
-        // otherwise a plain remove-on-stop box (`--rm` → auto_delete=1) is
-        // wrongly rejected by the ordering check before the request is even sent.
-        crate::runtime::types::BoxLifecyclePolicy {
-            auto_stop: options.auto_stop.unwrap_or(0),
-            auto_delete: options.auto_delete.unwrap_or(0),
-            auto_resume: options.auto_resume.unwrap_or(true),
-        }
-        .validate()?;
-
-        // A server that does not advertise the capability policy would accept
-        // the request and drop the field, silently granting default privileges.
-        // `Some` alone is the trigger, even an explicitly empty policy: the
-        // caller configured something, and a server that can't represent the
-        // concept at all can't be trusted to preserve that from a no-op value.
-        if options.advanced.capabilities().is_some() {
-            self.client.require_linux_capabilities_enabled().await?;
-        }
-        if options.advanced.privileged {
-            self.client.require_privileged_enabled().await?;
-        }
-        let uses_mounts_field_for_new_mountspec = !options.mounts.is_empty();
-        let has_read_only_mounts = options.volumes.iter().any(|volume| volume.read_only)
-            || options.mounts.iter().any(|mount| mount.read_only);
-        if uses_mounts_field_for_new_mountspec || has_read_only_mounts {
-            self.client
-                .require_mount_capabilities(
-                    uses_mounts_field_for_new_mountspec,
-                    has_read_only_mounts,
-                )
-                .await?;
-        }
-
-        // The hosted store accepts at most 64 total entries in a mixed request.
-        if options.secrets.entries.len() > 64 && options.has_named_secrets() {
-            return Err(BoxliteError::InvalidArgument(
-                "secrets must contain at most 64 entries".into(),
-            ));
-        }
+        self.validate_create(&options).await?;
         let req = CreateBoxRequest::from_options(&options, name);
         let resp = self.client.create_box(&req).await?;
         let info = resp.to_box_info()?;
         let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
         Ok(litebox_from_rest(rest_box))
+    }
+
+    async fn create_with_managed_outbound_proxy(
+        &self,
+        options: crate::CreateBoxOptions,
+        name: Option<String>,
+        proxy: Option<&str>,
+        udp: Option<crate::OutboundUdpMode>,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
+        self.validate_create(&options).await?;
+        self.client.require_managed_proxy().await?;
+        let mut request = CreateBoxRequest::from_options(&options, name);
+        if let Some(name) = proxy {
+            let network = request
+                .network
+                .take()
+                .ok_or_else(|| BoxliteError::InvalidArgument("missing outbound network".into()))?;
+            request.network = Some(network.with_proxy(name, udp));
+        }
+        let info = self.client.create_managed_box(&request, proxy, udp).await?;
+        Ok(litebox_from_rest(Arc::new(RestBox::new(
+            self.client.clone(),
+            info,
+        ))))
     }
 
     async fn get_or_create(

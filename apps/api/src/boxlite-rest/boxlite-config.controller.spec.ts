@@ -1,3 +1,4 @@
+import { ProxyCredentialCipher } from '../box/outbound-proxy/proxy-credential-cipher'
 import { TypedConfigService } from '../config/typed-config.service'
 import { BoxliteConfigController } from './boxlite-config.controller'
 
@@ -91,5 +92,16 @@ describe('exec capability discovery', () => {
   it('advertises sync_exec_enabled: true', () => {
     const controller = new BoxliteConfigController(createConfig({}))
     expect(controller.getConfig().capabilities.sync_exec_enabled).toBe(true)
+  })
+})
+
+describe('proxy capability discovery', () => {
+  it('advertises registry support only with a loaded key ring', () => {
+    const configured = new ProxyCredentialCipher(JSON.stringify({ test: Buffer.alloc(32, 1).toString('base64') }))
+    const available = (keys?: ProxyCredentialCipher) =>
+      new BoxliteConfigController(undefined, undefined, keys).getConfig().capabilities.outbound_proxy_registry_enabled
+    expect(available()).toBe(false)
+    expect(available(new ProxyCredentialCipher(undefined))).toBe(false)
+    expect(available(configured)).toBe(true)
   })
 })

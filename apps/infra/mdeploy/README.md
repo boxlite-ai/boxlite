@@ -11,6 +11,28 @@ mdeploy derives API runtime IAM from explicit capabilities. Read
 diagnosing Filestore lookup permissions, or deciding whether deployment grants a role
 automatically.
 
+## Optional outbound proxy registry on GCP
+
+Set one optional API secret, `OUTBOUND_PROXY_REGISTRY_KEYS`, to a fixed Secret Manager version.
+For example, the stage value can be `{"address":"projects/example/secrets/outbound-proxy/versions/7"}`.
+The secret contains a JSON object mapping each key ID to 32 random bytes encoded as standard Base64.
+
+Start with one key in an unused environment. Deploy the API and Runner through the existing mdeploy-all workflow.
+Wait for older writers to exit before the first proxy operation. The rolling deployment does not enforce this wait.
+
+For rotation, distribute a new ID with fresh material to every reader while keeping existing keys.
+After verifying all readers, run the following command inside the API image with the API identity and the updated ring.
+Replace `current-id` and `new-id` with key IDs. Keep key material out of the command line.
+
+```sh
+node dist/apps/api/main.js --activate-proxy-key current-id new-id
+```
+
+This rotation command checks the current writer and the new candidate under a lock.
+If the acknowledgement is lost, repeating the same command succeeds when the requested writer is already active.
+Retain the previous keys while any pinned revision needs them.
+Before a rollback, check matching API and Runner support, active references and decryption keys, including disks awaiting recovery.
+
 ## Execution path
 
 ```text
