@@ -626,6 +626,8 @@ export class SimpleBox {
       create: async (agent, options) =>
         (await this._ensureBox()).agents.create(agent, options),
       get: async (id) => (await this._ensureBox()).agents.get(id),
+      list: async (agent, options) =>
+        (await this._ensureBox()).agents.list(agent, options),
     };
   }
 

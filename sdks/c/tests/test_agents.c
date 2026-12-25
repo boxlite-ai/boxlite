@@ -279,6 +279,14 @@ int main(void) {
                 "agent.get_turn");
   CHECK_INVALID(boxlite_agent_requests(NULL, json_cb, NULL, &error),
                 "agent.requests");
+  CAgentPageOptions page_options = {.page_size = 10, .page_token = NULL};
+  CHECK_INVALID(boxlite_agents_list(NULL, "opencode", &page_options, json_cb,
+                                    NULL, &error),
+                "agents.list");
+  CHECK_INVALID(boxlite_agent_get_state(NULL, json_cb, NULL, &error),
+                "agent.get_state");
+  CHECK_INVALID(boxlite_agent_items(NULL, &page_options, json_cb, NULL, &error),
+                "agent.items");
   CHECK_INVALID(
       boxlite_agent_respond(NULL, "request",
                             "{\"type\":\"permission\",\"approved\":false}",

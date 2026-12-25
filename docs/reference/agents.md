@@ -15,12 +15,17 @@ operation availability.
 
 ### Hosted API
 
-The hosted API exposes nine Agent operations. Each operation requires
+The hosted API exposes twelve Agent operations. Each operation requires
 `write:boxes` and access to the Box in the caller's organization.
 Cloud JSON requests have a 100 KB limit.
 
 Agent requests wait for automatic resume when enabled. A stopped Box with
 automatic resume disabled returns HTTP 409 before the Runner receives the call.
+
+The three [conversation reads](#conversation-reads) are the exception: they
+answer HTTP 409 unless the Box is running, never start one, and do not count
+as activity.
+
 Creating an agent, sending or steering a turn, and responding to a request
 require billing admission. A billing block returns HTTP 403 with
 `insufficient_balance` before the API forwards the operation. A running Box
@@ -48,6 +53,7 @@ unknown outcome. Check the agent or turn state before submitting more work.
 | Events | `agent.events`, `turn.events` | Same | Same | `Events` |
 | Interaction | `turn.steer/interrupt`, `agent.requests/respond` | Same | Same | `Steer/Interrupt`, `Requests/Respond` |
 | Read-only state | `agent.state/config/capabilities()`, `turn.state()` | Properties | Properties | `State/Config/Capabilities()` |
+| Conversation reads | `agent.get_state`, `agent.items`, `agents.list` | Same | `getState`, `items`, `list` | `GetState`, `Items`, `List` |
 
 Rust exposes the session ID through `agent.id()`. The hosted create response
 contains the session ID and a `Location` header.
@@ -55,6 +61,73 @@ contains the session ID and a `Location` header.
 Python exposes both async and synchronous handles, including `SimpleBox`,
 `SyncBox` and `SyncSimpleBox`. Node exposes the namespace on native `JsBox`
 and `SimpleBox`. Each SDK retains its error conventions.
+
+### Conversation reads
+
+Three reads let a client show a conversation it did not start, or show it again
+after a reload. Each one asks the agent inside the Box; BoxLite stores nothing
+([design #3856](https://github.com/boxlite-ai/boxlite/issues/3856)).
+
+| Read | Hosted route | Returns |
+|---|---|---|
+| `agents.list(agent)` | `GET …/agents?agent=` | Conversations of one implementation, newest first, without subagents |
+| `agent.items()` | `GET …/agents/{agent_id}/items` | Messages, reasoning, tool calls, plans and compactions, newest first |
+| `agent.get_state()` | `GET …/agents/{agent_id}/state` | Status, active turn, queued turns and pending requests now |
+
+```python
+page = await agent.items()
+while page["next_page_token"]:
+    options = AgentPageOptions(page_token=page["next_page_token"])
+    page = await agent.items(options)
+```
+
+`agents.list` and `agent.items` take a page size of 1 to 100, by default 50.
+A page may hold fewer entries, or none, and still have a next page; only a null
+`next_page_token` ends the list. A token whose position is gone returns
+`InvalidArgument`: read again from the newest page.
+
+An item looks the same for every agent. Its `status` is `pending`, `in_progress`,
+`completed` or `failed`, and its tool `kind` uses the
+[Agent Client Protocol](https://agentclientprotocol.com/protocol/tool-calls) names.
+
+File changes carry patches. This is a running shell call:
+
+```json
+{"id": "msg_2:call_7", "turn_id": "msg_1", "parent_id": null,
+ "type": "tool_call", "status": "in_progress", "text": null,
+ "tool": {"name": "shell", "kind": "execute", "title": "cargo test",
+          "input": {"command": "cargo test"}, "output": null, "changes": []},
+ "plan": null, "error": null, "truncated": false}
+```
+
+To follow a turn, read again on a timer:
+
+1. Read `items` back to the oldest unfinished item you hold, or to the newest
+   item when all are final.
+2. Replace your items from there to the newest with the ones just read. An item
+   keeps its `id`, so nothing appears twice. If that item is not found, replace
+   the whole list.
+3. Read the state. When it stops naming an active turn, read once more back to
+   the newest item that was final before the turn began.
+
+Text appears when the agent saves it, not token by token. An unfinished item
+whose turn has ended reads as `failed`.
+
+Sizes are bounded, because the agent in the Box controls the content. A string
+field holds at most 64 KiB, an item 512 KiB and a page 2 MiB. An item
+read, or a state read from OpenCode, fails with `Network` after 60 s.
+
+`truncated` marks an item that lost content: its last patches go first and read as null, then
+its longest text is shortened.
+
+Codex differs in four ways:
+
+- `agent.items` shows a tool call only once it finishes, because Codex saves it then.
+- `agents.list` shows a conversation only after its first message.
+- `agent.get_state` never lists requests, because these agents never wait for
+  approval. `queued_turn_ids` is empty too: a queued send waits in BoxLite.
+- `active_turn_id` is null for a thread that Codex cannot page. `agent.items`
+  then reads the whole thread, up to 64 MiB.
 
 ### Failure contract
 
@@ -240,6 +313,9 @@ read receives it. Plain `next()` has no per-read cancellation.
 | `agent.send` | Admits the text with `queue` delivery under a BoxLite-chosen `msg_…` ID. A lost response is retried once with that ID; a second failure is a `Network` error naming the ID to read with `get_turn` |
 | `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input |
 | `turn.wait` | Polls every 500 ms. A timeout, an `unknown` turn, or a completed, cancelled or failed turn without a recorded result returns `InvalidState`; it never interrupts |
+| `agent.get_state` | Reads the session's state now. `queued_turn_ids` are the inputs still in the inbox. `active_turn_id` is the oldest input still running since the last idle marker, so a steered input leaves the turn it joined active. `requests` are the questions and permissions that block any input still running, each under its own `turn_id`. Status is `busy` with an active or queued turn, else `ready`; `cursor` is `None`. It reads at most the newest 1,000 messages and changes nothing. A run with no idle marker and no input in that window reads `ready`. A read that must look up more than 1,000 subagent sessions, parents included, fails with `ResourceExhausted`, as it does for `agent.get_turn`. `agent.state` stays unsupported |
+| `agent.items` | Reads the session's messages newest first; see [conversation reads](#conversation-reads). An item's `turn_id` is the nearest earlier input, or `None` when that lies more than 1,000 messages back. IDs are the message ID for inputs and start with it for the parts of a step, because providers reuse tool call IDs. `edit` and `patch` calls report `changes`; a `write` call has only its `input` |
+| `agents.list` | Lists root sessions, starting the service when none runs |
 | `agent.events` | Live events of the session and of subagent sessions created while the stream is open; `cursor` is `None` and `after` is rejected. Events of the session itself that name an input in OpenCode's `inboxID` carry it as `turn_id`; subagent events have none. Opening the stream fails with `Network` after 30 s without a response. The stream ends with one error, after any events that arrived before it: `Network` when the native stream ends or fails, `Internal` for an event that is not UTF-8 JSON or a subagent session ID that OpenCode would not mint, `ResourceExhausted` for an event over 1 MiB or a 1,001st subagent session |
 | `agent.close` | Deletes the OpenCode session, its child sessions, and their history |
 | `turn.steer` | Submits an input to the session. The receipt confirms admission only |
@@ -342,7 +418,7 @@ TypeScript types are exported from the package; Go types use the `Agent` prefix.
 
 These records define SDK data types. The
 [REST design](../contributing/investigations/2026-10-28-agent-rest-api-design.md)
-describes the initial nine HTTP operations, including snapshot reads, resumable events,
+describes the first nine HTTP operations, including snapshot reads, resumable events,
 steering and typed replies. It also defines cached getter behavior and retry
 headers. The Rust REST client forwards create, snapshot, turn, and control calls
 to an existing server. Response config accepts additional fields and validates
@@ -358,7 +434,7 @@ connection without cancelling the turn. Agent writes return redirects as errors
 and make one attempt. A turn result is valid for `wait()` only when its status
 matches a `completed`, `failed`, or `cancelled` turn snapshot. An `unknown`
 turn returns `InvalidState` even when the server includes a result.
-The Runner serves all nine Agent routes. See the
+The Runner serves all twelve Agent routes. See the
 [Runner request examples](../../apps/runner/README.md#agent-turns-and-event-streams).
 Standalone `boxlite serve` omits Agent route registration.
 
@@ -500,17 +576,19 @@ returns `InvalidArgument`.
 
 | Purpose | C entry points |
 |---|---|
-| Agents | `boxlite_agents_create`, `boxlite_agents_get`, `boxlite_agent_close` |
+| Agents | `boxlite_agents_create`, `boxlite_agents_get`, `boxlite_agents_list`, `boxlite_agent_close` |
 | Work | `boxlite_agent_send`, `boxlite_agent_get_turn`, `boxlite_agent_turn_wait` |
 | Events | `boxlite_agent_events`, `boxlite_agent_turn_events` |
 | Interaction | `boxlite_agent_turn_steer`, `boxlite_agent_turn_interrupt`, `boxlite_agent_requests`, `boxlite_agent_respond` |
+| Conversation reads | `boxlite_agent_get_state`, `boxlite_agent_items` |
 | Getters | `boxlite_agent_state/config/capabilities`, `boxlite_agent_turn_state` |
 
 C option structs group the related arguments. `CAgentCreateOptions` contains
 `cwd`, `config_json` and `idempotency_key`; `CAgentSendOptions` contains
 `mode`, `data_json` and `idempotency_key`. Control options contain
 `idempotency_key`; event options contain `after`; wait options contain
-`timeout_seconds`. Null strings mean omitted. `AgentSendQueue = 0` and
+`timeout_seconds`; page options contain `page_size` and `page_token`, where a
+zero size selects the default. Null strings mean omitted. `AgentSendQueue = 0` and
 `AgentSendReject = 1`.
 
 Null options or a negative C timeout means no deadline.
@@ -531,6 +609,9 @@ so both surfaces use the same field names and validation rules.
 | Steering receipt | `id`, `turn_id`, `status`: `accepted`, `applied`, `unused` or `unknown` |
 | Agent snapshot | `id`, `status`, nullable `cursor`, nullable `active_turn_id`, `queued_turn_ids`, `requests`, `steering` |
 | Turn snapshot | `id`, `agent_id`, `status`, nullable `cursor`, nullable `result`, `requests`, `steering` |
+| Item page | `items`, nullable `next_page_token`. An item has `id`, nullable `turn_id` and `parent_id`, `type`, `status`, nullable `text`, `tool`, `plan` and `error`, and boolean `truncated` |
+| Item tool | `name`, `kind`, nullable `title`, JSON `input`, nullable `output`, `changes`: records of `kind`, `path`, nullable `old_path` and `patch` |
+| Agent page | `agents`: records of `id`, `agent` and nullable `title`; nullable `next_page_token` |
 | Event | nullable `cursor`, `agent_id`, nullable `turn_id`, `kind` string, JSON `data` |
 | Result | `turn_id`, `status`, nullable `outcome` (`answer` or `question`), nullable `text`, JSON `data`, `artifacts` string array, nullable JSON `usage`, nullable `error` string |
 | Capabilities | `operations`, `input_kinds` string arrays; nullable integer `max_queued_turns`, `max_pending_steering`; nullable `idempotency_retention_seconds` number |
@@ -573,11 +654,13 @@ callback is active, or from its callback.
 
 ### CLI commands
 
-The [CLI reference](cli/README.md#boxlite-agent) lists nine flat `agent` commands.
-BOX is positional. Creation uses `--agent IMPLEMENTATION`; other commands use
+The [CLI reference](cli/README.md#boxlite-agent) lists eleven flat `agent` commands.
+BOX is positional. `create` and `ls` use `--agent IMPLEMENTATION`; other commands use
 `--agent ID` to select an instance, with `--turn` and `--request` selecting its work.
+
 `inspect` combines state and agent views, and `events` selects either scope.
 SDKs expose `get`/`get_turn` methods; CLI targeting subsumes handle lookup.
+
 `create` prints the new agent's ID, and every command prints JSON records in the
 [C JSON shapes](#c-api-and-ownership).
 CLI options reuse the five groups above and add `AgentInspectOptions` for view

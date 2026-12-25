@@ -12,6 +12,7 @@
 
 mod codex;
 mod install;
+mod items;
 mod opencode;
 /// Shared JSON conversion for agent API consumers.
 pub mod records;
@@ -20,6 +21,11 @@ mod rest;
 #[cfg(feature = "test-support")]
 mod test_support;
 mod types;
+pub use items::{
+    AgentFileChange, AgentFileChangeKind, AgentItem, AgentItemError, AgentItemKind, AgentItemPage,
+    AgentItemStatus, AgentPage, AgentPageOptions, AgentPlanEntry, AgentPlanStatus, AgentSummary,
+    AgentToolCall, AgentToolKind,
+};
 pub use types::*;
 
 use std::sync::Arc;
@@ -33,6 +39,8 @@ use crate::{BoxliteError, BoxliteResult};
 
 /// How often `turn.wait` re-reads native turn state.
 const TURN_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Bound for one state or item read, however many requests it takes.
+const READ_DEADLINE: Duration = Duration::from_secs(60);
 
 /// One agent implementation's native protocol behind `Agent` and `AgentTurn`.
 ///
@@ -84,6 +92,16 @@ trait AgentBackend: Send + Sync + std::fmt::Debug {
 
     fn state(&self) -> BoxliteResult<AgentState> {
         unsupported(self.adapter(), "agent.state")
+    }
+
+    /// Read the agent's state from the native service now, with bounded reads.
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        unsupported(self.adapter(), "agent.get_state")
+    }
+
+    /// Read one page of the conversation from native history, newest first.
+    async fn items(&self, _options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        unsupported(self.adapter(), "agent.items")
     }
 
     async fn turn_events(
@@ -186,11 +204,7 @@ impl Agents {
                 let server = self.opencode_server().await?;
                 Ok(Agent::new(server.create_session(request).await?))
             }
-            _ => Err(BoxliteError::Unsupported(format!(
-                "agent implementation {agent:?} is not supported; supported: {}, {}",
-                opencode::IMPLEMENTATION,
-                codex::IMPLEMENTATION
-            ))),
+            _ => Err(unknown_implementation(agent)),
         }
     }
 
@@ -218,6 +232,36 @@ impl Agents {
         }
         let server = self.opencode_server().await?;
         Ok(Agent::new(server.get_session(agent_id).await?))
+    }
+
+    /// List the Box's conversations of one implementation, newest first.
+    /// Subagent conversations are left out. Codex lists a conversation only
+    /// after its first message.
+    pub async fn list(&self, agent: &str, options: AgentPageOptions) -> BoxliteResult<AgentPage> {
+        #[cfg(feature = "test-support")]
+        if self.test_backend {
+            return Ok(test_support::agent_page(agent, &options));
+        }
+        #[cfg(feature = "rest")]
+        if let Ok(remote) = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<crate::rest::litebox::RestBox>()
+        {
+            return rest::list(&remote, agent, &options).await;
+        }
+        match agent {
+            codex::IMPLEMENTATION => {
+                self.require_local_runtime()?;
+                codex::list(self, &options).await
+            }
+            opencode::IMPLEMENTATION => {
+                self.require_local_runtime()?;
+                // Refuse bad paging before starting the service.
+                options.size()?;
+                self.opencode_server().await?.list(&options).await
+            }
+            _ => Err(unknown_implementation(agent)),
+        }
     }
 
     /// Copy the agent binary at `host_file` into the Box and mount it, as the
@@ -327,6 +371,20 @@ impl Agent {
         self.backend.state()
     }
 
+    /// Read the agent's state now: its status, the running turn, queued turns
+    /// and the requests that block it. Unlike [`Agent::state`] this asks the
+    /// native service, and it neither changes nor depends on any other call.
+    pub async fn get_state(&self) -> BoxliteResult<AgentState> {
+        self.backend.get_state().await
+    }
+
+    /// Read one page of the conversation, newest item first. Items come from
+    /// the agent's own history on every call; an item keeps its ID across
+    /// reads, so a client replaces what it holds with what it reads again.
+    pub async fn items(&self, options: AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        self.backend.items(&options).await
+    }
+
     /// Read the configuration the agent reported when this handle was obtained.
     pub fn config(&self) -> BoxliteResult<AgentConfig> {
         Ok(self.backend.config().clone())
@@ -414,6 +472,29 @@ impl AgentTurn {
     pub fn state(&self) -> BoxliteResult<AgentTurnState> {
         Ok(self.state.clone())
     }
+}
+
+/// End a state or item read at `READ_DEADLINE`. Each request has its own
+/// timeout, and a stalling service in the Box could spend them all.
+async fn within_deadline<T>(
+    operation: &str,
+    read: impl Future<Output = BoxliteResult<T>>,
+) -> BoxliteResult<T> {
+    tokio::time::timeout(READ_DEADLINE, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(BoxliteError::Network(format!(
+                "{operation} did not finish within {READ_DEADLINE:?}"
+            )))
+        })
+}
+
+fn unknown_implementation(agent: &str) -> BoxliteError {
+    BoxliteError::Unsupported(format!(
+        "agent implementation {agent:?} is not supported; supported: {}, {}",
+        opencode::IMPLEMENTATION,
+        codex::IMPLEMENTATION
+    ))
 }
 
 fn unsupported<T>(adapter: &str, operation: &str) -> BoxliteResult<T> {

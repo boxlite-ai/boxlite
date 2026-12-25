@@ -20,6 +20,18 @@ as `{"text":"Review the change"}`. OpenCode uses queue mode. On success the
 runner returns 201 with the turn snapshot. Follow its `Location` with GET to
 read the turn under the same Box and agent.
 
+Three GET routes read a conversation from the agent's own store:
+
+- `state`, under the agent, returns its status and active turn now.
+- `items`, under the agent, returns messages and tool calls newest first.
+- `GET /v1/boxes/{boxId}/agents?agent={implementation}` lists the Box's conversations.
+
+`items` and the list accept `pageSize` (1 to 100) and `pageToken`. An unknown,
+repeated or empty parameter returns 400 before the Box lookup.
+
+The cloud proxy calls these routes only for a running Box. Called directly, they
+start a stopped one, as the other Agent routes do.
+
 Agent POST routes accept up to 2 MiB of JSON, including whitespace.
 Requests that exceed the limit return HTTP 413 with `resource_exhausted`.
 When authentication or input validation rejects an HTTP/1 request with a

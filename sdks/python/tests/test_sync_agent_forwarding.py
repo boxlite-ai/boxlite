@@ -6,7 +6,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from boxlite.agents import AgentControlOptions, AgentCreateOptions, Agents
+from boxlite.agents import (
+    AgentControlOptions,
+    AgentCreateOptions,
+    AgentPageOptions,
+    Agents,
+)
 from boxlite.sync_api import SyncBoxlite, SyncSimpleBox
 
 
@@ -37,12 +42,15 @@ def test_sync_agent_calls_and_streams_forward_to_async_handles():
         send=AsyncMock(return_value=native_turn),
         get_turn=AsyncMock(return_value=native_turn),
         requests=AsyncMock(return_value=json.dumps([{"id": "request"}])),
+        read_state=AsyncMock(return_value=json.dumps({"status": "busy"})),
+        items=AsyncMock(return_value=json.dumps({"items": [], "next_page_token": "n"})),
         respond=AsyncMock(return_value=native_turn),
         events=AsyncMock(return_value=native_stream),
     )
     native_agents = SimpleNamespace(
         create=AsyncMock(return_value=native_agent),
         get=AsyncMock(return_value=native_agent),
+        list=AsyncMock(return_value=json.dumps({"agents": [{"id": "agent"}]})),
     )
     context = object.__new__(SyncBoxlite)
     context._adopt(object())
@@ -58,6 +66,12 @@ def test_sync_agent_calls_and_streams_forward_to_async_handles():
         assert agent.config == {"model": "m"}
         assert agent.state == {"id": "agent"}
         assert agent.capabilities == {"operations": ["agent.send"]}
+        assert agent.get_state() == {"status": "busy"}
+        paging = AgentPageOptions(page_size=2, page_token="t")
+        assert agent.items(paging) == {"items": [], "next_page_token": "n"}
+        native_agent.items.assert_awaited_once_with(2, "t")
+        assert box.agents.list("codex") == {"agents": [{"id": "agent"}]}
+        native_agents.list.assert_awaited_once_with("codex", None, None)
         assert box.agents.get("agent").state == {"id": "agent"}
         turn = agent.send("hello")
         assert turn.state == {"id": "turn", "status": "completed"}

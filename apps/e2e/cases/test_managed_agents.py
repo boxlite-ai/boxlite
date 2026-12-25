@@ -172,6 +172,14 @@ for path in sessions.rglob("*.jsonl"):
             raise SystemExit(0)
 raise SystemExit("no successful patch for result.txt")
 CHECK""")
+        assert (await agent.get_state())["status"] == "ready"
+        items = (await agent.items(boxlite.AgentPageOptions(page_size=100)))["items"]
+        turn = [item for item in items if item["turn_id"] == state["id"]]
+        assert turn[0]["type"] == "agent_message" and turn[-1]["type"] == "user_message"
+        calls = [item for item in turn if item["type"] == "tool_call"]
+        assert calls and all(item["status"] in ("completed", "failed") for item in calls)
+        listed = await box.agents.list(adapter)
+        assert [entry["id"] for entry in listed["agents"]] == [state["agent_id"]]
         auth = auth_context()
         other = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(
             url=auth.url, credential=boxlite.ApiKeyCredential(auth.token), path_prefix=auth.path_prefix

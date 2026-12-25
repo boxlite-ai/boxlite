@@ -18,8 +18,9 @@ mod opencode;
 use opencode::{BINARY_ENV, ModelLog, provider_config, start_fake_model};
 
 use boxlite::agents::{
-    Agent, AgentControlOptions, AgentCreateOptions, AgentEventsOptions, AgentRequestKind,
-    AgentResponse, AgentSendOptions, AgentSteeringStatus, AgentTurnStatus, AgentWaitOptions,
+    Agent, AgentControlOptions, AgentCreateOptions, AgentEventsOptions, AgentItem, AgentItemKind,
+    AgentItemStatus, AgentPageOptions, AgentRequestKind, AgentResponse, AgentSendOptions,
+    AgentStatus, AgentSteeringStatus, AgentToolKind, AgentTurnStatus, AgentWaitOptions,
 };
 use boxlite::runtime::options::{BoxOptions, RootfsSpec};
 use boxlite::{BoxCommand, BoxliteError, BoxliteOptions, BoxliteRuntime, CopyOptions, LiteBox};
@@ -220,6 +221,128 @@ async fn opencode_agent_creates_sends_streams_and_waits() {
     let reattached = sandbox.agents().get(&enqueued.agent_id).await.unwrap();
     let finished = reattached.get_turn(&turn_id).await.unwrap();
     assert_eq!(finished.state().unwrap().status, AgentTurnStatus::Completed);
+
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+}
+
+/// Every item of the conversation, read in pages of `size`.
+async fn all_items(agent: &Agent, size: u32) -> Vec<AgentItem> {
+    let mut items = Vec::new();
+    let mut page_token = None;
+    loop {
+        let options = AgentPageOptions {
+            page_size: Some(size),
+            page_token,
+        };
+        let page = agent.items(options).await.unwrap();
+        assert!(page.items.len() <= size as usize);
+        items.extend(page.items);
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return items;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a VM, network and BOXLITE_TEST_OPENCODE_BINARY; see the module docs"]
+async fn a_conversation_reads_back_as_state_items_and_list() {
+    let home = common::home::PerTestBoxHome::new();
+    let (runtime, sandbox, _) = opencode_box(&home).await;
+    let agents = sandbox.agents();
+    let agent = agents
+        .create("opencode", fake_model_options())
+        .await
+        .unwrap();
+    let other = agents
+        .create("opencode", fake_model_options())
+        .await
+        .unwrap();
+    assert_eq!(agent.get_state().await.unwrap().status, AgentStatus::Ready);
+    assert!(all_items(&agent, 100).await.is_empty());
+
+    let slow = agent
+        .send("SLOW", AgentSendOptions::default())
+        .await
+        .unwrap();
+    let slow_id = slow.state().unwrap().id;
+    let queued = agent
+        .send("hello", AgentSendOptions::default())
+        .await
+        .unwrap();
+    let queued_id = queued.state().unwrap().id;
+    wait_for_status(&agent, &slow_id, AgentTurnStatus::Running).await;
+    let state = agent.get_state().await.unwrap();
+    assert_eq!(state.status, AgentStatus::Busy);
+    assert_eq!(state.active_turn_id.as_deref(), Some(slow_id.as_str()));
+    assert_eq!(state.queued_turn_ids, std::slice::from_ref(&queued_id));
+    let running = all_items(&agent, 100).await;
+    assert_eq!(running.last().unwrap().id, slow_id);
+    assert!(
+        running
+            .iter()
+            .all(|item| item.status != AgentItemStatus::Failed),
+        "{running:?}"
+    );
+
+    slow.interrupt(AgentControlOptions::default())
+        .await
+        .unwrap();
+    let last = agent
+        .send("READ /etc/hostname", AgentSendOptions::default())
+        .await
+        .unwrap();
+    let last_id = last.state().unwrap().id;
+    last.wait(WAIT).await.unwrap();
+
+    let state = agent.get_state().await.unwrap();
+    assert_eq!(state.status, AgentStatus::Ready);
+    assert_eq!(state.active_turn_id, None);
+    let items = all_items(&agent, 100).await;
+    assert_eq!(items, all_items(&agent, 2).await, "pages match one read");
+    let turn: Vec<_> = items
+        .iter()
+        .filter(|item| item.turn_id.as_deref() == Some(last_id.as_str()))
+        .collect();
+    let [answer, call, input] = turn[..] else {
+        panic!("unexpected items: {turn:?}")
+    };
+    assert_eq!(answer.kind, AgentItemKind::AgentMessage);
+    assert_eq!(answer.text.as_deref(), Some("after tool"));
+    assert_eq!(call.status, AgentItemStatus::Completed);
+    let tool = call.tool.as_ref().unwrap();
+    assert_eq!(
+        (tool.name.as_str(), tool.kind),
+        ("read", AgentToolKind::Read)
+    );
+    assert_eq!(tool.title.as_deref(), Some("/etc/hostname"));
+    assert!(tool.output.is_some());
+    assert_eq!(
+        (input.id.as_str(), input.kind),
+        (last_id.as_str(), AgentItemKind::UserMessage)
+    );
+
+    let mut listed = Vec::new();
+    let mut page_token = None;
+    loop {
+        let options = AgentPageOptions {
+            page_size: Some(1),
+            page_token,
+        };
+        let page = agents.list("opencode", options).await.unwrap();
+        listed.extend(page.agents.into_iter().map(|agent| agent.id));
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            break;
+        }
+    }
+    listed.sort();
+    let mut expected = vec![agent.id().to_owned(), other.id().to_owned()];
+    expected.sort();
+    assert_eq!(listed, expected);
 
     runtime
         .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))

@@ -1,8 +1,8 @@
 //! Native bindings for agents and turns.
 
 use boxlite::agents::{
-    AgentControlOptions, AgentCreateOptions, AgentEventStream, AgentEventsOptions, AgentSendMode,
-    AgentSendOptions, AgentWaitOptions, records,
+    AgentControlOptions, AgentCreateOptions, AgentEventStream, AgentEventsOptions,
+    AgentPageOptions, AgentSendMode, AgentSendOptions, AgentWaitOptions, records,
 };
 use futures::StreamExt;
 use napi::Result;
@@ -189,6 +189,16 @@ impl JsAgents {
         let agent = agents.get(&agent_id).await.map_err(map_err)?;
         Ok(JsAgent { agent })
     }
+
+    #[napi]
+    pub async fn list(&self, agent: String, options: Option<Value>) -> Result<Value> {
+        let options = page_options(options)?;
+        let Some(agents) = &self.agents else {
+            return Err(invalid("agent namespace requires a Box"));
+        };
+        let page = agents.list(&agent, options).await.map_err(map_err)?;
+        checked_record(records::agents(&page))
+    }
 }
 
 impl JsAgents {
@@ -293,6 +303,19 @@ impl JsAgent {
         Ok(JsAgentEventStream::start(async move {
             agent.events(options).await
         }))
+    }
+
+    #[napi]
+    pub async fn get_state(&self) -> Result<Value> {
+        let state = self.agent.get_state().await.map_err(map_err)?;
+        checked_record(records::agent_state(&state))
+    }
+
+    #[napi]
+    pub async fn items(&self, options: Option<Value>) -> Result<Value> {
+        let options = page_options(options)?;
+        let page = self.agent.items(options).await.map_err(map_err)?;
+        checked_record(records::items(&page))
     }
 
     #[napi]
@@ -487,6 +510,25 @@ fn control_options(value: Option<Value>) -> Result<AgentControlOptions> {
     let idempotency_key = optional_string(options.remove("idempotencyKey"), "idempotencyKey")?;
     no_unknown(options)?;
     Ok(AgentControlOptions { idempotency_key })
+}
+
+fn page_options(value: Option<Value>) -> Result<AgentPageOptions> {
+    let mut options = object(value)?;
+    let page_token = optional_string(options.remove("pageToken"), "pageToken")?;
+    let page_size = match options.remove("pageSize") {
+        None | Some(Value::Null) => None,
+        Some(size) => Some(
+            size.as_f64()
+                .filter(|size| size.fract() == 0.0 && (1.0..=100.0).contains(size))
+                .ok_or_else(|| invalid("pageSize must be an integer from 1 to 100"))?
+                as u32,
+        ),
+    };
+    no_unknown(options)?;
+    Ok(AgentPageOptions {
+        page_size,
+        page_token,
+    })
 }
 
 fn event_options(value: Option<Value>) -> Result<AgentEventsOptions> {

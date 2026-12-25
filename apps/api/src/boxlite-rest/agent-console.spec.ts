@@ -112,19 +112,15 @@ describe('Agent index lifecycle', () => {
     expect(finish('/close', 204)).not.toHaveBeenCalled()
   })
 
-  it('keeps both list scopes bound to the authenticated organization', async () => {
+  it('keeps the list bound to the authenticated organization', async () => {
     const query = jest.fn().mockResolvedValue([{ agent_id: 'ses_a' }])
     const controller = new AgentConsoleController(new AgentIndex({ query } as unknown as DataSource))
     const auth = { organizationId: 'org' } as OrganizationAuthContext
     await expect(controller.list(auth)).resolves.toEqual({ items: [{ agent_id: 'ses_a' }] })
-    await controller.list(auth, 'box')
-    expect(query.mock.calls.map(([, params]) => params)).toEqual([
-      ['org', null],
-      ['org', 'box'],
-    ])
+    expect(query.mock.calls.map(([, params]) => params)).toEqual([['org']])
     process.env.AGENTS_CONSOLE_ENABLED = 'false'
     expect(() => controller.list(auth)).toThrow(NotFoundException)
-    expect(query).toHaveBeenCalledTimes(2)
+    expect(query).toHaveBeenCalledTimes(1)
   })
 
   it('rejects invalid titles before sync and handles a concurrent close after sync', async () => {

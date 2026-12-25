@@ -10,6 +10,10 @@
 //! Session::send  ──tunnel► POST /api/session/{id}/prompt   {id, delivery: "queue"}
 //! Session::turn  ──tunnel► GET  inbox, history newest-first,
 //!                          then pending requests while the turn runs
+//! Session::get_state ────► GET  inbox, history back to the last idle marker,
+//!                          then pending requests of the running inputs
+//! Session::items  ──tunnel► GET  history newest-first (see `history.rs`)
+//! Server::list   ──tunnel► GET  /api/session, root sessions only
 //! Session::events ─tunnel► GET  /api/event (SSE: all sessions, live only)
 //! ```
 //!
@@ -19,6 +23,7 @@
 //! so a lost response can be retried and reconciled, and every read goes to
 //! the server.
 
+mod history;
 mod http;
 #[cfg(test)]
 pub(super) mod tests;
@@ -34,13 +39,15 @@ use serde_json::{Map, Value, json};
 use super::AgentBackend;
 use super::{
     AgentCapabilities, AgentConfig, AgentControlOptions, AgentCreateOptions, AgentEvent,
-    AgentEventStream, AgentEventsOptions, AgentOutcome, AgentRequest, AgentRequestKind,
-    AgentResponse, AgentResult, AgentSendMode, AgentSendOptions, AgentSteeringReceipt,
-    AgentSteeringStatus, AgentTurnState, AgentTurnStatus,
+    AgentEventStream, AgentEventsOptions, AgentItemPage, AgentOutcome, AgentPageOptions,
+    AgentRequest, AgentRequestKind, AgentResponse, AgentResult, AgentSendMode, AgentSendOptions,
+    AgentState, AgentStatus, AgentSteeringReceipt, AgentSteeringStatus, AgentTurnState,
+    AgentTurnStatus,
 };
 use crate::litebox::BoxCommand;
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
 use crate::{BoxID, BoxliteError, BoxliteResult};
+use history::HistoryWalk;
 use http::Client;
 
 /// Implementation name accepted by `agents.create`.
@@ -64,12 +71,9 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// History page size, and how many pages `turn` reads before giving up.
 const HISTORY_PAGE: usize = 50;
 const HISTORY_MAX_PAGES: usize = 20;
-/// Deepest subagent nesting searched for a pending request's owner. OpenCode's
-/// `experimental.subagent_depth` has no maximum, so this bound only ends a
-/// chain or cycle the server in the Box makes up; lookups are cached per read.
-const MAX_SUBAGENT_DEPTH: usize = MAX_FOLLOWED_SUBAGENTS;
-/// Subagent sessions one event stream follows. The server in the Box chooses
-/// their IDs, so the followed set stays bounded.
+/// Subagent sessions one event stream follows, and one read of pending
+/// requests looks up. The server in the Box chooses their IDs, so both sets
+/// stay bounded.
 const MAX_FOLLOWED_SUBAGENTS: usize = 1000;
 /// Longest native ID accepted; OpenCode mints 30-byte IDs.
 const MAX_NATIVE_ID_BYTES: usize = 64;
@@ -393,8 +397,9 @@ impl AgentBackend for Session {
                     next_input: observed.next_input,
                     continued: &observed.continued,
                 };
-                let requests = self
-                    .pending_requests(turn_id, &observed.steps, window)
+                let requests = PendingRequests::read(self)
+                    .await?
+                    .claim(self, turn_id, &observed.steps, window)
                     .await?;
                 let status = if requests.is_empty() {
                     AgentTurnStatus::Running
@@ -408,6 +413,14 @@ impl AgentBackend for Session {
             }
             status => Ok(self.turn_state(turn_id, status, observed.result)),
         }
+    }
+
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        super::within_deadline("agent.get_state", self.read_state()).await
+    }
+
+    async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        super::within_deadline("agent.items", self.read_items(options)).await
     }
 
     /// Open this session's live events, including subagent sessions created
@@ -430,29 +443,80 @@ impl AgentBackend for Session {
 }
 
 impl Session {
+    /// Read the session's state now.
+    ///
+    /// Reads go inbox, then history back to the last idle marker: an input
+    /// that can still be running was delivered after it. The active turn is
+    /// the oldest of those inputs still running, so a steered input leaves
+    /// the turn it joined active, and a queued one becomes active in turn.
+    /// Requests come from every running input, because a step after a
+    /// steered input belongs to that input. The request lists are read once
+    /// however many inputs run, so the server in the Box cannot multiply reads.
+    async fn read_state(&self) -> BoxliteResult<AgentState> {
+        let inbox = self
+            .server
+            .client
+            .get(&format!("/api/session/{}/inbox", self.id))
+            .await?;
+        let busy_period = self.history_since_idle().await?.messages;
+        // Delivery moves an input from the inbox into history between the two
+        // reads, so an input already in history is not queued.
+        let is_delivered = |id: &str| busy_period.iter().any(|message| message["id"] == id);
+        let queued_turn_ids: Vec<String> = inbox["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "user")
+            .filter_map(|item| item["id"].as_str())
+            .filter(|id| !is_delivered(id))
+            .map(str::to_owned)
+            .collect();
+        let running = running_inputs(&busy_period);
+        let active_turn_id = running.first().map(|(_, turn_id, _)| (*turn_id).to_owned());
+        let mut requests = Vec::new();
+        if !running.is_empty() {
+            let mut pending = PendingRequests::read(self).await?;
+            for (input, turn_id, observed) in &running {
+                let window = TurnWindow {
+                    started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
+                    next_input: observed.next_input,
+                    continued: &observed.continued,
+                };
+                requests.extend(
+                    pending
+                        .claim(self, turn_id, &observed.steps, window)
+                        .await?,
+                );
+            }
+        }
+        let status = if active_turn_id.is_some() || !queued_turn_ids.is_empty() {
+            AgentStatus::Busy
+        } else {
+            AgentStatus::Ready
+        };
+        Ok(AgentState {
+            id: self.id.clone(),
+            status,
+            cursor: None,
+            active_turn_id,
+            queued_turn_ids,
+            requests,
+            steering: Vec::new(),
+        })
+    }
+
     /// The turn's input message and the history after it, oldest first. Pages
     /// are read newest-first and stop at the input, so recent turns cost one request.
     async fn history_from(&self, turn_id: &str) -> BoxliteResult<(Value, Vec<Value>)> {
         let mut newer = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..HISTORY_MAX_PAGES {
-            let page = self.history_page(cursor.as_deref()).await?;
-            let messages = page["data"].as_array().cloned().unwrap_or_default();
-            for message in &messages {
-                // Only an input is a turn; other message IDs are not.
-                if message["id"] == turn_id && message["type"] == "user" {
-                    newer.reverse();
-                    return Ok((message.clone(), newer));
-                }
-                newer.push(message.clone());
+        let mut walk = HistoryWalk::new(self, None);
+        while let Some(message) = walk.next().await? {
+            // Only an input is a turn; other message IDs are not.
+            if message["id"] == turn_id && message["type"] == "user" {
+                newer.reverse();
+                return Ok((message, newer));
             }
-            // Cursors are base64url; anything else must not reach the query string.
-            match page["cursor"]["next"].as_str() {
-                Some(next) if !messages.is_empty() && is_url_safe(next) => {
-                    cursor = Some(next.to_owned())
-                }
-                _ => break,
-            }
+            newer.push(message);
         }
         Err(self.missing_turn(turn_id))
     }
@@ -548,52 +612,6 @@ impl Session {
         }
     }
 
-    /// Pending permissions and questions that block this turn: those naming
-    /// one of its steps, and those in subagent sessions the turn claims.
-    async fn pending_requests(
-        &self,
-        turn_id: &str,
-        steps: &[String],
-        window: TurnWindow<'_>,
-    ) -> BoxliteResult<Vec<AgentRequest>> {
-        let permissions = self.list_pending(RequestKind::Permission).await?;
-        let forms = self.list_pending(RequestKind::Question).await?;
-        let candidates = permissions["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|request| {
-                (
-                    request,
-                    &request["sessionID"],
-                    &request["source"]["messageID"],
-                    RequestKind::Permission,
-                )
-            })
-            .chain(forms["data"].as_array().into_iter().flatten().map(|form| {
-                (
-                    form,
-                    &form["sessionID"],
-                    &form["metadata"]["tool"]["messageID"],
-                    RequestKind::Question,
-                )
-            }));
-        let mut owners = SubagentOwners::default();
-        let mut requests = Vec::new();
-        for (native, session_id, message_id, kind) in candidates {
-            let Some(session_id) = session_id.as_str() else {
-                continue;
-            };
-            if owners
-                .request_blocks_turn(self, (session_id, message_id), steps, window)
-                .await?
-            {
-                requests.push(kind.request(turn_id, native));
-            }
-        }
-        Ok(requests)
-    }
-
     fn turn_state(
         &self,
         turn_id: &str,
@@ -620,6 +638,61 @@ impl Session {
     }
 }
 
+/// The pending permissions and questions of the session's project, read once
+/// and handed to the turns they block. A request goes to at most one turn.
+struct PendingRequests {
+    unclaimed: Vec<(Value, RequestKind)>,
+    owners: SubagentOwners,
+}
+
+impl PendingRequests {
+    async fn read(session: &Session) -> BoxliteResult<Self> {
+        let permissions = session.list_pending(RequestKind::Permission).await?;
+        let forms = session.list_pending(RequestKind::Question).await?;
+        let of_kind = |list: &Value, kind: RequestKind| {
+            let requests = list["data"].as_array().cloned().unwrap_or_default();
+            requests.into_iter().map(move |request| (request, kind))
+        };
+        Ok(Self {
+            unclaimed: of_kind(&permissions, RequestKind::Permission)
+                .chain(of_kind(&forms, RequestKind::Question))
+                .collect(),
+            owners: SubagentOwners::default(),
+        })
+    }
+
+    /// Take the requests that block this turn: those naming one of its steps,
+    /// and those in subagent sessions the turn claims.
+    async fn claim(
+        &mut self,
+        session: &Session,
+        turn_id: &str,
+        steps: &[String],
+        window: TurnWindow<'_>,
+    ) -> BoxliteResult<Vec<AgentRequest>> {
+        let mut claimed = Vec::new();
+        let mut unclaimed = Vec::with_capacity(self.unclaimed.len());
+        for (native, kind) in std::mem::take(&mut self.unclaimed) {
+            let blocks_turn = match native["sessionID"].as_str() {
+                Some(owner) => {
+                    let source = (owner, kind.source_message(&native));
+                    self.owners
+                        .request_blocks_turn(session, source, steps, window)
+                        .await?
+                }
+                None => false,
+            };
+            if blocks_turn {
+                claimed.push(kind.request(turn_id, &native));
+            } else {
+                unclaimed.push((native, kind));
+            }
+        }
+        self.unclaimed = unclaimed;
+        Ok(claimed)
+    }
+}
+
 /// Which children a turn claims: those its running `subagent` calls continue,
 /// and those created while it owned the session, from its input until the
 /// next input. Stored lineage decides, not when an event arrives, so a child
@@ -631,11 +704,20 @@ struct TurnWindow<'a> {
     continued: &'a [String],
 }
 
+/// The agent's own child session that a subagent session descends from.
+#[derive(Clone)]
+struct AgentChild {
+    id: String,
+    created: Option<f64>,
+}
+
 /// Resolves which child session of the agent a subagent request came from,
-/// and whether a turn claims that child.
+/// and whether a turn claims that child. One read looks up and walks each
+/// session once, and keeps only IDs that passed `is_session_id`.
 #[derive(Default)]
 struct SubagentOwners {
-    sessions: HashMap<String, Value>,
+    /// Session to the agent's child above it; `None` when the agent owns neither.
+    children: HashMap<String, Option<AgentChild>>,
 }
 
 impl SubagentOwners {
@@ -660,41 +742,62 @@ impl SubagentOwners {
         session_id: &str,
         window: TurnWindow<'_>,
     ) -> BoxliteResult<bool> {
-        let mut current = session_id.to_owned();
-        for _ in 0..MAX_SUBAGENT_DEPTH {
-            let info = self.info(agent, &current).await?;
-            let Some(parent) = info["parentID"].as_str() else {
-                return Ok(false);
-            };
-            if parent == agent.id {
-                if window.continued.contains(&current) {
-                    return Ok(true);
-                }
-                let created = info["time"]["created"].as_f64().unwrap_or(f64::MIN);
-                return Ok(created >= window.started
-                    && window.next_input.is_none_or(|next| created < next));
-            }
-            current = parent.to_owned();
+        let Some(child) = self.child_above(agent, session_id).await? else {
+            return Ok(false);
+        };
+        if window.continued.contains(&child.id) {
+            return Ok(true);
         }
-        Ok(false)
+        let created = child.created.unwrap_or(f64::MIN);
+        Ok(created >= window.started && window.next_input.is_none_or(|next| created < next))
     }
 
-    async fn info(&mut self, agent: &Session, session_id: &str) -> BoxliteResult<Value> {
-        // These IDs come from server JSON and end up in a request path.
-        if !is_session_id(session_id) {
-            return Ok(Value::Null);
+    /// Walks parents from `session_id` up to the agent's own child. OpenCode's
+    /// `experimental.subagent_depth` has no maximum, so the lookup budget is
+    /// what ends a chain the server in the Box makes up.
+    async fn child_above(
+        &mut self,
+        agent: &Session,
+        session_id: &str,
+    ) -> BoxliteResult<Option<AgentChild>> {
+        let mut walked = Vec::new();
+        let mut current = session_id.to_owned();
+        let child = loop {
+            // These IDs come from server JSON and end up in a request path.
+            if !is_session_id(&current) {
+                break None;
+            }
+            if let Some(known) = self.children.get(&current) {
+                break known.clone();
+            }
+            if self.children.len() >= MAX_FOLLOWED_SUBAGENTS {
+                return Err(BoxliteError::ResourceExhausted(format!(
+                    "OpenCode pending requests led to more than {MAX_FOLLOWED_SUBAGENTS} subagent sessions"
+                )));
+            }
+            // Entered before the lookup, so a parent cycle ends at this entry.
+            self.children.insert(current.clone(), None);
+            walked.push(current.clone());
+            let native = agent
+                .server
+                .client
+                .get(&format!("/api/session/{current}"))
+                .await?;
+            let Some(parent) = native["data"]["parentID"].as_str() else {
+                break None;
+            };
+            if parent == agent.id {
+                break Some(AgentChild {
+                    id: current,
+                    created: native["data"]["time"]["created"].as_f64(),
+                });
+            }
+            current = parent.to_owned();
+        };
+        for session in walked {
+            self.children.insert(session, child.clone());
         }
-        if let Some(info) = self.sessions.get(session_id) {
-            return Ok(info.clone());
-        }
-        let info = agent
-            .server
-            .client
-            .get(&format!("/api/session/{session_id}"))
-            .await?["data"]
-            .take();
-        self.sessions.insert(session_id.to_owned(), info.clone());
-        Ok(info)
+        Ok(child)
     }
 }
 
@@ -976,6 +1079,22 @@ fn observe(turn_id: &str, later: &[Value]) -> Observed {
     }
 }
 
+/// The inputs of a busy period that are still running, oldest first, each
+/// with its ID and what the history after it shows. An input missing here
+/// ended where a later input took over, or was cut off.
+fn running_inputs(busy_period: &[Value]) -> Vec<(&Value, &str, Observed)> {
+    busy_period
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message["type"] == "user")
+        .filter_map(|(index, input)| {
+            let turn_id = input["id"].as_str()?;
+            let observed = observe(turn_id, &busy_period[index + 1..]);
+            (observed.status == AgentTurnStatus::Running).then_some((input, turn_id, observed))
+        })
+        .collect()
+}
+
 /// The child a running `subagent` call continues: OpenCode keeps a call's
 /// `input` but not its progress, so only a follow-up names its child.
 fn continued_child(part: &Value) -> Option<&str> {
@@ -1079,10 +1198,13 @@ fn capabilities() -> AgentCapabilities {
         operations: [
             "agents.create",
             "agents.get",
+            "agents.list",
             "agent.close",
             "agent.respond",
             "agent.send",
             "agent.get_turn",
+            "agent.get_state",
+            "agent.items",
             "agent.events",
             "agent.config",
             "agent.capabilities",

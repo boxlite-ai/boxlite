@@ -45,6 +45,10 @@ func (a *Agent) StateWithPresence() (*AgentStateWithPresence, error) {
 	return a.stateWithPresence()
 }
 
+func (a *Agent) GetStateWithPresence(ctx context.Context) (*AgentStateWithPresence, error) {
+	return a.getStateWithPresence(ctx)
+}
+
 func (t *AgentTurn) StateWithPresence() (*AgentTurnStateWithPresence, error) {
 	return t.stateWithPresence()
 }

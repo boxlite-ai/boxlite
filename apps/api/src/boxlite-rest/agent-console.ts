@@ -7,7 +7,6 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  Param,
   UseGuards,
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
@@ -61,13 +60,13 @@ export class AgentIndex {
     })
   }
 
-  async list(org: string, box?: string) {
+  async list(org: string) {
     const items = await this.db.query(
       `SELECT a.box_id, a.agent_id, a.title, a.provider, a.turn_id, a.updated_at,
       b.name AS box_name, b.state AS box_state FROM console_agent a JOIN box b
-      ON b.id=a.box_id AND b."organizationId"=a.org_id WHERE a.org_id=$1 AND ($2::text IS NULL OR a.box_id=$2)
+      ON b.id=a.box_id AND b."organizationId"=a.org_id WHERE a.org_id=$1
       AND b.state NOT IN ('destroyed','destroying') ORDER BY a.updated_at DESC, a.box_id, a.agent_id`,
-      [org, box ?? null],
+      [org],
     )
     return { items }
   }
@@ -104,9 +103,9 @@ export class AgentIndex {
 export class AgentConsoleController {
   constructor(private readonly index: AgentIndex) {}
 
-  @Get(['agents', 'boxes/:boxId/agents'])
-  list(@AuthContext() auth: OrganizationAuthContext, @Param('boxId') box?: string) {
+  @Get('agents')
+  list(@AuthContext() auth: OrganizationAuthContext) {
     requireConsole()
-    return this.index.list(auth.organizationId, box)
+    return this.index.list(auth.organizationId)
   }
 }

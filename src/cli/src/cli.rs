@@ -274,6 +274,8 @@ const MOUNT_SCOPES: &[CommandScope] = &[
 
 const AGENT_SCOPES: &[CommandScope] = &[
     box_command_scope("create", &[]),
+    box_command_scope("ls", &[]),
+    box_command_scope("items", &[]),
     box_command_scope("close", &[]),
     box_command_scope("send", &[]),
     box_command_scope("inspect", &[]),

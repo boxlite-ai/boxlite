@@ -1,6 +1,8 @@
 //! Adapter tests against a scripted OpenCode server on in-memory connections.
 //! Response shapes follow what OpenCode 2.2.2 returned to the same requests.
 
+mod history;
+
 use super::http::EventParser;
 use super::*;
 use crate::agents::{Agent, AgentWaitOptions};
@@ -1389,4 +1391,294 @@ fn event_parser_fails_on_an_event_that_is_not_utf8_json() {
 fn parse(parser: &mut EventParser, chunk: &[u8]) -> BoxliteResult<Vec<Value>> {
     let mut events = Vec::new();
     parser.push(chunk, &mut events).map(|()| events)
+}
+
+/// The marker that closes the busy period before the one a test scripts.
+fn earlier_idle() -> Value {
+    json!({ "id": "msg_idle0", "type": "idle", "outcome": "succeeded" })
+}
+
+#[tokio::test]
+async fn state_of_a_session_whose_last_run_ended_is_ready() {
+    let page = history(vec![
+        idle("succeeded"),
+        assistant("msg_2", "pong", Some("stop")),
+        user("msg_1", 10.0),
+    ]);
+    let (session, requests) = scripted_session(vec![empty(), page]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.id, "ses_test");
+    assert_eq!(state.status, AgentStatus::Ready);
+    assert_eq!(state.active_turn_id, None);
+    assert!(state.queued_turn_ids.is_empty() && state.requests.is_empty());
+    assert_eq!(state.cursor, None);
+    // The newest message is the idle marker, so nothing older is read.
+    assert_eq!(
+        request_lines(&requests),
+        [
+            "GET /api/session/ses_test/inbox HTTP/1.1",
+            "GET /api/session/ses_test/message?order=desc&limit=50 HTTP/1.1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn state_names_the_running_input_and_reads_what_blocks_it() {
+    let page = history(vec![
+        assistant("msg_2", "tick", None),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let permission = json!({
+        "id": "per_1", "sessionID": "ses_test", "action": "edit",
+        "resources": ["a.txt"], "source": { "messageID": "msg_2" },
+    });
+    let (session, requests) = scripted_session(vec![
+        empty(),
+        page,
+        ok(json!({ "data": [permission] })),
+        empty(),
+    ]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.status, AgentStatus::Busy);
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_1"));
+    assert_eq!(state.requests.len(), 1);
+    assert_eq!(
+        (
+            state.requests[0].id.as_str(),
+            state.requests[0].turn_id.as_str()
+        ),
+        ("per_1", "msg_1")
+    );
+    assert_eq!(
+        request_lines(&requests)[2..],
+        [
+            "GET /api/permission/request HTTP/1.1",
+            "GET /api/form HTTP/1.1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn queued_inputs_drained_in_one_busy_period_leave_the_newest_one_active() {
+    let page = history(vec![
+        assistant("msg_4", "second", None),
+        user("msg_3", 30.0),
+        assistant("msg_2", "first", Some("stop")),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let (session, _) = scripted_session(vec![empty(), page, empty(), empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_3"));
+}
+
+#[tokio::test]
+async fn a_steered_input_leaves_the_turn_it_joined_active() {
+    let page = history(vec![
+        assistant("msg_4", "adjusted", None),
+        user("msg_3", 30.0),
+        assistant("msg_2", "working", Some("tool-calls")),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let (session, _) = scripted_session(vec![empty(), page, empty(), empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_1"));
+}
+
+#[tokio::test]
+async fn a_request_raised_after_a_steered_input_is_listed() {
+    let page = history(vec![
+        assistant("msg_4", "adjusted", None),
+        user("msg_3", 30.0),
+        assistant("msg_2", "working", Some("tool-calls")),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let permissions = ok(json!({ "data": [{
+        "id": "per_2", "sessionID": "ses_test", "action": "edit",
+        "resources": ["a.txt"], "source": { "messageID": "msg_4" },
+    }] }));
+    let (session, requests) = scripted_session(vec![empty(), page, permissions, empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    // The step after the steer belongs to the steered input, as in get_turn.
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_1"));
+    let listed: Vec<_> = state
+        .requests
+        .iter()
+        .map(|request| (request.id.as_str(), request.turn_id.as_str()))
+        .collect();
+    assert_eq!(listed, [("per_2", "msg_3")]);
+    // Both inputs are still running; the request lists are read once for both.
+    assert_eq!(request_lines(&requests).len(), 4);
+}
+
+#[tokio::test]
+async fn an_oversized_page_cannot_multiply_the_reads() {
+    // A server in the Box controls this response; only the page size asked for counts.
+    let inputs = (0..120)
+        .map(|index| user(&format!("msg_u{index}"), 1000.0 - f64::from(index)))
+        .collect();
+    let page = ok(json!({ "data": Value::Array(inputs) }));
+    let (session, requests) = scripted_session(vec![empty(), page, empty(), empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_u49"));
+    assert_eq!(request_lines(&requests).len(), 4);
+}
+
+#[tokio::test]
+async fn pending_requests_cannot_name_unbounded_subagent_sessions() {
+    // The server in the Box names these sessions; each distinct one costs a lookup.
+    let page = history(vec![
+        assistant("msg_2", "tick", None),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let named = MAX_FOLLOWED_SUBAGENTS + 1;
+    let permissions: Vec<Value> = (0..named)
+        .map(|index| {
+            json!({ "id": format!("per_{index}"), "sessionID": format!("ses_c{index}"),
+                    "action": "read", "resources": [], "source": { "messageID": "msg_x" } })
+        })
+        .collect();
+    let orphan = |index| ok(json!({ "data": { "id": format!("ses_c{index}") } }));
+    let mut responses = vec![empty(), page, ok(json!({ "data": permissions })), empty()];
+    responses.extend((0..MAX_FOLLOWED_SUBAGENTS).map(orphan));
+    let (session, requests) = scripted_session(responses);
+
+    let error = session.get_state().await.err().unwrap();
+
+    assert!(
+        matches!(&error, BoxliteError::ResourceExhausted(message) if message.contains("subagent sessions")),
+        "{error}"
+    );
+    assert_eq!(request_lines(&requests).len(), 4 + MAX_FOLLOWED_SUBAGENTS);
+}
+
+#[tokio::test]
+async fn a_subagent_parent_cycle_is_looked_up_once_and_blocks_no_input() {
+    // The server in the Box writes these parents; `ses_b` also carries one no ID can be.
+    let page = history(vec![
+        assistant("msg_2", "tick", None),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let from = |id: &str, session: &str| {
+        json!({ "id": id, "sessionID": session, "action": "read", "resources": [],
+                "source": { "messageID": "msg_x" } })
+    };
+    let permissions =
+        json!({ "data": [from("per_1", "ses_a"), from("per_2", "ses_b"), from("per_3", "ses_c")] });
+    let (session, requests) = scripted_session(vec![
+        empty(),
+        page,
+        ok(permissions),
+        empty(),
+        ok(json!({ "data": { "id": "ses_a", "parentID": "ses_b" } })),
+        ok(json!({ "data": { "id": "ses_b", "parentID": "ses_a" } })),
+        ok(json!({ "data": { "id": "ses_c", "parentID": "x".repeat(MAX_NATIVE_ID_BYTES + 1) } })),
+    ]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.status, AgentStatus::Busy);
+    assert!(state.requests.is_empty(), "{:?}", state.requests);
+    assert_eq!(request_lines(&requests).len(), 7);
+}
+
+#[tokio::test]
+async fn an_input_delivered_between_the_two_reads_is_not_also_queued() {
+    let inbox = ok(json!({ "data": [{ "id": "msg_1", "type": "user", "delivery": "queue" }] }));
+    let page = history(vec![
+        assistant("msg_2", "tick", None),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let (session, _) = scripted_session(vec![inbox, page, empty(), empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_1"));
+    assert!(state.queued_turn_ids.is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_off_input_is_not_the_active_turn() {
+    let page = history(vec![
+        assistant("msg_4", "again", None),
+        user("msg_3", 30.0),
+        assistant("msg_2", "cut", None),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let (session, _) = scripted_session(vec![empty(), page, empty(), empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_3"));
+}
+
+#[tokio::test]
+async fn inputs_still_in_the_inbox_are_queued_turns() {
+    let inbox = ok(json!({ "data": [
+        { "id": "msg_8", "type": "user", "delivery": "queue" },
+        { "id": "msg_syn", "type": "synthetic" },
+        { "id": "msg_9", "type": "user", "delivery": "queue" },
+    ] }));
+    let page = history(vec![idle("succeeded"), user("msg_1", 10.0)]);
+    let (session, _) = scripted_session(vec![inbox, page]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.status, AgentStatus::Busy);
+    assert_eq!(state.queued_turn_ids, ["msg_8", "msg_9"]);
+    assert_eq!(state.active_turn_id, None);
+}
+
+#[tokio::test]
+async fn state_reads_at_most_1000_messages_without_an_idle_marker() {
+    let pages = (0..HISTORY_MAX_PAGES).map(|page| {
+        ok(
+            json!({ "data": [assistant(&format!("msg_old{page}"), "x", Some("stop"))],
+                   "cursor": { "next": format!("cGFnZQ{page}") } }),
+        )
+    });
+    let (session, requests) = scripted_session(std::iter::once(empty()).chain(pages).collect());
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.status, AgentStatus::Ready);
+    assert_eq!(request_lines(&requests).len(), 1 + HISTORY_MAX_PAGES);
+}
+
+#[tokio::test]
+async fn a_failed_state_read_reports_the_native_error() {
+    let (session, _) = scripted_session(vec![respond(
+        "500 Internal Server Error",
+        json!({ "_tag": "UnknownError", "message": "boom" }),
+    )]);
+
+    let error = session.get_state().await.err().unwrap();
+
+    assert!(error.to_string().contains("boom"), "{error}");
+}
+
+#[test]
+fn get_state_is_advertised_and_the_cached_getter_is_not() {
+    let operations = capabilities().operations;
+    assert!(operations.iter().any(|name| name == "agent.get_state"));
+    assert!(!operations.iter().any(|name| name == "agent.state"));
 }
