@@ -1,7 +1,7 @@
 use super::*;
 use crate::telemetry::{
     Sdk,
-    usage::counts::{Backend, Context},
+    usage::counts::{Backend, Context, Slots},
 };
 
 #[test]
@@ -15,11 +15,21 @@ fn a_frozen_backend_delta_survives_another_client_and_version() {
     cli.runtime_version = "9.9".into();
     cli.ci = "unknown".into();
     state
-        .increment("url", day, &python, &["box.create"])
+        .increment(
+            "url",
+            day,
+            &python,
+            &Slots::resolve(&["box.create"]).unwrap(),
+        )
         .unwrap();
     let frozen = state.pending("url", day).unwrap();
     state
-        .increment("url", day, &cli, &["box.create", "cli.run"])
+        .increment(
+            "url",
+            day,
+            &cli,
+            &Slots::resolve(&["box.create", "box.start"]).unwrap(),
+        )
         .unwrap();
     let retry = state.pending("url", day).unwrap();
     assert_eq!(retry.series.len(), 1);
@@ -30,7 +40,7 @@ fn a_frozen_backend_delta_survives_another_client_and_version() {
     assert_eq!(next.series.len(), 1);
     assert_ne!(retry.series[0].batch_id, next.series[0].batch_id);
     assert_eq!(next.series[0].counts["box.create"], 1);
-    assert_eq!(next.series[0].counts["cli.run"], 1);
+    assert_eq!(next.series[0].counts["box.start"], 1);
 }
 
 #[test]
@@ -41,14 +51,22 @@ fn ack_saved_before_cleanup_and_late_writes_are_recovered() {
     let day = chrono::Utc::now().date_naive();
     let dir = state.day_dir("url", day);
     let page = state
-        .increment("url", day, &ctx, &["box.create", "execution.start"])
+        .increment(
+            "url",
+            day,
+            &ctx,
+            &Slots::resolve(&["box.create", "execution.start"]).unwrap(),
+        )
         .unwrap();
     let sent = state.pending("url", day).unwrap();
     let sent = &sent.series[0];
     let path = dir.join(ctx.backend.filename());
     // Simulate interruption between durable ack and unlink of the frozen batch.
     state::save(&path.with_extension("ack"), &sent.end).unwrap();
-    assert!(page.cached_increment(&["box.create"]).unwrap());
+    assert!(
+        page.cached_increment(&Slots::resolve(&["box.create"]).unwrap())
+            .unwrap()
+    );
     let next = state.pending("url", day).unwrap();
     assert_ne!(next.series[0].batch_id, sent.batch_id);
     assert_eq!(
@@ -65,7 +83,9 @@ fn ack_saved_before_cleanup_and_late_writes_are_recovered() {
     assert!(Batch::prepare(&path, reset).is_err());
     drop(page);
     fs::remove_file(&path).unwrap();
-    state.increment("url", day, &ctx, &["box.create"]).unwrap();
+    state
+        .increment("url", day, &ctx, &Slots::resolve(&["box.create"]).unwrap())
+        .unwrap();
     let recreated = state.pending("url", day).unwrap();
     assert_ne!(recreated.series[0].end.series_id, sent.end.series_id);
     assert_eq!(recreated.series[0].counts["box.create"], 1);
@@ -79,10 +99,18 @@ fn frozen_history_replays_then_drains_the_unconfirmed_tail() {
     let today = chrono::Utc::now().date_naive();
     let old = today - chrono::Duration::days(5);
     let page = state
-        .increment("url", old, &ctx, &["execution.start"])
+        .increment(
+            "url",
+            old,
+            &ctx,
+            &Slots::resolve(&["execution.start"]).unwrap(),
+        )
         .unwrap();
     let failed = state.pending("url", old).unwrap();
-    assert!(page.cached_increment(&["execution.start"]).unwrap());
+    assert!(
+        page.cached_increment(&Slots::resolve(&["execution.start"]).unwrap())
+            .unwrap()
+    );
     let retry = state.pending("url", old).unwrap();
     assert_eq!(retry.series[0].batch_id, failed.series[0].batch_id);
     let tail = state.confirm("url", &retry, today).unwrap();

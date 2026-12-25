@@ -98,7 +98,7 @@ impl TelemetryProducer {
         record: &Record,
         cache: &mut Option<Series>,
     ) -> io::Result<bool> {
-        let keys = record.keys;
+        let slots = counts::Slots::resolve(record.keys)?;
         let now = record.now;
         let endpoint = settings.endpoint.as_str();
         // An opt-out invalidates old cached deadlines even after re-enabling.
@@ -109,7 +109,7 @@ impl TelemetryProducer {
             && series.endpoint == endpoint
             && series.day == now.date_naive()
             && now < series.until
-            && series.page.cached_increment(keys)?
+            && series.page.cached_increment(&slots)?
         {
             return Ok(false);
         }
@@ -117,7 +117,7 @@ impl TelemetryProducer {
         if !still_allowed(&self.root, settings)? {
             return Ok(false);
         }
-        let page = state.increment(endpoint, now.date_naive(), &self.context, keys)?;
+        let page = state.increment(endpoint, now.date_naive(), &self.context, &slots)?;
         if let Some(operation) = record.operation {
             operation.for_each_box(|kind, id| {
                 if let Err(err) = self.append(&state, endpoint, kind, id, now) {
@@ -125,7 +125,7 @@ impl TelemetryProducer {
                 }
             });
         }
-        let active = keys.iter().any(|key| counts::active(key));
+        let active = slots.active();
         let mut schedule = state.schedule(now, settings.interval_hours)?;
         let launch =
             schedule.register(&state, endpoint, &self.context, &self.target, now, active)?;
@@ -163,10 +163,7 @@ impl Usage {
         let Some(producer) = &self.0 else {
             return;
         };
-        if keys.is_empty()
-            || !config::process_allowed()
-            || !keys.iter().all(|key| producer.context.accepts(key))
-        {
+        if keys.is_empty() || !config::process_allowed() {
             return;
         }
         let record = Record {
@@ -206,22 +203,31 @@ mod tests {
     use crate::telemetry::{ENDPOINT, Sdk};
 
     #[test]
-    fn producer_rejects_another_clients_keys_even_with_a_cached_page() {
+    fn producer_rejects_unregistered_keys_before_storage_and_on_a_cache_hit() {
         let tmp = tempfile::tempdir().unwrap();
         let sdk = Usage::test(tmp.path(), Sdk::Python);
         let cli = Usage::test(tmp.path(), Sdk::Cli);
-        sdk.count(&["cli.run"]);
-        cli.count(&["sdk.codebox.run"]);
+        for usage in [&sdk, &cli] {
+            for key in [
+                "cli.run",
+                "sdk.codebox.run",
+                "opt.orchestration.task",
+                "unknown",
+            ] {
+                usage.count(&["box.list", key]);
+            }
+        }
         assert!(!tmp.path().join("test-state").exists());
-        sdk.count(&["sdk.codebox.run"]);
-        cli.count(&["cli.run"]);
-        sdk.count(&["cli.run"]);
-        cli.count(&["sdk.codebox.run"]);
+        for usage in [&sdk, &cli] {
+            usage.count(&["box.list"]);
+            usage.count(&["box.list", "cli.run"]);
+            usage.count(&["sdk.codebox.run", "box.list"]);
+        }
         let state = State::acquire(&tmp.path().join("test-state")).unwrap();
         let pending = state.pending(ENDPOINT, Utc::now().date_naive()).unwrap();
         assert_eq!(pending.series.len(), 1);
-        assert_eq!(pending.series[0].counts["cli.run"], 1);
-        assert_eq!(pending.series[0].counts["sdk.codebox.run"], 1);
+        assert_eq!(pending.series[0].counts.len(), 1);
+        assert_eq!(pending.series[0].counts["box.list"], 2);
     }
 
     #[test]

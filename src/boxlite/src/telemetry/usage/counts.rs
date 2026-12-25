@@ -21,7 +21,7 @@ use crate::telemetry::Sdk;
 
 const PAGE: usize = 4096;
 const HEADER: usize = 24;
-const TAG: &[u8; 8] = b"BLCOUNT2";
+const TAG: &[u8; 8] = b"BLCOUNT3";
 static FEATURES: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
     include_str!("features.tsv")
         .lines()
@@ -43,10 +43,10 @@ impl Backend {
 
     pub(super) fn filename(self) -> &'static str {
         match self {
-            Self::Local => "local.mmap",
-            Self::SelfHosted => "self_hosted.mmap",
-            Self::Cloud => "cloud.mmap",
-            Self::Unknown => "unknown.mmap",
+            Self::Local => "local.v3.mmap",
+            Self::SelfHosted => "self_hosted.v3.mmap",
+            Self::Cloud => "cloud.v3.mmap",
+            Self::Unknown => "unknown.v3.mmap",
         }
     }
 }
@@ -92,12 +92,6 @@ impl Context {
                 ) => version(v),
                 _ => false,
             }
-    }
-
-    // The uploader sees a merged backend row. Only the producer knows the caller.
-    pub(super) fn accepts(&self, key: &str) -> bool {
-        (!key.starts_with("cli.") || self.source == "cli")
-            && (!key.starts_with("sdk.") || self.source == "sdk")
     }
 
     pub fn new(client: Sdk, backend: Backend) -> Option<Self> {
@@ -154,10 +148,28 @@ fn activates_day(class: &str) -> bool {
     matches!(class, "A" | "Q")
 }
 
-pub(super) fn active(key: &str) -> bool {
-    FEATURES
-        .iter()
-        .any(|(name, class)| *name == key && activates_day(class))
+/// Resolve the complete call before touching state, including cache hits.
+/// Multiple occurrences of one option increment its counter once.
+pub(super) struct Slots(Vec<usize>);
+
+impl Slots {
+    pub(super) fn resolve(keys: &[&str]) -> io::Result<Self> {
+        let mut slots = Vec::with_capacity(keys.len().min(FEATURES.len()));
+        for key in keys {
+            let index = FEATURES
+                .iter()
+                .position(|(name, _)| name == key)
+                .ok_or_else(|| io::Error::other("unregistered telemetry feature"))?;
+            if !slots.contains(&index) {
+                slots.push(index);
+            }
+        }
+        Ok(Self(slots))
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.0.iter().any(|&i| activates_day(FEATURES[i].1))
+    }
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {
@@ -177,9 +189,8 @@ impl State {
         endpoint: &str,
         day: NaiveDate,
         context: &Context,
-        keys: &[&str],
+        slots: &Slots,
     ) -> io::Result<Page> {
-        let slots = Page::slots(keys)?;
         let dir = self.day_dir(endpoint, day);
         let path = dir.join(context.backend.filename());
         if !path.try_exists()? {
@@ -226,31 +237,17 @@ pub(super) struct Page(*mut libc::c_void, fs::File);
 unsafe impl Send for Page {}
 
 impl Page {
-    fn slots(keys: &[&str]) -> io::Result<Vec<usize>> {
-        let mut slots = Vec::new();
-        for key in keys {
-            let index = FEATURES
-                .iter()
-                .position(|(name, _)| name == key)
-                .ok_or_else(|| io::Error::other("unregistered telemetry feature"))?;
-            if !slots.contains(&index) {
-                slots.push(index);
-            }
-        }
-        Ok(slots)
-    }
-
-    pub fn cached_increment(&self, keys: &[&str]) -> io::Result<bool> {
+    pub fn cached_increment(&self, slots: &Slots) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
         if self.1.metadata()?.nlink() == 0 {
             return Ok(false);
         }
-        self.add(Self::slots(keys)?);
+        self.add(slots);
         Ok(true)
     }
 
-    fn add(&self, slots: Vec<usize>) {
-        for i in slots {
+    fn add(&self, slots: &Slots) {
+        for &i in &slots.0 {
             let slot = self.slot(i);
             let mut old = slot.load(Ordering::Relaxed);
             loop {
@@ -321,31 +318,62 @@ impl Drop for Page {
 mod tests {
     use super::*;
     #[test]
+    fn only_the_matching_counter_layout_can_supply_a_delta() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State::acquire(&root.path().join("usage")).unwrap();
+        let day = chrono::Utc::now().date_naive();
+        let ctx = Context::new(Sdk::Python, Backend::Local).unwrap();
+        state.identity().unwrap();
+        let dir = state.day_dir("url", day);
+        fs::create_dir_all(&dir).unwrap();
+        let mut other = [0u8; PAGE];
+        other[..8].copy_from_slice(b"BLCOUNT2");
+        other[HEADER..HEADER + 8].copy_from_slice(&99_u64.to_le_bytes());
+        fs::write(dir.join("local.mmap"), other).unwrap();
+        fs::write(dir.join("local.pending"), b"wrong layout").unwrap();
+        state
+            .increment("url", day, &ctx, &Slots::resolve(&["box.create"]).unwrap())
+            .unwrap();
+        let pending = state.pending("url", day).unwrap();
+        assert_eq!(pending.series.len(), 1);
+        assert_eq!(pending.series[0].counts["box.create"], 1);
+        let page = dir.join(ctx.backend.filename());
+        assert_eq!(&fs::read(&page).unwrap()[..8], b"BLCOUNT3");
+        assert!(dir.join("local.v3.pending").exists());
+        state.confirm("url", &pending, day).unwrap();
+        assert!(dir.join("local.v3.ack").exists());
+        assert!(dir.join("local.pending").exists());
+        fs::write(&page, other).unwrap();
+        assert!(state.snapshot(day, &dir, ctx.backend).is_err());
+    }
+
+    #[test]
     fn registry_and_daily_mapping() {
-        assert_eq!(FEATURES.len(), 267);
-        assert_eq!(
-            FEATURES.iter().filter(|(_, class)| *class == "A").count(),
-            127
-        );
-        assert!(active("execution.start"));
-        assert!(active("box.list"));
-        assert!(active("cli.list"));
-        assert!(!active("opt.exec.async"));
+        assert_eq!(FEATURES.len(), 150);
+        for (class, expected) in [("A", 49), ("Q", 36), ("O", 65)] {
+            assert_eq!(
+                FEATURES.iter().filter(|(_, c)| *c == class).count(),
+                expected
+            );
+        }
+        let names: std::collections::HashSet<_> = FEATURES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names.len(), FEATURES.len());
+        assert!(HEADER + FEATURES.len() * 8 <= PAGE);
+        assert!(Slots::resolve(&["execution.start"]).unwrap().active());
+        assert!(Slots::resolve(&["box.list"]).unwrap().active());
+        assert!(!Slots::resolve(&["opt.exec.async"]).unwrap().active());
+        assert!(Slots::resolve(&["cli.list"]).is_err());
+        assert!(Slots::resolve(&["box.create", "unregistered"]).is_err());
         let root = tempfile::tempdir().unwrap();
         let day = chrono::Utc::now().date_naive();
         let ctx = Context::new(Sdk::Go, Backend::Cloud).unwrap();
         let state = State::acquire(&root.path().join("usage")).unwrap();
-        assert!(
-            state
-                .increment("url", day, &ctx, &["unregistered"])
-                .is_err()
-        );
         state
             .increment(
                 "url",
                 day,
                 &ctx,
-                &["execution.start", "execution.start", "opt.exec.async"],
+                &Slots::resolve(&["execution.start", "execution.start", "opt.exec.async"]).unwrap(),
             )
             .unwrap();
         let dir = state.day_dir("url", day);
@@ -355,10 +383,15 @@ mod tests {
             .map(|e| e.path())
             .find(|p| p.extension().unwrap() == "mmap")
             .unwrap();
-        assert_eq!(file, dir.join("cloud.mmap"));
+        assert_eq!(file, dir.join("cloud.v3.mmap"));
         let first = state.snapshot(day, &dir, ctx.backend).unwrap();
         state
-            .increment("url", day, &ctx, &["execution.start"])
+            .increment(
+                "url",
+                day,
+                &ctx,
+                &Slots::resolve(&["execution.start"]).unwrap(),
+            )
             .unwrap();
         let next = state.snapshot(day, &dir, ctx.backend).unwrap();
         assert_eq!(next.series_id, first.series_id);

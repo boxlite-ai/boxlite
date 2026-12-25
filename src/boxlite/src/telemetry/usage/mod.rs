@@ -80,7 +80,7 @@ struct TelemetryProducer {
 }
 
 impl Usage {
-    /// Count-only clients, including CLI commands, need no Box namespace.
+    /// Count-only producers need no Box namespace.
     pub fn new(sdk: Sdk, url: Option<&str>) -> Self {
         Self::scoped(sdk, url, &[])
     }

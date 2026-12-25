@@ -155,8 +155,9 @@ sampled operations ──► POST events ─────────► 204 ─�
 ```
 
 The [feature registry](../../src/boxlite/src/telemetry/usage/features.tsv)
-assigns each client feature a permanent one-based line number. Append new
-rows only.
+defines 150 shared keys. There are 49 actions, 36 queries and 65 options.
+Within a counter layout each line number is permanent. Append new rows
+only. A change in slot order requires a distinct file name and layout tag.
 
 Actions (A) and queries (Q) both activate daily usage. Options (O) describe
 successful calls and cannot activate a day by themselves.
@@ -252,7 +253,8 @@ Count rows require a UUID v4 `batch_id`. A replay with changed dimensions,
 day, activity flag or counts rejects the whole request with HTTP 400. The receiver must
 accept this format before clients start uploading.
 
-The producer checks client-specific keys before merging counts.
+The producer resolves all keys against the shared registry before opening
+or updating a counter page. One unknown key skips the entire call.
 The uploader validates registered names and positive values.
 It sets `has_activity` if any increment in that batch is class A or Q.
 
@@ -303,8 +305,10 @@ Keep this directory across SDK upgrades. Exclude it from machine images
 to avoid copying one user's UUID to other machines.
 
 Each destination stores one 4 KiB mmap file per UTC day and backend.
-The files are `local.mmap`, `self_hosted.mmap` and `cloud.mmap`.
-Unclassified backends use `unknown.mmap`.
+The files are `local.v3.mmap`, `self_hosted.v3.mmap` and `cloud.v3.mmap`.
+Unclassified backends use `unknown.v3.mmap`. The `BLCOUNT3` header and
+matching file names such as `local.v3.pending` and `local.v3.ack` keep
+counter layouts separate. The HTTP protocol stays at version 1.
 
 For example, Python and CLI each create one Cloud Box.
 Both increment `box.create` in the same file, yielding a total of two.

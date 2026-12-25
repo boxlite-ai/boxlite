@@ -291,6 +291,9 @@ mod tests {
         assert!(CountReport::try_from(&batch).unwrap().has_activity);
         for (key, n) in [
             ("unknown", 1),
+            ("cli.exec", 1),
+            ("sdk.simplebox.exec", 1),
+            ("opt.orchestration.task", 1),
             ("file.upload", 0),
             ("file.upload", u64::MAX),
         ] {
@@ -298,9 +301,6 @@ mod tests {
             assert!(CountReport::try_from(&batch).is_err());
             batch.counts.remove(key);
         }
-        batch.counts.insert("cli.exec".into(), 1);
-        batch.counts.insert("sdk.simplebox.exec".into(), 1);
-        assert!(CountReport::try_from(&batch).unwrap().has_activity);
     }
 
     #[test]

@@ -206,7 +206,7 @@ mod tests {
     use crate::telemetry::{
         Kind, Sdk,
         event::Event,
-        usage::counts::{Backend, Context},
+        usage::counts::{Backend, Context, Slots},
     };
     #[test]
     fn same_process_crosses_midnight_and_replays_after_idle_days() {
@@ -217,10 +217,17 @@ mod tests {
         let old = today - chrono::Duration::days(4);
         let mut event = Event::new(Kind::Create, uuid::Uuid::new_v4(), chrono::Utc::now());
         event.timestamp = old.and_hms_opt(23, 59, 59).unwrap().and_utc();
-        state.increment("url", old, &ctx, &["box.create"]).unwrap();
+        state
+            .increment("url", old, &ctx, &Slots::resolve(&["box.create"]).unwrap())
+            .unwrap();
         state.append("url", &ctx, event.clone()).unwrap();
         state
-            .increment("url", today, &ctx, &["box.create"])
+            .increment(
+                "url",
+                today,
+                &ctx,
+                &Slots::resolve(&["box.create"]).unwrap(),
+            )
             .unwrap();
         let first = state.pending("url", old).unwrap();
         assert_eq!(first.series.len(), 1);
@@ -232,7 +239,12 @@ mod tests {
         let now = state.pending("url", today).unwrap();
         assert_eq!(now.series.len(), 1);
         state
-            .increment("url", today, &ctx, &["box.create"])
+            .increment(
+                "url",
+                today,
+                &ctx,
+                &Slots::resolve(&["box.create"]).unwrap(),
+            )
             .unwrap();
         state.confirm("url", &now, today).unwrap();
         let latest = state.pending("url", today).unwrap();

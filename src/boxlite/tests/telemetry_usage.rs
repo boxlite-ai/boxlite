@@ -493,7 +493,7 @@ fn client_backend_matrix() {
         assert_eq!(fs::read_dir(&day).unwrap().count(), 3);
         for (_, backend) in BACKENDS {
             assert_eq!(
-                fs::metadata(day.join(format!("{backend}.mmap")))
+                fs::metadata(day.join(format!("{backend}.v3.mmap")))
                     .unwrap()
                     .len(),
                 4096
