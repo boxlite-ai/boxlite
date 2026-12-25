@@ -1,0 +1,1114 @@
+//! End-to-end application-level snapshot explicit preparation, `MAP_PRIVATE`
+//! fast restore, container override rejection, warmup failure/timeout cleanup,
+//! multi-instance isolation, smaps/THP verification, and corrupt-template
+//! fallback on Linux x86_64 KVM.
+//!
+//! Run on Linux x86_64 with `/dev/kvm`, `VMM_KERNEL`, and a `boxlite-shim` built
+//! with `--features native`:
+//! ```sh
+//! cargo test -p boxlite --features native --test app_snapshot_e2e -- --ignored --test-threads=1 --nocapture
+//! ```
+#![cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+
+mod common;
+
+use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
+use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
+use boxlite::runtime::options::{BoxOptions, BoxliteOptions, NetworkSpec};
+use boxlite::{
+    AppSnapshotConfig, AppSnapshotProfile, BoxCommand, BoxStatus, BoxliteError, BoxliteRuntime,
+    LiteBox, PrepareAppSnapshotsOptions, SecurityOptions, VmmKind,
+};
+use boxlite_test_utils::home::PerTestBoxHome;
+use futures::StreamExt;
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+struct CapturingWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn install_log_capture() -> Arc<Mutex<Vec<u8>>> {
+    let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(CapturingWriter(Arc::clone(&buffer)))
+        .with_ansi(false)
+        .try_init()
+        .expect("install tracing subscriber for app_snapshot_e2e fallback assertions");
+    buffer
+}
+
+const TEST_IMAGE: &str = "alpine:latest";
+const TEST_CPUS: f64 = 1.0;
+const TEST_MEMORY_MIB: u32 = 512;
+const WARMUP_MARKER_PATH: &str = "/var/tmp/warmup-marker";
+const WARMUP_MARKER_VALUE: &str = "warmed-v1";
+
+fn build_runtime(
+    home: &PerTestBoxHome,
+    app_snapshots: Option<AppSnapshotConfig>,
+    enable_custom_kernel: bool,
+) -> BoxliteRuntime {
+    let mut builder = RuntimeBuilder::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        app_snapshots,
+        ..Default::default()
+    });
+    if enable_custom_kernel {
+        builder = builder.enable(ExperimentalFeature::CustomKernel);
+    }
+    builder.build().expect("create native runtime")
+}
+
+fn app_snapshot_config(warmup_cmd: Vec<String>, warmup_timeout_secs: u64) -> AppSnapshotConfig {
+    AppSnapshotConfig {
+        enabled: true,
+        dir: None,
+        profiles: vec![AppSnapshotProfile {
+            image: TEST_IMAGE.to_string(),
+            cpus: TEST_CPUS,
+            memory_mib: TEST_MEMORY_MIB,
+            disk_size_gb: None,
+            network_enabled: false,
+            warmup_cmd: Some(warmup_cmd),
+            warmup_timeout_secs: Some(warmup_timeout_secs),
+        }],
+    }
+}
+
+fn default_warmup_config() -> AppSnapshotConfig {
+    app_snapshot_config(
+        vec![
+            "sh".into(),
+            "-c".into(),
+            format!("printf '{WARMUP_MARKER_VALUE}' > {WARMUP_MARKER_PATH} && sync"),
+        ],
+        30,
+    )
+}
+
+fn prepare_opts(kernel: Option<&Path>) -> PrepareAppSnapshotsOptions {
+    let mut opts = PrepareAppSnapshotsOptions::default().with_security(SecurityOptions::disabled());
+    if let Some(kernel) = kernel {
+        opts = opts.with_kernel(kernel);
+    }
+    opts
+}
+
+fn native_box_opts(kernel: Option<&Path>) -> BoxOptions {
+    let mut options = common::alpine_opts();
+    options.cpus = Some(TEST_CPUS);
+    options.memory_mib = Some(TEST_MEMORY_MIB);
+    options.network = NetworkSpec::Disabled;
+    options.advanced.security.jailer_enabled = false;
+    options.advanced.vmm = Some(VmmKind::Native);
+    if let Some(kernel) = kernel {
+        custom_kernel::configure(
+            &mut options,
+            KernelOptions::new(kernel).with_format(KernelFormat::Elf),
+        );
+    }
+    options
+}
+
+fn read_console_tail(home: &PerTestBoxHome, box_id: &str) -> String {
+    let console_log = home
+        .path
+        .join("boxes")
+        .join(box_id)
+        .join("logs")
+        .join("console.log");
+    let text = std::fs::read_to_string(&console_log).unwrap_or_default();
+    let len = text.len();
+    text[len.saturating_sub(4096)..].to_string()
+}
+
+async fn shell_output(home: &PerTestBoxHome, bx: &LiteBox, script: &str) -> String {
+    let mut execution = bx
+        .exec(BoxCommand::new("sh").args(["-c", script]))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "exec failed for {script:?} on box {}: {e}\nconsole:\n{}",
+                bx.id().as_str(),
+                read_console_tail(home, bx.id().as_str())
+            )
+        });
+    let mut output = String::new();
+    if let Some(mut stdout) = execution.stdout() {
+        while let Some(chunk) = stdout.next().await {
+            output.push_str(&chunk);
+        }
+    }
+    let result = execution.wait().await.expect("wait for exec");
+    assert_eq!(
+        result.exit_code,
+        0,
+        "script failed (exit {}): {script}\nstdout: {output}\nconsole:\n{}",
+        result.exit_code,
+        read_console_tail(home, bx.id().as_str())
+    );
+    output
+}
+
+async fn assert_warmup_marker_absent(home: &PerTestBoxHome, bx: &LiteBox, label: &str) {
+    let out = shell_output(
+        home,
+        bx,
+        &format!("if [ -e {WARMUP_MARKER_PATH} ]; then printf 'present'; else printf 'absent'; fi"),
+    )
+    .await;
+    assert_eq!(
+        out, "absent",
+        "{label} must not see {WARMUP_MARKER_PATH} (must cold-boot without warmup_cmd)"
+    );
+}
+
+async fn assert_warmup_marker_value(home: &PerTestBoxHome, bx: &LiteBox, label: &str) {
+    let out = shell_output(home, bx, &format!("cat {WARMUP_MARKER_PATH}")).await;
+    assert_eq!(
+        out, WARMUP_MARKER_VALUE,
+        "{label} must observe persisted {WARMUP_MARKER_PATH} from snapshot warmup_cmd"
+    );
+}
+
+async fn create_and_echo_with_opts(
+    runtime: &BoxliteRuntime,
+    home: &PerTestBoxHome,
+    options: BoxOptions,
+    name: &str,
+    marker: &str,
+) -> (LiteBox, Duration, Duration, Duration, Duration) {
+    let start = Instant::now();
+    let bx = runtime
+        .create(options, Some(name.to_string()))
+        .await
+        .unwrap_or_else(|e| panic!("create {name} failed: {e}"));
+    let create_elapsed = start.elapsed();
+
+    let start_begin = Instant::now();
+    if let Err(err) = bx.start().await {
+        panic!(
+            "start {name} failed: {err}\nconsole:\n{}",
+            read_console_tail(home, bx.id().as_str())
+        );
+    }
+    let start_elapsed = start_begin.elapsed();
+
+    let exec_begin = Instant::now();
+    let out = shell_output(home, &bx, &format!("printf '%s' '{marker}'")).await;
+    assert_eq!(out, marker, "unexpected exec output for {name}");
+    let exec_elapsed = exec_begin.elapsed();
+    let total_elapsed = start.elapsed();
+    (
+        bx,
+        create_elapsed,
+        start_elapsed,
+        exec_elapsed,
+        total_elapsed,
+    )
+}
+
+async fn create_and_echo(
+    runtime: &BoxliteRuntime,
+    home: &PerTestBoxHome,
+    kernel: Option<&Path>,
+    name: &str,
+    marker: &str,
+) -> (LiteBox, Duration, Duration, Duration, Duration) {
+    create_and_echo_with_opts(runtime, home, native_box_opts(kernel), name, marker).await
+}
+
+fn list_template_dirs(home: &PerTestBoxHome) -> Vec<PathBuf> {
+    let root = home.path.join("app-snapshots");
+    if !root.exists() {
+        return Vec::new();
+    }
+    std::fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("read template root {} failed: {e}", root.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("app-v1-"))
+        })
+        .collect()
+}
+
+fn list_roots_entries(home: &PerTestBoxHome) -> BTreeSet<String> {
+    let roots = home.path.join("app-snapshots").join("roots");
+    if !roots.exists() {
+        return BTreeSet::new();
+    }
+    std::fs::read_dir(&roots)
+        .unwrap_or_else(|e| panic!("read template roots dir {} failed: {e}", roots.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn read_meta_root_qcow2_file(template_dir: &Path) -> String {
+    let meta_json =
+        std::fs::read_to_string(template_dir.join("meta.json")).expect("read template meta.json");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&meta_json).expect("parse template meta.json");
+    parsed
+        .get("root_qcow2_file")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("meta.json missing root_qcow2_file: {meta_json}"))
+        .to_owned()
+}
+
+fn assert_no_template_dirs(home: &PerTestBoxHome, label: &str) {
+    let dirs = list_template_dirs(home);
+    assert!(
+        dirs.is_empty(),
+        "{label}: expected no app-v1-* template dirs in {}/app-snapshots, got {dirs:?}",
+        home.path.display()
+    );
+    let root = home.path.join("app-snapshots");
+    if root.exists() {
+        let staging: Vec<String> = std::fs::read_dir(&root)
+            .unwrap_or_else(|e| panic!("read template root {} failed: {e}", root.display()))
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            staging.is_empty(),
+            "{label}: expected no .tmp.* staging entries in {}, got {staging:?}",
+            root.display()
+        );
+    }
+    let root_artifacts: Vec<String> = list_roots_entries(home)
+        .into_iter()
+        .filter(|name| name.ends_with(".qcow2") || name.contains(".tmp"))
+        .collect();
+    assert!(
+        root_artifacts.is_empty(),
+        "{label}: expected no generation qcow2 or .tmp files in {}/app-snapshots/roots, got {root_artifacts:?}",
+        home.path.display()
+    );
+}
+
+fn find_single_template_dir(home: &PerTestBoxHome) -> PathBuf {
+    let entries = list_template_dirs(home);
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected exactly 1 app-v1-* template dir in {}/app-snapshots, got {entries:?}",
+        home.path.display()
+    );
+    entries.into_iter().next().unwrap()
+}
+
+async fn assert_no_orphan_boxes(runtime: &BoxliteRuntime, home: &PerTestBoxHome, label: &str) {
+    let infos = runtime
+        .list_info()
+        .await
+        .unwrap_or_else(|e| panic!("{label}: list_info failed: {e}"));
+    assert!(
+        infos.is_empty(),
+        "{label}: expected runtime.list_info() to be empty, got {infos:?}"
+    );
+    let boxes_dir = home.path.join("boxes");
+    if !boxes_dir.exists() {
+        return;
+    }
+    let leftover: Vec<PathBuf> = std::fs::read_dir(&boxes_dir)
+        .unwrap_or_else(|e| panic!("{label}: read {} failed: {e}", boxes_dir.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "{label}: expected no leftover entries in {}, got {leftover:?}",
+        boxes_dir.display()
+    );
+}
+
+fn verify_template_artifacts(home: &PerTestBoxHome, template_dir: &Path) -> PathBuf {
+    let key = template_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("template dir name must be valid UTF-8");
+    for filename in ["state", "memory", "meta.json"] {
+        let path = template_dir.join(filename);
+        let meta = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("missing template artifact {}: {e}", path.display()));
+        assert!(
+            meta.is_file() && meta.len() > 0,
+            "template artifact {} must be a non-empty regular file",
+            path.display()
+        );
+    }
+    assert!(
+        !template_dir.join("root.qcow2").exists(),
+        "legacy root.qcow2 must not exist inside {}",
+        template_dir.display()
+    );
+    assert!(
+        !template_dir.join("nonzero_chunks.bin").exists(),
+        "nonzero_chunks.bin must not exist in {}",
+        template_dir.display()
+    );
+    let meta_json =
+        std::fs::read_to_string(template_dir.join("meta.json")).expect("read template meta.json");
+    assert!(
+        !meta_json.contains("nonzero_chunks") && !meta_json.contains("total_chunks"),
+        "meta.json must not contain sparse THP fields: {meta_json}"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&meta_json).expect("parse template meta.json");
+    let root_qcow2_file = parsed
+        .get("root_qcow2_file")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("meta.json missing root_qcow2_file: {meta_json}"));
+    assert!(
+        root_qcow2_file.starts_with(&format!("{key}-")) && root_qcow2_file.ends_with(".qcow2"),
+        "unexpected root_qcow2_file {root_qcow2_file:?} for key {key:?}"
+    );
+    let roots_dir = home.path.join("app-snapshots").join("roots");
+    let root_qcow2_path = roots_dir.join(root_qcow2_file);
+    let root_meta = std::fs::metadata(&root_qcow2_path).unwrap_or_else(|e| {
+        panic!(
+            "missing immutable root disk {}: {e}",
+            root_qcow2_path.display()
+        )
+    });
+    assert!(
+        root_meta.is_file() && root_meta.len() > 0,
+        "immutable root disk {} must be a non-empty regular file",
+        root_qcow2_path.display()
+    );
+    println!(
+        "[app_snapshot_e2e] template dir={} root={} meta={}",
+        template_dir.display(),
+        root_qcow2_path.display(),
+        meta_json.trim()
+    );
+    root_qcow2_path
+}
+
+fn read_shim_pid(home: &PerTestBoxHome, box_id: &str) -> u32 {
+    let pid_file = home.path.join("boxes").join(box_id).join("shim.pid");
+    let contents = std::fs::read_to_string(&pid_file)
+        .unwrap_or_else(|e| panic!("read {} failed: {e}", pid_file.display()));
+    contents
+        .lines()
+        .next()
+        .expect("shim.pid must contain a PID line")
+        .trim()
+        .parse::<u32>()
+        .unwrap_or_else(|e| panic!("invalid PID in {}: {contents:?} ({e})", pid_file.display()))
+}
+
+struct VmaBlock {
+    header: String,
+    lines: Vec<String>,
+}
+
+fn parse_smaps_memory_vmas(pid: u32, memory_path: &Path) -> Vec<VmaBlock> {
+    let smaps_path = format!("/proc/{pid}/smaps");
+    let content = std::fs::read_to_string(&smaps_path)
+        .unwrap_or_else(|e| panic!("read {smaps_path} failed: {e}"));
+    let needle = memory_path.to_string_lossy();
+    let mut blocks = Vec::new();
+    let mut current: Option<VmaBlock> = None;
+
+    for line in content.lines() {
+        let is_header = line.split_whitespace().next().is_some_and(|first| {
+            let Some((start, end)) = first.split_once('-') else {
+                return false;
+            };
+            !start.is_empty()
+                && !end.is_empty()
+                && start.bytes().all(|b| b.is_ascii_hexdigit())
+                && end.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if is_header {
+            if let Some(block) = current.take()
+                && block.header.contains(needle.as_ref())
+            {
+                blocks.push(block);
+            }
+            current = Some(VmaBlock {
+                header: line.to_string(),
+                lines: Vec::new(),
+            });
+        } else if let Some(block) = &mut current {
+            block.lines.push(line.to_string());
+        }
+    }
+    if let Some(block) = current
+        && block.header.contains(needle.as_ref())
+    {
+        blocks.push(block);
+    }
+    blocks
+}
+
+fn parse_smaps_kb(vma: &VmaBlock, key: &str) -> u64 {
+    let line = vma
+        .lines
+        .iter()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("missing {key} for VMA {}", vma.header));
+    let value = line
+        .trim_start_matches(key)
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("malformed {key} line: {line:?}"));
+    value
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("invalid kB value in {line:?}: {e}"))
+}
+
+fn verify_private_no_thp_and_print_smaps(
+    home: &PerTestBoxHome,
+    box_id: &str,
+    label: &str,
+    template_dir: &Path,
+) {
+    let pid = read_shim_pid(home, box_id);
+    let memory_path = template_dir.join("memory");
+    let vmas = parse_smaps_memory_vmas(pid, &memory_path);
+    assert!(
+        !vmas.is_empty(),
+        "expected at least one VMA mapping {} for {label} (shim pid {pid})",
+        memory_path.display()
+    );
+
+    println!("[app_snapshot_e2e] smaps for {label} (box={box_id}, shim_pid={pid}):");
+    for vma in &vmas {
+        let perms = vma
+            .header
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("malformed smaps header: {}", vma.header));
+        assert_eq!(
+            perms,
+            "rw-p",
+            "expected MAP_PRIVATE ('rw-p') mapping for {}, got perms={perms:?} header={}",
+            memory_path.display(),
+            vma.header
+        );
+
+        let vm_flags_line = vma
+            .lines
+            .iter()
+            .find(|line| line.starts_with("VmFlags:"))
+            .unwrap_or_else(|| panic!("missing VmFlags for VMA {}", vma.header));
+        let flags: Vec<&str> = vm_flags_line
+            .trim_start_matches("VmFlags:")
+            .split_whitespace()
+            .collect();
+        assert!(
+            !flags.contains(&"hg"),
+            "VMA must not have THP 'hg' flag (MADV_HUGEPAGE): {vm_flags_line} header={}",
+            vma.header
+        );
+        for key in ["AnonHugePages:", "ShmemPmdMapped:", "FilePmdMapped:"] {
+            let kb = parse_smaps_kb(vma, key);
+            assert_eq!(
+                kb, 0,
+                "expected {key} == 0 for template memory VMA, got {kb} kB header={}",
+                vma.header
+            );
+        }
+
+        println!("  VMA: {}", vma.header);
+        for prefix in [
+            "Size:",
+            "Rss:",
+            "Pss:",
+            "Shared_Clean:",
+            "Shared_Dirty:",
+            "Private_Clean:",
+            "Private_Dirty:",
+            "AnonHugePages:",
+            "ShmemPmdMapped:",
+            "FilePmdMapped:",
+            "VmFlags:",
+        ] {
+            if let Some(line) = vma.lines.iter().find(|l| l.starts_with(prefix)) {
+                println!("    {line}");
+            }
+        }
+    }
+
+    let rollup_path = format!("/proc/{pid}/smaps_rollup");
+    let rollup = std::fs::read_to_string(&rollup_path)
+        .unwrap_or_else(|e| panic!("read {rollup_path} failed: {e}"));
+    println!("[app_snapshot_e2e] smaps_rollup for {label} (shim_pid={pid}):");
+    for line in rollup.lines() {
+        for prefix in [
+            "Rss:",
+            "Pss:",
+            "Shared_Clean:",
+            "Shared_Dirty:",
+            "Private_Clean:",
+            "Private_Dirty:",
+            "Anonymous:",
+            "AnonHugePages:",
+            "FilePmdMapped:",
+        ] {
+            if line.starts_with(prefix) {
+                println!("  {line}");
+                break;
+            }
+        }
+    }
+}
+
+fn corrupt_template_state_same_length(template_dir: &Path) -> usize {
+    let dir_perms = std::fs::metadata(template_dir)
+        .expect("stat template dir")
+        .permissions();
+    let state_path = template_dir.join("state");
+    let state_meta = std::fs::metadata(&state_path).expect("stat template state");
+    let state_perms = state_meta.permissions();
+    let orig_len = usize::try_from(state_meta.len()).expect("state len fits in usize");
+    assert!(orig_len > 0, "template state must be non-empty");
+
+    let mut writable_dir = dir_perms.clone();
+    writable_dir.set_mode(dir_perms.mode() | 0o700);
+    std::fs::set_permissions(template_dir, writable_dir).expect("chmod template dir writable");
+
+    let mut writable_state = state_perms.clone();
+    writable_state.set_mode(state_perms.mode() | 0o600);
+    std::fs::set_permissions(&state_path, writable_state).expect("chmod template state writable");
+
+    // Preserve exact byte length so template validation passes and shim restore
+    // fails in the real restore path before falling back to cold boot.
+    let corrupted = vec![0xA5u8; orig_len];
+    std::fs::write(&state_path, &corrupted).expect("corrupt state file");
+
+    std::fs::set_permissions(&state_path, state_perms).expect("restore template state perms");
+    std::fs::set_permissions(template_dir, dir_perms).expect("restore template dir perms");
+    orig_len
+}
+
+async fn stop_and_remove(runtime: &BoxliteRuntime, label: &str, bx: LiteBox) {
+    bx.stop()
+        .await
+        .unwrap_or_else(|e| panic!("stop {label} failed: {e}"));
+    runtime
+        .remove(bx.id().as_str(), true)
+        .await
+        .unwrap_or_else(|e| panic!("remove {label} failed: {e}"));
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm and a boxlite-shim built with native (optional VMM_KERNEL override)"]
+async fn app_snapshot_fast_create_e2e() {
+    let captured_logs = install_log_capture();
+    let kernel = std::env::var_os("VMM_KERNEL").map(PathBuf::from);
+    if let Some(path) = kernel.as_deref() {
+        assert!(
+            path.is_file(),
+            "VMM_KERNEL does not exist or is not a file: {}",
+            path.display()
+        );
+    }
+    let enable_custom_kernel = kernel.is_some();
+    let kernel_ref = kernel.as_deref();
+
+    let home = PerTestBoxHome::isolated();
+
+    // Stage 1: Cold baseline (explicitly disabled, immune to BOXLITE_APP_SNAPSHOT_CONFIG).
+    let cold_runtime = build_runtime(
+        &home,
+        Some(AppSnapshotConfig::default()),
+        enable_custom_kernel,
+    );
+    let (warmup, _, _, _, _) = create_and_echo(
+        &cold_runtime,
+        &home,
+        kernel_ref,
+        "app-snap-warmup",
+        "warm-ok",
+    )
+    .await;
+    stop_and_remove(&cold_runtime, "warmup", warmup).await;
+
+    let (cold, cold_create, cold_start, cold_exec, cold_total) =
+        create_and_echo(&cold_runtime, &home, kernel_ref, "app-snap-cold", "cold-ok").await;
+    println!(
+        "[app_snapshot_e2e] STAGE 1 COLD     create={}ms start={}ms exec={}ms total={}ms",
+        cold_create.as_millis(),
+        cold_start.as_millis(),
+        cold_exec.as_millis(),
+        cold_total.as_millis()
+    );
+    stop_and_remove(&cold_runtime, "cold", cold).await;
+    cold_runtime
+        .shutdown(None)
+        .await
+        .expect("shutdown cold runtime");
+    drop(cold_runtime);
+
+    // Stage 2: Business miss before explicit prepare must cold-boot without warmup_cmd or capture.
+    let snap_runtime = build_runtime(&home, Some(default_warmup_config()), enable_custom_kernel);
+    let (miss_box, miss_create, miss_start, miss_exec, miss_total) = create_and_echo(
+        &snap_runtime,
+        &home,
+        kernel_ref,
+        "app-snap-miss-1",
+        "miss-ok",
+    )
+    .await;
+    println!(
+        "[app_snapshot_e2e] STAGE 2 MISS     create={}ms start={}ms exec={}ms total={}ms",
+        miss_create.as_millis(),
+        miss_start.as_millis(),
+        miss_exec.as_millis(),
+        miss_total.as_millis()
+    );
+    assert_warmup_marker_absent(&home, &miss_box, "stage-2 miss-1").await;
+    assert_no_template_dirs(&home, "stage-2 miss-1");
+    stop_and_remove(&snap_runtime, "miss-1", miss_box).await;
+    assert_no_orphan_boxes(&snap_runtime, &home, "stage-2 after miss-1 cleanup").await;
+
+    // Stage 3: Explicit prepare publishes template once, reuses idempotently, leaves zero orphans.
+    let prep1_begin = Instant::now();
+    let prepared1 = snap_runtime
+        .prepare_app_snapshots_with_options(prepare_opts(kernel_ref))
+        .await
+        .expect("stage-3 initial prepare_app_snapshots_with_options");
+    let prep1_elapsed = prep1_begin.elapsed();
+    assert_eq!(
+        prepared1.len(),
+        1,
+        "stage-3 expected 1 prepared snapshot, got {prepared1:?}"
+    );
+    let item1 = &prepared1[0];
+    assert_eq!(item1.image, TEST_IMAGE);
+    assert!(
+        !item1.reused,
+        "stage-3 initial prepare must report reused == false, got {item1:?}"
+    );
+    let template_dir = find_single_template_dir(&home);
+    assert_eq!(
+        item1.template_dir, template_dir,
+        "stage-3 returned template_dir must match published dir"
+    );
+    let root_qcow2_path = verify_template_artifacts(&home, &template_dir);
+    let meta_root_before_reuse = read_meta_root_qcow2_file(&template_dir);
+    let assert_clean_publish = |label: &str, expected_root_file: &str| {
+        let expected_roots = BTreeSet::from([expected_root_file.to_owned()]);
+        assert_eq!(
+            list_roots_entries(&home),
+            expected_roots,
+            "{label}: roots/ must contain exactly [meta.root_qcow2_file]"
+        );
+        let root_dir = home.path.join("app-snapshots");
+        let staging: Vec<String> = std::fs::read_dir(&root_dir)
+            .unwrap_or_else(|e| panic!("{label}: read {} failed: {e}", root_dir.display()))
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            staging.is_empty(),
+            "{label}: expected no .tmp.* staging entries in {}, got {staging:?}",
+            root_dir.display()
+        );
+    };
+    assert_clean_publish("stage-3 after initial prepare", &meta_root_before_reuse);
+    assert_no_orphan_boxes(&snap_runtime, &home, "stage-3 after initial prepare").await;
+    println!(
+        "[app_snapshot_e2e] STAGE 3 PREPARE  elapsed={}ms key={} reused={}",
+        prep1_elapsed.as_millis(),
+        item1.key,
+        item1.reused
+    );
+
+    let prep2_begin = Instant::now();
+    let prepared2 = snap_runtime
+        .prepare_app_snapshots_with_options(prepare_opts(kernel_ref))
+        .await
+        .expect("stage-3 idempotent prepare_app_snapshots_with_options");
+    let prep2_elapsed = prep2_begin.elapsed();
+    assert_eq!(prepared2.len(), 1, "stage-3 second prepare len");
+    let item2 = &prepared2[0];
+    assert!(
+        item2.reused,
+        "stage-3 second prepare must report reused == true, got {item2:?}"
+    );
+    assert_eq!(item2.key, item1.key, "stage-3 reused key must match");
+    assert_eq!(
+        item2.template_dir, item1.template_dir,
+        "stage-3 reused template_dir must match"
+    );
+    let meta_root_after_reuse = read_meta_root_qcow2_file(&template_dir);
+    assert_eq!(
+        meta_root_after_reuse, meta_root_before_reuse,
+        "stage-3 reused meta.json must still reference the first root_qcow2_file"
+    );
+    assert_clean_publish("stage-3 after idempotent prepare", &meta_root_after_reuse);
+    assert_no_orphan_boxes(&snap_runtime, &home, "stage-3 after idempotent prepare").await;
+    println!(
+        "[app_snapshot_e2e] STAGE 3 REUSE    elapsed={}ms key={} reused={}",
+        prep2_elapsed.as_millis(),
+        item2.key,
+        item2.reused
+    );
+
+    // Stage 4: Business hit fast restore, persisted warmup state, MAP_PRIVATE/no-THP, isolation, restart.
+    let (box2, hit2_create, hit2_start, hit2_exec, hit2_total) = create_and_echo(
+        &snap_runtime,
+        &home,
+        kernel_ref,
+        "app-snap-hit-2",
+        "hit2-ok",
+    )
+    .await;
+    assert_warmup_marker_value(&home, &box2, "stage-4 hit-2").await;
+    let (box3, hit3_create, hit3_start, hit3_exec, hit3_total) = create_and_echo(
+        &snap_runtime,
+        &home,
+        kernel_ref,
+        "app-snap-hit-3",
+        "hit3-ok",
+    )
+    .await;
+    assert_warmup_marker_value(&home, &box3, "stage-4 hit-3").await;
+    println!(
+        "[app_snapshot_e2e] STAGE 4 HIT-2    create={}ms start={}ms exec={}ms total={}ms",
+        hit2_create.as_millis(),
+        hit2_start.as_millis(),
+        hit2_exec.as_millis(),
+        hit2_total.as_millis()
+    );
+    println!(
+        "[app_snapshot_e2e] STAGE 4 HIT-3    create={}ms start={}ms exec={}ms total={}ms",
+        hit3_create.as_millis(),
+        hit3_start.as_millis(),
+        hit3_exec.as_millis(),
+        hit3_total.as_millis()
+    );
+    println!(
+        "[app_snapshot_e2e] TIMING SUMMARY cold_start={}ms cold_total={}ms hit2_start={}ms hit2_total={}ms hit3_start={}ms hit3_total={}ms",
+        cold_start.as_millis(),
+        cold_total.as_millis(),
+        hit2_start.as_millis(),
+        hit2_total.as_millis(),
+        hit3_start.as_millis(),
+        hit3_total.as_millis()
+    );
+    for (label, bx) in [("hit-2", &box2), ("hit-3", &box3)] {
+        let log_dir = home.path.join("boxes").join(bx.id().as_str()).join("logs");
+        if let Ok(entries) = std::fs::read_dir(&log_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("boxlite-shim.log")
+                    && let Ok(text) = std::fs::read_to_string(entry.path())
+                {
+                    println!(
+                        "[app_snapshot_e2e] {label} {} ({} bytes):",
+                        name.to_string_lossy(),
+                        text.len()
+                    );
+                    for line in text.lines().take(25) {
+                        println!("  {line}");
+                    }
+                }
+            }
+        }
+    }
+
+    verify_private_no_thp_and_print_smaps(&home, box2.id().as_str(), "hit-2", &template_dir);
+    verify_private_no_thp_and_print_smaps(&home, box3.id().as_str(), "hit-3", &template_dir);
+
+    shell_output(
+        &home,
+        &box2,
+        "printf 'box2-tmp' > /tmp/iso-check && printf 'box2-disk' > /var/tmp/iso-check && sync",
+    )
+    .await;
+    shell_output(
+        &home,
+        &box3,
+        "printf 'box3-tmp' > /tmp/iso-check && printf 'box3-disk' > /var/tmp/iso-check && sync",
+    )
+    .await;
+    assert_eq!(
+        shell_output(&home, &box2, "cat /tmp/iso-check").await,
+        "box2-tmp"
+    );
+    assert_eq!(
+        shell_output(&home, &box2, "cat /var/tmp/iso-check").await,
+        "box2-disk"
+    );
+    assert_eq!(
+        shell_output(&home, &box3, "cat /tmp/iso-check").await,
+        "box3-tmp"
+    );
+    assert_eq!(
+        shell_output(&home, &box3, "cat /var/tmp/iso-check").await,
+        "box3-disk"
+    );
+    println!("[app_snapshot_e2e] STAGE 4 ISOLATION ok (box2 and box3 /tmp and /var/tmp disjoint)");
+
+    let box2_id = box2.id().as_str().to_string();
+    box2.stop().await.expect("stop box2");
+    drop(box2);
+    let box2_restarted = snap_runtime
+        .get(&box2_id)
+        .await
+        .expect("get box2 after stop")
+        .expect("box2 must still exist after stop");
+    assert_eq!(
+        box2_restarted
+            .info()
+            .await
+            .expect("box2 info after stop")
+            .status,
+        BoxStatus::Stopped
+    );
+    box2_restarted.start().await.expect("restart box2");
+    assert_eq!(
+        box2_restarted
+            .info()
+            .await
+            .expect("box2 info after restart")
+            .status,
+        BoxStatus::Running
+    );
+    assert_eq!(
+        shell_output(&home, &box2_restarted, "cat /var/tmp/iso-check").await,
+        "box2-disk"
+    );
+    assert_warmup_marker_value(&home, &box2_restarted, "stage-4 hit-2 after restart").await;
+    println!("[app_snapshot_e2e] STAGE 4 RESTART ok");
+
+    stop_and_remove(&snap_runtime, "hit-2", box2_restarted).await;
+    stop_and_remove(&snap_runtime, "hit-3", box3).await;
+
+    // Stage 5: Container-level overrides must miss the prepared snapshot and cold-boot.
+    let mut env_override_opts = native_box_opts(kernel_ref);
+    env_override_opts.env = vec![("OVERRIDE".into(), "1".into())];
+    let (env_box, eo_create, eo_start, eo_exec, eo_total) = create_and_echo_with_opts(
+        &snap_runtime,
+        &home,
+        env_override_opts,
+        "app-snap-override-env",
+        "override-env-ok",
+    )
+    .await;
+    assert_warmup_marker_absent(&home, &env_box, "stage-5 env override").await;
+    println!(
+        "[app_snapshot_e2e] STAGE 5 ENV_OVR  create={}ms start={}ms exec={}ms total={}ms",
+        eo_create.as_millis(),
+        eo_start.as_millis(),
+        eo_exec.as_millis(),
+        eo_total.as_millis()
+    );
+    stop_and_remove(&snap_runtime, "override-env", env_box).await;
+
+    let mut wd_override_opts = native_box_opts(kernel_ref);
+    wd_override_opts.working_dir = Some("/var/tmp".into());
+    let (wd_box, wd_create, wd_start, wd_exec, wd_total) = create_and_echo_with_opts(
+        &snap_runtime,
+        &home,
+        wd_override_opts,
+        "app-snap-override-wd",
+        "override-wd-ok",
+    )
+    .await;
+    assert_warmup_marker_absent(&home, &wd_box, "stage-5 working_dir override").await;
+    println!(
+        "[app_snapshot_e2e] STAGE 5 WD_OVR   create={}ms start={}ms exec={}ms total={}ms",
+        wd_create.as_millis(),
+        wd_start.as_millis(),
+        wd_exec.as_millis(),
+        wd_total.as_millis()
+    );
+    stop_and_remove(&snap_runtime, "override-wd", wd_box).await;
+
+    // Stage 6: warmup_cmd non-zero exit and timeout fail cleanly without publishing or orphans.
+    let fail_home = PerTestBoxHome::isolated();
+    let exit_rt = build_runtime(
+        &fail_home,
+        Some(app_snapshot_config(
+            vec!["sh".into(), "-c".into(), "exit 42".into()],
+            30,
+        )),
+        enable_custom_kernel,
+    );
+    let exit_err = exit_rt
+        .prepare_app_snapshots_with_options(prepare_opts(kernel_ref))
+        .await
+        .expect_err("stage-6 non-zero warmup_cmd must fail prepare");
+    assert!(
+        matches!(
+            &exit_err,
+            BoxliteError::Engine(msg)
+                if msg.contains("warmup command failed") && msg.contains("exit_code=42")
+        ),
+        "stage-6 expected Engine warmup failure with exit_code=42, got {exit_err:?}"
+    );
+    assert_no_template_dirs(&fail_home, "stage-6 nonzero warmup_cmd");
+    assert_no_orphan_boxes(&exit_rt, &fail_home, "stage-6 nonzero warmup_cmd").await;
+    println!("[app_snapshot_e2e] STAGE 6 EXIT_42  err={exit_err}");
+    exit_rt
+        .shutdown(None)
+        .await
+        .expect("shutdown exit-42 runtime");
+    drop(exit_rt);
+
+    let timeout_rt = build_runtime(
+        &fail_home,
+        Some(app_snapshot_config(
+            vec!["sh".into(), "-c".into(), "sleep 10".into()],
+            1,
+        )),
+        enable_custom_kernel,
+    );
+    let timeout_err = timeout_rt
+        .prepare_app_snapshots_with_options(prepare_opts(kernel_ref))
+        .await
+        .expect_err("stage-6 timed-out warmup_cmd must fail prepare");
+    assert!(
+        matches!(
+            &timeout_err,
+            BoxliteError::Engine(msg) if msg.contains("warmup command timed out after 1s")
+        ),
+        "stage-6 expected Engine warmup timeout after 1s, got {timeout_err:?}"
+    );
+    assert_no_template_dirs(&fail_home, "stage-6 timed-out warmup_cmd");
+    assert_no_orphan_boxes(&timeout_rt, &fail_home, "stage-6 timed-out warmup_cmd").await;
+    println!("[app_snapshot_e2e] STAGE 6 TIMEOUT  err={timeout_err}");
+    timeout_rt
+        .shutdown(None)
+        .await
+        .expect("shutdown timeout runtime");
+    drop(timeout_rt);
+
+    // Stage 7: Same-length corrupted `state` triggers transparent cold-boot fallback and preserves roots/.
+    let template_key = template_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("template dir name must be valid UTF-8")
+        .to_owned();
+    let corrupted_len = corrupt_template_state_same_length(&template_dir);
+    let log_offset = captured_logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    let (fallback, fb_create, fb_start, fb_exec, fb_total) = create_and_echo(
+        &snap_runtime,
+        &home,
+        kernel_ref,
+        "app-snap-fallback",
+        "fallback-ok",
+    )
+    .await;
+    assert_warmup_marker_absent(&home, &fallback, "stage-7 corrupted-template fallback").await;
+    println!(
+        "[app_snapshot_e2e] STAGE 7 FALLBACK (same-length corrupted state={}B) create={}ms start={}ms exec={}ms total={}ms",
+        corrupted_len,
+        fb_create.as_millis(),
+        fb_start.as_millis(),
+        fb_exec.as_millis(),
+        fb_total.as_millis()
+    );
+    assert!(
+        root_qcow2_path.is_file(),
+        "old generation root disk {} must remain after same-length corrupt fallback",
+        root_qcow2_path.display()
+    );
+    println!(
+        "[app_snapshot_e2e] STAGE 7 ROOTS PRESERVED ok ({})",
+        root_qcow2_path.display()
+    );
+
+    let fallback_id = fallback.id().as_str();
+    let fallback_host_logs = {
+        let bytes = captured_logs.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&bytes[log_offset..]).into_owned()
+    };
+    let shim_stderr_path = home
+        .path
+        .join("boxes")
+        .join(fallback_id)
+        .join("shim.stderr");
+    let shim_stderr = std::fs::read_to_string(&shim_stderr_path).unwrap_or_default();
+    let fallback_line = fallback_host_logs
+        .lines()
+        .find(|line| {
+            line.contains(fallback_id)
+                && line.contains("App-level snapshot restore failed; falling back to cold boot")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected restore-failure cold-boot fallback log for box {fallback_id} \
+                 (template {template_key}); host logs:\n{fallback_host_logs}\n\
+                 shim.stderr ({}):\n{shim_stderr}",
+                shim_stderr_path.display()
+            )
+        });
+    assert!(
+        fallback_line.contains(&format!("key={template_key}")),
+        "fallback log line must reference corrupted template key {template_key}: {fallback_line}"
+    );
+    assert!(
+        fallback_line.contains("error="),
+        "fallback log line must include restore error cause: {fallback_line}"
+    );
+    let crash_header = format!("Box crash details:\nBox {fallback_id} failed to start");
+    let crash_start = fallback_host_logs.find(&crash_header).unwrap_or_else(|| {
+        panic!(
+            "expected crash report for box {fallback_id} after corrupted state restore; \
+             host logs:\n{fallback_host_logs}\n\
+             shim.stderr ({}):\n{shim_stderr}",
+            shim_stderr_path.display()
+        )
+    });
+    let crash_report = &fallback_host_logs[crash_start..];
+    let crash_block = crash_report
+        .find("\nDebug files:")
+        .map_or(crash_report, |end| &crash_report[..end]);
+    assert!(
+        crash_block.contains("unknown snapshot magic or version"),
+        "expected crash report for box {fallback_id} to contain VMM snapshot header error \
+         ('unknown snapshot magic or version'), got:\n{crash_block}"
+    );
+    println!("[app_snapshot_e2e] STAGE 7 FALLBACK_LOG_VERIFIED: {fallback_line}");
+
+    stop_and_remove(&snap_runtime, "fallback", fallback).await;
+    snap_runtime
+        .shutdown(None)
+        .await
+        .expect("shutdown snap runtime");
+}

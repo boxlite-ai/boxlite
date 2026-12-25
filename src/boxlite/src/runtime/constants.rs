@@ -21,6 +21,9 @@ pub mod guest_paths {
 pub mod envs {
     pub const BOXLITE_HOME: &str = "BOXLITE_HOME";
 
+    /// Application snapshot pre-configuration as inline JSON or a JSON file path.
+    pub const BOXLITE_APP_SNAPSHOT_CONFIG: &str = "BOXLITE_APP_SNAPSHOT_CONFIG";
+
     /// REST API base URL (required for REST mode).
     #[cfg(feature = "rest")]
     pub const BOXLITE_REST_URL: &str = "BOXLITE_REST_URL";

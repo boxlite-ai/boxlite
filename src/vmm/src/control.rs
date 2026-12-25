@@ -20,6 +20,41 @@ use std::sync::mpsc;
 mod memory;
 pub(crate) use memory::{MemoryRequest, MemoryRequests};
 
+/// Pre-opened disk backend validated outside device restore.
+pub struct OpenedDisk {
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 injects pre-opened disks on restore yet."
+        )
+    )]
+    backend: Box<dyn crate::virtio::blk::backend::DiskBackend>,
+}
+
+impl OpenedDisk {
+    /// Opens `path` as `format`, writable unless `read_only`, using the same
+    /// backend path loader as cold boot so restore can open disks separately
+    /// from device restoration.
+    pub fn open(path: &Path, format: crate::DiskFormat, read_only: bool) -> io::Result<Self> {
+        let backend = crate::virtio::blk::imago::ImagoBackend::open(path, format, read_only)?;
+        Ok(Self {
+            backend: Box::new(backend),
+        })
+    }
+
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 injects pre-opened disks on restore yet."
+        )
+    )]
+    pub(crate) fn into_backend(self) -> Box<dyn crate::virtio::blk::backend::DiskBackend> {
+        self.backend
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CpuOperation {

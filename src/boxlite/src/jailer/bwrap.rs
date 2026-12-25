@@ -1048,12 +1048,26 @@ pub fn build_shim_command(
     if std::env::var_os("BOXLITE_SHIM_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")) {
         bwrap.setenv("BOXLITE_SHIM_TIMING", "1");
     }
+    apply_vmm_thp_env(
+        &mut bwrap,
+        std::env::var_os("BOXLITE_VMM_USE_THP").as_deref(),
+    );
 
     // Set working directory
     bwrap.chdir("/");
 
     // Build the final command
     bwrap.build(shim_path, shim_args)
+}
+
+/// Forward `BOXLITE_VMM_USE_THP=1` only when explicitly enabled on the host.
+pub(super) fn apply_vmm_thp_env(
+    bwrap_cmd: &mut BwrapCommand,
+    vmm_use_thp: Option<&std::ffi::OsStr>,
+) {
+    if vmm_use_thp == Some(std::ffi::OsStr::new("1")) {
+        bwrap_cmd.setenv("BOXLITE_VMM_USE_THP", "1");
+    }
 }
 
 #[cfg(test)]
@@ -1399,6 +1413,40 @@ exec yes >&2"#,
             diag.operator().len()
         );
         crate::util::assert_client_safe(&diag.client, "test-box");
+    }
+
+    #[test]
+    fn apply_vmm_thp_env_forwards_only_explicit_one() {
+        use std::ffi::OsStr;
+
+        let build_args = |val: Option<&OsStr>| -> Vec<String> {
+            let mut bwrap_cmd = BwrapCommand::new();
+            apply_vmm_thp_env(&mut bwrap_cmd, val);
+            bwrap_cmd.get_args().to_vec()
+        };
+
+        let enabled_args = build_args(Some(OsStr::new("1")));
+        assert!(
+            enabled_args
+                .windows(3)
+                .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP" && w[2] == "1")
+        );
+
+        for disabled in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("true")),
+            Some(OsStr::new(" 1 ")),
+        ] {
+            let args = build_args(disabled);
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP"),
+                "unexpected BOXLITE_VMM_USE_THP for {disabled:?}"
+            );
+        }
     }
 
     #[test]

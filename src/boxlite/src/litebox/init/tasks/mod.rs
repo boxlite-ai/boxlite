@@ -35,9 +35,19 @@ mod guest_entrypoint;
 mod guest_init;
 mod guest_rootfs;
 mod port_publish;
+pub(crate) mod snapshot_template;
 mod vmm_attach;
 mod vmm_spawn;
+pub(crate) use container_rootfs::target_disk_size;
+#[cfg_attr(
+    not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
+    allow(unused_imports)
+)]
+pub(crate) use container_rootfs::{image_for_new_disk, pinned_ref};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use guest_init::container_resources;
 pub(in crate::litebox) use vmm_spawn::build_network_backend;
+pub(crate) use vmm_spawn::{build_guest_env, resolve_native_hotplug_mib};
 
 use super::types::InitPipelineContext;
 use crate::runtime::id::BoxID;

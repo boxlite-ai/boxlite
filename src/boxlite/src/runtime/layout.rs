@@ -63,6 +63,9 @@ pub mod dirs {
         reason = "used by checkpoint staging and restore in subsequent PRs"
     )]
     pub const CHECKPOINT_DIR: &str = "checkpoint";
+
+    /// Subdirectory for published application snapshot templates.
+    pub const APP_SNAPSHOTS_DIR: &str = "app-snapshots";
 }
 
 /// Configuration for filesystem layout behavior.
@@ -256,6 +259,11 @@ impl FilesystemLayout {
     /// temp files on the same filesystem as the final destination.
     pub fn temp_dir(&self) -> PathBuf {
         self.home_dir.join("tmp")
+    }
+
+    /// Default root directory for published application snapshot templates: ~/.boxlite/app-snapshots
+    pub fn app_snapshots_dir(&self) -> PathBuf {
+        self.home_dir.join(dirs::APP_SNAPSHOTS_DIR)
     }
 
     /// Initialize the filesystem structure.

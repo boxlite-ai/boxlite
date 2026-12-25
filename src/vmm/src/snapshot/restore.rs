@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -15,7 +16,7 @@ use super::{
     state::VcpuRecord,
 };
 use crate::{
-    Error, RestoreConfig, Result, Vm,
+    Error, OpenedDisk, RestoreConfig, Result, Vm,
     cpu_features::{X86MemoryCaps, check_nested_virtualization, check_snapshot_cpu_compat},
     devices::{
         Filesystem, add_hotplug_device, add_restorable_devices, add_slot_device,
@@ -47,11 +48,21 @@ pub(crate) fn from_paths(
     config: RestoreConfig,
     console: Box<dyn Write + Send>,
 ) -> Result<Vm<KvmVm>> {
+    from_paths_with_opened_disks(state_path, memory_path, config, console, HashMap::new())
+}
+
+pub(crate) fn from_paths_with_opened_disks(
+    state_path: &Path,
+    memory_path: &Path,
+    config: RestoreConfig,
+    console: Box<dyn Write + Send>,
+    opened_disks: HashMap<String, OpenedDisk>,
+) -> Result<Vm<KvmVm>> {
     from_paths_with_devices(
         state_path,
         memory_path,
         prepare_kvm,
-        Some((&config, console)),
+        Some((&config, console, opened_disks)),
     )
 }
 
@@ -78,6 +89,12 @@ where
     )
 }
 
+type RestoreDevices<'a> = (
+    &'a RestoreConfig,
+    Box<dyn Write + Send>,
+    HashMap<String, OpenedDisk>,
+);
+
 fn from_paths_with_devices<H, C>(
     state_path: &Path,
     memory_path: &Path,
@@ -87,7 +104,7 @@ fn from_paths_with_devices<H, C>(
         &[VcpuRecord],
         Nesting,
     ) -> Result<C>,
-    devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
+    devices: Option<RestoreDevices<'_>>,
 ) -> Result<Vm<H>>
 where
     H: X86Vm + 'static,
@@ -271,6 +288,31 @@ where
     H: X86Vm + 'static,
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
+    from_readers_with_opened_disks(
+        state_reader,
+        memory_reader,
+        memory_len,
+        config,
+        console,
+        HashMap::new(),
+        prepare,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn from_readers_with_opened_disks<H, C>(
+    state_reader: &mut impl Read,
+    memory_reader: &mut impl Read,
+    memory_len: Option<u64>,
+    config: &RestoreConfig,
+    console: Box<dyn Write + Send>,
+    opened_disks: HashMap<String, OpenedDisk>,
+    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>) -> Result<C>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
     let header = Header::read(state_reader)?;
     from_header_with_devices(
         header,
@@ -278,7 +320,7 @@ where
         memory_len,
         |ranges, _, _, hotplug| read_ram_and_hotplug(ranges, hotplug, memory_reader),
         |ranges, hotplug, _, _| prepare(ranges, hotplug),
-        Some((config, console)),
+        Some((config, console, opened_disks)),
     )
 }
 
@@ -314,7 +356,7 @@ pub(super) fn from_header_with_devices<H, C>(
         &[VcpuRecord],
         Nesting,
     ) -> Result<C>,
-    devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
+    devices: Option<RestoreDevices<'_>>,
 ) -> Result<Vm<H>>
 where
     H: X86Vm + 'static,
@@ -349,7 +391,7 @@ where
         )));
     }
     let nesting = machine.nesting();
-    if let Some((config, _)) = &devices {
+    if let Some((config, _, _)) = &devices {
         config.validate()?;
         if nesting != Nesting::Disabled && !config.nested_virtualization {
             return Err(Error::Snapshot(io::Error::new(
@@ -371,7 +413,7 @@ where
         expected_memory_len,
         machine.hotplug.take(),
     )?;
-    if let Some((config, console)) = devices {
+    if let Some((config, console, mut opened_disks)) = devices {
         let (writer, worker) =
             ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;
         // The chipset matches device snapshots by name, so the saved device list
@@ -398,7 +440,14 @@ where
                     writer.clone(),
                     config.vsock.as_ref(),
                     config.network.as_ref(),
+                    &mut opened_disks,
                 )?;
+                if let Some((block_id, _)) = opened_disks.drain().next() {
+                    return Err(Error::Snapshot(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unexpected pre-opened disk {block_id:?}"),
+                    )));
+                }
                 if snapshot_has_console {
                     add_slot_device(&mut slots, &mut used, |slot| {
                         virtio_console::add(chipset, &ctx, slot, writer)

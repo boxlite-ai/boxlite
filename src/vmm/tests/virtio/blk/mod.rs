@@ -1182,3 +1182,106 @@ fn a_grow_sent_while_inactive_waits_for_the_next_activation() {
     assert_eq!(fixture.capacity(), 2 * IMAGE_BYTES / SECTOR_SIZE);
     assert_eq!(fixture.config_raised(), 1);
 }
+
+#[test]
+fn opened_disk_reuses_backend_and_rejects_read_only_mismatch() {
+    use crate::{
+        RestoreConfig,
+        chipset::ChipsetBuilder,
+        config::DiskConfig,
+        control::{ControlRegistry, OpenedDisk},
+        error::Error,
+        memory::GuestRam,
+        mock_vm::MockVm,
+        virtio::{DeviceContext, mmio::Slots},
+    };
+
+    let dir = tempdir().unwrap();
+    let rw_path = raw_image(dir.path());
+    let ro_path = dir.path().join("readonly.raw");
+    std::fs::copy(&rw_path, &ro_path).unwrap();
+
+    // Direct backend inspection via OpenedDisk::into_backend.
+    let direct = OpenedDisk::open(&ro_path, DiskFormat::Raw, true)
+        .unwrap()
+        .into_backend();
+    assert!(direct.disk_info().read_only);
+    assert_eq!(
+        direct.disk_info().capacity_sectors,
+        IMAGE_BYTES / SECTOR_SIZE
+    );
+
+    // Pre-open rw disk, remove path so reopening would fail, then attach.
+    let opened_rw = OpenedDisk::open(&rw_path, DiskFormat::Raw, false).unwrap();
+    std::fs::remove_file(&rw_path).unwrap();
+
+    let events = EventLoop::new().unwrap();
+    let workers = VirtioWorkers::new(events.sender()).unwrap();
+    let host = Arc::new(MockVm::new());
+    let ram = GuestRam::new(&[(GuestAddress(0), 4096)]).unwrap();
+    let mut chipset = ChipsetBuilder::new(host, events.sender());
+    let mut controls = ControlRegistry::default();
+    let mut ctx = DeviceContext {
+        memory: ram.memory(),
+        workers: &workers,
+        controls: &mut controls,
+    };
+    let mut slots = Slots::new();
+
+    let rw_cfg = DiskConfig {
+        block_id: "root".into(),
+        path: rw_path,
+        format: DiskFormat::Raw,
+        read_only: false,
+    };
+    super::add_disk_with_opened(
+        &mut chipset,
+        &mut ctx,
+        &rw_cfg,
+        0,
+        slots.take().unwrap(),
+        Some(opened_rw),
+    )
+    .unwrap();
+
+    // Mismatched read_only must fail before registering the disk control channel.
+    let opened_ro = OpenedDisk::open(&ro_path, DiskFormat::Raw, true).unwrap();
+    let mismatch_cfg = DiskConfig {
+        block_id: "mismatch".into(),
+        path: ro_path,
+        format: DiskFormat::Raw,
+        read_only: false,
+    };
+    let err = super::add_disk_with_opened(
+        &mut chipset,
+        &mut ctx,
+        &mismatch_cfg,
+        1,
+        slots.take().unwrap(),
+        Some(opened_ro),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::OpenDisk { ref source, .. }
+                if source.kind() == io::ErrorKind::InvalidInput
+                    && source.to_string().contains("read_only")
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // Exhaustive destructure guarantees RestoreConfig carries no THP field.
+    let RestoreConfig {
+        disks,
+        filesystem,
+        rebind_fs_roots,
+        vsock,
+        network,
+    } = RestoreConfig::default();
+    assert!(disks.is_empty());
+    assert!(filesystem.is_none());
+    assert!(!rebind_fs_roots);
+    assert!(vsock.is_none());
+    assert!(network.is_none());
+}
