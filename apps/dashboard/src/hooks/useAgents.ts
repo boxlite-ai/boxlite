@@ -123,6 +123,8 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   const [live, setLive] = useState(NOTHING_LIVE)
   useEffect(() => {
     if (!listening) return
+    // Text of the turn before must not look like the reply to a new message.
+    setLive(NOTHING_LIVE)
     const stop = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     let reading = false

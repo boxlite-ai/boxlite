@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { z } from 'zod'
-import { NetworkMode } from '@boxlite-ai/api-client'
+import { NetworkMode, type Box } from '@boxlite-ai/api-client'
 import { Button } from '@/components/ui/button'
 import { ExternalLink } from '@/components/ui/icon'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
@@ -36,6 +36,8 @@ function useLinks(boxId: string) {
   return [links, save] as const
 }
 
+const isOpen = (box: Box) => box.network?.inbound.mode === NetworkMode.ENABLED
+
 /** Shows an app the Box serves. A tunnel is public, so it opens only when the person asks for it. */
 export function AgentPreview({ boxId, active, working }: { boxId: string; active: boolean; working: boolean }) {
   const client = useApi()
@@ -52,19 +54,34 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
     placeholderData: (previous) => previous,
     enabled: active,
   })
+  /** Turning inbound access on opens every earlier link again, so the page says so before it does. */
+  const closed = box.data && !isOpen(box.data)
   const share = useMutation({
-    mutationFn: async (port: number) => {
-      await client.setBoxInboundMode(org, boxId, NetworkMode.ENABLED)
+    mutationFn: async ({ port, agreed }: { port: number; agreed: boolean }) => {
+      // Someone may have turned inbound access off since the page read it.
+      const { data } = await box.refetch({ throwOnError: true })
+      if (!data || !isOpen(data)) {
+        if (!agreed) return
+        await client.setBoxInboundMode(org, boxId, NetworkMode.ENABLED)
+      }
       return (await client.prepareBoxTunnel(org, boxId, port, true)).uri
     },
-    onSuccess: (uri, port) => setLinks({ ...links, [port]: uri }),
+    onMutate: () => {
+      stop.reset()
+    },
+    onSuccess: (uri, { port }) => uri && setLinks({ ...links, [port]: uri }),
     // Inbound access can be on even when making the link failed.
     onSettled: () => box.refetch(),
   })
   const stop = useMutation({
     mutationFn: (port: number) => client.revokeBoxTunnel(org, boxId, port),
+    onMutate: () => {
+      share.reset()
+    },
     onSuccess: (_, port) => setLinks(Object.fromEntries(Object.entries(links).filter(([key]) => key !== String(port)))),
   })
+  // One at a time: a click for another port would lose track of the link this one makes or closes.
+  const busy = share.isPending || stop.isPending
   const port = ports.data?.find((item) => item === picked) ?? ports.data?.[0]
   const failure = share.error ?? stop.error ?? (ports.data ? null : ports.error) ?? (box.data ? null : box.error)
   const alert = failure && (
@@ -104,19 +121,21 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
         {link && (
           <div className="ml-auto flex flex-wrap items-center gap-1">
             <span className="px-2 text-meta text-muted-foreground">Public link</span>
-            <Button asChild size="sm" variant="quiet">
-              <a href={link} target="_blank" rel="noreferrer">
-                Open in a new tab
-                <ExternalLink />
-              </a>
-            </Button>
-            <Button size="sm" variant="outline" disabled={stop.isPending} onClick={() => stop.mutate(port)}>
+            {!closed && (
+              <Button asChild size="sm" variant="quiet">
+                <a href={link} target="_blank" rel="noreferrer">
+                  Open in a new tab
+                  <ExternalLink />
+                </a>
+              </Button>
+            )}
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => stop.mutate(port)}>
               {stop.isPending ? 'Stopping…' : 'Stop sharing'}
             </Button>
           </div>
         )}
       </div>
-      {link ? (
+      {link && !closed ? (
         <>
           {alert}
           <iframe
@@ -134,8 +153,8 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
             An app is running on port {port}. To show it here, BoxLite makes a public link that anyone who has it can
             open.
           </p>
-          {box.data?.network?.inbound.mode === NetworkMode.DISABLED && (
-            <p>
+          {closed && (
+            <p role="status">
               This also turns on inbound access for the Box. Public links made earlier for its other ports open again.
             </p>
           )}
@@ -146,18 +165,18 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
             </Button>
           ) : (
             // The Box's settings decide what the text above has to say.
-            <Button disabled={share.isPending || !box.data} onClick={() => share.mutate(port)}>
+            <Button disabled={busy || !box.data} onClick={() => share.mutate({ port, agreed: !!closed })}>
               {share.isPending ? 'Opening…' : 'Make a public link'}
             </Button>
           )}
-          {box.data?.network?.inbound.mode === NetworkMode.ENABLED && (
+          {box.data && !closed && (
             <div className="grid justify-items-center gap-1 text-meta text-muted-foreground">
               {stop.isSuccess && stop.variables === port ? (
                 <p role="status">No public link is open for this port.</p>
               ) : (
                 <>
                   <p>A link made in another browser may still be open.</p>
-                  <Button size="sm" variant="quiet" disabled={stop.isPending} onClick={() => stop.mutate(port)}>
+                  <Button size="sm" variant="quiet" disabled={busy} onClick={() => stop.mutate(port)}>
                     {stop.isPending ? 'Turning off…' : 'Turn it off'}
                   </Button>
                 </>
