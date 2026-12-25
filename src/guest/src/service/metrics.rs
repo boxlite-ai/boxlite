@@ -19,14 +19,12 @@ fn collect_metrics_from(disk_rootfs: Option<&Path>, meminfo: &Path) -> GetMetric
         memory_total_bytes,
         disk_used_bytes,
         disk_total_bytes,
-        collected_at_monotonic_ns: read_monotonic_ns(),
-        ..Default::default()
     }
 }
 
 /// Read `(memory_used_bytes, memory_total_bytes)` from `/proc/meminfo`.
 ///
-/// `memory_used_bytes = MemTotal - MemAvailable`, matching `free -m` and E2B/Daytona semantics.
+/// `memory_used_bytes = MemTotal - MemAvailable`, matching `free -m` semantics.
 pub(super) fn read_meminfo(path: &Path) -> (Option<u64>, Option<u64>) {
     let Ok(text) = fs::read_to_string(path) else {
         return (None, None);
@@ -86,23 +84,6 @@ pub(super) fn read_disk_statvfs(path: &Path) -> Option<(u64, u64)> {
     Some((used, total))
 }
 
-fn read_monotonic_ns() -> u64 {
-    let mut ts = nix::libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid writable timespec for `clock_gettime`.
-    if unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0;
-    }
-    if ts.tv_sec < 0 || ts.tv_nsec < 0 {
-        return 0;
-    }
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,7 +118,6 @@ Buffers:          10000 kB
         assert_eq!(sample.memory_total_bytes, Some(2048 * 1024));
         assert!(sample.disk_total_bytes.is_some());
         assert!(sample.disk_used_bytes.is_some());
-        assert!(sample.collected_at_monotonic_ns > 0);
         let no_disk = collect_metrics_from(None, &meminfo);
         assert_eq!(no_disk.disk_used_bytes, None);
         assert_eq!(no_disk.disk_total_bytes, None);

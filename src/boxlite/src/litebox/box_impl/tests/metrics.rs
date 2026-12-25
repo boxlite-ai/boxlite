@@ -277,31 +277,19 @@ async fn metrics_refuses_non_running_boxes_without_waking() {
 }
 
 #[tokio::test]
-async fn metrics_combines_sources_without_deriving_cpu_from_raw_counters() {
+async fn metrics_combines_guest_and_network_sources() {
     let guest = MockMetricsGuest::new(vec![
         Ok(GetMetricsResponse {
-            cpu_usage_usec: Some(100_000),
-            cpu_quota_us: Some(50_000),
-            cpu_period_us: Some(100_000),
-            cpu_count: 1,
             memory_used_bytes: Some(48 * 1024 * 1024),
             memory_total_bytes: Some(512 * 1024 * 1024),
             disk_used_bytes: Some(100 * 1024 * 1024),
             disk_total_bytes: Some(1024 * 1024 * 1024),
-            collected_at_monotonic_ns: 1_000_000_000,
-            ..Default::default()
         }),
         Ok(GetMetricsResponse {
-            cpu_usage_usec: Some(162_500),
-            cpu_quota_us: Some(50_000),
-            cpu_period_us: Some(100_000),
-            cpu_count: 1,
             memory_used_bytes: Some(50 * 1024 * 1024),
             memory_total_bytes: Some(512 * 1024 * 1024),
             disk_used_bytes: Some(100 * 1024 * 1024),
             disk_total_bytes: Some(1024 * 1024 * 1024),
-            collected_at_monotonic_ns: 1_250_000_000,
-            ..Default::default()
         }),
     ]);
     let tmp = TempDir::new_in("/tmp").unwrap();
@@ -398,16 +386,10 @@ async fn metrics_degrades_legacy_guest_to_none_while_keeping_network_stats() {
 #[tokio::test]
 async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
     let guest = MockMetricsGuest::new(vec![Ok(GetMetricsResponse {
-        cpu_usage_usec: Some(10_000),
-        cpu_quota_us: None,
-        cpu_period_us: None,
-        cpu_count: 1,
         memory_used_bytes: Some(32 * 1024 * 1024),
         memory_total_bytes: Some(512 * 1024 * 1024),
         disk_used_bytes: None,
         disk_total_bytes: None,
-        collected_at_monotonic_ns: 500_000_000,
-        ..Default::default()
     })]);
     let tmp = TempDir::new_in("/tmp").unwrap();
     let (session, server) = spawn_guest(tmp.path(), guest).await;
@@ -437,34 +419,5 @@ async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
     assert_eq!(m.network_tcp_connections, None);
     assert_eq!(m.network_tcp_errors, None);
 
-    server.abort();
-}
-
-#[tokio::test]
-async fn ignores_guest_cpu_even_when_it_reports_a_percentage() {
-    let guest = MockMetricsGuest::new(vec![Ok(GetMetricsResponse {
-        cpu_percent: Some(37.5),
-        ..Default::default()
-    })]);
-    let tmp = TempDir::new_in("/tmp").unwrap();
-    let (session, server) = spawn_guest(tmp.path(), guest).await;
-    let live = LiveState::new(
-        dummy_vm_handle(tmp.path()),
-        session,
-        None,
-        None,
-        BoxMetricsStorage::new(),
-        Disk::new(PathBuf::from("/tmp/dummy.qcow2"), DiskFormat::Qcow2, true),
-        None,
-        #[cfg(target_os = "linux")]
-        None,
-    );
-    let bx = make_box_impl(&tmp, BoxStatus::Running, BoxOptions::default(), Some(live));
-
-    assert_eq!(
-        bx.metrics().await.unwrap().cpu_percent,
-        None,
-        "first host read has no baseline"
-    );
     server.abort();
 }

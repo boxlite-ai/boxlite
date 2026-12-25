@@ -88,7 +88,7 @@ func (b *Box) Metrics(ctx context.Context) (*BoxMetrics, error) {
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
-	code := C.boxlite_box_metrics_v2(handle, C.cbBoxMetricsV2(), handleToPtr(h), &cerr)
+	code := C.boxlite_box_metrics(handle, C.cbBoxMetrics(), handleToPtr(h), &cerr)
 	unlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
@@ -110,7 +110,7 @@ func (b *Box) Metrics(ctx context.Context) (*BoxMetrics, error) {
 	}
 }
 
-type nativeBoxMetrics = C.CBoxMetricsV2
+type nativeBoxMetrics = C.CBoxMetrics
 
 func metricValue[T any](mask, bit uint64, value T) *T {
 	if mask&bit == 0 {
@@ -119,7 +119,7 @@ func metricValue[T any](mask, bit uint64, value T) *T {
 	return &value
 }
 
-func cBoxMetricsV2ToGo(cm *nativeBoxMetrics) BoxMetrics {
+func cBoxMetricsToGo(cm *nativeBoxMetrics) BoxMetrics {
 	mask := uint64(cm.valid_mask)
 	return BoxMetrics{
 		validMask:            mask,

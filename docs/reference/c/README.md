@@ -1457,19 +1457,11 @@ BoxliteErrorCode boxlite_runtime_metrics(
 
 #### boxlite_box_metrics
 
-Get per-box metrics. Prefer `boxlite_box_metrics_v2` (returns `CBoxMetricsV2`
-with `valid_mask` bits `CBOX_METRICS_VALID_*` and disk usage fields) to
-distinguish missing (`N/A`) values from genuine `0` readings; the legacy
-`boxlite_box_metrics` entry point is retained for ABI compatibility.
+Get per-box metrics. Returns `CBoxMetrics` with `valid_mask` bits
+(`CBOX_METRICS_VALID_*`) and guest memory/disk fields to distinguish missing
+(`N/A`) values from genuine `0` readings.
 
 ```c
-BoxliteErrorCode boxlite_box_metrics_v2(
-    CBoxHandle* handle,
-    CBoxMetricsV2Cb cb,
-    void* user_data,
-    CBoxliteError* out_error
-);
-
 BoxliteErrorCode boxlite_box_metrics(
     CBoxHandle* handle,
     CBoxMetricsCb cb,

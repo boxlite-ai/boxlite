@@ -15,7 +15,7 @@ use boxlite::BoxliteError;
 use crate::exec::CExecutionInfoList;
 use crate::images::{CImageDetail, CImageInfoList, CImagePullResult, CImageUsage};
 use crate::info::{CBoxInfo, CBoxInfoList};
-use crate::metrics::{CBoxMetrics, CBoxMetricsV2, CRuntimeMetrics};
+use crate::metrics::{CBoxMetrics, CRuntimeMetrics};
 use crate::registries::{CRegistryCredential, CRegistryCredentialList};
 use crate::volumes::{CVolumeInfo, CVolumeInfoList};
 
@@ -279,12 +279,6 @@ pub type CBoxMetricsCb =
     Option<extern "C" fn(*mut CBoxMetrics, *mut crate::CBoxliteError, *mut c_void)>;
 pub(crate) type CBoxMetricsFn =
     extern "C" fn(*mut CBoxMetrics, *mut crate::CBoxliteError, *mut c_void);
-
-/// Versioned per-box metrics completion with explicit validity mask and disk stats.
-pub type CBoxMetricsV2Cb =
-    Option<extern "C" fn(*mut CBoxMetricsV2, *mut crate::CBoxliteError, *mut c_void)>;
-pub(crate) type CBoxMetricsV2Fn =
-    extern "C" fn(*mut CBoxMetricsV2, *mut crate::CBoxliteError, *mut c_void);
 
 /// Runtime metrics completion.
 pub type CRuntimeMetricsCb =
@@ -615,11 +609,6 @@ pub enum RuntimeEvent {
         cb: CBoxMetricsFn,
         user_data: usize,
         result: Result<CBoxMetrics, BoxliteError>,
-    },
-    MetricsV2 {
-        cb: CBoxMetricsV2Fn,
-        user_data: usize,
-        result: Result<CBoxMetricsV2, BoxliteError>,
     },
     RtMetrics {
         cb: CRuntimeMetricsFn,

@@ -1266,16 +1266,14 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let server = GuestServer::new(GuestLayout::with_base(root.path()));
 
-        // No container registered: returns monotonic clock and omits CPU/disk.
+        // No container registered: omits disk metrics.
         let empty = server
             .get_metrics(Request::new(GetMetricsRequest::default()))
             .await
             .expect("empty guest get_metrics succeeds")
             .into_inner();
-        assert_eq!(empty.cpu_usage_usec, None);
         assert_eq!(empty.disk_used_bytes, None);
         assert_eq!(empty.disk_total_bytes, None);
-        assert!(empty.collected_at_monotonic_ns > 0);
 
         // Register a container with Disk strategy pointing to a real directory.
         let disk_dir = root.path().join("shared_rootfs");
@@ -1298,8 +1296,6 @@ mod tests {
             .into_inner();
         assert!(with_disk.disk_total_bytes.is_some());
         assert!(with_disk.disk_used_bytes.is_some());
-        // CPU accounting belongs to the host.
-        assert_eq!(with_disk.cpu_usage_usec, None);
     }
 
     #[tokio::test]

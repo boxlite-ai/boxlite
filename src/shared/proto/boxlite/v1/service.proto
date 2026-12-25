@@ -336,27 +336,17 @@ message ResizeFilesystemResponse {}
 message GetMetricsRequest {
   // Optional explicit container_id; empty selects the sole container.
   optional string container_id = 1;
-  reserved 2;
 }
 
 message GetMetricsResponse {
-  // CPU fields are kept for interoperability with earlier guests. Hosts ignore them.
-  optional uint64 cpu_usage_usec = 1;
-  optional int64 cpu_quota_us = 2;
-  optional uint64 cpu_period_us = 3;
-  uint32 cpu_count = 4;
   // Guest memory usage in bytes (MemTotal - MemAvailable from /proc/meminfo).
-  optional uint64 memory_used_bytes = 5;
+  optional uint64 memory_used_bytes = 1;
   // Guest total memory in bytes (MemTotal from /proc/meminfo).
-  optional uint64 memory_total_bytes = 6;
-  // Container root disk usage in bytes (statfs on shared_rootfs, Disk strategy only).
-  optional uint64 disk_used_bytes = 7;
+  optional uint64 memory_total_bytes = 2;
+  // Container root disk usage in bytes (statvfs on shared_rootfs, Disk strategy only).
+  optional uint64 disk_used_bytes = 3;
   // Container root disk total capacity in bytes (Disk strategy only).
-  optional uint64 disk_total_bytes = 8;
-  // Guest CLOCK_MONOTONIC timestamp in nanoseconds at collection time.
-  uint64 collected_at_monotonic_ns = 9;
-  // Legacy guest CPU percentage. Host accounting is authoritative.
-  optional float cpu_percent = 10;
+  optional uint64 disk_total_bytes = 4;
 }
 
 message CpuResourcesRequest {

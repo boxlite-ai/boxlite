@@ -70,7 +70,6 @@ pub type CSyncExecResult = exec::CSyncExecResult;
 pub type CBoxInfo = info::CBoxInfo;
 pub type CBoxInfoList = info::CBoxInfoList;
 pub type CBoxMetrics = metrics::CBoxMetrics;
-pub type CBoxMetricsV2 = metrics::CBoxMetricsV2;
 pub type CExecutionHandle = exec::ExecutionHandle;
 pub type CExecutionInfo = exec::CExecutionInfo;
 pub type CExecutionInfoList = exec::CExecutionInfoList;

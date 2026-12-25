@@ -741,27 +741,9 @@ typedef struct CBoxInfoList {
 // Box info list completion.
 typedef void (*CBoxInfoListCb)(struct CBoxInfoList*, CBoxliteError*, void*);
 
-typedef struct CBoxMetrics {
-  double cpu_percent;
-  int64_t memory_bytes;
-  int commands_executed;
-  int exec_errors;
-  int64_t bytes_sent;
-  int64_t bytes_received;
-  int64_t create_duration_ms;
-  int64_t boot_duration_ms;
-  int64_t network_bytes_sent;
-  int64_t network_bytes_received;
-  int network_tcp_connections;
-  int network_tcp_errors;
-} CBoxMetrics;
-
-// Per-box metrics completion.
-typedef void (*CBoxMetricsCb)(struct CBoxMetrics*, CBoxliteError*, void*);
-
-// Versioned per-box metrics struct that distinguishes missing (`N/A`) values
+// Per-box metrics struct that distinguishes missing (`N/A`) values
 // from real zero readings via `valid_mask` (`CBOX_METRICS_VALID_*` bits).
-typedef struct CBoxMetricsV2 {
+typedef struct CBoxMetrics {
   uint64_t valid_mask;
   double cpu_percent;
   uint64_t memory_bytes;
@@ -778,10 +760,10 @@ typedef struct CBoxMetricsV2 {
   uint64_t network_bytes_received;
   uint64_t network_tcp_connections;
   uint64_t network_tcp_errors;
-} CBoxMetricsV2;
+} CBoxMetrics;
 
-// Versioned per-box metrics completion with explicit validity mask and disk stats.
-typedef void (*CBoxMetricsV2Cb)(struct CBoxMetricsV2*, CBoxliteError*, void*);
+// Per-box metrics completion.
+typedef void (*CBoxMetricsCb)(struct CBoxMetrics*, CBoxliteError*, void*);
 
 typedef struct CRuntimeMetrics {
   int boxes_created_total;
@@ -1827,11 +1809,6 @@ enum BoxliteErrorCode boxlite_box_metrics(CBoxHandle *handle,
                                           CBoxMetricsCb cb,
                                           void *user_data,
                                           CBoxliteError *out_error);
-
-enum BoxliteErrorCode boxlite_box_metrics_v2(CBoxHandle *handle,
-                                             CBoxMetricsV2Cb cb,
-                                             void *user_data,
-                                             CBoxliteError *out_error);
 
 enum BoxliteErrorCode boxlite_runtime_metrics(CBoxliteRuntime *runtime,
                                               CRuntimeMetricsCb cb,

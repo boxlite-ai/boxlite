@@ -13,7 +13,7 @@ func TestRunnerMetricsResponse(t *testing.T) {
 		if present {
 			sample.valid_mask = ^sample.valid_mask
 		}
-		data, err := json.Marshal(cBoxMetricsV2ToGo(&sample).RunnerResponse())
+		data, err := json.Marshal(cBoxMetricsToGo(&sample).RunnerResponse())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -38,7 +38,7 @@ func TestRunnerMetricsResponse(t *testing.T) {
 	}
 	sample.valid_mask = 1 // CPU only
 	sample.cpu_percent = 25
-	got := cBoxMetricsV2ToGo(&sample).RunnerResponse()
+	got := cBoxMetricsToGo(&sample).RunnerResponse()
 	if got.CPUPercent == nil || *got.CPUPercent != 25 || got.MemoryBytes != nil {
 		t.Fatalf("mixed sample: %+v", got)
 	}

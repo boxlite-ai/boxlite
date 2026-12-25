@@ -554,8 +554,8 @@ func goBoxliteOnInfoList(list *C.CBoxInfoList, errPtr *C.CBoxliteError, userData
 
 // ─── Metrics callbacks ─────────────────────────────────────────────────────
 
-//export goBoxliteOnBoxMetricsV2
-func goBoxliteOnBoxMetricsV2(m *C.CBoxMetricsV2, errPtr *C.CBoxliteError, userData unsafe.Pointer) {
+//export goBoxliteOnBoxMetrics
+func goBoxliteOnBoxMetrics(m *C.CBoxMetrics, errPtr *C.CBoxliteError, userData unsafe.Pointer) {
 	h := ptrToHandle(userData)
 	if h == 0 {
 		return
@@ -577,7 +577,7 @@ func goBoxliteOnBoxMetricsV2(m *C.CBoxMetricsV2, errPtr *C.CBoxliteError, userDa
 		ch <- boxMetricsResult{}
 		return
 	}
-	v := cBoxMetricsV2ToGo(m)
+	v := cBoxMetricsToGo(m)
 	ch <- boxMetricsResult{value: &v}
 }
 
