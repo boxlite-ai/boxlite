@@ -78,6 +78,24 @@ func TestOutboundModeRetryAfterFailedEnable(t *testing.T) {
 	receivePolicyProbe(t, upstream, []byte(probePayload))
 }
 
+func TestOutboundModeMarkedNICFailureRequiresExplicitRetry(t *testing.T) {
+	for _, tc := range []struct{ name, disable, enable string }{
+		{"installed", `{"mode":"disabled","deny_net":["a.test"]}`, `{"mode":"enabled","deny_net":[]}`},
+		{"attempted", `{"mode":"disabled"}`, `{"mode":"enabled","deny_net":["a.test"]}`},
+		{"empty", `{"mode":"disabled","deny_net":[]}`, `{"mode":"enabled"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tap := startNetwork(t, nil)
+			replacePolicy(t, tap, tc.disable, http.StatusOK)
+			tap.policy.nic += 1000
+			replacePolicy(t, tap, tc.enable, http.StatusInternalServerError)
+			tap.policy.nic -= 1000
+			replacePolicy(t, tap, `{"mode":"enabled"}`, http.StatusBadRequest)
+			replacePolicy(t, tap, `{"mode":"enabled","deny_net":[]}`, http.StatusOK)
+		})
+	}
+}
+
 func TestOutboundModeNICFailureBlocksTCP(t *testing.T) {
 	cfg := testGvproxyConfig()
 	tap := startNetwork(t, []string{cfg.HostIP})
