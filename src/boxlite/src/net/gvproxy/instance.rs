@@ -1,7 +1,7 @@
 //! GvproxyInstance - High-level wrapper for gvproxy lifecycle management
 //!
 //! This module provides a safe, RAII-style wrapper around gvproxy instances.
-//! Instances are automatically cleaned up when dropped.
+//! Use [`GvproxyInstance::close`] to check that cleanup has completed.
 
 use std::path::{Path, PathBuf};
 
@@ -27,8 +27,8 @@ use super::stats::NetworkStats;
 ///
 /// ## Resource Management
 ///
-/// The instance automatically calls `gvproxy_destroy` when dropped, ensuring
-/// proper cleanup of Go resources and Unix sockets.
+/// [`Self::close`] waits for cleanup and reports failures. Dropping an instance
+/// attempts cleanup if explicit close has not succeeded.
 ///
 /// ## Thread Safety
 ///
@@ -38,13 +38,13 @@ use super::stats::NetworkStats;
 /// ## Example
 ///
 /// `GvproxyInstance` is created internally by BoxLite's gvproxy backend during
-/// box startup. Once initialized, the instance exposes its socket path via
-/// [`GvproxyInstance::socket_path`] and automatically destroys the underlying
-/// gvproxy handle on drop.
+/// box startup. [`Self::socket_path`] retains the configured path after
+/// [`Self::close`] for diagnostics.
 #[derive(Debug)]
 pub struct GvproxyInstance {
     id: i64,
     socket_path: PathBuf,
+    closed: bool,
 }
 
 impl GvproxyInstance {
@@ -66,7 +66,23 @@ impl GvproxyInstance {
 
         tracing::info!(id, ?socket_path, "Created GvproxyInstance");
 
-        Ok(Self { id, socket_path })
+        Ok(Self {
+            id,
+            socket_path,
+            closed: false,
+        })
+    }
+
+    /// Wait for this instance's sockets, forwards and workers to be released.
+    ///
+    /// On timeout the bridge continues cleanup. Retry on the same instance.
+    /// After success, subsequent calls have no effect.
+    pub fn close(&mut self) -> BoxliteResult<()> {
+        if !self.closed {
+            ffi::destroy_instance(self.id)?;
+            self.closed = true;
+        }
+        Ok(())
     }
 
     /// Unix socket path for the network tap interface.
@@ -135,6 +151,9 @@ impl GvproxyInstance {
     /// Call this on an existing gvproxy instance to inspect bandwidth counters
     /// and debugging metrics such as `forward_max_inflight_drop`.
     pub fn get_stats(&self) -> BoxliteResult<NetworkStats> {
+        if self.closed {
+            return Err(BoxliteError::Network("gvproxy instance is closed".into()));
+        }
         // Get JSON from FFI layer
         let json_str = ffi::get_stats_json(self.id)?;
 
@@ -180,15 +199,8 @@ impl GvproxyInstance {
 
 impl Drop for GvproxyInstance {
     fn drop(&mut self) {
-        tracing::debug!(id = self.id, "Dropping GvproxyInstance");
-
-        match ffi::destroy_instance(self.id) {
-            Ok(()) => tracing::debug!(id = self.id, "Successfully destroyed gvproxy instance"),
-            Err(e) => tracing::error!(
-                id = self.id,
-                error = %e,
-                "Failed to destroy gvproxy instance"
-            ),
+        if let Err(error) = self.close() {
+            tracing::error!(id = self.id, %error, "Failed to destroy gvproxy instance");
         }
     }
 }

@@ -21,10 +21,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"sync"
 	"time"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/tcpproxy"
 	logrus "github.com/sirupsen/logrus"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -79,18 +77,12 @@ func decideTCPRoute(destIP net.IP, destPort uint16, filter *AllowNetFilter, secr
 	return tcpRouteBlock
 }
 
-func resolveTCPDestination(localAddress tcpip.Address, nat map[tcpip.Address]tcpip.Address,
-	natLock *sync.Mutex) (net.IP, tcpip.Address) {
-	policyAddress := localAddress
-	dialAddress := localAddress
-
-	natLock.Lock()
-	if replaced, ok := nat[localAddress]; ok {
-		dialAddress = replaced
+func resolveDestination(localAddress tcpip.Address, nat map[tcpip.Address]tcpip.Address) (net.IP, tcpip.Address) {
+	dialAddress, ok := nat[localAddress]
+	if !ok {
+		dialAddress = localAddress
 	}
-	natLock.Unlock()
-
-	addr4 := policyAddress.As4()
+	addr4 := localAddress.As4()
 	return net.IP(addr4[:]), dialAddress
 }
 
@@ -185,13 +177,18 @@ func acquireDialSlot(dialSem chan struct{}, dstIP any, dstPort uint16, hostname 
 	}
 }
 
-func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
-	natLock *sync.Mutex, ec2MetadataAccess bool, snapshot snapshotSource,
+func TCPWithFilter(tasks *networkTasks, s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
+	ec2MetadataAccess bool, snapshot snapshotSource,
 	ca *BoxCA, secretMatcher *SecretHostMatcher) *tcp.Forwarder {
 
 	dialSem := make(chan struct{}, maxInFlightUpstreamDials)
 
 	return tcp.NewForwarder(s, 0, tcpForwarderMaxInFlight, func(r *tcp.ForwarderRequest) {
+		if !tasks.enter() {
+			r.Complete(true)
+			return
+		}
+		defer tasks.workers.Done()
 		current := snapshot()
 		if current.policy.Mode == "disabled" {
 			r.Complete(true)
@@ -207,7 +204,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 
 		// Policy checks must see the pre-NAT destination (for example the host alias IP),
 		// while the actual outbound dial uses any NAT-translated address (for example 127.0.0.1).
-		destIP, dialAddress := resolveTCPDestination(localAddress, nat, natLock)
+		destIP, dialAddress := resolveDestination(localAddress, nat)
 		destPort := r.ID().LocalPort
 		target := egressTarget{
 			PolicyIP:     netip.AddrFrom4(localAddress.As4()),
@@ -218,10 +215,10 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 
 		switch decideTCPRoute(destIP, destPort, filter, secretMatcher) {
 		case tcpRouteStandardForward:
-			standardForward(r, dialer.byAddress(target), dialSem)
+			standardForward(tasks.ctx, r, dialer.byAddress(target), dialSem)
 			return
 		case tcpRouteInspect:
-			inspectAndForward(r, target, filter, dialer, ca, secretMatcher, dialSem)
+			inspectAndForward(tasks.ctx, r, target, filter, dialer, ca, secretMatcher, dialSem)
 			return
 		default:
 			// No matching rule: block
@@ -238,7 +235,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 // failures return a real RST (ECONNREFUSED) to the guest. The dialSem slot is
 // acquired non-blockingly before dialing and released immediately once dial
 // returns, before endpoint creation or relay begins.
-func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan struct{}) {
+func standardForward(ctx context.Context, r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan struct{}) {
 	releaseDialSlot, ok := acquireDialSlot(dialSem, r.ID().LocalAddress, r.ID().LocalPort, "")
 	if !ok {
 		r.Complete(true)
@@ -246,7 +243,7 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan st
 	}
 	defer releaseDialSlot()
 
-	dialCtx, cancel := context.WithTimeout(context.Background(), upstreamDialTimeout)
+	dialCtx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 	outbound, err := dial(dialCtx)
 	cancel()
 	releaseDialSlot()
@@ -270,19 +267,14 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan st
 	}
 	r.Complete(false)
 
-	remote := tcpproxy.DialProxy{
-		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-			return outbound, nil
-		},
-	}
-	remote.HandleConn(gonet.NewTCPConn(&wq, ep))
+	relay(ctx, gonet.NewTCPConn(&wq, ep), outbound)
 }
 
 // inspectAndForward: Accept → Peek SNI/Host → decide → Dial → relay.
 // The flow is reversed from upstream because we need to read from the guest
 // before deciding whether, and where, to connect. dialSem is only acquired
 // around the upstream dial itself and never held during peek or relay.
-func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
+func inspectAndForward(ctx context.Context, r *tcp.ForwarderRequest, target egressTarget,
 	filter *AllowNetFilter, dialer *egressDialer, ca *BoxCA, secretMatcher *SecretHostMatcher,
 	dialSem chan struct{}) {
 	destIP := net.IP(target.PolicyIP.AsSlice())
@@ -300,6 +292,11 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 		return
 	}
 	guestConn := gonet.NewTCPConn(&wq, ep)
+	stop := context.AfterFunc(ctx, func() {
+		_ = guestConn.SetDeadline(time.Now())
+		_ = guestConn.Close()
+	})
+	defer stop()
 
 	// Step 2: Peek to extract hostname (non-consuming read via bufio.Reader).
 	// Canonicalized once here; an IP literal in SNI/Host becomes "" and can
@@ -346,15 +343,15 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 			"hostname":    hostname,
 			"num_secrets": len(secrets),
 		}).Debug("MITM: intercepting for secret injection")
-		boundedDial := func(ctx context.Context) (net.Conn, error) {
+		boundedDial := func(dialCtx context.Context) (net.Conn, error) {
 			releaseDialSlot, ok := acquireDialSlot(dialSem, destIP, destPort, hostname)
 			if !ok {
 				return nil, errUpstreamDialLimitReached
 			}
 			defer releaseDialSlot()
-			return dial(ctx)
+			return dial(dialCtx)
 		}
-		mitmAndForward(bufferedGuest, hostname, boundedDial, ca, secrets)
+		mitmAndForward(ctx, bufferedGuest, hostname, boundedDial, ca, secrets)
 		return
 	case tcpInspectForward:
 		logrus.WithFields(fields).Debug("allowNet TCP: allowed")
@@ -372,7 +369,7 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 	defer releaseDialSlot()
 
 	// Both bound dialers own the setup deadline, including MITM redials.
-	outbound, err := dial(context.Background())
+	outbound, err := dial(ctx)
 	releaseDialSlot()
 	if err != nil {
 		logrus.WithFields(fields).WithField("error", err).Trace("allowNet TCP: upstream dial failed")
@@ -380,15 +377,32 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 		return
 	}
 
-	// Step 5: Relay using tcpproxy.DialProxy (same as standardForward). The
-	// bufio.Reader wrapper replays the peeked bytes as DialProxy copies
-	// guest→server.
-	remote := tcpproxy.DialProxy{
-		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-			return outbound, nil
-		},
+	relay(ctx, bufferedGuest, outbound)
+}
+
+// Finish both directions before releasing either endpoint's owner.
+func relay(ctx context.Context, a, b net.Conn) {
+	done := make(chan struct{}, 2)
+	copyStream := func(to, from net.Conn) {
+		_, _ = io.Copy(to, from)
+		done <- struct{}{}
 	}
-	remote.HandleConn(bufferedGuest)
+	go copyStream(a, b)
+	go copyStream(b, a)
+	remaining := 2
+	select {
+	case <-ctx.Done():
+	case <-done:
+		remaining--
+	}
+	// A gonet read can wait on a registered waiter even after Close.
+	_ = a.SetDeadline(time.Now())
+	_ = b.SetDeadline(time.Now())
+	_ = a.Close()
+	_ = b.Close()
+	for range remaining {
+		<-done
+	}
 }
 
 func egressName(e tcpEgress) string {

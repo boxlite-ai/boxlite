@@ -193,6 +193,21 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             None
         };
 
+        // BoxBuilder checked the previous PID under the Box lifecycle lock.
+        // Recovery can clear both shim.pid and started_at on a stopped box.
+        if let Some(backend) = &network_backend
+            && (!inputs.never_started
+                || inputs.reuse_rootfs
+                || inputs.checkpoint_restore
+                || crate::util::PidFileReader::at(inputs.layout.pid_file_path())
+                    .read()
+                    .is_ok())
+        {
+            // A Linux launcher can exit before its sandbox drains.
+            crate::jailer::verify_jailed_cgroup_empty_if_available(&box_id)?;
+            backend.prepare_restart()?;
+        }
+
         let (vm, mut ctx) = if inputs.checkpoint_restore {
             let controller = build_controller(&box_id, &inputs)?;
             let pinned = disks.take().ok_or_else(|| {
@@ -837,6 +852,80 @@ mod tests {
 
     tokio::task_local! {
         pub(super) static START_VM: fn(&InstanceSpec) -> BoxliteResult<()>;
+    }
+
+    #[cfg(feature = "gvproxy")]
+    #[tokio::test]
+    async fn gvproxy_restart_preserves_occupied_paths_and_recovers_stale_sockets() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::{UnixDatagram, UnixListener};
+
+        for occupied in [
+            "stale",
+            "retry",
+            "recovered",
+            "fresh",
+            "data",
+            "control",
+            "file",
+            "symlink",
+        ] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let (ctx, layout, _) =
+                super::super::guest_connect::tests::test_guest_connect_ctx(dir.path(), false);
+            {
+                let mut ctx = ctx.lock().await;
+                ctx.config.options.network = NetworkSpec::default();
+                ctx.never_started = matches!(occupied, "retry" | "recovered" | "fresh");
+                ctx.reuse_rootfs = occupied == "recovered";
+            }
+            if occupied == "retry" {
+                std::fs::write(layout.pid_file_path(), "99999999\n123\n").unwrap();
+            }
+            let data = layout.net_backend_socket_path();
+            let control = crate::net::gvproxy::control_socket_path(&data);
+            let listener = (occupied == "control").then_some(UnixListener::bind(&control).unwrap());
+            let mut peer = None;
+            match occupied {
+                "file" => std::fs::write(&data, "not a socket").unwrap(),
+                "symlink" => std::os::unix::fs::symlink(&control, &data).unwrap(),
+                _ => {
+                    peer = (occupied == "data").then_some(UnixDatagram::bind(&data).unwrap());
+                }
+            }
+            let inodes = || {
+                [
+                    data.symlink_metadata().unwrap().ino(),
+                    control.symlink_metadata().unwrap().ino(),
+                ]
+            };
+            let before = inodes();
+            let result = START_VM
+                .scope(
+                    |spec| {
+                        let network = spec.network_backend_spec.as_ref().unwrap();
+                        crate::net::gvproxy::GvproxyInstance::from_config(network)?;
+                        Ok(())
+                    },
+                    Box::new(VmmSpawnTask).run(ctx),
+                )
+                .await;
+            if matches!(occupied, "stale" | "retry" | "recovered") {
+                result.expect("stale sockets should not block a restart");
+            } else {
+                assert!(result.is_err(), "overwrote protected {occupied} path");
+                assert_eq!(inodes(), before);
+            }
+            if let Some(listener) = listener {
+                listener.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+            drop(peer);
+            layout.sockets().remove();
+        }
     }
 
     #[tokio::test(start_paused = true)]

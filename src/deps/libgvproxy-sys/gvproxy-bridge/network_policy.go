@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
-	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -89,11 +88,8 @@ type outboundPolicyController struct {
 	legacyNICRetry bool
 }
 
-func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
-	s, err := stackOf(vn)
-	if err != nil {
-		return nil, err
-	}
+func newOutboundPolicyController(vn *virtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
+	s := vn.stack
 	nics := s.NICInfo()
 	if len(nics) != 1 {
 		return nil, fmt.Errorf("policy updates require one guest NIC, got %d", len(nics))
@@ -107,7 +103,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 		return nil, err
 	}
 	p.publish(snapshot, "pending")
-	if err := installOutboundHandlers(p.stack, config, config.Ec2MetadataAccess, p.active.Load, ca, secrets); err != nil {
+	if err := installOutboundHandlers(&vn.tasks, p.stack, config, config.Ec2MetadataAccess, p.active.Load, ca, secrets); err != nil {
 		return nil, err
 	}
 	if initial.Mode == "disabled" {

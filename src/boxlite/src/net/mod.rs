@@ -437,6 +437,12 @@ pub trait NetworkBackend: Send + Sync + std::fmt::Debug {
     /// A human-readable name for this backend (e.g. `"gvisor-tap-vsock"`).
     fn name(&self) -> &'static str;
 
+    /// Reclaim endpoints left by an exited shim. Call only under the Box
+    /// lifecycle lock after verifying that the previous shim has stopped.
+    fn prepare_restart(&self) -> BoxliteResult<()> {
+        Ok(())
+    }
+
     /// Produce the wire [`NetworkBackendSpec`] the shim uses to stand up this
     /// backend's server — reading the backend's held config and minting any
     /// backend-specific material (e.g. gvproxy's MITM CA).

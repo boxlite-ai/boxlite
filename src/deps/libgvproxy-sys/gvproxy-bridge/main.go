@@ -15,6 +15,7 @@ import "C"
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -27,9 +28,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/transport"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
-	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	logrus "github.com/sirupsen/logrus"
 )
 
@@ -144,7 +143,7 @@ func gvproxy_set_log_callback(callback unsafe.Pointer) {
 		logrus.SetOutput(io.Discard) // Discard direct output, only use hook to forward to Rust
 		logrus.AddHook(&RustTracingLogrusHook{})
 
-		// Redirect standard log package to Rust tracing (for vendored code like tcpproxy)
+		// Redirect standard log package to Rust tracing
 		log.SetOutput(&RustTracingWriter{})
 		log.SetFlags(0) // Rust tracing adds its own timestamp and prefix
 	} else {
@@ -203,20 +202,6 @@ type GvproxyConfig struct {
 	// RateLimit, when set, shapes the guest link in both directions. Absent or
 	// zero-sized in a direction means that direction is unlimited. See shaper.go.
 	RateLimit *RateLimitConfig `json:"rate_limit,omitempty"`
-}
-
-// GvproxyInstance tracks a running gvisor-tap-vsock instance
-type GvproxyInstance struct {
-	ID            int64
-	SocketPath    string
-	Config        *types.Configuration
-	Cancel        context.CancelFunc
-	conn          net.Conn                       // For macOS UnixDgram (VFKit)
-	listener      net.Listener                   // For Linux UnixStream (Qemu)
-	vn            *virtualnetwork.VirtualNetwork // Virtual network for stats collection
-	vnMu          sync.RWMutex                   // Protects vn field
-	ca            *BoxCA                         // Per-box MITM CA (nil if no secrets)
-	secretMatcher *SecretHostMatcher             // Hostname→secrets lookup (nil if no secrets)
 }
 
 // buildDNSZones converts the zones the caller configures (the
@@ -303,283 +288,119 @@ func gvproxy_create(configJSON *C.char, errOut **C.char) C.longlong {
 		return -1
 	}
 
-	// Reject a bad rate limit outright rather than letting part of it apply.
-	if err := config.RateLimit.Validate(); err != nil {
-		logrus.WithError(err).Error("Invalid gvproxy rate limit config")
+	id, err := createNetwork(context.Background(), config)
+	if err != nil {
 		setErr(err)
 		return -1
 	}
+	return C.longlong(id)
+}
 
-	instancesMu.Lock()
-	id := nextID
-	nextID++
-	instancesMu.Unlock()
-
-	// Use caller-provided socket path (unique per box)
-	socketPath := config.SocketPath
-	if socketPath == "" {
-		logrus.Error("socket_path is required in GvproxyConfig")
-		setErr(fmt.Errorf("socket_path is required in GvproxyConfig"))
-		return -1
+// Build synchronously. A handle becomes visible only after the policy and
+// both sockets are ready. Every failure uses the same teardown as release.
+func createNetwork(ctx context.Context, config GvproxyConfig) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
 	}
-
-	// Remove stale socket from a previous crash (safe: path is unique per box)
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		logrus.WithFields(logrus.Fields{"error": err, "path": socketPath}).Warn("Failed to remove existing socket")
+	if err := config.RateLimit.Validate(); err != nil {
+		return -1, err
 	}
-
-	// Platform-specific protocol selection
-	var protocol types.Protocol
+	if config.SocketPath == "" {
+		return -1, errors.New("socket_path is required in GvproxyConfig")
+	}
+	var ca *BoxCA
+	var matcher *SecretHostMatcher
+	if config.CACertPEM != "" && config.CAKeyPEM != "" {
+		var err error
+		ca, err = NewBoxCAFromPEM([]byte(config.CACertPEM), []byte(config.CAKeyPEM))
+		if err != nil {
+			return -1, fmt.Errorf("MITM: failed to parse CA from config: %w", err)
+		}
+		matcher = NewSecretHostMatcher(config.Secrets)
+	}
+	var protocol types.Protocol = types.QemuProtocol
 	if runtime.GOOS == "darwin" {
 		protocol = types.VfkitProtocol
-	} else {
-		protocol = types.QemuProtocol
 	}
-
-	// Create gvisor-tap-vsock configuration from provided config
 	tapConfig := buildTapConfig(config, protocol)
-
-	// Set CaptureFile if provided
-	if config.CaptureFile != nil && *config.CaptureFile != "" {
+	if config.CaptureFile != nil {
 		tapConfig.CaptureFile = *config.CaptureFile
-		logrus.WithField("capture_file", *config.CaptureFile).Info("Packet capture enabled")
 	}
 
-	// Platform-specific socket creation
-	var conn net.Conn
-	var listener net.Listener
-	var err error
-
-	if runtime.GOOS == "darwin" {
-		// macOS: Use UnixDgram with VFKit protocol (SOCK_DGRAM)
-		socketURI := fmt.Sprintf("unixgram://%s", socketPath)
-		conn, err = transport.ListenUnixgram(socketURI)
-		if err != nil {
-			logrus.WithFields(logrus.Fields{"error": err, "path": socketPath}).Error("Failed to create Unix datagram socket")
-			setErr(fmt.Errorf("failed to create Unix datagram socket %q: %w", socketPath, err))
-			return -1
+	n := &GvproxyInstance{done: make(chan struct{})}
+	rollback := func(err error) (int64, error) { return -1, errors.Join(err, n.close()) }
+	if err := n.data.bind(config.SocketPath, runtime.GOOS == "darwin"); err != nil {
+		return rollback(fmt.Errorf("bind gvproxy data socket %q: %w", config.SocketPath, err))
+	}
+	if config.ControlSocketPath != "" {
+		if err := n.control.bind(config.ControlSocketPath, false); err != nil {
+			return rollback(fmt.Errorf("failed to bind gvproxy services socket %q: %w", config.ControlSocketPath, err))
 		}
-		logrus.WithField("path", socketPath).Info("Created UnixDgram socket for VFKit protocol")
-	} else {
-		// Linux: Use UnixStream with Qemu protocol (SOCK_STREAM)
-		listener, err = net.Listen("unix", socketPath)
-		if err != nil {
-			logrus.WithFields(logrus.Fields{"error": err, "path": socketPath}).Error("Failed to create Unix stream socket")
-			setErr(fmt.Errorf("failed to create Unix stream socket %q: %w", socketPath, err))
-			return -1
-		}
-		logrus.WithField("path", socketPath).Info("Created UnixStream socket for Qemu protocol")
 	}
-
-	// Start gvisor-tap-vsock in background
-	ctx, cancel := context.WithCancel(context.Background())
-
-	instance := &GvproxyInstance{
-		ID:         id,
-		SocketPath: socketPath,
-		Config:     tapConfig,
-		Cancel:     cancel,
-		conn:       conn,
-		listener:   listener,
+	if err := ctx.Err(); err != nil {
+		return rollback(err)
 	}
-
-	// Parse MITM CA from config (generated by Rust) when secrets are configured
-	if config.CACertPEM != "" && config.CAKeyPEM != "" {
-		ca, err := NewBoxCAFromPEM([]byte(config.CACertPEM), []byte(config.CAKeyPEM))
-		if err != nil {
-			logrus.WithError(err).Error("MITM: failed to parse CA from config")
-			setErr(fmt.Errorf("MITM: failed to parse CA from config: %w", err))
-			cancel()
-			return -1
-		}
-		instance.ca = ca
-		instance.secretMatcher = NewSecretHostMatcher(config.Secrets)
-		logrus.WithField("num_secrets", len(config.Secrets)).Info("MITM: loaded CA from Rust config")
+	vn, err := newVirtualNetwork(tapConfig)
+	if err != nil {
+		return rollback(err)
 	}
-
+	n.vn = vn
+	mode := "enabled"
+	if config.OutboundDisabled {
+		mode = "disabled"
+	}
+	policy, err := newOutboundPolicyController(vn, tapConfig, config.GuestIP, ca, matcher, outboundPolicy{Mode: mode, AllowNet: config.AllowNet, DenyNet: config.DenyNet}, egressTransport{})
+	if err != nil {
+		return rollback(fmt.Errorf("initialize outbound policy: %w", err))
+	}
+	var mux *http.ServeMux
+	if n.control.listener != nil {
+		mux = http.NewServeMux()
+		mux.Handle("/", controlMux(vn.ServicesMux(), vn.DialContextTCP))
+		mux.Handle("/network/outbound", policy)
+	}
+	// Commit startup under the registry lock. No worker can be missed
+	// by a concurrent release, and rollback never waits under this lock.
 	instancesMu.Lock()
-	instances[id] = instance
-	instancesMu.Unlock()
-
-	// initErr keeps gvproxy_create synchronous until the virtual network and
-	// optional ServicesMux control socket are ready, and surfaces startup
-	// failures to the FFI caller.
-	initErr := make(chan error, 1)
-
-	// Start runtime metrics monitoring goroutine
-	go func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				var memStats runtime.MemStats
-				runtime.ReadMemStats(&memStats)
-
-				logrus.WithFields(logrus.Fields{
-					"id":            id,
-					"goroutines":    runtime.NumGoroutine(),
-					"os_threads":    runtime.GOMAXPROCS(0),
-					"cgo_calls":     runtime.NumCgoCall(),
-					"heap_alloc_mb": memStats.Alloc / 1024 / 1024,
-					"sys_mb":        memStats.Sys / 1024 / 1024,
-					"num_gc":        memStats.NumGC,
-				}).Info("gvproxy runtime metrics")
-			}
-		}
-	}()
-
-	// Start virtual network in goroutine
-	go func() {
-		vn, err := virtualnetwork.New(tapConfig)
-		if err != nil {
-			logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("Failed to create virtual network")
-			initErr <- err
-			return
-		}
-
-		mode := "enabled"
-		if config.OutboundDisabled {
-			mode = "disabled"
-		}
-		policy, err := newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, outboundPolicy{Mode: mode, AllowNet: config.AllowNet, DenyNet: config.DenyNet}, egressTransport{})
-		if err != nil {
-			initErr <- fmt.Errorf("initialize outbound policy: %w", err)
-			return
-		}
-
-		// Store VirtualNetwork reference for stats collection
-		instance.vnMu.Lock()
-		instance.vn = vn
-		instance.vnMu.Unlock()
-
-		// Bind gvproxy's ServicesMux (via controlMux, which replaces /tunnel) to
-		// a host unix socket so the boxlite core can drive dynamic port
-		// forwarding / DNS / leases on the running box.
-		// ServicesMux (not Mux) excludes the raw L2 /connect, so the VM's NIC
-		// can never be attached through this socket.
-		var controlListener net.Listener
-		if config.ControlSocketPath != "" {
-			// Remove a stale socket from a previous crash (path is unique per box).
-			if rmErr := os.Remove(config.ControlSocketPath); rmErr != nil && !os.IsNotExist(rmErr) {
-				logrus.WithFields(logrus.Fields{"error": rmErr, "path": config.ControlSocketPath}).Warn("Failed to remove existing services socket")
-			}
-			l, lErr := net.Listen("unix", config.ControlSocketPath)
-			if lErr != nil {
-				logrus.WithFields(logrus.Fields{"error": lErr, "path": config.ControlSocketPath}).Error("Failed to bind gvproxy services socket")
-				initErr <- fmt.Errorf("failed to bind gvproxy services socket %q: %w", config.ControlSocketPath, lErr)
-				return
-			} else {
-				controlListener = l
-				logrus.WithField("path", config.ControlSocketPath).Info("Serving gvproxy ServicesMux")
-				go func() {
-					mux := http.NewServeMux()
-					mux.Handle("/", controlMux(vn.ServicesMux(), vn.DialContextTCP))
-					mux.Handle("/network/outbound", policy)
-					if sErr := http.Serve(l, mux); sErr != nil && ctx.Err() == nil {
-						logrus.WithError(sErr).Error("gvproxy services HTTP server exited")
-					}
-				}()
-			}
-		}
-		initErr <- nil
-
-		// Platform-specific packet handling
-		if runtime.GOOS == "darwin" {
-			// macOS: Handle VFKit datagram packets
-			// VFKit requires a two-step process:
-			// 1. transport.AcceptVfkit() - Waits for incoming data and wraps listener with remote address
-			// 2. vn.AcceptVfkit() - Handles the VFKit protocol
-			go func() {
-				logrus.WithField("id", id).Trace("Waiting for VFKit connection on UnixDgram socket")
-
-				// Wait for incoming connection and get wrapped connection with remote address
-				// AcceptVfkit peeks at the first packet to get the remote address
-				wrappedConn, err := transport.AcceptVfkit(conn.(*net.UnixConn))
-				if err != nil {
-					logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("Failed to accept VFKit connection")
-					return
-				}
-
-				logrus.WithFields(logrus.Fields{"id": id, "remote": wrappedConn.RemoteAddr().String()}).Info("VFKit connection accepted")
-
-				// Handle the VFKit protocol with the wrapped connection
-				if err := vn.AcceptVfkit(ctx, wrapConn(wrappedConn, 0, config.RateLimit)); err != nil {
-					if ctx.Err() == nil {
-						logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("AcceptVfkit error")
-					}
-				}
-			}()
-		} else {
-			// Linux: Handle Qemu stream connections
-			go func() {
-				logrus.WithField("id", id).Trace("Waiting for Qemu connection on UnixStream socket")
-
-				// Accept incoming connection (blocks until VM connects)
-				acceptedConn, err := listener.Accept()
-				if err != nil {
-					if ctx.Err() == nil {
-						logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("Failed to accept connection")
-					}
-					return
-				}
-
-				logrus.WithFields(logrus.Fields{"id": id, "remote": acceptedConn.RemoteAddr().String()}).Info("Qemu connection accepted")
-
-				// Close listener after first connection (one VM per gvproxy instance)
-				listener.Close()
-
-				// Handle the Qemu protocol
-				if err := vn.AcceptQemu(ctx, wrapConn(acceptedConn, 4, config.RateLimit)); err != nil {
-					if ctx.Err() == nil {
-						logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("AcceptQemu error")
-					}
-				}
-			}()
-		}
-
-		// Wait for context cancellation
-		<-ctx.Done()
-
-		// Cleanup
-		if controlListener != nil {
-			// Closing the listener unblocks the http.Serve goroutine.
-			controlListener.Close()
-			os.Remove(config.ControlSocketPath)
-		}
-		if runtime.GOOS == "darwin" && conn != nil {
-			conn.Close()
-		} else if listener != nil {
-			listener.Close()
-		}
-		os.Remove(socketPath)
-	}()
-
-	// Wait for virtualnetwork.New to complete before returning a valid id.
-	// On failure, tear down the instance and surface -1 so the FFI caller
-	// (Rust boxlite runtime) can fail fast with a clear error instead of
-	// shipping a broken socket downstream.
-	if err := <-initErr; err != nil {
-		logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("gvproxy init failed; tearing down instance")
-		setErr(err)
-		cancel()
-		instancesMu.Lock()
-		delete(instances, id)
+	if err := ctx.Err(); err != nil {
 		instancesMu.Unlock()
-		if runtime.GOOS == "darwin" && conn != nil {
-			conn.Close()
-		} else if listener != nil {
-			listener.Close()
-		}
-		os.Remove(socketPath)
-		return -1
+		return rollback(err)
 	}
+	n.id = nextID
+	nextID++
+	if mux != nil {
+		n.serveControl(mux)
+	}
+	n.workers.Go(n.metrics)
+	n.workers.Go(func() { n.serveGuest(config.RateLimit) })
+	instances[n.id] = n
+	instancesMu.Unlock()
+	return n.id, nil
+}
 
-	logrus.Info("Created gvproxy instance", "id", id, "socket", socketPath, "protocol", protocol)
-	return C.longlong(id)
+func (n *GvproxyInstance) metrics() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-n.vn.tasks.ctx.Done():
+			return
+		case <-ticker.C:
+			var memStats runtime.MemStats
+			runtime.ReadMemStats(&memStats)
+
+			logrus.WithFields(logrus.Fields{
+				"id":            n.id,
+				"goroutines":    runtime.NumGoroutine(),
+				"os_threads":    runtime.GOMAXPROCS(0),
+				"cgo_calls":     runtime.NumCgoCall(),
+				"heap_alloc_mb": memStats.Alloc / 1024 / 1024,
+				"sys_mb":        memStats.Sys / 1024 / 1024,
+				"num_gc":        memStats.NumGC,
+			}).Info("gvproxy runtime metrics")
+		}
+	}
 }
 
 //export gvproxy_free_string
@@ -589,47 +410,19 @@ func gvproxy_free_string(str *C.char) {
 
 //export gvproxy_destroy
 func gvproxy_destroy(id C.longlong) C.int {
-	instancesMu.Lock()
-	instance, ok := instances[int64(id)]
-	if ok {
-		delete(instances, int64(id))
-	}
-	instancesMu.Unlock()
-
-	if !ok {
-		return -1
-	}
-
-	// Cancel context to stop goroutines
-	instance.Cancel()
-
-	logrus.Info("Destroyed gvproxy instance", "id", id)
-	return 0
+	return C.int(destroyNetwork(int64(id)))
 }
 
 //export gvproxy_get_stats
 func gvproxy_get_stats(id C.longlong) *C.char {
-	// Validate Early: Check instance exists
 	instancesMu.RLock()
-	instance, ok := instances[int64(id)]
+	n := instances[int64(id)]
 	instancesMu.RUnlock()
-
-	if !ok {
+	if n == nil || !n.vn.tasks.enter() {
 		return nil
 	}
-
-	// Validate Early: Check vn initialized
-	// (instance.vn might not be set yet if called too early)
-	instance.vnMu.RLock()
-	vn := instance.vn
-	instance.vnMu.RUnlock()
-
-	if vn == nil {
-		return nil
-	}
-
-	// Single Responsibility: Delegate to stats.go for collection
-	stats := collectNetworkStats(vn)
+	defer n.vn.tasks.workers.Done()
+	stats := n.vn.statsJSON()
 	if stats == "" {
 		return nil
 	}

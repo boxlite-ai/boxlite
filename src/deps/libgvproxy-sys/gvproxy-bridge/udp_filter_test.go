@@ -3,7 +3,7 @@ package main
 // udp_filter_test.go — allow_net must apply to UDP, not only TCP.
 //
 // These tests drive the real virtual network the way a guest does: raw
-// Ethernet frames over the qemu stream protocol into vn.AcceptQemu. Nothing
+// Ethernet frames over the qemu stream protocol into vn.link.Accept. Nothing
 // is stubbed — the packets traverse the same gVisor stack, the same NAT
 // table, and the same transport handlers a running box uses.
 //
@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
-	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -52,7 +51,7 @@ type guestTap struct {
 }
 
 // startNetwork builds the same virtual network gvproxy_create builds
-// (buildTapConfig → virtualnetwork.New → installOutboundHandlers) and
+// (buildTapConfig → newVirtualNetwork → installOutboundHandlers) and
 // attaches a test-driven guest link to it.
 func startNetwork(t *testing.T, allowNet []string) *guestTap {
 	t.Helper()
@@ -93,7 +92,7 @@ func refuseDial(_ context.Context, network, addr string) (net.Conn, error) {
 }
 
 // startNetworkWithSeams is startNetworkWith's body with the seams exposed. It
-// mirrors gvproxy_create: buildTapConfig → virtualnetwork.New →
+// mirrors gvproxy_create: buildTapConfig → newVirtualNetwork →
 // installOutboundHandlers with the same filter and dialer a box gets.
 func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) *guestTap {
 	t.Helper()
@@ -117,9 +116,9 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	// still sees 198.51.100.9.
 	tapConfig.NAT[unlistedIP] = "127.0.0.1"
 
-	vn, err := virtualnetwork.New(tapConfig)
+	vn, err := newVirtualNetwork(tapConfig)
 	if err != nil {
-		t.Fatalf("virtualnetwork.New: %v", err)
+		t.Fatalf("newVirtualNetwork: %v", err)
 	}
 	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet, DenyNet: cfg.DenyNet}, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
 	if err != nil {
@@ -131,14 +130,13 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	accepted := make(chan struct{})
 	go func() {
 		defer close(accepted)
-		_ = vn.AcceptQemu(ctx, wrapConn(stackSide, 4, cfg.RateLimit))
+		_ = vn.link.Accept(ctx, wrapConn(stackSide, 4, cfg.RateLimit), types.QemuProtocol)
 	}()
 	nic := policy.nic
 	t.Cleanup(func() {
 		// Stop packet delivery before disconnecting the switch's peer. Closing
 		// endpoints may emit resets, so their routes must already be disabled.
 		_ = policy.stack.DisableNIC(nic)
-		policy.stack.Close()
 		cancel()
 		_ = guestSide.Close()
 		select {
@@ -146,7 +144,7 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 		case <-time.After(5 * time.Second):
 			t.Error("guest link did not stop during cleanup")
 		}
-		policy.stack.Wait()
+		_ = vn.Close()
 	})
 
 	tap := &guestTap{conn: guestSide, frames: make(chan []byte, 64), policy: policy}
@@ -622,13 +620,10 @@ func TestEmptyAllowlistForwardsUDP(t *testing.T) {
 	}
 }
 
-// TestUnfilteredNetworkForwardsUnlistedTCP pins the consequence of
-// main.go:437 logging an OverrideTCPHandler failure and continuing: the box
-// keeps the upstream default handler, which forwards everything. It is the
-// same network minus the override, so a failed override is a fully open box.
+// Without an allowlist, the installed TCP handler admits the destination.
 func TestUnfilteredNetworkForwardsUnlistedTCP(t *testing.T) {
 	ln, port := listenTCP(t)
-	tap := startNetwork(t, nil) // no allow_net → no OverrideTCPHandler call
+	tap := startNetwork(t, nil)
 
 	accepted := make(chan net.Conn, 1)
 	go func() {

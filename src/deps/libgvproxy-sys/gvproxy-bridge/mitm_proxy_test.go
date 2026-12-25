@@ -62,7 +62,7 @@ func dialThroughMITMWithProto(t *testing.T, ca *BoxCA, hostname, destAddr string
 	}
 	dialTLS := func(ctx context.Context) (*tls.Conn, error) {
 		guest, proxy := net.Pipe()
-		go mitmAndForward(proxy, hostname, dialTo(destAddr), ca, secrets, &tls.Config{InsecureSkipVerify: true})
+		go mitmAndForward(t.Context(), proxy, hostname, dialTo(destAddr), ca, secrets, &tls.Config{InsecureSkipVerify: true})
 		conn := tls.Client(guest, tlsCfg)
 		if err := conn.HandshakeContext(ctx); err != nil {
 			_ = conn.Close()
@@ -672,7 +672,7 @@ func TestMitmProxy_GuestDisconnect(t *testing.T) {
 
 	guestConn, proxyConn := net.Pipe()
 
-	go mitmAndForward(proxyConn, "api.example.com", dialTo(addr), ca, secrets, &tls.Config{InsecureSkipVerify: true})
+	go mitmAndForward(t.Context(), proxyConn, "api.example.com", dialTo(addr), ca, secrets, &tls.Config{InsecureSkipVerify: true})
 
 	// Close guest side immediately to simulate disconnect
 	guestConn.Close()
@@ -877,5 +877,32 @@ func TestMitmProxy_HeaderInjection_RequiresRequestHeader(t *testing.T) {
 			}
 			resp.Body.Close()
 		})
+	}
+}
+
+func TestMitmHTTP1ReleasesServerAfterHandshake(t *testing.T) {
+	ca := newTestCA(t)
+	roots, err := ca.CACertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest, proxy := net.Pipe()
+	defer guest.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mitmAndForward(t.Context(), proxy, "api.example.com", nil, ca, nil)
+	}()
+	conn := tls.Client(guest, &tls.Config{ServerName: "api.example.com", RootCAs: roots})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := conn.HandshakeContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	guest.Close()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("HTTP/1.1 server still waiting for another guest connection")
 	}
 }
