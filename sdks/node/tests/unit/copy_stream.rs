@@ -341,3 +341,104 @@ async fn copy_out_stream_close_interrupts_pending_next_and_is_idempotent() {
     assert!(next_task.await.unwrap().unwrap().is_none());
     assert!(stream.next().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn copy_in_writer_splits_large_buffer_into_1mib_chunks() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let payload: Vec<u8> = (0..(4 * ONE_MIB + 512 * 1024))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let expected = payload.clone();
+    let (done_tx, done_rx) = oneshot::channel();
+
+    let writer = JsCopyInWriter::from_consumer(move |mut stream| async move {
+        let mut sizes = Vec::new();
+        let mut received = Vec::new();
+        while let Some(item) = stream.next().await {
+            let chunk = item.unwrap();
+            sizes.push(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        done_tx.send((sizes, received)).unwrap();
+        Ok(())
+    });
+
+    writer.write(Buffer::from(payload)).await.unwrap();
+    writer.close().await.unwrap();
+
+    let (sizes, received) = done_rx.await.unwrap();
+    assert!(
+        sizes.iter().all(|&len| len > 0 && len <= ONE_MIB),
+        "expected every chunk <= 1 MiB, got {sizes:?}"
+    );
+    assert_eq!(received, expected);
+}
+
+#[tokio::test]
+async fn copy_in_writer_abort_bounds_stalled_consumer_and_interrupts_closing() {
+    struct OnDrop(Option<oneshot::Sender<()>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    // (a) Stalled upload in Open state: abort() must return in bounded time and terminate the task.
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let (dropped_tx, mut dropped_rx) = oneshot::channel();
+    let stalled = Arc::new(JsCopyInWriter::from_consumer(
+        move |mut stream| async move {
+            let _guard = OnDrop(Some(dropped_tx));
+            let _ = stream.next().await;
+            let _ = seen_tx.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        },
+    ));
+    let abort_res = tokio::time::timeout(Duration::from_secs(3), stalled.abort()).await;
+    assert!(
+        abort_res.is_ok(),
+        "abort() hung on stalled upload task in Open state"
+    );
+    abort_res.unwrap().unwrap();
+    seen_rx.await.unwrap();
+    assert!(
+        dropped_rx.try_recv().is_ok(),
+        "stalled upload task should be aborted before abort() returns"
+    );
+
+    // (b) Concurrent abort() while close() is waiting on a stalled upload must unblock both promptly.
+    let (eof_tx, eof_rx) = oneshot::channel();
+    let (dropped2_tx, mut dropped2_rx) = oneshot::channel();
+    let closing = Arc::new(JsCopyInWriter::from_consumer(
+        move |mut stream| async move {
+            let _guard = OnDrop(Some(dropped2_tx));
+            while stream.next().await.is_some() {}
+            let _ = eof_tx.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        },
+    ));
+    let close_writer = Arc::clone(&closing);
+    let close_task = tokio::spawn(async move { close_writer.close().await });
+    eof_rx.await.unwrap();
+
+    let abort2_res = tokio::time::timeout(Duration::from_secs(3), closing.abort()).await;
+    assert!(
+        abort2_res.is_ok(),
+        "abort() hung while close() waited on a stalled upload task"
+    );
+    abort2_res.unwrap().unwrap();
+    assert!(
+        dropped2_rx.try_recv().is_ok(),
+        "stalled upload task should be aborted during close()"
+    );
+    let close_res = tokio::time::timeout(Duration::from_secs(1), close_task).await;
+    assert!(
+        close_res.is_ok(),
+        "close() did not unblock after concurrent abort()"
+    );
+    assert!(close_res.unwrap().unwrap().is_err());
+}

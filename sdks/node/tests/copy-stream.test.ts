@@ -273,6 +273,91 @@ describe("copyInStream", () => {
     expect(writer.close).toHaveBeenCalledTimes(1);
     expect(writer.abort).not.toHaveBeenCalled();
   });
+
+  test("captures Readable error emitted during _ensureBox without unhandled error", async () => {
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => unhandled.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    let resolveCreate!: (value: unknown) => void;
+    mocks.create.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+
+    const readable = new Readable({ read() {} });
+    const box = new SimpleBox({ image: "alpine:latest" });
+    const promise = box.copyInStream(readable, "/root/missing");
+    // Attach rejection handler immediately so assertion controls inspection.
+    const outcome = promise.then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+
+    readable.emit("error", new Error("ENOENT: missing.tar"));
+    resolveCreate({
+      openCopyIn: mocks.openCopyIn,
+      copyOutStream: mocks.copyOutStream,
+    });
+
+    try {
+      const result = await outcome;
+      expect(unhandled).toHaveLength(0);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect((result.error as Error).message).toContain("ENOENT");
+      }
+      expect(mocks.openCopyIn).not.toHaveBeenCalled();
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+  });
+
+  test("captures Readable error emitted during openCopyIn and aborts opened writer", async () => {
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => unhandled.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    const { writer } = makeWriter();
+    let resolveOpen!: (value: JsCopyInWriter) => void;
+    mocks.openCopyIn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOpen = resolve;
+        }),
+    );
+
+    const readable = new Readable({ read() {} });
+    const promise = copyInStream(
+      { openCopyIn: mocks.openCopyIn },
+      readable,
+      "/root/missing",
+    );
+    const outcome = promise.then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+
+    readable.emit("error", new Error("ENOENT: during-open"));
+    resolveOpen(writer);
+
+    try {
+      const result = await outcome;
+      expect(unhandled).toHaveLength(0);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect((result.error as Error).message).toContain(
+          "ENOENT: during-open",
+        );
+      }
+      expect(writer.abort).toHaveBeenCalledTimes(1);
+      expect(writer.close).not.toHaveBeenCalled();
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+  });
 });
 
 describe("copyOutStream", () => {

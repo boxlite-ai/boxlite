@@ -10,6 +10,7 @@ import type { SocketAddress as NativeSocketAddress } from "node:net";
  */
 
 import {
+  captureEarlyStreamError,
   copyInStream as streamCopyIn,
   copyOutStream as streamCopyOut,
   normalizeCopyStreamInput,
@@ -1100,7 +1101,15 @@ export class SimpleBox {
     options?: CopyOptions,
   ): Promise<void> {
     const chunks = normalizeCopyStreamInput(stream);
-    await streamCopyIn(await this._ensureBox(), chunks, containerDest, options);
+    const earlyError = captureEarlyStreamError(chunks);
+    try {
+      earlyError.throwIfErrored();
+      const box = await this._ensureBox();
+      earlyError.throwIfErrored();
+      await streamCopyIn(box, chunks, containerDest, options);
+    } finally {
+      earlyError.dispose();
+    }
   }
 
   /** Stream raw tar bytes out of `containerSrc` (always closes the native stream in `finally`). */

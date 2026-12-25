@@ -67,6 +67,52 @@ function toBuffer(c: unknown): Buffer {
   throw new TypeError("copyInStream chunks must be Buffer or Uint8Array");
 }
 
+interface EarlyErrorGuard {
+  throwIfErrored(): void;
+  dispose(): void;
+}
+
+/** @internal Capture early `'error'` events on Node Readables before `for await` attaches. */
+export function captureEarlyStreamError(stream: unknown): EarlyErrorGuard {
+  if (typeof stream !== "object" || stream === null) {
+    return { throwIfErrored() {}, dispose() {} };
+  }
+  const emitter = stream as Record<PropertyKey, unknown>;
+  const hasOn = typeof emitter.on === "function";
+  const remove =
+    typeof emitter.off === "function"
+      ? emitter.off.bind(emitter)
+      : typeof emitter.removeListener === "function"
+        ? emitter.removeListener.bind(emitter)
+        : null;
+  if (!hasOn || remove === null) {
+    return { throwIfErrored() {}, dispose() {} };
+  }
+  let hasError = "errored" in emitter && emitter.errored != null;
+  let firstError: unknown = hasError ? emitter.errored : undefined;
+  const onError = (err: unknown) => {
+    if (!hasError) {
+      hasError = true;
+      firstError = err;
+    }
+  };
+  (emitter.on as (event: string, listener: (err: unknown) => void) => void)(
+    "error",
+    onError,
+  );
+  return {
+    throwIfErrored() {
+      if (hasError) throw firstError;
+    },
+    dispose() {
+      (remove as (event: string, listener: (err: unknown) => void) => void)(
+        "error",
+        onError,
+      );
+    },
+  };
+}
+
 /** Stream raw tar bytes into `dest`; aborts automatically on stream or write errors. */
 export async function copyInStream(
   box: Pick<JsBox, "openCopyIn">,
@@ -75,18 +121,26 @@ export async function copyInStream(
   options?: CopyOptions,
 ): Promise<void> {
   const chunks = normalizeCopyStreamInput(stream);
-  const writer = await box.openCopyIn(dest, options);
-  let closed = false;
+  const earlyError = captureEarlyStreamError(chunks);
   try {
-    for await (const chunk of chunks) {
-      const buf = toBuffer(chunk);
-      if (buf.length > 0) await writer.write(buf);
+    earlyError.throwIfErrored();
+    const writer = await box.openCopyIn(dest, options);
+    let closed = false;
+    try {
+      earlyError.throwIfErrored();
+      for await (const chunk of chunks) {
+        const buf = toBuffer(chunk);
+        if (buf.length > 0) await writer.write(buf);
+      }
+      earlyError.throwIfErrored();
+      closed = true;
+      await writer.close();
+    } catch (err) {
+      if (!closed) await writer.abort().catch(() => {});
+      throw err;
     }
-    closed = true;
-    await writer.close();
-  } catch (err) {
-    if (!closed) await writer.abort().catch(() => {});
-    throw err;
+  } finally {
+    earlyError.dispose();
   }
 }
 
