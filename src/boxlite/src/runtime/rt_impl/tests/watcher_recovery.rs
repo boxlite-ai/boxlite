@@ -223,7 +223,7 @@ async fn recovered_exit_survives_cancelled_stop() {
     let watchers = runtime.watchers.clone();
     assert!(watchers.is_watching(&id));
     {
-        let mut stopping = Box::pin(handle.stop());
+        let mut stopping = std::pin::pin!(handle.stop());
         assert!(futures::poll!(stopping.as_mut()).is_pending());
         assert!(
             lock.gate().unwrap().try_write().is_err(),
